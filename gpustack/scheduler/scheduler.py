@@ -126,6 +126,11 @@ from gpustack.schemas.models import (
 from gpustack.schemas.model_files import ModelFileStateEnum
 from gpustack.schemas.model_sets import ModelSpec
 from gpustack.utils.unit import byte_to_gib, cores_to_millicores
+from gpustack.utils.model_resources import (
+    non_model_workload_enabled,
+    non_model_workload_resources,
+)
+from gpustack.validation.non_model_workload import validate_non_model_workload
 from gpustack.utils.model_instance_workers import (
     get_model_instance_workloads,
     model_instance_legacy_stop,
@@ -377,6 +382,13 @@ class Scheduler:
                     # Evaluation already resolved the deployable plan before saving.
                     if await _claim_forming_group_siblings(session, model, instance):
                         await self._queue.put(instance)
+                    return
+
+                validate_non_model_workload(model)
+                if non_model_workload_enabled(model):
+                    # Services still need their source files, but have no model
+                    # architecture or weights to evaluate before placement.
+                    await self._queue.put(instance)
                     return
 
                 # Get available workers for potential remote parsing
@@ -2442,6 +2454,21 @@ def _filter_candidates_by_gpu_memory_bands(
     return kept, []
 
 
+def _accelerator_free_placement(
+    model: Union[Model, ModelSpec], role: Optional[str]
+) -> Tuple[bool, Optional[int], Optional[str]]:
+    """Resolve service resources before role projection erases role declarations."""
+    try:
+        validate_non_model_workload(model)
+    except ValueError as exc:
+        return False, None, str(exc)
+    if non_model_workload_enabled(model):
+        return True, non_model_workload_resources(model).memory, None
+    cpu_only = role_takes_no_accelerator(model, role)
+    ram_claim = role_container_resources(model, role).memory if cpu_only else None
+    return cpu_only, ram_claim, None
+
+
 async def find_candidate(
     session: AsyncSession,
     config: Config,
@@ -2482,6 +2509,7 @@ async def find_candidate(
         session, model, model_instances, families_by_owner, backend_families
     )
     backend_family = get_backend_family(model, backend_families, find_role(model, role))
+    cpu_only, ram_claim, resource_error = _accelerator_free_placement(model, role)
 
     # A retry can retain its previous resource claim. Counting that claim would
     # make the instance compete with its own reservation and reject otherwise
@@ -2495,7 +2523,7 @@ async def find_candidate(
             _model_cohort(model_instances, model_id), model_id
         )
     )
-    admission_message = _incompatible_cohort_message(
+    admission_message = resource_error or _incompatible_cohort_message(
         model, workers, model_instances, require_managed
     )
     if admission_message:
@@ -2514,16 +2542,11 @@ async def find_candidate(
         )
     )
 
-    # Read before projecting: the answer is a property of the ROLE — the router
-    # is a proxy and loads no weights — and the projection flattens the role's
-    # overrides onto the model, after which there is no role left to ask.
-    cpu_only = role_takes_no_accelerator(model, role)
-    # Same reason, same moment: `resources` is role-OWN too, and only the
-    # accelerator-free branch consumes it.
-    role_resources = role_container_resources(model, role) if cpu_only else None
-    # Read here too, and for the third time for the same reason: both of these
-    # are properties of the MODEL and its ROLES, and the projection below
-    # flattens the roles away.
+    # Read before projection: topology and anchors belong to the model's roles,
+    # which the effective scheduling model below flattens away.
+    role_resources = (
+        role_container_resources(model, role) if cpu_only and role is not None else None
+    )
     all_workers = workers
     topology = await _group_topology(session, model, group_id, workers)
     await end_read_transaction(session, enabled=release_read_tx)
@@ -2598,7 +2621,7 @@ async def find_candidate(
             model,
             model_instances,
             cpu_only=cpu_only,
-            ram_claim=role_resources.memory if role_resources is not None else None,
+            ram_claim=ram_claim,
             cpu_millicores=(
                 cores_to_millicores(role_resources.cpu)
                 if role_resources is not None

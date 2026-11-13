@@ -103,6 +103,11 @@ from gpustack.observability.trace_proxy import configure_engine_trace_proxy_env
 from gpustack.utils.version import pick_runtime_version
 from gpustack.utils.inference_backend import backend_family_from_definition
 from gpustack.utils.runtime import transform_workload_plan
+from gpustack.utils.model_resources import (
+    non_model_workload_enabled,
+    non_model_workload_resources,
+)
+from gpustack.validation.non_model_workload import validate_non_model_workload
 from gpustack.validation.pd.effective import NIXL_DEVICE_ENV, suppressed_environment
 from gpustack.worker.log_export import pod_log_labels
 from gpustack.worker.pd_execution import read_model_for_instance
@@ -488,6 +493,7 @@ class InferenceServer(ABC):
             self._model_instance,
             use_cache=not bool(self._model_instance.group_id or managed),
         )
+        validate_non_model_workload(model)
         # The subprocess reads configuration independently of the manager;
         # an edit after its launch decision must not reach the container.
         if (
@@ -1534,6 +1540,12 @@ class InferenceServer(ABC):
             If the GPUs assigned to the model instance are of different types.
         """
         resources = ContainerResources()
+        validate_non_model_workload(self._model_spec or self._model)
+        if non_model_workload_enabled(self._model):
+            declared = non_model_workload_resources(self._model)
+            resources["cpu"] = declared.cpu
+            resources["memory"] = declared.memory
+            return resources
         # Ahead of both device paths, because this role declares CPU and memory
         # *instead of* any device key and that is true on either one: with
         # `gpu_type_selector` it must not claim a slice, without one it has no
