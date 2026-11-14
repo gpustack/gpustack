@@ -106,6 +106,7 @@ from gpustack.schemas.models import (
     ModelRestartResult,
     ModelsPublic,
     ScalingSchedule,
+    assert_five_field_crons,
 )
 from gpustack.routes.plugins.decision_service.providers import (
     assert_model_routes_accept_contract,
@@ -2683,6 +2684,19 @@ def _validate_categories_update(model_in: ModelUpdate, stored: Model) -> None:
             raise BadRequestException(message=f"Invalid category: {category}")
 
 
+def _validate_scaling_schedule_update(model_in: ModelUpdate, stored: Model) -> None:
+    """The update-side half of the five-field cron rule: a rule cron the stored
+    schedule already holds passes, so whole-object PUTs that echo the stored
+    schedule keep working, while a new cron is held to it like create.
+    """
+    if "scaling_schedule" not in model_in.model_fields_set:
+        return
+    try:
+        assert_five_field_crons(model_in.scaling_schedule, stored.scaling_schedule)
+    except ValueError as e:
+        raise BadRequestException(message=str(e))
+
+
 async def _apply_model_update(
     session: AsyncSession, ctx: TenantContext, model: Model, model_in: ModelUpdate
 ) -> Model:
@@ -2694,6 +2708,7 @@ async def _apply_model_update(
         ctx, session, model_in.cluster_id, model.owner_principal_id
     )
     _validate_categories_update(model_in, model)
+    _validate_scaling_schedule_update(model_in, model)
 
     # Runtime settings belong to their backend. Validate a backend switch
     # against its replacement settings, while preserving fields explicitly
