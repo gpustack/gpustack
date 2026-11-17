@@ -175,7 +175,11 @@ class TunnelConnection(IOConnection):
             logger.trace(
                 f"[Tunnel] Failed to send DisconnectMessage (websocket may already be closed): {e}, session_id={self.session_id}"
             )
-        await self._response_queue.put(b"")  # Unblock any pending reads
+        finally:
+            # Unblock pending reads even if the send above did not finish: a
+            # send cancelled by a bounded close raises CancelledError, which
+            # the clause above does not catch.
+            self._response_queue.put_nowait(b"")
 
     async def read(self, _n: int = -1, timeout: float = 3000.0) -> bytes:
         return await asyncio.wait_for(self._response_queue.get(), timeout=timeout)
