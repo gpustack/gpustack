@@ -28,6 +28,9 @@ from .message import (
 
 logger = logging.getLogger(__name__)
 
+# Bound on closing one session when the WebSocket under it is gone.
+SESSION_CLOSE_TIMEOUT = 10.0
+
 
 # ==================== Independent Handlers ====================
 
@@ -128,18 +131,27 @@ class ConnectionManager:
         than blocking until a read timeout, and a session still waiting for its
         CONNECT_RESPONSE fails instead of waiting out the connect timeout.
         """
+        closers = []
         for session_id in list(self._connections):
             connection = self._connections.pop(session_id, None)
             if connection is None:
                 continue
             if isinstance(connection, TunnelConnection) and connection.is_pending:
                 connection.connect_error(ConnectionError("WebSocket closed"))
-            try:
-                await connection.close()
-            except Exception as e:
-                logger.debug(
-                    f"[ConnectionManager] Failed to close session {session_id}: {e}"
-                )
+            closers.append(self._close_session(session_id, connection))
+        # Concurrently, each bounded on its own: on a dead tunnel every send
+        # stalls, and closing one after the other would cost the timeout per
+        # session and hold back EOF for all but the first. The EOF itself is
+        # delivered even when a send is cancelled (see TunnelConnection.close).
+        await asyncio.gather(*closers)
+
+    async def _close_session(self, session_id, connection) -> None:
+        try:
+            await asyncio.wait_for(connection.close(), timeout=SESSION_CLOSE_TIMEOUT)
+        except Exception as e:
+            logger.debug(
+                f"[ConnectionManager] Failed to close session {session_id}: {e}"
+            )
 
     async def dispatch(self, msg: SessionBaseMessage) -> None:
         """Dispatch message to appropriate handler based on message type"""
@@ -263,10 +275,28 @@ class ClientConnectionManager:
         target as soon as it completes instead of serving it.
         """
         self._ended_early.update(self._connecting)
+        # Concurrently, each bounded on its own: on a dead tunnel every send
+        # stalls, and closing one after the other would cost the timeout per
+        # session and hold back EOF for all but the first. The EOF itself is
+        # delivered even when a send is cancelled (see TunnelConnection.close).
+        closers = []
         for session_id in list(self._connections):
             connection = self._connections.pop(session_id, None)
             if connection is not None:
-                await connection.close()
+                if isinstance(connection, TunnelConnection) and connection.is_pending:
+                    connection.connect_error(ConnectionError("WebSocket closed"))
+                closers.append(self._close_session(session_id, connection))
+        await asyncio.gather(*closers)
+
+    async def _close_session(self, session_id, connection) -> None:
+        try:
+            # Bounded per session: one target that will not finish closing
+            # must not hold back EOF for the sessions after it.
+            await asyncio.wait_for(connection.close(), timeout=SESSION_CLOSE_TIMEOUT)
+        except Exception as e:
+            logger.debug(
+                f"[ConnectionManager] Failed to close session {session_id}: {e}"
+            )
 
     async def handle_client_connect_request(self, msg: ConnectRequestMessage) -> None:
         """Handle CONNECT_REQUEST: establish connection and respond"""
