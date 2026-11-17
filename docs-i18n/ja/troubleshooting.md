@@ -86,3 +86,38 @@ time GPUSTACK_RUNTIME_LOG_LEVEL=debug GPUSTACK_RUNTIME_LOG_EXCEPTION=1 gpustack-
 ```bash
 gpustack-runtime inspect <model instance name>
 ```
+
+## トンネル Worker が同じアドレスで再登録後に到達不能のままになる { #tunnel-worker-stays-unreachable-after-re-registering-on-the-same-address }
+
+[トンネルプロキシモード](user-guide/cluster-management.md#tunnel-mode-worker-behind-a-firewall-or-nat)の Worker が、同じマシンで同じ `--worker-ip` を使って削除・再登録された後、次のメッセージとともに `Not Ready` と表示されます：
+
+```text
+Server cannot access the worker's health check endpoint at http://<advertise_address>:<port>/healthz.
+Please verify the port requirements in the documentation
+```
+
+ハートビートは正常で、Worker は server が再起動するまでこの状態のままになります。
+
+server のログには、数秒ごとに `gpustack.websocket_proxy.message_server` ロガー上で原因が出力されます：
+
+```text
+[Server] Rejecting client <worker-uuid> claiming CIDRs owned by another client: <ip>/32 (owner <other-worker-uuid>)
+```
+
+各アドレスを同時に提供できるトンネルは 1 つです。前の Worker がまだ `<ip>` のクレームを保持しています。原因はどちらかです。レコードが削除されたときにプロセスが動き続けていたか、トンネルが半開状態（NAT の背後で切断されたのに server が気づかなかった）で切断が一度も報告されなかったかです。`owner` id はそのクレームを保持する Worker の `worker_uuid` です。server が複数あるクラスターでは、その Worker が接続している server で次の手順を実行してください。
+
+1. `worker_uuid` で所有者を特定します。まだ一覧にあれば UI で削除します。Worker を削除するとすべての server でトンネルが解放され、プロセスがまだ動いていればそのトンネルも閉じられます。
+2. 所有者が一覧になければ、そのトンネルは半開状態です。トンネルの生存チェックを持つ server は、トンネルが読み取りタイムアウトを超えて無音になると回収します。そうでない場合は server を再起動してください。
+3. 拒否されていた Worker は自力で再接続し `Ready` になります。Worker の再起動は不要です。
+
+他の理由による拒否は別の文言で記録され、意味も異なります：
+
+```text
+[Server] Rejecting client <worker-uuid> with invalid claims: [...]
+[Server] Rejecting client <worker-uuid> claiming CIDRs outside its addresses: [...]
+[Server] Rejecting client <worker-uuid>: its worker is no longer registered
+```
+
+前の 2 つは、Worker が提供を許可されていないアドレスやソケットパスを通知しているもので、誤った `--worker-ip` や改変されたクライアントを示します。3 つ目はレコードが削除された Worker です。そのプロセスは再登録されるまで再接続を繰り返し、拒否され続けます。
+
+これらのメッセージより前のリリースでは、上記すべてが `Rejecting client <worker-uuid> with out-of-policy claims: [...]` として記録され、所有者は示されません。その場合は server を再起動して古いクレームを消去するか、別の `--worker-ip` で Worker を再登録してください。
