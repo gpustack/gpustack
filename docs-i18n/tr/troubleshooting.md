@@ -85,3 +85,38 @@ Bir modeli dağıttıktan sonra sorunlarla karşılaşırsanız lütfen ilgili W
 ```bash
 gpustack-runtime inspect <model instance name>
 ```
+
+## Tünel Worker'ı Aynı Adreste Yeniden Kaydolduktan Sonra Erişilemez Kalıyor { #tunnel-worker-stays-unreachable-after-re-registering-on-the-same-address }
+
+[tünel proxy modundaki](user-guide/cluster-management.md#tunnel-mode-worker-behind-a-firewall-or-nat) bir Worker, aynı makinede aynı `--worker-ip` ile kaldırılıp yeniden kaydedildikten sonra şu mesajla birlikte `Not Ready` gösterir:
+
+```text
+Server cannot access the worker's health check endpoint at http://<advertise_address>:<port>/healthz.
+Please verify the port requirements in the documentation
+```
+
+Nabız çalışmaya devam eder ve Worker, sunucu yeniden başlatılana kadar bu durumda kalır.
+
+Sunucu günlüğü, nedeni her birkaç saniyede bir `gpustack.websocket_proxy.message_server` günlükçüsünde gösterir:
+
+```text
+[Server] Rejecting client <worker-uuid> claiming CIDRs owned by another client: <ip>/32 (owner <other-worker-uuid>)
+```
+
+Her adres aynı anda yalnızca bir tünel tarafından sunulabilir. Önceki Worker hâlâ `<ip>` için talebi elinde tutuyor: ya kaydı silinirken süreci çalışmaya devam etti, ya da tüneli yarı açık hâle geldi (NAT arkasında bağlantı koptu ama sunucu fark etmedi) ve hiçbir zaman bağlantı kesilmesi bildirmedi. `owner` kimliği, talebi elinde tutan Worker'ın `worker_uuid` değeridir; birden fazla sunuculu bir kümede bir sonraki adımı o Worker'ın bağlı olduğu sunucuda uygulayın.
+
+1. Sahibini `worker_uuid` değerinden bulun. Hâlâ listedeyse arayüzden kaldırın. Bir Worker'ı kaldırmak tünelini her sunucuda serbest bırakır ve süreci hâlâ çalışıyorsa tünelini kapatır.
+2. Sahip artık listede yoksa tüneli yarı açıktır. Tünel canlılık denetimine sahip bir sunucu, tünel okuma zaman aşımı boyunca sessiz kaldığında onu toplar; aksi hâlde sunucuyu yeniden başlatın.
+3. Reddedilen Worker kendi başına yeniden bağlanır ve `Ready` olur. Worker'ı yeniden başlatmak gerekmez.
+
+Diğer nedenlerle yapılan reddetmeler farklı bir ifadeyle günlüğe yazılır ve başka bir şey anlamına gelir:
+
+```text
+[Server] Rejecting client <worker-uuid> with invalid claims: [...]
+[Server] Rejecting client <worker-uuid> claiming CIDRs outside its addresses: [...]
+[Server] Rejecting client <worker-uuid>: its worker is no longer registered
+```
+
+İlk ikisi, Worker'ın sunmasına izin verilmeyen bir adres veya soket yolu bildirdiğini gösterir ve yanlış bir `--worker-ip` veya değiştirilmiş bir istemciye işaret eder. Üçüncüsü, kaydı silinmiş bir Worker'dır: süreci yeniden kaydolana kadar yeniden bağlanmayı sürdürür ve reddedilir.
+
+Bu mesajlardan önceki sürümler yukarıdakilerin tamamını `Rejecting client <worker-uuid> with out-of-policy claims: [...]` olarak günlüğe yazar ve sahibi belirtmez. Bu durumda eski talebi temizlemek için sunucuyu yeniden başlatın ya da Worker'ı farklı bir `--worker-ip` ile yeniden kaydedin.

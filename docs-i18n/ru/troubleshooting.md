@@ -85,3 +85,38 @@ time GPUSTACK_RUNTIME_LOG_LEVEL=debug GPUSTACK_RUNTIME_LOG_EXCEPTION=1 gpustack-
 ```bash
 gpustack-runtime inspect <model instance name>
 ```
+
+## Туннельный воркер остаётся недоступным после повторной регистрации на том же адресе { #tunnel-worker-stays-unreachable-after-re-registering-on-the-same-address }
+
+Воркер в [режиме туннельного прокси](user-guide/cluster-management.md#tunnel-mode-worker-behind-a-firewall-or-nat) после удаления и повторной регистрации на том же компьютере с тем же `--worker-ip` отображает `Not Ready` со следующим сообщением:
+
+```text
+Server cannot access the worker's health check endpoint at http://<advertise_address>:<port>/healthz.
+Please verify the port requirements in the documentation
+```
+
+Пульс работает, и воркер остаётся в этом состоянии до перезапуска сервера.
+
+Журнал сервера каждые несколько секунд показывает причину в логгере `gpustack.websocket_proxy.message_server`:
+
+```text
+[Server] Rejecting client <worker-uuid> claiming CIDRs owned by another client: <ip>/32 (owner <other-worker-uuid>)
+```
+
+Каждый адрес одновременно может обслуживаться только одним туннелем. Прежний воркер всё ещё держит заявку на `<ip>`: либо его запись была удалена, пока процесс продолжал работать, либо его туннель стал полуоткрытым (соединение за NAT оборвалось, а сервер этого не заметил) и так и не сообщил об отключении. Идентификатор `owner` — это `worker_uuid` воркера, удерживающего заявку; в кластере с несколькими серверами выполните следующий шаг на том сервере, к которому подключён этот воркер.
+
+1. Найдите владельца по его `worker_uuid`. Если он всё ещё в списке, удалите его в интерфейсе. Удаление воркера освобождает его туннель на всех серверах и закрывает туннель его процесса, если тот ещё работает.
+2. Если владельца больше нет в списке, его туннель полуоткрыт. Сервер с проверкой активности туннеля убирает его, как только туннель молчит дольше таймаута чтения; иначе перезапустите сервер.
+3. Отклонённый воркер переподключится сам и станет `Ready`. Перезапускать воркер не нужно.
+
+Отклонения по другим причинам записываются другими формулировками и означают иное:
+
+```text
+[Server] Rejecting client <worker-uuid> with invalid claims: [...]
+[Server] Rejecting client <worker-uuid> claiming CIDRs outside its addresses: [...]
+[Server] Rejecting client <worker-uuid>: its worker is no longer registered
+```
+
+Первые два означают, что воркер объявляет адрес или путь сокета, который не вправе обслуживать, и указывают на неверный `--worker-ip` или изменённый клиент. Третье — воркер, запись которого удалена: его процесс переподключается и получает отказ, пока не будет зарегистрирован заново.
+
+Релизы, предшествующие этим сообщениям, записывают всё перечисленное как `Rejecting client <worker-uuid> with out-of-policy claims: [...]`, не называя владельца. В этом случае перезапустите сервер, чтобы очистить устаревшую заявку, или зарегистрируйте воркер заново с другим `--worker-ip`.
