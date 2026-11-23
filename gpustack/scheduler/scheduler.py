@@ -1138,6 +1138,7 @@ async def apply_candidate_to_instance(
             if model_instance.distributed_servers is not None
             else None
         ),
+        auto_parallelism=candidate.auto_parallelism,
     )
     effective = role_effective_model(model, model_instance.role)
     if backend_families is None:
