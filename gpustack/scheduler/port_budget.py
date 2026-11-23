@@ -84,9 +84,9 @@ def member_port_requests(
     model: Model,
     role: Optional[str],
     allocation: List[int],
+    auto_parallelism: Optional[VLLMAutoParallelism] = None,
     *,
     backend_family: Optional[str] = None,
-    auto_parallelism: Optional[VLLMAutoParallelism] = None,
 ) -> List[Tuple[int, Optional[int]]]:
     """Ordered bands, including fixed listeners, as the Worker allocates them."""
     return [

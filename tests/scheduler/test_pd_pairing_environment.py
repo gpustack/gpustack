@@ -361,6 +361,7 @@ async def test_group_candidate_records_the_effective_engine_coordination(
             if role != "router"
             else None
         ),
+        auto_parallelism=None,
     )
     assert await scheduler.apply_candidate_to_instance(
         None,

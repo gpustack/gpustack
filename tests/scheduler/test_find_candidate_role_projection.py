@@ -52,6 +52,7 @@ async def test_apply_candidate_preserves_family_backend_identity_and_coordinatio
         gpu_type='cuda',
         gpu_addresses=None,
         subordinate_workers=[follower],
+        auto_parallelism=None,
     )
 
     assert await scheduler.apply_candidate_to_instance(
