@@ -5097,7 +5097,16 @@ class ServeManager(ContainerLogPersister):
             else [len(mi.gpu_indexes or [])]
         )
         requests = model_port_requests(
-            model, mi.role, counts, managed=False, backend_family=backend
+            model,
+            mi.role,
+            counts,
+            managed=False,
+            backend_family=backend,
+            auto_parallelism=(
+                mi.distributed_servers.auto_parallelism
+                if mi.distributed_servers is not None
+                else None
+            ),
         )
         bands = self._allocate_port_plan(mi, requests, unavailable_ports, port_range)
         connector_names = [spec.name for spec in band_specs_for(model, mi.role)]

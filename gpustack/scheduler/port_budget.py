@@ -34,7 +34,11 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 
 from gpustack.utils.network import parse_port_range
 
-from gpustack.schemas.models import Model, member_worker_ids
+from gpustack.schemas.models import (
+    Model,
+    VLLMAutoParallelism,
+    member_worker_ids,
+)
 from gpustack.schemas.workers import Worker
 from gpustack.schemas.cache_services import CacheServiceInstance
 from gpustack.policies.base import ModelInstanceScheduleCandidate
@@ -82,12 +86,17 @@ def member_port_requests(
     allocation: List[int],
     *,
     backend_family: Optional[str] = None,
+    auto_parallelism: Optional[VLLMAutoParallelism] = None,
 ) -> List[Tuple[int, Optional[int]]]:
     """Ordered bands, including fixed listeners, as the Worker allocates them."""
     return [
         (count, fixed)
         for _, count, fixed in model_port_requests(
-            model, role, allocation, backend_family=backend_family
+            model,
+            role,
+            allocation,
+            backend_family=backend_family,
+            auto_parallelism=auto_parallelism,
         )
     ]
 
@@ -199,7 +208,11 @@ async def filter_candidates(
         ]
         try:
             requests = member_port_requests(
-                model, role, counts, backend_family=backend_family
+                model,
+                role,
+                counts,
+                backend_family=backend_family,
+                auto_parallelism=candidate.auto_parallelism,
             )
         except (ValueError, PDPortScopeUnsupportedError) as error:
             messages.append(str(error))
