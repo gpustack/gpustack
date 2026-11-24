@@ -227,8 +227,16 @@ def stub_catalog(monkeypatch):
     async def draft_models(_session):
         return DRAFT_MODELS
 
+    async def without_recipes(_session, sets):
+        return sets
+
     monkeypatch.setattr(
         "gpustack.routes.model_sets.list_catalog_model_sets", model_sets
+    )
+    # Search and category filters are what these tests read; the recipe links
+    # and upstream-only cards are covered in tests/server/test_recipes.py.
+    monkeypatch.setattr(
+        "gpustack.routes.model_sets.catalog_with_recipes", without_recipes
     )
     monkeypatch.setattr(
         "gpustack.routes.draft_models.get_catalog_draft_models", draft_models

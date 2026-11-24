@@ -59,7 +59,12 @@ def test_backend_family_migration_is_reversible_and_repeatable(
     migration, monkeypatch, has_table
 ):
     columns = set()
-    monkeypatch.setattr(migration, "table_exists", lambda table: has_table)
+    # The revision changes other tables too; this follows inference_backends.
+    monkeypatch.setattr(
+        migration,
+        "table_exists",
+        lambda table: has_table and table == "inference_backends",
+    )
     monkeypatch.setattr(
         migration, "column_exists", lambda table, column: column in columns
     )

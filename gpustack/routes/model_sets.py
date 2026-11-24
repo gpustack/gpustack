@@ -16,6 +16,8 @@ from gpustack.schemas.catalog_source import (
     normalize_catalog_yaml,
 )
 from gpustack.server.deps import ListParamsDep, SessionDep
+from gpustack.server.catalog_recipes import inline_recipe_fields
+from gpustack.server.recipes import catalog_with_recipes
 from gpustack.server.sources.routes import SourceConfigSpec
 from gpustack.utils.search import rank_matches
 from gpustack.schemas.model_sets import ModelSpec
@@ -30,6 +32,7 @@ CATALOG_SOURCE_SPEC = SourceConfigSpec(
     normalize=normalize_catalog_yaml,
     builtin_name=BUILTIN_CATALOG_SOURCE_NAME,
     custom_name=CUSTOM_CATALOG_SOURCE_NAME,
+    derived_fields=inline_recipe_fields,
 )
 
 
@@ -40,7 +43,11 @@ async def get_model_sets(
     search: str = None,
     categories: Optional[List[str]] = Query(None, description="Filter by categories."),
 ):
-    model_sets = await list_catalog_model_sets(session)
+    # Each set carries the recipe it is deployed through, and the models only
+    # upstream recipes cover are listed beside the catalog's.
+    model_sets = await catalog_with_recipes(
+        session, await list_catalog_model_sets(session)
+    )
 
     if search:
         # Matching ignores separators, which admits loose matches; ranking by

@@ -1,0 +1,2069 @@
+"""Import deployment recipes from vLLM recipes and the SGLang cookbook.
+
+Writes ``gpustack/assets/model-recipes.yaml``, the packaged recipe document the
+server serves. Upstream configurations are reused as rendered: vLLM recipes'
+JSON API already expands every hardware x strategy x checkpoint into a launch
+command, and the SGLang cookbook exports the command each of its cells renders
+for `sglang serve`. What this script adds is the translation GPUStack needs and
+nothing else:
+
+- the upstream hardware id becomes the GPU match in ``hack/recipes/hardware.yaml``;
+- the flags GPUStack sets itself (model, host, port, rendezvous) are dropped;
+- a recipe's optional features are split out of the command, so they can be
+  toggled;
+- every checkpoint gets the ``config.json`` fingerprint the server identifies
+  local models by.
+
+Filtering, recorded per entry in the report:
+
+- hardware GPUStack does not run on, or not mapped, is skipped;
+- configurations that need a nightly build or a non-release image are skipped:
+  an image tag carries the version a GPUStack backend version stands in for, and
+  ``latest`` the newest release when the upstream was read;
+- a model not yet in the document is added only when its Hugging Face repository
+  was created within ``--window-days``, or when a ``--catalog`` names one of its
+  checkpoints: the catalog's models are deployed through their recipes, so
+  they take upstream configurations whatever their age. A model already in the
+  document keeps updating whatever its age, and one upstream no longer carries
+  is kept as last synced, as are an upstream's configurations of a model it no
+  longer carries while another upstream still does.
+
+Usage:
+    python hack/import_recipes.py --sglang <checkout> --sglang-release VERSION
+        [--output PATH]
+"""
+
+import argparse
+import datetime
+import hashlib
+import io
+import json
+import logging
+import os
+import re
+import shlex
+import subprocess
+import sys
+import time
+import urllib.parse
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
+
+import httpx
+import yaml
+from PIL import Image, ImageOps
+
+REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
+if str(REPOSITORY_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPOSITORY_ROOT))
+
+from gpustack.utils.recipes import (  # noqa: E402
+    external_repos,
+    model_fingerprint,
+    quantization_key,
+)
+
+logger = logging.getLogger("import_recipes")
+
+DEFAULT_OUTPUT = REPOSITORY_ROOT / "gpustack" / "assets" / "model-recipes.yaml"
+PD_MODES_FILE = REPOSITORY_ROOT / "gpustack" / "assets" / "pd-modes.yaml"
+DEFAULT_CATALOGS = [
+    REPOSITORY_ROOT / "gpustack" / "assets" / "model-catalog.yaml",
+    REPOSITORY_ROOT / "gpustack" / "assets" / "model-catalog-modelscope.yaml",
+]
+HARDWARE_FILE = REPOSITORY_ROOT / "hack" / "recipes" / "hardware.yaml"
+MODELSCOPE_FILE = REPOSITORY_ROOT / "hack" / "recipes" / "modelscope.yaml"
+LOGOS_FILE = REPOSITORY_ROOT / "hack" / "recipes" / "logos.yaml"
+# Served at /static/catalog_icons, like the catalog's own icons.
+ICON_DIR = REPOSITORY_ROOT / "static" / "catalog_icons"
+PROVIDER_ICONS = "providers"
+
+VLLM_API = "https://recipes.vllm.ai"
+SGLANG_REPO_URL = "https://github.com/sgl-project/sglang"
+SGLANG_COOKBOOK_URL = "https://docs.sglang.io/cookbook/intro"
+HF_ENDPOINT = "https://huggingface.co"
+MODELSCOPE_ENDPOINT = "https://modelscope.cn"
+
+SCHEMA_VERSION = 1
+
+SOURCE_VLLM = "vllm-recipes"
+SOURCE_SGLANG = "sgl-cookbook"
+
+VERIFIED = "upstream-verified"
+SUPPORTED = "upstream-supported"
+PROVIDED = "upstream-provided"
+
+SINGLE_NODE = "single_node"
+MULTI_NODE = "multi_node"
+PD_CLUSTER = "pd_cluster"
+
+# Upstream's KV connector and router, as the GPUStack PD mode that sets the
+# same pair up itself.
+PD_MODES = {
+    ("nixl", "vllm"): "vllm-nixl",
+    ("mooncake", "vllm"): "vllm-mooncake",
+}
+
+# What a PD mode wires up for each role: the KV connector, the ports and the
+# side channel, and the cards the member sees.
+PD_FLAGS = {"--kv-transfer-config", "--port", "--host"}
+PD_ENV = {
+    "VLLM_NIXL_SIDE_CHANNEL_HOST",
+    "VLLM_NIXL_SIDE_CHANNEL_PORT",
+    "UCX_NET_DEVICES",
+    "CUDA_VISIBLE_DEVICES",
+    "VLLM_MOONCAKE_BOOTSTRAP_PORT",
+}
+
+# Flags GPUStack sets for every deployment; a recipe's value would fight its own.
+# Mapped to whether the flag takes a value.
+PLATFORM_FLAGS = {
+    "vLLM": {
+        "--model": True,
+        "--host": True,
+        "--port": True,
+        "--served-model-name": True,
+        "--nnodes": True,
+        "--node-rank": True,
+        "--master-addr": True,
+        "--master-port": True,
+        "--headless": False,
+        "--data-parallel-address": True,
+        "--data-parallel-rpc-port": True,
+        "--data-parallel-start-rank": True,
+    },
+    "SGLang": {
+        "--model-path": True,
+        "--model": True,
+        "--host": True,
+        "--port": True,
+        "--served-model-name": True,
+        "--nnodes": True,
+        "--node-rank": True,
+        "--dist-init-addr": True,
+    },
+}
+
+# Env a multi-node or a host-specific launch wires to the local network.
+PLATFORM_ENV = {
+    "GLOO_SOCKET_IFNAME",
+    "NCCL_SOCKET_IFNAME",
+    "HCCL_SOCKET_IFNAME",
+    "TP_SOCKET_IFNAME",
+    "VLLM_HOST_IP",
+}
+
+# Release images only: the version in the tag is what a GPUStack backend
+# version stands in for. Anything else (nightly, a model-named tag, another
+# registry) runs code no GPUStack backend version carries.
+RELEASE_IMAGES = (
+    re.compile(
+        r"^vllm/vllm-openai(?:-rocm)?:(?:latest|v(?P<version>\d+\.\d+\.\d+\S*))$"
+    ),
+    re.compile(
+        r"^quay\.io/ascend/vllm-ascend:v(?P<version>\d+\.\d+\.\d+(?:rc\d+)?)(?:-[A-Za-z0-9]+)?$"
+    ),
+    # A release's CUDA or ROCm build, e.g. v0.5.23-cu130, v0.5.23-rocm720-mi35x.
+    re.compile(
+        r"^lmsysorg/sglang(?:-rocm)?:(?:latest|v(?P<version>\d+\.\d+\.\d+(?:\.post\d+)?)"
+        r"(?:-[\w.]+)*)$"
+    ),
+)
+
+
+# The cookbook's modes, as the orientation and the strategy label they are.
+SGLANG_MODES = {
+    "balanced": "balanced",
+    "low-latency": "latency",
+    "high-throughput": "throughput",
+}
+SGLANG_MODE_LABELS = {
+    "balanced": "Balanced",
+    "low-latency": "Low Latency",
+    "high-throughput": "High Throughput",
+    "default": "Default",
+}
+
+TASK_CATEGORIES = {
+    "text": "llm",
+    "multimodal": "llm",
+    "embedding": "embedding",
+}
+
+
+# --- fetching ----------------------------------------------------------------
+
+
+class Fetcher:
+    """GET with retries and an optional on-disk cache, so a rerun is cheap."""
+
+    def __init__(self, cache_dir: Optional[Path], hf_token: Optional[str]):
+        self._cache_dir = cache_dir
+        self._hf_token = hf_token
+        self._client = httpx.Client(
+            timeout=30, follow_redirects=True, headers={"User-Agent": "gpustack"}
+        )
+
+    def _cache_path(self, url: str) -> Optional[Path]:
+        if not self._cache_dir:
+            return None
+        digest = hashlib.sha256(url.encode("utf-8")).hexdigest()
+        return self._cache_dir / digest
+
+    def get_bytes(self, url: str) -> Optional[bytes]:
+        """The body at ``url``, or None when it does not exist or cannot be read."""
+        cache = self._cache_path(url)
+        if cache and cache.exists():
+            return cache.read_bytes() or None
+
+        headers = {}
+        if self._hf_token and url.startswith(HF_ENDPOINT):
+            headers["Authorization"] = f"Bearer {self._hf_token}"
+
+        body = b""
+        for attempt in range(4):
+            try:
+                response = self._client.get(url, headers=headers)
+                if response.status_code in (401, 403, 404):
+                    break
+                response.raise_for_status()
+                body = response.content
+                break
+            except httpx.HTTPError as e:
+                if attempt == 3:
+                    logger.warning(f"giving up on {url}: {e}")
+                    return None
+                time.sleep(2**attempt)
+
+        if cache:
+            cache.parent.mkdir(parents=True, exist_ok=True)
+            cache.write_bytes(body)
+        return body or None
+
+    def get_json(self, url: str) -> Optional[Any]:
+        """The JSON at ``url``, or None when it does not exist or cannot be read."""
+        body = self.get_bytes(url)
+        try:
+            return json.loads(body) if body else None
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            return None
+
+    def put_json(self, url: str, payload: Dict[str, Any]) -> Optional[Any]:
+        """The JSON a PUT of ``payload`` to ``url`` answers, as a search API
+        does; cached by URL and payload."""
+        data = json.dumps(payload, sort_keys=True)
+        cache = self._cache_path(f"PUT {url} {data}")
+        if cache and cache.exists():
+            body = cache.read_bytes()
+        else:
+            body = b""
+            for attempt in range(4):
+                try:
+                    response = self._client.put(
+                        url, content=data, headers={"Content-Type": "application/json"}
+                    )
+                    response.raise_for_status()
+                    body = response.content
+                    break
+                except httpx.HTTPError as e:
+                    if attempt == 3:
+                        logger.warning(f"giving up on {url}: {e}")
+                        return None
+                    time.sleep(2**attempt)
+            if cache:
+                cache.parent.mkdir(parents=True, exist_ok=True)
+                cache.write_bytes(body)
+        try:
+            return json.loads(body) if body else None
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            return None
+
+
+@dataclass
+class HubInfo:
+    created_at: Optional[datetime.date] = None
+    fingerprint: Optional[str] = None
+    quantization_key: Optional[str] = None
+    licenses: List[str] = field(default_factory=list)
+    parameters: Optional[int] = None
+
+
+def fetch_hub_info(fetcher: Fetcher, repo_id: str) -> HubInfo:
+    info = HubInfo()
+    meta = fetcher.get_json(f"{HF_ENDPOINT}/api/models/{repo_id}")
+    if isinstance(meta, dict) and meta.get("createdAt"):
+        info.created_at = datetime.date.fromisoformat(meta["createdAt"][:10])
+    if isinstance(meta, dict):
+        license_ = (meta.get("cardData") or {}).get("license")
+        info.licenses = [
+            str(x)
+            for x in (license_ if isinstance(license_, list) else [license_])
+            if x
+        ]
+        info.parameters = (meta.get("safetensors") or {}).get("total")
+    config = fetcher.get_json(f"{HF_ENDPOINT}/{repo_id}/resolve/main/config.json")
+    if isinstance(config, dict):
+        info.fingerprint = model_fingerprint(config)
+        info.quantization_key = quantization_key(config)
+    return info
+
+
+# --- normalization -------------------------------------------------------------
+
+
+def _is_flag(token: str) -> bool:
+    return token.startswith("-") and not re.match(r"^-\d", token)
+
+
+def normalize_params(tokens: Iterable[str]) -> List[str]:
+    """Pair each flag with its value as ``--flag=value``, the form GPUStack
+    stores backend parameters in."""
+    tokens = list(tokens)
+    params: List[str] = []
+    i = 0
+    while i < len(tokens):
+        token = str(tokens[i])
+        if _is_flag(token) and "=" not in token and i + 1 < len(tokens):
+            following = str(tokens[i + 1])
+            if not _is_flag(following):
+                params.append(f"{token}={following}")
+                i += 2
+                continue
+        params.append(token)
+        i += 1
+    return params
+
+
+def flag_name(param: str) -> str:
+    return param.split("=", 1)[0]
+
+
+def strip_platform_params(backend: str, params: List[str]) -> List[str]:
+    owned = PLATFORM_FLAGS.get(backend, {})
+    return [param for param in params if flag_name(param) not in owned]
+
+
+def strip_platform_env(env: Dict[str, Any]) -> Dict[str, str]:
+    return {
+        str(key): str(value)
+        for key, value in (env or {}).items()
+        if key not in PLATFORM_ENV and "$" not in str(value)
+    }
+
+
+def release_image_version(image: Optional[str]) -> Tuple[bool, Optional[str]]:
+    """Whether ``image`` is a release image, and the version its tag names
+    (None for ``latest``)."""
+    if not image:
+        return True, None
+    for pattern in RELEASE_IMAGES:
+        match = pattern.match(image)
+        if match:
+            return True, match.groupdict().get("version")
+    return False, None
+
+
+def references_external_repo(params: Iterable[str]) -> bool:
+    return bool(external_repos(params))
+
+
+def required_gpus(backend: str, params: List[str]) -> int:
+    """GPUs one replica takes, from the parallelism flags a recipe sets."""
+    values: Dict[str, int] = {}
+    for param in params:
+        name, _, value = param.partition("=")
+        if value.isdigit():
+            values[name] = int(value)
+    if backend == "SGLang":
+        tp = values.get("--tp-size") or values.get("--tensor-parallel-size") or 1
+        pp = values.get("--pp-size") or values.get("--pipeline-parallel-size") or 1
+        dp = values.get("--dp-size") or values.get("--data-parallel-size") or 1
+        if "--enable-dp-attention" in params:
+            dp = 1
+        return tp * pp * dp
+    tp = values.get("--tensor-parallel-size") or 1
+    pp = values.get("--pipeline-parallel-size") or 1
+    pcp = values.get("--prefill-context-parallel-size") or 1
+    dp = values.get("--data-parallel-size") or 1
+    return tp * pp * pcp * dp
+
+
+def max_version(*versions: Optional[str]) -> Optional[str]:
+    from packaging.version import InvalidVersion, Version
+
+    parsed = []
+    for version in versions:
+        if not version:
+            continue
+        try:
+            parsed.append((Version(version), version))
+        except InvalidVersion:
+            continue
+    return max(parsed)[1] if parsed else None
+
+
+# --- features -----------------------------------------------------------------
+
+
+def feature_from_upstream(name: str, raw: Dict[str, Any], backend: str, default: bool):
+    modes = []
+    for key, mode in (raw.get("modes") or {}).items():
+        modes.append(
+            {
+                "name": key,
+                "label": mode.get("label") or key,
+                "description": mode.get("description") or "",
+                "args": normalize_params(mode.get("args") or []),
+                "env": strip_platform_env(mode.get("env") or {}),
+            }
+        )
+    args = normalize_params(raw.get("args") or [])
+    every_arg = args + [arg for mode in modes for arg in mode["args"]]
+    return {
+        "name": name,
+        "backend": backend,
+        "description": raw.get("description") or "",
+        "default": default,
+        "args": args,
+        "env": strip_platform_env(raw.get("env") or {}),
+        "modes": modes,
+        "default_mode": raw.get("default_mode")
+        or (modes[0]["name"] if modes else None),
+        "requires_hf_access": references_external_repo(every_arg),
+    }
+
+
+RUST_FRONTEND = "rust_frontend"
+
+
+def rust_frontend_feature(
+    taxonomy: Dict[str, Any], default_frontend: Optional[str]
+) -> Optional[Dict[str, Any]]:
+    """vLLM's frontend choice as a feature: the Rust frontend is an env switch,
+    on where upstream serves the model through it."""
+    env = ((taxonomy.get("frontends") or {}).get("rust") or {}).get("env") or {}
+    if not env:
+        return None
+    return {
+        "name": RUST_FRONTEND,
+        "backend": "vLLM",
+        "description": "Serve through vLLM's experimental Rust frontend, which can "
+        "improve throughput and latency under high concurrency. Turn it off if a "
+        "feature is unsupported.",
+        "default": default_frontend == "rust",
+        "args": [],
+        "env": dict(env),
+        "modes": [],
+        "default_mode": None,
+        "requires_hf_access": False,
+    }
+
+
+def split_features(
+    params: List[str], env: Dict[str, str], features: List[Dict[str, Any]]
+) -> Tuple[List[str], Dict[str, str], List[str], Dict[str, str]]:
+    """Take the features a rendered command carries back out of it.
+
+    Returns:
+        The base parameters and env, the names of the features that were on,
+        and the mode each moded feature was on in.
+    """
+    on: List[str] = []
+    modes_on: Dict[str, str] = {}
+    remove: List[str] = []
+    remove_env: List[str] = []
+    for feature in features:
+        candidates = (
+            [(None, feature["args"], feature["env"])]
+            if feature["args"] or feature["env"]
+            else []
+        )
+        candidates += [
+            (mode["name"], mode["args"], mode["env"]) for mode in feature["modes"]
+        ]
+        for mode_name, args, feature_env in candidates:
+            if not args and not feature_env:
+                continue
+            if all(arg in params for arg in args) and all(
+                env.get(key) == value for key, value in feature_env.items()
+            ):
+                on.append(feature["name"])
+                if mode_name:
+                    modes_on[feature["name"]] = mode_name
+                remove.extend(args)
+                remove_env.extend(feature_env)
+                break
+    base = [param for param in params if param not in remove]
+    base_env = {key: value for key, value in env.items() if key not in remove_env}
+    return base, base_env, on, modes_on
+
+
+# --- hardware -------------------------------------------------------------------
+
+
+def load_hardware(path: Path = HARDWARE_FILE) -> Dict[str, Dict[str, Any]]:
+    with open(path) as f:
+        return yaml.safe_load(f) or {}
+
+
+def load_pd_modes(path: Path = PD_MODES_FILE) -> Dict[str, Dict[str, Any]]:
+    """GPUStack's PD modes: the vendors each runs on and the lowest backend
+    version it needs."""
+    document = yaml.safe_load(path.read_text()) or {}
+    modes = {}
+    for mode in document.get("modes") or []:
+        vendor = (mode.get("gpu_filters") or {}).get("vendor")
+        modes[mode["name"]] = {
+            "vendors": [vendor] if isinstance(vendor, str) else list(vendor or []),
+            "version": str(mode.get("backend_versions") or "").lstrip(">=") or None,
+        }
+    return modes
+
+
+def hardware_entry(
+    hardware: Dict[str, Dict[str, Any]],
+    hardware_id: str,
+    gpu_count: int,
+    worker_count: int = 1,
+) -> Optional[Dict[str, Any]]:
+    """The hardware a variant was written for. ``gpu_count`` is the cards it
+    takes on each of its ``worker_count`` workers."""
+    mapped = hardware.get(hardware_id)
+    if not mapped:
+        return None
+    entry = {
+        "id": hardware_id,
+        "label": mapped["label"],
+        "vendor": mapped["vendor"],
+        "gpu_count": gpu_count,
+    }
+    if worker_count > 1:
+        entry["worker_count"] = worker_count
+    if mapped.get("vendor_variant"):
+        entry["vendor_variant"] = str(mapped["vendor_variant"])
+    if mapped.get("gpu_names"):
+        entry["gpu_names"] = list(mapped["gpu_names"])
+    if mapped.get("memory_gb"):
+        entry["memory_gb"] = int(mapped["memory_gb"])
+    return entry
+
+
+def note_hardware(
+    when: Dict[str, Any], taxonomy: Dict[str, Any], mapped: Iterable[str]
+) -> Optional[List[str]]:
+    """The mapped hardware ids a note's ``when.hardware`` selects ([] = all), or
+    None when it selects none of them."""
+    selectors = [str(s).lower() for s in (when or {}).get("hardware") or []]
+    if not selectors:
+        return []
+    profiles = taxonomy.get("hardware_profiles") or {}
+    selected = []
+    for hardware_id in mapped:
+        profile = profiles.get(hardware_id) or {}
+        names = {
+            hardware_id,
+            str(profile.get("brand", "")).lower(),
+            str(profile.get("generation", "")).lower(),
+            f"arch:{str(profile.get('compute_arch', '')).lower()}",
+        }
+        if names & set(selectors):
+            selected.append(hardware_id)
+    return selected or None
+
+
+# --- the document ------------------------------------------------------------------
+
+
+@dataclass
+class Report:
+    added: List[str] = field(default_factory=list)
+    updated: List[str] = field(default_factory=list)
+    kept: List[str] = field(default_factory=list)
+    skipped: Dict[str, str] = field(default_factory=dict)
+
+    def skip(self, key: str, reason: str) -> None:
+        self.skipped[key] = reason
+
+
+@dataclass
+class RecipeDraft:
+    """One model's recipe while it is assembled from the upstreams."""
+
+    name: str
+    title: str
+    provider: str = ""
+    description: str = ""
+    categories: List[str] = field(default_factory=list)
+    upstream: List[Dict[str, str]] = field(default_factory=list)
+    repo_ids: List[str] = field(default_factory=list)
+    features: List[Dict[str, Any]] = field(default_factory=list)
+    notes: List[Dict[str, Any]] = field(default_factory=list)
+    variants: List[Dict[str, Any]] = field(default_factory=list)
+    # Strategy id -> its description, kept once rather than on every variant.
+    strategies: Dict[str, str] = field(default_factory=dict)
+    # What the catalog card shows: parameter counts, context length, tasks.
+    card: Dict[str, Any] = field(default_factory=dict)
+
+    def add_repo(self, repo_id: str) -> None:
+        if repo_id.lower() not in {r.lower() for r in self.repo_ids}:
+            self.repo_ids.append(repo_id)
+
+
+def recipe_key(name: str) -> str:
+    return name.lower()
+
+
+# --- vLLM recipes ---------------------------------------------------------------------
+
+
+class VLLMImporter:
+    def __init__(
+        self,
+        fetcher: Fetcher,
+        hardware: Dict[str, Dict[str, Any]],
+        report: Report,
+        api: str = VLLM_API,
+    ):
+        self._fetcher = fetcher
+        self._hardware = hardware
+        self._report = report
+        self._api = api.rstrip("/")
+        self._pd_modes = load_pd_modes()
+        self.refs: Dict[str, str] = {}
+        # An alternative strategy's rendering carries no spec of its own.
+        self._strategies: Dict[str, Any] = self._get("/strategies.json") or {}
+
+    def _get(self, path: str) -> Optional[Any]:
+        return self._fetcher.get_json(f"{self._api}{path}")
+
+    def recipes(self) -> List[Dict[str, Any]]:
+        """Every top-level recipe document. A checkpoint a recipe promotes to its
+        own page is one of that recipe's variants, not a recipe of its own."""
+        index = self._get("/models.json") or []
+        with ThreadPoolExecutor(8) as pool:
+            documents = list(pool.map(lambda e: self._get(e["json"]), index))
+        documents = [d for d in documents if isinstance(d, dict)]
+        promoted = {
+            variant["model_id"].lower()
+            for document in documents
+            for variant in (document.get("variants") or {}).values()
+            if variant.get("json") and variant.get("model_id")
+        }
+        return [d for d in documents if d["hf_id"].lower() not in promoted]
+
+    def taxonomy(self) -> Dict[str, Any]:
+        return self._get("/taxonomy.json") or {}
+
+    def _declared_hardware(self, recipe: Dict[str, Any]) -> Dict[str, str]:
+        declared = (recipe.get("meta") or {}).get("hardware") or {}
+        statuses = {"verified": VERIFIED, "supported": SUPPORTED}
+        return {
+            hardware_id: statuses[status]
+            for hardware_id, status in declared.items()
+            if status in statuses and hardware_id in self._hardware
+        }
+
+    def skip_reason(self, recipe: Dict[str, Any]) -> Optional[str]:
+        meta, model = recipe.get("meta") or {}, recipe.get("model") or {}
+        if "omni" in (meta.get("tasks") or []):
+            return "omni model"
+        if model.get("nightly_required"):
+            return "needs a nightly build"
+        if not self._declared_hardware(recipe):
+            return "no verified or supported hardware GPUStack runs on"
+        return None
+
+    def build(self, recipe: Dict[str, Any], taxonomy: Dict[str, Any]) -> RecipeDraft:
+        hf_id = recipe["hf_id"]
+        meta, model = recipe.get("meta") or {}, recipe.get("model") or {}
+        source = recipe.get("source") or {}
+        if source.get("sha"):
+            self.refs[str(source.get("source") or "vllm")] = source["sha"]
+
+        draft = RecipeDraft(
+            name=hf_id,
+            title=meta.get("title") or hf_id,
+            provider=meta.get("provider") or "",
+            description=meta.get("description") or "",
+            categories=sorted(
+                {
+                    TASK_CATEGORIES[t]
+                    for t in meta.get("tasks") or []
+                    if t in TASK_CATEGORIES
+                }
+            ),
+            upstream=[{"source": SOURCE_VLLM, "url": f"{self._api}/{hf_id}"}],
+            card={
+                "parameter_count": model.get("parameter_count"),
+                "active_parameters": model.get("active_parameters"),
+                "context_length": model.get("context_length"),
+                "tasks": list(meta.get("tasks") or []),
+            },
+        )
+        draft.add_repo(hf_id)
+
+        opt_in = set(recipe.get("opt_in_features") or [])
+        draft.features = [
+            feature_from_upstream(name, raw, "vLLM", name not in opt_in)
+            for name, raw in (recipe.get("features") or {}).items()
+        ]
+        frontend = rust_frontend_feature(taxonomy, model.get("default_frontend"))
+        if frontend:
+            draft.features.append(frontend)
+
+        declared = self._declared_hardware(recipe)
+        for variant_key, variant in (recipe.get("variants") or {}).items():
+            self._build_variant(
+                draft, recipe, variant_key, variant, declared, model, source
+            )
+
+        for note in (recipe.get("notes") or []) + (recipe.get("troubleshooting") or []):
+            selected = note_hardware(note.get("when") or {}, taxonomy, declared)
+            if selected is None:
+                continue
+            draft.notes.append(
+                {
+                    "title": note.get("title") or "",
+                    "body": note.get("body") or "",
+                    "hardware": selected,
+                    "backend": "vLLM",
+                }
+            )
+        return draft
+
+    def _build_variant(  # noqa: C901
+        self, draft, recipe, variant_key, variant, declared, model, source
+    ) -> None:
+        hf_id = recipe["hf_id"]
+        repo_id = variant.get("model_id") or hf_id
+        if "*" in repo_id:
+            self._report.skip(f"{hf_id}:{variant_key}", "variant names no repository")
+            return
+        document = recipe if not variant.get("json") else self._get(variant["json"])
+        by_hardware = ((document or {}).get("recommended_command") or {}).get(
+            "by_hardware"
+        ) or {}
+        for hardware_id, verification in declared.items():
+            path = by_hardware.get(hardware_id)
+            if not path:
+                continue
+            rendered = self._get(path)
+            if not isinstance(rendered, dict):
+                continue
+            renderings = [rendered] + [
+                self._get(p) for p in (rendered.get("alternatives") or {}).values()
+            ]
+            renderings = [r for r in renderings if isinstance(r, dict)]
+            spans_nodes = self._needs_nodes(rendered, renderings, variant, hardware_id)
+            seen = set()
+            for rendering in renderings:
+                strategy = rendering.get("strategy")
+                if strategy in seen:
+                    continue
+                seen.add(strategy)
+                if rendering.get("deploy_type") == MULTI_NODE and not spans_nodes:
+                    self._report.skip(
+                        f"{hf_id}:{variant_key}:{hardware_id}:{strategy}",
+                        "multi-node strategy for a model that fits one node",
+                    )
+                    continue
+                built = self._variant_from_rendering(
+                    draft, rendering, variant_key, variant, repo_id, model, source
+                )
+                if built is None:
+                    continue
+                built["verification"] = verification
+                draft.variants.append(built)
+                draft.add_repo(repo_id)
+
+    def _needs_nodes(
+        self,
+        recommended: Dict[str, Any],
+        renderings: List[Dict[str, Any]],
+        variant: Dict[str, Any],
+        hardware_id: str,
+    ) -> bool:
+        """Whether a checkpoint is one to spread over nodes of a card. Upstream
+        offers its multi-node strategies for every model, the smallest ones
+        too; they are kept where upstream recommends one, or where the
+        checkpoint needs more memory than the largest single-node launch has."""
+        if recommended.get("deploy_type") == MULTI_NODE:
+            return True
+        memory = (self._hardware.get(hardware_id) or {}).get("memory_gb")
+        needed = variant.get("vram_minimum_gb")
+        if not memory or not needed:
+            return False
+        node_gpus = max(
+            (
+                required_gpus("vLLM", normalize_params((r.get("argv") or [])[3:]))
+                for r in renderings
+                if r.get("deploy_type") == SINGLE_NODE
+            ),
+            default=0,
+        )
+        return needed > node_gpus * memory
+
+    def _pd_roles(
+        self, key: str, rendering: Dict[str, Any]
+    ) -> Optional[List[Tuple[str, Dict[str, Any], List[str], Dict[str, str]]]]:
+        """Each role's launch, without what the PD mode sets up itself."""
+        roles = []
+        for name in ("prefill", "decode"):
+            side = rendering.get(name) or {}
+            argv = list(side.get("argv") or [])
+            # `vllm serve <model>`: the model is the deployment's own source.
+            if argv[:2] == ["vllm", "serve"]:
+                argv = argv[3:]
+            params = [
+                p
+                for p in strip_platform_params("vLLM", normalize_params(argv))
+                if flag_name(p) not in PD_FLAGS
+            ]
+            env = {
+                k: v
+                for k, v in strip_platform_env(side.get("env") or {}).items()
+                if k not in PD_ENV
+            }
+            if not side.get("poolGpus"):
+                self._report.skip(key, f"PD {name} role takes no cards")
+                return None
+            if required_gpus("vLLM", params) != int(side["poolGpus"]):
+                self._report.skip(
+                    key, f"PD {name} parallelism disagrees with its cards"
+                )
+                return None
+            roles.append((name, side, params, env))
+        return roles
+
+    def _pd_layout(
+        self,
+        key: str,
+        roles: List[Tuple[str, Dict[str, Any], List[str], Dict[str, str]]],
+    ) -> Optional[Tuple[int, int, List[Tuple[int, int]]]]:
+        """The cards per worker and the workers the group takes, and each
+        role's cards per worker and workers. Upstream's ``nodes: 0`` puts both
+        roles on one node, splitting its cards."""
+        shapes = [
+            (int(side.get("nodes") or 0), int(side["poolGpus"]))
+            for _, side, _, _ in roles
+        ]
+        if all(nodes == 0 for nodes, _ in shapes):
+            return sum(pool for _, pool in shapes), 1, [(pool, 1) for _, pool in shapes]
+        per_node = {
+            pool // nodes for nodes, pool in shapes if nodes and not pool % nodes
+        }
+        if len(per_node) != 1 or any(
+            not nodes or pool % nodes for nodes, pool in shapes
+        ):
+            self._report.skip(key, "PD roles laid out on unlike nodes")
+            return None
+        (cards,) = per_node
+        return cards, sum(nodes for nodes, _ in shapes), [(cards, n) for n, _ in shapes]
+
+    def _pd_variant(  # noqa: C901
+        self, draft, rendering, variant_key, variant, repo_id, model, source
+    ) -> Optional[Dict[str, Any]]:
+        """A prefill/decode configuration, as the GPUStack PD mode deploying
+        the same connector and router, with the parameters both roles run on
+        the variant and each role's own beside them."""
+        hf_id = draft.name
+        hardware_id = rendering.get("hardware")
+        key = f"{hf_id}:{variant_key}:{hardware_id}:{PD_CLUSTER}"
+        connector, router = rendering.get("pd_connector"), rendering.get("pd_router")
+        mode = PD_MODES.get((connector, router))
+        vendor = (self._hardware.get(hardware_id) or {}).get("vendor")
+        if not mode or vendor not in self._pd_modes.get(mode, {}).get("vendors", []):
+            self._report.skip(
+                key,
+                f"no GPUStack PD mode for {connector} with the {router} router on {vendor}",
+            )
+            return None
+        release, image_version = release_image_version(rendering.get("docker_image"))
+        if not release:
+            self._report.skip(key, f"non-release image {rendering.get('docker_image')}")
+            return None
+        roles = self._pd_roles(key, rendering)
+        layout = roles and self._pd_layout(key, roles)
+        if not layout:
+            return None
+        cards, workers, members = layout
+
+        (_, _, prefill_params, prefill_env), (_, _, decode_params, decode_env) = roles
+        common = [p for p in prefill_params if p in decode_params]
+        common_env = {k: v for k, v in prefill_env.items() if decode_env.get(k) == v}
+        features = [f for f in draft.features if f["backend"] == "vLLM"]
+        base, base_env, on, modes_on = split_features(common, common_env, features)
+        role_entries = []
+        for (name, _, params, env), (gpus, spans) in zip(roles, members):
+            own = [p for p in params if p not in common]
+            if any("$" in p for p in base + own):
+                self._report.skip(key, "parameter left to the operator")
+                return None
+            entry = {
+                "name": name,
+                "gpu_count": gpus,
+                "backend_parameters": own,
+                "env": {k: v for k, v in env.items() if k not in common_env},
+            }
+            if spans > 1:
+                entry["worker_count"] = spans
+            role_entries.append(entry)
+
+        hardware = hardware_entry(self._hardware, hardware_id, cards, workers)
+        if hardware is None:
+            return None
+        version = max_version(
+            model.get("min_vllm_version"),
+            image_version,
+            self._pd_modes[mode]["version"],
+        )
+        spec = rendering.get("strategy_spec") or self._strategies.get(PD_CLUSTER) or {}
+        if spec.get("description"):
+            draft.strategies[PD_CLUSTER] = spec["description"].strip()
+        return {
+            "name": f"vllm:{variant_key}:{hardware_id}:{PD_CLUSTER}",
+            "backend": "vLLM",
+            "backend_version": f">={version}" if version else None,
+            "repo_id": repo_id,
+            "quantization": variant.get("precision"),
+            "label": variant.get("label") or variant_key,
+            "description": variant.get("description") or "",
+            "vram_gb": variant.get("vram_minimum_gb"),
+            "mode": spec.get("orientation"),
+            "strategy": PD_CLUSTER,
+            "strategy_label": spec.get("display_name") or PD_CLUSTER,
+            "hardware": hardware,
+            "backend_parameters": base,
+            "env": base_env,
+            "disaggregation": {"mode": mode, "roles": role_entries},
+            "features": [f["name"] for f in features],
+            "default_features": on,
+            "default_modes": modes_on,
+            "requires_hf_access": references_external_repo(
+                base + [p for r in role_entries for p in r["backend_parameters"]]
+            ),
+            "origin": {
+                "source": SOURCE_VLLM,
+                "url": f"{self._api}/{hf_id}",
+                "ref": source.get("sha"),
+                "hardware": hardware_id,
+                "strategy": PD_CLUSTER,
+                "variant": variant_key,
+            },
+        }
+
+    def _variant_from_rendering(  # noqa: C901
+        self, draft, rendering, variant_key, variant, repo_id, model, source
+    ) -> Optional[Dict[str, Any]]:
+        hf_id = draft.name
+        hardware_id = rendering.get("hardware")
+        strategy = rendering.get("strategy")
+        key = f"{hf_id}:{variant_key}:{hardware_id}:{strategy}"
+        deploy_type = rendering.get("deploy_type")
+        if deploy_type == PD_CLUSTER:
+            return self._pd_variant(
+                draft, rendering, variant_key, variant, repo_id, model, source
+            )
+        if deploy_type not in (SINGLE_NODE, MULTI_NODE):
+            self._report.skip(key, f"{deploy_type} strategy")
+            return None
+        # A multi-node launch is the head node's command: GPUStack starts the
+        # other workers itself, from the same parameters.
+        workers = int(rendering.get("node_count") or 1)
+        if deploy_type == MULTI_NODE and workers < 2:
+            self._report.skip(key, "multi-node strategy on one node")
+            return None
+
+        release, image_version = release_image_version(rendering.get("docker_image"))
+        if not release:
+            self._report.skip(key, f"non-release image {rendering.get('docker_image')}")
+            return None
+
+        argv = list(rendering.get("argv") or rendering.get("head_argv") or [])
+        # `vllm serve <model>`: the model is the deployment's own source.
+        if argv[:2] == ["vllm", "serve"]:
+            argv = argv[3:]
+        params = strip_platform_params("vLLM", normalize_params(argv))
+        env = strip_platform_env(rendering.get("env") or {})
+
+        features = [f for f in draft.features if f["backend"] == "vLLM"]
+        base, base_env, on, modes_on = split_features(params, env, features)
+        # A value upstream leaves to the operator (`$HEAD_IP`) in a flag
+        # GPUStack does not set itself.
+        if any("$" in p for p in base):
+            self._report.skip(key, "parameter left to the operator")
+            return None
+
+        gpus = required_gpus("vLLM", params)
+        if gpus % workers:
+            self._report.skip(key, f"{gpus} GPUs do not split over {workers} nodes")
+            return None
+        hardware = hardware_entry(self._hardware, hardware_id, gpus // workers, workers)
+        if hardware is None:
+            return None
+
+        # An Ascend image carries vllm-ascend's version, which is what GPUStack's
+        # vLLM versions on Ascend are numbered by; the core release the recipe
+        # needs is a different line there.
+        if hardware["vendor"] == "ascend":
+            version = image_version
+        else:
+            version = max_version(model.get("min_vllm_version"), image_version)
+
+        spec = rendering.get("strategy_spec") or self._strategies.get(strategy) or {}
+        if spec.get("description"):
+            draft.strategies[strategy] = spec["description"].strip()
+        return {
+            "name": f"vllm:{variant_key}:{hardware_id}:{strategy}",
+            "backend": "vLLM",
+            "backend_version": f">={version}" if version else None,
+            "repo_id": repo_id,
+            "quantization": variant.get("precision"),
+            "label": variant.get("label") or variant_key,
+            "description": variant.get("description") or "",
+            "vram_gb": variant.get("vram_minimum_gb"),
+            "mode": spec.get("orientation"),
+            "strategy": strategy,
+            "strategy_label": spec.get("display_name") or strategy,
+            "hardware": hardware,
+            "backend_parameters": base,
+            "env": base_env,
+            "features": [f["name"] for f in features],
+            "default_features": on,
+            "default_modes": modes_on,
+            "requires_hf_access": references_external_repo(base),
+            "origin": {
+                "source": SOURCE_VLLM,
+                "url": f"{self._api}/{hf_id}",
+                "ref": source.get("sha"),
+                "hardware": hardware_id,
+                "strategy": strategy,
+                "variant": variant_key,
+            },
+        }
+
+
+# --- SGLang cookbook ----------------------------------------------------------------------
+
+# Where the cookbook lives in an sglang checkout: the launch commands its pages
+# render, exported per checkpoint for `sglang serve`, and the pages and configs
+# they come from.
+SGLANG_COMMANDS = Path("python") / "sglang" / "cli" / "_commands"
+SGLANG_PAGES = Path("docs")
+SGLANG_CONFIGS = Path("docs") / "src" / "snippets" / "configs"
+SGLANG_DOCS_URL = "https://docs.sglang.io/"
+# The image a page's docker command falls back on when its config names none.
+SGLANG_DEFAULT_IMAGE = "lmsysorg/sglang:dev"
+
+# The cookbook's hardware ids where they differ from hack/recipes/hardware.yaml's.
+SGLANG_HARDWARE = {
+    "dgx-spark": "dgx_spark_gb10",
+    "rtxpro6000": "rtx_pro_6000",
+    "rtx5090": "rtx_5090",
+}
+
+# A checkpoint's quantization, as its repository name ends: what tells a
+# quantized checkpoint from the model it quantizes.
+_QUANTIZED_SUFFIX = re.compile(
+    r"-(?:quark-)?(?:nv|mx)?(?:fp8|fp4|int4|int8|bf16|fp16|awq|gptq|w4a16|w8a8)"
+    r"(?:-.*)?$",
+    re.IGNORECASE,
+)
+
+
+def model_stem(repo_id: str) -> str:
+    """A repository's model name without its quantization suffix, lower-cased:
+    ``nvidia/DeepSeek-V4-Flash-NVFP4`` as ``deepseek-v4-flash``."""
+    return _QUANTIZED_SUFFIX.sub("", repo_id.split("/")[-1]).lower()
+
+
+def js_string_map(source: str, name: str) -> Dict[str, str]:
+    """The string entries of the object literal a config assigns to ``name``,
+    read as text: a cookbook config is a module, and what it computes is not
+    needed here. Entries whose value is not a string literal are left out."""
+    match = re.search(r"\b" + re.escape(name) + r"\s*:\s*\{", source)
+    if not match:
+        return {}
+    start = match.end()
+    depth, i, quote = 1, start, None
+    while i < len(source) and depth:
+        char = source[i]
+        if quote:
+            if char == "\\":
+                i += 1
+            elif char == quote:
+                quote = None
+        elif source.startswith("//", i):
+            i = source.find("\n", i)
+            if i < 0:
+                break
+        elif source.startswith("/*", i):
+            i = source.find("*/", i) + 1
+        elif char in "\"'`":
+            quote = char
+        elif char == "{":
+            depth += 1
+        elif char == "}":
+            depth -= 1
+        i += 1
+    body = source[start : i - 1]
+    entries = re.finditer(
+        r"""(?:^|[,{\s])(?:"([^"]+)"|'([^']+)'|([A-Za-z_$][\w$]*))\s*:\s*"""
+        r"""(?:"((?:[^"\\]|\\.)*)"|'((?:[^'\\]|\\.)*)')\s*(?=,|$|//|/\*)""",
+        body,
+        re.MULTILINE,
+    )
+    return {
+        (m.group(1) or m.group(2) or m.group(3)): (
+            m.group(4) if m.group(4) is not None else m.group(5)
+        )
+        for m in entries
+    }
+
+
+def sglang_image(images: Dict[str, str], selection: Dict[str, str]) -> str:
+    """The image a cookbook page's docker command runs a selection on, looked up
+    as the page does."""
+    hw, variant = selection.get("hw"), selection.get("variant")
+    quant, strategy = selection.get("quant"), selection.get("strategy")
+    for key in (
+        f"{hw}|{variant}|{quant}",
+        f"{variant}|{quant}",
+        f"{hw}|{quant}|{strategy}",
+        f"{hw}|{quant}",
+        str(hw),
+    ):
+        if key in images:
+            return images[key]
+    return SGLANG_DEFAULT_IMAGE
+
+
+def split_command(command: str) -> Tuple[Dict[str, str], List[str]]:
+    """A rendered ``sglang serve`` command as its env and its arguments."""
+    text = re.sub(r"^#.*$", "", command, flags=re.MULTILINE).replace("\\\n", " ")
+    prefix, _, rest = text.partition("sglang serve")
+    env = dict(token.split("=", 1) for token in shlex.split(prefix) if "=" in token)
+    return env, shlex.split(rest)
+
+
+@dataclass
+class SGLangGroup:
+    """A model's checkpoints in the cookbook: the commands of each repository,
+    the model's own first."""
+
+    name: str
+    commands: Dict[str, List[Dict[str, Any]]]
+
+
+class SGLangImporter:
+    """The SGLang cookbook, read from an sglang checkout.
+
+    The commands its pages render are exported per checkpoint for `sglang
+    serve`, already narrowed to single-node launches on hardware a device name
+    identifies. The image a command runs on is not exported; it is read from the
+    page's config, and stands for the SGLang version the command needs.
+    """
+
+    def __init__(
+        self,
+        checkout: Path,
+        hardware: Dict[str, Dict[str, Any]],
+        report: Report,
+        latest_release: Optional[str] = None,
+    ):
+        self._checkout = checkout
+        self._hardware = hardware
+        self._report = report
+        # What ``latest`` stands for: the release current when the cookbook
+        # was read.
+        self._latest = latest_release
+        self.ref = self._git_head()
+        self._images: Dict[str, Dict[str, str]] = {}
+
+    def _git_head(self) -> Optional[str]:
+        try:
+            return subprocess.run(
+                ["git", "-C", str(self._checkout), "rev-parse", "HEAD"],
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout.strip()
+        except (OSError, subprocess.CalledProcessError):
+            return None
+
+    def groups(self) -> List[SGLangGroup]:
+        """Each model's checkpoints, a quantized one with the model it
+        quantizes."""
+        by_stem: Dict[str, Dict[str, List[Dict[str, Any]]]] = {}
+        for path in sorted((self._checkout / SGLANG_COMMANDS).glob("*.json")):
+            repo_id = path.stem.replace("--", "/", 1)
+            entries = json.loads(path.read_text())
+            if isinstance(entries, list) and entries:
+                by_stem.setdefault(model_stem(repo_id), {})[repo_id] = entries
+        groups = []
+        for stem, commands in sorted(by_stem.items()):
+            repos = sorted(
+                commands,
+                key=lambda r: (r.split("/")[-1].lower() != stem, len(r), r),
+            )
+            groups.append(
+                SGLangGroup(name=repos[0], commands={r: commands[r] for r in repos})
+            )
+        return groups
+
+    def _page_images(self, url: str) -> Dict[str, str]:
+        """The images the config behind the cookbook page at ``url`` names."""
+        page = url.split("#")[0][len(SGLANG_DOCS_URL) :]
+        if page not in self._images:
+            images: Dict[str, str] = {}
+            mdx = self._checkout / SGLANG_PAGES / f"{page}.mdx"
+            if mdx.exists():
+                imported = re.search(
+                    r'import\s*\{\s*config\s*\}\s*from\s*"/src/snippets/configs/'
+                    r'([^"]+)"',
+                    mdx.read_text(),
+                )
+                config = (
+                    self._checkout / SGLANG_CONFIGS / imported.group(1)
+                    if imported
+                    else None
+                )
+                if config and config.exists():
+                    images = js_string_map(config.read_text(), "dockerImages")
+            self._images[page] = images
+        return self._images[page]
+
+    def build(self, group: SGLangGroup, draft: RecipeDraft) -> None:
+        if "llm" not in draft.categories:
+            draft.categories.append("llm")
+        pages = sorted(
+            {e["url"].split("#")[0] for es in group.commands.values() for e in es}
+        )
+        known = {u["url"] for u in draft.upstream}
+        draft.upstream.extend(
+            {"source": SOURCE_SGLANG, "url": page}
+            for page in pages
+            if page not in known
+        )
+
+        launches = []
+        for repo_id, entries in group.commands.items():
+            for entry in entries:
+                launch = self._launch(repo_id, entry)
+                if launch:
+                    launches.append(launch)
+        # A feature another of the model's checkpoints declared is shared when
+        # it is the same flag; one that differs stays in these commands.
+        declared = {(f["name"], f["backend"]): f for f in draft.features}
+        features = []
+        for feature in self._features([params for _, params, _ in launches]):
+            existing = declared.get((feature["name"], feature["backend"]))
+            if existing is None:
+                draft.features.append(feature)
+                features.append(feature)
+            elif existing["args"] == feature["args"]:
+                features.append(existing)
+
+        taken = {v["name"] for v in draft.variants}
+        for entry, params, version in launches:
+            variant = self._variant(entry, params, version, features)
+            base, n = variant["name"], 2
+            while variant["name"] in taken:
+                variant["name"], n = f"{base}-{n}", n + 1
+            taken.add(variant["name"])
+            draft.variants.append(variant)
+            draft.add_repo(variant["repo_id"])
+
+    def _launch(
+        self, repo_id: str, entry: Dict[str, Any]
+    ) -> Optional[Tuple[Dict[str, Any], List[str], Optional[str]]]:
+        """An exported command as the entry, its parameters and the SGLang
+        version it needs; None when GPUStack cannot run it as is."""
+        key = f"{repo_id}:{entry.get('hw')}:{entry.get('mode') or 'default'}"
+        if SGLANG_HARDWARE.get(entry["hw"], entry["hw"]) not in self._hardware:
+            self._report.skip(key, "hardware not mapped")
+            return None
+        selection = dict(urllib.parse.parse_qsl(entry["url"].partition("#")[2]))
+        image = sglang_image(self._page_images(entry["url"]), selection)
+        release, version = release_image_version(image)
+        if not release:
+            self._report.skip(key, f"non-release image {image}")
+            return None
+        env, arguments = split_command(entry["command"])
+        params = strip_platform_params("SGLang", normalize_params(arguments))
+        entry = {
+            **entry,
+            "repo_id": repo_id,
+            "selection": selection,
+            "env": strip_platform_env({**env, **(entry.get("env") or {})}),
+        }
+        return entry, params, version or self._latest
+
+    @staticmethod
+    def _features(launches: List[List[str]]) -> List[Dict[str, Any]]:
+        """The parsers the commands enable, as features: the one value a flag
+        takes in every command that sets it."""
+        features = []
+        for name, flag, description in (
+            (
+                "tool_calling",
+                "--tool-call-parser",
+                "Parse tool calls out of responses with the {} parser.",
+            ),
+            (
+                "reasoning",
+                "--reasoning-parser",
+                "Return the reasoning in its own field, parsed by the {} parser.",
+            ),
+        ):
+            values = {
+                p.split("=", 1)[1]
+                for params in launches
+                for p in params
+                if flag_name(p) == flag and "=" in p
+            }
+            if len(values) != 1:
+                continue
+            (value,) = values
+            features.append(
+                {
+                    "name": name,
+                    "backend": "SGLang",
+                    "description": description.format(value),
+                    "default": True,
+                    "args": [f"{flag}={value}"],
+                    "env": {},
+                    "modes": [],
+                    "default_mode": None,
+                    "requires_hf_access": False,
+                }
+            )
+        return features
+
+    def _variant(
+        self,
+        entry: Dict[str, Any],
+        params: List[str],
+        version: Optional[str],
+        features: List[Dict[str, Any]],
+    ) -> Dict[str, Any]:
+        params, env, on, _ = split_features(params, entry["env"], features)
+        hardware_id = SGLANG_HARDWARE.get(entry["hw"], entry["hw"])
+        hardware = hardware_entry(self._hardware, hardware_id, int(entry["gpus"]))
+        selection = entry["selection"]
+        mode = entry.get("mode") or "default"
+        checkpoint = entry["repo_id"].split("/")[-1].lower()
+        return {
+            "name": f"sglang:{checkpoint}:{hardware_id}:{mode}",
+            "backend": "SGLang",
+            "backend_version": f">={version}" if version else None,
+            "repo_id": entry["repo_id"],
+            "quantization": selection.get("quant"),
+            # The cookbook names its checkpoints by ids of its own; the
+            # repository's name is what tells them apart.
+            "label": entry["repo_id"].split("/")[-1],
+            "description": "",
+            "mode": SGLANG_MODES.get(mode),
+            "strategy": mode,
+            "strategy_label": SGLANG_MODE_LABELS.get(mode, mode),
+            "hardware": hardware,
+            "backend_parameters": params,
+            "env": env,
+            "features": [f["name"] for f in features],
+            "default_features": on,
+            "default_modes": {},
+            "requires_hf_access": references_external_repo(params),
+            "verification": (
+                VERIFIED if entry.get("verified") == "verified" else PROVIDED
+            ),
+            "origin": {
+                "source": SOURCE_SGLANG,
+                "url": entry["url"],
+                "ref": self.ref,
+                "hardware": entry["hw"],
+                "strategy": entry.get("mode"),
+                "variant": selection.get("variant"),
+            },
+        }
+
+
+# --- assembling -------------------------------------------------------------------------
+
+
+def load_existing(path: Path) -> Dict[str, Dict[str, Any]]:
+    if not path.exists():
+        return {}
+    with open(path) as f:
+        document = yaml.safe_load(f) or {}
+    return {recipe_key(r["name"]): r for r in document.get("recipes") or []}
+
+
+# --- ModelScope ---------------------------------------------------------------------------
+
+
+class ModelScopeIds:
+    """Where each Hugging Face repository a recipe names is on ModelScope, for
+    a cluster that reaches ModelScope only.
+
+    A model keeps its name there, but often not its organization's
+    (``zai-org/GLM-5.3`` is ``ZhipuAI/GLM-5.3``), and others put up copies and
+    quantizations under the same name. The same id is taken where it exists.
+    Otherwise a repository of exactly that name is taken from the organization
+    the Hugging Face one publishes under on ModelScope: one
+    ``hack/recipes/modelscope.yaml`` aliases, else the one holding the most
+    downloads of the organization's models, when it holds two of them or more.
+    What the file maps by hand, or an agent maps for it, is taken once
+    ModelScope is seen to have it, a null meaning ModelScope has no copy. The
+    rest is left unresolved.
+    """
+
+    def __init__(self, fetcher: Fetcher, path: Path = MODELSCOPE_FILE):
+        document = (yaml.safe_load(path.read_text()) if path.exists() else {}) or {}
+        self._fetcher = fetcher
+        self._models = {
+            str(k).lower(): v for k, v in (document.get("models") or {}).items()
+        }
+        self._organizations = {
+            str(k).lower(): {str(o).lower() for o in ([v] if isinstance(v, str) else v)}
+            for k, v in (document.get("organizations") or {}).items()
+        }
+        # Repositories with no ModelScope copy found, for a person or an agent
+        # to look into and map by hand.
+        self.unresolved: List[str] = []
+
+    def _existing(self, repo_id: str) -> Optional[str]:
+        """``repo_id`` as ModelScope spells it, when it has the repository."""
+        found = self._fetcher.get_json(f"{MODELSCOPE_ENDPOINT}/api/v1/models/{repo_id}")
+        data = found.get("Data") if isinstance(found, dict) else None
+        if found and found.get("Code") == 200 and isinstance(data, dict):
+            return f"{data.get('Path')}/{data.get('Name')}"
+        return None
+
+    def _named(self, name: str) -> List[Tuple[str, int]]:
+        """The repositories called ``name``, with their download counts."""
+        found = self._fetcher.put_json(
+            f"{MODELSCOPE_ENDPOINT}/api/v1/dolphin/models",
+            {
+                "PageSize": 50,
+                "PageNumber": 1,
+                "SortBy": "Default",
+                "Target": "",
+                "SingleCriterion": [],
+                "Name": name,
+            },
+        )
+        models = (((found or {}).get("Data") or {}).get("Model") or {}).get(
+            "Models"
+        ) or []
+        return [
+            (f"{m['Path']}/{m['Name']}", int(m.get("Downloads") or 0))
+            for m in models
+            if str(m.get("Name", "")).lower() == name.lower() and m.get("Path")
+        ]
+
+    def _lookup(self, repo_id: str) -> Tuple[bool, Optional[str], List]:
+        """Whether ``repo_id`` is settled, its id if so, and otherwise the
+        repositories of its name."""
+        if repo_id.lower() in self._models:
+            mapped = self._models[repo_id.lower()]
+            existing = self._existing(mapped) if mapped else None
+            if mapped and existing is None:
+                logger.warning(f"{repo_id}: ModelScope has no {mapped}")
+                self.unresolved.append(repo_id)
+            return True, existing, []
+        existing = self._existing(repo_id)
+        if existing:
+            return True, existing, []
+        return False, None, self._named(repo_id.partition("/")[2])
+
+    def resolve_all(self, repos: List[str]) -> Dict[str, Optional[str]]:
+        with ThreadPoolExecutor(8) as pool:
+            looked_up = dict(zip(repos, pool.map(self._lookup, repos)))
+        ids = {
+            repo: found for repo, (settled, found, _) in looked_up.items() if settled
+        }
+        named = {repo: n for repo, (settled, _, n) in looked_up.items() if not settled}
+
+        # Downloads each ModelScope organization holds of a Hugging Face
+        # organization's models, and how many of them it holds.
+        held: Dict[str, Dict[str, List[int]]] = {}
+        for repo, candidates in named.items():
+            organization = repo.split("/")[0].lower()
+            for candidate, downloads in candidates:
+                counts = held.setdefault(organization, {}).setdefault(
+                    candidate.split("/")[0].lower(), [0, 0]
+                )
+                counts[0] += downloads
+                counts[1] += 1
+        publishers: Dict[str, Set[str]] = {}
+        for organization, orgs in held.items():
+            top = max(orgs, key=lambda o: orgs[o][0])
+            if orgs[top][1] >= 2:
+                publishers[organization] = {top}
+
+        for repo, candidates in named.items():
+            organization = repo.split("/")[0].lower()
+            aligned = self._organizations.get(organization, set()) | publishers.get(
+                organization, set()
+            )
+            taken = [c for c in candidates if c[0].split("/")[0].lower() in aligned]
+            ids[repo] = max(taken, key=lambda c: c[1])[0] if taken else None
+            if not taken:
+                self.unresolved.append(repo)
+        return ids
+
+
+# --- catalog cards ----------------------------------------------------------------------
+
+# File signature -> extension. The site may serve another format than the
+# URL names, so a logo is saved under the one it is.
+_ICON_SIGNATURES = {
+    b"\x89PNG": "png",
+    b"\xff\xd8": "jpeg",
+    b"RIFF": "webp",
+    b"GIF8": "gif",
+    b"<svg": "svg",
+    b"<?xml": "svg",
+}
+
+
+def image_extension(body: bytes) -> Optional[str]:
+    head = body.lstrip()[:8]
+    return next(
+        (ext for sig, ext in _ICON_SIGNATURES.items() if head.startswith(sig)), None
+    )
+
+
+# The mean lightness, 0 to 255, above which a transparent logo's mark is light.
+_LIGHT_MARK = 200
+
+
+def opaque_logo(body: bytes) -> Optional[bytes]:
+    """A light mark on a transparent logo, made a dark mark on white as PNG.
+
+    Catalog cards show icons as opaque squares on the page's own background, so
+    a white-on-transparent logo vanishes on a light page. None when the logo
+    needs no change or is not a raster image.
+    """
+    try:
+        image = Image.open(io.BytesIO(body))
+        image.load()
+    except Exception:
+        return None
+    if "A" not in image.getbands() and "transparency" not in image.info:
+        return None
+    rgba = image.convert("RGBA")
+    alpha = rgba.getchannel("A")
+    ink = sum(alpha.getdata())
+    if not ink:
+        return None
+    lightness = rgba.convert("L").getdata()
+    mean = sum(v * a for v, a in zip(lightness, alpha.getdata())) / ink
+    if mean < _LIGHT_MARK:
+        return None
+    mark = ImageOps.invert(rgba.convert("RGB"))
+    flat = Image.new("RGB", rgba.size, "white")
+    flat.paste(mark, mask=alpha)
+    out = io.BytesIO()
+    flat.save(out, format="PNG")
+    return out.getvalue()
+
+
+def load_catalog_icons(paths: List[Path]) -> Dict[str, str]:
+    """The icon the model catalogs at ``paths`` give each organization, by the
+    lower-cased organization of the checkpoints its cards name."""
+    icons: Dict[str, str] = {}
+    for path in paths:
+        if not path.exists():
+            continue
+        document = yaml.safe_load(path.read_text()) or {}
+        for model_set in document.get("model_sets") or []:
+            for spec in model_set.get("specs") or []:
+                repo = spec.get("huggingface_repo_id") or spec.get(
+                    "model_scope_model_id"
+                )
+                if model_set.get("icon") and repo and "/" in repo:
+                    icons.setdefault(repo.split("/")[0].lower(), model_set["icon"])
+    return icons
+
+
+class ProviderIcons:
+    """Card icons by organization: the catalog's own where it has one, else
+    the logo ``hack/recipes/logos.yaml`` names, else vLLM recipes' provider
+    logo, else the organization's Hugging Face avatar, saved beside the
+    catalog's icons so a release serves it without reaching out."""
+
+    EXTENSIONS = ("png", "jpeg", "jpg", "webp", "svg")
+    SAVED = ("png", "jpeg", "webp", "gif", "svg")
+
+    def __init__(
+        self,
+        fetcher: Fetcher,
+        catalog_icons: Dict[str, str],
+        icon_dir: Optional[Path],
+        vllm_api: str = VLLM_API,
+        logos: Path = LOGOS_FILE,
+    ):
+        self._fetcher = fetcher
+        self._catalog_icons = catalog_icons
+        self._icon_dir = icon_dir
+        self._api = vllm_api
+        self._logos = {
+            str(k).lower(): str(v)
+            for k, v in (
+                (yaml.safe_load(logos.read_text()) if logos.exists() else {}) or {}
+            ).items()
+        }
+
+    def icon(self, org: str) -> Optional[str]:
+        if org.lower() in self._catalog_icons:
+            return self._catalog_icons[org.lower()]
+        if self._icon_dir is None:
+            return None
+        directory = self._icon_dir / PROVIDER_ICONS
+        named = self._logos.get(org.lower())
+        if named:
+            return self._save(directory, org, [named])
+        for ext in self.SAVED:
+            if (directory / f"{org}.{ext}").exists():
+                return f"/static/catalog_icons/{PROVIDER_ICONS}/{org}.{ext}"
+        urls = [f"{self._api}/providers/{org}.{ext}" for ext in self.EXTENSIONS]
+        for kind in ("organizations", "users"):
+            avatar = self._fetcher.get_json(f"{HF_ENDPOINT}/api/{kind}/{org}/avatar")
+            if isinstance(avatar, dict) and avatar.get("avatarUrl"):
+                urls.append(avatar["avatarUrl"])
+                break
+        return self._save(directory, org, urls)
+
+    def _save(self, directory: Path, org: str, urls: List[str]) -> Optional[str]:
+        """Save the first image ``urls`` serve as ``org``'s logo."""
+        for url in urls:
+            body = self._fetcher.get_bytes(url)
+            # The site answers an unknown path with its page, not a 404.
+            saved = image_extension(body) if body else None
+            if saved:
+                flattened = opaque_logo(body)
+                if flattened:
+                    body, saved = flattened, "png"
+                directory.mkdir(parents=True, exist_ok=True)
+                for stale in directory.glob(f"{org}.*"):
+                    stale.unlink()
+                (directory / f"{org}.{saved}").write_bytes(body)
+                return f"/static/catalog_icons/{PROVIDER_ICONS}/{org}.{saved}"
+        return None
+
+
+_SIZE = re.compile(r"^\s*([\d.]+)\s*([MBT])\s*$", re.IGNORECASE)
+
+
+def parse_size(text: Any) -> Optional[Tuple[float, str]]:
+    """``"35B"`` as ``(35.0, "B")``."""
+    match = _SIZE.match(str(text or ""))
+    if not match:
+        return None
+    return float(match.group(1)), match.group(2).upper()
+
+
+def card_size(value: float, unit: str) -> Tuple[float, str]:
+    """A parameter count as the catalog writes it: 1600B is 1.6T, and a count
+    from 10 up has no decimals."""
+    if unit == "B" and value >= 1000:
+        value, unit = value / 1000, "T"
+    return (round(value) if value >= 10 else round(value, 1)), unit
+
+
+def context_label(tokens: int) -> str:
+    """A context length as the catalog writes it: 262144 is "256K"."""
+    if tokens >= 1_000_000:
+        return f"{round(tokens / 2**20)}M"
+    return f"{round(tokens / 1024)}K"
+
+
+def card_fields(
+    draft: RecipeDraft, hub: Dict[str, HubInfo], icon: Optional[str]
+) -> Dict[str, Any]:
+    """The catalog card's fields for a model only upstream recipes cover."""
+    primary = hub.get(draft.name.lower(), HubInfo())
+    size = parse_size(draft.card.get("parameter_count"))
+    if size is None and primary.parameters:
+        size = (round(primary.parameters / 1e9, 1), "B")
+    if size:
+        size = card_size(*size)
+    active = parse_size(draft.card.get("active_parameters"))
+    if active:
+        active = card_size(*active)
+    capabilities = []
+    if draft.card.get("context_length"):
+        capabilities.append(f"context/{context_label(draft.card['context_length'])}")
+    # Tool calling and reasoning are left out: nearly every model has them.
+    if "multimodal" in (draft.card.get("tasks") or []):
+        capabilities.append("vision")
+    return {
+        "icon": icon,
+        "home": f"{HF_ENDPOINT}/{draft.name}",
+        "licenses": primary.licenses,
+        "size": size[0] if size else None,
+        "activated_size": active[0] if active and active != size else None,
+        "size_unit": size[1] if size and size[1] != "B" else None,
+        "capabilities": capabilities,
+    }
+
+
+def finish(
+    draft: RecipeDraft,
+    hub: Dict[str, HubInfo],
+    first_synced_at: datetime.date,
+    icon: Optional[str] = None,
+) -> Dict[str, Any]:
+    quantization_by_repo = {
+        repo.lower(): hub[repo.lower()].quantization_key
+        for repo in draft.repo_ids
+        if repo.lower() in hub
+    }
+    for variant in draft.variants:
+        variant["quantization_key"] = quantization_by_repo.get(
+            variant["repo_id"].lower()
+        )
+    created = hub.get(draft.name.lower(), HubInfo()).created_at
+    variants = sorted(
+        draft.variants,
+        key=lambda v: (v["backend"], v["hardware"]["id"], v["name"]),
+    )
+    return {
+        "name": draft.name,
+        "title": draft.title,
+        "provider": draft.provider,
+        "description": draft.description,
+        "categories": sorted(set(draft.categories)) or ["llm"],
+        "first_synced_at": first_synced_at.isoformat(),
+        "model_created_at": created.isoformat() if created else None,
+        "upstream": draft.upstream,
+        **card_fields(draft, hub, icon),
+        "models": [
+            {
+                "repo_id": repo,
+                "fingerprint": hub.get(repo.lower(), HubInfo()).fingerprint,
+                "quantization_key": hub.get(repo.lower(), HubInfo()).quantization_key,
+            }
+            for repo in draft.repo_ids
+        ],
+        "features": draft.features,
+        "notes": draft.notes,
+        "strategies": dict(sorted(draft.strategies.items())),
+        "variants": variants,
+    }
+
+
+SOURCE_BACKENDS = {SOURCE_VLLM: "vLLM", SOURCE_SGLANG: "SGLang"}
+
+
+def keep_unsynced_sources(draft: RecipeDraft, previous: Dict[str, Any]) -> None:
+    """Keep what an upstream gave a recipe when it last carried it: its
+    variants, features and link, for each upstream that gives the recipe
+    nothing this time, as a model no upstream carries is kept whole."""
+    synced = {u["source"] for u in draft.upstream} | {
+        v["origin"]["source"] for v in draft.variants
+    }
+    for source, backend in SOURCE_BACKENDS.items():
+        if source in synced:
+            continue
+        variants = [
+            v for v in previous.get("variants") or [] if v["origin"]["source"] == source
+        ]
+        if not variants:
+            continue
+        draft.variants.extend(variants)
+        for variant in variants:
+            draft.add_repo(variant["repo_id"])
+        declared = {(f["name"], f["backend"]) for f in draft.features}
+        draft.features.extend(
+            f
+            for f in previous.get("features") or []
+            if f["backend"] == backend and (f["name"], f["backend"]) not in declared
+        )
+        draft.upstream.extend(
+            u for u in previous.get("upstream") or [] if u["source"] == source
+        )
+        for name, description in (previous.get("strategies") or {}).items():
+            draft.strategies.setdefault(name, description)
+
+
+def recipe_repos(recipe: Dict[str, Any]) -> List[str]:
+    """Every repository a recipe deploys or makes the engine download."""
+    repos = [m["repo_id"] for m in recipe.get("models") or []]
+    params = [p for v in recipe.get("variants") or [] for p in v["backend_parameters"]]
+    for feature in recipe.get("features") or []:
+        params += feature["args"]
+        params += [a for mode in feature.get("modes") or [] for a in mode["args"]]
+    for repo in external_repos(params):
+        if repo.lower() not in {r.lower() for r in repos}:
+            repos.append(repo)
+    return repos
+
+
+def with_modelscope_ids(
+    recipe: Dict[str, Any], ids: Dict[str, Optional[str]]
+) -> Dict[str, Any]:
+    """``recipe`` with the ModelScope id of each repository it names that has
+    one, after its checkpoints."""
+    found = {r: ids[r] for r in recipe_repos(recipe) if ids.get(r)}
+    out: Dict[str, Any] = {}
+    for key, value in recipe.items():
+        if key == "modelscope_ids":
+            continue
+        out[key] = value
+        if key == "models":
+            out["modelscope_ids"] = found
+    return out
+
+
+def load_catalog_repos(paths: List[Path]) -> Set[str]:
+    """The checkpoints the model catalogs at ``paths`` name, lower-cased."""
+    repos: Set[str] = set()
+    for path in paths:
+        if not path.exists():
+            continue
+        document = yaml.safe_load(path.read_text()) or {}
+        for model_set in document.get("model_sets") or []:
+            for spec in model_set.get("specs") or []:
+                for key in ("huggingface_repo_id", "model_scope_model_id"):
+                    if spec.get(key):
+                        repos.add(str(spec[key]).lower())
+    return repos
+
+
+def import_recipes(  # noqa: C901
+    fetcher: Fetcher,
+    output: Path,
+    sglang_checkout: Optional[Path],
+    today: datetime.date,
+    window_days: int,
+    vllm_api: str = VLLM_API,
+    catalog_repos: Optional[Set[str]] = None,
+    icons: Optional[ProviderIcons] = None,
+    sglang_release: Optional[str] = None,
+    modelscope: Optional[ModelScopeIds] = None,
+) -> Tuple[Dict[str, Any], Report]:
+    report = Report()
+    catalog_repos = catalog_repos or set()
+    hardware = load_hardware()
+    existing = load_existing(output)
+
+    drafts: Dict[str, RecipeDraft] = {}
+    vllm = VLLMImporter(fetcher, hardware, report, vllm_api)
+    taxonomy = vllm.taxonomy()
+    for recipe in vllm.recipes():
+        reason = vllm.skip_reason(recipe)
+        if reason:
+            report.skip(recipe["hf_id"], reason)
+            continue
+        drafts[recipe_key(recipe["hf_id"])] = vllm.build(recipe, taxonomy)
+
+    sglang = (
+        SGLangImporter(sglang_checkout, hardware, report, sglang_release)
+        if sglang_checkout
+        else None
+    )
+    if sglang:
+        # A cookbook model joins the recipe that names one of its checkpoints,
+        # or one of the same model's.
+        owners: Dict[str, str] = {}
+        for key, draft in drafts.items():
+            for repo in draft.repo_ids:
+                owners.setdefault(repo.lower(), key)
+                owners.setdefault(model_stem(repo), key)
+        for group in sglang.groups():
+            key = next(
+                (
+                    owners[name]
+                    for repo in group.commands
+                    for name in (repo.lower(), model_stem(repo))
+                    if name in owners
+                ),
+                recipe_key(group.name),
+            )
+            if key not in drafts:
+                drafts[key] = RecipeDraft(
+                    name=group.name, title=group.name.split("/")[-1]
+                )
+            sglang.build(group, drafts[key])
+
+    candidates = sorted(drafts)
+    with ThreadPoolExecutor(8) as pool:
+        primary = dict(
+            zip(
+                candidates,
+                pool.map(
+                    lambda key: fetch_hub_info(fetcher, drafts[key].name), candidates
+                ),
+            )
+        )
+
+    window_start = today - datetime.timedelta(days=window_days)
+    built: Dict[str, RecipeDraft] = {}
+    for key in candidates:
+        draft = drafts[key]
+        # Why a new model would be left out, unless the catalog names it.
+        outside: Optional[Tuple[str, str]] = None
+        if key not in existing:
+            created = primary[key].created_at
+            if created is None:
+                outside = (key, "creation date unknown (gated or unreachable)")
+            elif created < window_start:
+                outside = (
+                    f"{key} ({created})",
+                    f"created before the {window_days}-day window",
+                )
+        if outside and not catalog_repos & {r.lower() for r in [key, *draft.repo_ids]}:
+            report.skip(*outside)
+            continue
+        if key in existing:
+            keep_unsynced_sources(draft, existing[key])
+        if not draft.variants:
+            report.skip(key, "no importable configuration")
+            continue
+        built[key] = draft
+
+    repos = sorted(
+        {r.lower() for d in built.values() for r in d.repo_ids} - set(primary)
+    )
+    with ThreadPoolExecutor(8) as pool:
+        hub = dict(zip(repos, pool.map(lambda r: fetch_hub_info(fetcher, r), repos)))
+    hub.update(primary)
+
+    recipes: Dict[str, Dict[str, Any]] = {}
+    for key, draft in built.items():
+        previous = existing.get(key)
+        first_synced = (
+            datetime.date.fromisoformat(str(previous["first_synced_at"]))
+            if previous
+            else today
+        )
+        org = draft.name.split("/")[0]
+        recipes[key] = finish(
+            draft, hub, first_synced, icons.icon(org) if icons else None
+        )
+        (report.updated if previous else report.added).append(draft.name)
+    for key, previous in existing.items():
+        if key not in recipes:
+            recipes[key] = previous
+            report.kept.append(previous["name"])
+
+    if modelscope:
+        repos = sorted({r for recipe in recipes.values() for r in recipe_repos(recipe)})
+        ids = modelscope.resolve_all(repos)
+        recipes = {key: with_modelscope_ids(r, ids) for key, r in recipes.items()}
+
+    sources = {SOURCE_VLLM: {"url": vllm_api, "refs": dict(sorted(vllm.refs.items()))}}
+    if sglang:
+        sources[SOURCE_SGLANG] = {
+            "url": SGLANG_COOKBOOK_URL,
+            "repository": SGLANG_REPO_URL,
+            "ref": sglang.ref,
+        }
+    document = {
+        "schema_version": SCHEMA_VERSION,
+        "synced_at": today.isoformat(),
+        "sources": sources,
+        "recipes": [recipes[key] for key in sorted(recipes)],
+    }
+    return document, report
+
+
+HEADER = """\
+# Generated by hack/import_recipes.py (make sync-recipes). Do not edit by hand:
+# a rerun rewrites it. Upstream: vLLM recipes (https://recipes.vllm.ai) and the
+# SGLang cookbook (https://docs.sglang.io/cookbook), Apache-2.0.
+"""
+
+
+def write_document(document: Dict[str, Any], output: Path) -> None:
+    text = yaml.safe_dump(document, sort_keys=False, allow_unicode=True, width=100)
+    output.write_text(HEADER + text)
+
+
+def print_report(report: Report) -> None:
+    print(f"added ({len(report.added)}): {', '.join(sorted(report.added))}")
+    print(f"updated ({len(report.updated)}): {', '.join(sorted(report.updated))}")
+    print(
+        f"kept as last synced ({len(report.kept)}): "
+        f"{', '.join(sorted(report.kept))}"
+    )
+    reasons: Dict[str, List[str]] = {}
+    for key, reason in report.skipped.items():
+        reasons.setdefault(reason, []).append(key)
+    print(f"skipped ({len(report.skipped)}):")
+    for reason, keys in sorted(reasons.items(), key=lambda item: -len(item[1])):
+        print(f"  {reason}: {len(keys)}")
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT)
+    parser.add_argument(
+        "--sglang", type=Path, help="an sglang checkout, which holds the cookbook"
+    )
+    parser.add_argument(
+        "--sglang-release",
+        help="the newest SGLang release, which an image tagged latest stands for",
+    )
+    parser.add_argument("--vllm-api", default=VLLM_API)
+    parser.add_argument("--window-days", type=int, default=90)
+    parser.add_argument(
+        "--catalog",
+        type=Path,
+        action="append",
+        help="a model catalog whose models are imported whatever their age; "
+        "defaults to the packaged ones",
+    )
+    parser.add_argument("--today", type=datetime.date.fromisoformat)
+    parser.add_argument("--cache-dir", type=Path, help="reuse HTTP responses here")
+    parser.add_argument(
+        "--modelscope-unresolved",
+        type=Path,
+        help="write the repositories no ModelScope copy was found for here, one "
+        "per line, to be mapped by hand in hack/recipes/modelscope.yaml",
+    )
+    parser.add_argument(
+        "--icon-dir",
+        type=Path,
+        default=ICON_DIR,
+        help="where provider logos are saved for the catalog cards",
+    )
+    args = parser.parse_args(argv)
+
+    logging.basicConfig(level=logging.INFO, format="%(message)s")
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    fetcher = Fetcher(args.cache_dir, os.environ.get("HF_TOKEN"))
+    modelscope = ModelScopeIds(fetcher)
+    document, report = import_recipes(
+        fetcher,
+        args.output,
+        args.sglang,
+        args.today or datetime.date.today(),
+        args.window_days,
+        args.vllm_api,
+        load_catalog_repos(args.catalog or DEFAULT_CATALOGS),
+        ProviderIcons(
+            fetcher,
+            load_catalog_icons(args.catalog or DEFAULT_CATALOGS),
+            args.icon_dir,
+            args.vllm_api,
+        ),
+        args.sglang_release,
+        modelscope,
+    )
+    write_document(document, args.output)
+    print_report(report)
+    unresolved = sorted(set(modelscope.unresolved))
+    print(f"not found on ModelScope ({len(unresolved)}): {', '.join(unresolved)}")
+    if args.modelscope_unresolved:
+        args.modelscope_unresolved.write_text("".join(f"{r}\n" for r in unresolved))
+    print(f"wrote {len(document['recipes'])} recipes to {args.output}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

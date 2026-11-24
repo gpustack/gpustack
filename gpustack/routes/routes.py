@@ -33,6 +33,7 @@ from gpustack.routes import (
     pd_modes,
     probes,
     proxy,
+    recipes,
     request_traces,
     source_probe,
     update,
@@ -397,6 +398,14 @@ tenant_routers = model_routers + [
         "router": model_evaluations.router,
         "prefix": "/model-evaluations",
         "tags": ["Model Evaluations"],
+        "dependencies": _org_owner_only,
+    },
+    # Deployment recipes are platform content, but only someone who can deploy
+    # a model has a use for them; evaluation reads the caller's cluster.
+    {
+        "router": recipes.router,
+        "prefix": "/recipes",
+        "tags": ["Recipes"],
         "dependencies": _org_owner_only,
     },
     # Read-only platform catalogs (no tenant data) — every logged-in user
