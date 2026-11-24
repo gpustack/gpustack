@@ -1,11 +1,13 @@
 import asyncio
+import hashlib
 import json
 import logging
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 import yaml
 from pydantic import ValidationError
-from sqlalchemy import JSON, Column, UniqueConstraint
+from sqlalchemy import JSON, Column, Text, UniqueConstraint
+from sqlalchemy.dialects.mysql import LONGTEXT
 from sqlmodel import SQLModel, Field as SQLField
 from sqlmodel.ext.asyncio.session import AsyncSession
 
@@ -13,6 +15,7 @@ from gpustack.mixins import BaseModelMixin
 from gpustack.server.cache import delete_cache_by_key, evaluation_defaults_revision
 from .models import Model
 from .model_sets import Catalog, DraftModel, ModelSet, ModelSpec
+from .recipes import Recipe, RecipeVariant
 from .source import (
     SourceContent,
     SourceMixin,
@@ -22,6 +25,8 @@ from .source import (
 )
 
 logger = logging.getLogger(__name__)
+
+_LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
 
 # The single BUILTIN CatalogSource seeded from the packaged model-catalog.yaml;
 # content refreshed on every leader start, the user's enabled toggle preserved.
@@ -35,6 +40,8 @@ CUSTOM_CATALOG_SOURCE_NAME = "custom"
 # table: model sets (carry specs) and speculative-decoding draft models.
 KIND_MODEL_SET = "model_set"
 KIND_DRAFT = "draft"
+# A deployment recipe, one per model, from the recipe document in service.
+KIND_RECIPE = "recipe"
 
 
 class CatalogSource(SourceMixin, BaseModelMixin, table=True):
@@ -45,6 +52,16 @@ class CatalogSource(SourceMixin, BaseModelMixin, table=True):
 
     __tablename__ = "catalog_sources"
     id: Optional[int] = SQLField(default=None, primary_key=True)
+
+    # The recipe document the catalog declares, inline or at its
+    # ``recipes_url``; None when it declares none. Kept beside the catalog so
+    # each is fetched only when it moves. The hashes mirror ``content_hash`` and
+    # ``remote_hash``.
+    recipe_content: Optional[str] = SQLField(
+        default=None, sa_type=Text().with_variant(LONGTEXT(), "mysql")
+    )
+    recipe_content_hash: Optional[str] = SQLField(default=None)
+    recipe_remote_hash: Optional[str] = SQLField(default=None)
 
 
 class CatalogModelEntryBase(SQLModel):
@@ -60,6 +77,9 @@ class CatalogModelEntryBase(SQLModel):
     # a key). BUILTIN records carry it too; the UI shows no badge for built-in.
     source_name: str = SQLField(default="")
     source_type: SourceTypeEnum = SQLField(default=SourceTypeEnum.BUILTIN)
+    # ``payload_digest`` of the payload, written with it: what tells a changed
+    # row apart, as ``updated_at`` cannot within a second on MySQL.
+    payload_hash: Optional[str] = SQLField(default=None)
     # Reserved for future multi-tenancy; excluded from serialized responses.
     owner_principal_id: Optional[int] = SQLField(default=None, exclude=True)
 
@@ -72,6 +92,12 @@ class CatalogModelEntry(CatalogModelEntryBase, BaseModelMixin, table=True):
         UniqueConstraint("kind", "name", name="uix_catalog_model_entries_kind_name"),
     )
     id: Optional[int] = SQLField(default=None, primary_key=True)
+
+
+def payload_digest(payload: Dict[str, Any]) -> str:
+    """The ``payload_hash`` of a ``CatalogModelEntry`` payload."""
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str)
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
 
 
 def _string_keys_only(raw: Any) -> Any:
@@ -122,6 +148,33 @@ def _load_model_set(
         return None
 
 
+def _load_recipes(
+    raw_recipes: List[Any], strict: bool, unknown_fields: Set[str]
+) -> List[Dict[str, Any]]:
+    """The recipes a catalog lists, each checked against the recipe schema; an
+    unreadable one is dropped, or named with ``strict``. Unknown field names of
+    a recipe and its variants land in ``unknown_fields``."""
+    recipes: List[Dict[str, Any]] = []
+    for raw in raw_recipes:
+        name = raw.get("name") if isinstance(raw, dict) else None
+        try:
+            recipes.append(
+                Recipe(**_string_keys_only(raw)).model_dump(
+                    mode="json", exclude_defaults=True
+                )
+            )
+        except (ValidationError, TypeError, ValueError) as e:
+            if strict:
+                raise ValueError(f"recipe {name} is unreadable: {e}")
+            logger.warning(f"Skipping unreadable recipe {name}: {e}")
+            continue
+        unknown_fields.update(unknown_keys(raw, Recipe))
+        for raw_variant in raw.get("variants") or []:
+            if isinstance(raw_variant, dict):
+                unknown_fields.update(unknown_keys(raw_variant, RecipeVariant))
+    return recipes
+
+
 def _load_catalog(raw: Optional[str], strict: bool = False) -> Catalog:
     """Parse a catalog document. Missing ``model_sets``/``draft_models`` default
     to empty; raises ``ValueError`` (→ HTTP 400) on malformed YAML or a document
@@ -145,6 +198,9 @@ def _load_catalog(raw: Optional[str], strict: bool = False) -> Catalog:
         )
     raw_model_sets = data.get("model_sets")
     raw_draft_models = data.get("draft_models")
+    raw_recipes = data.get("recipes")
+    if raw_recipes is not None and not isinstance(raw_recipes, list):
+        raise ValueError("recipes must be a list")
     # ``or []`` would read ``model_sets: {}`` as empty and clear the table.
     raw_model_sets = [] if raw_model_sets is None else raw_model_sets
     raw_draft_models = [] if raw_draft_models is None else raw_draft_models
@@ -152,6 +208,12 @@ def _load_catalog(raw: Optional[str], strict: bool = False) -> Catalog:
         raise ValueError("model_sets and draft_models must be lists")
 
     unknown_fields = unknown_keys(data, Catalog)
+    # None when the document lists no recipes, so the platform's serve.
+    recipes = (
+        None
+        if raw_recipes is None
+        else _load_recipes(raw_recipes, strict, unknown_fields)
+    )
 
     draft_models: List[DraftModel] = []
     for raw_draft in raw_draft_models:
@@ -182,11 +244,21 @@ def _load_catalog(raw: Optional[str], strict: bool = False) -> Catalog:
         )
 
     # Nothing surviving is not an empty catalog; the caller would clear the table.
-    carried_records = len(raw_model_sets) + len(raw_draft_models)
-    readable_records = len(readable_model_sets) + len(draft_models)
+    carried_records = (
+        len(raw_model_sets) + len(raw_draft_models) + len(raw_recipes or [])
+    )
+    readable_records = len(readable_model_sets) + len(draft_models) + len(recipes or [])
     if carried_records and not readable_records:
         raise ValueError("none of the records this document carries is readable")
-    return Catalog(model_sets=readable_model_sets, draft_models=draft_models)
+    include_platform_entries = data.get("include_platform_entries", False)
+    if not isinstance(include_platform_entries, bool):
+        raise ValueError("include_platform_entries must be true or false")
+    return Catalog(
+        model_sets=readable_model_sets,
+        draft_models=draft_models,
+        recipes=recipes,
+        include_platform_entries=include_platform_entries,
+    )
 
 
 def normalize_catalog_yaml(raw: Optional[str], strict: bool = False) -> str:
@@ -204,10 +276,27 @@ def normalize_catalog_yaml(raw: Optional[str], strict: bool = False) -> str:
     # either way, so dumping it back as an explicit null adds nothing a reader or
     # a reconcile can use — and it is 37% of the stored text.
     return yaml.safe_dump(
-        catalog.model_dump(mode="json", exclude_none=True),
+        catalog.model_dump(
+            mode="json",
+            exclude_none=True,
+            # Written only when set: a catalog that replaces the platform's
+            # does not name it, in its text or its content hash.
+            exclude=(
+                {"include_platform_entries"}
+                if not catalog.include_platform_entries
+                else None
+            ),
+        ),
         sort_keys=True,
         allow_unicode=True,
     )
+
+
+def layers_on_platform(content: Optional[str]) -> bool:
+    """Whether a stored (normalized) catalog joins the platform's entries rather
+    than replacing them."""
+    data = yaml.load(content or "", Loader=_LOADER) or {}
+    return isinstance(data, dict) and data.get("include_platform_entries") is True
 
 
 def _spec_identity(spec: ModelSpec) -> Tuple:
@@ -242,20 +331,24 @@ def _model_set_entry(
         previous = ModelSet(**existing.payload)
         specs = _dedup_specs(previous.specs + model_set.specs)
     merged = model_set.model_copy(update={"specs": specs})
+    payload = merged.model_dump(mode="json")
     return CatalogModelEntry(
         kind=KIND_MODEL_SET,
         name=model_set.name,
-        payload=merged.model_dump(mode="json"),
+        payload=payload,
+        payload_hash=payload_digest(payload),
         source_name=source.name,
         source_type=source.source_type,
     )
 
 
 def _draft_entry(draft: DraftModel, source: SourceContent) -> CatalogModelEntry:
+    payload = draft.model_dump(mode="json")
     return CatalogModelEntry(
         kind=KIND_DRAFT,
         name=draft.name,
-        payload=draft.model_dump(mode="json"),
+        payload=payload,
+        payload_hash=payload_digest(payload),
         source_name=source.name,
         source_type=source.source_type,
     )
@@ -342,8 +435,12 @@ async def reconcile_catalog(
     # request handler awaiting the database during a reconcile would wait it out.
     entries = await asyncio.to_thread(build_catalog_entries, sources)
     desired = {(entry.kind, entry.name): entry for entry in entries}
+    # Recipes share the table but come from the recipe document in service,
+    # reconciled on their own.
     existing = {
-        (row.kind, row.name): row for row in await CatalogModelEntry.all(session)
+        (row.kind, row.name): row
+        for row in await CatalogModelEntry.all(session)
+        if row.kind in (KIND_MODEL_SET, KIND_DRAFT)
     }
 
     for key, entry in desired.items():
@@ -353,6 +450,7 @@ async def reconcile_catalog(
                 session,
                 {
                     "payload": entry.payload,
+                    "payload_hash": entry.payload_hash,
                     "source_name": entry.source_name,
                     "source_type": entry.source_type,
                 },

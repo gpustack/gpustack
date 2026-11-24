@@ -108,6 +108,17 @@ down_revision: Union[str, None] = 'f8c4a291bd65'
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 
+CATALOG_SOURCES = 'catalog_sources'
+# Each catalog source keeps its recipe document beside the catalog document,
+# so either is fetched only when it moves. The recipes materialize into
+# catalog_model_entries as a further kind.
+RECIPE_DOCUMENT_COLUMNS = ('recipe_content', 'recipe_content_hash', 'recipe_remote_hash')
+CATALOG_MODEL_ENTRIES = 'catalog_model_entries'
+# A digest of each entry's payload, written with it, by which the recipe index
+# tells a changed row apart. A row written before it has none until it next
+# changes.
+PAYLOAD_HASH = 'payload_hash'
+
 # Tables that carry per-request or rolled-up model usage quantities.
 _USAGE_TABLES = (
     'model_usages',
@@ -329,8 +340,37 @@ def upgrade() -> None:
     _create_router_source_tables()
     _upgrade_router_override_nullable_strings()
 
+    if table_exists(CATALOG_SOURCES):
+        columns = (
+            # LONGTEXT on MySQL, as ``content`` is: the document runs to megabytes.
+            sa.Column(
+                'recipe_content',
+                sa.Text().with_variant(mysql.LONGTEXT(), 'mysql'),
+                nullable=True,
+            ),
+            sa.Column('recipe_content_hash', sqlmodel.sql.sqltypes.AutoString(), nullable=True),
+            sa.Column('recipe_remote_hash', sqlmodel.sql.sqltypes.AutoString(), nullable=True),
+        )
+        for column in columns:
+            if not column_exists(CATALOG_SOURCES, column.name):
+                op.add_column(CATALOG_SOURCES, column)
+
+    if table_exists(CATALOG_MODEL_ENTRIES) and not column_exists(CATALOG_MODEL_ENTRIES, PAYLOAD_HASH):
+        op.add_column(
+            CATALOG_MODEL_ENTRIES,
+            sa.Column(PAYLOAD_HASH, sqlmodel.sql.sqltypes.AutoString(), nullable=True),
+        )
+
 
 def downgrade() -> None:
+    if table_exists(CATALOG_MODEL_ENTRIES) and column_exists(CATALOG_MODEL_ENTRIES, PAYLOAD_HASH):
+        op.drop_column(CATALOG_MODEL_ENTRIES, PAYLOAD_HASH)
+
+    if table_exists(CATALOG_SOURCES):
+        for name in reversed(RECIPE_DOCUMENT_COLUMNS):
+            if column_exists(CATALOG_SOURCES, name):
+                op.drop_column(CATALOG_SOURCES, name)
+
     _drop_router_source_tables()
     _downgrade_versioned_deployment_columns()
 

@@ -1,0 +1,1054 @@
+import datetime
+import io
+import json
+
+import pytest
+import yaml
+from PIL import Image
+
+from gpustack.schemas.recipes import RecipeHardware
+from gpustack.server.recipes import gpu_matches
+from hack import import_recipes as importer
+from tests.fixtures.workers.fixtures import linux_nvidia_26_H200_141gx8
+
+API = "https://recipes.test"
+HF = importer.HF_ENDPOINT
+TODAY = datetime.date(2026, 11, 24)
+
+CONFIG = {
+    "architectures": ["NewForCausalLM"],
+    "model_type": "new",
+    "hidden_size": 4096,
+    "num_hidden_layers": 32,
+}
+
+STRATEGIES = {
+    "single_node_tp": {
+        "display_name": "Tensor Parallel",
+        "orientation": "latency",
+        "description": "Splits the model across all local GPUs.\n",
+    },
+    "single_node_dep": {
+        "display_name": "Data + Expert Parallel",
+        "orientation": "throughput",
+    },
+}
+
+
+class FakeFetcher:
+    def __init__(self, documents):
+        self.documents = documents
+
+    def get_json(self, url):
+        return self.documents.get(url)
+
+    def get_bytes(self, url):
+        return self.documents.get(url)
+
+    def put_json(self, url, payload):
+        return self.documents.get(("PUT", url, payload.get("Name")))
+
+
+def rendering(hardware, strategy, argv, env=None, image="vllm/vllm-openai:latest"):
+    """An upstream launch; a multi-node one is the head node's command, on two
+    nodes."""
+    deploy_type = (
+        strategy.split("_node")[0] + "_node" if "_node" in strategy else strategy
+    )
+    launch = {
+        "hardware": hardware,
+        "strategy": strategy,
+        "variant": "default",
+        "deploy_type": deploy_type,
+        "docker_image": image,
+        "env": env or {},
+        "strategy_spec": STRATEGIES.get(strategy),
+    }
+    if deploy_type == "multi_node":
+        launch.update(node_count=2, head_argv=argv)
+    else:
+        launch.update(node_count=1, argv=argv)
+    return launch
+
+
+def pd_rendering(hf_id, hardware="h200", connector="nixl", router="vllm", **roles):
+    """An upstream prefill/decode launch: one node of eight cards per role,
+    as data and expert parallel, with what upstream wires up by hand."""
+
+    def role(name, kv_role, own):
+        argv = ["vllm", "serve", hf_id, "--port", "8001"]
+        argv += [
+            "--kv-transfer-config",
+            f'{{"kv_connector":"NixlConnector","kv_role":"{kv_role}"}}',
+        ]
+        argv += ["--data-parallel-size", "8", "--data-parallel-address", "$NODE"]
+        argv += ["--enable-expert-parallel"] + own
+        argv += ["--tool-call-parser", "new", "--enable-auto-tool-choice"]
+        side = {
+            "nodes": 1,
+            "poolGpus": 8,
+            "argv": argv,
+            "env": {
+                "VLLM_NIXL_SIDE_CHANNEL_HOST": "$NODE",
+                "VLLM_NIXL_SIDE_CHANNEL_PORT": "5557",
+                "CUDA_VISIBLE_DEVICES": "0,1,2,3,4,5,6,7",
+            },
+        }
+        side.update(roles.get(name) or {})
+        return side
+
+    return {
+        "hardware": hardware,
+        "strategy": "pd_cluster",
+        "variant": "default",
+        "deploy_type": "pd_cluster",
+        "docker_image": "vllm/vllm-openai:latest",
+        "pd_connector": connector,
+        "pd_router": router,
+        "env": {},
+        "prefill": role(
+            "prefill", "kv_producer", ["--max-num-batched-tokens", "16384"]
+        ),
+        "decode": role("decode", "kv_consumer", ["--max-num-seqs", "64"]),
+        "strategy_spec": {
+            "display_name": "Prefill/Decode Disaggregation",
+            "orientation": "production",
+        },
+    }
+
+
+def upstream(hf_id="org/New-8B", created="2026-10-01", **overrides):
+    """A one-recipe vLLM API: H200 rendered as TP with a DEP and a multi-node
+    alternative, and a feature that is on by default."""
+    base = f"/{hf_id}"
+    recipe = {
+        "hf_id": hf_id,
+        "meta": {
+            "title": "New-8B",
+            "provider": "Org",
+            "tasks": ["text"],
+            "hardware": {"h200": "verified", "trillium": "verified"},
+        },
+        "model": {"min_vllm_version": "0.30.0"},
+        "source": {"source": "vllm", "sha": "abc123"},
+        "features": {
+            "tool_calling": {
+                "description": "tools",
+                "args": ["--tool-call-parser", "new", "--enable-auto-tool-choice"],
+            },
+            "spec_decoding": {
+                "description": "draft",
+                "args": [
+                    "--speculative-config",
+                    '{"model":"org/New-Draft","method":"eagle3"}',
+                ],
+            },
+        },
+        "opt_in_features": ["spec_decoding"],
+        "variants": {"default": {"precision": "bf16"}},
+        "recommended_command": {"by_hardware": {"h200": f"{base}/hw/h200.json"}},
+    }
+    recipe.update(overrides)
+    tool_args = ["--tool-call-parser", "new", "--enable-auto-tool-choice"]
+    primary = rendering(
+        "h200",
+        "single_node_tp",
+        ["vllm", "serve", hf_id, "--tensor-parallel-size", "8", "--port", "8000"]
+        + tool_args,
+        env={"NCCL_SOCKET_IFNAME": "$IFACE", "VLLM_X": "1"},
+    )
+    primary["alternatives"] = {
+        "single_node_dep": f"{base}/strategies/single_node_dep.json",
+        "multi_node_tp": f"{base}/strategies/multi_node_tp.json",
+        "pd_cluster": f"{base}/strategies/pd_cluster.json",
+    }
+    return {
+        f"{API}/models.json": [{"hf_id": hf_id, "json": f"{base}.json"}],
+        f"{API}/taxonomy.json": {"hardware_profiles": {}},
+        f"{API}/strategies.json": STRATEGIES,
+        f"{API}{base}.json": recipe,
+        f"{API}{base}/hw/h200.json": primary,
+        f"{API}{base}/strategies/single_node_dep.json": rendering(
+            "h200",
+            "single_node_dep",
+            ["vllm", "serve", hf_id, "--data-parallel-size", "8"]
+            + ["--enable-expert-parallel"]
+            + tool_args,
+        ),
+        f"{API}{base}/strategies/multi_node_tp.json": rendering(
+            "h200",
+            "multi_node_tp",
+            ["vllm", "serve", hf_id, "--tensor-parallel-size", "16"]
+            + ["--nnodes", "2", "--node-rank", "0", "--master-addr", "$HEAD_IP"]
+            + tool_args,
+            env={"NCCL_SOCKET_IFNAME": "$IFACE_NAME"},
+        ),
+        f"{API}{base}/strategies/pd_cluster.json": pd_rendering(hf_id),
+        f"{HF}/api/models/{hf_id}": {"createdAt": f"{created}T00:00:00.000Z"},
+        f"{HF}/{hf_id}/resolve/main/config.json": CONFIG,
+    }
+
+
+def run(documents, output, sglang=None, today=TODAY, catalog_repos=None, release=None):
+    return importer.import_recipes(
+        FakeFetcher(documents),
+        output,
+        sglang,
+        today,
+        90,
+        vllm_api=API,
+        catalog_repos=catalog_repos,
+        sglang_release=release,
+    )
+
+
+def write(document, output):
+    importer.write_document(document, output)
+
+
+def test_an_upstream_configuration_keeps_its_numbers_without_platform_flags(
+    tmp_path,
+):
+    document, _ = run(upstream(), tmp_path / "recipes.yaml")
+    (recipe,) = document["recipes"]
+    variants = {v["strategy"]: v for v in recipe["variants"]}
+
+    tp = variants["single_node_tp"]
+    assert tp["backend_parameters"] == ["--tensor-parallel-size=8"]
+    assert tp["env"] == {"VLLM_X": "1"}
+    assert tp["hardware"]["gpu_count"] == 8
+    assert tp["backend_version"] == ">=0.30.0"
+    assert tp["verification"] == importer.VERIFIED
+    assert tp["mode"] == "latency"
+    assert variants["single_node_dep"]["backend_parameters"] == [
+        "--data-parallel-size=8",
+        "--enable-expert-parallel",
+    ]
+    assert recipe["models"] == [
+        {
+            "repo_id": "org/New-8B",
+            "fingerprint": importer.model_fingerprint(CONFIG),
+            "quantization_key": "none",
+        }
+    ]
+
+
+def test_features_are_split_out_of_the_command_with_their_defaults(tmp_path):
+    document, _ = run(upstream(), tmp_path / "recipes.yaml")
+    (recipe,) = document["recipes"]
+    features = {f["name"]: f for f in recipe["features"]}
+
+    assert features["tool_calling"]["default"] is True
+    assert features["spec_decoding"]["default"] is False
+    assert features["spec_decoding"]["requires_hf_access"] is True
+    for variant in recipe["variants"]:
+        assert variant["default_features"] == ["tool_calling"]
+        assert "--enable-auto-tool-choice" not in variant["backend_parameters"]
+
+
+def test_the_rust_frontend_is_a_feature_on_where_upstream_serves_through_it(
+    tmp_path,
+):
+    documents = upstream(
+        model={"min_vllm_version": "0.30.0", "default_frontend": "rust"}
+    )
+    documents[f"{API}/taxonomy.json"]["frontends"] = {
+        "rust": {"label": "Rust", "env": {"VLLM_USE_RUST_FRONTEND": "1"}},
+        "python": {"label": "Python"},
+    }
+    documents[f"{API}/org/New-8B/hw/h200.json"]["env"]["VLLM_USE_RUST_FRONTEND"] = "1"
+    document, _ = run(documents, tmp_path / "recipes.yaml")
+
+    (recipe,) = document["recipes"]
+    features = {f["name"]: f for f in recipe["features"]}
+    assert features["rust_frontend"]["default"] is True
+    by_strategy = {v["strategy"]: v for v in recipe["variants"]}
+    tp = by_strategy["single_node_tp"]
+    assert "rust_frontend" in tp["default_features"]
+    assert "VLLM_USE_RUST_FRONTEND" not in tp["env"]
+    # A rendering served through the Python frontend has it off.
+    assert "rust_frontend" not in by_strategy["single_node_dep"]["default_features"]
+
+
+def test_a_configuration_carries_what_the_picker_shows(tmp_path):
+    documents = upstream(
+        variants={"default": {"precision": "bf16", "vram_minimum_gb": 16}}
+    )
+    document, _ = run(documents, tmp_path / "recipes.yaml")
+
+    (recipe,) = document["recipes"]
+    tp = next(v for v in recipe["variants"] if v["strategy"] == "single_node_tp")
+    assert tp["vram_gb"] == 16
+    assert recipe["strategies"]["single_node_tp"] == (
+        "Splits the model across all local GPUs."
+    )
+    assert tp["hardware"]["memory_gb"] == 141
+
+
+def test_a_model_only_upstream_gets_what_a_catalog_card_shows(tmp_path):
+    documents = upstream(
+        model={
+            "min_vllm_version": "0.30.0",
+            "parameter_count": "35B",
+            "active_parameters": "3B",
+            "context_length": 262144,
+        },
+    )
+    documents[f"{API}/org/New-8B.json"]["meta"]["tasks"] = ["text", "multimodal"]
+    documents[f"{HF}/api/models/org/New-8B"].update(cardData={"license": "apache-2.0"})
+    # Served as WebP whatever the URL says.
+    documents[f"{API}/providers/org.png"] = b"RIFF fake WEBP"
+    icons = importer.ProviderIcons(FakeFetcher(documents), {}, tmp_path / "icons", API)
+    document, _ = importer.import_recipes(
+        FakeFetcher(documents),
+        tmp_path / "recipes.yaml",
+        None,
+        TODAY,
+        90,
+        vllm_api=API,
+        icons=icons,
+    )
+
+    (recipe,) = document["recipes"]
+    assert recipe["icon"] == "/static/catalog_icons/providers/org.webp"
+    assert (tmp_path / "icons" / "providers" / "org.webp").exists()
+    assert recipe["licenses"] == ["apache-2.0"]
+    assert (recipe["size"], recipe["activated_size"], recipe["size_unit"]) == (
+        35.0,
+        3.0,
+        None,
+    )
+    assert recipe["capabilities"] == ["context/256K", "vision"]
+
+
+@pytest.mark.parametrize(
+    "value, unit, expected",
+    [(1600.0, "B", (1.6, "T")), (379.17, "B", (379, "B")), (8.55, "B", (8.6, "B"))],
+)
+def test_a_card_size_is_written_as_the_catalog_writes_it(value, unit, expected):
+    assert importer.card_size(value, unit) == expected
+
+
+@pytest.mark.parametrize(
+    "catalog_icons, logo, expected",
+    [
+        # The catalog's own icon for the organization comes first.
+        (
+            {"org": "/static/catalog_icons/org.png"},
+            b"\x89PNG",
+            "/static/catalog_icons/org.png",
+        ),
+        # The site answers an unknown logo with its HTML page.
+        ({}, b"<!doctype html><html>", None),
+    ],
+)
+def test_a_card_icon_is_the_catalogs_or_an_image_from_upstream(
+    tmp_path, catalog_icons, logo, expected
+):
+    fetcher = FakeFetcher({f"{API}/providers/Org.png": logo})
+    icons = importer.ProviderIcons(fetcher, catalog_icons, tmp_path, API)
+    assert icons.icon("Org") == expected
+
+
+def _logo(mode, background, mark) -> bytes:
+    image = Image.new(mode, (8, 8), background)
+    image.paste(mark, (2, 2, 6, 6))
+    out = io.BytesIO()
+    image.save(out, format="PNG")
+    return out.getvalue()
+
+
+def test_an_organization_vllm_recipes_has_no_logo_for_shows_its_hub_avatar(tmp_path):
+    avatar = "https://cdn-avatars.test/org.png"
+    fetcher = FakeFetcher(
+        {
+            f"{API}/providers/Org.png": b"<!doctype html><html>",
+            f"{HF}/api/organizations/Org/avatar": {"avatarUrl": avatar},
+            avatar: _logo("RGB", (0, 0, 0), (200, 0, 0)),
+        }
+    )
+    icons = importer.ProviderIcons(fetcher, {}, tmp_path, API)
+    assert icons.icon("Org") == "/static/catalog_icons/providers/Org.png"
+    assert (tmp_path / "providers" / "Org.png").read_bytes() == fetcher.documents[
+        avatar
+    ]
+
+
+def test_a_logo_named_by_hand_replaces_the_one_found(tmp_path):
+    logos = tmp_path / "logos.yaml"
+    logos.write_text("Org: https://github.com/Org.png\n")
+    logo = _logo("RGB", (0, 0, 0), (200, 0, 0))
+    saved = tmp_path / "providers" / "Org.webp"
+    saved.parent.mkdir()
+    saved.write_bytes(b"RIFF")
+    fetcher = FakeFetcher({"https://github.com/Org.png": logo})
+
+    icons = importer.ProviderIcons(fetcher, {}, tmp_path, API, logos=logos)
+
+    assert icons.icon("Org") == "/static/catalog_icons/providers/Org.png"
+    assert not saved.exists()
+
+
+MS = importer.MODELSCOPE_ENDPOINT
+
+
+def ms_model(repo_id):
+    org, name = repo_id.split("/")
+    return {"Code": 200, "Data": {"Path": org, "Name": name}}
+
+
+def ms_search(name, *found):
+    return {
+        ("PUT", f"{MS}/api/v1/dolphin/models", name): {
+            "Code": 200,
+            "Data": {
+                "Model": {
+                    "Models": [
+                        {
+                            "Path": repo.split("/")[0],
+                            "Name": repo.split("/")[1],
+                            "Downloads": downloads,
+                        }
+                        for repo, downloads in found
+                    ]
+                }
+            },
+        }
+    }
+
+
+@pytest.mark.parametrize(
+    "documents, mapping, expected",
+    [
+        # The same id, as ModelScope spells it.
+        ({f"{MS}/api/v1/models/org/New-8B": ms_model("Org/New-8B")}, "", "Org/New-8B"),
+        # Elsewhere, the organization the file aliases, however downloaded.
+        (
+            ms_search(
+                "New-8B",
+                ("Mirror/New-8B", 900),
+                ("OrgCN/New-8B", 10),
+                ("x/New-8B-FP8", 1),
+            ),
+            "organizations: {org: OrgCN}",
+            "OrgCN/New-8B",
+        ),
+        # What the file maps is taken once ModelScope has it, null for no copy.
+        (
+            {f"{MS}/api/v1/models/Hand/New-8B": ms_model("Hand/New-8B")},
+            "models: {org/new-8b: Hand/New-8B}",
+            "Hand/New-8B",
+        ),
+        ({}, "models: {org/new-8b: null}", None),
+    ],
+)
+def test_a_repository_s_modelscope_id_is_found_by_its_name(
+    tmp_path, documents, mapping, expected
+):
+    path = tmp_path / "modelscope.yaml"
+    path.write_text(mapping)
+    ids = importer.ModelScopeIds(FakeFetcher(documents), path)
+    assert ids.resolve_all(["org/New-8B"]) == {"org/New-8B": expected}
+    assert ids.unresolved == []
+
+
+def test_an_organization_s_models_come_from_where_it_publishes_on_modelscope(
+    tmp_path,
+):
+    documents = {
+        **ms_search("New-8B", ("OrgMS/New-8B", 500), ("Mirror/New-8B", 900)),
+        **ms_search("New-70B", ("OrgMS/New-70B", 800)),
+        # Only a re-upload of this one has the name.
+        **ms_search("New-1B", ("Mirror/New-1B", 50)),
+    }
+    ids = importer.ModelScopeIds(FakeFetcher(documents), tmp_path / "none.yaml")
+
+    assert ids.resolve_all(["org/New-8B", "org/New-70B", "org/New-1B"]) == {
+        "org/New-8B": "OrgMS/New-8B",
+        "org/New-70B": "OrgMS/New-70B",
+        "org/New-1B": None,
+    }
+    assert ids.unresolved == ["org/New-1B"]
+
+
+def test_a_mapping_to_what_modelscope_lacks_is_left_unresolved(tmp_path):
+    path = tmp_path / "modelscope.yaml"
+    path.write_text("models: {org/New-8B: Made/Up}")
+    ids = importer.ModelScopeIds(FakeFetcher({}), path)
+    assert ids.resolve_all(["org/New-8B"]) == {"org/New-8B": None}
+    assert ids.unresolved == ["org/New-8B"]
+
+
+def test_a_name_modelscope_has_no_repository_of_is_left_unresolved(tmp_path):
+    ids = importer.ModelScopeIds(FakeFetcher({}), tmp_path / "none.yaml")
+    assert ids.resolve_all(["org/Gone-1B"]) == {"org/Gone-1B": None}
+    assert ids.unresolved == ["org/Gone-1B"]
+
+
+def test_a_recipe_records_the_modelscope_ids_of_what_it_downloads(tmp_path):
+    documents = {
+        **upstream(),
+        f"{MS}/api/v1/models/org/New-8B": ms_model("org/New-8B"),
+        f"{MS}/api/v1/models/org/New-Draft": ms_model("OrgCN/New-Draft"),
+    }
+    document, _ = importer.import_recipes(
+        FakeFetcher(documents),
+        tmp_path / "recipes.yaml",
+        None,
+        TODAY,
+        90,
+        vllm_api=API,
+        modelscope=importer.ModelScopeIds(FakeFetcher(documents), tmp_path / "x"),
+    )
+
+    (recipe,) = document["recipes"]
+    # The draft model of the spec-decoding feature is one.
+    assert recipe["modelscope_ids"] == {
+        "org/New-8B": "org/New-8B",
+        "org/New-Draft": "OrgCN/New-Draft",
+    }
+    assert list(recipe).index("modelscope_ids") == list(recipe).index("models") + 1
+
+
+@pytest.mark.parametrize(
+    "logo, flipped",
+    [
+        (_logo("RGBA", (0, 0, 0, 0), (255, 255, 255, 255)), True),
+        (_logo("RGBA", (0, 0, 0, 0), (20, 20, 20, 255)), False),
+        (_logo("RGB", (0, 0, 0), (255, 255, 255)), False),
+    ],
+)
+def test_a_light_mark_on_a_transparent_logo_is_saved_dark_on_white(
+    tmp_path, logo, flipped
+):
+    fetcher = FakeFetcher({f"{API}/providers/Org.png": logo})
+    icon = importer.ProviderIcons(fetcher, {}, tmp_path, API).icon("Org")
+    assert icon == "/static/catalog_icons/providers/Org.png"
+
+    saved = (tmp_path / "providers" / "Org.png").read_bytes()
+    assert (saved != logo) == flipped
+    if flipped:
+        image = Image.open(io.BytesIO(saved))
+        assert image.mode == "RGB"
+        assert image.getpixel((0, 0)) == (255, 255, 255)
+        assert image.getpixel((3, 3)) == (0, 0, 0)
+
+
+def test_multi_node_strategies_for_a_model_one_node_holds_are_left_out(tmp_path):
+    document, report = run(upstream(), tmp_path / "recipes.yaml")
+    (recipe,) = document["recipes"]
+
+    assert {v["strategy"] for v in recipe["variants"]} == {
+        "single_node_tp",
+        "single_node_dep",
+        "pd_cluster",
+    }
+    assert {v["hardware"]["id"] for v in recipe["variants"]} == {"h200"}
+    assert "multi-node strategy for a model that fits one node" in (
+        report.skipped.values()
+    )
+
+
+def test_a_pd_launch_is_the_gpustack_mode_with_each_roles_own_parameters(tmp_path):
+    documents = upstream(model={"min_vllm_version": "0.20.0"})
+    document, _ = run(documents, tmp_path / "recipes.yaml")
+    (recipe,) = document["recipes"]
+    pd = next(v for v in recipe["variants"] if v["strategy"] == "pd_cluster")
+    roles = {r["name"]: r for r in pd["disaggregation"]["roles"]}
+
+    assert pd["disaggregation"]["mode"] == "vllm-nixl"
+    # The connector, ports, side channel and cards are the mode's to set.
+    assert pd["backend_parameters"] == [
+        "--data-parallel-size=8",
+        "--enable-expert-parallel",
+    ]
+    assert pd["env"] == {}
+    assert pd["default_features"] == ["tool_calling"]
+    assert roles["prefill"]["backend_parameters"] == ["--max-num-batched-tokens=16384"]
+    assert roles["decode"]["backend_parameters"] == ["--max-num-seqs=64"]
+    assert (roles["prefill"]["gpu_count"], roles["decode"]["gpu_count"]) == (8, 8)
+    # One worker per role.
+    assert (pd["hardware"]["gpu_count"], pd["hardware"]["worker_count"]) == (8, 2)
+    # GPUStack's mode runs from vLLM 0.27.1, above what the recipe needs.
+    assert pd["backend_version"] == ">=0.27.1"
+    assert pd["mode"] == "production"
+
+
+def test_pd_roles_sharing_one_node_split_its_cards(tmp_path):
+    documents = upstream()
+    documents[f"{API}/org/New-8B/strategies/pd_cluster.json"] = pd_rendering(
+        "org/New-8B",
+        prefill={
+            "nodes": 0,
+            "poolGpus": 4,
+            "argv": ["vllm", "serve", "m", "--tensor-parallel-size", "4"],
+        },
+        decode={
+            "nodes": 0,
+            "poolGpus": 4,
+            "argv": ["vllm", "serve", "m", "--tensor-parallel-size", "4"],
+        },
+    )
+    document, _ = run(documents, tmp_path / "recipes.yaml")
+    (recipe,) = document["recipes"]
+    pd = next(v for v in recipe["variants"] if v["strategy"] == "pd_cluster")
+
+    assert (pd["hardware"]["gpu_count"], pd["hardware"].get("worker_count", 1)) == (
+        8,
+        1,
+    )
+    assert [r["gpu_count"] for r in pd["disaggregation"]["roles"]] == [4, 4]
+
+
+@pytest.mark.parametrize(
+    "launch, reason",
+    [
+        (
+            {"hardware": "mi300x"},
+            "no GPUStack PD mode for nixl with the vllm router on amd",
+        ),
+        (
+            {"connector": "mooncake_ascend", "router": "ascend"},
+            "no GPUStack PD mode for mooncake_ascend with the ascend router on nvidia",
+        ),
+        (
+            {"prefill": {"poolGpus": 4}},
+            "PD prefill parallelism disagrees with its cards",
+        ),
+    ],
+)
+def test_a_pd_launch_gpustack_cannot_set_up_as_written_is_left_out(
+    tmp_path, launch, reason
+):
+    documents = upstream()
+    documents[f"{API}/org/New-8B/strategies/pd_cluster.json"] = pd_rendering(
+        "org/New-8B", **launch
+    )
+    document, report = run(documents, tmp_path / "recipes.yaml")
+    (recipe,) = document["recipes"]
+
+    assert "pd_cluster" not in {v["strategy"] for v in recipe["variants"]}
+    assert reason in report.skipped.values()
+
+
+@pytest.mark.parametrize("spread", ["oversized", "recommended"])
+def test_a_model_one_node_does_not_hold_spans_workers_with_the_heads_command(
+    tmp_path, spread
+):
+    if spread == "oversized":
+        # Beyond the 8 × 141 GB of the largest single-node launch on H200.
+        documents = upstream(
+            variants={"default": {"precision": "bf16", "vram_minimum_gb": 1500}}
+        )
+    else:
+        documents = upstream()
+        multi = documents[f"{API}/org/New-8B/strategies/multi_node_tp.json"]
+        documents[f"{API}/org/New-8B/hw/h200.json"].update(
+            {k: multi[k] for k in ("strategy", "deploy_type", "node_count", "env")},
+            argv=None,
+            head_argv=multi["head_argv"],
+        )
+    document, _ = run(documents, tmp_path / "recipes.yaml")
+    (recipe,) = document["recipes"]
+    spanning = next(v for v in recipe["variants"] if v["strategy"] == "multi_node_tp")
+
+    assert spanning["hardware"]["gpu_count"] == 8
+    assert spanning["hardware"]["worker_count"] == 2
+    # GPUStack wires the nodes together; upstream's placeholders go with that.
+    assert spanning["backend_parameters"] == ["--tensor-parallel-size=16"]
+    assert spanning["env"] == {}
+    assert spanning["default_features"] == ["tool_calling"]
+    assert (
+        "worker_count"
+        not in next(
+            v for v in recipe["variants"] if v["strategy"] == "single_node_dep"
+        )["hardware"]
+    )
+
+
+def test_a_configuration_on_a_non_release_image_is_left_out(tmp_path):
+    documents = upstream()
+    documents[f"{API}/org/New-8B/hw/h200.json"][
+        "docker_image"
+    ] = "vllm/vllm-openai:new-8b-preview"
+    document, _ = run(documents, tmp_path / "recipes.yaml")
+
+    (recipe,) = document["recipes"]
+    # The PD launch has an image of its own.
+    assert {v["strategy"] for v in recipe["variants"]} == {
+        "single_node_dep",
+        "pd_cluster",
+    }
+
+
+def test_a_nightly_recipe_is_left_out(tmp_path):
+    documents = upstream(model={"nightly_required": True})
+    document, report = run(documents, tmp_path / "recipes.yaml")
+
+    assert document["recipes"] == []
+    assert report.skipped["org/New-8B"] == "needs a nightly build"
+
+
+def test_a_new_model_outside_the_window_is_not_added(tmp_path):
+    document, report = run(upstream(created="2026-01-01"), tmp_path / "recipes.yaml")
+
+    assert document["recipes"] == []
+    assert report.added == []
+
+
+def test_a_model_the_catalog_names_is_added_whatever_its_age(tmp_path):
+    document, report = run(
+        upstream(created="2026-01-01"),
+        tmp_path / "recipes.yaml",
+        catalog_repos={"org/new-8b", "someone/else"},
+    )
+
+    assert [r["name"] for r in document["recipes"]] == ["org/New-8B"]
+    assert report.added == ["org/New-8B"]
+
+
+def test_catalog_checkpoints_are_read_from_both_hubs(tmp_path):
+    catalog = tmp_path / "catalog.yaml"
+    catalog.write_text(
+        yaml.safe_dump(
+            {
+                "model_sets": [
+                    {
+                        "name": "New-8B",
+                        "specs": [
+                            {"huggingface_repo_id": "Org/New-8B"},
+                            {"model_scope_model_id": "Org/New-8B-FP8"},
+                        ],
+                    }
+                ]
+            }
+        )
+    )
+    assert importer.load_catalog_repos([catalog, tmp_path / "missing.yaml"]) == {
+        "org/new-8b",
+        "org/new-8b-fp8",
+    }
+
+
+def test_a_synced_model_keeps_updating_after_it_ages_out_of_the_window(tmp_path):
+    output = tmp_path / "recipes.yaml"
+    first, _ = run(upstream(created="2026-10-01"), output)
+    write(first, output)
+
+    later = TODAY + datetime.timedelta(days=365)
+    documents = upstream(created="2026-10-01")
+    documents[f"{API}/org/New-8B.json"]["model"]["min_vllm_version"] = "0.40.0"
+    second, report = run(documents, output, today=later)
+
+    (recipe,) = second["recipes"]
+    assert report.updated == ["org/New-8B"]
+    assert recipe["first_synced_at"] == TODAY.isoformat()
+    assert {v["backend_version"] for v in recipe["variants"]} == {">=0.40.0"}
+
+
+def test_a_recipe_upstream_dropped_is_kept_as_last_synced(tmp_path):
+    output = tmp_path / "recipes.yaml"
+    first, _ = run(upstream(), output)
+    write(first, output)
+
+    documents = upstream()
+    documents[f"{API}/models.json"] = []
+    second, report = run(documents, output)
+
+    assert second["recipes"] == first["recipes"]
+    assert report.kept == ["org/New-8B"]
+
+
+def test_an_ascend_configuration_takes_its_version_from_the_image(tmp_path):
+    documents = upstream()
+    recipe = documents[f"{API}/org/New-8B.json"]
+    recipe["meta"]["hardware"] = {"ascend_910c": "verified"}
+    recipe["recommended_command"]["by_hardware"] = {
+        "ascend_910c": "/org/New-8B/hw/ascend_910c.json"
+    }
+    documents[f"{API}/org/New-8B/hw/ascend_910c.json"] = rendering(
+        "ascend_910c",
+        "single_node_tp",
+        ["vllm", "serve", "org/New-8B", "--tensor-parallel-size", "4"],
+        image="quay.io/ascend/vllm-ascend:v0.32.0rc1-a3",
+    )
+    document, _ = run(documents, tmp_path / "recipes.yaml")
+
+    (variant,) = document["recipes"][0]["variants"]
+    assert variant["backend_version"] == ">=0.32.0rc1"
+    assert variant["hardware"]["vendor_variant"] == "a3"
+
+
+COOKBOOK_PAGE = "cookbook/autoregressive/Org/New"
+
+COOKBOOK_CONFIG = """\
+// Images by hardware.
+export const config = {
+  modelName: "New",
+  dockerImages: {
+    h200: "lmsysorg/sglang:v0.5.22-cu130", // a release build
+    "b200": "lmsysorg/sglang:dev-new",
+    'gb300': "lmsysorg/sglang:latest",
+    "h100": (sel) => "lmsysorg/sglang:dev",
+  },
+  curl: `{ "messages": [{"role": "user"}] }`,
+};
+"""
+
+
+def cookbook_entry(hw, mode, gpus, flags, env=None, verified="unverified", **sel):
+    selection = {"hw": hw, "variant": "new", "quant": "fp8", "strategy": mode, **sel}
+    env = env or {}
+    command = "".join(f"{key}={value} \\\n" for key, value in env.items())
+    command += "sglang serve \\\n  " + " \\\n  ".join(flags)
+    return {
+        "hw": hw,
+        "mode": mode,
+        "verified": verified,
+        "gpus": gpus,
+        "env": env,
+        "url": f"https://docs.sglang.io/{COOKBOOK_PAGE}#"
+        + "&".join(f"{k}={v}" for k, v in selection.items()),
+        "command": command,
+    }
+
+
+def cookbook(tmp_path, commands):
+    """An sglang checkout holding the cookbook's exported commands, by repository,
+    and the page and config they come from."""
+    checkout = tmp_path / "sglang"
+    exported = checkout / importer.SGLANG_COMMANDS
+    exported.mkdir(parents=True)
+    for repo_id, entries in commands.items():
+        (exported / f"{repo_id.replace('/', '--')}.json").write_text(
+            json.dumps(entries)
+        )
+    page = checkout / "docs" / f"{COOKBOOK_PAGE}.mdx"
+    page.parent.mkdir(parents=True)
+    page.write_text(
+        '---\ntitle: New\n---\n'
+        'import { config } from "/src/snippets/configs/org/new.jsx";\n'
+        "<Deployment config={config} />\n"
+    )
+    config = checkout / importer.SGLANG_CONFIGS / "org" / "new.jsx"
+    config.parent.mkdir(parents=True)
+    config.write_text(COOKBOOK_CONFIG)
+    return checkout
+
+
+def test_the_sglang_cookbook_contributes_variants_of_the_same_model(tmp_path):
+    h200 = cookbook_entry(
+        "h200",
+        "high-throughput",
+        8,
+        [
+            "--trust-remote-code",
+            "--model-path org/New-8B-FP8",
+            "--tp 8",
+            "--dp 8",
+            "--enable-dp-attention",
+            "--engram-config '{\"placement\": \"cpu\"}'",
+            "--tool-call-parser new",
+            "--host 0.0.0.0",
+            "--port 30000",
+        ],
+        env={"SGLANG_X": "1"},
+        verified="verified",
+    )
+    checkout = cookbook(
+        tmp_path,
+        {
+            "org/New-8B-FP8": [
+                h200,
+                cookbook_entry("b200", "high-throughput", 8, ["--tp 8"]),
+                cookbook_entry("xeon", "high-throughput", 8, ["--tp 8"]),
+            ]
+        },
+    )
+    document, report = run(upstream(), tmp_path / "recipes.yaml", sglang=checkout)
+
+    # The quantized checkpoint joins the recipe of the model it quantizes.
+    (recipe,) = document["recipes"]
+    (sglang,) = [v for v in recipe["variants"] if v["backend"] == "SGLang"]
+    assert sglang["name"] == "sglang:new-8b-fp8:h200:high-throughput"
+    assert sglang["backend_version"] == ">=0.5.22"
+    assert sglang["repo_id"] == "org/New-8B-FP8"
+    assert sglang["quantization"] == "fp8"
+    assert sglang["label"] == "New-8B-FP8"
+    assert (sglang["strategy"], sglang["mode"]) == ("high-throughput", "throughput")
+    assert sglang["verification"] == importer.VERIFIED
+    assert sglang["hardware"]["gpu_count"] == 8
+    assert sglang["backend_parameters"] == [
+        "--trust-remote-code",
+        "--tp=8",
+        "--dp=8",
+        "--enable-dp-attention",
+        '--engram-config={"placement": "cpu"}',
+    ]
+    assert sglang["env"] == {"SGLANG_X": "1"}
+    assert sglang["default_features"] == ["tool_calling"]
+    assert sglang["origin"]["url"] == h200["url"]
+    assert "org/New-8B-FP8" in {m["repo_id"] for m in recipe["models"]}
+    assert report.skipped["org/New-8B-FP8:b200:high-throughput"] == (
+        "non-release image lmsysorg/sglang:dev-new"
+    )
+    assert report.skipped["org/New-8B-FP8:xeon:high-throughput"] == (
+        "hardware not mapped"
+    )
+
+
+def test_a_model_only_the_cookbook_has_runs_on_the_newest_release_for_latest(
+    tmp_path,
+):
+    checkout = cookbook(
+        tmp_path,
+        {
+            "org/Only-1B": [
+                cookbook_entry("gb300", "low-latency", 1, ["--model-path org/Only-1B"]),
+                # No image named: the page runs it on the dev build.
+                cookbook_entry("mi355x", "low-latency", 1, ["--tp 1"]),
+            ]
+        },
+    )
+    documents = {
+        **upstream(),
+        f"{HF}/api/models/org/Only-1B": {"createdAt": "2026-11-01T00:00:00.000Z"},
+    }
+    document, report = run(
+        documents, tmp_path / "recipes.yaml", sglang=checkout, release="0.5.23"
+    )
+
+    recipe = next(r for r in document["recipes"] if r["name"] == "org/Only-1B")
+    (variant,) = recipe["variants"]
+    assert variant["backend_version"] == ">=0.5.23"
+    assert variant["hardware"]["id"] == "gb300"
+    assert recipe["upstream"] == [
+        {
+            "source": importer.SOURCE_SGLANG,
+            "url": f"https://docs.sglang.io/{COOKBOOK_PAGE}",
+        }
+    ]
+    assert report.skipped["org/Only-1B:mi355x:low-latency"] == (
+        "non-release image lmsysorg/sglang:dev"
+    )
+
+
+def test_checkpoints_joining_one_recipe_share_a_feature_with_the_same_flag(tmp_path):
+    def group(repo_id, parser):
+        flags = ["--tp 8", f"--tool-call-parser {parser}"]
+        return importer.SGLangGroup(
+            name=repo_id,
+            commands={repo_id: [cookbook_entry("h200", "low-latency", 8, flags)]},
+        )
+
+    sglang = importer.SGLangImporter(
+        cookbook(tmp_path, {}), importer.load_hardware(), importer.Report(), "0.5.23"
+    )
+    draft = importer.RecipeDraft(name="org/New-8B", title="New-8B")
+    sglang.build(group("org/New-8B-0901", "new"), draft)
+    sglang.build(group("org/New-8B-1001", "new"), draft)
+    sglang.build(group("org/New-8B-1101", "newer"), draft)
+
+    assert [f["args"] for f in draft.features] == [["--tool-call-parser=new"]]
+    params = {v["repo_id"]: v["backend_parameters"] for v in draft.variants}
+    assert params == {
+        "org/New-8B-0901": ["--tp=8"],
+        "org/New-8B-1001": ["--tp=8"],
+        # Another parser than the recipe's feature stays in its own command.
+        "org/New-8B-1101": ["--tp=8", "--tool-call-parser=newer"],
+    }
+
+
+def test_an_upstream_s_configurations_are_kept_once_it_no_longer_carries_them(
+    tmp_path,
+):
+    output = tmp_path / "recipes.yaml"
+    checkout = cookbook(
+        tmp_path,
+        {"org/New-8B": [cookbook_entry("h200", "low-latency", 8, ["--tp 8"])]},
+    )
+    first, _ = run(upstream(), output, sglang=checkout)
+    importer.write_document(first, output)
+    (checkout / importer.SGLANG_COMMANDS / "org--New-8B.json").unlink()
+
+    document, _ = run(upstream(), output, sglang=checkout)
+
+    (before,) = first["recipes"]
+    (recipe,) = document["recipes"]
+    assert recipe["variants"] == before["variants"]
+    assert recipe["upstream"] == before["upstream"]
+
+
+def test_a_config_s_images_are_read_from_its_string_entries():
+    assert importer.js_string_map(COOKBOOK_CONFIG, "dockerImages") == {
+        "h200": "lmsysorg/sglang:v0.5.22-cu130",
+        "b200": "lmsysorg/sglang:dev-new",
+        "gb300": "lmsysorg/sglang:latest",
+    }
+    assert importer.js_string_map(COOKBOOK_CONFIG, "missing") == {}
+
+
+@pytest.mark.parametrize(
+    "hardware_id, name, expected",
+    [
+        ("h800", "NVIDIA H800", True),
+        ("h800", "NVIDIA H800 PCIe", True),
+        ("h20-3e", "NVIDIA H20-3e", True),
+        # A pattern for the H20 must not take an H200 for one.
+        ("h20-3e", "NVIDIA H200", False),
+        ("h200", "NVIDIA H20-3e", False),
+        ("l20", "NVIDIA L20", True),
+        ("l20", "NVIDIA L40S", False),
+    ],
+)
+def test_the_hardware_map_tells_cards_apart(hardware_id, name, expected):
+    entry = importer.hardware_entry(importer.load_hardware(), hardware_id, 1)
+    device = linux_nvidia_26_H200_141gx8().status.gpu_devices[0]
+    device = device.model_copy(update={"name": name})
+    assert gpu_matches(RecipeHardware(**entry), device) is expected
+
+
+@pytest.mark.parametrize(
+    "repo_id, stem",
+    [
+        ("org/New-8B", "new-8b"),
+        ("org/New-8B-FP8", "new-8b"),
+        ("nvidia/DeepSeek-V4-Flash-NVFP4", "deepseek-v4-flash"),
+        ("amd/MiniMax-M3.1-Flash-Quark-MXFP4", "minimax-m3.1-flash"),
+        ("inclusionAI/Ling-3.0-flash-VL-fp4", "ling-3.0-flash-vl"),
+    ],
+)
+def test_a_quantized_checkpoint_shares_its_model_s_stem(repo_id, stem):
+    assert importer.model_stem(repo_id) == stem
+
+
+@pytest.mark.parametrize(
+    "tokens, expected",
+    [
+        (["--tp", "8", "--trust-remote-code"], ["--tp=8", "--trust-remote-code"]),
+        (["--max-model-len=4096"], ["--max-model-len=4096"]),
+        (["--seed", "-1"], ["--seed=-1"]),
+        (["--a", "--b", "x"], ["--a", "--b=x"]),
+    ],
+)
+def test_flags_are_paired_with_their_values(tokens, expected):
+    assert importer.normalize_params(tokens) == expected
+
+
+@pytest.mark.parametrize(
+    "image, release, version",
+    [
+        (None, True, None),
+        ("vllm/vllm-openai:latest", True, None),
+        ("vllm/vllm-openai:v0.31.0", True, "0.31.0"),
+        ("vllm/vllm-openai-rocm:v0.31.0", True, "0.31.0"),
+        ("quay.io/ascend/vllm-ascend:v0.23.0-a5", True, "0.23.0"),
+        ("vllm/vllm-openai:nightly", False, None),
+        ("vllm/vllm-openai-rocm:nightly-92044241", False, None),
+        ("vllm/vllm-openai:qwen38", False, None),
+        ("quay.io/ascend/vllm-ascend:nightly-main-a5", False, None),
+        ("eugr/spark-vllm-b12x:latest", False, None),
+    ],
+)
+def test_only_release_images_are_imported(image, release, version):
+    assert importer.release_image_version(image) == (release, version)
