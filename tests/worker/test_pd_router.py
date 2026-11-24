@@ -800,6 +800,62 @@ def test_catalog_env_is_a_default_the_deployment_can_override():
     assert projected.env["MY_OWN"] == "x"
 
 
+def test_router_env_mode_combines_catalog_defaults_deployment_and_role(monkeypatch):
+    """Router effective env honors env_mode and keeps catalog defaults underneath."""
+    from copy import deepcopy
+
+    from gpustack.schemas.models import RoleSpec, role_effective_model
+    from gpustack.server import pd_mode_catalog
+    from gpustack.worker.pd_router import apply_managed_router
+
+    mode = deepcopy(get_pd_mode("vllm-nixl"))
+    mode.router.env = {"LOG_LEVEL": "error", "DEFAULT": "1"}
+    monkeypatch.setattr(pd_mode_catalog, "get_pd_mode", lambda _: mode)
+
+    merged_model = _pd_model(
+        RoleSpec(
+            name="router",
+            replicas=1,
+            env={"LOG_LEVEL": "info"},
+            env_mode="merge",
+        )
+    )
+    merged_model.env = {"ROUTER_CONFIG": "/etc/config.json", "LOG_LEVEL": "warn"}
+
+    merged = apply_managed_router(
+        role_effective_model(merged_model, "router"),
+        "router",
+        peers=PEERS,
+        variables=VARIABLES,
+    )
+    assert merged.env == {
+        "DEFAULT": "1",
+        "ROUTER_CONFIG": "/etc/config.json",
+        "LOG_LEVEL": "info",
+    }
+
+    replaced_model = _pd_model(
+        RoleSpec(
+            name="router",
+            replicas=1,
+            env=None,
+            env_mode="replace",
+        )
+    )
+    replaced_model.env = {"ROUTER_CONFIG": "/etc/config.json", "LOG_LEVEL": "warn"}
+
+    replaced = apply_managed_router(
+        role_effective_model(replaced_model, "router"),
+        "router",
+        peers=PEERS,
+        variables=VARIABLES,
+    )
+    assert replaced.env == {
+        "DEFAULT": "1",
+        "LOG_LEVEL": "error",
+    }
+
+
 def test_a_router_env_placeholder_is_rendered_not_passed_through():
     """Same failure the whole template layer exists for: an unrendered
     {{worker_ip}} reached a container once and became `ZMQError: No such

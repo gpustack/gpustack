@@ -68,6 +68,15 @@ inherits both. One image therefore carries your router beside the engine and
 dispatches on the role, which is the same work as naming it in two places
 without the second place to keep in sync.
 
+**Role environment variables**
+
+When the deployment defines environment variables, each role offers an environment mode. New roles default to **Inherit and override**.
+
+- **Inherit and override** (`env_mode: merge`) combines deployment and role variables. The role value wins for each matching key.
+- **Use only role variables** (`env_mode: replace`) uses the role's own map. An empty role map supplies no user variables.
+
+The selected mode stays saved when the deployment has no environment variables and the selector is hidden. With `env_mode` omitted or `null`, a role's `env: null` inherits the deployment map. An explicit map, including `{}`, replaces it. For a managed router, applicable PD recipe defaults supply any variables missing from the router's effective environment.
+
 ## How a group starts
 
 The order is not incidental and is worth knowing, because it is what you will
@@ -351,10 +360,10 @@ KV representations. NIXL's recurrent-state transfer requires
 `VLLM_ALLOW_CHUNKED_LOCAL_ATTN_WITH_HYBRID_KV_CACHE` is checked together with the
 HMA flags. Explicit attention backend choices are also compared.
 
-A role with an unset environment inherits the deployment's environment; an
-explicit dictionary replaces it, including an empty dictionary. Model-dependent
-checks use the source configuration and role overrides. Unknown configurations,
-runtime versions and transfer layouts are reported through `pairing_unverified`.
+These checks use each role's effective environment according to its environment
+mode. Model-dependent checks also use the source configuration. Unknown
+configurations, runtime versions and transfer layouts are reported through
+`pairing_unverified`.
 Network addresses, ports, device names and performance settings may differ between
 roles. Experimental layout permutation remains subject to the engine's direction
 and HMA restrictions.
