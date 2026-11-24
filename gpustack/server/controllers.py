@@ -195,6 +195,14 @@ from gpustack.schemas.inference_backend_source import (
     reconcile_backend,
 )
 from gpustack.server.catalog import read_builtin_catalog_text
+from gpustack.server.catalog_recipes import (
+    NO_RECIPES,
+    catalog_source_contents,
+    inline_recipe_fields,
+    read_packaged_recipes,
+    recipe_fields,
+    reconcile_recipe_entries,
+)
 from gpustack.schemas.source import SourceTypeEnum
 from gpustack.server.sources.core import gather_and_merge, sha256_of
 from gpustack.server.bus import (
@@ -6196,12 +6204,22 @@ class CatalogSourceController:
     async def _reconcile(self):
         try:
             async with async_session() as session:
-                await gather_and_merge(session, CatalogSource, reconcile_catalog)
+                # Ordered as every kind is, but with the platform's catalog
+                # beneath an admin's that includes its entries.
+                contents = catalog_source_contents(await CatalogSource.all(session))
+                await reconcile_catalog(session, contents)
         except Exception as e:
             logger.error(f"Failed to reconcile catalog model entries: {e}")
+        try:
+            async with async_session() as session:
+                await reconcile_recipe_entries(session)
+        except Exception as e:
+            logger.error(f"Failed to reconcile deployment recipes: {e}")
 
     async def _seed_builtin_source(self):
-        """Upsert the BUILTIN CatalogSource from the packaged catalog.
+        """Upsert the BUILTIN CatalogSource from the packaged catalog and the
+        packaged recipe document beside it — or the recipes a catalog file the
+        server is configured with lists itself.
 
         The content is refreshed to the newest packaged catalog on every start
         (so a GPUStack upgrade ships it), while the user's ``enabled`` toggle on
@@ -6215,6 +6233,14 @@ class CatalogSourceController:
         except Exception as e:
             logger.error(f"Failed to seed built-in catalog source: {e}")
             return
+        try:
+            recipes = await inline_recipe_fields(content)
+            if recipes["recipe_content"] is None:
+                recipes = recipe_fields(await asyncio.to_thread(read_packaged_recipes))
+        except Exception as e:
+            # The catalog still seeds: its models deploy without recipes.
+            logger.error(f"Failed to read the built-in deployment recipes: {e}")
+            recipes = dict(NO_RECIPES)
 
         content_hash = sha256_of(content)
         async with async_session() as session:
@@ -6228,6 +6254,7 @@ class CatalogSourceController:
                 # "did this change" has one answer everywhere.
                 if (
                     existing.content_hash == content_hash
+                    and existing.recipe_content_hash == recipes["recipe_content_hash"]
                     and existing.source_type == SourceTypeEnum.BUILTIN
                 ):
                     return
@@ -6237,6 +6264,7 @@ class CatalogSourceController:
                         "content": content,
                         "content_hash": content_hash,
                         "source_type": SourceTypeEnum.BUILTIN,
+                        **recipes,
                     },
                 )
             else:
@@ -6248,6 +6276,7 @@ class CatalogSourceController:
                         content=content,
                         content_hash=content_hash,
                         enabled=True,
+                        **recipes,
                     ),
                 )
 
