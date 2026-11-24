@@ -130,6 +130,7 @@ from gpustack.server.cache_provider_catalog import (
     get_cache_provider,
 )
 from gpustack.validation.pd.pairing import undecidable_factors
+from gpustack.utils.envs import should_skip_model_evaluation
 from gpustack.server import pd_membership
 from gpustack.server.pd_membership import outcome_for as membership_outcome_for
 from gpustack.server.cache_services import resolve_instance_cache_config_safe
@@ -4092,6 +4093,8 @@ def _pd_pairing_roles(model: Model) -> Tuple[Optional[RoleSpec], Optional[RoleSp
 
 def _pairing_unverified(model: Model) -> bool:
     """Whether a pairing factor has an unresolved effective value."""
+    if should_skip_model_evaluation(getattr(model, "env", None)):
+        return False
     prefill, decode = _pd_pairing_roles(model)
     if prefill is None or decode is None:
         return False

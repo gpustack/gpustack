@@ -10,6 +10,7 @@ from typing import Optional, Union
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from gpustack.schemas.models import Model, ModelCreate, ModelSpecBase, ModelUpdate
+from gpustack.utils.envs import should_skip_model_evaluation
 
 
 async def validate_pd_config(
@@ -27,6 +28,7 @@ async def validate_pd_config(
         cluster_id: The cluster selected by the caller.
         stored: The stored deployment supplying omitted update fields.
     """
+    from gpustack.validation.pd.common import effective_model_spec
     from gpustack.validation.pd.pairing import validate_role_pairing
     from gpustack.validation.pd.placement import validate_gather_layer
     from gpustack.validation.pd.roles import validate_roles
@@ -36,9 +38,21 @@ async def validate_pd_config(
     )
 
     validate_roles(model_in, stored=stored)
-    config = await resolve_pairing_model_config(model_in, stored=stored)
-    validate_role_pairing(model_in, stored=stored, pretrained_config=config)
-    await validate_pd_mode_runtime(
-        session, model_in, cluster_id=cluster_id, stored=stored
+    effective = effective_model_spec(model_in, stored)
+    skip_evaluation = should_skip_model_evaluation(effective.env)
+    config = (
+        None
+        if skip_evaluation
+        else await resolve_pairing_model_config(model_in, stored=stored)
     )
+    validate_role_pairing(
+        model_in,
+        stored=stored,
+        pretrained_config=config,
+        skip_compatibility=skip_evaluation,
+    )
+    if not skip_evaluation:
+        await validate_pd_mode_runtime(
+            session, model_in, cluster_id=cluster_id, stored=stored
+        )
     await validate_gather_layer(session, model_in, cluster_id=cluster_id, stored=stored)
