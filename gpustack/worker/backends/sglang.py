@@ -510,6 +510,8 @@ class SGLangServer(InferenceServer):
         # Persist the compiled kernel caches so repeated starts don't recompile.
         # From v0.5.18 SGLang also redirects the Triton/Inductor/FlashInfer caches here.
         self._set_cache_env(env, "SGLANG_CACHE_DIR", "sglang")
+        # And what SGLang downloads itself, so they don't download again.
+        self._set_hub_cache_env(env)
 
         # Apply distributed environment variables
         if is_distributed:

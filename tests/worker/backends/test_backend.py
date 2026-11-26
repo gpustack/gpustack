@@ -1953,6 +1953,27 @@ def test_set_cache_env_defaults_to_config_cache_dir(
     assert env == {}
 
 
+@pytest.mark.parametrize("backend_class", [VLLMServer, SGLangServer])
+def test_a_backend_s_own_downloads_persist_apart_from_the_model_cache(
+    tmp_path, backend_class
+):
+    backend = backend_class.__new__(backend_class)
+    backend._config = types.SimpleNamespace(cache_dir=str(tmp_path))
+
+    env = {}
+    backend._set_hub_cache_env(env)
+    assert env == {
+        "HF_HUB_CACHE": str(tmp_path / "hub-cache" / "huggingface"),
+        "MODELSCOPE_CACHE": str(tmp_path / "hub-cache" / "modelscope"),
+    }
+
+    # A Hugging Face home set already decides where its cache is.
+    env = {"HF_HOME": "/data/hf"}
+    backend._set_hub_cache_env(env)
+    assert "HF_HUB_CACHE" not in env
+    assert env["MODELSCOPE_CACHE"] == str(tmp_path / "hub-cache" / "modelscope")
+
+
 @pytest.mark.parametrize("backend_class, variable, subdirectory", CACHE_ENV_BACKENDS)
 def test_set_cache_env_respects_user_override(
     tmp_path, backend_class, variable, subdirectory

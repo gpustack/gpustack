@@ -1286,6 +1286,8 @@ class VLLMServer(InferenceServer):
 
         # Persist the torch compile cache so repeated starts don't recompile.
         self._set_cache_env(env, "VLLM_CACHE_ROOT", "vllm")
+        # And what vLLM downloads itself, so they don't download again.
+        self._set_hub_cache_env(env)
 
         # Apply LMCache environment variables if extended KV cache is enabled
         self._set_lmcache_env(env)
