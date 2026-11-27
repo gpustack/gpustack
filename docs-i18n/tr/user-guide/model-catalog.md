@@ -145,6 +145,10 @@ Hangi tariflerin geçerli olacağı katalogla aynı sırayı izler — kendi kat
 
 Bir tarifin alabileceği alanlar [Model Katalog Şeması](#model-catalog-schema) bölümünde listelenmiştir.
 
+Dağıtım formunda ve kataloğun dağıtım çekmecesinde **Tarif** alanı, bir modelin yapılandırmalarını adlarıyla listeler: kontrol noktası, yazıldığı donanım, arka uç, neye göre ayarlandığı ve vLLM için modeli nasıl yerleştirdiği; örneğin `DeepSeek-R1 · H200×8 · vLLM · Throughput-oriented · DEP` veya `DeepSeek-R1 · H200×8×2 nodes · vLLM · Production-oriented · PD`. Kümeye uyanlar önce gelir, diğer donanımlar için olanlar istenince gösterilir; her grupta modelin kendi yapılandırmaları herhangi bir model için olanlardan önce gelir. Yapılandırmalar şu sırayla listelenir ve form açıldığında dağıtılabilen ilki uygulanır: kümeye ne kadar uyduğu, ardından kendi yapılandırmalarınız platformunkilerden önce, ardından tek bir düğümde çalışanlar birden çok düğüme yayılanlardan veya prefill ile decode'u ayıranlardan önce; katalog kartından dağıtırken de kartın kendi kontrol noktası tarifin diğer kontrol noktalarından önce. Listenin altındaki **Tarif Oluşturucu**, bir yapılandırmayı seçenek seçenek (arka uç, donanım, kontrol noktası, strateji) seçmenizi, özelliklerini açıp kapatmanızı, ayarlamanızı ve parametrelerini önizlemenizi sağlar. Orada değiştirilen bir yapılandırma alanda “ayarlandı” olarak işaretlenir.
+
+Yöneticiler ve kuruluş sahipleri tarifleri belge yazmadan **Model Kataloğu** sayfasında da yönetebilir: sayfayı **Dağıtım Tarifleri** görünümüne geçirerek her satırda bir yapılandırma ve modeli bir sütun olarak tüm yapılandırmaları listeleyebilir, birini doğrudan dağıtabilir, bir model ya da herhangi bir model için kendi yapılandırmanızı ekleyebilir, herhangi bir yapılandırmayı başlangıç noktası olarak klonlayabilir, kendi yapılandırmalarınızı düzenleyip silebilirsiniz. Bir yapılandırmanın **Görünen adı**, aşağıda seçtiklerinizden doldurulan model, donanım ve arka uçla başlar ve verdiğiniz bir adla biter, örneğin `Qwen3-8B · H200×1 · vLLM · long-context`; tarif listesi ve dağıtım formunun **Tarif** alanı onu bu adla gösterir. Bir yapılandırma klonlanırken adının sonuna `-copy` eklenmiş hali önerilir. Herhangi bir model için yazılan yapılandırma bir kontrol noktası belirtmez: adı **Herhangi bir model** ile başlar, **Tarif** alanında modelin kendi yapılandırmalarından sonra, **Tarif Oluşturucu**da ise model listesinde modelin kendi tarifinin yanında **Herhangi bir model** olarak listelenir; seçildiğinde arka ucu, sürümü, parametreleri ve ortam değişkenlerini ayarlar; model dağıtımda belirtilen olarak kalır. Bir dağıtımın işlem menüsündeki **Tarif Olarak Kaydet**, onun arka ucunu, sürümünü, parametrelerini ve ortam değişkenlerini ve üzerinde çalıştığı GPU'ları doldurur. Modelin belirtilecek bir deposu yoksa veya küme modelin hub'ına erişemiyorsa (örneğin çevrimdışıysa), kaynak olarak **Yerel Yol**'u seçin ve modeli içeren sunucu veya worker dizinini girin: model oradaki `config.json` dosyasından tanınır, böylece modelin yerel yoldan dağıtımlarına da bu yapılandırma sunulur. Yerel yoldan yapılmış bir dağıtım da bu şekilde kaydedilir. Bu şekilde eklenen yapılandırmalar tüm katalogların üstünde yer alır ve özel sağlanan olarak gösterilir. Bir kuruluş sahibinin eklediği yapılandırmalar kuruluşa aittir: yalnızca kuruluşun üyeleri bunları **Tarifler** listesinde, dağıtım formunda ve katalog kartlarında görür; orada platformun tariflerine katılırlar. Başka bir kuruluşun yapılandırmaları asla gösterilmez. Bir yöneticinin herhangi bir kuruluşta işlem yapmadan eklediği yapılandırmalar platformundur ve tüm kuruluşlar tarafından görülür. Hiçbir kuruluşta işlem yapmayan bir yönetici, tüm kuruluşların yapılandırmalarını platformunkilerle birlikte listeler; bir kuruluşta işlem yaparken yalnızca o kuruluşunkileri görür. **Model Adı**, yeni yapılandırmanın hangi modele ait olduğunu belirtir: mevcut bir modelin adını girmek onu o modelin tarifine ekler, yeni bir ad girmek yeni bir model içindir. Tüm yapılandırmaları size ait olan bir model yalnızca **Dağıtım Tarifleri** içinde listelenir, **Model Kataloğu** kartı olmaz; çünkü ona simge veya yayın tarihi verecek bir yer yoktur. Modeli bir katalog kaynağı üzerinden eklemek ona bir kart verir ve bu yapılandırmalar o karta katılır. Kontrol noktasını zaten listeleyen tarifin modeli otomatik doldurulur (örneğin `Qwen/Qwen3-8B-FP8` için Qwen3-8B), yoksa kontrol noktasının kendi adı; ince ayarın yapıldığı model gibi aynı yapıdaki modeller yalnızca önerilir, çünkü `config.json` bir modeli ondan türetilen yeniden sıralayıcıdan ayıramaz. Bir tarifin listelediği kontrol noktası dağıtılırken önce onun için yazılan yapılandırmalar, ardından tarifin aynı şekilde saklanan (örneğin nicemlenmemiş) kontrol noktaları için olan diğer yapılandırmaları sunulur.
+
 ### Model Katalog Şeması { #model-catalog-schema }
 
 Model Kataloğu YAML dosyası şu bölümleri içerir:
@@ -213,7 +217,8 @@ Bir tarifin her modeli şu alanlara sahiptir:
 
 | Alan | Tür | Açıklama |
 | --- | --- | --- |
-| repo_id | string | Kontrol noktasının deposu. |
+| repo_id | string | Kontrol noktasının deposu; yalnızca yerel kopyasıyla bilinen bir kontrol noktası için dizini. |
+| local_path | string | İsteğe bağlı, özel bir tarifte. Kontrol noktasının bir kopyasını içeren sunucu veya worker dizini: internet erişimi olmayan bir küme için `config.json` hub yerine buradan okunur. |
 | fingerprint | string | *Generated.* `config.json` dosyasının mimari ve boyut alanlarının özeti; yerel bir kopyayı, ince ayarlı bir modeli veya başka bir yayımcının nicemlemesini bu model olarak tanır. |
 | quantization_key | string | *Generated.* Ağırlıklarının nasıl saklandığı, `config.json` dosyasından okunur. |
 
@@ -222,31 +227,33 @@ Bir tarifin her yapılandırması şu alanlara sahiptir:
 | Alan | Tür | Açıklama |
 | --- | --- | --- |
 | name | string | Tarif içinde benzersizdir. |
-| backend | string | Çıkarım arka ucu, örneğin `vLLM`, `SGLang`. |
-| backend_version | string | İsteğe bağlı. `>=0.30.0` gibi bir sürüm kısıtı. Kümede bunu karşılayan en yüksek sürüm kullanılır; atlanırsa herhangi bir sürüm olur. |
+| backend | string | Çıkarım arka ucu, örneğin `vLLM`, `SGLang`; ya da adıyla özel bir arka uç, örneğin `llamacpp-custom`; dağıtım imajı ve başlatma komutunu arka ucun tanımından alır. |
+| backend_version | string | İsteğe bağlı. `>=0.30.0` gibi bir sürüm kısıtı. Kümede bunu karşılayan en yüksek sürüm kullanılır; atlanırsa herhangi bir sürüm olur. PEP 440 biçiminde yazılmamış bir sürüm (özel arka uçlarda olabileceği gibi `b5000`) yalnızca tam olarak, `==b5000`, belirtilebilir ya da atlanır. |
 | repo_id | string | Dağıttığı kontrol noktası. |
-| source | string | İsteğe bağlı. `repo_id` deposunun bulunduğu merkez: `huggingface` (varsayılan) veya `model_scope`. |
+| source | string | İsteğe bağlı. `repo_id` deposunun bulunduğu merkez: `huggingface` (varsayılan) veya `model_scope`; ya da özel bir tarifte, sunucu veya worker üzerindeki diziniyle bilinen bir kontrol noktası için `local_path`, bu durumda `repo_id` o dizindir. |
 | quantization | string | İsteğe bağlı. Gösterilen hassasiyet, örneğin `fp8`. |
 | label, description | string | İsteğe bağlı. Hassasiyetinden fazlasını anlatıyorsa kontrol noktasının adı ve açıklaması. |
 | vram_gb | int | İsteğe bağlı. Gereken GPU belleği. Yayıldığı sayıda en büyük worker'ın toplamından fazlasını gerektiren bir yapılandırma dağıtılamaz olarak sunulur. |
-| mode | string | İsteğe bağlı. Neye göre ayarlandığı: `latency`, `throughput` veya `balanced`. |
+| mode | string | İsteğe bağlı. Neye göre ayarlandığı: `latency`, `throughput`, `balanced` veya `production`. |
 | strategy, strategy_label | string | İsteğe bağlı. Modeli nasıl yerleştirdiği, örneğin `single_node_tp`, ve gösterilen ad. |
+| strategy_short | string | İsteğe bağlı. Stratejinin yapılandırma adında gösterilen kısa adı, örneğin `DEP`. Belirtilmezse vLLM Recipes stratejileri kendi kısa adlarını (`TP`, `TEP`, `DEP`, `DPA+TP`, `TP+DP`, `TP+PP`, `PD`) alır, diğerleri almaz. |
 | hardware | hardware | İsteğe bağlı. Yazıldığı kart ve bir kopyanın kaç tane aldığı. Atlanırsa her donanım için sunulur. |
 | backend_parameters | list of str | Arka ucun parametreleri, `--flag=value` biçiminde. |
 | env | map of str to str | İsteğe bağlı. Ortam değişkenleri. |
-| disaggregation | disaggregation | İsteğe bağlı. Prefill ve decode ayrı üyelerce sunulur: dağıtımda kullanılan GPUStack PD `mode` değeri (örneğin `vllm-nixl`) ve `roles`. Yukarıdaki parametreler ve ortam değişkenleri iki rolde de kullanılır; `hardware` iki rolü birlikte kapsar. |
+| disaggregation | disaggregation | İsteğe bağlı. Prefill ve decode ayrı üyelerce sunulur: dağıtımda kullanılan GPUStack PD `mode` değeri (örneğin `vllm-nixl`) ve `roles`: prefill, decode ve isteğe bağlı olarak GPUStack'in bu mod için çalıştırdığı yönlendirici ile varyantın ona ekledikleri. Dağıtımın kendi yönlendiricisi (arka uç, imaj veya komut) tarifin parçası değildir; böyle bir dağıtım tarif olarak kaydedilirken bu belirtilir. Yukarıdaki parametreler ve ortam değişkenleri iki rolde de kullanılır; `hardware` iki rolü birlikte kapsar. |
 | features | list of str | İsteğe bağlı. Açabileceği, tarifin (bu arka uca ait) özelliklerinin adları. |
 | default_features | list of str | İsteğe bağlı. Varsayılan olarak açık olanlar. |
 | default_modes | map of str to str | İsteğe bağlı. Modları olan bir özellik için bu yapılandırmada başladığı mod; özelliğin `default_mode` değerinden önce gelir. |
 | verification | string | *Generated.* Onu yazıldığı gibi kimin çalıştırdığı: `upstream-verified`, `upstream-supported` veya `upstream-provided`. Kendi kataloğunuzdaki bir tarif, ne yazarsa yazsın `custom-provided` olarak gösterilir; oradaki bir model kümesinin belirtimleri gibi. |
 | origin | origin | Nereden alındığı: `source` (kaynak gösterimi olarak gösterilir) ve isteğe bağlı olarak `url`, `ref` ile kaynak projedeki `hardware`, `strategy` ve `variant` adları. |
+| title | string | *Oluşturulur.* Gösterildiği ad: kontrol noktası, donanım, arka uç, neye göre ayarlandığı ve `strategy_short`; örneğin `DeepSeek-R1 · H200×8 · vLLM · Throughput-oriented · DEP`. İki yapılandırma aynı adı alacaksa ve kontrol noktaları farklı yayıncılardansa, yayıncı kontrol noktası adından sonra parantez içinde yazılır, örneğin `Kimi-K2.6-NVFP4 (RedHatAI)`; aksi halde sona kaynak projedeki yapılandırma adı eklenir. Varyantın belirtmediği donanım `Any hardware` ile gösterilir; özel bir arka uç, aynı adlı yerleşik arka uçtan ayırt edilmesi için `-custom` sonekini korur. Arayüzde oluşturulan kendi yapılandırmanız, mod ve strateji yerine `name` değeriyle biter, örneğin `Any model · Any hardware · vLLM · any-qwen`. |
 
 Bir yapılandırmanın donanımı şu alanlara sahiptir:
 
 | Alan | Tür | Açıklama |
 | --- | --- | --- |
 | id, label | string | Kart için bir kimlik ve gösterilen ad. |
-| vendor | string | Worker'ların bildirdiği GPU üreticisi: `nvidia`, `amd`, `ascend` veya `thead`. |
+| vendor | string | Worker'ların bildirdiği GPU üreticisi: `nvidia`, `amd`, `ascend`, `hygon`, `mthreads`, `iluvatar`, `cambricon`, `metax` veya `thead`. |
 | vendor_variant | string | İsteğe bağlı. Ascend için CANN varyantı: `910b`, `a3` veya `950`. |
 | gpu_names | list of str | İsteğe bağlı. Aygıt adıyla eşleştirilen desenler, örneğin `H200*`; atlanırsa üreticinin her kartı eşleşir. |
 | gpu_count | int | Bir kopyanın yayıldığı her worker üzerinde kaç kart aldığı. |
@@ -257,7 +264,7 @@ Bir yapılandırmanın disaggregation alanındaki her rol şu alanlara sahiptir:
 
 | Alan | Tür | Açıklama |
 | --- | --- | --- |
-| name | string | `prefill` veya `decode`. PD modunun router'ını GPUStack kendisi ekler. |
+| name | string | `prefill`, `decode` veya `router`. PD modunun router'ını GPUStack kendisi ekler; `router` rolü ona eklenenleri verir: yalnızca kendi `backend_parameters` ve `env` değerleri, modelinkiler olmadan; `gpu_count` ve `worker_count` kullanmaz. |
 | gpu_count | int | Rolün üyesinin yayıldığı her worker üzerinde kaç kart aldığı. |
 | worker_count | int | İsteğe bağlı. Üyenin kaç worker'a yayıldığı. Varsayılanı `1`. |
 | backend_parameters, env | list / map | İsteğe bağlı. Rolün, yapılandırmanın kendi parametreleri ve ortam değişkenlerine ek olarak kullandıkları. |

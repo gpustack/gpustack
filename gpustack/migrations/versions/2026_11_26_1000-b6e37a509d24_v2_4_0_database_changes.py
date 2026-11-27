@@ -87,6 +87,10 @@ Bundles the pre-release schema changes for v2.4.0:
    to nullable lets empty strings persist on openGauss while
    ``NullToEmptyString`` maps ``NULL`` back to ``""`` on read.
 
+10. Deployment recipes: the companion document on each catalog source,
+    a payload hash on catalog entries, and custom recipes scoped by owner
+    and model with optimistic concurrency control.
+
 Revision ID: b6e37a509d24
 Revises: f8c4a291bd65
 Create Date: 2026-11-26 10:00:00.000000
@@ -118,6 +122,11 @@ CATALOG_MODEL_ENTRIES = 'catalog_model_entries'
 # tells a changed row apart. A row written before it has none until it next
 # changes.
 PAYLOAD_HASH = 'payload_hash'
+
+# The recipes managed in the UI, one model per row, an Org's own or the
+# platform's (no owner); the platform's materialize into catalog_model_entries
+# beside the catalog sources' recipes.
+CUSTOM_RECIPES = 'custom_recipes'
 
 # Tables that carry per-request or rolled-up model usage quantities.
 _USAGE_TABLES = (
@@ -340,6 +349,25 @@ def upgrade() -> None:
     _create_router_source_tables()
     _upgrade_router_override_nullable_strings()
 
+    if not table_exists(CUSTOM_RECIPES):
+        op.create_table(
+            CUSTOM_RECIPES,
+            sa.Column('created_at', gpustack.schemas.common.UTCDateTime(), nullable=False),
+            sa.Column('updated_at', gpustack.schemas.common.UTCDateTime(), nullable=False),
+            sa.Column('deleted_at', gpustack.schemas.common.UTCDateTime(), nullable=True),
+            sa.Column('name', sqlmodel.sql.sqltypes.AutoString(), nullable=False),
+            sa.Column('recipe', sa.JSON(), nullable=False),
+            sa.Column('owner_principal_id', sa.Integer(), nullable=True),
+            sa.Column('id', sa.Integer(), nullable=False),
+            sa.ForeignKeyConstraint(
+                ['owner_principal_id'], ['principals.id'], ondelete='CASCADE'
+            ),
+            sa.PrimaryKeyConstraint('id'),
+            sa.UniqueConstraint(
+                'name', 'owner_principal_id', name='uix_custom_recipes_name_per_owner'
+            ),
+        )
+
     if table_exists(CATALOG_SOURCES):
         columns = (
             # LONGTEXT on MySQL, as ``content`` is: the document runs to megabytes.
@@ -365,6 +393,9 @@ def upgrade() -> None:
 def downgrade() -> None:
     if table_exists(CATALOG_MODEL_ENTRIES) and column_exists(CATALOG_MODEL_ENTRIES, PAYLOAD_HASH):
         op.drop_column(CATALOG_MODEL_ENTRIES, PAYLOAD_HASH)
+
+    if table_exists(CUSTOM_RECIPES):
+        op.drop_table(CUSTOM_RECIPES)
 
     if table_exists(CATALOG_SOURCES):
         for name in reversed(RECIPE_DOCUMENT_COLUMNS):

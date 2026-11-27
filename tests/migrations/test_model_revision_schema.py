@@ -306,6 +306,7 @@ def test_v24_bundle_adds_only_missing_nullable_columns(monkeypatch, dialect):
     # usage tables also get their image counters there, NOT NULL with a
     # server default; they are tracked so the set arithmetic stays honest
     # but are covered by test_image_usage_columns_migration.
+    hash_type = "VARCHAR(255)" if dialect.name == "mysql" else "VARCHAR"
     expected = {
         ("inference_backends", "backend_family"): "VARCHAR(255)",
         ("benchmarks", "env"): "JSON",
@@ -317,6 +318,12 @@ def test_v24_bundle_adds_only_missing_nullable_columns(monkeypatch, dialect):
         ("model_instances", "adapter_state"): "JSON",
         ("benchmarks", "dataset_image"): "JSON",
         ("model_route_targets", "groups"): "JSON",
+        ("catalog_sources", "recipe_content"): (
+            "LONGTEXT" if dialect.name == "mysql" else "TEXT"
+        ),
+        ("catalog_sources", "recipe_content_hash"): hash_type,
+        ("catalog_sources", "recipe_remote_hash"): hash_type,
+        ("catalog_model_entries", "payload_hash"): hash_type,
     }
     usage_columns = {
         (table, column)
