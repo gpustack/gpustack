@@ -141,6 +141,10 @@ Which recipes serve follows the same order as the catalog — your own catalog, 
 
 The fields a recipe takes are listed in [Model Catalog Schema](#model-catalog-schema).
 
+In the deployment form and the catalog's deploy drawer, the **Deployment Recipe** field lists a model's configurations by name: the checkpoint, the hardware it was written for, the backend, what it is tuned for and, for vLLM, how it lays the model out, e.g. `DeepSeek-R1 · H200×8 · vLLM · Throughput-oriented · DEP` or `DeepSeek-R1 · H200×8×2 nodes · vLLM · Production-oriented · PD`. Those that fit the cluster come first and those for other hardware on request, the model's own ahead of configurations for any model in each. The configurations are listed, and the first that deploys is applied when the form opens, in this order: how well they fit the cluster, then your own ahead of the platform's, then those served from a single worker ahead of those spanning several workers or splitting prefill and decode, and, deploying from a catalog card, the card's own checkpoint ahead of the recipe's others. **Recipe Builder**, at the foot of the list, picks a configuration one option at a time (backend, hardware, checkpoint, strategy), turns its features on or off, tunes it, and previews its parameters. A configuration changed there is marked *adjusted* in the field.
+
+Admins and organization owners can also manage recipes on the **Model Catalog** page without writing a document: switch it to **Deployment Recipes** to list every configuration, one per row with its model as a column, deploy one directly, add a configuration of your own for a model or for any model, clone any configuration to start from, and edit or delete your own. A configuration's **Display Name** starts with its model, hardware and backend, filled in from what you choose below it, and ends in a name you give it, e.g. `Qwen3-8B · H200×1 · vLLM · long-context`; the recipe list and the deployment form's **Deployment Recipe** field show it by it. Cloning a configuration suggests its name followed by `-copy`. A configuration for any model names no checkpoint: its name starts with **Any model**, it is listed in the **Deployment Recipe** field after the model's own, and as **Any model** in **Recipe Builder**'s model list, beside the model's recipe, it sets the backend, version, parameters and environment variables, and the model stays the one the deployment names. A deployment's action menu offers **Save as Recipe**, which fills in its backend, version, parameters and environment variables, and the GPUs it runs on. Where the model has no repository to name, or the cluster cannot reach its hub, as offline, choose **Local Path** as its source and give the directory on the server or a worker that holds it: the model is identified from the `config.json` there, so deployments of it from a local path are offered the configuration. Saving a deployment from a local path fills it in this way. Configurations added this way sit above every catalog's and are shown as custom-provided. Those an organization owner adds belong to the organization: only its members see them, in the **Recipes** list, the deployment form and the catalog's cards, where they join the platform's recipes; another organization's are never shown. Those an admin adds without acting in an organization are the platform's, which every organization sees. An admin acting in no organization lists every organization's configurations beside the platform's; acting in one, that organization's. **Model Name** says which model a new one belongs to: enter an existing model's name to add it to that model's recipe, or a new name for a new model. A model whose configurations are all your own is listed under **Deployment Recipes** only, not as a **Model Catalog** card, as nothing gives it an icon or a release date; adding the model through a catalog source gives it a card, which its configurations join. The model whose recipe already lists the checkpoint is filled in, e.g. Qwen3-8B for `Qwen/Qwen3-8B-FP8`, else the checkpoint's own name; models built alike, such as the one a fine-tune was trained from, are only suggested, since `config.json` cannot tell a model from its reranker. Deploying a checkpoint a recipe lists offers the configurations written for it first, then the recipe's others for checkpoints stored the same way, such as unquantized.
+
 ### Model Catalog Schema
 
 The Model Catalog YAML file contains the following sections:
@@ -209,7 +213,8 @@ Each model of a recipe has the following fields:
 
 | Field            | Type   | Description |
 |------------------|--------|-------------|
-| repo_id          | string | The checkpoint's repository. |
+| repo_id          | string | The checkpoint's repository, or for one known by its local copy alone, its directory. |
+| local_path       | string | Optional, on a custom recipe. A directory on the server or a worker holding a copy of the checkpoint: its `config.json` is read from there instead of from the hub, as a cluster without internet access needs. |
 | fingerprint      | string | *Generated.* A hash of the architecture and size fields of its `config.json`, which identifies a local copy, a fine-tune or another publisher's quantization as this model. |
 | quantization_key | string | *Generated.* How its weights are stored, read from its `config.json`. |
 
@@ -218,31 +223,33 @@ Each variant of a recipe has the following fields:
 | Field              | Type              | Description |
 |--------------------|-------------------|-------------|
 | name               | string            | Unique within the recipe. |
-| backend            | string            | The inference backend, e.g. `vLLM`, `SGLang`. |
-| backend_version    | string            | Optional. A version specifier such as `>=0.30.0`. The highest version available on the cluster that satisfies it is used; left out, any version is. |
+| backend            | string            | The inference backend, e.g. `vLLM`, `SGLang`, or a custom one by its name, e.g. `llamacpp-custom`, whose image and command a deployment takes from the backend. |
+| backend_version    | string            | Optional. A version specifier such as `>=0.30.0`. The highest version available on the cluster that satisfies it is used; left out, any version is. A version not written as PEP 440 has it, as a custom backend's may be (`b5000`), can only be named exactly, `==b5000`, or left out. |
 | repo_id            | string            | The checkpoint it deploys. |
-| source             | string            | Optional. The hub `repo_id` is on: `huggingface` (default) or `model_scope`. |
+| source             | string            | Optional. The hub `repo_id` is on: `huggingface` (default) or `model_scope`; or `local_path`, on a custom recipe, for a checkpoint known by its directory on the server or a worker, which `repo_id` then is. |
 | quantization       | string            | Optional. The precision shown, e.g. `fp8`. |
 | label, description | string            | Optional. The checkpoint's name where it is more than its precision, and a description of it. |
 | vram_gb            | int               | Optional. The GPU memory it needs. A variant needing more than the largest workers have, as many as it spans, is offered as not deployable. |
-| mode               | string            | Optional. What it is tuned for: `latency`, `throughput` or `balanced`. |
+| mode               | string            | Optional. What it is tuned for: `latency`, `throughput`, `balanced` or `production`. |
 | strategy, strategy_label | string      | Optional. How it lays the model out, e.g. `single_node_tp`, and the name shown. |
+| strategy_short     | string            | Optional. The strategy as the variant's name shows it, e.g. `DEP`. Left out, vLLM Recipes' strategies get theirs (`TP`, `TEP`, `DEP`, `DPA+TP`, `TP+DP`, `TP+PP`, `PD`) and others go without. |
 | hardware           | hardware          | Optional. The card it was written for and how many one replica takes. Left out, it is offered for any hardware. |
 | backend_parameters | list of str       | The backend's parameters, as `--flag=value`. |
 | env                | map of str to str | Optional. Environment variables. |
-| disaggregation     | disaggregation    | Optional. Serves prefill and decode from separate members: the GPUStack PD `mode` it deploys with, such as `vllm-nixl`, and its `roles`. The parameters and env above run in both roles, and its `hardware` covers both. |
+| disaggregation     | disaggregation    | Optional. Serves prefill and decode from separate members: the GPUStack PD `mode` it deploys with, such as `vllm-nixl`, and its `roles`: prefill, decode and, optionally, the router GPUStack runs for the mode, with what the variant adds to it. A router of a deployment's own, its backend, image or command, is not part of a recipe; saving such a deployment as a recipe says so. The parameters and env above run in both roles, and its `hardware` covers both. |
 | features           | list of str       | Optional. The names of the recipe's features (of this backend) it can turn on. |
 | default_features   | list of str       | Optional. Those on by default. |
 | default_modes      | map of str to str | Optional. For a feature with modes, the mode it starts in for this variant, ahead of the feature's `default_mode`. |
 | verification       | string            | *Generated.* Who has run it as written: `upstream-verified`, `upstream-supported` or `upstream-provided`. A recipe in a catalog of your own is shown as `custom-provided` whatever it says, as a model set's specs there are. |
 | origin             | origin            | Where it was taken from: `source` (shown as attribution), and optionally `url`, `ref`, and the upstream's `hardware`, `strategy` and `variant` names. |
+| title              | string            | *Generated.* The name it is shown by: its checkpoint, hardware, backend, mode and `strategy_short`, e.g. `DeepSeek-R1 · H200×8 · vLLM · Throughput-oriented · DEP`. Where two variants would read alike, the checkpoint's publisher follows its name, e.g. `Kimi-K2.6-NVFP4 (RedHatAI)`, if they come from different publishers; else the upstream's name for the variant is added at the end. `Any hardware` stands for hardware a variant does not name, and a custom backend keeps its `-custom` suffix, which tells it from a built-in backend it may be named after. A configuration of your own made in the UI ends in its `name` in place of mode and strategy, e.g. `Any model · Any hardware · vLLM · any-qwen`. |
 
 The hardware of a variant has the following fields:
 
 | Field          | Type        | Description |
 |----------------|-------------|-------------|
 | id, label      | string      | An id for the card, and the name shown. |
-| vendor         | string      | The GPU vendor as workers report it: `nvidia`, `amd`, `ascend` or `thead`. |
+| vendor         | string      | The GPU vendor as workers report it: `nvidia`, `amd`, `ascend`, `hygon`, `mthreads`, `iluvatar`, `cambricon`, `metax` or `thead`. |
 | vendor_variant | string      | Optional. For Ascend, the CANN variant: `910b`, `a3` or `950`. |
 | gpu_names      | list of str | Optional. Patterns matched against the device name, such as `H200*`; left out, any card of the vendor matches. |
 | gpu_count      | int         | How many cards one replica takes on each worker it spans. |
@@ -253,7 +260,7 @@ Each role of a variant's disaggregation has the following fields:
 
 | Field | Type | Description |
 | --- | --- | --- |
-| name | string | `prefill` or `decode`. GPUStack adds the router of the PD mode itself. |
+| name | string | `prefill`, `decode` or `router`. GPUStack adds the router of the PD mode itself; a `router` role gives what it adds to it, its own `backend_parameters` and `env` alone, none of the model's, and takes no `gpu_count` or `worker_count`. |
 | gpu_count | int | How many cards the role's member takes on each worker it spans. |
 | worker_count | int | Optional. How many workers the member spans. Defaults to `1`. |
 | backend_parameters, env | list / map | Optional. What the role runs beside the variant's own parameters and env. |

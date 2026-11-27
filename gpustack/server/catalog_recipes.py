@@ -13,9 +13,12 @@ including the platform's entries, joins them; ``catalog_source_contents`` and
 """
 
 import asyncio
+import logging
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 import yaml
+from sqlalchemy.exc import IntegrityError
+from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from gpustack.schemas.catalog_source import (
@@ -25,10 +28,18 @@ from gpustack.schemas.catalog_source import (
     layers_on_platform,
     payload_digest,
 )
-from gpustack.schemas.recipes import RecipeDocument, RecipeVerificationEnum
+from gpustack.schemas.custom_recipes import CustomRecipe
+from gpustack.schemas.recipes import Recipe, RecipeDocument, RecipeVerificationEnum
 from gpustack.schemas.source import SourceContent, SourceTypeEnum
+from gpustack.server.custom_recipes import (
+    custom_recipe_digest,
+    custom_recipes_of,
+    merge_custom_recipes,
+)
 from gpustack.server.sources.core import order_source_contents, sha256_of
 from gpustack.utils.compat_importlib import pkg_resources
+
+logger = logging.getLogger(__name__)
 
 # The recipe document beside the platform's catalog, packaged and published.
 RECIPES_FILENAME = "model-recipes.yaml"
@@ -194,24 +205,54 @@ async def recipe_layers(sources: Iterable[CatalogSource]) -> List[CatalogSource]
     return ([platform] if platform is not None else []) + own
 
 
-# What the recipe rows were last rewritten from: each layer's source and its
-# document's hash. Leader-local, so a start parses the documents once and a
-# catalog change that leaves them alone costs nothing.
+# How the rows of recipes managed in the UI alone are stamped.
+CUSTOM_RECIPES_SOURCE_NAME = "custom-recipes"
+
+# What the recipe rows were last rewritten from — each layer's source and its
+# document's hash, and the recipes managed in the UI — and the rows as that
+# left them. Process-local, so a start parses the documents once and a catalog
+# change that leaves them alone costs nothing; the rows, so one another server
+# rewrote since is rewritten again.
 _reconciled: Dict[str, Any] = {}
+# One rewrite at a time in this process: the controller and the custom recipe
+# routes both rewrite the rows.
+_reconcile_lock = asyncio.Lock()
+
+
+async def _recipe_rows(session: AsyncSession) -> Tuple:
+    """The recipe rows as they stand: each one's name and payload hash."""
+    rows = await session.exec(
+        select(CatalogModelEntry.name, CatalogModelEntry.payload_hash).where(
+            CatalogModelEntry.kind == KIND_RECIPE
+        )
+    )
+    return tuple(sorted((name, digest or "") for name, digest in rows.all()))
 
 
 async def reconcile_recipe_entries(session: AsyncSession) -> None:
     """Rewrite the recipe rows of ``CatalogModelEntry`` from the recipe
-    documents in service: one row per recipe, by name, an upper layer's
-    winning. A row whose recipe did not change is left untouched. No document
-    in service clears them.
+    documents in service, and the platform's recipes managed in the UI above
+    them: one row per recipe, by name. A document's recipe replaces a lower
+    one's of the same name; one managed in the UI adds its configurations to
+    it, or to the recipe of a checkpoint it deploys (see ``joined_recipe``).
+    An Org's own are not written here: they join these when the Org reads
+    recipes (see ``load_recipe_index``). A row whose recipe did not change is
+    left untouched. Nothing in service clears them.
     """
-    layers = await recipe_layers(await CatalogSource.all(session))
-    key = tuple((s.name, s.source_type, s.recipe_content_hash) for s in layers)
-    if "key" in _reconciled and _reconciled["key"] == key:
-        return
+    async with _reconcile_lock:
+        try:
+            await _rewrite_recipe_entries(session)
+        except IntegrityError:
+            # Another server created a row of the same name meanwhile; it is
+            # read back now, and rewritten over.
+            await session.rollback()
+            await _rewrite_recipe_entries(session)
 
-    desired: Dict[str, Tuple[Dict[str, Any], CatalogSource]] = {}
+
+async def _desired_recipes(
+    layers: List[CatalogSource], customs: List[CustomRecipe]
+) -> Dict[str, Tuple[Recipe, str, SourceTypeEnum]]:
+    desired: Dict[str, Tuple[Recipe, str, SourceTypeEnum]] = {}
     for source in layers:
         document = await asyncio.to_thread(load_recipe_document, source.recipe_content)
         own = source.source_type in (SourceTypeEnum.FILE, SourceTypeEnum.URL)
@@ -221,21 +262,49 @@ async def reconcile_recipe_entries(session: AsyncSession) -> None:
             if own:
                 for variant in recipe.variants:
                     variant.verification = RecipeVerificationEnum.CUSTOM_PROVIDED
-            desired[recipe.name] = (
-                recipe.model_dump(mode="json", exclude_defaults=True),
-                source,
-            )
+            desired[recipe.name] = (recipe, source.name, source.source_type)
+    merged = merge_custom_recipes({n: d[0] for n, d in desired.items()}, customs)
+    # One of a model no document has is stamped as the UI's own.
+    return {
+        name: (
+            recipe,
+            *(
+                desired[name][1:]
+                if name in desired
+                else (CUSTOM_RECIPES_SOURCE_NAME, SourceTypeEnum.FILE)
+            ),
+        )
+        for name, recipe in merged.items()
+    }
+
+
+async def _rewrite_recipe_entries(session: AsyncSession) -> None:
+    layers = await recipe_layers(await CatalogSource.all(session))
+    customs = sorted(
+        await custom_recipes_of(session, None), key=lambda c: (c.name or "", c.id or 0)
+    )
+    sources = (
+        tuple((s.name, s.source_type, s.recipe_content_hash) for s in layers),
+        tuple((c.id, custom_recipe_digest(c)) for c in customs),
+    )
+    if _reconciled.get("key") == (sources, await _recipe_rows(session)):
+        return
+
+    desired = await _desired_recipes(layers, customs)
     existing = {
         row.name: row
         for row in await CatalogModelEntry.all_by_field(session, "kind", KIND_RECIPE)
     }
-    for name, (payload, source) in desired.items():
+    written = []
+    for name, (recipe, source_name, source_type) in desired.items():
+        payload = recipe.model_dump(mode="json", exclude_defaults=True)
         fields = {
             "payload": payload,
             "payload_hash": payload_digest(payload),
-            "source_name": source.name,
-            "source_type": source.source_type,
+            "source_name": source_name,
+            "source_type": source_type,
         }
+        written.append((name, fields["payload_hash"]))
         row = existing.get(name)
         if row is None:
             await CatalogModelEntry.create(
@@ -251,4 +320,4 @@ async def reconcile_recipe_entries(session: AsyncSession) -> None:
         if name not in desired:
             await row.delete(session, auto_commit=False)
     await session.commit()
-    _reconciled["key"] = key
+    _reconciled["key"] = (sources, tuple(sorted(written)))

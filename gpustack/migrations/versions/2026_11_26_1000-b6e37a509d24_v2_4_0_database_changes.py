@@ -12,6 +12,7 @@ import sqlalchemy as sa
 from sqlalchemy.dialects import mysql
 import sqlmodel
 
+import gpustack
 from gpustack.migrations.utils import column_exists, table_exists
 
 revision: str = 'b6e37a509d24'
@@ -30,10 +31,34 @@ CATALOG_MODEL_ENTRIES = 'catalog_model_entries'
 # changes.
 PAYLOAD_HASH = 'payload_hash'
 
+# The recipes managed in the UI, one model per row, an Org's own or the
+# platform's (no owner); the platform's materialize into catalog_model_entries
+# beside the catalog sources' recipes.
+CUSTOM_RECIPES = 'custom_recipes'
+
 
 def upgrade() -> None:
     if table_exists('inference_backends') and not column_exists('inference_backends', 'backend_family'):
         op.add_column('inference_backends', sa.Column('backend_family', sa.String(255), nullable=True))
+
+    if not table_exists(CUSTOM_RECIPES):
+        op.create_table(
+            CUSTOM_RECIPES,
+            sa.Column('created_at', gpustack.schemas.common.UTCDateTime(), nullable=False),
+            sa.Column('updated_at', gpustack.schemas.common.UTCDateTime(), nullable=False),
+            sa.Column('deleted_at', gpustack.schemas.common.UTCDateTime(), nullable=True),
+            sa.Column('name', sqlmodel.sql.sqltypes.AutoString(), nullable=False),
+            sa.Column('recipe', sa.JSON(), nullable=False),
+            sa.Column('owner_principal_id', sa.Integer(), nullable=True),
+            sa.Column('id', sa.Integer(), nullable=False),
+            sa.ForeignKeyConstraint(
+                ['owner_principal_id'], ['principals.id'], ondelete='CASCADE'
+            ),
+            sa.PrimaryKeyConstraint('id'),
+            sa.UniqueConstraint(
+                'name', 'owner_principal_id', name='uix_custom_recipes_name_per_owner'
+            ),
+        )
 
     if table_exists(CATALOG_SOURCES):
         columns = (
@@ -60,6 +85,9 @@ def upgrade() -> None:
 def downgrade() -> None:
     if table_exists(CATALOG_MODEL_ENTRIES) and column_exists(CATALOG_MODEL_ENTRIES, PAYLOAD_HASH):
         op.drop_column(CATALOG_MODEL_ENTRIES, PAYLOAD_HASH)
+
+    if table_exists(CUSTOM_RECIPES):
+        op.drop_table(CUSTOM_RECIPES)
 
     if table_exists(CATALOG_SOURCES):
         for name in reversed(RECIPE_DOCUMENT_COLUMNS):

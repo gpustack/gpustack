@@ -15,7 +15,8 @@ from gpustack.schemas.catalog_source import (
     CatalogSource,
     normalize_catalog_yaml,
 )
-from gpustack.server.deps import ListParamsDep, SessionDep
+from gpustack.routes.recipes import viewing_org
+from gpustack.server.deps import ListParamsDep, SessionDep, TenantContextDep
 from gpustack.server.catalog_recipes import inline_recipe_fields
 from gpustack.server.recipes import catalog_with_recipes
 from gpustack.server.sources.routes import SourceConfigSpec
@@ -39,6 +40,7 @@ CATALOG_SOURCE_SPEC = SourceConfigSpec(
 @router.get("", response_model=PaginatedList[ModelSetPublic])
 async def get_model_sets(
     session: SessionDep,
+    ctx: TenantContextDep,
     params: ListParamsDep,
     search: str = None,
     categories: Optional[List[str]] = Query(None, description="Filter by categories."),
@@ -46,7 +48,7 @@ async def get_model_sets(
     # Each set carries the recipe it is deployed through, and the models only
     # upstream recipes cover are listed beside the catalog's.
     model_sets = await catalog_with_recipes(
-        session, await list_catalog_model_sets(session)
+        session, await list_catalog_model_sets(session), viewing_org(ctx)
     )
 
     if search:

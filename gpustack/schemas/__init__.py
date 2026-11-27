@@ -33,6 +33,9 @@ from gpustack.schemas.catalog_source import (  # noqa: F401  table registration
 from gpustack.schemas.inference_backend_source import (  # noqa: F401  table registration
     InferenceBackendSource,
 )
+from gpustack.schemas.custom_recipes import (  # noqa: F401  table registration
+    CustomRecipe,
+)
 from gpustack.schemas.cache_provider_source import (  # noqa: F401  table registration
     CacheProviderSource,
     CacheProviderEntry,
@@ -332,6 +335,7 @@ __all__ = [
     "RunnerOverrideEntriesPublic",
     "CatalogSource",
     "CatalogModelEntry",
+    "CustomRecipe",
     "InferenceBackendSource",
     "Benchmark",
     "BenchmarkCreate",

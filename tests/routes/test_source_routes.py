@@ -26,6 +26,7 @@ from sqlmodel import SQLModel
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from gpustack.api.auth import get_admin_user
+from gpustack.api.tenant import get_tenant_context
 from gpustack.api.exceptions import (
     BadRequestException,
     NotFoundException,
@@ -304,6 +305,10 @@ class TestCatalogSourceConfig:
         app = FastAPI()
         app.include_router(model_sets.router, prefix="/v2/model-sets")
         app.dependency_overrides[get_session] = lambda: session
+        # The catalog as an admin acting in no Org reads it.
+        app.dependency_overrides[get_tenant_context] = lambda: SimpleNamespace(
+            current_principal_id=None, user=None
+        )
         if source_type == SourceTypeEnum.URL:
             _install_fake_url_fetch(monkeypatch)
 

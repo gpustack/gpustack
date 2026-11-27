@@ -1,3 +1,4 @@
+import asyncio
 from contextlib import asynccontextmanager
 
 import httpx
@@ -19,6 +20,7 @@ from gpustack.schemas.catalog_source import (
     normalize_catalog_yaml,
     payload_digest,
 )
+from gpustack.schemas.custom_recipes import CustomRecipe
 from gpustack.schemas.inference_backend import InferenceBackend
 from gpustack.schemas.runner_source import RunnerOverrideEntry
 from gpustack.schemas.source import SourceTypeEnum
@@ -50,9 +52,11 @@ def _catalog(**fields) -> str:
 def forget_reconciled():
     catalog_recipes._reconciled.clear()
     recipe_service._index_cache.clear()
+    recipe_service._org_indexes.clear()
     yield
     catalog_recipes._reconciled.clear()
     recipe_service._index_cache.clear()
+    recipe_service._org_indexes.clear()
 
 
 @pytest.fixture
@@ -85,6 +89,7 @@ async def _session():
             SQLModel.metadata.create_all,
             tables=[
                 CatalogSource.__table__,
+                CustomRecipe.__table__,
                 CatalogModelEntry.__table__,
                 InferenceBackend.__table__,
                 RunnerOverrideEntry.__table__,
@@ -591,6 +596,213 @@ async def test_a_custom_catalog_brings_the_recipes_it_lists(session, remote):
     assert custom.recipe_content is None
 
 
+# --- managed in the UI --------------------------------------------------------------
+
+
+def _variant(name, repo="org/A", **fields):
+    return {
+        "name": name,
+        "backend": "vLLM",
+        "repo_id": repo,
+        "origin": {"source": "vllm-recipes"},
+        **fields,
+    }
+
+
+@pytest.mark.asyncio
+async def test_a_recipe_managed_in_the_ui_adds_its_configurations_to_the_models(
+    session,
+):
+    platform = yaml.safe_dump(
+        {
+            "recipes": [
+                {
+                    "name": "org/A",
+                    "title": "A",
+                    "variants": [_variant("vllm:tp"), _variant("vllm:dep")],
+                }
+            ]
+        }
+    )
+    await CatalogSource.create(
+        session, _source("builtin", SourceTypeEnum.BUILTIN, platform)
+    )
+    mine = {
+        "name": "org/A",
+        "title": "A",
+        "variants": [
+            _variant("vllm:dep", backend_parameters=["--max-num-seqs=64"]),
+            _variant("mine:h20", origin={"source": "custom"}),
+        ],
+    }
+    await CustomRecipe.create(session, CustomRecipe(name="org/A", recipe=mine))
+    await CustomRecipe.create(
+        session,
+        CustomRecipe(
+            name="org/B",
+            recipe={
+                "name": "org/B",
+                "title": "B",
+                "variants": [_variant("mine", "org/B")],
+            },
+        ),
+    )
+
+    await catalog_recipes.reconcile_recipe_entries(session)
+
+    rows = {
+        r.name: r
+        for r in await CatalogModelEntry.all_by_field(session, "kind", KIND_RECIPE)
+    }
+    variants = {v["name"]: v for v in rows["org/A"].payload["variants"]}
+    # The platform's configuration it does not name stays; one it names is its.
+    assert set(variants) == {"vllm:tp", "vllm:dep", "mine:h20"}
+    assert variants["vllm:dep"]["backend_parameters"] == ["--max-num-seqs=64"]
+    assert variants["vllm:dep"]["verification"] == "custom-provided"
+    assert "verification" not in variants["vllm:tp"]
+    assert rows["org/A"].source_name == "builtin"
+    # A model no other recipe has is a recipe of its own.
+    assert rows["org/B"].source_name == catalog_recipes.CUSTOM_RECIPES_SOURCE_NAME
+
+
+@pytest.mark.asyncio
+async def test_a_recipe_managed_in_the_ui_joins_the_recipe_listing_its_checkpoint(
+    session,
+):
+    platform = yaml.safe_dump(
+        {
+            "recipes": [
+                {
+                    "name": "org/A",
+                    "title": "A",
+                    "models": [{"repo_id": "org/A"}, {"repo_id": "org/A-FP8"}],
+                    "variants": [_variant("vllm:tp")],
+                }
+            ]
+        }
+    )
+    await CatalogSource.create(
+        session, _source("builtin", SourceTypeEnum.BUILTIN, platform)
+    )
+    await CustomRecipe.create(
+        session,
+        CustomRecipe(
+            name="org/A-FP8",
+            recipe={
+                "name": "org/A-FP8",
+                "title": "A-FP8",
+                "variants": [_variant("mine", "org/A-FP8")],
+            },
+        ),
+    )
+
+    await catalog_recipes.reconcile_recipe_entries(session)
+
+    (row,) = await CatalogModelEntry.all_by_field(session, "kind", KIND_RECIPE)
+    assert row.name == "org/A"
+    assert row.payload["title"] == "A"
+    assert [v["name"] for v in row.payload["variants"]] == ["vllm:tp", "mine"]
+
+
+async def _org_scenario(session):
+    """The platform's recipe of org/A, beside Org 7's own configuration for
+    it and its own recipe of org/B."""
+    platform = yaml.safe_dump(
+        {
+            "recipes": [
+                {"name": "org/A", "title": "A", "variants": [_variant("vllm:tp")]}
+            ]
+        }
+    )
+    await CatalogSource.create(
+        session, _source("builtin", SourceTypeEnum.BUILTIN, platform)
+    )
+    for name, variant in (
+        ("org/A", _variant("mine")),
+        ("org/B", _variant("b", "org/B")),
+    ):
+        await CustomRecipe.create(
+            session,
+            CustomRecipe(
+                name=name,
+                recipe={"name": name, "title": name, "variants": [variant]},
+                owner_principal_id=7,
+            ),
+        )
+    await catalog_recipes.reconcile_recipe_entries(session)
+
+
+def _variant_names(index, rid):
+    recipe = index.recipes.get(rid)
+    return [v.name for v in recipe.variants] if recipe else None
+
+
+@pytest.mark.asyncio
+async def test_an_org_s_recipes_are_seen_by_the_org_alone(session):
+    await _org_scenario(session)
+
+    platform = await recipe_service.load_recipe_index(session)
+    mine = await recipe_service.load_recipe_index(session, 7)
+    other = await recipe_service.load_recipe_index(session, 8)
+
+    assert _variant_names(mine, "org--a") == ["vllm:tp", "mine"]
+    assert _variant_names(mine, "org--b") == ["b"]
+    # The platform's, and so every other Org's, are as the documents have them.
+    assert _variant_names(platform, "org--a") == ["vllm:tp"]
+    assert "org--b" not in platform.recipes
+    assert other is platform
+    # Nothing of an Org's is written where every Org reads.
+    assert set(await _recipe_rows(session)) == {"org/A"}
+
+
+@pytest.mark.asyncio
+async def test_an_org_s_view_follows_its_recipes(session):
+    await _org_scenario(session)
+    first = await recipe_service.load_recipe_index(session, 7)
+    assert await recipe_service.load_recipe_index(session, 7) is first
+
+    (mine, _) = sorted(
+        await CustomRecipe.all_by_field(session, "owner_principal_id", 7),
+        key=lambda r: r.name,
+    )
+    await mine.update(
+        session,
+        {"recipe": {"name": "org/A", "title": "A", "variants": [_variant("again")]}},
+    )
+
+    assert _variant_names(
+        await recipe_service.load_recipe_index(session, 7), "org--a"
+    ) == ["vllm:tp", "again"]
+
+
+@pytest.mark.asyncio
+async def test_removing_a_recipe_managed_in_the_ui_restores_the_platforms(session):
+    platform = yaml.safe_dump(
+        {
+            "recipes": [
+                {"name": "org/A", "title": "A", "variants": [_variant("vllm:tp")]}
+            ]
+        }
+    )
+    await CatalogSource.create(
+        session, _source("builtin", SourceTypeEnum.BUILTIN, platform)
+    )
+    mine = await CustomRecipe.create(
+        session,
+        CustomRecipe(
+            name="org/A",
+            recipe={"name": "org/A", "title": "A", "variants": [_variant("mine")]},
+        ),
+    )
+    await catalog_recipes.reconcile_recipe_entries(session)
+
+    await mine.delete(session)
+    await catalog_recipes.reconcile_recipe_entries(session)
+
+    (row,) = await CatalogModelEntry.all_by_field(session, "kind", KIND_RECIPE)
+    assert [v["name"] for v in row.payload["variants"]] == ["vllm:tp"]
+
+
 @pytest.mark.asyncio
 async def test_the_recipe_index_follows_a_record_another_catalog_now_carries(session):
     payload = {"name": "Set"}
@@ -696,3 +908,157 @@ async def test_a_recipe_moving_to_a_source_of_another_kind_is_restamped(session)
 
     (row,) = (await _recipe_rows(session)).values()
     assert row.source_type == SourceTypeEnum.OFFICIAL
+
+
+@pytest.mark.asyncio
+async def test_a_recipe_row_another_server_wrote_meanwhile_is_rewritten(
+    session, monkeypatch
+):
+    await CatalogSource.create(
+        session, _source("builtin", SourceTypeEnum.BUILTIN, _recipes("A"))
+    )
+    # Written by another server between this one's read and its write.
+    await CatalogModelEntry.create(
+        session, CatalogModelEntry(kind=KIND_RECIPE, name="org/A", payload={})
+    )
+    read = CatalogModelEntry.all_by_field
+    reads = []
+
+    async def unseen_once(session, field, value):
+        reads.append(value)
+        return [] if len(reads) == 1 else await read(session, field, value)
+
+    monkeypatch.setattr(CatalogModelEntry, "all_by_field", unseen_once)
+
+    await catalog_recipes.reconcile_recipe_entries(session)
+
+    monkeypatch.setattr(CatalogModelEntry, "all_by_field", read)
+    (row,) = (await _recipe_rows(session)).values()
+    assert row.payload == {"name": "org/A", "title": "A"}
+
+
+@pytest.mark.asyncio
+async def test_rows_another_server_rewrote_are_rewritten_by_this_one(session):
+    await CatalogSource.create(
+        session, _source("builtin", SourceTypeEnum.BUILTIN, _recipes("A"))
+    )
+    await catalog_recipes.reconcile_recipe_entries(session)
+    as_this_server_left_them = dict(catalog_recipes._reconciled)
+
+    # Another server adds a recipe managed in the UI, and rewrites the rows.
+    mine = await CustomRecipe.create(
+        session,
+        CustomRecipe(
+            name="org/X",
+            recipe={
+                "name": "org/X",
+                "title": "X",
+                "variants": [_variant("x", "org/X")],
+            },
+        ),
+    )
+    await catalog_recipes.reconcile_recipe_entries(session)
+    # This one, which last saw it absent, takes it out again.
+    catalog_recipes._reconciled.update(as_this_server_left_them)
+    await mine.delete(session)
+    await catalog_recipes.reconcile_recipe_entries(session)
+
+    assert set(await _recipe_rows(session)) == {"org/A"}
+
+
+@pytest.mark.asyncio
+async def test_concurrent_rewrites_in_one_server_take_turns(session, monkeypatch):
+    await CatalogSource.create(
+        session, _source("builtin", SourceTypeEnum.BUILTIN, _recipes("A"))
+    )
+    rewrite = catalog_recipes._rewrite_recipe_entries
+    running = []
+
+    async def watched(session):
+        assert not running
+        running.append(True)
+        await asyncio.sleep(0)
+        await rewrite(session)
+        running.pop()
+
+    monkeypatch.setattr(catalog_recipes, "_rewrite_recipe_entries", watched)
+
+    async with _session() as other:
+        await CatalogSource.create(
+            other, _source("builtin", SourceTypeEnum.BUILTIN, _recipes("A"))
+        )
+        await asyncio.gather(
+            catalog_recipes.reconcile_recipe_entries(session),
+            catalog_recipes.reconcile_recipe_entries(other),
+        )
+
+
+@pytest.mark.asyncio
+async def test_a_recipe_managed_in_the_ui_is_told_changed_by_what_it_holds(session):
+    mine = await CustomRecipe.create(
+        session,
+        CustomRecipe(
+            name="org/A",
+            recipe={"name": "org/A", "title": "A", "variants": [_variant("one")]},
+        ),
+    )
+    await catalog_recipes.reconcile_recipe_entries(session)
+    saved = mine.updated_at
+
+    # Saved again within the second: MySQL keeps its updated_at as it was.
+    await mine.update(
+        session,
+        {"recipe": {"name": "org/A", "title": "A", "variants": [_variant("two")]}},
+    )
+    await session.exec(
+        sa_update(CustomRecipe)
+        .where(CustomRecipe.id == mine.id)
+        .values(updated_at=saved)
+    )
+    await session.commit()
+    await catalog_recipes.reconcile_recipe_entries(session)
+
+    (row,) = (await _recipe_rows(session)).values()
+    assert [v["name"] for v in row.payload["variants"]] == ["two"]
+
+
+@pytest.mark.asyncio
+async def test_recipes_managed_in_the_ui_join_one_recipe_in_the_order_of_their_names(
+    session,
+):
+    platform = yaml.safe_dump(
+        {
+            "recipes": [
+                {
+                    "name": "org/A",
+                    "title": "A",
+                    "models": [{"repo_id": "org/A"}, {"repo_id": "org/A-FP8"}],
+                    "variants": [_variant("vllm:tp")],
+                }
+            ]
+        }
+    )
+    await CatalogSource.create(
+        session, _source("builtin", SourceTypeEnum.BUILTIN, platform)
+    )
+    for name in ("org/Z", "org/A-FP8"):
+        await CustomRecipe.create(
+            session,
+            CustomRecipe(
+                name=name,
+                recipe={
+                    "name": name,
+                    "title": name,
+                    "variants": [_variant(name, "org/A-FP8")],
+                },
+            ),
+        )
+
+    await catalog_recipes.reconcile_recipe_entries(session)
+
+    (row,) = (await _recipe_rows(session)).values()
+    assert [v["name"] for v in row.payload["variants"]] == [
+        "vllm:tp",
+        "org/A-FP8",
+        "org/Z",
+    ]

@@ -11,6 +11,7 @@ from sqlmodel import SQLModel
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from gpustack.schemas.catalog_source import CatalogSource, normalize_catalog_yaml
+from gpustack.schemas.custom_recipes import CustomRecipe
 from gpustack.schemas.inference_backend_source import (
     InferenceBackendSource,
     normalize_backend_yaml,
@@ -234,6 +235,7 @@ async def session():
             SQLModel.metadata.create_all,
             tables=[
                 CatalogSource.__table__,
+                CustomRecipe.__table__,
                 InferenceBackendSource.__table__,
                 InferenceRunnerSource.__table__,
             ],

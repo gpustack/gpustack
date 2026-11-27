@@ -18,6 +18,8 @@ import asyncio
 import fnmatch
 import logging
 import os
+import re
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from datetime import date
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
@@ -36,11 +38,13 @@ from gpustack.schemas.catalog_source import (
     KIND_RECIPE,
     CatalogModelEntry,
 )
+from gpustack.schemas.custom_recipes import CUSTOM_RECIPE_SOURCE
 from gpustack.schemas.inference_backend import InferenceBackend
 from gpustack.schemas.model_evaluations import ModelEvaluationResult
 from gpustack.schemas.model_sets import ModelSet, ModelSetPublic, ModelSpec
 from gpustack.schemas.models import ModelSource, SourceEnum
 from gpustack.schemas.recipes import (
+    ROUTER_ROLE,
     Recipe,
     RecipeBackendFit,
     RecipeEvaluateResponse,
@@ -53,17 +57,18 @@ from gpustack.schemas.recipes import (
     RecipeModel,
     RecipeOrigin,
     RecipePublic,
-    RecipeReference,
     RecipeRenderResponse,
     RecipeSummary,
     RecipeVariant,
     RecipeVariantFit,
+    RecipeVariantRow,
     RecipeVerificationEnum,
 )
 from gpustack.schemas.runner_source import RunnerOverrideEntry, merged_runners
 from gpustack.schemas.source import SourceTypeEnum
 from gpustack.server.cache import evaluation_defaults_revision
 from gpustack.server.catalog import sort_model_sets
+from gpustack.server.recipe_titles import title_variants
 from gpustack.schemas.workers import GPUDeviceStatus, Worker, WorkerStateEnum
 from gpustack.utils.model_catalog import filter_specs_by_gpu
 from gpustack.utils.recipes import (
@@ -81,9 +86,16 @@ _FIT_RANK = {
 }
 
 
+# The recipe of configurations for any model, as it is named and addressed.
+GENERIC_RECIPE_NAME = "*"
+GENERIC_RECIPE_ID = "any-model"
+
+
 def recipe_id(name: str) -> str:
     """The path-safe id of a recipe: its repository id, lower-cased, with the
     ``/`` replaced."""
+    if name == GENERIC_RECIPE_NAME:
+        return GENERIC_RECIPE_ID
     return name.lower().replace("/", "--")
 
 
@@ -138,6 +150,11 @@ class RecipeIndex:
         """
         index = cls()
         catalog = catalog or []
+        # Configurations for any model join no model's recipe and are no card.
+        for recipe in upstream:
+            if recipe.generic:
+                index._add_recipe(recipe_id(recipe.name), recipe)
+        upstream = [r for r in upstream if not r.generic]
         # A catalog of ModelScope ids marks a deployment that cannot reach
         # Hugging Face: the upstream recipes are offered as deployed from
         # ModelScope, and what ModelScope has no copy of is left out.
@@ -146,25 +163,24 @@ class RecipeIndex:
             upstream = [r for r in map(on_modelscope, upstream) if r is not None]
         by_repo: Dict[str, List[Recipe]] = {}
         for recipe in upstream:
-            for repo in _recipe_repos(recipe):
+            for repo in recipe_repos(recipe):
                 by_repo.setdefault(repo, []).append(recipe)
+        by_name = {recipe.name: recipe for recipe in upstream}
 
         joined: Set[str] = set()
         for model_set, source_type, source_name in catalog:
             recipe = catalog_recipe(model_set, source_type, source_name)
-            repos = {repo.lower() for repo in _set_repos(model_set)}
             # A set of ModelScope ids among Hugging Face ones deploys the
             # upstream recipes from ModelScope too.
             from_modelscope = not modelscope and _only_modelscope([model_set])
-            for repo in sorted(repos):
-                for candidate in by_repo.get(repo, []):
-                    if candidate.name in joined:
-                        continue
-                    joined.add(candidate.name)
-                    if from_modelscope:
-                        candidate = on_modelscope(candidate)
-                    if candidate is not None:
-                        join_upstream(recipe, candidate)
+            for candidate in _set_upstream(model_set, by_repo, by_name):
+                if candidate.name in joined:
+                    continue
+                joined.add(candidate.name)
+                if from_modelscope:
+                    candidate = on_modelscope(candidate)
+                if candidate is not None:
+                    join_upstream(recipe, candidate)
             rid = recipe_id(model_set.name)
             if rid in index.recipes:
                 continue
@@ -184,6 +200,7 @@ class RecipeIndex:
         return index
 
     def _add_recipe(self, rid: str, recipe: Recipe) -> None:
+        title_variants(recipe.variants)
         self.recipes[rid] = recipe
         for model in recipe.models:
             self._add(self.by_repo, model.repo_id.lower(), rid)
@@ -200,7 +217,22 @@ class RecipeIndex:
             ids.append(rid)
 
 
-def _recipe_repos(recipe: Recipe) -> Set[str]:
+def _set_upstream(
+    model_set: ModelSet,
+    by_repo: Dict[str, List[Recipe]],
+    by_name: Dict[str, Recipe],
+) -> List[Recipe]:
+    """The upstream recipes a catalog model set joins: those naming one of its
+    checkpoints, then one an admin made for the model, named as the set is,
+    whose checkpoints may be none of the set's."""
+    repos = sorted({repo.lower() for repo in _set_repos(model_set)})
+    named = by_name.get(model_set.name)
+    return [c for repo in repos for c in by_repo.get(repo, [])] + (
+        [named] if named else []
+    )
+
+
+def recipe_repos(recipe: Recipe) -> Set[str]:
     """The ids a recipe's checkpoints go by, on either hub."""
     return (
         {m.repo_id.lower() for m in recipe.models}
@@ -304,16 +336,26 @@ def on_modelscope(recipe: Recipe) -> Optional[Recipe]:
     offered = {(f.name, f.backend) for f in features}
 
     variants = []
+    # A checkpoint already on ModelScope, or a local copy, as a custom
+    # recipe may name, is deployed as it is.
+    kept = {
+        v.repo_id.lower()
+        for v in recipe.variants
+        if v.source in (SourceEnum.MODEL_SCOPE, SourceEnum.LOCAL_PATH)
+    }
     for variant in recipe.variants:
         params = _on_modelscope_params(variant.backend_parameters, ids)
-        if variant.repo_id.lower() not in ids or params is None:
+        repo = variant.repo_id.lower()
+        if (repo not in ids and repo not in kept) or params is None:
             continue
         names = [n for n in variant.features if (n, variant.backend) in offered]
         variants.append(
             variant.model_copy(
                 update={
-                    "source": SourceEnum.MODEL_SCOPE,
-                    "repo_id": ids[variant.repo_id.lower()],
+                    "source": (
+                        variant.source if repo in kept else SourceEnum.MODEL_SCOPE
+                    ),
+                    "repo_id": variant.repo_id if repo in kept else ids[repo],
                     "backend_parameters": params,
                     "env": _modelscope_env(
                         variant.backend, variant.backend_parameters, variant.env
@@ -331,7 +373,7 @@ def on_modelscope(recipe: Recipe) -> Optional[Recipe]:
         m.model_copy(update={"repo_id": ids[m.repo_id.lower()]})
         for m in recipe.models
         if m.repo_id.lower() in ids
-    ]
+    ] + [m for m in recipe.models if m.repo_id.lower() in kept]
     home = recipe.home
     hub_page = f"https://huggingface.co/{recipe.name}"
     if home and home.rstrip("/").lower() == hub_page.lower() and models:
@@ -411,6 +453,7 @@ def catalog_recipe(
     return Recipe(
         name=model_set.name,
         title=model_set.name,
+        icon=model_set.icon,
         description=model_set.description or "",
         categories=list(model_set.categories or []),
         model_created_at=model_set.release_date,
@@ -442,8 +485,15 @@ def join_upstream(recipe: Recipe, upstream: Recipe) -> None:
     recipe.notes.extend(upstream.notes)
     recipe.strategies = {**upstream.strategies, **recipe.strategies}
     recipe.upstream.extend([u for u in upstream.upstream if u not in recipe.upstream])
-    known = {m.repo_id.lower() for m in recipe.models}
-    recipe.models.extend(m for m in upstream.models if m.repo_id.lower() not in known)
+    known = {m.repo_id.lower(): m for m in recipe.models}
+    for model in upstream.models:
+        own = known.get(model.repo_id.lower())
+        if own is None:
+            recipe.models.append(model)
+        elif not own.fingerprint and model.fingerprint:
+            # A catalog spec names its checkpoint but never read it.
+            own.fingerprint = model.fingerprint
+            own.quantization_key = own.quantization_key or model.quantization_key
     recipe.modelscope_ids = {**upstream.modelscope_ids, **recipe.modelscope_ids}
     if recipe.first_synced_at is None:
         recipe.first_synced_at = upstream.first_synced_at
@@ -486,8 +536,13 @@ async def _upstream_recipes(session: AsyncSession) -> Tuple[Tuple, Tuple[Recipe,
     return _index_cache["upstream"]
 
 
-# The index for one state of the catalog table, rebuilt when a row changes.
+# The platform's index for one state of the catalog table, rebuilt when a row
+# changes, and what it was built from, which an Org's own recipes join.
 _index_cache: Dict[str, Any] = {}
+# An Org's index, by Org, for the Orgs read most recently: one with recipes of
+# its own is rebuilt from the platform's when either changes.
+_ORG_INDEXES = 32
+_org_indexes: "OrderedDict[int, Tuple[Tuple, RecipeIndex]]" = OrderedDict()
 
 
 # (backend, vendor, vendor variant): the hardware an upstream variant needs a
@@ -524,10 +579,54 @@ def runnable_upstream(
     return kept
 
 
-async def load_recipe_index(session: AsyncSession) -> RecipeIndex:
-    """Every recipe: the catalog's, joined by the upstream ones GPUStack's
-    backend versions can run. The catalog's payloads and the backends are
-    read only when something changed since the index was built.
+async def load_recipe_index(
+    session: AsyncSession, owner_principal_id: Optional[int] = None
+) -> RecipeIndex:
+    """Every recipe an Org sees: the platform's, and with
+    ``owner_principal_id`` the Org's own recipes managed in the UI joined to
+    them, as the platform's own join the rest (see ``merge_custom_recipes``).
+    No other Org sees an Org's. One with none of its own reads the
+    platform's index as it is.
+    """
+    from gpustack.server.custom_recipes import (
+        custom_recipe_digest,
+        custom_recipes_of,
+        merge_custom_recipes,
+    )
+
+    index = await _platform_index(session)
+    if owner_principal_id is None:
+        return index
+    rows = await custom_recipes_of(session, owner_principal_id)
+    if not rows:
+        return index
+    key = (
+        _index_cache["signature"],
+        tuple(sorted((row.id, custom_recipe_digest(row)) for row in rows)),
+    )
+    cached = _org_indexes.get(owner_principal_id)
+    if cached is not None and cached[0] == key:
+        _org_indexes.move_to_end(owner_principal_id)
+        return cached[1]
+
+    upstream, versions, backends, catalog = _index_cache["inputs"]
+    upstream = list(merge_custom_recipes({r.name: r for r in upstream}, rows).values())
+    versions = dict(versions)
+    for platform in {p for r in upstream for v in r.variants if (p := _platform(v))}:
+        if platform not in versions:
+            versions[platform] = backends.platform_versions(*platform)
+    index = RecipeIndex.build(runnable_upstream(upstream, versions), catalog)
+    _org_indexes[owner_principal_id] = (key, index)
+    _org_indexes.move_to_end(owner_principal_id)
+    while len(_org_indexes) > _ORG_INDEXES:
+        _org_indexes.popitem(last=False)
+    return index
+
+
+async def _platform_index(session: AsyncSession) -> RecipeIndex:
+    """Every recipe of the platform: the catalog's, joined by the upstream
+    ones GPUStack's backend versions can run. The catalog's payloads and the
+    backends are read only when something changed since the index was built.
 
     The backends are told changed by ``evaluation_defaults_revision``, which
     a write to one retires on every server, and the runner overrides by their
@@ -565,12 +664,18 @@ async def load_recipe_index(session: AsyncSession) -> RecipeIndex:
     catalog.sort(key=lambda item: order[id(item[0])])
 
     index = RecipeIndex.build(runnable_upstream(upstream, versions), catalog)
-    _index_cache.update(signature=signature, index=index)
+    _index_cache.update(
+        signature=signature,
+        index=index,
+        inputs=(upstream, versions, backends, catalog),
+    )
     return index
 
 
-async def get_recipe(session: AsyncSession, rid: str) -> Optional[Recipe]:
-    return (await load_recipe_index(session)).recipes.get(rid)
+async def get_recipe(
+    session: AsyncSession, rid: str, owner_principal_id: Optional[int] = None
+) -> Optional[Recipe]:
+    return (await load_recipe_index(session, owner_principal_id)).recipes.get(rid)
 
 
 def summarize(recipe: Recipe) -> RecipeSummary:
@@ -579,6 +684,7 @@ def summarize(recipe: Recipe) -> RecipeSummary:
         id=recipe_id(recipe.name),
         name=recipe.name,
         title=recipe.title,
+        icon=recipe.icon,
         provider=recipe.provider,
         description=recipe.description,
         categories=recipe.categories,
@@ -586,9 +692,79 @@ def summarize(recipe: Recipe) -> RecipeSummary:
         vendors=_unique(v.hardware.vendor for v in variants if v.hardware),
         quantizations=_unique(v.quantization for v in variants if v.quantization),
         upstream=recipe.upstream,
+        sources=_unique(v.origin.source for v in variants),
         variant_count=len(variants),
         model_created_at=recipe.model_created_at,
     )
+
+
+# Where a configuration comes from that is the admin's own, as its
+# ``origin.source``: the UI, or a custom catalog.
+_OWN_SOURCES = {"custom", CUSTOM_CATALOG_SOURCE}
+_VERIFIED = {
+    RecipeVerificationEnum.UPSTREAM_VERIFIED,
+    RecipeVerificationEnum.GPUSTACK_VERIFIED,
+}
+
+
+def variant_rows(
+    index: "RecipeIndex",
+    search: Optional[str] = None,
+    source: Optional[str] = None,
+    backend: Optional[str] = None,
+    vendor: Optional[str] = None,
+    verified: bool = False,
+) -> List[RecipeVariantRow]:
+    """Every configuration, flat: those for any model first, then each model's
+    in catalog order.
+
+    Args:
+        search: Text in the model's name or the configuration's.
+        source: ``platform`` (the catalog's and upstream's), ``custom`` (an
+            admin's own) or ``generic`` (for any model).
+        backend: The backend it runs on.
+        vendor: The vendor of the cards it is written for.
+        verified: Only those GPUStack or upstream has run as written.
+    """
+    needle = (search or "").strip().lower()
+    recipes = sorted(index.recipes.items(), key=lambda item: not item[1].generic)
+    rows = []
+    for rid, recipe in recipes:
+        model_matches = needle in recipe.name.lower() or needle in (
+            recipe.title.lower()
+        )
+        for variant in recipe.variants:
+            own = variant.origin.source in _OWN_SOURCES
+            if source == "generic" and not recipe.generic:
+                continue
+            if source == "custom" and not own:
+                continue
+            if source == "platform" and (own or recipe.generic):
+                continue
+            if backend and variant.backend != backend:
+                continue
+            if vendor and vendor.lower() not in declared_vendors(variant):
+                continue
+            if verified and variant.verification not in _VERIFIED:
+                continue
+            if needle and not (
+                model_matches
+                or needle in variant.name.lower()
+                or needle in variant.label.lower()
+                or needle in variant.title.lower()
+            ):
+                continue
+            rows.append(
+                RecipeVariantRow(
+                    recipe_id=rid,
+                    recipe_name=recipe.name,
+                    recipe_title=recipe.title,
+                    icon=recipe.icon,
+                    generic=recipe.generic,
+                    variant=variant,
+                )
+            )
+    return rows
 
 
 def to_public(recipe: Recipe) -> RecipePublic:
@@ -622,15 +798,25 @@ def upstream_model_set(recipe: Recipe, rid: str) -> ModelSetPublic:
     )
 
 
+def _has_card(recipe: Recipe) -> bool:
+    """Whether a model only upstream is a catalog card. One whose every
+    configuration an admin made in the UI is not: nothing gives it what a
+    card shows, its icon or release date, and it is deployed from its
+    checkpoint. Adding the model to a catalog gives it one."""
+    return any(v.origin.source != CUSTOM_RECIPE_SOURCE for v in recipe.variants)
+
+
 async def catalog_with_recipes(
-    session: AsyncSession, model_sets: List[ModelSetPublic]
+    session: AsyncSession,
+    model_sets: List[ModelSetPublic],
+    owner_principal_id: Optional[int] = None,
 ) -> List[ModelSetPublic]:
-    """The catalog's model sets linked to their recipes, followed by a card for
-    each model only upstream, all in catalog display order. The catalog
-    alone when the recipes cannot be read: they add to it, and must not take
-    it down."""
+    """The catalog's model sets linked to their recipes, as the Org
+    ``owner_principal_id`` sees them, followed by a card for each model only
+    upstream, all in catalog display order. The catalog alone when the
+    recipes cannot be read: they add to it, and must not take it down."""
     try:
-        index = await load_recipe_index(session)
+        index = await load_recipe_index(session, owner_principal_id)
     except Exception as e:
         logger.exception(f"Listing the catalog without its recipes: {e}")
         return model_sets
@@ -639,7 +825,9 @@ async def catalog_with_recipes(
         for model_set in model_sets
     ]
     linked.extend(
-        upstream_model_set(index.recipes[rid], rid) for rid in index.upstream_only
+        upstream_model_set(index.recipes[rid], rid)
+        for rid in index.upstream_only
+        if _has_card(index.recipes[rid])
     )
     return sort_model_sets(linked)
 
@@ -680,7 +868,20 @@ async def read_model_config(
 
 
 def variants_for_repo(recipe: Recipe, repo_id: str) -> List[str]:
-    return [v.name for v in recipe.variants if v.repo_id.lower() == repo_id.lower()]
+    """The variants offered for a checkpoint the recipe lists: those written
+    for it, then the recipe's others of its quantization, as it is the same
+    model stored the same way and the model source is never replaced."""
+    keys = {m.repo_id.lower(): m.quantization_key for m in recipe.models}
+
+    # A catalog spec's is its checkpoint's, read when an upstream recipe joins.
+    def stored(v: RecipeVariant) -> Optional[str]:
+        return v.quantization_key or keys.get(v.repo_id.lower())
+
+    repo = repo_id.lower()
+    own = [v for v in recipe.variants if v.repo_id.lower() == repo]
+    key = keys.get(repo) or next((stored(v) for v in own if stored(v)), None)
+    alike = [v for v in recipe.variants if key and v not in own and stored(v) == key]
+    return [v.name for v in own + alike]
 
 
 def variants_for_quantization(recipe: Recipe, key: str) -> List[str]:
@@ -688,19 +889,25 @@ def variants_for_quantization(recipe: Recipe, key: str) -> List[str]:
 
 
 async def identify(
-    session: AsyncSession, source: ModelSource, workers: List[Worker]
+    session: AsyncSession,
+    source: ModelSource,
+    workers: List[Worker],
+    owner_principal_id: Optional[int] = None,
 ) -> RecipeIdentifyResponse:
     """The recipes written for a model, and which of their variants fit it.
 
-    A repository id is matched first. Failing that, the model's ``config.json``
-    fingerprint is, which covers a local copy, a fine-tune and a third-party
-    quantization alike; its variants are then narrowed to the checkpoint's
-    quantization, since the model source is never replaced by a recipe's.
+    A repository id, or a local path a custom recipe was written for, is
+    matched first. Failing that, the model's ``config.json`` fingerprint is,
+    which covers a local copy, a fine-tune and a third-party quantization
+    alike; its variants are then narrowed to the checkpoint's quantization,
+    since the model source is never replaced by a recipe's. Among the
+    recipes the Org ``owner_principal_id`` sees.
     """
-    index = await load_recipe_index(session)
+    index = await load_recipe_index(session, owner_principal_id)
     response = RecipeIdentifyResponse()
 
-    repo_id = source.model_source_key if source.source != SourceEnum.LOCAL_PATH else ""
+    # A local copy is matched by its path where a custom recipe names one.
+    repo_id = source.model_source_key.rstrip("/")
     for rid in index.by_repo.get(repo_id.lower(), []) if repo_id else []:
         recipe = index.recipes[rid]
         response.matches.append(
@@ -802,8 +1009,54 @@ def spanned_workers(variant: RecipeVariant) -> int:
     if variant.hardware:
         return variant.hardware.worker_count
     if variant.disaggregation:
-        return sum(r.worker_count for r in variant.disaggregation.roles) or 1
+        return sum(r.worker_count for r in variant.disaggregation.members) or 1
     return 1
+
+
+def preference(
+    variant: RecipeVariant, fit: RecipeFitEnum, card_repos: Set[str]
+) -> Tuple[int, bool, bool, bool]:
+    """How a variant ranks among those offered, best first: by how well it
+    fits the cluster, then one made in the UI or a custom catalog ahead of
+    the ones the platform ships, then one
+    serving from a single worker ahead of one spanning several or split into
+    prefill and decode, then one deploying a checkpoint of ``card_repos``
+    (lower-cased) ahead of the recipe's other checkpoints."""
+    return (
+        _FIT_RANK[fit],
+        variant.origin.source not in _OWN_SOURCES,
+        spanned_workers(variant) > 1 or variant.disaggregation is not None,
+        bool(card_repos) and variant.repo_id.lower() not in card_repos,
+    )
+
+
+def _card_repos(recipe: Recipe) -> Set[str]:
+    """The checkpoints a recipe's catalog card is for, lower-cased: those its
+    own catalog specs deploy, or, for a card only upstream recipes make, the
+    model the recipe is named by."""
+    catalog = {CATALOG_SOURCE, CUSTOM_CATALOG_SOURCE}
+    repos = {v.repo_id.lower() for v in recipe.variants if v.origin.source in catalog}
+    if repos or recipe.generic:
+        return repos
+    named = [recipe.name, recipe.modelscope_ids.get(recipe.name)]
+    return {r.lower() for r in named if r}
+
+
+def _quick_fit(variant: RecipeVariant, static: "_StaticFit") -> RecipeVariantFit:
+    return RecipeVariantFit(
+        name=variant.name,
+        fit=static.fit,
+        backend_version=static.version,
+        messages=static.messages,
+        missing_vendors=static.missing_vendors,
+        missing_version=static.missing_version,
+        required_vram_gb=static.required_vram_gb,
+        available_vram_gb=static.available_vram_gb,
+        required_workers=static.required_workers,
+        available_workers=static.available_workers,
+        gpus_per_worker=static.gpus_per_worker,
+        missing_modelscope=static.missing_modelscope,
+    )
 
 
 # --- versions -----------------------------------------------------------------
@@ -883,20 +1136,32 @@ class BackendCatalog:
 
 
 def resolve_version(specifier: Optional[str], versions: Iterable[str]) -> Optional[str]:
-    """The highest of ``versions`` that ``specifier`` admits."""
+    """The highest of ``versions`` that ``specifier`` admits; the one it names
+    exactly, as written. A version not written as Python's are, as a custom
+    backend's may be (``b5000``, ``latest``), cannot be compared: with no
+    specifier it is taken where no version that can be is."""
+    versions = list(versions)
+    exact = re.fullmatch(r"\s*===?\s*(\S+)\s*", specifier or "")
+    if exact and exact.group(1) in versions:
+        return exact.group(1)
     try:
         spec = SpecifierSet(specifier or "", prereleases=True)
     except InvalidSpecifier:
         return None
     best: Optional[Tuple[Version, str]] = None
+    others: List[str] = []
     for version in versions:
         try:
             parsed = Version(version)
         except InvalidVersion:
+            if not specifier:
+                others.append(version)
             continue
         if parsed in spec and (best is None or parsed > best[0]):
             best = (parsed, version)
-    return best[1] if best else None
+    if best:
+        return best[1]
+    return max(others) if others else None
 
 
 def candidate_gpus(
@@ -913,18 +1178,30 @@ def candidate_gpus(
 
 
 def vendor_worker_vram(variant: RecipeVariant, workers: List[Worker]) -> List[int]:
-    """Each worker's GPU memory, in bytes, on the cards of a variant's vendors,
-    largest first; workers with none of them are left out."""
+    """Each worker's GPU memory, in bytes, on the cards of a variant's vendors
+    one replica takes there, largest first: the variant's card count of them,
+    its largest, where it declares one. Workers with fewer of the cards than
+    that, or none, are left out: a launch sized for eight cards cannot run on
+    one."""
     vendors = declared_vendors(variant)
-    totals = (
-        sum(
-            (gpu.memory.total or 0) if gpu.memory else 0
-            for gpu in worker_gpus(worker)
-            if not vendors or (gpu.vendor or "").lower() in vendors
+    per_worker = variant.hardware.gpu_count if variant.hardware else None
+    totals: List[int] = []
+    for worker in workers:
+        memory = sorted(
+            (
+                ((gpu.memory.total or 0) if gpu.memory else 0)
+                for gpu in worker_gpus(worker)
+                if not vendors or (gpu.vendor or "").lower() in vendors
+            ),
+            reverse=True,
         )
-        for worker in workers
-    )
-    return sorted((total for total in totals if total), reverse=True)
+        if per_worker:
+            if len(memory) < per_worker:
+                continue
+            memory = memory[:per_worker]
+        if sum(memory):
+            totals.append(sum(memory))
+    return sorted(totals, reverse=True)
 
 
 def largest_worker_vram_gb(variant: RecipeVariant, workers: List[Worker]) -> int:
@@ -964,10 +1241,11 @@ class _StaticFit:
     # spans have, when that is why it does not fit.
     required_vram_gb: Optional[int] = None
     available_vram_gb: Optional[int] = None
-    # The workers it spans, and how many have cards of its vendors, when the
-    # cluster has too few.
+    # The workers it spans, the cards of its vendors it takes on each, and
+    # how many workers have that many, when the cluster has too few.
     required_workers: Optional[int] = None
     available_workers: Optional[int] = None
+    gpus_per_worker: Optional[int] = None
     # The repositories it makes the backend download that ModelScope has no
     # copy of, when deploying from ModelScope is why it does not fit.
     missing_modelscope: List[str] = field(default_factory=list)
@@ -986,23 +1264,30 @@ def static_fit(
             missing_vendors=vendors,
         )
     spans = spanned_workers(variant)
-    if spans > 1:
+    # A variant written for a card count runs on as many of its vendor's
+    # cards on each worker it spans, whichever model they are.
+    if variant.hardware or spans > 1:
         equipped = len(vendor_worker_vram(variant, workers))
         if equipped < spans:
+            per_worker = variant.hardware.gpu_count if variant.hardware else None
+            cards = f"{' or '.join(vendors) or 'any'} accelerators"
+            if per_worker:
+                cards = f"{per_worker} {cards}"
             return _StaticFit(
                 RecipeFitEnum.INCOMPATIBLE,
                 messages=[
-                    f"Spans {spans} workers; the cluster has {equipped} with "
-                    f"{' or '.join(vendors) or 'any'} accelerators."
+                    f"Needs {cards} on each of {spans} workers; the cluster "
+                    f"has {equipped} such workers."
                 ],
                 required_workers=spans,
                 available_workers=equipped,
+                gpus_per_worker=per_worker,
             )
     # Upstream's size of a variant is taken at its word: no workers with less
     # memory run it, whatever else fits. Prefill and decode each load the
     # model.
     available = largest_worker_vram_gb(variant, workers)
-    members = len(variant.disaggregation.roles) if variant.disaggregation else 1
+    members = len(variant.disaggregation.members) if variant.disaggregation else 1
     required = (variant.vram_gb or 0) * members
     if required and required > available:
         largest = (
@@ -1059,8 +1344,21 @@ def evaluation_spec(
     cluster_id: Optional[int],
 ) -> ModelSpec:
     """The model a variant would deploy, for the scheduler to evaluate: on the
-    form's model when there is one, else on the variant's own checkpoint."""
-    rendered = render_variant(recipe, variant, {}, backend_version=version)
+    form's model when there is one, else on the variant's own checkpoint,
+    rendered for that model's source as the deployment would be.
+
+    Raises:
+        ValueError: the variant cannot be rendered for that source, e.g.
+            ModelScope has no copy of what it downloads.
+    """
+    rendered = render_variant(
+        recipe,
+        variant,
+        {},
+        backend_version=version,
+        source=source.source if source is not None else None,
+        model=source,
+    )
     model_source = source or rendered.model_source
     data: Dict[str, Any] = {
         **rendered.fields,
@@ -1082,22 +1380,6 @@ def evaluation_spec(
     spec.owner_principal_id = owner_principal_id
     spec.cluster_id = cluster_id
     return spec
-
-
-def _quick_fit(variant: RecipeVariant, static: "_StaticFit") -> RecipeVariantFit:
-    return RecipeVariantFit(
-        name=variant.name,
-        fit=static.fit,
-        backend_version=static.version,
-        messages=static.messages,
-        missing_vendors=static.missing_vendors,
-        missing_version=static.missing_version,
-        required_vram_gb=static.required_vram_gb,
-        available_vram_gb=static.available_vram_gb,
-        required_workers=static.required_workers,
-        available_workers=static.available_workers,
-        missing_modelscope=static.missing_modelscope,
-    )
 
 
 async def _scheduled_fits(
@@ -1258,9 +1540,17 @@ async def evaluate_recipe(
 
     With ``quick``, none is scheduled: each is judged by its hardware, version
     and upstream's size alone, which is what choosing among them takes. The
-    one chosen is scheduled when the deployment form checks it.
+    one chosen is scheduled when the deployment form checks it. Without a
+    ``backend``, every backend's variants are judged so.
+
+    The variants come best first by ``preference``, then by the backends'
+    ranking, then in the recipe's order: the first that deploys is the one a
+    deployment starts from.
     """
     variants = [v for v in recipe.variants if names is None or v.name in names]
+    by_name = {v.name: v for v in variants}
+    # A generic variant names no checkpoint to schedule without the model.
+    quick = quick or (recipe.generic and source is None)
     statics = {v.name: static_fit(v, workers, catalog) for v in variants}
     # Deploying from ModelScope, what a variant downloads comes from there too.
     for variant in variants:
@@ -1286,12 +1576,12 @@ async def evaluate_recipe(
             )
         )
     response.backends.sort(key=lambda b: (_FIT_RANK[b.fit], b.backend != "vLLM"))
-    if not backend:
+    if not backend and not quick:
         return response
 
-    of_backend = [v for v in variants if v.backend == backend]
+    judged = [v for v in variants if not backend or v.backend == backend]
     if quick:
-        response.variants = [_quick_fit(v, statics[v.name]) for v in of_backend]
+        response.variants = [_quick_fit(v, statics[v.name]) for v in judged]
     else:
         response.variants = await _scheduled_fits(
             config,
@@ -1301,10 +1591,23 @@ async def evaluate_recipe(
             workers,
             catalog,
             cluster_id,
-            of_backend,
+            judged,
             statics,
         )
-    response.variants.sort(key=lambda v: _FIT_RANK[v.fit])
+    backend_rank = {b.backend: i for i, b in enumerate(response.backends)}
+    # From its card, each variant deploys its own checkpoint: the card's first.
+    # A form's model goes first among those written for its checkpoint.
+    card_repos = (
+        {source.model_source_key.rstrip("/").lower()} if source else _card_repos(recipe)
+    )
+    order = {v.name: i for i, v in enumerate(judged)}
+    response.variants.sort(
+        key=lambda fit: (
+            preference(by_name[fit.name], fit.fit, card_repos),
+            backend_rank[by_name[fit.name].backend],
+            order[fit.name],
+        )
+    )
     return response
 
 
@@ -1357,7 +1660,7 @@ def launched_parameters(recipe: Recipe, variant: RecipeVariant) -> List[str]:
     default features', and each of its prefill and decode roles'."""
     params, _, _ = _with_features(recipe, variant, {})
     if variant.disaggregation:
-        for role in variant.disaggregation.roles:
+        for role in variant.disaggregation.members:
             params += [p for p in role.backend_parameters if p not in params]
     return params
 
@@ -1372,12 +1675,13 @@ def _disaggregated_roles(
     """The roles of a disaggregated variant, as a deployment's ``roles``: each
     runs the variant's parameters and env, with the chosen features, and its
     own beside them, written out whole because a role's parameters replace
-    the model's. The router GPUStack manages for the PD mode closes the group.
+    the model's. The router GPUStack manages for the PD mode closes the group,
+    with what the variant adds to it.
     """
     if not variant.disaggregation:
         return []
     roles: List[Dict[str, Any]] = []
-    for role in variant.disaggregation.roles:
+    for role in variant.disaggregation.members:
         role_params = params + [p for p in role.backend_parameters if p not in params]
         role_env = {**env, **role.env}
         if on_modelscope:
@@ -1392,7 +1696,14 @@ def _disaggregated_roles(
                 "env": role_env,
             }
         )
-    roles.append({"name": "router", "replicas": 1})
+    router: Dict[str, Any] = {"name": ROUTER_ROLE, "replicas": 1}
+    extra = variant.disaggregation.router
+    if extra and (extra.backend_parameters or extra.env):
+        # Its own, which take no model's: a router loads none.
+        router.update(
+            backend_parameters=list(extra.backend_parameters), env=dict(extra.env)
+        )
+    roles.append(router)
     return roles
 
 
@@ -1402,8 +1713,12 @@ def render_variant(
     choices: Dict[str, RecipeFeatureChoice],
     backend_version: Optional[str] = None,
     source: Optional[SourceEnum] = None,
+    model: Optional[ModelSource] = None,
 ) -> RecipeRenderResponse:
     """A variant as deployment fields, with the chosen features put back in.
+
+    A generic recipe's variant names no checkpoint: it deploys ``model``, the
+    deployment's own, and ``ValueError`` without one.
 
     Deployed from ModelScope — the form's model there, or the variant's own
     checkpoint — whatever its parameters make the backend download comes from
@@ -1416,9 +1731,15 @@ def render_variant(
         params, env = launch_on_modelscope(recipe, variant.backend, params, env)
 
     fields = dict(variant.deployment)
-    model_source = variant.model_source().model_copy(
-        update={k: fields.pop(k) for k in list(fields) if k in _SOURCE_FIELDS}
-    )
+    checkpoint = {k: fields.pop(k) for k in list(fields) if k in _SOURCE_FIELDS}
+    if recipe.generic:
+        if model is None:
+            raise ValueError(
+                "A configuration for any model needs the model it deploys."
+            )
+        model_source = model
+    else:
+        model_source = variant.model_source().model_copy(update=checkpoint)
     categories = fields.pop("categories", None) or recipe.categories[:1]
     # An upstream variant spans the workers its hardware says; a catalog spec
     # that leaves it unset takes the backend's default.
@@ -1430,7 +1751,7 @@ def render_variant(
         fields["roles"] = roles
         # A member spanning workers is what is distributed; the group's
         # members sit on workers of their own whether or not one does.
-        distributed = any(r.worker_count > 1 for r in variant.disaggregation.roles)
+        distributed = any(r.worker_count > 1 for r in variant.disaggregation.members)
     return RecipeRenderResponse(
         model_source=model_source,
         quantization=variant.quantization,
@@ -1441,9 +1762,6 @@ def render_variant(
         categories=categories,
         distributed_inference_across_workers=distributed,
         fields=fields,
-        recipe=RecipeReference(
-            name=recipe.name, variant=variant.name, origin=variant.origin
-        ),
         requires_hf_access=needs_hub,
     )
 
@@ -1462,11 +1780,17 @@ async def load_backend_catalog(
     )
 
 
-async def cluster_workers(session: AsyncSession, cluster_id: int) -> List[Worker]:
-    """The cluster's workers that can take a model, as evaluation counts them."""
+async def cluster_workers(
+    session: AsyncSession, cluster_id: Optional[int] = None
+) -> List[Worker]:
+    """The cluster's workers that can take a model, as evaluation counts them;
+    every cluster's without one."""
+    fields = {"deleted_at": None}
+    if cluster_id is not None:
+        fields["cluster_id"] = cluster_id
     return await Worker.all_by_fields(
         session,
-        fields={"deleted_at": None, "cluster_id": cluster_id},
+        fields=fields,
         extra_conditions=[
             ~(
                 Worker.state.in_(
