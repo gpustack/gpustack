@@ -13,6 +13,7 @@ including the platform's entries, joins them; ``catalog_source_contents`` and
 """
 
 import asyncio
+import logging
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 import yaml
@@ -24,10 +25,14 @@ from gpustack.schemas.catalog_source import (
     CatalogSource,
     layers_on_platform,
 )
-from gpustack.schemas.recipes import RecipeDocument, RecipeVerificationEnum
+from gpustack.schemas.custom_recipes import CustomRecipe
+from gpustack.schemas.recipes import Recipe, RecipeDocument, RecipeVerificationEnum
 from gpustack.schemas.source import SourceContent, SourceTypeEnum
+from gpustack.server.custom_recipes import joined_recipe, merge_custom_recipe
 from gpustack.server.sources.core import order_source_contents, sha256_of
 from gpustack.utils.compat_importlib import pkg_resources
+
+logger = logging.getLogger(__name__)
 
 # The recipe document beside the platform's catalog, packaged and published.
 RECIPES_FILENAME = "model-recipes.yaml"
@@ -168,24 +173,36 @@ def recipe_layers(sources: Iterable[CatalogSource]) -> List[CatalogSource]:
 
 
 # What the recipe rows were last rewritten from: each layer's source and its
-# document's hash. Leader-local, so a start parses the documents once and a
-# catalog change that leaves them alone costs nothing.
+# document's hash, and the recipes managed in the UI. Process-local, so a start
+# parses the documents once and a catalog change that leaves them alone costs
+# nothing.
+
+# How the rows of recipes managed in the UI alone are stamped.
+CUSTOM_RECIPES_SOURCE_NAME = "custom-recipes"
 _reconciled: Dict[str, Any] = {}
 
 
 async def reconcile_recipe_entries(session: AsyncSession) -> None:
     """Rewrite the recipe rows of ``CatalogModelEntry`` from the recipe
-    documents in service: one row per recipe, by name, an upper layer's
-    winning. A row whose recipe did not change is left untouched, as its
-    ``updated_at`` is what the recipe index is cached by. No document in
-    service clears them.
+    documents in service, and the recipes managed in the UI above them: one
+    row per recipe, by name. A document's recipe replaces a lower one's of the
+    same name; one managed in the UI adds its configurations to it, or to the
+    recipe of a checkpoint it deploys (see ``joined_recipe``). A row
+    whose recipe did not change is left untouched, as its ``updated_at`` is
+    what the recipe index is cached by. Nothing in service clears them.
     """
     layers = recipe_layers(await CatalogSource.all(session))
-    key = tuple((s.name, s.recipe_content_hash) for s in layers)
+    customs = await CustomRecipe.all(session)
+    key = (
+        tuple((s.name, s.recipe_content_hash) for s in layers),
+        tuple(
+            (c.id, c.updated_at.isoformat() if c.updated_at else "") for c in customs
+        ),
+    )
     if "key" in _reconciled and _reconciled["key"] == key:
         return
 
-    desired: Dict[str, Tuple[Dict[str, Any], CatalogSource]] = {}
+    desired: Dict[str, Tuple[Recipe, str, SourceTypeEnum]] = {}
     for source in layers:
         document = await asyncio.to_thread(load_recipe_document, source.recipe_content)
         own = source.source_type in (SourceTypeEnum.FILE, SourceTypeEnum.URL)
@@ -195,16 +212,26 @@ async def reconcile_recipe_entries(session: AsyncSession) -> None:
             if own:
                 for variant in recipe.variants:
                     variant.verification = RecipeVerificationEnum.CUSTOM_PROVIDED
-            desired[recipe.name] = (
-                recipe.model_dump(mode="json", exclude_defaults=True),
-                source,
-            )
+            desired[recipe.name] = (recipe, source.name, source.source_type)
+    for custom in customs:
+        try:
+            recipe = Recipe(**custom.recipe)
+        except Exception as e:
+            logger.warning(f"Skipping unreadable custom recipe {custom.name}: {e}")
+            continue
+        name = joined_recipe(recipe, {n: d[0] for n, d in desired.items()})
+        base = desired.get(name)
+        desired[name] = (
+            merge_custom_recipe(base[0] if base else None, recipe),
+            *(base[1:] if base else (CUSTOM_RECIPES_SOURCE_NAME, SourceTypeEnum.FILE)),
+        )
     existing = {
         row.name: row
         for row in await CatalogModelEntry.all_by_field(session, "kind", KIND_RECIPE)
     }
-    for name, (payload, source) in desired.items():
-        stamp = {"source_name": source.name, "source_type": source.source_type}
+    for name, (recipe, source_name, source_type) in desired.items():
+        payload = recipe.model_dump(mode="json", exclude_defaults=True)
+        stamp = {"source_name": source_name, "source_type": source_type}
         row = existing.get(name)
         if row is None:
             await CatalogModelEntry.create(
@@ -214,7 +241,7 @@ async def reconcile_recipe_entries(session: AsyncSession) -> None:
                 ),
                 auto_commit=False,
             )
-        elif row.payload != payload or row.source_name != source.name:
+        elif row.payload != payload or row.source_name != source_name:
             await row.update(session, {"payload": payload, **stamp}, auto_commit=False)
     for name, row in existing.items():
         if name not in desired:

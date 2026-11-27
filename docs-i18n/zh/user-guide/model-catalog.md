@@ -145,6 +145,10 @@ model_sets:
 
 配方可用的字段见[模型目录结构](#model-catalog-schema)。
 
+在部署表单和模型库的部署抽屉中，**部署配方**字段按名称列出模型的配置：模型版本、配置针对的硬件、后端、优化取向，vLLM 的配置还带有并行策略，例如 `DeepSeek-R1 · H200×8 · vLLM · 吞吐优先 · DEP` 或 `DeepSeek-R1 · H200×8×2 节点 · vLLM · 面向生产 · PD`。适用于当前集群的配置排在最前，其他硬件的配置需要展开后才显示；每组中模型自己的配置排在任意模型的配置之前。配置按以下顺序排列，打开表单时应用其中第一个可部署的：先按与集群的吻合程度，再是自定义的配置优先于平台的，再是单个节点部署的优先于跨多个节点或 PD 分离的；从模型库卡片部署时，卡片自己的模型版本优先于配方中的其他版本。下拉列表底部的**配方构建器**可以逐项选择配置（后端、硬件、版本、策略），开关功能、调优，并预览参数；在其中改动过的配置会在字段中标为“已调整”。
+
+管理员也可以不写文档，直接在**模型库**页面管理配方：切换到**部署配方**，会逐行列出所有配置，模型是其中一列；可以直接部署某个配置，为某个模型或任意模型添加自己的配置，克隆任一配置作为起点，以及编辑、删除自己的配置。配置的**显示名称**前半部分是模型、硬件和后端，根据下方的选择自动生成，后面接你填写的名称，例如 `Qwen3-8B · H200×1 · vLLM · long-context`；配方列表和部署表单的**部署配方**字段都按它显示。克隆配置时名称预填为原名称加 `-copy`。适用于任意模型的配置不指定模型版本：它的名称以**任意模型**开头，在**部署配方**字段中排在该模型自己的配置之后，在**配方构建器**的模型下拉框中，与模型自己的配方并列为**任意模型**；选择后只设置后端、版本、参数和环境变量，模型保持部署时选择的不变。部署的操作菜单中提供**保存为配方**，会带出它的后端、版本、参数和环境变量，以及它所运行的 GPU。模型没有仓库可填，或集群无法访问模型仓库时（如离线环境），来源选择**本地路径**，填写模型在 Server 或 Worker 上的目录：系统从这里的 `config.json` 识别模型，以本地路径部署该模型时也会提供此配置。从本地路径部署保存时会按这种方式带出。以这种方式添加的配置位于所有模型目录之上，并显示为自定义提供。**模型名称**决定新配置属于哪个模型：输入已有模型的名称，配置会加入它的配方；输入新名称则作为新模型。只有自定义配置的模型只在**部署配方**中列出，不会成为**模型库**卡片，因为没有地方提供它的图标、发布时间等信息；通过模型库来源添加该模型后，它会有卡片，这些配置也会并入其中。已列出该模型版本的配方对应的模型会自动填入，例如 `Qwen/Qwen3-8B-FP8` 对应 Qwen3-8B；否则填入模型版本自己的名称。结构相同的模型（如微调前的原模型）只作为建议，因为 `config.json` 分不出模型和由它微调的 Reranker。部署某个配方列出的模型版本时，先提供写给它的配置，再提供该配方中量化方式相同（如都未量化）的其他配置。
+
 ### 模型目录结构 { #model-catalog-schema }
 
 模型目录 YAML 文件包含以下部分：
@@ -212,7 +216,8 @@ model_sets:
 
 | 字段 | 类型 | 描述 |
 | --- | --- | --- |
-| repo_id | string | 模型版本的仓库。 |
+| repo_id | string | 模型版本的仓库；只有本地副本的模型版本则为其目录。 |
+| local_path | string | 可选，用于自定义配方。模型在 Server 或 Worker 上的副本所在目录：从这里读取其 `config.json`，不访问模型仓库，供离线集群使用。 |
 | fingerprint | string | *Generated.* 由其 `config.json` 中的架构和尺寸字段计算的哈希，用于把本地副本、微调模型或其他发布者的量化版本识别为该模型。 |
 | quantization_key | string | *Generated.* 权重的存储方式，从其 `config.json` 读取。 |
 
@@ -221,31 +226,33 @@ model_sets:
 | 字段 | 类型 | 描述 |
 | --- | --- | --- |
 | name | string | 在配方内唯一。 |
-| backend | string | 推理后端，例如 `vLLM`、`SGLang`。 |
-| backend_version | string | 可选。版本约束，例如 `>=0.30.0`。使用集群上满足约束的最高版本；省略时可使用任何版本。 |
+| backend | string | 推理后端，例如 `vLLM`、`SGLang`；也可以是自定义后端的名称，例如 `llamacpp-custom`，部署时镜像和启动命令取自该后端的定义。 |
+| backend_version | string | 可选。版本约束，例如 `>=0.30.0`。使用集群上满足约束的最高版本；省略时可使用任何版本。不符合 PEP 440 写法的版本（自定义后端常见，如 `b5000`）只能精确指定（`==b5000`）或省略。 |
 | repo_id | string | 它部署的模型版本。 |
-| source | string | 可选。`repo_id` 所在的模型仓库：`huggingface`（默认）或 `model_scope`。 |
+| source | string | 可选。`repo_id` 所在的模型仓库：`huggingface`（默认）或 `model_scope`；在自定义配方中也可以是 `local_path`，表示以 Server 或 Worker 上的目录标识的模型版本，此时 `repo_id` 即该目录。 |
 | quantization | string | 可选。显示的精度，例如 `fp8`。 |
 | label, description | string | 可选。模型版本的名称（当它不只是精度时），以及对它的描述。 |
 | vram_gb | int | 可选。所需的 GPU 显存。需要的显存超过最大的若干 worker（数量与配置跨越的 worker 数相同）合计显存的配置会显示为不可部署。 |
-| mode | string | 可选。优化目标：`latency`、`throughput` 或 `balanced`。 |
+| mode | string | 可选。优化目标：`latency`、`throughput`、`balanced` 或 `production`。 |
 | strategy, strategy_label | string | 可选。模型的部署布局，例如 `single_node_tp`，以及显示的名称。 |
+| strategy_short | string | 可选。配置名称中显示的策略简称，例如 `DEP`。未填写时，vLLM Recipes 的策略使用各自的简称（`TP`、`TEP`、`DEP`、`DPA+TP`、`TP+DP`、`TP+PP`、`PD`），其他策略不显示。 |
 | hardware | hardware | 可选。配置所针对的显卡以及一个副本占用的数量。省略时适用于任何硬件。 |
 | backend_parameters | list of str | 后端参数，格式为 `--flag=value`。 |
 | env | map of str to str | 可选。环境变量。 |
-| disaggregation | disaggregation | 可选。由不同的成员分别承担 prefill 和 decode：部署时使用的 GPUStack PD `mode`（如 `vllm-nixl`）及其 `roles`。上面的参数和环境变量在两个角色中都会使用，`hardware` 描述两个角色合起来的硬件。 |
+| disaggregation | disaggregation | 可选。由不同的成员分别承担 prefill 和 decode：部署时使用的 GPUStack PD `mode`（如 `vllm-nixl`）及其 `roles`：prefill、decode，以及可选的 GPUStack 为该模式运行的 router，写明配置要加给它的内容。部署自带的 Router（后端、镜像或启动命令）不属于配方；将这样的部署保存为配方时会给出提示。上面的参数和环境变量在两个角色中都会使用，`hardware` 描述两个角色合起来的硬件。 |
 | features | list of str | 可选。该配置可以开启的配方功能（同一后端的）名称。 |
 | default_features | list of str | 可选。默认开启的功能。 |
 | default_modes | map of str to str | 可选。对于有模式的功能，该配置默认使用的模式，优先于功能自身的 `default_mode`。 |
 | verification | string | *Generated.* 谁按原样运行过它：`upstream-verified`、`upstream-supported` 或 `upstream-provided`。你自己目录中的配方无论写的是什么都显示为 `custom-provided`，与该目录中模型集合的规格一致。 |
 | origin | origin | 来源：`source`（作为署名显示），以及可选的 `url`、`ref`，和上游对 `hardware`、`strategy`、`variant` 的命名。 |
+| title | string | *自动生成。* 配置显示的名称：模型版本、硬件、后端、优化取向和 `strategy_short`，例如 `DeepSeek-R1 · H200×8 · vLLM · Throughput-oriented · DEP`。两个配置名称相同时，如果模型版本来自不同发布者，会在模型版本后用括号写上发布者，例如 `Kimi-K2.6-NVFP4 (RedHatAI)`；否则在末尾加上上游对该配置的命名。没有指定硬件的以 `Any hardware` 表示；自定义后端保留 `-custom` 后缀，以便与同名的内置后端区分。在 UI 中创建的自定义配置以其 `name` 代替取向和策略作为最后一段，例如 `Any model · Any hardware · vLLM · any-qwen`。 |
 
 配置的硬件包含以下字段：
 
 | 字段 | 类型 | 描述 |
 | --- | --- | --- |
 | id, label | string | 显卡的 ID 和显示的名称。 |
-| vendor | string | worker 上报的 GPU 厂商：`nvidia`、`amd`、`ascend` 或 `thead`。 |
+| vendor | string | worker 上报的 GPU 厂商：`nvidia`、`amd`、`ascend`、`hygon`、`mthreads`、`iluvatar`、`cambricon`、`metax` 或 `thead`。 |
 | vendor_variant | string | 可选。昇腾的 CANN 变体：`910b`、`a3` 或 `950`。 |
 | gpu_names | list of str | 可选。与设备名称匹配的模式，例如 `H200*`；省略时匹配该厂商的任何显卡。 |
 | gpu_count | int | 一个副本在它跨越的每个 worker 上占用的显卡数量。 |
@@ -256,7 +263,7 @@ model_sets:
 
 | 字段 | 类型 | 描述 |
 | --- | --- | --- |
-| name | string | `prefill` 或 `decode`。PD 模式的 router 由 GPUStack 自动添加。 |
+| name | string | `prefill`、`decode` 或 `router`。PD 模式的 router 由 GPUStack 自动添加；`router` 角色写明要加给它的内容，只用自己的 `backend_parameters` 和 `env`，不带模型的参数，也不使用 `gpu_count`、`worker_count`。 |
 | gpu_count | int | 该角色的成员在它跨越的每个 worker 上占用的显卡数量。 |
 | worker_count | int | 可选。该成员跨越的 worker 数量。默认为 `1`。 |
 | backend_parameters, env | list / map | 可选。该角色在配置自身的参数和环境变量之外额外使用的内容。 |

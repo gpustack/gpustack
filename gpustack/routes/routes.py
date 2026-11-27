@@ -35,6 +35,7 @@ from gpustack.routes import (
     proxy,
     recipes,
     request_traces,
+    custom_recipes,
     source_probe,
     update,
     user_groups,
@@ -469,6 +470,13 @@ admin_routers = [
         'router': artifact_storage.router,
         'prefix': '/artifact-storage',
         'tags': ['Benchmark Archive Capacity'],
+    },
+    # Recipes an admin manages in the UI, platform content like the catalog
+    # sources they sit above.
+    {
+        "router": custom_recipes.router,
+        "prefix": "/custom-recipes",
+        "tags": ["Custom Recipes"],
     },
     {"router": users.router, "prefix": "/users", "tags": ["Users"]},
     {
