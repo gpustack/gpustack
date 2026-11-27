@@ -128,18 +128,25 @@ class RecipeOrigin(BaseModel):
     variant: Optional[str] = None
 
 
-class RecipeRole(BaseModel):
-    """One side of a disaggregated variant, prefill or decode: one member of
-    it, on the cards it takes."""
+# The role of the router GPUStack runs for a PD mode, beside prefill and
+# decode.
+ROUTER_ROLE = "router"
 
-    # ``prefill`` or ``decode``.
+
+class RecipeRole(BaseModel):
+    """One role of a disaggregated variant: prefill or decode, one member of
+    it on the cards it takes; or the router GPUStack runs for the PD mode,
+    which takes none."""
+
+    # ``prefill``, ``decode`` or ``router``.
     name: str
     # Cards the member takes on each of its workers, and over how many
-    # workers; several deploys it distributed across workers.
+    # workers; several deploys it distributed across workers. Not the
+    # router's: it loads no model.
     gpu_count: int = 1
     worker_count: int = 1
-    # What the role adds to the variant's own parameters and env, which both
-    # roles run.
+    # What prefill or decode adds to the variant's own parameters and env,
+    # which both run; the router's alone, as a proxy takes no model's.
     backend_parameters: List[str] = Field(default_factory=list)
     env: Dict[str, str] = Field(default_factory=dict)
 
@@ -151,7 +158,19 @@ class RecipeDisaggregation(BaseModel):
     # The GPUStack PD mode it deploys with, e.g. ``vllm-nixl``: the connector
     # and router GPUStack sets up for it.
     mode: str
+    # Prefill and decode, and what the variant adds to the router, if it
+    # adds anything; the router's backend, image and command are a
+    # deployment's, as a router one brings is.
     roles: List[RecipeRole] = Field(default_factory=list)
+
+    @property
+    def members(self) -> List[RecipeRole]:
+        """Prefill and decode: the roles that load the model."""
+        return [r for r in self.roles if r.name != ROUTER_ROLE]
+
+    @property
+    def router(self) -> Optional[RecipeRole]:
+        return next((r for r in self.roles if r.name == ROUTER_ROLE), None)
 
 
 class RecipeVariant(BaseModel):
@@ -163,7 +182,8 @@ class RecipeVariant(BaseModel):
     backend: str
     # A pip-style specifier, e.g. ">=0.31.0"; None accepts any version.
     backend_version: Optional[str] = None
-    # The checkpoint, on the hub ``source`` names.
+    # The checkpoint, on the hub ``source`` names; for one known by a local
+    # copy alone, the directory holding it on the server or a worker.
     repo_id: str
     source: SourceEnum = SourceEnum.HUGGING_FACE
     # The precision shown, e.g. ``fp8``.
@@ -183,6 +203,24 @@ class RecipeVariant(BaseModel):
     # the recipe's ``strategies``.
     strategy: Optional[str] = None
     strategy_label: Optional[str] = None
+    # The strategy as a name shows it, e.g. ``DEP``; None for one, like
+    # SGLang's tuning presets, its mode already names.
+    strategy_short: Optional[str] = None
+    # The name it is shown by, in English: its checkpoint, hardware, backend,
+    # mode and strategy, e.g. "DeepSeek-R1 · H200×8 · vLLM ·
+    # Throughput-oriented · DEP"; for a configuration of one's own, its
+    # checkpoint, hardware and backend, then its ``name``. Set when the
+    # recipes are indexed; the UI writes the same parts in the viewer's
+    # language.
+    title: str = ""
+    # The checkpoint's publisher, shown after its name, e.g. "Kimi-K2.6-NVFP4
+    # (RedHatAI)", when another of the recipe's configurations is otherwise
+    # named alike and published by someone else.
+    title_publisher: Optional[str] = None
+    # What else tells it apart from another of its recipe's configurations
+    # the parts alone would name alike, e.g. the upstream's name for it; the
+    # title's last part.
+    title_qualifier: Optional[str] = None
     # What the variant was written for: one card and count (upstream), or GPU
     # filters (catalog). Neither means any hardware. A disaggregated variant's
     # hardware covers both of its roles.
@@ -212,6 +250,8 @@ class RecipeVariant(BaseModel):
     def model_source(self) -> ModelSource:
         if self.source == SourceEnum.MODEL_SCOPE:
             return ModelSource(source=self.source, model_scope_model_id=self.repo_id)
+        if self.source == SourceEnum.LOCAL_PATH:
+            return ModelSource(source=self.source, local_path=self.repo_id)
         return ModelSource(source=self.source, huggingface_repo_id=self.repo_id)
 
 
@@ -232,6 +272,11 @@ class RecipeModel(BaseModel):
     """A checkpoint a recipe was written for."""
 
     repo_id: str
+    # A directory on the server or a worker holding it, read for its
+    # ``config.json`` in place of the hub, which an offline cluster cannot
+    # reach. Set on a custom recipe's checkpoint by an admin, and on one known
+    # by its local copy alone, whose ``repo_id`` it is.
+    local_path: Optional[str] = None
     # ``model_fingerprint`` of its ``config.json``: what identifies a local
     # copy, a fine-tune or another's quantization of it as this model.
     fingerprint: Optional[str] = None
@@ -247,6 +292,9 @@ class Recipe(BaseModel):
     # The model's repository, e.g. ``Qwen/Qwen3-8B``; unique in a document.
     name: str
     title: str
+    # Configurations for any model: none names a checkpoint, and what one
+    # deploys is the model the deployment names.
+    generic: bool = False
     provider: str = ""
     description: str = ""
     categories: List[str] = Field(default_factory=list)
@@ -309,6 +357,7 @@ class RecipeSummary(BaseModel):
     id: str
     name: str
     title: str
+    icon: Optional[str] = None
     provider: str = ""
     description: str = ""
     categories: List[str] = Field(default_factory=list)
@@ -316,8 +365,28 @@ class RecipeSummary(BaseModel):
     vendors: List[str] = Field(default_factory=list)
     quantizations: List[str] = Field(default_factory=list)
     upstream: List[RecipeUpstream] = Field(default_factory=list)
+    # Where its configurations come from, as their ``origin.source``: the
+    # catalog, an upstream, or the UI.
+    sources: List[str] = Field(default_factory=list)
     variant_count: int = 0
     model_created_at: Optional[date] = None
+
+
+class RecipeSummaries(BaseModel):
+    items: List[RecipeSummary] = Field(default_factory=list)
+
+
+class RecipeVariantRow(BaseModel):
+    """One configuration, with the recipe it belongs to, for listing every
+    configuration flat."""
+
+    recipe_id: str
+    recipe_name: str
+    recipe_title: str
+    icon: Optional[str] = None
+    # A configuration for any model.
+    generic: bool = False
+    variant: RecipeVariant
 
 
 class RecipePublic(Recipe):
@@ -365,7 +434,8 @@ class RecipeSourceRequest(BaseModel):
 
 
 class RecipeEvaluateRequest(RecipeSourceRequest):
-    # Evaluate this backend's variants; without it, only rank the backends.
+    # Evaluate this backend's variants; without it, only rank the backends,
+    # unless ``quick``: then every backend's variants are judged.
     backend: Optional[str] = None
     variants: Optional[List[str]] = None
     # Judge the variants by hardware, version and size alone, unscheduled.
@@ -391,6 +461,8 @@ class RecipeVariantFit(BaseModel):
     # when the cluster has too few: why it does not fit.
     required_workers: Optional[int] = None
     available_workers: Optional[int] = None
+    # The cards of its vendors it takes on each of those workers.
+    gpus_per_worker: Optional[int] = None
     # The repositories it makes the backend download that ModelScope has no
     # copy of, when it deploys from ModelScope.
     missing_modelscope: List[str] = Field(default_factory=list)
@@ -419,14 +491,6 @@ class RecipeRenderRequest(RecipeSourceRequest):
     features: Dict[str, RecipeFeatureChoice] = Field(default_factory=dict)
 
 
-class RecipeReference(BaseModel):
-    """What a deployment records about the recipe it was configured from."""
-
-    name: str
-    variant: str
-    origin: RecipeOrigin
-
-
 class RecipeRenderResponse(BaseModel):
     # The variant's own checkpoint. A form that already names a model keeps
     # its own; deploying from the catalog takes this one.
@@ -441,7 +505,6 @@ class RecipeRenderResponse(BaseModel):
     distributed_inference_across_workers: Optional[bool] = None
     # Further deployment fields the variant sets, see RecipeVariant.deployment.
     fields: Dict[str, Any] = Field(default_factory=dict)
-    recipe: RecipeReference
     # The vendors the variant is limited to, when the cluster has none of
     # their cards.
     missing_vendors: List[str] = Field(default_factory=list)
@@ -452,6 +515,8 @@ class RecipeRenderResponse(BaseModel):
     # when the cluster has too few.
     required_workers: Optional[int] = None
     available_workers: Optional[int] = None
+    # The cards of its vendors it takes on each of those workers.
+    gpus_per_worker: Optional[int] = None
     # A chosen feature makes the backend download another model from Hugging
     # Face at startup, which the workers need access to.
     requires_hf_access: bool = False

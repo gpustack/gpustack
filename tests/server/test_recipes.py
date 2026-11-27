@@ -225,6 +225,107 @@ async def test_a_local_copy_is_matched_by_fingerprint_and_its_quantization(
 
 
 @pytest.mark.asyncio
+async def test_a_checkpoint_is_offered_its_recipes_configurations_stored_alike(
+    monkeypatch,
+):
+    tuned = Recipe(
+        **{
+            **RECIPE.model_dump(),
+            "models": [
+                *RECIPE.model_dump()["models"],
+                {"repo_id": "org/New-8B-Tuned", "quantization_key": "none"},
+            ],
+            "variants": [
+                *RECIPE.model_dump()["variants"],
+                variant("mine", repo="org/New-8B-Tuned", origin={"source": "custom"}),
+            ],
+        }
+    )
+    index = service.RecipeIndex.build([tuned])
+    monkeypatch.setattr(service, "load_recipe_index", AsyncMock(return_value=index))
+    source = ModelSource(
+        source=SourceEnum.HUGGING_FACE, huggingface_repo_id="org/New-8B-Tuned"
+    )
+
+    (match,) = (await service.identify(None, source, [])).matches
+
+    # Its own first; the FP8 checkpoint's are stored otherwise.
+    assert match.variants == [
+        "mine",
+        "vllm:default:h200:single_node_tp",
+        "sglang:h200:default",
+    ]
+
+
+def test_a_catalog_spec_is_stored_as_its_checkpoint_is():
+    recipe = Recipe(
+        **{
+            **RECIPE.model_dump(),
+            "models": [
+                *RECIPE.model_dump()["models"],
+                {"repo_id": "org/New-8B-Tuned", "quantization_key": "none"},
+            ],
+            "variants": [
+                variant("mine", repo="org/New-8B-Tuned", origin={"source": "custom"}),
+                variant(
+                    "catalog-standard",
+                    quantization_key=None,
+                    origin={"source": "gpustack-catalog"},
+                ),
+                variant(
+                    "catalog-fp8",
+                    repo="org/New-8B-FP8",
+                    quantization_key=None,
+                    origin={"source": "gpustack-catalog"},
+                ),
+            ],
+        }
+    )
+
+    assert service.variants_for_repo(recipe, "org/New-8B-Tuned") == [
+        "mine",
+        "catalog-standard",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_local_copy_a_custom_recipe_names_is_matched_by_its_path(
+    monkeypatch,
+):
+    mine = Recipe(
+        name="/models/mine",
+        title="Mine",
+        models=[{"repo_id": "/models/mine", "local_path": "/models/mine"}],
+        variants=[
+            variant("mine", repo="/models/mine", source=SourceEnum.LOCAL_PATH),
+        ],
+    )
+    index = service.RecipeIndex.build([RECIPE, mine])
+    monkeypatch.setattr(service, "load_recipe_index", AsyncMock(return_value=index))
+    source = ModelSource(source=SourceEnum.LOCAL_PATH, local_path="/models/mine/")
+
+    response = await service.identify(None, source, [])
+
+    (match,) = response.matches
+    assert match.matched_by == RecipeMatchedByEnum.REPO_ID
+    assert match.variants == ["mine"]
+
+
+def test_a_checkpoint_known_by_its_local_copy_deploys_from_its_path():
+    mine = Recipe(
+        name="/models/mine",
+        title="Mine",
+        variants=[variant("mine", repo="/models/mine", source=SourceEnum.LOCAL_PATH)],
+    )
+
+    rendered = service.render_variant(mine, mine.variants[0], {})
+
+    assert rendered.model_source == ModelSource(
+        source=SourceEnum.LOCAL_PATH, local_path="/models/mine"
+    )
+
+
+@pytest.mark.asyncio
 async def test_an_unknown_model_matches_nothing(monkeypatch):
     other = dict(CONFIG, num_hidden_layers=64)
     monkeypatch.setattr(service, "read_model_config", AsyncMock(return_value=other))
@@ -253,6 +354,34 @@ def test_a_catalog_set_is_deployed_through_a_recipe_its_upstream_recipes_join():
     # The upstream recipe no catalog set names is served on its own.
     assert index.upstream_only == ["org--other-1b"]
     assert index.by_repo["org/new-8b-fp8"] == ["new-8b"]
+
+
+def test_a_catalog_model_is_identified_by_its_upstream_checkpoints_fingerprint():
+    index = service.RecipeIndex.build(
+        [RECIPE], [(model_set(), SourceTypeEnum.BUILTIN, "")]
+    )
+
+    (rid,) = index.recipes
+    assert index.by_fingerprint[FINGERPRINT] == [rid]
+
+
+def test_a_custom_recipe_named_as_a_catalog_model_joins_its_card():
+    mine = Recipe(
+        name="New-8B",
+        title="New-8B",
+        models=[{"repo_id": "org/New-8B-Tuned"}],
+        variants=[
+            variant("mine", repo="org/New-8B-Tuned", origin={"source": "custom"})
+        ],
+    )
+
+    index = service.RecipeIndex.build(
+        [mine], [(model_set(), SourceTypeEnum.BUILTIN, "")]
+    )
+
+    (rid,) = index.recipes
+    assert "mine" in [v.name for v in index.recipes[rid].variants]
+    assert rid in index.by_repo["org/new-8b-tuned"]
 
 
 def test_a_catalog_sets_standard_mode_comes_first():
@@ -310,6 +439,29 @@ ON_MODELSCOPE = Recipe(
         ],
     }
 )
+
+
+@pytest.mark.parametrize(
+    "source, repo",
+    [
+        (SourceEnum.LOCAL_PATH, "/models/mine"),
+        (SourceEnum.MODEL_SCOPE, "OrgCN/Mine"),
+    ],
+)
+def test_a_checkpoint_needing_no_hugging_face_is_deployed_as_it_is(source, repo):
+    mine = Recipe(
+        name=repo,
+        title="Mine",
+        models=[{"repo_id": repo}],
+        variants=[
+            variant("mine", repo=repo, source=source, origin={"source": "custom"})
+        ],
+    )
+
+    recipe = service.on_modelscope(mine)
+
+    assert [(v.source, v.repo_id) for v in recipe.variants] == [(source, repo)]
+    assert [m.repo_id for m in recipe.models] == [repo]
 
 
 def test_a_recipe_deploys_from_modelscope_what_modelscope_has():
@@ -495,8 +647,14 @@ def test_a_modelscope_catalog_takes_the_upstream_recipes_modelscope_has():
 async def test_the_catalog_lists_its_sets_with_their_recipes_and_the_upstream_models(
     recipe_index, monkeypatch
 ):
+    # A model whose configurations are an admin's alone has nothing to show.
+    mine = Recipe(
+        name="org/Mine",
+        title="Mine",
+        variants=[variant("mine", repo="org/Mine", origin={"source": "custom"})],
+    )
     index = service.RecipeIndex.build(
-        [RECIPE, OTHER], [(model_set(), SourceTypeEnum.BUILTIN, "")]
+        [RECIPE, OTHER, mine], [(model_set(), SourceTypeEnum.BUILTIN, "")]
     )
     monkeypatch.setattr(service, "load_recipe_index", AsyncMock(return_value=index))
     listed = ModelSetPublic(id=7, name="New-8B", release_date="2026-01-01")
@@ -507,6 +665,7 @@ async def test_the_catalog_lists_its_sets_with_their_recipes_and_the_upstream_mo
         (None, "Other-1B", "org--other-1b"),
         (7, "New-8B", "new-8b"),
     ]
+    assert "org--mine" in index.recipes
     # A model only upstream is shown as a catalog card is.
     assert (items[0].icon, items[0].size, items[0].capabilities) == (
         "/static/catalog_icons/providers/org.png",
@@ -600,6 +759,21 @@ def test_the_shape_needs_as_many_workers_as_it_spans_with_enough_matching_cards(
     workers = [linux_nvidia_26_H200_141gx8(), linux_nvidia_26_H200_141gx8()]
     hardware = RecipeHardware(**H200, gpu_count=gpu_count, worker_count=worker_count)
     assert service.shape_matches(hardware, workers) is expected
+
+
+@pytest.mark.parametrize(
+    "specifier, available, expected",
+    [
+        (None, {"b4000", "b5000"}, "b5000"),
+        ("==b4000", {"b4000", "b5000"}, "b4000"),
+        # Not written as Python's are: nothing to compare it with.
+        (">=b4000", {"b5000"}, None),
+        # One that can be compared goes first.
+        (None, {"latest", "1.2.0"}, "1.2.0"),
+    ],
+)
+def test_a_custom_backends_version_is_taken_as_written(specifier, available, expected):
+    assert service.resolve_version(specifier, available) == expected
 
 
 @pytest.mark.parametrize(
@@ -758,6 +932,28 @@ def test_a_disaggregated_variant_renders_each_role_whole_and_a_managed_router():
     assert rendered.distributed_inference_across_workers is False
 
 
+def test_a_disaggregated_variant_adds_its_own_to_the_managed_router():
+    variant = disaggregated_variant()
+    variant.disaggregation.roles.append(
+        RecipeRole(
+            name="router",
+            backend_parameters=["--policy cache_aware"],
+            env={"RUST_LOG": "info"},
+        )
+    )
+
+    rendered = service.render_variant(RECIPE, variant, {}, "0.33.0")
+
+    (router,) = [r for r in rendered.fields["roles"] if r["name"] == "router"]
+    # Only its own: the model's parameters are an engine's, not a proxy's.
+    assert router == {
+        "name": "router",
+        "replicas": 1,
+        "backend_parameters": ["--policy cache_aware"],
+        "env": {"RUST_LOG": "info"},
+    }
+
+
 def test_a_disaggregated_member_spanning_workers_deploys_distributed():
     rendered = service.render_variant(
         RECIPE, disaggregated_variant(prefill_workers=2), {}, "0.33.0"
@@ -803,6 +999,40 @@ def test_a_variant_spanning_more_workers_than_the_cluster_has_does_not_fit():
         RecipeFitEnum.INCOMPATIBLE,
         2,
         1,
+    )
+
+
+def test_a_variant_needs_its_card_count_on_a_worker_whatever_the_memory():
+    worker = linux_nvidia_26_H200_141gx8()
+    worker.status.gpu_devices = worker.status.gpu_devices[:4]
+    variant = service.find_variant(RECIPE, "vllm:default:h200:single_node_tp")
+
+    result = service.static_fit(variant, [worker], CUDA_VERSIONS)
+
+    # Written for eight cards, it is no launch for four, sized or not.
+    assert variant.vram_gb is None
+    assert (
+        result.fit,
+        result.required_workers,
+        result.available_workers,
+        result.gpus_per_worker,
+    ) == (RecipeFitEnum.INCOMPATIBLE, 1, 0, 8)
+
+
+def test_a_worker_contributes_the_memory_of_the_cards_one_replica_takes():
+    worker = linux_nvidia_26_H200_141gx8()
+    eight = service.largest_worker_vram_gb(
+        service.find_variant(RECIPE, "vllm:default:h200:single_node_tp"), [worker]
+    )
+    worker.status.gpu_devices = worker.status.gpu_devices * 2
+
+    # Sixteen cards on the worker; the variant takes eight of them.
+    assert (
+        service.largest_worker_vram_gb(
+            service.find_variant(RECIPE, "vllm:default:h200:single_node_tp"),
+            [worker],
+        )
+        == eight
     )
 
 
@@ -1121,6 +1351,137 @@ async def test_a_quick_evaluation_judges_every_variant_unscheduled(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_variants_come_deployable_then_own_then_single_worker_first():
+    pd = RecipeDisaggregation(
+        mode="vllm-nixl",
+        roles=[
+            RecipeRole(name="prefill", gpu_count=4),
+            RecipeRole(name="decode", gpu_count=4),
+        ],
+    )
+    b200 = {"id": "b200", "label": "B200", "gpu_names": ["B200*"]}
+    recipe = Recipe(
+        **{
+            **RECIPE.model_dump(),
+            "variants": [
+                variant("vllm:b200:tp", hardware=b200),
+                variant("vllm:h200:pd", disaggregation=pd),
+                variant("vllm:h200:tp"),
+                variant("sglang:h200", backend="SGLang", backend_version=">=0.5.9"),
+                variant(
+                    "sglang:mine",
+                    backend="SGLang",
+                    backend_version=">=0.5.9",
+                    origin={"source": "custom"},
+                ),
+            ],
+        }
+    )
+
+    response = await service.evaluate_recipe(
+        None,
+        None,
+        recipe,
+        None,
+        [linux_nvidia_26_H200_141gx8()],
+        CUDA_VERSIONS,
+        quick=True,
+    )
+
+    assert [(v.name, v.fit) for v in response.variants] == [
+        # An admin's own ahead of the platform's, whatever its backend.
+        ("sglang:mine", RecipeFitEnum.MATCHED),
+        # One worker serving it ahead of prefill and decode apart.
+        ("vllm:h200:tp", RecipeFitEnum.MATCHED),
+        ("sglang:h200", RecipeFitEnum.MATCHED),
+        ("vllm:h200:pd", RecipeFitEnum.MATCHED),
+        # Written for cards the cluster lacks: deployable, but last.
+        ("vllm:b200:tp", RecipeFitEnum.COMPATIBLE),
+    ]
+
+
+@pytest.mark.parametrize(
+    "name, variants, expected",
+    [
+        # A catalog card is for the checkpoints its own specs deploy.
+        (
+            "org/New-8B-0528",
+            [
+                variant("vllm:old", repo="org/New-8B"),
+                variant("vllm:new", repo="org/New-8B-0528"),
+                variant(
+                    "catalog-standard",
+                    repo="org/New-8B-0528",
+                    origin={"source": "gpustack-catalog"},
+                ),
+            ],
+            ["vllm:new", "catalog-standard", "vllm:old"],
+        ),
+        # A card only upstream recipes make is for the model it is named by.
+        (
+            "org/New-8B",
+            [
+                variant("vllm:nvfp4", repo="nvidia/New-8B-NVFP4"),
+                variant("vllm:bf16", repo="org/New-8B"),
+            ],
+            ["vllm:bf16", "vllm:nvfp4"],
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_from_its_card_a_recipe_offers_the_cards_checkpoint_first(
+    name, variants, expected
+):
+    recipe = Recipe(**{**RECIPE.model_dump(), "name": name, "variants": variants})
+
+    async def order(source=None):
+        response = await service.evaluate_recipe(
+            None,
+            None,
+            recipe,
+            source,
+            [linux_nvidia_26_H200_141gx8()],
+            CUDA_VERSIONS,
+            quick=True,
+        )
+        return [v.name for v in response.variants]
+
+    assert await order() == expected
+    # Deploying a model of its own, the form offers the recipe as written.
+    assert await order(
+        ModelSource(source=SourceEnum.HUGGING_FACE, huggingface_repo_id="x/y")
+    ) == [v["name"] for v in variants]
+
+
+@pytest.mark.asyncio
+async def test_the_form_offers_those_written_for_its_checkpoint_first():
+    recipe = Recipe(
+        **{
+            **RECIPE.model_dump(),
+            "variants": [
+                variant("vllm:base", repo="org/New-8B"),
+                variant("vllm:tuned", repo="org/New-8B-Tuned"),
+            ],
+        }
+    )
+    source = ModelSource(
+        source=SourceEnum.HUGGING_FACE, huggingface_repo_id="org/New-8B-Tuned"
+    )
+
+    response = await service.evaluate_recipe(
+        None,
+        None,
+        recipe,
+        source,
+        [linux_nvidia_26_H200_141gx8()],
+        CUDA_VERSIONS,
+        quick=True,
+    )
+
+    assert [v.name for v in response.variants] == ["vllm:tuned", "vllm:base"]
+
+
+@pytest.mark.asyncio
 async def test_an_evaluation_failure_is_reported_with_its_reasons(monkeypatch):
     evaluate = AsyncMock(
         return_value=ModelEvaluationResult(
@@ -1166,7 +1527,6 @@ def test_a_variant_renders_with_its_default_features():
     assert rendered.backend_version == "0.33.0"
     assert rendered.categories == ["llm"]
     assert rendered.distributed_inference_across_workers is False
-    assert rendered.recipe.variant == "vllm:default:h200:single_node_tp"
     assert rendered.requires_hf_access is False
 
 
@@ -1237,6 +1597,72 @@ def test_route_is_mounted_at_the_tier_that_deploys_models():
 
     (mount,) = [m for m in tenant_routers if m["router"] is recipe_routes.router]
     assert mount["dependencies"] is _org_owner_only
+
+
+# --- for any model ------------------------------------------------------------------
+
+GENERIC = Recipe(
+    name=service.GENERIC_RECIPE_NAME,
+    title="Any model",
+    generic=True,
+    variants=[
+        variant(
+            "team:h200:throughput",
+            repo="",
+            features=[],
+            default_features=[],
+            backend_parameters=["--max-num-seqs=256"],
+            verification="custom-provided",
+            origin={"source": "custom"},
+        )
+    ],
+)
+
+
+def test_configurations_for_any_model_join_no_model_and_are_no_card():
+    index = service.RecipeIndex.build(
+        [RECIPE, GENERIC], [(model_set(), SourceTypeEnum.BUILTIN, "")]
+    )
+
+    assert index.recipes[service.GENERIC_RECIPE_ID] is GENERIC
+    assert service.GENERIC_RECIPE_ID not in index.upstream_only
+    assert all(service.GENERIC_RECIPE_ID not in ids for ids in index.by_repo.values())
+    assert "team:h200:throughput" not in [
+        v.name for v in index.recipes["new-8b"].variants
+    ]
+
+
+def test_a_configuration_for_any_model_deploys_the_forms_model():
+    model = ModelSource(source="huggingface", huggingface_repo_id="org/Mine-7B")
+    rendered = service.render_variant(
+        GENERIC, GENERIC.variants[0], {}, "0.33.0", model=model
+    )
+    assert rendered.model_source == model
+    assert rendered.backend_parameters == ["--max-num-seqs=256"]
+
+
+@pytest.mark.parametrize(
+    "filters, expected",
+    [
+        ({}, ["team:h200:throughput", "vllm:default:h200:single_node_tp"]),
+        ({"source": "generic"}, ["team:h200:throughput"]),
+        ({"source": "custom"}, ["team:h200:throughput"]),
+        ({"source": "platform"}, [v.name for v in RECIPE.variants]),
+        ({"backend": "SGLang"}, ["sglang:h200:default"]),
+        ({"vendor": "amd"}, []),
+        ({"search": "throughput"}, ["team:h200:throughput"]),
+        ({"search": "new-8b", "verified": True}, []),
+    ],
+)
+def test_every_configuration_is_listed_flat_and_filtered(filters, expected):
+    index = service.RecipeIndex.build([RECIPE, GENERIC])
+
+    rows = service.variant_rows(index, **filters)
+
+    # Those for any model come first.
+    assert [r.variant.name for r in rows][: len(expected)] == expected
+    if filters:
+        assert len(rows) == len(expected)
 
 
 def test_a_variant_naming_no_default_features_takes_its_features_defaults():
