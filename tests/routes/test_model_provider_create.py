@@ -114,6 +114,12 @@ async def test_clone_source_access(
             "proxy_url",
             id="proxy-port",
         ),
+        pytest.param(
+            "https://destination.example/v1",
+            "ftp://proxy.example.com",
+            "proxy_url",
+            id="proxy-scheme",
+        ),
     ],
 )
 async def test_create_rejects_unusable_endpoint(
@@ -142,6 +148,33 @@ async def test_create_rejects_unusable_endpoint(
 
     assert field in raised.value.message
     provider_store.create.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_create_accepts_socks5_proxy(provider_store):
+    # socks5 is how httpx dials outbound provider calls, so it must not be
+    # rejected the way a non-proxy URL is.
+    ctx = TenantContext(
+        user=SimpleNamespace(kind=PrincipalType.USER),
+        is_platform_admin=False,
+        current_principal_id=20,
+        org_role=OrgRole.OWNER,
+    )
+    input = ModelProviderCreate.model_validate(
+        {
+            "name": "socks-proxy",
+            "proxy_url": "socks5://127.0.0.1:1080",
+            "api_tokens": [{"input": "test-new-token"}],
+            "config": {"type": "openai"},
+            "models": [{"name": "x", "category": "llm"}],
+        }
+    )
+
+    await route_module.create_model_provider(None, ctx, input)
+
+    provider_store.create.assert_awaited_once()
+    saved = provider_store.create.call_args.kwargs["source"]
+    assert saved["proxy_url"] == "socks5://127.0.0.1:1080"
 
 
 @pytest.mark.asyncio
