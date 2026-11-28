@@ -27,6 +27,7 @@ from gpustack.gateway.utils import (
     mirror_from_anchor_ingress,
     model_instance_registry,
     model_instances_registry_list,
+    provider_proxy,
     provider_proxy_plugin_spec,
     provider_registry,
     route_alias_enabled,
@@ -195,6 +196,44 @@ def test_provider_registry_dns():
     assert reg.type == "dns"
     assert reg.name == "provider-2"
     assert reg.proxyName is None
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        # Parses, but the port is outside 0-65535: reading it raises.
+        "http://1.2.3.4:99999/v1",
+        # Parses as a path with no host: the registry would have no domain.
+        "192.168.50.14/v1",
+    ],
+)
+def test_provider_registry_skips_unusable_endpoint(caplog, url):
+    provider = ModelProvider(
+        id=9,
+        name="provider-bad-endpoint",
+        config=OpenAIConfig(type=ModelProviderTypeEnum.OPENAI, openaiCustomUrl=url),
+    )
+
+    with caplog.at_level("WARNING"):
+        reg = provider_registry(provider)
+
+    assert reg is None
+    assert "provider-bad-endpoint" in caplog.text
+
+
+def test_provider_proxy_skips_unusable_endpoint(caplog):
+    provider = ModelProvider(
+        id=10,
+        name="provider-bad-proxy",
+        config=OpenAIConfig(type=ModelProviderTypeEnum.OPENAI),
+        proxy_url="http://proxy.example.com:99999",
+    )
+
+    with caplog.at_level("WARNING"):
+        proxy = provider_proxy(provider)
+
+    assert proxy is None
+    assert "provider-bad-proxy" in caplog.text
 
 
 def test_ollama_registry():
