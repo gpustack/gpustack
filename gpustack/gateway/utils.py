@@ -637,7 +637,11 @@ def provider_registry(provider: ModelProvider) -> Optional[McpBridgeRegistry]:
         if result.port is not None:
             port = result.port
     registry_name = provider_registry_name(provider.id)
-    proxyName = f"{registry_name}-proxy" if provider.proxy_url else None
+    # Take the proxy name from the same decision provider_proxy makes, not
+    # from proxy_url: naming a proxy this pass refuses to render would leave
+    # the registry pointing at an entry nobody creates.
+    proxy = provider_proxy(provider)
+    proxyName = proxy.name if proxy is not None else None
     return McpBridgeRegistry(
         domain=domain,
         port=port,

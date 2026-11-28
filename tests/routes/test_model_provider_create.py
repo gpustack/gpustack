@@ -108,6 +108,9 @@ async def test_clone_source_access(
         pytest.param(
             "192.168.50.14/v1", None, "openaiCustomUrl", id="url-without-scheme"
         ),
+        # Has a query string but the path is empty: the "must include a path"
+        # rule is decided on the parsed path, so it is refused too.
+        pytest.param("http://host/?x=1", None, "openaiCustomUrl", id="url-query-only"),
         pytest.param(
             "https://destination.example/v1",
             "http://proxy.example.com:99999",
