@@ -66,7 +66,7 @@ from gpustack.server.services import WorkerService
 from gpustack.schemas.config import ModelInstanceProxyModeEnum
 from gpustack.schemas.workers import Worker
 from gpustack.schemas.clusters import Cluster
-from gpustack.utils.network import is_ipaddress
+from gpustack.utils.network import is_ipaddress, parse_provider_url
 from kubernetes_asyncio import client as k8s_client
 from kubernetes_asyncio.client import ApiException, V1IngressTLS
 from gpustack import envs
@@ -608,7 +608,17 @@ def provider_registry(provider: ModelProvider) -> Optional[McpBridgeRegistry]:
     provider_url = provider.config.get_base_url()
     if provider_url is None:
         return None
-    result = urlparse(url=provider_url)
+    try:
+        result = parse_provider_url(provider_url, "provider URL")
+    except ValueError as e:
+        # A row written before the URL was validated must not take the rest of
+        # the catalogue down with it: every provider's registry is rendered in
+        # the same pass. A None registry is the existing "remove it" signal.
+        logger.warning(
+            f"Skipping provider {provider.name} ({provider.id}): {e}. "
+            "Update the provider's URL to restore its gateway registry."
+        )
+        return None
     protocol = "http" if result.scheme == "http" else "https"
     port = 443 if protocol == "https" else 80
     registry_type = (
@@ -637,7 +647,14 @@ def provider_registry(provider: ModelProvider) -> Optional[McpBridgeRegistry]:
 def provider_proxy(provider: ModelProvider) -> Optional[McpBridgeProxy]:
     if provider.proxy_url is None:
         return None
-    proxy_url = urlparse(provider.proxy_url)
+    try:
+        proxy_url = parse_provider_url(provider.proxy_url, "proxy_url")
+    except ValueError as e:
+        logger.warning(
+            f"Skipping proxy for provider {provider.name} ({provider.id}): {e}. "
+            "Update the provider's proxy URL to restore it."
+        )
+        return None
     scheme = proxy_url.scheme
     port = proxy_url.port
     if port is None:

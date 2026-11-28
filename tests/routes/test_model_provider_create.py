@@ -5,7 +5,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from gpustack.api.exceptions import NotFoundException
+from gpustack.api.exceptions import InvalidException, NotFoundException
 from gpustack.api.tenant import TenantContext
 from gpustack.routes import model_provider as route_module
 from gpustack.schemas.model_provider import ModelProviderCreate
@@ -98,6 +98,50 @@ async def test_clone_source_access(
     assert saved["config"]["openaiCustomUrl"] == "https://destination.example/v1"
     assert result.api_tokens[0].hash == SOURCE_HASH
     assert result.api_tokens[0].input is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "config_url,proxy_url,field",
+    [
+        pytest.param("http://1.2.3.4:99999/v1", None, "openaiCustomUrl", id="url-port"),
+        pytest.param(
+            "192.168.50.14/v1", None, "openaiCustomUrl", id="url-without-scheme"
+        ),
+        pytest.param(
+            "https://destination.example/v1",
+            "http://proxy.example.com:99999",
+            "proxy_url",
+            id="proxy-port",
+        ),
+    ],
+)
+async def test_create_rejects_unusable_endpoint(
+    provider_store, config_url, proxy_url, field
+):
+    # An endpoint the gateway cannot render must not be persisted: its
+    # registry is derived from these two fields.
+    ctx = TenantContext(
+        user=SimpleNamespace(kind=PrincipalType.USER),
+        is_platform_admin=False,
+        current_principal_id=20,
+        org_role=OrgRole.OWNER,
+    )
+    input = ModelProviderCreate.model_validate(
+        {
+            "name": "bad-endpoint",
+            "proxy_url": proxy_url,
+            "api_tokens": [{"input": "test-new-token"}],
+            "config": {"type": "openai", "openaiCustomUrl": config_url},
+            "models": [{"name": "x", "category": "llm"}],
+        }
+    )
+
+    with pytest.raises(InvalidException) as raised:
+        await route_module.create_model_provider(None, ctx, input)
+
+    assert field in raised.value.message
+    provider_store.create.assert_not_awaited()
 
 
 @pytest.mark.asyncio
