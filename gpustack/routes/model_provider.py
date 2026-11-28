@@ -113,7 +113,7 @@ async def _assert_provider_egress_allowed(
         return
     targets = [
         ("provider base URL", endpoint, ("http", "https")),
-        ("proxy URL", proxy_url, ("http", "https", "socks5", "socks5h")),
+        ("proxy URL", proxy_url, network.PROXY_URL_SCHEMES),
     ]
     for kind, url, schemes in targets:
         if url is None:
@@ -232,7 +232,9 @@ def validate_provider(provider: Union[ModelProviderCreate, ModelProviderUpdate])
         if custom_url:
             parsed_url = network.parse_provider_url(custom_url, "openaiCustomUrl")
         if provider.proxy_url:
-            network.parse_provider_url(provider.proxy_url, "proxy_url")
+            network.parse_provider_url(
+                provider.proxy_url, "proxy_url", network.PROXY_URL_SCHEMES
+            )
     except ValueError as e:
         raise InvalidException(message=f"{e}")
     if custom_url and parsed_url.path.rstrip("/") == "":

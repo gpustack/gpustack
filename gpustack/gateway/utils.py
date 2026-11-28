@@ -66,7 +66,11 @@ from gpustack.server.services import WorkerService
 from gpustack.schemas.config import ModelInstanceProxyModeEnum
 from gpustack.schemas.workers import Worker
 from gpustack.schemas.clusters import Cluster
-from gpustack.utils.network import is_ipaddress, parse_provider_url
+from gpustack.utils.network import (
+    PROXY_URL_SCHEMES,
+    is_ipaddress,
+    parse_provider_url,
+)
 from kubernetes_asyncio import client as k8s_client
 from kubernetes_asyncio.client import ApiException, V1IngressTLS
 from gpustack import envs
@@ -648,7 +652,9 @@ def provider_proxy(provider: ModelProvider) -> Optional[McpBridgeProxy]:
     if provider.proxy_url is None:
         return None
     try:
-        proxy_url = parse_provider_url(provider.proxy_url, "proxy_url")
+        proxy_url = parse_provider_url(
+            provider.proxy_url, "proxy_url", PROXY_URL_SCHEMES
+        )
     except ValueError as e:
         logger.warning(
             f"Skipping proxy for provider {provider.name} ({provider.id}): {e}. "

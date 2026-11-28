@@ -236,6 +236,24 @@ def test_provider_proxy_skips_unusable_endpoint(caplog):
     assert "provider-bad-proxy" in caplog.text
 
 
+def test_provider_proxy_socks5():
+    # socks5 is a working outbound proxy scheme: provider_proxy must keep
+    # rendering it as SOCKS5 instead of skipping the provider's proxy.
+    provider = ModelProvider(
+        id=11,
+        name="provider-socks5-proxy",
+        config=OpenAIConfig(type=ModelProviderTypeEnum.OPENAI),
+        proxy_url="socks5://127.0.0.1:1080",
+    )
+
+    proxy = provider_proxy(provider)
+
+    assert proxy is not None
+    assert proxy.serverAddress == "127.0.0.1"
+    assert proxy.serverPort == 1080
+    assert proxy.type == "SOCKS5"
+
+
 def test_ollama_registry():
     provider = ModelProvider(
         id=3,

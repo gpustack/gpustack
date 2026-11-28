@@ -65,7 +65,18 @@ def is_ipaddress(ip_str: str) -> bool:
         return False
 
 
-def parse_provider_url(value: str, field: str) -> ParseResult:
+# The outbound proxy URL may use any scheme httpx dials. This is the write
+# path and gateway-rendering counterpart of the "proxy URL" schemes in
+# gpustack/routes/model_provider.py::_assert_provider_egress_allowed; both
+# read this tuple so a scheme accepted by one is accepted by the other.
+PROXY_URL_SCHEMES: Tuple[str, ...] = ("http", "https", "socks5", "socks5h")
+
+
+def parse_provider_url(
+    value: str,
+    field: str,
+    allowed_schemes: Tuple[str, ...] = ("http", "https"),
+) -> ParseResult:
     """Parse an operator-supplied provider or proxy URL.
 
     Such a URL becomes an MCP bridge registry or proxy entry, and rendering
@@ -77,17 +88,20 @@ def parse_provider_url(value: str, field: str) -> ParseResult:
     Args:
         value: The URL to parse.
         field: The name to use in the error message.
+        allowed_schemes: The schemes the caller can render.
 
     Returns:
         The parsed URL.
 
     Raises:
-        ValueError: The value is not an absolute http(s) URL with a usable port.
+        ValueError: The value is not an absolute URL of an allowed scheme with
+            a usable port.
     """
     parsed = urlparse(value)
-    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+    if parsed.scheme not in allowed_schemes or not parsed.hostname:
+        schemes = ", ".join(allowed_schemes)
         raise ValueError(
-            f"{field} must be an absolute http(s) URL, "
+            f"{field} must be an absolute URL using one of {schemes}, "
             f"e.g. http://192.168.50.14:8080; got {value!r}"
         )
     try:
