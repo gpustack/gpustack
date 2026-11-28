@@ -615,12 +615,18 @@ def provider_registry(provider: ModelProvider) -> Optional[McpBridgeRegistry]:
     try:
         result = parse_provider_url(provider_url, "provider URL")
     except ValueError as e:
-        # A row written before the URL was validated must not take the rest of
-        # the catalogue down with it: every provider's registry is rendered in
-        # the same pass. A None registry is the existing "remove it" signal.
+        # An unrenderable endpoint yields no registry. None is the controller's
+        # existing "remove it" signal, so one provider cannot abort the pass
+        # that renders every other provider's registry.
+        configured = {
+            name: value
+            for name, value in provider.config.model_dump().items()
+            if value and name.lower().endswith("url")
+        }
         logger.warning(
             f"Skipping provider {provider.name} ({provider.id}): {e}. "
-            "Update the provider's URL to restore its gateway registry."
+            f"Configured URL fields: {configured}. "
+            "Update the provider to restore its gateway registry."
         )
         return None
     protocol = "http" if result.scheme == "http" else "https"
