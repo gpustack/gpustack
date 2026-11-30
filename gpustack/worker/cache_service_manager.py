@@ -114,28 +114,35 @@ worker restart mid-start, a state write-back that did not reach the server —
 keeps the instance stuck."""
 
 
-def _mp_ping_request(provider_version: Optional[str]) -> Tuple[int, List[Any]]:
-    """The request id and payloads a PING takes in this release line.
+def _mp_ping_requests(provider_version: Optional[str]) -> List[Tuple[int, List[Any]]]:
+    """The PING framings this release line may route.
 
     The ids are frozen server-side but were assigned per release, so the
     probe has to speak the server's own numbering; 0.4.x also predates the
-    optional instance-id argument, so it takes no payload at all. A custom
-    image declares no version and is assumed to follow the current line.
+    optional instance-id argument, so it takes no payload at all.
 
     Only the leading ``major.minor[.patch]`` is read, so pre-release and
     build suffixes (``0.5.2-rc1``, ``0.5.4+post1``) keep their line's id.
+    A custom image declares no version and may be built on any line, so it
+    gets every id a cache server has routed PING by, newest first: the
+    server drops an id it does not know without replying, so the first
+    answer identifies the line.
     """
     match = re.match(r"^(\d+)\.(\d+)(?:\.(\d+))?", provider_version or "")
     if match is None:
-        return MP_PING_OPERATION_ID, [None]
+        return [
+            (MP_PING_OPERATION_ID, [None]),
+            (19, [None]),
+            (12, []),
+        ]
     major, minor = int(match.group(1)), int(match.group(2))
     patch = int(match.group(3) or 0)
     if (major, minor) < (0, 5):
-        return 12, []
+        return [(12, [])]
     # 0.5.3 added the q-cache operations ahead of PING and moved it to 22.
     if (major, minor) == (0, 5) and patch < 3:
-        return 19, [None]
-    return MP_PING_OPERATION_ID, [None]
+        return [(19, [None])]
+    return [(MP_PING_OPERATION_ID, [None])]
 
 
 def _probe_mp_ping_endpoint(
@@ -1087,6 +1094,16 @@ class CacheServiceManager:
                 self._cache_service_instance_by_instance_id[instance.id] = instance
                 if instance.id in self._starting:
                     continue
+            if instance.state in (
+                CacheServiceStateEnum.PENDING,
+                CacheServiceStateEnum.STARTING,
+            ):
+                # A run belongs to the deployment that was healthy. A row
+                # entering boot — crash recovery, a manual restart, a fresh
+                # placement — starts with a clean slate, so a boot probe can
+                # never complete a run left over from the previous process.
+                with self._start_lock:
+                    self._probe_failures.pop(instance.id, None)
             if instance.state == CacheServiceStateEnum.PENDING:
                 self._start_stale_pending_instance(instance)
                 continue
@@ -1353,6 +1370,8 @@ class CacheServiceManager:
                     ),
                     healthy=False,
                 )
+            with self._start_lock:
+                self._probe_failures.pop(instance.id, None)
             return False
 
         restart_count = instance.restart_count or 0
@@ -1367,6 +1386,8 @@ class CacheServiceManager:
                 ),
                 healthy=False,
             )
+            with self._start_lock:
+                self._probe_failures.pop(instance.id, None)
             return False
 
         now = datetime.now(timezone.utc)
@@ -1409,6 +1430,10 @@ class CacheServiceManager:
             ),
             healthy=False,
         )
+        # The replacement boots clean: its probe failures must not finish a
+        # run that belonged to the deployment being retired.
+        with self._start_lock:
+            self._probe_failures.pop(instance.id, None)
         return True
 
     def _probe_restarts_when_unresponsive(
@@ -1465,8 +1490,14 @@ class CacheServiceManager:
             return False
 
         if health_check.scheme == "zmq":
-            operation_id, payloads = _mp_ping_request(provider_version)
-            return _probe_mp_ping(host, port, operation_id, payloads)
+            requests = _mp_ping_requests(provider_version)
+            # An unversioned image may speak any of the frozen ids; split the
+            # budget so a wedged server still costs one probe timeout.
+            timeout = HEALTH_PROBE_TIMEOUT_SECONDS / len(requests)
+            for operation_id, payloads in requests:
+                if _probe_mp_ping(host, port, operation_id, payloads, timeout):
+                    return True
+            return False
 
         if health_check.scheme == "http":
             path = health_check.path or "/"

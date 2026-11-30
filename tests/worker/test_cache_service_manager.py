@@ -30,10 +30,11 @@ from gpustack.schemas.cache_services import (
 from gpustack.server.bus import Event, EventType
 from gpustack.worker.cache_provider_manager import CacheProviderManager
 from gpustack.worker.cache_service_manager import (
+    HEALTH_PROBE_TIMEOUT_SECONDS,
     MAX_CONSECUTIVE_RESTARTS,
     PROBE_FAILURES_BEFORE_RESTART,
     CacheServiceManager,
-    _mp_ping_request,
+    _mp_ping_requests,
     _probe_mp_ping_endpoint,
 )
 from gpustack_runtime.deployer import (
@@ -2561,26 +2562,26 @@ def test_probe_targets_metrics_port_for_http_health_check(monkeypatch):
 @pytest.mark.parametrize(
     "version, expected",
     [
-        ("0.4.4", (12, [])),
-        ("0.5.0", (19, [None])),
-        ("0.5.1", (19, [None])),
-        ("0.5.2", (19, [None])),
-        ("0.5.3", (22, [None])),
-        ("0.5.4", (22, [None])),
-        ("0.5.6", (22, [None])),
-        ("0.5.2-rc1", (19, [None])),
-        ("0.5.3-rc1", (22, [None])),
-        ("0.5.4+post1", (22, [None])),
-        ("1.0.0", (22, [None])),
-        (None, (22, [None])),
-        ("custom", (22, [None])),
+        ("0.4.4", [(12, [])]),
+        ("0.5.0", [(19, [None])]),
+        ("0.5.1", [(19, [None])]),
+        ("0.5.2", [(19, [None])]),
+        ("0.5.3", [(22, [None])]),
+        ("0.5.4", [(22, [None])]),
+        ("0.5.6", [(22, [None])]),
+        ("0.5.2-rc1", [(19, [None])]),
+        ("0.5.3-rc1", [(22, [None])]),
+        ("0.5.4+post1", [(22, [None])]),
+        ("1.0.0", [(22, [None])]),
+        (None, [(22, [None]), (19, [None]), (12, [])]),
+        ("custom", [(22, [None]), (19, [None]), (12, [])]),
     ],
 )
-def test_mp_ping_request_speaks_the_servers_release(version, expected):
+def test_mp_ping_requests_speak_the_servers_release(version, expected):
     """The frozen wire ids are per release line, and 0.4.x predates the
     instance-id payload, so a probe must match both. Pre-release and build
-    suffixes keep their line's id."""
-    assert _mp_ping_request(version) == expected
+    suffixes keep their line's id; an unversioned image gets every id."""
+    assert _mp_ping_requests(version) == expected
 
 
 def _inproc_endpoint() -> str:
@@ -2638,7 +2639,31 @@ def test_probe_pings_the_zmq_port_with_the_release_operation(monkeypatch):
     ):
         assert manager._probe_ready(instance, "lmcache", "0.5.2") is True
 
-    probe.assert_called_once_with("127.0.0.1", 40001, 19, [None])
+    probe.assert_called_once_with(
+        "127.0.0.1", 40001, 19, [None], HEALTH_PROBE_TIMEOUT_SECONDS
+    )
+
+
+def test_an_unversioned_image_is_probed_on_each_release_line(monkeypatch):
+    """A custom image declares no version, so the probe tries the frozen ids
+    newest first and stops at the first answer; the others are dropped by the
+    server without a reply."""
+    manager, _ = _build_manager(worker_id=1)
+    instance = _new_instance(ports={"port": 40001})
+    provider = _new_provider(health_check=CacheProviderHealthCheck(scheme="zmq"))
+    probe = MagicMock(side_effect=[False, True])
+    monkeypatch.setattr("gpustack.worker.cache_service_manager._probe_mp_ping", probe)
+
+    with patch.object(
+        manager._provider_catalog, "lookup", return_value=(provider, True)
+    ):
+        assert manager._probe_ready(instance, "lmcache", "custom") is True
+
+    per_request_timeout = HEALTH_PROBE_TIMEOUT_SECONDS / 3
+    assert [probe_call.args for probe_call in probe.call_args_list] == [
+        ("127.0.0.1", 40001, 22, [None], per_request_timeout),
+        ("127.0.0.1", 40001, 19, [None], per_request_timeout),
+    ]
 
 
 @pytest.mark.parametrize(
@@ -2653,6 +2678,9 @@ def test_a_wedged_instance_restarts_after_repeated_probe_failures(state):
     instance = _new_instance(state=state, ports={"port": 40001})
     clientset.cache_service_instances.list.return_value = SimpleNamespace(
         items=[instance]
+    )
+    clientset.cache_services.get.return_value = _new_cache_service(
+        provider_version="0.5.6"
     )
     provider = _new_provider(health_check=CacheProviderHealthCheck(scheme="zmq"))
     updates = []
@@ -2695,6 +2723,9 @@ def test_a_answered_probe_clears_the_failure_run():
     clientset.cache_service_instances.list.return_value = SimpleNamespace(
         items=[instance]
     )
+    clientset.cache_services.get.return_value = _new_cache_service(
+        provider_version="0.5.6"
+    )
     provider = _new_provider(health_check=CacheProviderHealthCheck(scheme="zmq"))
 
     with (
@@ -2713,6 +2744,40 @@ def test_a_answered_probe_clears_the_failure_run():
             manager.sync_cache_service_instances_state()
 
     assert probe.call_count == 4
+    delete.assert_not_called()
+
+
+def test_a_starting_instance_drops_a_stale_probe_run():
+    """A crash or manual restart re-PENDINGs the row; the replacement boots
+    under a clean slate, so a boot probe cannot finish the old run."""
+    manager, clientset = _build_manager(worker_id=1)
+    instance = _new_instance(
+        state=CacheServiceStateEnum.STARTING, ports={"port": 40001}
+    )
+    clientset.cache_service_instances.list.return_value = SimpleNamespace(
+        items=[instance]
+    )
+    clientset.cache_services.get.return_value = _new_cache_service(
+        provider_version="0.5.6"
+    )
+    provider = _new_provider(health_check=CacheProviderHealthCheck(scheme="zmq"))
+    manager._probe_failures[instance.id] = PROBE_FAILURES_BEFORE_RESTART - 1
+
+    with (
+        patch.object(
+            manager._provider_catalog, "lookup", return_value=(provider, True)
+        ),
+        patch(
+            "gpustack.worker.cache_service_manager._probe_mp_ping",
+            return_value=False,
+        ),
+        patch.object(manager, "_update_cache_service_instance"),
+        patch("gpustack.worker.cache_service_manager.delete_workload") as delete,
+    ):
+        manager._last_health_check.pop(instance.id, None)
+        manager.sync_cache_service_instances_state()
+
+    assert instance.id not in manager._probe_failures
     delete.assert_not_called()
 
 
