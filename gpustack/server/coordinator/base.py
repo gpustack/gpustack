@@ -150,6 +150,18 @@ class Event:
         )
 
 
+def is_id_only(data: Any) -> bool:
+    """Whether a payload contains only the row identifier."""
+    return isinstance(data, dict) and data.keys() == {"id"}
+
+
+def event_changed(event: Event, *fields: str) -> bool:
+    """Whether a watched field changed or the receiver lacks a complete diff."""
+    return event.changes_unknown or any(
+        k in (event.changed_fields or {}) for k in fields
+    )
+
+
 def event_field(data: Any, name: str, default: Any = None) -> Any:
     """Read one field off an event payload, whatever shape it arrived in.
 

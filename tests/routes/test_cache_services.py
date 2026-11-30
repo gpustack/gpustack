@@ -7,7 +7,9 @@ the user-facing immutability of identity
 fields on update, and the instance-delete / log-proxy endpoints.
 """
 
+import json
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from datetime import datetime, timezone
 from types import SimpleNamespace
 from typing import Optional
@@ -2071,6 +2073,78 @@ async def test_a_streamed_row_is_redacted_against_its_own_provider(monkeypatch):
         event.data.config.l2_storages[0].params["password"]
         == cache_services_route.SECRET_PLACEHOLDER
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("catalog_available", [True, False])
+@pytest.mark.parametrize("admin", [True, False])
+async def test_user_watch_exposes_only_public_non_config_history(
+    monkeypatch, catalog_available, admin
+):
+    row = cache_services_route.CacheService.model_validate(
+        _secretful_service().model_dump()
+    )
+    history = {
+        "config": ({"credential": "retired-test-value"}, row.config),
+        "internal_column": ("private-before", "private-after"),
+        "state": ("pending", "running"),
+    }
+
+    async def subscribe(**kwargs):
+        yield Event(type=EventType.UPDATED, data=row, changed_fields=history)
+
+    lookup = AsyncMock(return_value=_provider_with_l2())
+    if not catalog_available:
+        lookup.side_effect = RuntimeError("catalog unavailable")
+    monkeypatch.setattr(cache_services_route, "get_cache_provider", lookup)
+    monkeypatch.setattr(cache_services_route, "async_session", MagicMock())
+    monkeypatch.setattr(cache_services_route.CacheService, "subscribe", subscribe)
+    ctx = replace(_user_ctx(), is_platform_admin=admin)
+    response = await cache_services_route.get_cache_services(
+        ctx=ctx, params=SimpleNamespace(watch=True, page=1, perPage=10)
+    )
+    (frame,) = [json.loads(frame) async for frame in response.body_iterator]
+
+    assert frame["changed_fields"] == {"state": ["pending", "running"]}
+    params = frame["data"]["config"]["l2_storages"][0]["params"]
+    assert params["password"] == cache_services_route.SECRET_PLACEHOLDER
+    assert params["username"] == (
+        "kv" if catalog_available else cache_services_route.SECRET_PLACEHOLDER
+    )
+    assert row.config.l2_storages[0].params["password"] == "hunter2"
+    assert set(history) == {"config", "internal_column", "state"}
+    lookup.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_failed_cache_service_redaction_suppresses_update_and_keeps_removal(
+    monkeypatch,
+):
+    row = cache_services_route.CacheService.model_validate(
+        _secretful_service().model_dump()
+    )
+
+    async def subscribe(**kwargs):
+        for kind in (EventType.UPDATED, EventType.DELETED):
+            yield Event(
+                type=kind, data=row, changed_fields={"config": (None, row.config)}
+            )
+
+    monkeypatch.setattr(cache_services_route.CacheService, "subscribe", subscribe)
+    monkeypatch.setattr(cache_services_route, "async_session", MagicMock())
+    monkeypatch.setattr(
+        cache_services_route, "get_cache_provider", AsyncMock(side_effect=RuntimeError)
+    )
+    monkeypatch.setattr(
+        cache_services_route, "_redacted_blindly", MagicMock(side_effect=ValueError)
+    )
+    response = await cache_services_route.get_cache_services(
+        ctx=_user_ctx(), params=SimpleNamespace(watch=True, page=1, perPage=10)
+    )
+    (frame,) = [json.loads(frame) async for frame in response.body_iterator]
+    assert frame["type"] == EventType.DELETED.value
+    assert frame["data"] == {"id": row.id}
+    assert frame["changed_fields"] == {}
 
 
 @pytest.mark.asyncio

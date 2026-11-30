@@ -191,6 +191,7 @@ from gpustack.server.bus import (
     Event,
     EventType,
     event_bus,
+    event_changed,
     event_field,
     resolve_event_id,
 )
@@ -1025,6 +1026,7 @@ class CacheServiceController:
     """
 
     RESYNC_INTERVAL_SECONDS = 60
+    MIN_RESYNC_INTERVAL_SECONDS = 1
 
     def __init__(self, cfg: Config):
         self._config = cfg
@@ -1085,9 +1087,8 @@ class CacheServiceController:
             # Of the update stream, only (un)soft-deletion and label
             # changes (which move a worker in or out of per_node services'
             # selector scopes) change the desired instance set.
-            changed_fields = event.changed_fields or {}
-            if event.type == EventType.UPDATED and not (
-                "deleted_at" in changed_fields or "labels" in changed_fields
+            if event.type == EventType.UPDATED and not event_changed(
+                event, "deleted_at", "labels"
             ):
                 continue
             await self._reconcile_cluster_services(cluster_id)
@@ -1127,13 +1128,12 @@ class CacheServiceController:
                             session, service.provider_name
                         )
                         await self._sync_service_aggregate(session, service, provider)
-                        changed = set(event.changed_fields or {})
                         # A component turning RUNNING may unblock a
                         # dependent component's creation (the stores
                         # wait for the master's address), so state flips
                         # re-run the reconcile for multi-component
                         # providers.
-                        if event.changes_unknown or "state" in changed:
+                        if event_changed(event, "state"):
                             if provider and provider.components:
                                 # through the id, which is where the
                                 # per-service turn is taken: reconciling
@@ -1143,10 +1143,8 @@ class CacheServiceController:
                         # Both directions matter: turning RUNNING attaches
                         # waiting engines, leaving RUNNING (or moving
                         # ports) invalidates attached ones.
-                        if (
-                            event.type == EventType.CREATED
-                            or event.changes_unknown
-                            or {"state", "port"} & changed
+                        if event.type == EventType.CREATED or event_changed(
+                            event, "state", "port"
                         ):
                             await self._refresh_attached_snapshots(session, service)
             except Exception as e:
@@ -1282,6 +1280,8 @@ class CacheServiceController:
     async def _resync_loop(self):
         """Periodic full pass over managed services, catching drift the
         event paths missed (e.g. events dropped on a full queue)."""
+        loop = asyncio.get_running_loop()
+        next_allowed = loop.time()
         while True:
             try:
                 await asyncio.wait_for(
@@ -1289,6 +1289,9 @@ class CacheServiceController:
                 )
             except asyncio.TimeoutError:
                 pass
+            # Keep the first wakeup immediate and batch requests between scans.
+            if loop.time() < next_allowed:
+                await asyncio.sleep(next_allowed - loop.time())
             self._resync_requested.clear()
             try:
                 async with async_session() as session:
@@ -1308,6 +1311,7 @@ class CacheServiceController:
                             await self._refresh_attached_snapshots(session, refreshed)
             except Exception as e:
                 logger.error(f"Failed to resync cache services: {e}")
+            next_allowed = loop.time() + self.MIN_RESYNC_INTERVAL_SECONDS
 
     async def _reconcile_cluster_services(self, cluster_id: int):
         try:
