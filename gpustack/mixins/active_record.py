@@ -4,7 +4,6 @@ from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 import importlib
 from inspect import isawaitable
-import json
 import logging
 import math
 from typing import (
@@ -21,7 +20,6 @@ from typing import (
 )
 
 import anyio
-from fastapi.encoders import jsonable_encoder
 from sqlalchemy import func, event as sa_event, inspect
 from sqlmodel import SQLModel, and_, asc, col, desc, or_, select, text, exists
 from sqlmodel.ext.asyncio.session import AsyncSession
@@ -32,7 +30,8 @@ from sqlalchemy.orm.exc import FlushError
 from sqlalchemy.orm.state import InstanceState
 from gpustack.schemas.common import PaginatedList, Pagination
 from gpustack.mixins.immutable import ImmutableFieldsMixin
-from gpustack.server.bus import Event, EventType, event_bus
+from gpustack.api.watch import encode_watch_event
+from gpustack.server.bus import Event, EventType, event_bus, is_id_only
 from gpustack.server.cache import locked_cached, delete_cache_by_key, class_key
 from gpustack.server.db import async_session
 
@@ -1151,7 +1150,7 @@ class ActiveRecordMixin(ImmutableFieldsMixin):
         Return None when the subscriber should receive no event.
         """
         known_delete = event.type == EventType.DELETED and event.id in delivered_ids
-        if known_delete and isinstance(event.data, dict) and set(event.data) == {"id"}:
+        if known_delete and is_id_only(event.data):
             # Row predicates may require attributes absent from the tombstone.
             return Event(type=EventType.DELETED, data={"id": event.id})
         matched = cls._match_fields(event, fields) and cls._match_fuzzy_fields(
@@ -1237,11 +1236,6 @@ class ActiveRecordMixin(ImmutableFieldsMixin):
         """Format the event as a JSON string."""
         # Skip ID-only events for CREATED/UPDATED - they can't be properly validated by clients
         # But allow ID-only for DELETED - clients can still remove by ID from their cache
-        if (
-            event.type != EventType.DELETED
-            and isinstance(event.data, dict)
-            and set(event.data.keys()) == {"id"}
-        ):
+        if event.type != EventType.DELETED and is_id_only(event.data):
             return None
-        payload = jsonable_encoder(event, exclude={"changes_unknown"})
-        return json.dumps(payload, separators=(",", ":")) + "\n\n"
+        return encode_watch_event(event)

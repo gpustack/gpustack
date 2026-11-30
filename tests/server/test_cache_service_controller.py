@@ -855,6 +855,7 @@ async def test_periodic_resync_corrects_offline_cache_without_worker_events(
     controller = CacheServiceController(MagicMock())
     refresh = AsyncMock()
     monkeypatch.setattr(controller, "_refresh_attached_snapshots", refresh)
+    monkeypatch.setattr(controller, "MIN_RESYNC_INTERVAL_SECONDS", 0)
     with patch.object(
         controller._resync_requested,
         "wait",
@@ -885,10 +886,14 @@ async def test_periodic_resync_corrects_offline_cache_without_worker_events(
 @pytest.mark.asyncio
 async def test_resync_coalesces_requests_but_keeps_a_request_during_scan(monkeypatch):
     controller = CacheServiceController(MagicMock())
+    monkeypatch.setattr(controller, "MIN_RESYNC_INTERVAL_SECONDS", 0.05)
+    clock = asyncio.get_running_loop().time
+    starts = []
     calls = 0
 
     async def scan(*args, **kwargs):
         nonlocal calls
+        starts.append(clock())
         calls += 1
         if calls == 1:
             assert not controller._resync_requested.is_set()
@@ -903,6 +908,7 @@ async def test_resync_coalesces_requests_but_keeps_a_request_during_scan(monkeyp
     with pytest.raises(asyncio.CancelledError):
         await asyncio.wait_for(controller._resync_loop(), timeout=1)
     assert calls == 2
+    assert starts[1] - starts[0] >= controller.MIN_RESYNC_INTERVAL_SECONDS
 
 
 def _patch_aggregate_instances(monkeypatch, instances):
@@ -1861,3 +1867,23 @@ async def test_aggregate_reports_reservation_drift_without_rewriting_running_cla
     assert (
         "configuration changed" not in service.update.call_args.args[1]["state_message"]
     )
+
+
+@pytest.mark.asyncio
+async def test_worker_unknown_diff_rechecks_cache_placement(monkeypatch):
+    controller = CacheServiceController(MagicMock())
+    reconcile = AsyncMock()
+    monkeypatch.setattr(controller, "_reconcile_cluster_services", reconcile)
+
+    async def events(**kwargs):
+        for unknown in (False, True):
+            yield Event(
+                type=EventType.UPDATED,
+                data={"cluster_id": 3},
+                changed_fields={"heartbeat": (1, 2)},
+                changes_unknown=unknown,
+            )
+
+    monkeypatch.setattr(cache_service_controller.Worker, "subscribe", events)
+    await controller._watch_workers()
+    reconcile.assert_awaited_once_with(3)
