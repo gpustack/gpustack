@@ -1,5 +1,6 @@
 import asyncio
 import logging
+from dataclasses import replace
 from typing import Optional
 from unittest.mock import patch
 
@@ -337,6 +338,15 @@ def _crossed_instances(event: Event) -> Event:
     ``from_dict`` on the receiving one.
     """
     return Event.from_dict(event.to_dict())
+
+
+def test_unknown_diff_is_preserved_by_replace_and_stays_local():
+    event = Event(type=EventType.UPDATED, data={"id": 17}, changes_unknown=True)
+
+    assert replace(event).changes_unknown
+    assert event == replace(event, changes_unknown=False)
+    assert "changes_unknown" not in event.to_dict()
+    assert not _crossed_instances(event).changes_unknown
 
 
 def test_cross_instance_delete_payload_is_id_only():

@@ -57,6 +57,11 @@ class Event:
     the shape. Use :func:`event_field` to read a field and
     :func:`resolve_event_id` to get the id.
 
+    ``changed_fields`` maps each detected change to its old and new values.
+    ``changes_unknown`` is receiver-local metadata. It is true when a remote
+    update arrived without a cached row to compare, or when a coalesced
+    update includes such an event.
+
     ``id`` is the reliable identifier for a row-backed event: it is derived
     from ``data`` when the event is constructed locally and carried
     explicitly over the wire, so it survives both paths. It is ``None`` for
@@ -74,10 +79,9 @@ class Event:
     data: Any
     changed_fields: Dict[str, Tuple[Any, Any]] = field(default_factory=dict)
     id: Optional[Any] = None
+    changes_unknown: bool = field(default=False, compare=False)
 
     def __post_init__(self):
-        # Receiver-local metadata, excluded from the dataclass wire format.
-        self.changes_unknown = False
         if isinstance(self.type, int):
             self.type = EventType(self.type)
 

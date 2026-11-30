@@ -8,6 +8,7 @@ import json
 import logging
 import math
 from typing import (
+    AbstractSet,
     Any,
     AsyncGenerator,
     Awaitable,
@@ -1138,8 +1139,17 @@ class ActiveRecordMixin(ImmutableFieldsMixin):
 
     @classmethod
     async def _event_for_stream(
-        cls, event, fields, fuzzy_fields, filter_func, delivered_ids
-    ):
+        cls,
+        event: Event,
+        fields: Optional[dict],
+        fuzzy_fields: Optional[dict],
+        filter_func: Optional[Callable[[Any], Union[bool, Awaitable[bool]]]],
+        delivered_ids: AbstractSet[Any],
+    ) -> Optional[Event]:
+        """Project a matching event, or send an ID-only removal for a previously
+        delivered row whose deletion falls outside this subscription's filters.
+        Return None when the subscriber should receive no event.
+        """
         known_delete = event.type == EventType.DELETED and event.id in delivered_ids
         if known_delete and isinstance(event.data, dict) and set(event.data) == {"id"}:
             # Row predicates may require attributes absent from the tombstone.
@@ -1233,4 +1243,5 @@ class ActiveRecordMixin(ImmutableFieldsMixin):
             and set(event.data.keys()) == {"id"}
         ):
             return None
-        return json.dumps(jsonable_encoder(event), separators=(",", ":")) + "\n\n"
+        payload = jsonable_encoder(event, exclude={"changes_unknown"})
+        return json.dumps(payload, separators=(",", ":")) + "\n\n"
