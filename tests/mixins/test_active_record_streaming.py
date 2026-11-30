@@ -122,6 +122,7 @@ async def test_a_definition_change_streams_the_retirement_then_the_replacement(
         EventType.CREATED.value,
     ]
     assert [f["data"]["id"] for f in frames] == [7, 8]
+    assert all("changes_unknown" not in frame for frame in frames)
 
 
 @pytest.mark.asyncio
