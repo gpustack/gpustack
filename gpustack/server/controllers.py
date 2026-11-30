@@ -433,12 +433,12 @@ class ModelController:
             async for event in Model.subscribe(source="model_controller"):
                 if event.type == EventType.HEARTBEAT:
                     continue
-                model = event.data
-                if model is None:
+                model_id = resolve_event_id(event)
+                if model_id is None:
                     continue
                 self._queue.add(
                     WorkEvent(
-                        keys=(model.id,),
+                        keys=(model_id,),
                         type=_WORK_EVENT_TYPE_BY_BUS.get(
                             event.type, WorkEventType.MODIFIED
                         ),
