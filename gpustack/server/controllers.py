@@ -1134,14 +1134,14 @@ class CacheServiceController:
                 EventType.DELETED,
             ):
                 continue
-            instance: CacheServiceInstance = event.data
-            if instance is None or instance.cache_service_id is None:
+            service_id = event_field(event.data, "cache_service_id")
+            if service_id is None:
+                # Cross-server deletes can carry only the instance ID. The
+                # periodic reconcile covers deletions with no known parent.
                 continue
             try:
                 async with async_session() as session:
-                    service = await CacheService.one_by_id(
-                        session, instance.cache_service_id
-                    )
+                    service = await CacheService.one_by_id(session, service_id)
                     if service is None or service.deleted_at is not None:
                         continue
                     if event.type == EventType.DELETED:
@@ -1182,7 +1182,7 @@ class CacheServiceController:
             except Exception as e:
                 logger.error(
                     f"Failed to reconcile cache service "
-                    f"{instance.cache_service_id} on instance event: {e}"
+                    f"{service_id} on instance event: {e}"
                 )
 
     _PRE_START_STATES = frozenset(
