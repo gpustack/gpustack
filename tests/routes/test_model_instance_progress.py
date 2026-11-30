@@ -2914,17 +2914,19 @@ def router_report_api(report_api, monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('subordinate_workers', [None, []], ids=['null', 'empty-list'])
 @pytest.mark.parametrize(
     'restart_on_error, supports_recovery', [(True, True), (True, False), (False, True)]
 )
 async def test_router_cpu_rejection_waits_for_stop_before_requeuing(
-    router_report_api, restart_on_error, supports_recovery
+    router_report_api, restart_on_error, supports_recovery, subordinate_workers
 ):
     from gpustack.server.controllers import ModelController
 
     api = router_report_api
     api.model.restart_on_error = restart_on_error
     row = api.instance
+    row.distributed_servers.subordinate_workers = subordinate_workers
     row.distributed_servers.router_cpu_rejection = RouterCPURejection(
         worker_ids=[2], message='Earlier rejection'
     )

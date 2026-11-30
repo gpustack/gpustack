@@ -1898,7 +1898,7 @@ class ModelInstanceService:
         if workloads is None:
             servers.workloads = None
             servers.legacy_stop = None
-            for worker in servers.subordinate_workers:
+            for worker in servers.subordinate_workers or []:
                 worker.state = ModelInstanceStateEnum.PENDING
                 worker.state_message = None
                 worker.pid = None
