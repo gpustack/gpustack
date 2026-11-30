@@ -347,6 +347,11 @@ async def _capture_update_patch(monkeypatch, model, model_in, *, apply_schedule=
         "gpustack.routes.models.ModelRoute.one_by_fields", AsyncMock(return_value=None)
     )
     monkeypatch.setattr(models_route, "revoke_model_access_cache", AsyncMock())
+    # The route-contract check reads the routes targeting the model; what
+    # this helper captures is the patch the update writes.
+    monkeypatch.setattr(
+        models_route, "assert_model_routes_accept_contract", AsyncMock()
+    )
 
     session = MagicMock()
     session.commit = AsyncMock()

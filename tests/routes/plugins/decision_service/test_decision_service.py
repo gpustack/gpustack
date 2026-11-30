@@ -1,3 +1,7 @@
+from datetime import datetime
+from types import SimpleNamespace
+from unittest.mock import MagicMock
+
 import pytest
 from pydantic import ValidationError
 
@@ -1049,6 +1053,324 @@ class TestAiproxyCatalogue:
         for entry in providers:
             assert "endpoint" not in entry
             assert "model" not in entry
+
+
+class _Route:
+    """A route row as ``refresh_decision_image_input`` sees it: re-loaded by
+    id, written through ``update`` with the full meta."""
+
+    def __init__(self, meta):
+        self.id = 7
+        self.deleted_at = None
+        self.meta = meta
+        self.updates = []
+
+    async def update(self, session, source=None, **kw):
+        self.updates.append(source)
+        self.meta = source["meta"]
+
+
+def _target(provider_id=None, model_id=None, deleted_at=None):
+    return SimpleNamespace(
+        id=1,
+        route_id=7,
+        provider_id=provider_id,
+        model_id=model_id,
+        deleted_at=deleted_at,
+    )
+
+
+def _plain_provider(provider_id):
+    from gpustack.schemas.model_provider import OpenAIConfig
+
+    return ModelProvider(
+        id=provider_id,
+        name=f"plain-{provider_id}",
+        config=OpenAIConfig(type=ModelProviderTypeEnum.OPENAI),
+    )
+
+
+def _decision_model(declared, backend="undeclared-engine"):
+    # ``backend`` is what the declaration falls back to for a decision
+    # deployment whose meta carries none; an engine outside the declared
+    # map keeps the fallback silent.
+    meta = {"decision_image_input": declared} if declared else {}
+    return SimpleNamespace(
+        id=9,
+        deleted_at=None,
+        categories=["decision"],
+        meta=meta,
+        backend=backend,
+    )
+
+
+def _wire_route(monkeypatch, route, targets, providers=(), models=()):
+    """Point every lookup the refresh performs at the given rows."""
+    from gpustack.schemas.model_provider import ModelProvider
+    from gpustack.schemas.model_routes import ModelRoute, ModelRouteTarget
+    from gpustack.schemas.models import Model
+
+    async def one_by_id(cls, session, route_id, **kw):
+        assert route_id == route.id
+        return route
+
+    async def all_by_field(cls, session, field, value, **kw):
+        assert (field, value) == ("route_id", route.id)
+        return targets
+
+    async def providers_all(cls, session, fields=None, extra_conditions=None, **kw):
+        return list(providers)
+
+    async def models_all(cls, session, fields=None, extra_conditions=None, **kw):
+        return list(models)
+
+    monkeypatch.setattr(ModelRoute, "one_by_id", classmethod(one_by_id))
+    monkeypatch.setattr(ModelRouteTarget, "all_by_field", classmethod(all_by_field))
+    monkeypatch.setattr(ModelProvider, "all_by_fields", classmethod(providers_all))
+    monkeypatch.setattr(Model, "all_by_fields", classmethod(models_all))
+
+
+class TestModelDecisionImageInput:
+    """A decision deployment whose row carries no declaration still has a
+    backend with a known contract: vLLM accepts ``images`` only, so the
+    backend-derived spelling stands in and no check treats it as
+    undeclared."""
+
+    @pytest.mark.parametrize(
+        "model,expected",
+        [
+            (_decision_model(None, backend="vllm"), "images"),
+            (_decision_model("assets", backend="vllm"), "assets"),
+            (_decision_model(None), None),
+            (SimpleNamespace(id=1, categories=["llm"], meta={}, backend="vllm"), None),
+        ],
+    )
+    def test_meta_declaration_else_backend(self, model, expected):
+        from gpustack.routes.plugins.decision_service.providers import (
+            model_decision_image_input,
+        )
+
+        assert model_decision_image_input(model) == expected
+
+
+class TestRouteDecisionImageInput:
+    """``refresh_decision_image_input`` derives ``meta["decision_image_input"]``
+    from the route's live targets: a typesafe provider target publishes the
+    hosted TypeSafe spelling (``assets``) so Playground clients do not also
+    send a top-level ``images`` array the hosted API rejects with
+    api_usage_error; a decision deployment's own declaration wins over it
+    (the model sync owns the key on model-created routes, both writers must
+    agree); a route left with neither drops the key; an unchanged route is
+    not written."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "meta,targets,providers,models,expected",
+        [
+            (
+                {},
+                [_target(provider_id=2)],
+                [_provider(2)],
+                (),
+                {"decision_image_input": "assets"},
+            ),
+            ({}, [_target(provider_id=3)], [_plain_provider(3)], (), None),
+            (
+                {"decision_image_input": "assets", "keep": 1},
+                [_target(provider_id=3)],
+                [_plain_provider(3)],
+                (),
+                {"keep": 1},
+            ),
+            (
+                {"decision_image_input": "assets"},
+                [_target(provider_id=2), _target(model_id=9)],
+                [_provider(2)],
+                [_decision_model("images")],
+                {"decision_image_input": "images"},
+            ),
+            (
+                {"decision_image_input": "assets"},
+                [_target(model_id=9)],
+                (),
+                [_decision_model("images")],
+                {"decision_image_input": "images"},
+            ),
+            (
+                {"decision_image_input": "assets"},
+                [_target(provider_id=2, deleted_at=datetime(2026, 1, 1))],
+                (),
+                (),
+                {},
+            ),
+            (
+                {"decision_image_input": "assets", "keep": 1},
+                [_target(provider_id=2)],
+                [_provider(2)],
+                (),
+                None,
+            ),
+            (
+                {"decision_image_input": "assets"},
+                [_target(provider_id=2), _target(model_id=9)],
+                [_provider(2)],
+                [_decision_model(None, backend="vllm")],
+                {"decision_image_input": "images"},
+            ),
+        ],
+    )
+    async def test_derived_from_live_targets(
+        self, monkeypatch, meta, targets, providers, models, expected
+    ):
+        from gpustack.routes.plugins.decision_service.providers import (
+            refresh_decision_image_input,
+        )
+
+        route = _Route(meta)
+        _wire_route(monkeypatch, route, targets, providers, models)
+        await refresh_decision_image_input(MagicMock(), route.id)
+
+        if expected is None:
+            assert route.updates == []
+        else:
+            assert route.updates == [{"meta": expected}]
+
+    @pytest.mark.asyncio
+    async def test_a_plain_provider_alongside_a_decision_one_still_declares(
+        self, monkeypatch
+    ):
+        from gpustack.routes.plugins.decision_service.providers import (
+            refresh_decision_image_input,
+        )
+
+        # Providers are read in one batch; any live decision one counts.
+        route = _Route({})
+        _wire_route(
+            monkeypatch,
+            route,
+            [_target(provider_id=2), _target(provider_id=3)],
+            [_provider(2), _provider(3)],
+        )
+        await refresh_decision_image_input(MagicMock(), route.id)
+        assert route.updates == [{"meta": {"decision_image_input": "assets"}}]
+
+
+class TestMoveOntoDecisionContract:
+    """A provider may move onto the decision types only while no route
+    targeting it spells decision images another way: target validation does
+    not run on provider writes, so this is the gate that keeps an assets-only
+    provider from joining an images-only deployment's route."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "targets,models,refused",
+        [
+            ([_target(model_id=9)], [_decision_model("images")], True),
+            (
+                [_target(model_id=9), _target(provider_id=2)],
+                [_decision_model("images")],
+                True,
+            ),
+            ([_target(model_id=9)], [_decision_model(None)], False),
+            ([_target(provider_id=3)], [], False),
+        ],
+    )
+    async def test_checked_against_the_live_targets(
+        self, monkeypatch, targets, models, refused
+    ):
+        from gpustack.api.exceptions import InvalidException
+        from gpustack.routes.plugins.decision_service.providers import (
+            assert_routes_accept_decision_contract,
+        )
+
+        route = _Route({})
+        _wire_route(monkeypatch, route, targets, [_plain_provider(3)], models)
+
+        if refused:
+            with pytest.raises(InvalidException) as exc_info:
+                await assert_routes_accept_decision_contract(MagicMock(), [route.id])
+            # No route is named: an ownerless provider is visible across
+            # tenants and the offending route may be another Org's.
+            assert "cannot change to a decision-service type" in exc_info.value.message
+            assert "mixed" not in exc_info.value.message
+        else:
+            await assert_routes_accept_decision_contract(MagicMock(), [route.id])
+
+
+class TestModelContractCheck:
+    """A deployment edit or import is refused when a route targeting it
+    also holds a typesafe provider target and the deployment's new spelling
+    is not ``assets``: target validation never sees a model write, so this
+    is the gate that keeps an edit from building the mixed route."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "declared,targets,providers,refused",
+        [
+            (
+                "images",
+                [_target(model_id=9), _target(provider_id=2)],
+                [_provider(2)],
+                True,
+            ),
+            (
+                "images",
+                [_target(model_id=9), _target(provider_id=3)],
+                [_plain_provider(3)],
+                False,
+            ),
+            ("images", [_target(model_id=9)], [], False),
+            (
+                None,
+                [_target(model_id=9), _target(provider_id=2)],
+                [_provider(2)],
+                False,
+            ),
+            (
+                "assets",
+                [_target(model_id=9), _target(provider_id=2)],
+                [_provider(2)],
+                False,
+            ),
+        ],
+    )
+    async def test_checked_against_the_referencing_routes(
+        self, monkeypatch, declared, targets, providers, refused
+    ):
+        from gpustack.api.exceptions import InvalidException
+        from gpustack.routes.plugins.decision_service.providers import (
+            assert_model_routes_accept_contract,
+        )
+        from gpustack.schemas.model_provider import ModelProvider
+        from gpustack.schemas.model_routes import ModelRouteTarget
+
+        model = _decision_model(declared)
+        model.id = 9
+        queries = []
+
+        async def targets_all(cls, session, fields=None, extra_conditions=None, **kw):
+            queries.append(fields)
+            # first the deployment's targets, then the provider targets on
+            # those routes: the stub answers from the same rows either way
+            if fields and fields.get("model_id") == 9:
+                return [t for t in targets if t.model_id == 9]
+            return [t for t in targets if t.provider_id is not None]
+
+        async def providers_all(cls, session, fields=None, extra_conditions=None, **kw):
+            return list(providers)
+
+        monkeypatch.setattr(ModelRouteTarget, "all_by_fields", classmethod(targets_all))
+        monkeypatch.setattr(ModelProvider, "all_by_fields", classmethod(providers_all))
+
+        if refused:
+            with pytest.raises(InvalidException) as exc_info:
+                await assert_model_routes_accept_contract(MagicMock(), model)
+            # No route is named: the deployment's routes may be another
+            # Org's, visible to this caller only through the model.
+            assert "route also targets" in exc_info.value.message
+            assert "7" not in exc_info.value.message
+        else:
+            await assert_model_routes_accept_contract(MagicMock(), model)
 
 
 class TestReviewHardening:

@@ -66,6 +66,7 @@ from gpustack.schemas.models import (
     servable_instances,
     BackendEnum,
     BackendSourceEnum,
+    DECISION_IMAGE_INPUT_META_KEY,
     DegradationReasonEnum,
     LoraListEntry,
     ModelSource,
@@ -239,7 +240,9 @@ from gpustack.routes.plugins import (
 from gpustack.routes.plugins.decision_service.providers import (
     DECISION_PROVIDER_TYPES,
     decision_model_referencing_route_ids,
+    derive_decision_image_input,
     ensure_decision_model_entry,
+    refresh_decision_image_input,
     render_decision_model_entry,
     sync_decision_provider_entry,
 )
@@ -5090,6 +5093,13 @@ async def sync_gateway(
         model_route.id,
         options=[selectinload(ModelRoute.route_targets)],
     )
+    if model_route_from_db is not None and event.type != EventType.DELETED:
+        # The reconcile-side refresh of the decision image contract: the
+        # writes that have no route API path of their own (a provider
+        # deleted or retyped under its targets, a target cascading away)
+        # land here through the route event, and the periodic resync covers
+        # the rest. Write-on-difference, so a healthy route is left alone.
+        await refresh_decision_image_input(session, model_route.id)
     destinations = []
     fallback_destinations = []
     if not model_route_from_db:
@@ -7389,6 +7399,16 @@ async def sync_categories_and_meta(session: AsyncSession, model: Model, event: E
             },
             **{k: v for k, v in (route.meta or {}).items() if k in plugin_meta_keys},
         }
+        # The decision image spelling is a property of the route's live
+        # targets, not of the creator model alone: a typesafe provider
+        # target publishes the hosted spelling (it has no Model row), and a
+        # creator that no longer targets its own route must not impose its
+        # spelling. Derived from the targets so the replace publishes what
+        # the route currently adds up to -- including nothing.
+        merged_meta.pop(DECISION_IMAGE_INPUT_META_KEY, None)
+        declared = await derive_decision_image_input(session, route.id)
+        if declared is not None:
+            merged_meta[DECISION_IMAGE_INPUT_META_KEY] = declared
         if route.categories != model.categories or route.meta != merged_meta:
             await ModelRouteService(session).update(
                 model_route=route,
@@ -7670,6 +7690,8 @@ class ModelProviderController:
             "difyApiUrl",
             "claudeCustomUrl",
             "qwenDomain",
+            # a typesafe endpoint decides the same registry attributes
+            "endpoint",
         ]
         for field in related_fields:
             if old_config.get(field) != new_config.get(field):

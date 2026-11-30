@@ -658,10 +658,12 @@ class StepfunConfig(BaseProviderConfig):
 
 class TypesafeConfig(BaseProviderConfig):
     """A Jev decision service consumed by the ``gpustack-lb-decision-service``
-    gateway plugin — NOT an inference upstream. Its endpoint/token feed the
-    plugin's ``providers`` catalogue and its ``provider-{id}`` McpBridge
-    registry is registered by the same ModelProvider machinery as any other
-    provider; it is excluded from the ai-proxy providers catalogue.
+    gateway plugin, and usable as an inference route target too. Its
+    endpoint/token feed the plugin's ``providers`` catalogue; its
+    ``provider-{id}`` McpBridge registry is registered by the same
+    ModelProvider machinery as any other provider, and the ai-proxy
+    providers catalogue carries it as a ``systemone`` passthrough entry so a
+    route may target it directly.
 
     One provider covers both flavors: ``endpoint`` is a custom base url for
     a self-hosted / third-party service, and omitted means the TypeSafe
