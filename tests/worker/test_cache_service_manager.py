@@ -1,9 +1,14 @@
 import logging
+import threading
+import time
+import uuid
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import ANY, MagicMock, patch
 
+import msgpack
 import pytest
+import zmq
 
 from gpustack.api.exceptions import NotFoundException
 from gpustack.schemas.cache_providers import (
@@ -26,7 +31,10 @@ from gpustack.server.bus import Event, EventType
 from gpustack.worker.cache_provider_manager import CacheProviderManager
 from gpustack.worker.cache_service_manager import (
     MAX_CONSECUTIVE_RESTARTS,
+    PROBE_FAILURES_BEFORE_RESTART,
     CacheServiceManager,
+    _mp_ping_request,
+    _probe_mp_ping_endpoint,
 )
 from gpustack_runtime.deployer import (
     ContainerRestartPolicyEnum,
@@ -2548,6 +2556,153 @@ def test_probe_targets_metrics_port_for_http_health_check(monkeypatch):
         assert manager._probe_ready(instance, "mooncake") is True
 
     assert http_get.call_args[0][0] == "http://127.0.0.1:40011/healthcheck"
+
+
+@pytest.mark.parametrize(
+    "version, expected",
+    [
+        ("0.4.4", (12, [])),
+        ("0.5.0", (19, [None])),
+        ("0.5.2", (19, [None])),
+        ("0.5.3", (19, [None])),
+        ("0.5.4", (22, [None])),
+        ("0.5.6", (22, [None])),
+        ("1.0.0", (22, [None])),
+        (None, (22, [None])),
+        ("custom", (22, [None])),
+    ],
+)
+def test_mp_ping_request_speaks_the_servers_release(version, expected):
+    """The frozen wire ids are per release line, and 0.4.x predates the
+    instance-id payload, so a probe must match both."""
+    assert _mp_ping_request(version) == expected
+
+
+def _inproc_endpoint() -> str:
+    return f"inproc://mp-ping-{uuid.uuid4().hex}"
+
+
+def test_probe_mp_ping_requires_the_engine_to_answer():
+    """A server that consumes the request and echoes its uid is healthy."""
+    context = zmq.Context.instance()
+    endpoint = _inproc_endpoint()
+    server = context.socket(zmq.ROUTER)
+    server.bind(endpoint)
+
+    def answer():
+        identity, uid, operation, _payload = server.recv_multipart()
+        server.send_multipart([identity, uid, operation, msgpack.packb(True)])
+
+    thread = threading.Thread(target=answer)
+    thread.start()
+    try:
+        assert _probe_mp_ping_endpoint(endpoint, 22, [None], timeout=2) is True
+    finally:
+        thread.join(timeout=2)
+        server.close(linger=0)
+
+    assert not thread.is_alive()
+
+
+def test_probe_mp_ping_times_out_on_a_wedged_engine():
+    """The wedge this probes for still accepts connections: the listener is
+    up, only the request loop stopped answering."""
+    context = zmq.Context.instance()
+    endpoint = _inproc_endpoint()
+    server = context.socket(zmq.ROUTER)
+    server.bind(endpoint)
+    try:
+        started = time.monotonic()
+        assert _probe_mp_ping_endpoint(endpoint, 22, [None], timeout=0.2) is False
+        assert time.monotonic() - started < 2
+    finally:
+        server.close(linger=0)
+
+
+def test_probe_pings_the_zmq_port_with_the_release_operation(monkeypatch):
+    """A zmq health check reaches the address (ZMQ) port — not the HTTP
+    frontend — and routes PING by the server's release line."""
+    manager, _ = _build_manager(worker_id=1)
+    instance = _new_instance(ports={"port": 40001, "metrics": 40011})
+    provider = _new_provider(health_check=CacheProviderHealthCheck(scheme="zmq"))
+    probe = MagicMock(return_value=True)
+    monkeypatch.setattr("gpustack.worker.cache_service_manager._probe_mp_ping", probe)
+
+    with patch.object(
+        manager._provider_catalog, "lookup", return_value=(provider, True)
+    ):
+        assert manager._probe_ready(instance, "lmcache", "0.5.2") is True
+
+    probe.assert_called_once_with("127.0.0.1", 40001, 19, [None])
+
+
+def test_a_healthy_instance_restarts_after_repeated_probe_failures():
+    """A server that stayed up but stopped answering is restarted through the
+    crash path, so recovery needs no manual restart."""
+    manager, clientset = _build_manager(worker_id=1)
+    instance = _new_instance(state=CacheServiceStateEnum.RUNNING, ports={"port": 40001})
+    clientset.cache_service_instances.list.return_value = SimpleNamespace(
+        items=[instance]
+    )
+    provider = _new_provider(health_check=CacheProviderHealthCheck(scheme="zmq"))
+    updates = []
+
+    def record(instance_id, **updates_kw):
+        updates.append((instance_id, updates_kw))
+        return True
+
+    with (
+        patch.object(
+            manager._provider_catalog, "lookup", return_value=(provider, True)
+        ),
+        patch(
+            "gpustack.worker.cache_service_manager._probe_mp_ping",
+            return_value=False,
+        ),
+        patch.object(manager, "_update_cache_service_instance", side_effect=record),
+        patch("gpustack.worker.cache_service_manager.delete_workload") as delete,
+    ):
+        for _ in range(PROBE_FAILURES_BEFORE_RESTART):
+            # The 15s gate is per process; the sync pass normally waits it
+            # out, and here each pass stands for one interval.
+            manager._last_health_check.pop(instance.id, None)
+            manager.sync_cache_service_instances_state()
+
+    assert updates[0][1]["state"] == CacheServiceStateEnum.UNREACHABLE
+    assert updates[-1][1]["state"] == CacheServiceStateEnum.PENDING
+    assert updates[-1][1]["state_message"] == (
+        "Cache server stopped answering its health probe; restarting "
+        f"(attempt 1/{MAX_CONSECUTIVE_RESTARTS})."
+    )
+    delete.assert_called_once_with(INSTANCE_WORKLOAD_NAME)
+
+
+def test_a_answered_probe_clears_the_failure_run():
+    """A server that answers again is not restarted for earlier misses."""
+    manager, clientset = _build_manager(worker_id=1)
+    instance = _new_instance(state=CacheServiceStateEnum.RUNNING, ports={"port": 40001})
+    clientset.cache_service_instances.list.return_value = SimpleNamespace(
+        items=[instance]
+    )
+    provider = _new_provider(health_check=CacheProviderHealthCheck(scheme="zmq"))
+
+    with (
+        patch.object(
+            manager._provider_catalog, "lookup", return_value=(provider, True)
+        ),
+        patch(
+            "gpustack.worker.cache_service_manager._probe_mp_ping",
+            side_effect=[False, True, False, False],
+        ) as probe,
+        patch.object(manager, "_update_cache_service_instance"),
+        patch("gpustack.worker.cache_service_manager.delete_workload") as delete,
+    ):
+        for _ in range(4):
+            manager._last_health_check.pop(instance.id, None)
+            manager.sync_cache_service_instances_state()
+
+    assert probe.call_count == 4
+    delete.assert_not_called()
 
 
 def test_a_custom_version_uses_the_providers_default_command():

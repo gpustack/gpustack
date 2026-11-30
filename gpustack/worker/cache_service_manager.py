@@ -5,9 +5,11 @@ import shlex
 import socket
 import threading
 from datetime import datetime, timezone
-from typing import Any, Callable, Dict, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 import httpx
+import msgpack
+import zmq
 
 from gpustack_runtime.deployer import (
     Container,
@@ -76,6 +78,17 @@ logger = logging.getLogger(__name__)
 
 HEALTH_PROBE_TIMEOUT_SECONDS = 2
 
+MP_PING_OPERATION_ID = 22
+"""The MP request id PING is routed by in the current LMCache line (0.5.4+).
+The server freezes the integer ids that predate operation-name routing, but
+they are release-specific: 0.4.x is 12 and 0.5.0-0.5.3 is 19. A probe must
+speak the numbering of the server it probes."""
+
+PROBE_FAILURES_BEFORE_RESTART = 3
+"""Consecutive failed probes of a healthy instance before it is restarted.
+Three checks span roughly the intervals a busy-but-alive server can miss one
+short timeout; a wedged engine misses all of them."""
+
 ASCEND_DEFAULT_VARIANT = "910b"
 """The generation an Ascend node is served when its SoC matches no known
 variant, which is the inference path's own default (see ``_resolve_image``
@@ -98,6 +111,78 @@ start. The start is normally driven by the instance's PENDING event; this
 window bounds how long a start that never took effect — a missed event, a
 worker restart mid-start, a state write-back that did not reach the server —
 keeps the instance stuck."""
+
+
+def _mp_ping_request(provider_version: Optional[str]) -> Tuple[int, List[Any]]:
+    """The request id and payloads a PING takes in this release line.
+
+    The ids are frozen server-side but were assigned per release, so the
+    probe has to speak the server's own numbering; 0.4.x also predates the
+    optional instance-id argument, so it takes no payload at all. A custom
+    image declares no version and is assumed to follow the current line.
+    """
+    try:
+        parts = (provider_version or "").split(".")
+        major, minor = int(parts[0]), int(parts[1])
+        patch = int(parts[2]) if len(parts) > 2 else 0
+    except (IndexError, TypeError, ValueError):
+        return MP_PING_OPERATION_ID, [None]
+    if (major, minor) < (0, 5):
+        return 12, []
+    if (major, minor) == (0, 5) and patch < 4:
+        return 19, [None]
+    return MP_PING_OPERATION_ID, [None]
+
+
+def _probe_mp_ping_endpoint(
+    endpoint: str,
+    operation_id: int,
+    payloads: Sequence[Any] = (),
+    timeout: float = HEALTH_PROBE_TIMEOUT_SECONDS,
+) -> bool:
+    """Send one MP PING and require its response within ``timeout``.
+
+    A TCP connect cannot tell a wedged engine from a busy one: the socket
+    stays accepted while the request loop stops consuming. This uses the
+    engine's own DEALER frame shape — ``[uid, request id, *payloads]``, all
+    MessagePack — and matches the echoed uid, so a server that never
+    consumes the request reads as down.
+
+    The response payload is not inspected, only the request it answers.
+    """
+    client = zmq.Context.instance().socket(zmq.DEALER)
+    client.setsockopt(zmq.LINGER, 0)
+    client.setsockopt(zmq.RCVTIMEO, int(timeout * 1000))
+    client.setsockopt(zmq.SNDTIMEO, int(timeout * 1000))
+    uid = 0
+    try:
+        client.connect(endpoint)
+        client.send_multipart(
+            [
+                msgpack.packb(uid),
+                msgpack.packb(operation_id),
+                *[msgpack.packb(payload) for payload in payloads],
+            ]
+        )
+        frames = client.recv_multipart()
+        return bool(frames) and msgpack.unpackb(frames[0]) == uid
+    except Exception:
+        return False
+    finally:
+        client.close(linger=0)
+
+
+def _probe_mp_ping(
+    host: str,
+    port: int,
+    operation_id: int,
+    payloads: Sequence[Any] = (),
+    timeout: float = HEALTH_PROBE_TIMEOUT_SECONDS,
+) -> bool:
+    """Ping the MP server on ``host:port`` through its request loop."""
+    return _probe_mp_ping_endpoint(
+        f"tcp://{host}:{port}", operation_id, payloads, timeout=timeout
+    )
 
 
 class CacheServiceManager:
@@ -184,6 +269,7 @@ class CacheServiceManager:
         self._last_start_attempt = {}
         self._start_tokens: Dict[int, threading.Event] = {}
         self._last_health_check: Dict[int, datetime] = {}
+        self._probe_failures: Dict[int, int] = {}
         self._logs = CacheServiceLogManager(cfg.log_dir)
 
     async def watch_cache_service_instances_event(self):
@@ -981,6 +1067,7 @@ class CacheServiceManager:
                 self._last_start_attempt.pop(stale_id, None)
             for stale_id in local_ids - listed_ids:
                 self._last_health_check.pop(stale_id, None)
+                self._probe_failures.pop(stale_id, None)
         if not instances_page.items:
             return
 
@@ -1143,7 +1230,9 @@ class CacheServiceManager:
             ):
                 return
             self._last_health_check[instance.id] = now
-        ready = self._probe_ready(instance, cache_service.provider_name)
+        ready = self._probe_ready(
+            instance, cache_service.provider_name, cache_service.provider_version
+        )
         if ready is None:
             # Nothing was learned about this instance, so nothing is written:
             # the next pass probes again with a catalog it could read.
@@ -1154,6 +1243,8 @@ class CacheServiceManager:
             return
         now = datetime.now(timezone.utc)
         if ready:
+            with self._start_lock:
+                self._probe_failures.pop(instance.id, None)
             updates = {}
             if (
                 instance.state != CacheServiceStateEnum.RUNNING
@@ -1179,6 +1270,33 @@ class CacheServiceManager:
                 self._update_cache_service_instance(instance.id, **updates)
             return
 
+        # An engine that stops consuming requests is dead for its only
+        # purpose, so a run of failed request-loop probes restarts it instead
+        # of only labelling it. Only a healthy instance starts a run: a
+        # STARTING one has never answered, and its probe failures are the
+        # boot. Connect and HTTP probes keep the old behaviour — a busy
+        # server can miss one short timeout without being wedged.
+        if self._probe_restarts_when_unresponsive(cache_service, instance) and (
+            instance.state == CacheServiceStateEnum.RUNNING
+            or instance.id in self._probe_failures
+        ):
+            with self._start_lock:
+                failures = self._probe_failures.get(instance.id, 0) + 1
+                self._probe_failures[instance.id] = failures
+            if failures >= PROBE_FAILURES_BEFORE_RESTART:
+                # A run that ends in a restart is dropped; one that does not
+                # (parked, out of attempts, inside the backoff window) stays
+                # so a later pass retries, and is pruned with the row.
+                if self._restart_crashed_cache_service_instance(
+                    instance,
+                    cache_service,
+                    deployment_metadata.name,
+                    failure="stopped answering its health probe",
+                ):
+                    with self._start_lock:
+                        self._probe_failures.pop(instance.id, None)
+                return
+
         if instance.state == CacheServiceStateEnum.RUNNING:
             self._update_cache_service_instance(
                 instance.id,
@@ -1194,7 +1312,8 @@ class CacheServiceManager:
         instance: CacheServiceInstance,
         cache_service: CacheServicePublic,
         workload_name: str,
-    ):
+        failure: str = "exited",
+    ) -> bool:
         """
         Recover a cache service instance whose workload is missing or dead by
         re-entering PENDING (which retriggers the normal start path) with
@@ -1202,6 +1321,14 @@ class CacheServiceManager:
         crashes — or immediately when the parent service disables
         restart_on_error — the instance is parked in ERROR until a manual
         restart.
+
+        ``failure`` names what was observed, for the messages: the workload
+        is gone by default, and a probe may instead find the server up but
+        unresponsive.
+
+        Returns whether a restart was scheduled. False means the instance was
+        left where it is: parked in ERROR, still inside its backoff window, or
+        out of attempts.
         """
         if cache_service.restart_on_error is False:
             if instance.state != CacheServiceStateEnum.ERROR:
@@ -1209,12 +1336,12 @@ class CacheServiceManager:
                     instance.id,
                     state=CacheServiceStateEnum.ERROR,
                     state_message=(
-                        "Cache server exited. Automatic restart is disabled "
+                        f"Cache server {failure}. Automatic restart is disabled "
                         "for this service; restart it manually."
                     ),
                     healthy=False,
                 )
-            return
+            return False
 
         restart_count = instance.restart_count or 0
         if restart_count >= MAX_CONSECUTIVE_RESTARTS:
@@ -1228,7 +1355,7 @@ class CacheServiceManager:
                 ),
                 healthy=False,
             )
-            return
+            return False
 
         now = datetime.now(timezone.utc)
         delay = min(
@@ -1241,7 +1368,7 @@ class CacheServiceManager:
             and (now - last_restart_time).total_seconds() < delay
         ):
             # Within the backoff window; retry on a later sync round.
-            return
+            return False
 
         self._logs.stop(instance.id)
         try:
@@ -1255,8 +1382,9 @@ class CacheServiceManager:
 
         attempt = restart_count + 1
         logger.info(
-            f"Restarting crashed cache service {cache_service.name} instance "
-            f"(id={instance.id}), attempt {attempt}/{MAX_CONSECUTIVE_RESTARTS}"
+            f"Restarting cache service {cache_service.name} instance "
+            f"(id={instance.id}) whose server {failure}, "
+            f"attempt {attempt}/{MAX_CONSECUTIVE_RESTARTS}"
         )
         self._update_cache_service_instance(
             instance.id,
@@ -1264,14 +1392,33 @@ class CacheServiceManager:
             restart_count=attempt,
             last_restart_time=now,
             state_message=(
-                f"Cache server exited; restarting "
+                f"Cache server {failure}; restarting "
                 f"(attempt {attempt}/{MAX_CONSECUTIVE_RESTARTS})."
             ),
             healthy=False,
         )
+        return True
+
+    def _probe_restarts_when_unresponsive(
+        self, cache_service: CacheServicePublic, instance: CacheServiceInstance
+    ) -> bool:
+        """Whether a failed probe of this instance warrants a restart.
+
+        Only the request-loop probe can tell a wedged engine from a busy one,
+        so only its providers opt in; the others keep the historical
+        "unreachable, wait" behaviour on a failed probe.
+        """
+        provider, _ = self._provider_catalog.lookup(cache_service.provider_name)
+        return (
+            provider is not None
+            and provider.health_check_for(instance.component).scheme == "zmq"
+        )
 
     def _probe_ready(
-        self, instance: CacheServiceInstance, provider_name: str
+        self,
+        instance: CacheServiceInstance,
+        provider_name: str,
+        provider_version: Optional[str] = None,
     ) -> Optional[bool]:
         """
         Probe the cache server per the provider's health check declaration.
@@ -1304,6 +1451,10 @@ class CacheServiceManager:
         port = (instance.ports or {}).get(target)
         if not port:
             return False
+
+        if health_check.scheme == "zmq":
+            operation_id, payloads = _mp_ping_request(provider_version)
+            return _probe_mp_ping(host, port, operation_id, payloads)
 
         if health_check.scheme == "http":
             path = health_check.path or "/"
