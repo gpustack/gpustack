@@ -139,7 +139,13 @@ async def test_target_watch_tracks_parent_changes(monkeypatch, parents):
         ctx=_ctx("org"), params=ModelRouteTargetListParams(watch=True)
     )
     frames = [json.loads(frame) async for frame in response.body_iterator]
-    assert [frame["data"]["id"] for frame in frames] == [1, 4]
+    assert [(frame["type"], frame["id"]) for frame in frames] == [
+        (EventType.CREATED.value, 1),
+        (EventType.CREATED.value, 4),
+        (EventType.DELETED.value, 1),
+    ]
+    assert frames[-1]["data"] == {"id": 1}
+    assert frames[-1]["changed_fields"] == {}
 
 
 @pytest.mark.asyncio

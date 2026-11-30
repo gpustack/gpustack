@@ -5,6 +5,7 @@ the parent service. Cluster-bound system accounts also require a matching
 cluster, and writes are reserved for system principals (worker state write-back).
 """
 
+import json
 from contextlib import asynccontextmanager
 from datetime import datetime
 from types import SimpleNamespace
@@ -21,6 +22,7 @@ from gpustack.schemas.cache_services import (
     CacheServiceStateEnum,
 )
 from gpustack.schemas.principals import PrincipalType
+from gpustack.server.bus import Event, EventType
 
 ORG_PRINCIPAL = 42
 
@@ -156,6 +158,69 @@ def _patch_streaming(monkeypatch):
         instances_route.CacheServiceInstance, "streaming", fake_streaming
     )
     return captured
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("caller", ["worker", "tenant"])
+@pytest.mark.parametrize("id_only", [True, False])
+@pytest.mark.parametrize("state_filter", [None, CacheServiceStateEnum.RUNNING])
+async def test_filtered_instance_watch_removes_only_visible_rows(
+    monkeypatch, caller, id_only, state_filter
+):
+    _patch_session(monkeypatch)
+    service = SimpleNamespace(id=9, owner_principal_id=ORG_PRINCIPAL)
+    foreign = SimpleNamespace(id=10, owner_principal_id=ORG_PRINCIPAL + 1)
+    monkeypatch.setattr(
+        instances_route.CacheService, "all_by_fields", AsyncMock(return_value=[service])
+    )
+    monkeypatch.setattr(
+        instances_route.CacheService,
+        "one_by_id",
+        AsyncMock(
+            side_effect=lambda session, service_id: {9: service, 10: foreign}[
+                service_id
+            ]
+        ),
+    )
+    now = datetime(2026, 1, 1)
+    own = CacheServiceInstancePublic.model_validate(
+        {
+            **vars(_instance_row()),
+            "created_at": now,
+            "updated_at": now,
+        }
+    )
+    hidden = [own.model_copy(update={"id": 22, "cache_service_id": 10})]
+    if caller == "worker":
+        hidden.append(own.model_copy(update={"id": 23, "cluster_id": 4}))
+    gone = own.model_copy(update={"state": CacheServiceStateEnum.ERROR})
+
+    async def subscribe(**kwargs):
+        for row in [own, *hidden]:
+            yield Event(type=EventType.CREATED, data=row)
+        for row in [*hidden, gone]:
+            yield Event(
+                type=EventType.DELETED,
+                data={"id": row.id} if id_only else row,
+                changed_fields={"state": ("running", "error")},
+            )
+        yield Event(type=EventType.DELETED, data={"id": own.id})
+
+    monkeypatch.setattr(instances_route.CacheServiceInstance, "subscribe", subscribe)
+    ctx = _system_ctx(scoped_cluster_id=3) if caller == "worker" else _user_ctx()
+    response = await instances_route.get_cache_service_instances(
+        ctx=ctx, params=_params(watch=True), state=state_filter
+    )
+    frames = [json.loads(frame) async for frame in response.body_iterator]
+    assert [(frame["type"], frame["id"]) for frame in frames] == [
+        (EventType.CREATED.value, own.id),
+        (EventType.DELETED.value, own.id),
+    ]
+    if id_only or state_filter:
+        assert frames[1]["data"] == {"id": own.id}
+        assert frames[1]["changed_fields"] == {}
+    else:
+        assert frames[1]["data"]["state"] == CacheServiceStateEnum.ERROR
 
 
 @pytest.mark.asyncio
