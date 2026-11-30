@@ -1285,8 +1285,7 @@ async def test_instance_update_after_id_only_delete_syncs_aggregate(monkeypatch)
 @pytest.mark.asyncio
 @pytest.mark.parametrize("unknown", [False, True])
 async def test_instance_update_with_empty_diff(monkeypatch, unknown):
-    event = Event(type=EventType.UPDATED, data=_instance())
-    event.changes_unknown = unknown
+    event = Event(type=EventType.UPDATED, data=_instance(), changes_unknown=unknown)
     provider = SimpleNamespace(components={"store": object()})
     monkeypatch.setattr(
         cache_service_controller, "get_cache_provider", _fake_lookup(provider)

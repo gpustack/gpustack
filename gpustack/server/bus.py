@@ -1,6 +1,6 @@
 import asyncio
 import logging
-from copy import copy
+from dataclasses import replace
 from enum import Enum
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
@@ -133,8 +133,7 @@ class Subscriber:
                 if previous is not None:
                     if previous.changes_unknown and not event.changes_unknown:
                         # Other subscribers may have already consumed the earlier update.
-                        event = copy(event)
-                        event.changes_unknown = True
+                        event = replace(event, changes_unknown=True)
                     self.latest_by_key[event.id] = event
                     self._bump(EventCountKind.COALESCED, event.type)
                     return
@@ -484,9 +483,7 @@ class EventBus:
                     data=obj,
                     changed_fields=changed_fields,
                     id=event.id,
-                )
-                enriched_event.changes_unknown = (
-                    event.type == EventType.UPDATED and old_obj is None
+                    changes_unknown=event.type == EventType.UPDATED and old_obj is None,
                 )
                 logger.trace(
                     f"Enriched event for topic {topic}: id={event.id}, "

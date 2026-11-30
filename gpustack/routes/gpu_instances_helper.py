@@ -287,7 +287,8 @@ async def watch_event_stream(
             if mapped is None:
                 continue
             event = Event(type=mapped, data=to_public(obj))
-            yield json.dumps(jsonable_encoder(event), separators=(",", ":")) + "\n\n"
+            payload = jsonable_encoder(event, exclude={"changes_unknown"})
+            yield json.dumps(payload, separators=(",", ":")) + "\n\n"
     finally:
         producer.cancel()
         with suppress(asyncio.CancelledError):
