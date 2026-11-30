@@ -64,6 +64,7 @@ from gpustack.server.cache_provider_catalog import (
 )
 from gpustack.server.cache_service_resources import load_resource_view
 from gpustack.server.services import CacheServiceInstanceService, CacheServiceService
+from gpustack.server.bus import EventType
 from gpustack.server.db import async_session
 from gpustack.schemas.principals import OrgRole
 from gpustack.monitoring.prometheus import parse_window as parse_metrics_window
@@ -322,6 +323,12 @@ async def get_cache_services(
         if not _system_caller(ctx):
 
             async def redact_event(event):
+                if (
+                    event.type == EventType.DELETED
+                    and isinstance(event.data, dict)
+                    and set(event.data) == {"id"}
+                ):
+                    return
                 # One read per event, which a cache service's own change rate
                 # makes cheap; the stream has no session of its own to reuse.
                 #

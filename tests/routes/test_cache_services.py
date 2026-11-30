@@ -17,6 +17,7 @@ import pytest
 
 from gpustack_runner import list_runners
 
+from gpustack.server.bus import Event, EventType
 from gpustack.schemas.cache_providers import with_runner_versions
 from gpustack.server.cache_provider_catalog import asset_providers
 from gpustack.api.exceptions import (
@@ -2057,9 +2058,13 @@ async def test_a_streamed_row_is_redacted_against_its_own_provider(monkeypatch):
     await cache_services_route.get_cache_services(
         ctx=_user_ctx(), params=SimpleNamespace(watch=True, page=1, perPage=10)
     )
-    event = SimpleNamespace(data=_secretful_service())
+    event = Event(type=EventType.DELETED, data=_secretful_service())
 
     await captured["event_transform"](event)
+
+    removed = Event(type=EventType.DELETED, data={"id": 9})
+    await captured["event_transform"](removed)
+    assert removed.data == {"id": 9}
 
     assert seen == ["LMCache"]
     assert (
@@ -2097,7 +2102,7 @@ async def test_a_stream_masks_everything_when_the_catalog_cannot_be_read(
     await cache_services_route.get_cache_services(
         ctx=_user_ctx(), params=SimpleNamespace(watch=True, page=1, perPage=10)
     )
-    event = SimpleNamespace(data=_secretful_service())
+    event = Event(type=EventType.DELETED, data=_secretful_service())
 
     await captured["event_transform"](event)
 

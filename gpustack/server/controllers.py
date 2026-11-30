@@ -1066,6 +1066,7 @@ class CacheServiceController:
         # the instance rows before deciding what is missing. Without a
         # turn each, two of them observe the same gap and both fill it.
         self._service_locks: Dict[int, asyncio.Lock] = {}
+        self._resync_requested = asyncio.Event()
 
     def _service_lock(self, cache_service_id: int) -> asyncio.Lock:
         lock = self._service_locks.get(cache_service_id)
@@ -1136,8 +1137,8 @@ class CacheServiceController:
                 continue
             service_id = event_field(event.data, "cache_service_id")
             if service_id is None:
-                # Cross-server deletes can carry only the instance ID. The
-                # periodic reconcile covers deletions with no known parent.
+                if event.type == EventType.DELETED:
+                    self._resync_requested.set()
                 continue
             try:
                 async with async_session() as session:
@@ -1165,7 +1166,7 @@ class CacheServiceController:
                         # wait for the master's address), so state flips
                         # re-run the reconcile for multi-component
                         # providers.
-                        if "state" in changed:
+                        if event.changes_unknown or "state" in changed:
                             if provider and provider.components:
                                 # through the id, which is where the
                                 # per-service turn is taken: reconciling
@@ -1175,8 +1176,10 @@ class CacheServiceController:
                         # Both directions matter: turning RUNNING attaches
                         # waiting engines, leaving RUNNING (or moving
                         # ports) invalidates attached ones.
-                        if event.type == EventType.CREATED or (
-                            {"state", "port"} & changed
+                        if (
+                            event.type == EventType.CREATED
+                            or event.changes_unknown
+                            or {"state", "port"} & changed
                         ):
                             await self._refresh_attached_snapshots(session, service)
             except Exception as e:
@@ -1313,7 +1316,13 @@ class CacheServiceController:
         """Periodic full pass over managed services, catching drift the
         event paths missed (e.g. events dropped on a full queue)."""
         while True:
-            await asyncio.sleep(self.RESYNC_INTERVAL_SECONDS)
+            try:
+                await asyncio.wait_for(
+                    self._resync_requested.wait(), timeout=self.RESYNC_INTERVAL_SECONDS
+                )
+            except asyncio.TimeoutError:
+                pass
+            self._resync_requested.clear()
             try:
                 async with async_session() as session:
                     services = await CacheService.all_by_fields(

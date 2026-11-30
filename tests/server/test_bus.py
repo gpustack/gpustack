@@ -26,7 +26,11 @@ from gpustack.server.bus import (
     event_field,
     resolve_event_id,
 )
-from gpustack.server.coordinator.cache import clear_all_caches, get_change_detector
+from gpustack.server.coordinator.cache import (
+    EventCacheManager,
+    clear_all_caches,
+    get_change_detector,
+)
 
 
 @pytest.mark.asyncio
@@ -499,6 +503,7 @@ async def test_cross_instance_cache_creation_reaches_subscriber(cache_row):
     subscriber = bus.subscribe(topic, source="test")
 
     with (
+        patch("gpustack.server.coordinator.cache._cache_manager", EventCacheManager()),
         patch("gpustack.server.db.async_session", _FakeSession),
         patch.object(model, "one_by_id", return_value=row),
     ):
@@ -513,7 +518,6 @@ async def test_cross_instance_cache_creation_reaches_subscriber(cache_row):
 
 @pytest.mark.asyncio
 async def test_first_remote_cache_update_after_preload_reports_changes(cache_row):
-    from gpustack.server.coordinator.cache import EventCacheManager
     from gpustack.server.server import Server
 
     model = type(cache_row)
@@ -543,6 +547,29 @@ async def test_first_remote_cache_update_after_preload_reports_changes(cache_row
 
     for field, value in changes.items():
         assert delivered.changed_fields[field] == (getattr(cache_row, field), value)
+
+
+@pytest.mark.asyncio
+async def test_coalescing_preserves_an_unknown_remote_diff(cache_row):
+    model = type(cache_row)
+    topic = model.__name__.lower()
+    bus = EventBus()
+    subscriber = bus.subscribe(topic, source="test")
+    observer = bus.subscribe(topic, source="test")
+    with (
+        patch("gpustack.server.coordinator.cache._cache_manager", EventCacheManager()),
+        patch("gpustack.server.db.async_session", _FakeSession),
+        patch.object(model, "one_by_id", return_value=cache_row),
+    ):
+        for first in (True, False):
+            await bus._process_coordinator_event(
+                Event(type=EventType.UPDATED, data={"id": cache_row.id}), topic
+            )
+            observed = await asyncio.wait_for(observer.receive(), timeout=1)
+            assert observed.changes_unknown is first
+        delivered = await asyncio.wait_for(subscriber.receive(), timeout=1)
+        assert delivered.changes_unknown
+        assert delivered.changed_fields == {}
 
 
 async def _deliver(event_type, warm_cache):
