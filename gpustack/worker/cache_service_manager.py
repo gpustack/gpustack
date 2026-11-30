@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import os
+import re
 import shlex
 import socket
 import threading
@@ -79,9 +80,9 @@ logger = logging.getLogger(__name__)
 HEALTH_PROBE_TIMEOUT_SECONDS = 2
 
 MP_PING_OPERATION_ID = 22
-"""The MP request id PING is routed by in the current LMCache line (0.5.4+).
+"""The MP request id PING is routed by in the current LMCache line (0.5.3+).
 The server freezes the integer ids that predate operation-name routing, but
-they are release-specific: 0.4.x is 12 and 0.5.0-0.5.3 is 19. A probe must
+they are release-specific: 0.4.x is 12 and 0.5.0-0.5.2 is 19. A probe must
 speak the numbering of the server it probes."""
 
 PROBE_FAILURES_BEFORE_RESTART = 3
@@ -120,16 +121,19 @@ def _mp_ping_request(provider_version: Optional[str]) -> Tuple[int, List[Any]]:
     probe has to speak the server's own numbering; 0.4.x also predates the
     optional instance-id argument, so it takes no payload at all. A custom
     image declares no version and is assumed to follow the current line.
+
+    Only the leading ``major.minor[.patch]`` is read, so pre-release and
+    build suffixes (``0.5.2-rc1``, ``0.5.4+post1``) keep their line's id.
     """
-    try:
-        parts = (provider_version or "").split(".")
-        major, minor = int(parts[0]), int(parts[1])
-        patch = int(parts[2]) if len(parts) > 2 else 0
-    except (IndexError, TypeError, ValueError):
+    match = re.match(r"^(\d+)\.(\d+)(?:\.(\d+))?", provider_version or "")
+    if match is None:
         return MP_PING_OPERATION_ID, [None]
+    major, minor = int(match.group(1)), int(match.group(2))
+    patch = int(match.group(3) or 0)
     if (major, minor) < (0, 5):
         return 12, []
-    if (major, minor) == (0, 5) and patch < 4:
+    # 0.5.3 added the q-cache operations ahead of PING and moved it to 22.
+    if (major, minor) == (0, 5) and patch < 3:
         return 19, [None]
     return MP_PING_OPERATION_ID, [None]
 
@@ -150,12 +154,13 @@ def _probe_mp_ping_endpoint(
 
     The response payload is not inspected, only the request it answers.
     """
-    client = zmq.Context.instance().socket(zmq.DEALER)
-    client.setsockopt(zmq.LINGER, 0)
-    client.setsockopt(zmq.RCVTIMEO, int(timeout * 1000))
-    client.setsockopt(zmq.SNDTIMEO, int(timeout * 1000))
-    uid = 0
+    client = None
     try:
+        client = zmq.Context.instance().socket(zmq.DEALER)
+        client.setsockopt(zmq.LINGER, 0)
+        client.setsockopt(zmq.RCVTIMEO, int(timeout * 1000))
+        client.setsockopt(zmq.SNDTIMEO, int(timeout * 1000))
+        uid = 0
         client.connect(endpoint)
         client.send_multipart(
             [
@@ -169,7 +174,8 @@ def _probe_mp_ping_endpoint(
     except Exception:
         return False
     finally:
-        client.close(linger=0)
+        if client is not None:
+            client.close(linger=0)
 
 
 def _probe_mp_ping(
@@ -1277,7 +1283,13 @@ class CacheServiceManager:
         # boot. Connect and HTTP probes keep the old behaviour — a busy
         # server can miss one short timeout without being wedged.
         if self._probe_restarts_when_unresponsive(cache_service, instance) and (
-            instance.state == CacheServiceStateEnum.RUNNING
+            instance.state
+            in (
+                CacheServiceStateEnum.RUNNING,
+                # A worker restart empties the in-memory run while the row
+                # stays UNREACHABLE; the successor must be able to pick it up.
+                CacheServiceStateEnum.UNREACHABLE,
+            )
             or instance.id in self._probe_failures
         ):
             with self._start_lock:

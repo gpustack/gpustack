@@ -2563,10 +2563,14 @@ def test_probe_targets_metrics_port_for_http_health_check(monkeypatch):
     [
         ("0.4.4", (12, [])),
         ("0.5.0", (19, [None])),
+        ("0.5.1", (19, [None])),
         ("0.5.2", (19, [None])),
-        ("0.5.3", (19, [None])),
+        ("0.5.3", (22, [None])),
         ("0.5.4", (22, [None])),
         ("0.5.6", (22, [None])),
+        ("0.5.2-rc1", (19, [None])),
+        ("0.5.3-rc1", (22, [None])),
+        ("0.5.4+post1", (22, [None])),
         ("1.0.0", (22, [None])),
         (None, (22, [None])),
         ("custom", (22, [None])),
@@ -2574,7 +2578,8 @@ def test_probe_targets_metrics_port_for_http_health_check(monkeypatch):
 )
 def test_mp_ping_request_speaks_the_servers_release(version, expected):
     """The frozen wire ids are per release line, and 0.4.x predates the
-    instance-id payload, so a probe must match both."""
+    instance-id payload, so a probe must match both. Pre-release and build
+    suffixes keep their line's id."""
     assert _mp_ping_request(version) == expected
 
 
@@ -2636,11 +2641,16 @@ def test_probe_pings_the_zmq_port_with_the_release_operation(monkeypatch):
     probe.assert_called_once_with("127.0.0.1", 40001, 19, [None])
 
 
-def test_a_healthy_instance_restarts_after_repeated_probe_failures():
+@pytest.mark.parametrize(
+    "state",
+    [CacheServiceStateEnum.RUNNING, CacheServiceStateEnum.UNREACHABLE],
+)
+def test_a_wedged_instance_restarts_after_repeated_probe_failures(state):
     """A server that stayed up but stopped answering is restarted through the
-    crash path, so recovery needs no manual restart."""
+    crash path, so recovery needs no manual restart. UNREACHABLE is included:
+    a worker restart empties the in-memory run while the row keeps that state."""
     manager, clientset = _build_manager(worker_id=1)
-    instance = _new_instance(state=CacheServiceStateEnum.RUNNING, ports={"port": 40001})
+    instance = _new_instance(state=state, ports={"port": 40001})
     clientset.cache_service_instances.list.return_value = SimpleNamespace(
         items=[instance]
     )
@@ -2668,7 +2678,8 @@ def test_a_healthy_instance_restarts_after_repeated_probe_failures():
             manager._last_health_check.pop(instance.id, None)
             manager.sync_cache_service_instances_state()
 
-    assert updates[0][1]["state"] == CacheServiceStateEnum.UNREACHABLE
+    if state == CacheServiceStateEnum.RUNNING:
+        assert updates[0][1]["state"] == CacheServiceStateEnum.UNREACHABLE
     assert updates[-1][1]["state"] == CacheServiceStateEnum.PENDING
     assert updates[-1][1]["state_message"] == (
         "Cache server stopped answering its health probe; restarting "
