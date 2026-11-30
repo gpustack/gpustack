@@ -27,6 +27,7 @@ from gpustack.schemas.models import (
 )
 from gpustack.schemas.workers import WorkerStateEnum
 from gpustack.server import controllers as cache_service_controller
+from gpustack.server.bus import Event, EventType
 from gpustack.server.controllers import CacheServiceController
 
 
@@ -1212,8 +1213,8 @@ class _FakeSessionCtx:
         return False
 
 
-async def _run_instance_event(monkeypatch, service, event_type):
-    """Drive one instance event through the watch body by faking the
+async def _run_instance_events(monkeypatch, service, *events):
+    """Drive instance events through the watch body by faking the
     subscription stream; returns the (reconcile, aggregate) mocks."""
     monkeypatch.setattr(
         "gpustack.server.controllers.async_session", lambda: _FakeSessionCtx()
@@ -1228,10 +1229,9 @@ async def _run_instance_event(monkeypatch, service, event_type):
     monkeypatch.setattr(controller, "_reconcile_service", reconcile)
     monkeypatch.setattr(controller, "_sync_service_aggregate", aggregate)
 
-    from gpustack.server.bus import Event
-
     async def fake_subscribe(**kwargs):
-        yield Event(type=event_type, data=_instance())
+        for event in events:
+            yield event
 
     with patch(
         "gpustack.server.controllers.CacheServiceInstance.subscribe",
@@ -1243,12 +1243,13 @@ async def _run_instance_event(monkeypatch, service, event_type):
 
 
 @pytest.mark.asyncio
-async def test_instance_update_event_only_syncs_aggregate(monkeypatch):
-    from gpustack.server.bus import EventType
-
+async def test_instance_update_after_id_only_delete_syncs_aggregate(monkeypatch):
     service = _service()
-    reconcile, aggregate = await _run_instance_event(
-        monkeypatch, service, EventType.UPDATED
+    reconcile, aggregate = await _run_instance_events(
+        monkeypatch,
+        service,
+        Event(type=EventType.DELETED, data={"id": 42}),
+        Event(type=EventType.UPDATED, data=_instance()),
     )
 
     aggregate.assert_awaited_once()
@@ -1261,11 +1262,9 @@ async def test_instance_delete_event_reconciles_parent_service(monkeypatch):
     """An instance deletion reconciles the whole parent service, so a
     deleted instance whose worker is still in the desired set is
     replaced with a fresh PENDING row right away."""
-    from gpustack.server.bus import EventType
-
     service = _service()
-    reconcile, aggregate = await _run_instance_event(
-        monkeypatch, service, EventType.DELETED
+    reconcile, aggregate = await _run_instance_events(
+        monkeypatch, service, Event(type=EventType.DELETED, data=_instance())
     )
 
     reconcile.assert_awaited_once()

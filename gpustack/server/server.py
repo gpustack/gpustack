@@ -1576,6 +1576,8 @@ class Server:
             "worker",
             "model",
             "modelinstance",
+            "cacheservice",
+            "cacheserviceinstance",
             "modelroute",
             "modelroutetarget",
             "workerpool",

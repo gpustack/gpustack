@@ -7,8 +7,17 @@ import pytest
 from sqlmodel import SQLModel
 from sqlalchemy.orm import Session
 
-from gpustack.mixins.active_record import CommitEvent, send_post_commit_events
+from gpustack.mixins.active_record import (
+    ActiveRecordMixin,
+    CommitEvent,
+    send_post_commit_events,
+)
 
+from gpustack.schemas.cache_services import (
+    CacheService,
+    CacheServiceInstance,
+    CacheServiceStateEnum,
+)
 from gpustack.server.bus import (
     Event,
     EventBus,
@@ -467,6 +476,73 @@ def test_every_configurable_content_source_is_registered():
     ):
         topic = model.__name__.lower()
         assert get_model_for_topic(topic) is model, topic
+
+
+@pytest.fixture(
+    params=[
+        (CacheService, {"provider_name": "LMCache"}),
+        (CacheServiceInstance, {"cache_service_id": 7, "worker_id": 3}),
+    ],
+    ids=["service", "instance"],
+)
+def cache_row(request):
+    model, fields = request.param
+    return model.model_validate({"id": 17, "name": "cache", "cluster_id": 1, **fields})
+
+
+@pytest.mark.asyncio
+async def test_cross_instance_cache_creation_reaches_subscriber(cache_row):
+    row = cache_row
+    model = type(row)
+    topic = model.__name__.lower()
+    bus = EventBus()
+    subscriber = bus.subscribe(topic, source="test")
+
+    with (
+        patch("gpustack.server.db.async_session", _FakeSession),
+        patch.object(model, "one_by_id", return_value=row),
+    ):
+        await bus._process_coordinator_event(
+            Event(type=EventType.CREATED, data={"id": row.id}), topic
+        )
+        delivered = await asyncio.wait_for(subscriber.receive(), timeout=1)
+
+    assert delivered.type == EventType.CREATED
+    assert delivered.data is row
+
+
+@pytest.mark.asyncio
+async def test_first_remote_cache_update_after_preload_reports_changes(cache_row):
+    from gpustack.server.coordinator.cache import EventCacheManager
+    from gpustack.server.server import Server
+
+    model = type(cache_row)
+    topic = model.__name__.lower()
+    changes = {"state": CacheServiceStateEnum.RUNNING}
+    if isinstance(cache_row, CacheServiceInstance):
+        changes["port"] = 5000
+    updated = model.model_validate({**cache_row.model_dump(), **changes})
+    server = Server(config=None, worker_process=None)
+    server._coordinator = _FakeDistributedCoordinator()
+    bus = EventBus()
+    subscriber = bus.subscribe(topic, source="test")
+
+    with (
+        patch("gpustack.server.coordinator.cache._cache_manager", EventCacheManager()),
+        patch("gpustack.server.server.async_session", _FakeSession),
+        patch.object(ActiveRecordMixin, "all", return_value=[]),
+        patch.object(model, "all", return_value=[cache_row]),
+        patch("gpustack.server.db.async_session", _FakeSession),
+        patch.object(model, "one_by_id", return_value=updated),
+    ):
+        await server._preload_change_detector_cache()
+        await bus._process_coordinator_event(
+            Event(type=EventType.UPDATED, data={"id": cache_row.id}), topic
+        )
+        delivered = await asyncio.wait_for(subscriber.receive(), timeout=1)
+
+    for field, value in changes.items():
+        assert delivered.changed_fields[field] == (getattr(cache_row, field), value)
 
 
 async def _deliver(event_type, warm_cache):
