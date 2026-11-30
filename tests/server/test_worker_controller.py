@@ -465,7 +465,10 @@ async def test_cache_availability_uses_latest_coalesced_worker_snapshot(
         Event(type=EventType.UPDATED, data=worker, changed_fields=changed_fields)
     )
     event = await subscriber.receive()
-    assert event.changed_fields == changed_fields
+    assert event.changed_fields == {
+        **changed_fields,
+        "state": (WorkerStateEnum.READY, final_state),
+    }
     assert subscriber.queue.empty()
 
     instance = SimpleNamespace(

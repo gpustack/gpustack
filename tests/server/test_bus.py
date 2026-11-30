@@ -834,3 +834,66 @@ async def test_local_write_sharpens_changed_fields_of_a_later_remote_event():
 
     delivered = subscriber.queue.get_nowait()
     assert delivered.changed_fields.get("state") == ("READY", "NOT_READY")
+
+
+@pytest.mark.asyncio
+async def test_coalesced_diff_spans_only_updates_queued_for_this_subscriber():
+    slow, fast = Subscriber(), Subscriber()
+    changes = [
+        {"state": ("pending", "running")},
+        {"port": (None, 123)},
+        {"state": ("running", "pending")},
+    ]
+    for diff in changes:
+        event = Event(type=EventType.UPDATED, data={"id": 9}, changed_fields=diff)
+        await slow.enqueue(event)
+        await fast.enqueue(event)
+        assert (await fast.receive()).changed_fields == diff
+    assert (await slow.receive()).changed_fields == {
+        "state": ("pending", "pending"),
+        "port": (None, 123),
+    }
+
+
+@pytest.mark.asyncio
+async def test_coalesced_relationship_deltas_keep_additions_and_removals():
+    from types import SimpleNamespace
+
+    from gpustack.schemas.model_routes import ModelRoute
+
+    subscriber = Subscriber()
+    route = ModelRoute.model_construct(id=3)
+    a, b, c = (SimpleNamespace(id=i) for i in (1, 2, 3))
+    for delta in [([a], [b]), ([b], [c])]:
+        await subscriber.enqueue(
+            Event(type=EventType.UPDATED, data=route, changed_fields={"users": delta})
+        )
+    assert (await subscriber.receive()).changed_fields["users"] == ([a], [c])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mixed", [False, True])
+async def test_list_column_membership_merges_remote_and_local_history(mixed):
+    from pydantic import BaseModel
+
+    from gpustack.server.coordinator.cache import ChangeDetector
+
+    class Row(BaseModel):
+        id: int
+        members: list
+
+    detector = ChangeDetector("sample")
+    a, b, c, d = ({"id": i} for i in range(4))
+    rows = [Row(id=7, members=members) for members in ([a, d], [b], [a, c])]
+    first = detector.detect_changes(rows[0], rows[1])
+    second = (
+        {"members": ([rows[1].members], [rows[2].members])}
+        if mixed
+        else detector.detect_changes(rows[1], rows[2])
+    )
+    subscriber = Subscriber()
+    for row, changes in zip(rows[1:], (first, second)):
+        await subscriber.enqueue(
+            Event(type=EventType.UPDATED, data=row, changed_fields=changes)
+        )
+    assert (await subscriber.receive()).changed_fields["members"] == ([d], [c])

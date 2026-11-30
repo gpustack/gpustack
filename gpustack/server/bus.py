@@ -10,10 +10,12 @@ from gpustack.envs import EVENT_BUS_SUBSCRIBER_QUEUE_SIZE
 from gpustack.server.coordinator.base import (
     Event,
     EventType,
+    event_changed,
     event_field,
+    is_id_only,
     resolve_event_id,
 )
-from gpustack.server.coordinator.cache import get_change_detector
+from gpustack.server.coordinator.cache import ListDelta, get_change_detector
 from gpustack.server.coordinator.models import get_model_for_topic
 
 logger = logging.getLogger(__name__)
@@ -51,7 +53,9 @@ __all__ = [
     # coordinator.base because this is the module consumers -- in-tree and
     # plugins alike -- already import Event/EventType from, and handling
     # both shapes is not optional for any of them. See Event's docstring.
+    'event_changed',
     'event_field',
+    'is_id_only',
     'resolve_event_id',
 ]
 
@@ -60,6 +64,63 @@ def event_decoder(obj):
     if "type" in obj:
         obj["type"] = EventType[obj["type"]]
     return obj
+
+
+def _list_delta(history: Tuple[Any, Any], relationship: bool) -> ListDelta:
+    if isinstance(history, ListDelta) or relationship:
+        return ListDelta(*history)
+
+    # SQLAlchemy wraps the snapshots of a list-valued column in scalar history.
+    def snapshot(side):
+        if isinstance(side, (tuple, list)) and side and isinstance(side[0], list):
+            return side[0]
+        return []
+
+    old, new = history
+    return ListDelta.between(snapshot(old), snapshot(new)) or ListDelta([], [])
+
+
+def _merge_list_deltas(first: ListDelta, second: ListDelta) -> ListDelta:
+    removed = {event_field(row, "id"): row for row in first.removed}
+    added = {event_field(row, "id"): row for row in first.added}
+    for row in second.removed:
+        key = event_field(row, "id")
+        if added.pop(key, None) is None:
+            removed[key] = row
+    for row in second.added:
+        key = event_field(row, "id")
+        if removed.pop(key, None) is None:
+            added[key] = row
+    return ListDelta(list(removed.values()), list(added.values()))
+
+
+def _merge_updates(previous: Event, latest: Event) -> Event:
+    """Retain differences since this subscriber last consumed the row."""
+    merged = dict(previous.changed_fields or {})
+    relationships = getattr(type(latest.data), "__sqlmodel_relationships__", {})
+    for name, change in (latest.changed_fields or {}).items():
+        if name not in merged:
+            merged[name] = change
+            continue
+        first = merged[name]
+        relationship = name in relationships
+        if (
+            relationship
+            or isinstance(first, ListDelta)
+            or isinstance(change, ListDelta)
+        ):
+            merged[name] = _merge_list_deltas(
+                _list_delta(first, relationship), _list_delta(change, relationship)
+            )
+        else:
+            merged[name] = (first[0], change[1])
+    # The detector advances for every update, even while this subscriber's
+    # earlier update is queued. Later diffs cannot recover an unknown baseline.
+    return replace(
+        latest,
+        changed_fields=merged,
+        changes_unknown=previous.changes_unknown or latest.changes_unknown,
+    )
 
 
 class Subscriber:
@@ -131,10 +192,7 @@ class Subscriber:
             async with self.lock:
                 previous = self.latest_by_key.get(event.id)
                 if previous is not None:
-                    if previous.changes_unknown and not event.changes_unknown:
-                        # Other subscribers may have already consumed the earlier update.
-                        event = replace(event, changes_unknown=True)
-                    self.latest_by_key[event.id] = event
+                    self.latest_by_key[event.id] = _merge_updates(previous, event)
                     self._bump(EventCountKind.COALESCED, event.type)
                     return
                 self.latest_by_key[event.id] = event
@@ -384,13 +442,7 @@ class EventBus:
         from gpustack.server.db import async_session
 
         # Check if this is a cross-instance event (only has ID)
-        is_id_only = (
-            event.data is not None
-            and isinstance(event.data, dict)
-            and set(event.data.keys()) == {"id"}
-        )
-
-        if not is_id_only:
+        if not is_id_only(event.data):
             # Local event or cache event, route directly
             logger.trace(
                 f"Routing non-ID-only event for topic {topic}: data type={type(event.data).__name__}, keys={list(event.data.keys()) if isinstance(event.data, dict) else 'N/A'}, id={event.id}"
