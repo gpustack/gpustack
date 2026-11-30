@@ -32,6 +32,7 @@ from gpustack.worker.cache_provider_manager import CacheProviderManager
 from gpustack.worker.cache_service_manager import (
     HEALTH_PROBE_TIMEOUT_SECONDS,
     MAX_CONSECUTIVE_RESTARTS,
+    MIN_MP_PING_ATTEMPT_TIMEOUT_SECONDS,
     PROBE_FAILURES_BEFORE_RESTART,
     CacheServiceManager,
     _mp_ping_requests,
@@ -2659,10 +2660,15 @@ def test_an_unversioned_image_is_probed_on_each_release_line(monkeypatch):
     ):
         assert manager._probe_ready(instance, "lmcache", "custom") is True
 
-    per_request_timeout = HEALTH_PROBE_TIMEOUT_SECONDS / 3
     assert [probe_call.args for probe_call in probe.call_args_list] == [
-        ("127.0.0.1", 40001, 22, [None], per_request_timeout),
-        ("127.0.0.1", 40001, 19, [None], per_request_timeout),
+        ("127.0.0.1", 40001, 22, [None], HEALTH_PROBE_TIMEOUT_SECONDS),
+        (
+            "127.0.0.1",
+            40001,
+            19,
+            [None],
+            MIN_MP_PING_ATTEMPT_TIMEOUT_SECONDS,
+        ),
     ]
 
 

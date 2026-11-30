@@ -90,6 +90,11 @@ PROBE_FAILURES_BEFORE_RESTART = 3
 Three checks span roughly the intervals a busy-but-alive server can miss one
 short timeout; a wedged engine misses all of them."""
 
+MIN_MP_PING_ATTEMPT_TIMEOUT_SECONDS = 1.0
+"""Floor for a fallback request id. A live server answers in milliseconds, so
+a fraction of the probe budget is no usable deadline for a busy one; the id
+that is likeliest for the line keeps the full budget."""
+
 ASCEND_DEFAULT_VARIANT = "910b"
 """The generation an Ascend node is served when its SoC matches no known
 variant, which is the inference path's own default (see ``_resolve_image``
@@ -1491,10 +1496,17 @@ class CacheServiceManager:
 
         if health_check.scheme == "zmq":
             requests = _mp_ping_requests(provider_version)
-            # An unversioned image may speak any of the frozen ids; split the
-            # budget so a wedged server still costs one probe timeout.
-            timeout = HEALTH_PROBE_TIMEOUT_SECONDS / len(requests)
-            for operation_id, payloads in requests:
+            # An unversioned image may speak any of the frozen ids; the
+            # likeliest one (newest line) gets the full budget so a busy but
+            # healthy server is not rushed, and the fallbacks share a floor.
+            fallback_timeout = max(
+                HEALTH_PROBE_TIMEOUT_SECONDS / len(requests),
+                MIN_MP_PING_ATTEMPT_TIMEOUT_SECONDS,
+            )
+            for index, (operation_id, payloads) in enumerate(requests):
+                timeout = (
+                    HEALTH_PROBE_TIMEOUT_SECONDS if index == 0 else fallback_timeout
+                )
                 if _probe_mp_ping(host, port, operation_id, payloads, timeout):
                     return True
             return False
