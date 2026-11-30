@@ -290,6 +290,84 @@ async def test_a_successful_reconcile_clears_the_backoff():
     assert controller._queue.failures((1,)) == 0
 
 
+@pytest.mark.asyncio
+async def test_id_only_delete_preserves_model_reconciliation(monkeypatch):
+    from gpustack.mixins import active_record
+    from gpustack.server import controllers, db
+    from gpustack.server.coordinator.cache import ChangeDetector
+
+    controller = _controller()
+    bus = EventBus()
+    detector = ChangeDetector("model")
+    subscribed = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    forgotten = loop.create_future()
+    created = loop.create_future()
+    model = Model(
+        id=2,
+        name="m",
+        replicas=1,
+        source=SourceEnum.HUGGING_FACE,
+        huggingface_repo_id="org/repo",
+        owner_principal_id=1,
+        cluster_id=1,
+    )
+
+    @asynccontextmanager
+    async def session():
+        yield MagicMock()
+
+    async def initial_models(**kwargs):
+        subscribed.set()
+        return []
+
+    def find_model(session, model_id, **kwargs):
+        return model if model_id == model.id else None
+
+    monkeypatch.setattr(active_record, "event_bus", bus)
+    monkeypatch.setattr("gpustack.server.bus.get_change_detector", lambda _: detector)
+    monkeypatch.setattr(db, "async_session", session)
+    monkeypatch.setattr(controllers, "async_session", session)
+    monkeypatch.setattr(Model, "cached_all", initial_models)
+    monkeypatch.setattr(Model, "one_by_id", AsyncMock(side_effect=find_model))
+    monkeypatch.setattr(ModelInstance, "all_by_field", AsyncMock(return_value=[]))
+    monkeypatch.setattr(controllers.pd_membership, "forget", forgotten.set_result)
+    monkeypatch.setattr(controllers, "sync_model_status", AsyncMock())
+    monkeypatch.setattr(controller, "_sync_model_gateway", AsyncMock())
+    monkeypatch.setattr(
+        ModelInstanceService, "create", AsyncMock(side_effect=created.set_result)
+    )
+
+    task = asyncio.create_task(controller.start())
+
+    async def observe(result):
+        done, _ = await asyncio.wait(
+            (task, result), timeout=2, return_when=asyncio.FIRST_COMPLETED
+        )
+        if task in done:
+            await task
+        assert result in done
+        return result.result()
+
+    try:
+        await asyncio.wait_for(subscribed.wait(), timeout=2)
+        deleted_id = 1
+        await bus._process_coordinator_event(
+            Event(type=EventType.DELETED, data={"id": deleted_id}), "model"
+        )
+        assert await observe(forgotten) == deleted_id
+
+        await bus._process_coordinator_event(
+            Event(type=EventType.CREATED, data={"id": model.id}), "model"
+        )
+        instance = await observe(created)
+        assert instance.model_id == model.id
+        assert instance.state == ModelInstanceStateEnum.PENDING
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
 # --- the one pass this controller books for itself ------------------------- #
 
 
