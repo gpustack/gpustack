@@ -71,6 +71,12 @@ async def test_alias_entry_is_written_for_generic_proxy_or_video_routes(
             "gpustack.server.controllers.effective_route_name",
             return_value="org/r",
         ),
+        # The decision image refresh is this reconcile's other derived-meta
+        # writer; not what the alias decision under test depends on.
+        patch(
+            "gpustack.server.controllers.refresh_decision_image_input",
+            AsyncMock(),
+        ),
         patch(
             "gpustack.server.controllers.dispatch_route_reconcile", AsyncMock()
         ) as dispatch,
