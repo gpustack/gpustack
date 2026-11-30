@@ -309,10 +309,13 @@ async def test_worker_label_watch_requires_exact_pair(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_label_watch_only_forwards_known_id_only_deletions(monkeypatch):
+@pytest.mark.parametrize("gone", [{"id": 1}, _worker(1, {"region": "elsewhere"})])
+async def test_label_watch_removes_seen_worker_by_id(monkeypatch, gone):
     async def subscribe(**kwargs):
         yield Event(type=EventType.CREATED, data=_worker(1, {"region": "beijing"}))
-        yield Event(type=EventType.DELETED, data={"id": 1})
+        yield Event(
+            type=EventType.DELETED, data=gone, changed_fields={"labels": ({}, {})}
+        )
         yield Event(type=EventType.DELETED, data={"id": 2})
 
     monkeypatch.setattr(Worker, "subscribe", subscribe)
@@ -324,6 +327,8 @@ async def test_label_watch_only_forwards_known_id_only_deletions(monkeypatch):
         label=["region=beijing"],
     )
     payloads = [json.loads(frame) async for frame in response.body_iterator]
+    assert payloads[1]["data"] == {"id": 1}
+    assert payloads[1]["changed_fields"] == {}
     assert [(p["type"], p["data"]["id"]) for p in payloads] == [
         (EventType.CREATED.value, 1),
         (EventType.DELETED.value, 1),

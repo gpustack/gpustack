@@ -855,9 +855,10 @@ async def test_periodic_resync_corrects_offline_cache_without_worker_events(
     controller = CacheServiceController(MagicMock())
     refresh = AsyncMock()
     monkeypatch.setattr(controller, "_refresh_attached_snapshots", refresh)
-    with patch(
-        "gpustack.server.controllers.asyncio.sleep",
-        AsyncMock(side_effect=[None, None, asyncio.CancelledError]),
+    with patch.object(
+        controller._resync_requested,
+        "wait",
+        AsyncMock(side_effect=[asyncio.TimeoutError, True, asyncio.CancelledError]),
     ):
         with pytest.raises(asyncio.CancelledError):
             await controller._resync_loop()
@@ -879,6 +880,29 @@ async def test_periodic_resync_corrects_offline_cache_without_worker_events(
     assert service.healthy is False
     service.update.assert_awaited_once()
     assert refresh.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_resync_coalesces_requests_but_keeps_a_request_during_scan(monkeypatch):
+    controller = CacheServiceController(MagicMock())
+    calls = 0
+
+    async def scan(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            assert not controller._resync_requested.is_set()
+            controller._resync_requested.set()
+            return []
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(cache_service_controller, "async_session", _FakeSessionCtx)
+    monkeypatch.setattr(cache_service_controller.CacheService, "all_by_fields", scan)
+    controller._resync_requested.set()
+    controller._resync_requested.set()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(controller._resync_loop(), timeout=1)
+    assert calls == 2
 
 
 def _patch_aggregate_instances(monkeypatch, instances):
@@ -1240,13 +1264,13 @@ async def _run_instance_events(monkeypatch, service, *events):
     ):
         await controller._watch_instances()
 
-    return reconcile, aggregate
+    return controller, reconcile, aggregate
 
 
 @pytest.mark.asyncio
 async def test_instance_update_after_id_only_delete_syncs_aggregate(monkeypatch):
     service = _service()
-    reconcile, aggregate = await _run_instance_events(
+    controller, reconcile, aggregate = await _run_instance_events(
         monkeypatch,
         service,
         Event(type=EventType.DELETED, data={"id": 42}),
@@ -1256,6 +1280,26 @@ async def test_instance_update_after_id_only_delete_syncs_aggregate(monkeypatch)
     aggregate.assert_awaited_once()
     assert aggregate.await_args.args[1] is service
     reconcile.assert_not_called()
+    assert controller._resync_requested.is_set()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("unknown", [False, True])
+async def test_instance_update_with_empty_diff(monkeypatch, unknown):
+    event = Event(type=EventType.UPDATED, data=_instance())
+    event.changes_unknown = unknown
+    provider = SimpleNamespace(components={"store": object()})
+    monkeypatch.setattr(
+        cache_service_controller, "get_cache_provider", _fake_lookup(provider)
+    )
+    reconcile = AsyncMock()
+    refresh = AsyncMock()
+    monkeypatch.setattr(CacheServiceController, "_reconcile_service_by_id", reconcile)
+    monkeypatch.setattr(CacheServiceController, "_refresh_attached_snapshots", refresh)
+    service = _service()
+    await _run_instance_events(monkeypatch, service, event)
+    assert reconcile.await_count == int(unknown)
+    assert refresh.await_count == int(unknown)
 
 
 @pytest.mark.asyncio
@@ -1264,10 +1308,11 @@ async def test_instance_delete_event_reconciles_parent_service(monkeypatch):
     deleted instance whose worker is still in the desired set is
     replaced with a fresh PENDING row right away."""
     service = _service()
-    reconcile, aggregate = await _run_instance_events(
+    controller, reconcile, aggregate = await _run_instance_events(
         monkeypatch, service, Event(type=EventType.DELETED, data=_instance())
     )
 
+    assert not controller._resync_requested.is_set()
     reconcile.assert_awaited_once()
     assert reconcile.await_args.args[1] is service
     aggregate.assert_not_called()

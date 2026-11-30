@@ -1100,6 +1100,7 @@ class ActiveRecordMixin(ImmutableFieldsMixin):
                 allocated computed from current ModelInstance bindings so
                 the watch stream matches the REST response.
         """
+        delivered_ids = set()
         events = cls.subscribe(source="streaming", options=options)
         try:
             async for event in events:
@@ -1107,25 +1108,11 @@ class ActiveRecordMixin(ImmutableFieldsMixin):
                     yield "\n\n"
                     continue
 
-                if not cls._match_fields(event, fields):
-                    continue
-
-                if not cls._match_fuzzy_fields(event, fuzzy_fields):
-                    continue
-
-                if filter_func:
-                    matched = filter_func(event.data)
-                    if isawaitable(matched):
-                        matched = await matched
-                    if not matched:
-                        continue
-
-                public_event = Event(
-                    type=event.type,
-                    data=cls._convert_to_public_class(event.data),
-                    changed_fields=event.changed_fields,
-                    id=event.id,
+                public_event = await cls._event_for_stream(
+                    event, fields, fuzzy_fields, filter_func, delivered_ids
                 )
+                if public_event is None:
+                    continue
                 if event_transform is not None:
                     try:
                         await event_transform(public_event)
@@ -1136,6 +1123,10 @@ class ActiveRecordMixin(ImmutableFieldsMixin):
                         )
                 formatted = cls._format_event(public_event)
                 if formatted is not None:
+                    if public_event.type == EventType.DELETED:
+                        delivered_ids.discard(public_event.id)
+                    elif public_event.id is not None:
+                        delivered_ids.add(public_event.id)
                     yield formatted
         except asyncio.CancelledError:
             # Re-raise to ensure proper structured concurrency cancellation state
@@ -1144,6 +1135,34 @@ class ActiveRecordMixin(ImmutableFieldsMixin):
             logger.error(f"Error in streaming {cls.__name__}: {e}")
         finally:
             await events.aclose()
+
+    @classmethod
+    async def _event_for_stream(
+        cls, event, fields, fuzzy_fields, filter_func, delivered_ids
+    ):
+        known_delete = event.type == EventType.DELETED and event.id in delivered_ids
+        if known_delete and isinstance(event.data, dict) and set(event.data) == {"id"}:
+            # Row predicates may require attributes absent from the tombstone.
+            return Event(type=EventType.DELETED, data={"id": event.id})
+        matched = cls._match_fields(event, fields) and cls._match_fuzzy_fields(
+            event, fuzzy_fields
+        )
+        if matched and filter_func:
+            matched = filter_func(event.data)
+            if isawaitable(matched):
+                matched = await matched
+        if matched:
+            return Event(
+                type=event.type,
+                data=cls._convert_to_public_class(event.data),
+                changed_fields=event.changed_fields,
+                id=event.id,
+            )
+        if known_delete:
+            # This stream already disclosed the ID. The final row and its
+            # changed fields may now be outside the subscriber's scope.
+            return Event(type=EventType.DELETED, data={"id": event.id})
+        return None
 
     @classmethod
     def _match_fields(cls, event: Any, fields: Optional[dict]) -> bool:
