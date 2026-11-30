@@ -224,14 +224,14 @@ def _worker_label_watch(label_filter_groups, fields, fuzzy_fields):
 
     async def transform(event):
         worker_id = event.id
-        if event.type == EventType.DELETED:
-            matched_ids.discard(worker_id)
-            return
         if not matches(event.data):
             matched_ids.discard(worker_id)
             event.type = EventType.DELETED
             event.data = {"id": worker_id}
             event.changed_fields = {}
+            return
+        if event.type == EventType.DELETED:
+            matched_ids.discard(worker_id)
             return
         if worker_id not in matched_ids:
             event.type = EventType.CREATED

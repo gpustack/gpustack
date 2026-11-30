@@ -76,6 +76,8 @@ class Event:
     id: Optional[Any] = None
 
     def __post_init__(self):
+        # Receiver-local metadata, excluded from the dataclass wire format.
+        self.changes_unknown = False
         if isinstance(self.type, int):
             self.type = EventType(self.type)
 
