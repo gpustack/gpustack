@@ -1,0 +1,772 @@
+"""Per-request usage audit: the detail list, its filter options and its export.
+
+Sibling of ``routes.usage``: the breakdown aggregates ``model_usages`` into
+buckets, this reads ``model_usage_details`` — one row per request — so an
+operator can reconcile the metered totals against individual calls and a
+billing audit can see who called what with which key.
+
+Three things this module has to get right, in order of consequence:
+
+* **Tenant visibility is the CONSUMER side.** A detail row carries two tenant
+  ids: ``owner_principal_id`` (whose model was called) and
+  ``consumer_principal_id`` (whose API key paid). The audit question is
+  "what did this Org spend", so the scope follows the consumer — the same
+  predicate the breakdown uses (``_self_scope_consumer_condition``), NOT the
+  generic ``tenant_list_conditions``, which filters on the owner and would
+  hand one Org the per-request trail of every other Org that shares its
+  models. The list, the meta and the export all go through one builder so
+  the export cannot see a row the list would refuse.
+
+* **Rows live in two tables.** Rows past ``USAGE_DETAILS_RETENTION_MONTHS``
+  are moved to ``model_usage_details_archive``; the move is a transaction, so
+  an id is in exactly one table at a time and the UNION below never
+  duplicates. A range that starts before the cutoff reads both — a sweep
+  that has not run yet (or a server that just started) leaves due rows in
+  the hot table, so "old enough to be archived" cannot be read as "is
+  archived". A range inside the window reads the hot table alone.
+
+* **A detail row names an API key, and the trail is a management view.** It
+  is open only to callers who may see a whole Org's usage — a platform
+  admin, or the owner of an Org — and refused to everyone else: an ordinary
+  user does not get a personal view of it here (the Usage page's Tokens tab
+  is where their own consumption is shown), and worker / cluster service
+  accounts have no business reading which key made a call. The refusal is
+  one check at the door, so the list, the meta and the export cannot drift
+  apart on who gets in.
+"""
+
+import logging
+from dataclasses import dataclass
+from functools import partial
+from math import ceil
+from typing import Annotated, Any, AsyncIterator, Dict, List, Optional, Sequence
+
+from fastapi import APIRouter, Query
+from sqlalchemy import Select, String, case, cast, func, literal, select, type_coerce
+
+from gpustack import envs
+from gpustack.api.auth import is_server_token_principal
+from gpustack.api.exceptions import ForbiddenException
+from gpustack.api.tenant import TenantContext, bypass_tenant_filter
+from gpustack.schemas.api_keys import ApiKey
+from gpustack.schemas.common import Pagination, UTCDateTime
+from gpustack.schemas.model_usage import OperationEnum
+from gpustack.schemas.model_routes import ModelRoute
+from gpustack.schemas.model_usage_details import (
+    USAGE_STATUS_OK,
+    ModelUsageDetails,
+    ModelUsageDetailsArchive,
+)
+from gpustack.schemas.principals import Principal, PrincipalType
+from gpustack.schemas.usage import (
+    USAGE_EXPORT_SPLIT_AUTO,
+    USAGE_SCOPE_ALL,
+    USAGE_SCOPE_SELF,
+    UsageExportSheetEstimate,
+)
+from gpustack.schemas.usage_details import (
+    UsageDetailsEntity,
+    UsageDetailsExportRequest,
+    UsageDetailsFilters,
+    UsageDetailsItem,
+    UsageDetailsListParams,
+    UsageDetailsMetaResponse,
+    UsageDetailsResponse,
+    UsageDetailsScopeParams,
+    UsageDetailsSummary,
+)
+from gpustack.schemas.users import User
+from gpustack.server.db import async_session
+from gpustack.server.deps import CurrentUserDep, SessionDep, TenantContextDep
+from gpustack.server.usage_details_archiver import archive_cutoff
+from gpustack.routes.usage import (
+    _can_use_all_scope,
+    _existing_entity_ids,
+    _get_first_row,
+    _get_rows,
+    _organization_info_by_id,
+    _resolve_effective_scope,
+    _self_scope_consumer_condition,
+)
+from gpustack.utils.export_delivery import (
+    ExportSheetPlan,
+    export_response,
+    split_export_response,
+    trailer_context,
+)
+from gpustack.utils.export_limits import (
+    build_export_estimate,
+    effective_export_format,
+    export_columns_payload,
+    export_split_plan,
+    export_too_large,
+)
+from gpustack.utils.tabular_export import ExportStageTimer
+from gpustack.utils.usage_details_export import (
+    DETAILS_EXPORT_SHEET_KEY,
+    build_details_export_columns,
+    details_export_column_keys,
+    details_export_row,
+)
+
+logger = logging.getLogger(__name__)
+
+router = APIRouter()
+
+# Names the download (``usage_details_by_details_<dates>.xlsx``) after the
+# feature it came from, the way ``usage`` names the breakdown's.
+EXPORT_FILE_PREFIX = "usage_details"
+
+# The columns every detail read projects, in no particular order — the row
+# builder looks them up by name. Both tables carry exactly these (the
+# archiver asserts the two layouts are identical at startup).
+_ROW_COLUMNS = (
+    "id",
+    "date",
+    "created_at",
+    "started_at",
+    "completed_at",
+    "status_code",
+    "completed",
+    "request_id",
+    "upstream_response_id",
+    "operation",
+    "ttft_ms",
+    "user_id",
+    "user_name",
+    "model_id",
+    "model_name",
+    "model_route_id",
+    "model_route_name",
+    "consumer_principal_id",
+    "provider_name",
+    "provider_type",
+    "cluster_id",
+    "cluster_name",
+    "api_key_id",
+    "api_key_name",
+    "access_key",
+    "api_key_is_custom",
+    "prompt_token_count",
+    "completion_token_count",
+    "prompt_cached_token_count",
+)
+
+
+@dataclass
+class DetailsQuery:
+    """The statements behind one detail request.
+
+    Built once by :func:`_build_details_query` and shared by the JSON list,
+    the meta options and the streaming export — scope resolution and the
+    permission gate must not be re-implemented per route, or the export's
+    visibility will drift from the list's.
+
+    ``items_statement`` is ordered but NOT paginated; slicing is the caller's
+    job (the export path deliberately never slices).
+    """
+
+    rows: Any
+    summary_statement: Select
+    items_statement: Select
+    effective_scope: str
+    includes_archive: bool
+
+
+def _assert_details_readable(user: User, ctx: TenantContext) -> None:
+    """Refuse the callers the audit list is not for.
+
+    An ordinary user, who cannot see a whole Org's usage, is refused
+    outright: a detail row names the API key behind each call, and the
+    per-request trail is a management view. Worker and cluster principals
+    are refused for the same reason — they authenticate as ``kind=SYSTEM``
+    and reach every ``v1_base_router`` route. The in-memory platform server
+    token keeps access: it is the platform-level secret and already bypasses
+    tenant filters elsewhere.
+    """
+    user_ = ctx.user
+    if (
+        user_ is not None
+        and getattr(user_, "kind", None) == PrincipalType.SYSTEM
+        and not is_server_token_principal(user_)
+    ):
+        raise ForbiddenException(
+            message="System principals cannot access usage details"
+        )
+    if not bypass_tenant_filter(ctx) and not _can_use_all_scope(user, ctx):
+        raise ForbiddenException(message="No permission to access usage details")
+
+
+def _resolve_details_scope(
+    user: User, ctx: TenantContext, params: UsageDetailsScopeParams
+) -> str:
+    """The scope the caller actually gets.
+
+    Platform-wide contexts (admin without a pinned Org, the server token)
+    always get ``all``. Everyone else has already passed the door check, so
+    ``all`` is theirs; ``self`` narrows a manager to their own rows, the
+    way it does on the breakdown.
+    """
+    if bypass_tenant_filter(ctx):
+        return USAGE_SCOPE_ALL
+    return _resolve_effective_scope(user, ctx, params.scope)
+
+
+def _scope_conditions(
+    params: UsageDetailsFilters,
+    user: User,
+    ctx: TenantContext,
+    effective_scope: str,
+    model: Any,
+) -> List[Any]:
+    """Consumer-side visibility clauses — see the module docstring."""
+    conditions: List[Any] = []
+    if effective_scope == USAGE_SCOPE_SELF:
+        conditions.append(model.user_id == user.id)
+        if ctx.current_principal_id is not None:
+            conditions.append(
+                _self_scope_consumer_condition(
+                    user.id, ctx.current_principal_id, model=model
+                )
+            )
+    elif ctx.current_principal_id is not None:
+        conditions.append(model.consumer_principal_id == ctx.current_principal_id)
+    return conditions
+
+
+def _filter_conditions(params: UsageDetailsFilters, model: Any) -> List[Any]:
+    """The caller's filters, as plain equality on the row's own columns.
+
+    Only intersects with the scope: a filter naming an entity outside the
+    caller's scope simply matches nothing, so it cannot widen visibility.
+    """
+    conditions: List[Any] = [
+        model.date >= params.start_date,
+        model.date <= params.end_date,
+    ]
+    for column_name, value in (
+        ("model_route_id", params.route_id),
+        ("api_key_id", params.api_key_id),
+        ("user_id", params.user_id),
+        ("request_id", params.request_id),
+        ("operation", params.operation),
+        ("status_code", params.status_code),
+    ):
+        if value is not None:
+            conditions.append(getattr(model, column_name) == value)
+    return conditions
+
+
+def _row_select(model: Any, archived: bool, conditions: Sequence[Any]) -> Select:
+    """Project one table's rows, tagged with which table they came from.
+
+    ``operation`` is projected as text on both sides. The models declare the
+    same enum for the two tables, but the databases do not hold it that way:
+    the hot table's column was created as a string by an earlier revision
+    and the archive's as the native enum, and a ``UNION`` requires every
+    column to have one type — PostgreSQL refuses the pair outright. Both
+    store the enum member's name, which :func:`_operation_from_label` turns
+    back into the member.
+    """
+    columns = [
+        (
+            cast(getattr(model, name), String).label(name)
+            if name == "operation"
+            else getattr(model, name)
+        )
+        for name in _ROW_COLUMNS
+    ]
+    return select(*columns, literal(archived).label("archived")).where(*conditions)
+
+
+def _operation_from_label(label: Any) -> Optional[OperationEnum]:
+    """The operation a projected row carries, whichever form it arrived in.
+
+    A row read through the cast is the member's name as text; one read
+    without it is the member itself. A label that matches neither — a
+    classification retired from the enum — stays ``None`` rather than
+    failing the whole page.
+    """
+    if label is None or isinstance(label, OperationEnum):
+        return label
+    try:
+        return OperationEnum(label)
+    except ValueError:
+        return OperationEnum.__members__.get(str(label))
+
+
+def _request_time(rows: Any):
+    """When the request finished, falling back to when the row was written.
+
+    Coerced to ``UTCDateTime`` so the result comes back as a datetime on
+    every dialect — ``coalesce`` alone leaves the type to the driver.
+    """
+    return type_coerce(
+        func.coalesce(rows.c.completed_at, rows.c.created_at), UTCDateTime()
+    )
+
+
+def _build_details_query(
+    user: User,
+    ctx: TenantContext,
+    params: UsageDetailsScopeParams,
+    *,
+    with_filters: bool = True,
+) -> DetailsQuery:
+    """Resolve scope, check permission and build the detail statements.
+
+    ``with_filters=False`` yields the scope-and-date-range-only statements
+    the filter options are derived from, so an option never names an entity
+    whose rows the caller cannot see.
+    """
+    _assert_details_readable(user, ctx)
+    effective_scope = _resolve_details_scope(user, ctx, params)
+    if (
+        effective_scope == USAGE_SCOPE_SELF
+        and getattr(params, "user_id", None) is not None
+        and params.user_id != user.id
+    ):
+        raise ForbiddenException(message="No permission to filter by user")
+
+    def conditions(model: Any) -> List[Any]:
+        clauses = _scope_conditions(params, user, ctx, effective_scope, model)
+        date_range = [model.date >= params.start_date, model.date <= params.end_date]
+        if with_filters:
+            return clauses + _filter_conditions(params, model)
+        return clauses + date_range
+
+    hot = _row_select(ModelUsageDetails, False, conditions(ModelUsageDetails))
+    # Rows dated before the cutoff may sit in either table until the sweep
+    # moves them; rows dated after it can only be in the hot one.
+    includes_archive = params.start_date < archive_cutoff().date()
+    if includes_archive:
+        base = hot.union_all(
+            _row_select(
+                ModelUsageDetailsArchive, True, conditions(ModelUsageDetailsArchive)
+            )
+        )
+    else:
+        base = hot
+    rows = base.subquery("usage_details_rows")
+
+    summary_statement = select(
+        func.count(rows.c.id).label("requests"),
+        func.coalesce(
+            func.sum(case((rows.c.status_code != USAGE_STATUS_OK, 1), else_=0)), 0
+        ).label("failed_requests"),
+        func.coalesce(func.sum(rows.c.prompt_token_count), 0).label("input_tokens"),
+        func.coalesce(func.sum(rows.c.prompt_cached_token_count), 0).label(
+            "input_cached_tokens"
+        ),
+        func.coalesce(func.sum(rows.c.completion_token_count), 0).label(
+            "output_tokens"
+        ),
+        func.coalesce(
+            func.sum(rows.c.prompt_token_count + rows.c.completion_token_count), 0
+        ).label("total_tokens"),
+    ).select_from(rows)
+
+    # The request time is projected alongside the row's own columns so the
+    # builder reads one value instead of re-deriving it per row.
+    items_statement = select(rows, _request_time(rows).label("request_time")).order_by(
+        _request_time(rows).desc(), rows.c.id.desc()
+    )
+    return DetailsQuery(
+        rows=rows,
+        summary_statement=summary_statement,
+        items_statement=items_statement,
+        effective_scope=effective_scope,
+        includes_archive=includes_archive,
+    )
+
+
+def _summary_from_row(row: Any) -> UsageDetailsSummary:
+    if row is None:
+        return UsageDetailsSummary()
+    return UsageDetailsSummary(
+        requests=int(getattr(row, "requests", 0) or 0),
+        failed_requests=int(getattr(row, "failed_requests", 0) or 0),
+        input_tokens=int(getattr(row, "input_tokens", 0) or 0),
+        input_cached_tokens=int(getattr(row, "input_cached_tokens", 0) or 0),
+        output_tokens=int(getattr(row, "output_tokens", 0) or 0),
+        total_tokens=int(getattr(row, "total_tokens", 0) or 0),
+    )
+
+
+def _build_item(row: Any, org_info_by_id: Dict[int, tuple]) -> UsageDetailsItem:
+    """One projected row → one response item.
+
+    Names come from the row's own snapshots (they survive the entity's
+    deletion); only the consumer tenant has no snapshot on a detail row, so
+    its name is the live principal's and ``deleted`` means that principal no
+    longer resolves.
+    """
+    started_at = row.started_at
+    completed_at = row.completed_at
+    duration_ms = (
+        int((completed_at - started_at).total_seconds() * 1000)
+        if started_at is not None and completed_at is not None
+        else None
+    )
+    prompt_tokens = int(row.prompt_token_count or 0)
+    completion_tokens = int(row.completion_token_count or 0)
+
+    def entity(entity_id: Any, **fields: Any) -> Optional[UsageDetailsEntity]:
+        if entity_id is None:
+            return None
+        return UsageDetailsEntity(id=entity_id, **fields)
+
+    live_org = org_info_by_id.get(row.consumer_principal_id)
+    return UsageDetailsItem(
+        id=row.id,
+        time=row.request_time,
+        started_at=started_at,
+        completed_at=completed_at,
+        duration_ms=duration_ms,
+        status_code=row.status_code,
+        completed=bool(row.completed),
+        request_id=row.request_id,
+        upstream_response_id=row.upstream_response_id,
+        operation=_operation_from_label(row.operation),
+        model_id=row.model_id,
+        model_name=row.model_name,
+        route=entity(row.model_route_id, name=row.model_route_name),
+        api_key=entity(
+            row.api_key_id,
+            name=row.api_key_name,
+            user_id=row.user_id,
+            user_name=row.user_name,
+            access_key=row.access_key,
+        ),
+        user=entity(row.user_id, name=row.user_name),
+        organization=entity(
+            row.consumer_principal_id,
+            name=live_org[0] if live_org else None,
+            deleted=live_org is None,
+        ),
+        provider_name=row.provider_name,
+        provider_type=row.provider_type,
+        cluster_name=row.cluster_name,
+        input_tokens=prompt_tokens,
+        input_cached_tokens=int(row.prompt_cached_token_count or 0),
+        output_tokens=completion_tokens,
+        total_tokens=prompt_tokens + completion_tokens,
+        ttft_ms=row.ttft_ms,
+        archived=bool(row.archived),
+    )
+
+
+async def _org_info_for(session, rows) -> Dict[int, tuple]:
+    ids = [r.consumer_principal_id for r in rows if r.consumer_principal_id is not None]
+    if not ids:
+        return {}
+    return await _organization_info_by_id(session, ids)
+
+
+# Item attribute → the live model whose row proves the entity still exists.
+# Every id on a detail row is FK-less, so a deleted entity keeps its id and
+# the read path resolves existence to tag it — the breakdown's convention.
+_ITEM_ENTITY_MODELS = (
+    ("route", ModelRoute),
+    ("api_key", ApiKey),
+    ("user", Principal),
+)
+
+
+class _EntityExistence:
+    """Which referenced entities still exist, remembered for one read.
+
+    A page repeats the same few routes and keys on every row, and an export
+    repeats them on every batch, so each id is looked up once. Absence is
+    cached too: a deleted entity is exactly the id that would otherwise be
+    re-queried on every batch.
+    """
+
+    def __init__(self) -> None:
+        self._existing: Dict[str, set] = {
+            attr: set() for attr, _ in _ITEM_ENTITY_MODELS
+        }
+        self._checked: Dict[str, set] = {attr: set() for attr, _ in _ITEM_ENTITY_MODELS}
+
+    async def resolve(self, session, items: List[UsageDetailsItem]) -> None:
+        for attr, model in _ITEM_ENTITY_MODELS:
+            ids = {
+                getattr(item, attr).id
+                for item in items
+                if getattr(item, attr) is not None
+            }
+            missing = ids - self._checked[attr]
+            if missing:
+                self._existing[attr] |= await _existing_entity_ids(
+                    session, model, list(missing)
+                )
+                self._checked[attr] |= missing
+            for item in items:
+                entity = getattr(item, attr)
+                if entity is not None:
+                    entity.deleted = entity.id not in self._existing[attr]
+
+
+def _mark_deleted(options: List[UsageDetailsEntity], existing: set) -> None:
+    for option in options:
+        option.deleted = option.id not in existing
+
+
+@router.get("/details", response_model=UsageDetailsResponse)
+async def get_usage_details(
+    params: Annotated[UsageDetailsListParams, Query()],
+    session: SessionDep,
+    user: CurrentUserDep,
+    ctx: TenantContextDep,
+):
+    """One page of per-request rows over the filtered set."""
+    query = _build_details_query(user, ctx, params)
+    summary = _summary_from_row(await _get_first_row(session, query.summary_statement))
+
+    items_statement = query.items_statement.offset(
+        (params.page - 1) * params.perPage
+    ).limit(params.perPage)
+    rows = await _get_rows(session, items_statement)
+    org_info_by_id = await _org_info_for(session, rows)
+    items = [_build_item(row, org_info_by_id) for row in rows]
+    await _EntityExistence().resolve(session, items)
+
+    total = summary.requests
+    return UsageDetailsResponse(
+        pagination=Pagination(
+            page=params.page,
+            perPage=params.perPage,
+            total=total,
+            totalPage=ceil(total / params.perPage) if total else 0,
+        ),
+        summary=summary,
+        items=items,
+    )
+
+
+@router.get("/details/meta", response_model=UsageDetailsMetaResponse)
+async def get_usage_details_meta(
+    params: Annotated[UsageDetailsScopeParams, Query()],
+    session: SessionDep,
+    user: CurrentUserDep,
+    ctx: TenantContextDep,
+):
+    """Routes, API keys and users that appear in the caller's visible rows.
+
+    Takes only the date range and scope: these options are what the entity
+    filters are chosen from, so accepting the filters here would hide every
+    option but the selected one.
+    """
+    query = _build_details_query(user, ctx, params, with_filters=False)
+    rows = query.rows
+
+    route_rows = await _get_rows(
+        session,
+        select(rows.c.model_route_id, rows.c.model_route_name)
+        .where(rows.c.model_route_id.is_not(None))
+        .distinct()
+        .order_by(rows.c.model_route_name),
+    )
+    routes = [
+        UsageDetailsEntity(id=r.model_route_id, name=r.model_route_name)
+        for r in route_rows
+    ]
+    _mark_deleted(
+        routes, await _existing_entity_ids(session, ModelRoute, [r.id for r in routes])
+    )
+
+    key_rows = await _get_rows(
+        session,
+        select(
+            rows.c.api_key_id,
+            rows.c.api_key_name,
+            rows.c.user_id,
+            rows.c.user_name,
+        )
+        .where(rows.c.api_key_id.is_not(None))
+        .distinct()
+        .order_by(rows.c.api_key_name, rows.c.user_name),
+    )
+    # A renamed key leaves several name snapshots behind; keep the first.
+    api_keys: List[UsageDetailsEntity] = []
+    seen_keys = set()
+    for r in key_rows:
+        if r.api_key_id in seen_keys:
+            continue
+        seen_keys.add(r.api_key_id)
+        api_keys.append(
+            UsageDetailsEntity(
+                id=r.api_key_id,
+                name=r.api_key_name,
+                user_id=r.user_id,
+                user_name=r.user_name,
+            )
+        )
+    _mark_deleted(
+        api_keys, await _existing_entity_ids(session, ApiKey, [k.id for k in api_keys])
+    )
+
+    users: List[UsageDetailsEntity] = []
+    if query.effective_scope == USAGE_SCOPE_ALL:
+        user_rows = await _get_rows(
+            session,
+            select(rows.c.user_id, rows.c.user_name)
+            .where(rows.c.user_id.is_not(None))
+            .distinct()
+            .order_by(rows.c.user_name),
+        )
+        users = [UsageDetailsEntity(id=r.user_id, name=r.user_name) for r in user_rows]
+        _mark_deleted(
+            users, await _existing_entity_ids(session, Principal, [u.id for u in users])
+        )
+
+    return UsageDetailsMetaResponse(routes=routes, api_keys=api_keys, users=users)
+
+
+async def _stream_details_rows(
+    session, query: DetailsQuery
+) -> AsyncIterator[Sequence[Any]]:
+    """Yield export rows straight off a server-side cursor.
+
+    Rows are turned into the same :class:`UsageDetailsItem` the list returns
+    first, so an exported number is produced by exactly the code that
+    produced the one on screen. The consumer-tenant names come from a second
+    connection, which cannot be the one holding the cursor open; what each
+    id resolved to is remembered for the rest of the run.
+    """
+    timer = ExportStageTimer()
+    org_info: Dict[int, tuple] = {}
+    checked_orgs: set = set()
+    existence = _EntityExistence()
+    rows_out = 0
+    batches = 0
+
+    async with async_session() as enrich_session:
+        result = await session.stream(query.items_statement)
+        try:
+            partitions = result.partitions(envs.USAGE_EXPORT_STREAM_CHUNK_ROWS)
+            while True:
+                with timer.stage("query" if batches == 0 else "fetch"):
+                    partition = await anext(partitions, None)
+                if partition is None:
+                    break
+                batches += 1
+                batch_rows = list(partition)
+                with timer.stage("enrich"):
+                    missing = {
+                        r.consumer_principal_id
+                        for r in batch_rows
+                        if r.consumer_principal_id is not None
+                        and r.consumer_principal_id not in checked_orgs
+                    }
+                    if missing:
+                        org_info.update(
+                            await _organization_info_by_id(
+                                enrich_session, list(missing)
+                            )
+                        )
+                        checked_orgs |= missing
+                with timer.stage("build"):
+                    items = [_build_item(row, org_info) for row in batch_rows]
+                    await existence.resolve(enrich_session, items)
+                    for item in items:
+                        yield details_export_row(item)
+                        rows_out += 1
+        finally:
+            # Reached on the normal end of the stream and on an abandoned
+            # download alike: the cursor is server-side, so leaving it open
+            # holds a connection for as long as the pool takes to notice.
+            await result.close()
+
+    logger.info(
+        "usage details export streamed: rows=%d batches=%d orgs=%d %s",
+        rows_out,
+        batches,
+        len(checked_orgs),
+        timer.summary(),
+    )
+
+
+async def _export_plan(
+    session, user: User, ctx: TenantContext, request: UsageDetailsExportRequest
+) -> tuple:
+    """The sized query behind an export; the door check is the list's own."""
+    query = _build_details_query(user, ctx, request)
+    summary = _summary_from_row(await _get_first_row(session, query.summary_statement))
+    return query, summary
+
+
+@router.post("/details/export")
+async def export_usage_details(
+    session: SessionDep,
+    user: CurrentUserDep,
+    ctx: TenantContextDep,
+    request: UsageDetailsExportRequest,
+):
+    """Stream the full filtered result set as a downloadable file."""
+    query, summary = await _export_plan(session, user, ctx, request)
+    total = summary.requests
+
+    def plans() -> List[ExportSheetPlan]:
+        return [
+            ExportSheetPlan(
+                key=DETAILS_EXPORT_SHEET_KEY,
+                name=None,
+                columns=build_details_export_columns(),
+                total=total,
+                rows=partial(_stream_details_rows, session, query),
+            )
+        ]
+
+    context = trailer_context(query.effective_scope, ctx.current_principal_id)
+
+    if total > envs.USAGE_EXPORT_MAX_ROWS:
+        if request.split == USAGE_EXPORT_SPLIT_AUTO:
+            return split_export_response(
+                plans(),
+                request=request,
+                prefix=EXPORT_FILE_PREFIX,
+                context=context,
+                limit=envs.USAGE_EXPORT_MAX_ROWS,
+            )
+        members = sum(
+            export_split_plan(
+                {DETAILS_EXPORT_SHEET_KEY: total}, envs.USAGE_EXPORT_MAX_ROWS
+            ).values()
+        )
+        raise export_too_large(
+            request,
+            DETAILS_EXPORT_SHEET_KEY,
+            total,
+            envs.USAGE_EXPORT_MAX_ROWS,
+            split_parts=(
+                members if members <= envs.USAGE_EXPORT_MAX_SPLIT_MEMBERS else None
+            ),
+        )
+
+    return await export_response(
+        plans(),
+        request=request,
+        prefix=EXPORT_FILE_PREFIX,
+        export_format=effective_export_format(request.format, [total]),
+        context=context,
+    )
+
+
+@router.post("/details/export/estimate")
+async def estimate_usage_details_export(
+    session: SessionDep,
+    user: CurrentUserDep,
+    ctx: TenantContextDep,
+    request: UsageDetailsExportRequest,
+):
+    """Row count for an export the user has not committed to yet."""
+    _, summary = await _export_plan(session, user, ctx, request)
+    estimate = UsageExportSheetEstimate(
+        key=DETAILS_EXPORT_SHEET_KEY,
+        total=summary.requests,
+        columns=export_columns_payload(
+            details_export_column_keys(), build_details_export_columns()
+        ),
+    )
+    return build_export_estimate(request, [estimate], summary.requests)

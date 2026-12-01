@@ -1,0 +1,419 @@
+"""End-to-end audit-list tests against a real database and a real ASGI app.
+
+The unit tests compile statements; these prove the SQL actually runs across
+the hot table AND the archive table — the UNION, the ordering, the paging,
+the summary and the CSV stream — and that a tenant-scoped caller never sees
+another tenant's rows through any of the four endpoints.
+"""
+
+import csv
+import io
+from contextlib import asynccontextmanager
+from datetime import date, datetime
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import pytest
+import pytest_asyncio
+from fastapi import FastAPI
+from httpx import ASGITransport, AsyncClient
+from sqlalchemy.ext.asyncio import create_async_engine
+from sqlmodel.ext.asyncio.session import AsyncSession
+
+from gpustack.api.exceptions import register_handlers
+from gpustack.routes import usage_details as usage_details_routes
+from gpustack.schemas.api_keys import ApiKey
+from gpustack.schemas.model_routes import ModelRoute
+from gpustack.schemas.model_usage_details import (
+    ModelUsageDetails,
+    ModelUsageDetailsArchive,
+)
+from gpustack.schemas.principals import OrgRole, Principal, PrincipalType
+from gpustack.server.deps import get_current_user, get_session, get_tenant_context
+
+NOW = datetime(2026, 12, 1, 0, 0, 0)
+CUTOFF = datetime(2026, 6, 1)
+FULL_RANGE = {"start_date": "2026-04-01", "end_date": "2026-11-30"}
+HOT_RANGE = {"start_date": "2026-06-01", "end_date": "2026-11-30"}
+
+
+def _user(user_id, name, is_admin=False):
+    return SimpleNamespace(
+        id=user_id, name=name, is_admin=is_admin, kind=PrincipalType.USER
+    )
+
+
+def _ctx(user_id, name, *, is_admin=False, principal_id, org_role=None, personal=False):
+    """A TenantContext stand-in; only the fields the route reads."""
+    return SimpleNamespace(
+        user=_user(user_id, name, is_admin=is_admin),
+        is_platform_admin=is_admin,
+        current_principal_id=principal_id,
+        org_role=org_role,
+        current_is_personal_scope=personal,
+    )
+
+
+def _admin_ctx():
+    """Platform admin acting without a pinned Org: the cross-tenant view."""
+    return _ctx(1, "admin", is_admin=True, principal_id=None)
+
+
+def _org_owner_ctx(user_id, name, org_id):
+    return _ctx(user_id, name, principal_id=org_id, org_role=OrgRole.OWNER)
+
+
+def _personal_ctx(user_id, name):
+    return _ctx(user_id, name, principal_id=user_id)
+
+
+def _detail(
+    row_id,
+    *,
+    day,
+    user_id,
+    user_name,
+    consumer_id,
+    key_id,
+    route_id,
+    status,
+    tokens,
+):
+    stamp = datetime(2026, day.month, day.day, 12)
+    return dict(
+        id=row_id,
+        date=day,
+        user_id=user_id,
+        user_name=user_name,
+        model_id=route_id,
+        model_name=f"model-{route_id}",
+        model_route_id=route_id,
+        model_route_name=f"route-{route_id}",
+        owner_principal_id=99,
+        consumer_principal_id=consumer_id,
+        api_key_id=key_id,
+        api_key_name=f"key-{key_id}",
+        access_key=f"ak{key_id}",
+        api_key_is_custom=False,
+        prompt_token_count=tokens,
+        completion_token_count=tokens * 2,
+        prompt_cached_token_count=0,
+        completed=status == 200,
+        status_code=status,
+        operation="chat_completion",
+        started_at=stamp,
+        completed_at=stamp,
+        ttft_ms=100,
+        request_id=f"req-{row_id}",
+        created_at=stamp,
+        updated_at=stamp,
+    )
+
+
+def _principal(principal_id, kind, name):
+    return Principal(
+        id=principal_id,
+        kind=kind,
+        name=name,
+        display_name=name.title(),
+        source="local",
+        is_admin=False,
+        is_active=True,
+        created_at=NOW,
+        updated_at=NOW,
+    )
+
+
+@pytest_asyncio.fixture
+async def app_and_engine():
+    engine = create_async_engine("sqlite+aiosqlite://")
+    async with engine.begin() as conn:
+        for table in (
+            ModelUsageDetails,
+            ModelUsageDetailsArchive,
+            Principal,
+            ModelRoute,
+            ApiKey,
+        ):
+            await conn.run_sync(table.__table__.create)
+
+    async with AsyncSession(engine) as seed:
+        seed.add_all(
+            [
+                _principal(1, PrincipalType.USER, "alice"),
+                _principal(2, PrincipalType.USER, "bob"),
+                _principal(10, PrincipalType.ORG, "acme"),
+                # Route 100 still exists; 101 was deleted and keeps its id on
+                # the row (FK-less) — the option must be flagged, not dropped.
+                ModelRoute(id=100, name="route-100", created_at=NOW, updated_at=NOW),
+                ModelUsageDetails(
+                    **_detail(
+                        1,
+                        day=date(2026, 11, 2),
+                        user_id=1,
+                        user_name="alice",
+                        consumer_id=10,
+                        key_id=200,
+                        route_id=100,
+                        status=200,
+                        tokens=10,
+                    )
+                ),
+                ModelUsageDetails(
+                    **_detail(
+                        2,
+                        day=date(2026, 11, 1),
+                        user_id=1,
+                        user_name="alice",
+                        consumer_id=10,
+                        key_id=201,
+                        route_id=101,
+                        status=500,
+                        tokens=0,
+                    )
+                ),
+                ModelUsageDetailsArchive(
+                    **_detail(
+                        3,
+                        day=date(2026, 5, 10),
+                        user_id=1,
+                        user_name="alice",
+                        consumer_id=10,
+                        key_id=200,
+                        route_id=100,
+                        status=200,
+                        tokens=7,
+                    )
+                ),
+                # Bob's personal-scope traffic: a different tenant entirely.
+                ModelUsageDetails(
+                    **_detail(
+                        4,
+                        day=date(2026, 11, 3),
+                        user_id=2,
+                        user_name="bob",
+                        consumer_id=2,
+                        key_id=300,
+                        route_id=100,
+                        status=200,
+                        tokens=50,
+                    )
+                ),
+            ]
+        )
+        await seed.commit()
+
+    app = FastAPI()
+    register_handlers(app)
+    app.include_router(usage_details_routes.router, prefix="/usage")
+
+    state = {"ctx": _admin_ctx()}
+
+    async def _session_dep():
+        async with AsyncSession(engine) as session:
+            yield session
+
+    app.dependency_overrides[get_session] = _session_dep
+    app.dependency_overrides[get_current_user] = lambda: state["ctx"].user
+    app.dependency_overrides[get_tenant_context] = lambda: state["ctx"]
+
+    @asynccontextmanager
+    async def _enrichment_session():
+        # Stands in for the app-wide session factory: the export resolves
+        # tenant names on a connection of its own while its cursor is open.
+        async with AsyncSession(engine) as session:
+            yield session
+
+    with (
+        patch.object(usage_details_routes, "async_session", _enrichment_session),
+        patch.object(usage_details_routes, "archive_cutoff", lambda: CUTOFF),
+    ):
+        async with AsyncClient(
+            transport=ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            yield client, state
+    await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_a_range_past_the_cutoff_reads_hot_and_archive_without_duplicates(
+    app_and_engine,
+):
+    client, _ = app_and_engine
+
+    page1 = (
+        await client.get("/usage/details", params={**FULL_RANGE, "perPage": 2})
+    ).json()
+    page2 = (
+        await client.get(
+            "/usage/details", params={**FULL_RANGE, "perPage": 2, "page": 2}
+        )
+    ).json()
+
+    ids = [item["id"] for item in page1["items"]] + [
+        item["id"] for item in page2["items"]
+    ]
+    # Newest first across BOTH tables: the archived May row sorts by its own
+    # completion time, not pushed around by which table it came from.
+    assert ids == [4, 1, 2, 3]
+    assert page1["pagination"]["total"] == 4
+    assert page1["pagination"]["totalPage"] == 2
+    assert [item["archived"] for item in page2["items"]] == [False, True]
+    assert page1["summary"]["requests"] == 4
+
+    assert page1["summary"] == {
+        "requests": 4,
+        "failed_requests": 1,
+        "input_tokens": 67,
+        "input_cached_tokens": 0,
+        "output_tokens": 134,
+        "total_tokens": 201,
+    }
+
+
+@pytest.mark.asyncio
+async def test_a_range_inside_the_window_reads_the_hot_table_alone(app_and_engine):
+    client, _ = app_and_engine
+
+    body = (await client.get("/usage/details", params=HOT_RANGE)).json()
+
+    assert [item["id"] for item in body["items"]] == [4, 1, 2]
+    assert body["pagination"]["total"] == 3
+
+
+@pytest.mark.asyncio
+async def test_items_carry_the_audit_fields_the_page_shows(app_and_engine):
+    client, _ = app_and_engine
+
+    body = (
+        await client.get("/usage/details", params={**FULL_RANGE, "status_code": 500})
+    ).json()
+
+    (item,) = body["items"]
+    assert item["id"] == 2
+    assert item["status_code"] == 500 and item["completed"] is False
+    assert item["duration_ms"] == 0 and item["ttft_ms"] == 100
+    assert item["time"].startswith("2026-11-01T12:00:00")
+    assert item["input_tokens"] == 0 and item["total_tokens"] == 0
+    assert item["route"]["id"] == 101 and item["route"]["deleted"] is True
+    assert item["api_key"]["id"] == 201 and item["api_key"]["access_key"] == "ak201"
+    assert item["organization"]["id"] == 10
+    assert item["organization"]["name"] == "acme"
+
+
+@pytest.mark.asyncio
+async def test_an_org_owner_sees_only_their_consumer_rows(app_and_engine):
+    client, state = app_and_engine
+    state["ctx"] = _org_owner_ctx(1, "alice", org_id=10)
+
+    body = (await client.get("/usage/details", params=FULL_RANGE)).json()
+
+    assert sorted(item["id"] for item in body["items"]) == [1, 2, 3]
+    assert {item["organization"]["id"] for item in body["items"]} == {10}
+    assert body["summary"]["requests"] == 3
+
+
+@pytest.mark.asyncio
+async def test_an_ordinary_user_is_refused_by_every_details_endpoint(app_and_engine):
+    # The per-request trail is a management view: whoever cannot see a whole
+    # Org's usage gets nothing — not a personal slice of it.
+    client, state = app_and_engine
+    state["ctx"] = _personal_ctx(2, "bob")
+
+    for scope in ("all", "self"):
+        response = await client.get(
+            "/usage/details", params={**FULL_RANGE, "scope": scope}
+        )
+        assert response.status_code == 403
+    response = await client.get("/usage/details/meta", params=FULL_RANGE)
+    assert response.status_code == 403
+    response = await client.post(
+        "/usage/details/export/estimate", json={**FULL_RANGE, "scope": "self"}
+    )
+    assert response.status_code == 403
+    response = await client.post(
+        "/usage/details/export",
+        json={**FULL_RANGE, "format": "csv", "scope": "self"},
+    )
+    assert response.status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_meta_lists_only_the_visible_entities_and_flags_deleted_ones(
+    app_and_engine,
+):
+    client, state = app_and_engine
+    state["ctx"] = _org_owner_ctx(1, "alice", org_id=10)
+
+    body = (await client.get("/usage/details/meta", params=FULL_RANGE)).json()
+
+    routes = {option["id"]: option for option in body["routes"]}
+    assert set(routes) == {100, 101}
+    assert routes[100]["deleted"] is False and routes[101]["deleted"] is True
+    keys = {option["id"]: option for option in body["api_keys"]}
+    assert set(keys) == {200, 201}
+    assert keys[200]["user_name"] == "alice"
+    assert [option["id"] for option in body["users"]] == [1]
+    assert body["status_codes"] == [200, 500]
+
+
+@pytest.mark.asyncio
+async def test_meta_hides_users_when_a_manager_narrows_to_self(app_and_engine):
+    client, state = app_and_engine
+    state["ctx"] = _org_owner_ctx(1, "alice", org_id=10)
+
+    body = (
+        await client.get("/usage/details/meta", params={**FULL_RANGE, "scope": "self"})
+    ).json()
+
+    assert body["users"] == []
+    assert [option["id"] for option in body["api_keys"]] == [200, 201]
+
+
+@pytest.mark.asyncio
+async def test_estimate_reports_the_row_count_and_columns(app_and_engine):
+    client, state = app_and_engine
+    state["ctx"] = _org_owner_ctx(1, "alice", org_id=10)
+
+    response = await client.post("/usage/details/export/estimate", json=FULL_RANGE)
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["total"] == 3 and body["sheets"][0]["total"] == 3
+    assert body["sheets"][0]["key"] == "details"
+    assert {column["key"] for column in body["sheets"][0]["columns"]} >= {
+        "time",
+        "status_code",
+        "input_tokens",
+        "request_id",
+        "organization_name",
+    }
+
+
+@pytest.mark.asyncio
+async def test_csv_export_streams_every_visible_row_once(app_and_engine):
+    client, state = app_and_engine
+    state["ctx"] = _org_owner_ctx(1, "alice", org_id=10)
+
+    response = await client.post(
+        "/usage/details/export", json={**FULL_RANGE, "format": "csv"}
+    )
+
+    assert response.status_code == 200
+    assert (
+        "usage_details_by_details_2026-04-01_2026-11-30.csv"
+        in response.headers["content-disposition"]
+    )
+    lines = list(csv.reader(io.StringIO(response.content.decode("utf-8-sig"))))
+    header, rows, trailer = lines[0], lines[1:-1], lines[-1]
+    assert header[:5] == [
+        "Time",
+        "Request ID",
+        "Response ID",
+        "Status Code",
+        "Completed",
+    ]
+    assert [row[1] for row in rows] == ["req-1", "req-2", "req-3"]
+    status_index = header.index("Status Code")
+    assert [row[status_index] for row in rows] == ["200", "500", "200"]
+    assert trailer[0].startswith("# rows=3 scope=all organization=10")

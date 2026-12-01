@@ -1,0 +1,434 @@
+"""Scope, permission and statement shape of the per-request audit list.
+
+The statements are compiled rather than executed here: what matters is which
+table each read touches and which tenant column it is pinned to, and a
+compiled string shows both without a database. The end-to-end behaviour is
+covered by ``test_usage_details_integration.py``.
+"""
+
+from datetime import date, datetime
+from types import SimpleNamespace
+from unittest.mock import MagicMock
+
+import pytest
+from fastapi import FastAPI
+from pydantic import ValidationError
+from sqlalchemy.dialects import postgresql
+
+from gpustack.api.exceptions import ForbiddenException
+from gpustack.routes import usage_details
+from gpustack.routes.usage_details import (
+    _build_details_query,
+    _build_item,
+    _operation_from_label,
+)
+from gpustack.schemas.model_usage import OperationEnum
+from gpustack.schemas.model_usage_details import USAGE_STATUS_ERROR, USAGE_STATUS_OK
+from gpustack.schemas.principals import OrgRole, PrincipalType
+from gpustack.schemas.usage_details import (
+    UsageDetailsExportRequest,
+    UsageDetailsListParams,
+)
+from gpustack.utils.usage_details_export import (
+    details_export_column_keys,
+    details_export_row,
+)
+
+RANGE = {"start_date": date(2026, 11, 1), "end_date": date(2026, 11, 30)}
+CUTOFF = datetime(2026, 6, 1)
+
+
+def _user(user_id=7, is_admin=False):
+    return SimpleNamespace(
+        id=user_id, is_admin=is_admin, kind=PrincipalType.USER, name=f"user{user_id}"
+    )
+
+
+def _ctx(user, principal_id=1, org_role=None):
+    """Minimal TenantContext stub matching the route's read paths."""
+    ctx = MagicMock()
+    ctx.user = user
+    ctx.is_platform_admin = bool(user.is_admin)
+    ctx.current_principal_id = principal_id
+    ctx.org_role = org_role
+    ctx.current_is_personal_scope = False
+    return ctx
+
+
+def _admin_ctx():
+    return _ctx(_user(1, is_admin=True), principal_id=None)
+
+
+def _sql(statement):
+    return str(
+        statement.compile(
+            dialect=postgresql.dialect(), compile_kwargs={"literal_binds": True}
+        )
+    )
+
+
+def _compile(params, user, ctx, **kwargs):
+    return _sql(_build_details_query(user, ctx, params, **kwargs).items_statement)
+
+
+def test_a_manager_asking_for_self_scope_is_pinned_to_their_own_rows():
+    user = _user(7)
+    ctx = _ctx(user, principal_id=10, org_role=OrgRole.OWNER)
+
+    sql = _compile(UsageDetailsListParams(**RANGE, scope="self"), user, ctx)
+
+    assert "model_usage_details.user_id = 7" in sql
+    # Their rows, and only those charged to the Org they are managing in.
+    assert "model_usage_details.consumer_principal_id = 10" in sql
+    assert "model_usage_details_archive" not in sql
+
+
+def test_org_owner_all_scope_is_pinned_to_the_consumer_org():
+    user = _user(7)
+    ctx = _ctx(user, principal_id=10, org_role=OrgRole.OWNER)
+
+    sql = _compile(UsageDetailsListParams(**RANGE), user, ctx)
+
+    assert "model_usage_details.consumer_principal_id = 10" in sql
+    assert "model_usage_details.user_id = " not in sql
+
+
+def test_platform_admin_without_an_org_sees_every_tenant():
+    admin = _admin_ctx()
+
+    sql = _compile(UsageDetailsListParams(**RANGE), admin.user, admin)
+
+    assert "consumer_principal_id =" not in sql
+    assert "consumer_principal_id IS NULL" not in sql
+
+
+def _personal_owner_ctx(user):
+    """The owner of their own Personal Org: an OWNER role over one member."""
+    ctx = _ctx(user, principal_id=7, org_role=OrgRole.OWNER)
+    ctx.current_is_personal_scope = True
+    return ctx
+
+
+@pytest.mark.parametrize(
+    "make_ctx",
+    [
+        # A member of an Org, and the owner of their own Personal Org: neither
+        # may see a whole Org's usage, so neither gets in — whatever scope.
+        lambda user: _ctx(user, principal_id=10, org_role=OrgRole.MEMBER),
+        _personal_owner_ctx,
+    ],
+    ids=["org-member", "personal-org-owner"],
+)
+def test_an_ordinary_user_is_refused_whatever_scope_they_ask_for(make_ctx):
+    user = _user(7)
+    ctx = make_ctx(user)
+
+    for scope in ("all", "self"):
+        params = UsageDetailsListParams(**RANGE, scope=scope)
+        with pytest.raises(ForbiddenException):
+            _build_details_query(user, ctx, params)
+
+
+@pytest.mark.parametrize(
+    "start,expects_archive",
+    [(date(2026, 5, 31), True), (date(2026, 6, 1), False), (date(2026, 11, 1), False)],
+)
+def test_only_a_range_past_the_cutoff_reads_the_archive(
+    monkeypatch, start, expects_archive
+):
+    monkeypatch.setattr(usage_details, "archive_cutoff", lambda: CUTOFF)
+    admin = _admin_ctx()
+
+    query = _build_details_query(
+        admin.user,
+        admin,
+        UsageDetailsListParams(start_date=start, end_date=date(2026, 11, 30)),
+    )
+    sql = _sql(query.items_statement)
+
+    assert query.includes_archive is expects_archive
+    assert ("model_usage_details_archive" in sql) is expects_archive
+    assert ("UNION ALL" in sql) is expects_archive
+
+
+def test_the_union_projects_operation_as_text_on_both_sides(monkeypatch):
+    # The two tables do not hold ``operation`` as one type: the hot column
+    # is a string and the archive's the native enum. A UNION requires each
+    # column to have a single type, and PostgreSQL refuses the pair.
+    monkeypatch.setattr(usage_details, "archive_cutoff", lambda: CUTOFF)
+    admin = _admin_ctx()
+
+    sql = _compile(
+        UsageDetailsListParams(start_date=date(2026, 5, 1), end_date=CUTOFF.date()),
+        admin.user,
+        admin,
+    )
+
+    assert "UNION ALL" in sql
+    for table in ("model_usage_details", "model_usage_details_archive"):
+        assert f"CAST({table}.operation AS VARCHAR) AS operation" in sql
+
+
+@pytest.mark.parametrize(
+    "label",
+    [
+        # What a row returns through the cast: the member's name as text.
+        "CHAT_COMPLETION",
+        # The member's value, as an older report may carry it.
+        "chat_completion",
+        OperationEnum.CHAT_COMPLETION,
+    ],
+)
+def test_an_operation_is_read_whichever_form_the_row_carries(label):
+    assert _operation_from_label(label) is OperationEnum.CHAT_COMPLETION
+
+
+@pytest.mark.parametrize("label", [None, "SOMETHING_RETIRED", 5])
+def test_an_unknown_operation_label_reads_as_none(label):
+    assert _operation_from_label(label) is None
+
+
+def test_system_service_accounts_are_refused():
+    worker = SimpleNamespace(id=99, is_admin=False, kind=PrincipalType.SYSTEM)
+    ctx = _ctx(worker, principal_id=None)
+
+    with pytest.raises(ForbiddenException):
+        _build_details_query(worker, ctx, UsageDetailsListParams(**RANGE))
+
+
+def test_the_platform_server_token_keeps_access():
+    token = SimpleNamespace(
+        id=None, is_admin=True, kind=PrincipalType.SYSTEM, name="system/worker/token"
+    )
+    ctx = _ctx(token, principal_id=None)
+
+    query = _build_details_query(token, ctx, UsageDetailsListParams(**RANGE))
+
+    assert query.effective_scope == "all"
+
+
+def test_self_scope_refuses_to_filter_by_another_user():
+    user = _user(7)
+    owner = _ctx(user, principal_id=10, org_role=OrgRole.OWNER)
+
+    with pytest.raises(ForbiddenException):
+        _build_details_query(
+            user,
+            owner,
+            UsageDetailsListParams(**RANGE, scope="self", user_id=8),
+        )
+
+
+def test_the_export_is_behind_the_same_door_as_the_list():
+    user = _user(7)
+    ctx = _ctx(user, principal_id=10, org_role=OrgRole.MEMBER)
+    request = UsageDetailsExportRequest(**RANGE, scope="all")
+
+    with pytest.raises(ForbiddenException):
+        _build_details_query(user, ctx, request)
+
+
+def test_filters_are_plain_equality_on_the_row():
+    admin = _admin_ctx()
+    params = UsageDetailsListParams(
+        **RANGE,
+        route_id=3,
+        api_key_id=4,
+        user_id=7,
+        request_id="req-1",
+        status_code=USAGE_STATUS_ERROR,
+        operation="chat_completion",
+    )
+
+    sql = _compile(params, admin.user, admin)
+
+    for fragment in (
+        "model_usage_details.model_route_id = 3",
+        "model_usage_details.api_key_id = 4",
+        "model_usage_details.user_id = 7",
+        "model_usage_details.request_id = 'req-1'",
+        "model_usage_details.status_code = 500",
+        "model_usage_details.operation = 'CHAT_COMPLETION'",
+        "model_usage_details.date >= ",
+    ):
+        assert fragment in sql
+
+
+def test_summary_counts_failures_next_to_the_token_sums():
+    admin = _admin_ctx()
+
+    query = _build_details_query(admin.user, admin, UsageDetailsListParams(**RANGE))
+
+    sql = _sql(query.summary_statement)
+    assert "status_code != 200" in sql
+    assert "failed_requests" in sql and "total_tokens" in sql
+
+
+def test_items_come_out_newest_first_with_a_stable_tie_break():
+    admin = _admin_ctx()
+
+    sql = _compile(UsageDetailsListParams(**RANGE), admin.user, admin)
+
+    assert "ORDER BY coalesce(" in sql
+    assert "DESC, usage_details_rows.id DESC" in sql
+
+
+def test_routes_are_the_list_the_meta_and_the_export():
+    paths = {route.path for route in usage_details.router.routes}
+    assert paths == {
+        "/details",
+        "/details/meta",
+        "/details/export",
+        "/details/export/estimate",
+    }
+
+
+def test_meta_takes_only_the_range_and_scope():
+    """The options ARE the entity filters' choices; accepting the filters
+    here would advertise inputs the handler ignores."""
+    app = FastAPI()
+    app.include_router(usage_details.router)
+    schema = app.openapi()
+
+    def query_params(path):
+        return {
+            p["name"]
+            for p in schema["paths"][path]["get"].get("parameters", [])
+            if p["in"] == "query"
+        }
+
+    assert query_params("/details/meta") == {"start_date", "end_date", "scope"}
+    assert query_params("/details") >= {
+        "start_date",
+        "end_date",
+        "scope",
+        "route_id",
+        "api_key_id",
+        "user_id",
+        "request_id",
+        "operation",
+        "status_code",
+        "page",
+        "perPage",
+    }
+    body_ref = schema["paths"]["/details/export"]["post"]["requestBody"]["content"][
+        "application/json"
+    ]["schema"]["$ref"]
+    assert set(
+        schema["components"]["schemas"][body_ref.split("/")[-1]]["properties"]
+    ) >= {
+        "start_date",
+        "end_date",
+        "scope",
+        "route_id",
+        "api_key_id",
+        "user_id",
+        "request_id",
+        "operation",
+        "status_code",
+        "format",
+        "split",
+    }
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [{"status_code": 404}, {"perPage": 2000}, {"page": 0}, {"request_id": "  "}],
+)
+def test_list_params_reject_what_the_page_cannot_honour(overrides):
+    with pytest.raises(ValidationError):
+        UsageDetailsListParams(**{**RANGE, **overrides})
+
+
+def _row(**overrides):
+    """One projected detail row, as the route's row builder reads it."""
+    fields = {
+        "id": 1,
+        "request_time": datetime(2026, 11, 2, 0, 0, 1, 500000),
+        "started_at": datetime(2026, 11, 2, 0, 0, 0),
+        "completed_at": datetime(2026, 11, 2, 0, 0, 1, 500000),
+        "status_code": USAGE_STATUS_OK,
+        "completed": True,
+        "request_id": None,
+        "upstream_response_id": None,
+        "operation": None,
+        "ttft_ms": 120,
+        "model_id": 1,
+        "model_name": "qwen",
+        "model_route_id": 2,
+        "model_route_name": "qwen-route",
+        "consumer_principal_id": 10,
+        "user_id": 7,
+        "user_name": "alice",
+        "api_key_id": 4,
+        "api_key_name": "key",
+        "access_key": "ak",
+        "provider_name": None,
+        "provider_type": None,
+        "cluster_name": "c1",
+        "prompt_token_count": 10,
+        "completion_token_count": 5,
+        "prompt_cached_token_count": 1,
+        "archived": True,
+    }
+    fields.update(overrides)
+    return SimpleNamespace(**fields)
+
+
+def test_item_duration_is_derived_from_the_two_stamps():
+    item = _build_item(_row(), {10: ("acme", "org")})
+
+    assert item.duration_ms == 1500
+    assert item.total_tokens == 15
+    assert item.archived is True
+    assert item.organization.name == "acme" and item.organization.deleted is False
+    assert item.api_key.access_key == "ak"
+    assert item.ttft_ms == 120
+
+
+def test_a_gone_consumer_tenant_is_flagged_deleted():
+    item = _build_item(
+        _row(
+            started_at=None,
+            completed_at=None,
+            consumer_principal_id=11,
+            model_route_id=None,
+            user_id=None,
+            api_key_id=None,
+        ),
+        {},
+    )
+
+    assert item.duration_ms is None
+    assert item.route is None and item.api_key is None and item.user is None
+    assert item.organization.id == 11
+    assert item.organization.name is None and item.organization.deleted is True
+
+
+def test_keyless_direct_traffic_has_no_consumer():
+    item = _build_item(_row(consumer_principal_id=None, api_key_id=None), {})
+
+    assert item.organization is None
+    assert item.api_key is None
+
+
+def test_export_row_follows_the_declared_column_order():
+    item = _build_item(
+        _row(operation="embedding", prompt_token_count=3, completion_token_count=4),
+        {10: ("acme", "org")},
+    )
+
+    row = details_export_row(item)
+    keys = details_export_column_keys()
+
+    assert len(row) == len(keys)
+    values = dict(zip(keys, row))
+    assert values["status_code"] == 200
+    assert values["completed"] is True
+    assert values["operation"] == "embedding"
+    assert values["input_tokens"] == 3 and values["total_tokens"] == 7
+    assert values["duration_ms"] == 1500 and values["ttft_ms"] == 120
+    assert values["organization_name"] == "acme"
+    assert values["archived"] is True
+    # The key's public identifier is on the API, not in the file.
+    assert "access_key" not in values

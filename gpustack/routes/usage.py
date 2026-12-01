@@ -675,8 +675,11 @@ def _resolve_effective_scope(user: User, ctx, requested_scope: str) -> str:
     return USAGE_SCOPE_ALL
 
 
-def _self_scope_consumer_condition(user_id: int, org_id: int):
-    """Consumer-side scoping for the ``self`` view.
+def _self_scope_consumer_condition(user_id: int, org_id: int, model=ModelUsage):
+    """Consumer-side scoping for the ``self`` view, on ``model``'s columns.
+
+    Shared by the token breakdown (``ModelUsage``) and the per-request audit
+    list (``ModelUsageDetails``), which carry the same consumer column.
 
     In personal scope (``org_id`` is the caller's own USER-principal) the
     caller's un-attributed rows (``consumer_principal_id IS NULL``) are
@@ -690,10 +693,10 @@ def _self_scope_consumer_condition(user_id: int, org_id: int):
     """
     if org_id == user_id:
         return or_(
-            ModelUsage.consumer_principal_id == org_id,
-            ModelUsage.consumer_principal_id.is_(None),
+            model.consumer_principal_id == org_id,
+            model.consumer_principal_id.is_(None),
         )
-    return ModelUsage.consumer_principal_id == org_id
+    return model.consumer_principal_id == org_id
 
 
 def _apply_usage_scope_and_filters(
