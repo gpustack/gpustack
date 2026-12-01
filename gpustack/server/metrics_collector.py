@@ -18,7 +18,11 @@ from gpustack.schemas.model_usage import (
     ModelUsage,
     OperationEnum,
 )
-from gpustack.schemas.model_usage_details import ModelUsageDetails
+from gpustack.schemas.model_usage_details import (
+    USAGE_STATUS_ERROR,
+    USAGE_STATUS_OK,
+    ModelUsageDetails,
+)
 from gpustack.schemas.models import Model, is_embedding_model, is_reranker_model
 from gpustack.schemas.principals import (
     Principal,
@@ -93,6 +97,10 @@ class ModelUsageMetrics(BaseModel):
     # chunks -- so ``None`` is the ordinary case, not a degraded one. No
     # duration field beside it: the duration is the two stamps above.
     ttft_ms: Optional[int] = None
+    # Request outcome as the gateway saw it: ``200`` or ``500``. ``None`` when
+    # the report doesn't carry one, in which case the row is classified from
+    # ``completed`` (see ``_resolve_status_code``).
+    status_code: Optional[int] = None
     # Envoy's ``x-request-id``, echoed to the caller by the gateway plugin so
     # there is an id to quote. Not unique per row: a fallback pass is an
     # internal redirect of one downstream request and reports twice.
@@ -187,6 +195,25 @@ def _bounded_ttft_ms(value: Optional[int]) -> Optional[int]:
         _TTFT_MS_UPPER_BOUND,
     )
     return None
+
+
+def _resolve_status_code(metric: ModelUsageMetrics) -> int:
+    """The two-valued outcome stored on the audit row.
+
+    The gateway plugin reports the upstream's own HTTP status (``200``,
+    ``429``, ``503``, …) and treats any 2xx as a normally completed request,
+    so a 2xx is kept as ``200`` and every other reported value collapses to
+    ``500``: the column distinguishes "succeeded" from "did not", and a 4xx,
+    a 5xx or a proxy-remapped 502 all mean the request did not succeed. A
+    report without a code — the upstream never answered, or an older plugin
+    — is classified by whether the canonical usage chunk arrived, so rows
+    written before the plugin reported the field and the migration's
+    backfill agree on every old row.
+    """
+    reported = metric.status_code
+    if reported is not None:
+        return USAGE_STATUS_OK if 200 <= reported < 300 else USAGE_STATUS_ERROR
+    return USAGE_STATUS_OK if metric.completed else USAGE_STATUS_ERROR
 
 
 def _unixmilli_to_naive_utc(ms: Optional[int]) -> Optional[datetime]:
@@ -977,6 +1004,7 @@ async def store_usage_metrics(
                         # ones, and gate per-request charges (image/tts/stt)
                         # on actual completion.
                         completed=metric.completed,
+                        status_code=_resolve_status_code(metric),
                         operation=metric.operation,
                         # Proxy-reported wall-clock — preserved as NULL when
                         # the report didn't carry it, so reconciliation jobs
