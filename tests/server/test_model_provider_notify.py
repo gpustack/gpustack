@@ -144,3 +144,15 @@ class TestProviderRouteReannounce:
         )
 
         assert await _looked_up_routes(monkeypatch, event) is False
+
+
+@pytest.mark.asyncio
+async def test_remote_provider_config_change_notifies_routes(monkeypatch):
+    old = _claude(url="https://old.example")
+    new = _claude(url="https://new.example")
+    event = Event(
+        type=EventType.UPDATED,
+        data=_provider(new),
+        changed_fields={"config": (old, new)},
+    )
+    assert await _looked_up_routes(monkeypatch, event)
