@@ -1634,11 +1634,17 @@ class VLLMServer(InferenceServer):
         return arguments, parser_override + injected
 
     def _uses_catalog_qwen3_reasoning_parser(self) -> bool:
-        # Role env replacement does not remove this deployment-level default.
-        model = self._model_spec or self._model
-        return (getattr(model, "env", None) or {}).get(
-            _AUTO_QWEN3_REASONING_PARSER
-        ) == "1"
+        # A role can override this setting without losing the deployment
+        # default when its environment names only unrelated keys.
+        effective_env = getattr(self._model, "env", None) or {}
+        deployment_env = getattr(self._model_spec, "env", None) or {}
+        return (
+            effective_env.get(
+                _AUTO_QWEN3_REASONING_PARSER,
+                deployment_env.get(_AUTO_QWEN3_REASONING_PARSER),
+            )
+            == "1"
+        )
 
     def _make_args_context(
         self,

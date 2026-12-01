@@ -1803,15 +1803,20 @@ def test_vllm_command_args_include_late_system_flags_as_injected(
 
 
 @pytest.mark.parametrize('explicit_entrypoint', [False, True])
+@pytest.mark.parametrize(
+    'deployment_setting,role_setting,auto_selected',
+    [('1', None, True), ('1', '0', False), ('0', '1', True)],
+)
 def test_vllm_catalog_parser_survives_role_env_and_preserves_entrypoint(
-    explicit_entrypoint,
+    explicit_entrypoint, deployment_setting, role_setting, auto_selected
 ):
+    setting = 'GPUSTACK_VLLM_AUTO_QWEN3_REASONING_PARSER'
     fallback = [] if explicit_entrypoint else ['--reasoning-parser=deepseek_r1']
     backend = _vllm_backend_for_composition('prefill', [], fallback)
-    backend._model_spec = types.SimpleNamespace(
-        env={'GPUSTACK_VLLM_AUTO_QWEN3_REASONING_PARSER': '1'}
-    )
+    backend._model_spec = types.SimpleNamespace(env={setting: deployment_setting})
     backend._model.env = {'ROLE_SETTING': '1'}
+    if role_setting is not None:
+        backend._model.env[setting] = role_setting
     entrypoint = ['vllm', 'serve']
     if explicit_entrypoint:
         entrypoint.append('--reasoning-parser=deepseek_r1')
@@ -1823,11 +1828,10 @@ def test_vllm_catalog_parser_survives_role_env_and_preserves_entrypoint(
         for token in entrypoint + argv
         if token.partition('=')[0] == '--reasoning-parser'
     ]
-    assert flags == (
-        ['--reasoning-parser=deepseek_r1']
-        if explicit_entrypoint
-        else ['--reasoning-parser=qwen3']
+    expected_parser = (
+        'qwen3' if not explicit_entrypoint and auto_selected else 'deepseek_r1'
     )
+    assert flags == [f'--reasoning-parser={expected_parser}']
 
 
 def test_vllm_command_args_exclude_user_backend_parameters_from_injected():

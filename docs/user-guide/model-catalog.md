@@ -12,7 +12,7 @@ You can browse the Model Catalog by navigating to the `Catalog` page. You can fi
 
 You can deploy a model from the Model Catalog by clicking the model card. A model deployment configuration page will appear. You can review and customize the deployment configuration and click the `Save` button to deploy the model.
 
-The Qwen3-0.6B vLLM preset includes `GPUSTACK_VLLM_AUTO_QWEN3_REASONING_PARSER=1` and stores `--reasoning-parser=deepseek_r1` as a fallback. With this setting, the Worker replaces that fallback at launch on official vLLM Runners from 0.9.0 onward. Older Workers, older Runners, and custom images can still use the stored parameter. To pin `deepseek_r1` instead of allowing automatic selection, remove the environment setting or set it to `0`. Existing deployments without the setting are unchanged.
+The Qwen3-0.6B vLLM preset includes `GPUSTACK_VLLM_AUTO_QWEN3_REASONING_PARSER=1` and stores `--reasoning-parser=deepseek_r1` as a fallback. With this setting, the Worker replaces that fallback with `qwen3` at launch on official vLLM Runners from 0.9.0 onward. Older Workers, older Runners, and custom images can still use the stored parameter. To pin `deepseek_r1` instead of allowing automatic selection, remove the environment setting or set it to `0`. An explicit PD role value overrides the deployment setting; an omitted role value inherits it. Existing deployments without the setting are unchanged.
 
 ## Customize Model Catalog
 
