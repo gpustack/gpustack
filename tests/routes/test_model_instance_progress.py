@@ -263,7 +263,7 @@ async def test_state_report_preserves_controller_download_progress(progress):
     ):
         await update_model_instance(session, ctx, instance.id, report)
 
-    get.assert_awaited_once_with(session, instance.id, for_update=True)
+    get.assert_awaited_once_with(session, instance.id, for_update=True, refresh=True)
     service.update.assert_awaited_once()
     updated = service.update.call_args.args[1]
     assert updated.download_progress == progress
@@ -2998,6 +2998,24 @@ async def test_create_cannot_supply_server_recovery_intent(report_api, intent):
     assert response.status_code == 400, response.text
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize('method', ['POST', 'PUT'])
+async def test_external_requests_cannot_claim_router_recovery_names(report_api, method):
+    api = report_api
+    payload = api.instance.model_dump(mode='json')
+    payload['name'] = 'router-7-1-rr'
+    payload['distributed_servers'] = None
+    path = '/model-instances' if method == 'POST' else '/model-instances/7'
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=api.app), base_url='http://test'
+    ) as client:
+        response = await client.request(method, path, json=payload)
+
+    assert response.status_code == 400, response.text
+    assert response.json()['message'] == 'Router recovery workload names are reserved'
+    api.service.update.assert_not_awaited()
+
+
 @pytest.fixture
 def router_report_api(report_api, monkeypatch):
     from gpustack.schemas.models import ComputedResourceClaim
@@ -3050,6 +3068,7 @@ async def test_router_cpu_rejection_waits_for_stop_before_requeuing(
     api = router_report_api
     api.model.restart_on_error = restart_on_error
     row = api.instance
+    previous_name = row.name
     row.state = ModelInstanceStateEnum(state)
     row.distributed_servers.subordinate_workers = subordinate_workers
     if state == 'starting':
@@ -3078,6 +3097,7 @@ async def test_router_cpu_rejection_waits_for_stop_before_requeuing(
         response = await client.put('/model-instances/7', json=payload)
         assert response.status_code == 200, response.text
         assert row.worker_id == 1
+        assert row.name == previous_name
         assert row.state == ModelInstanceStateEnum.ERROR
         assert row.state_message == f"OutOfcpu: {payload['state_message']}"
         assert row.computed_resource_claim.cpu_millicores == 2000
@@ -3092,6 +3112,7 @@ async def test_router_cpu_rejection_waits_for_stop_before_requeuing(
                 ).status_code == 200
                 assert row.state == ModelInstanceStateEnum.SCHEDULED
                 assert row.worker_id == 1
+                assert row.name == previous_name
             return
         assert guard.worker_ids == [1]
 
@@ -3104,6 +3125,7 @@ async def test_router_cpu_rejection_waits_for_stop_before_requeuing(
             None, api.session, api.model
         )
         assert row.worker_id == 1 and row.restart_count == 0
+        assert row.name == previous_name
         stale = {**payload, 'state': 'scheduled', 'restart_count': 1}
         assert (await client.put('/model-instances/7', json=stale)).status_code == 409
         response = await client.post(
@@ -3118,6 +3140,8 @@ async def test_router_cpu_rejection_waits_for_stop_before_requeuing(
     assert row.state == ModelInstanceStateEnum.PENDING
     assert row.state_message.startswith('OutOfcpu:')
     assert row.restart_count == 1
+    assert row.name != previous_name
+    assert row.name == 'router-7-1-rr'
     assert row.worker_id is row.computed_resource_claim is row.port is row.ports is None
     assert row.distributed_servers.legacy_stop is None
     assert row.distributed_servers.router_cpu_rejection.worker_ids == (
@@ -3233,6 +3257,54 @@ async def test_running_router_rejects_stale_status_without_recovery_history(
     assert response.json()['reason'] == 'Conflict'
     api.service.update.assert_not_awaited()
     assert row.model_dump() == before
+
+
+@pytest.mark.asyncio
+async def test_active_router_worker_cannot_restore_retired_workload_name(
+    router_report_api,
+):
+    api = router_report_api
+    row = api.instance
+    previous_name = row.name
+    row.name = 'router-7-1-rr'
+    row.restart_count = 1
+    payload = row.model_dump(mode='json')
+    payload.update(state='initializing', name=previous_name)
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=api.app), base_url='http://test'
+    ) as client:
+        response = await client.put('/model-instances/7', json=payload)
+
+    assert response.status_code == 409, response.text
+    assert row.name == 'router-7-1-rr'
+    api.lookup.assert_awaited_once_with(api.session, 7, for_update=True, refresh=True)
+    api.service.update.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'change',
+    [{'worker_id': None}, {'worker_id': 2}, {'restart_count': 0}, {'role': None}],
+)
+async def test_router_owner_update_cannot_change_recovery_identity(
+    router_report_api, change
+):
+    api = router_report_api
+    api.ctx.user.kind = PrincipalType.USER
+    row = api.instance
+    row.name = 'router-7-1-rr'
+    row.restart_count = 1
+    payload = row.model_dump(mode='json')
+    payload.update(change)
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=api.app), base_url='http://test'
+    ) as client:
+        response = await client.put('/model-instances/7', json=payload)
+
+    assert response.status_code == 409, response.text
+    api.service.update.assert_not_awaited()
 
 
 @pytest.mark.parametrize('headless', [False, True])

@@ -65,6 +65,7 @@ from gpustack.schemas.clusters import Cluster
 from gpustack.schemas.workers import Worker, WorkerStateEnum
 from gpustack import envs
 from gpustack.utils.network import is_offline
+from gpustack.utils.name import router_recovery_workload_name
 from gpustack.server.cache import (
     delete_cache_by_key,
     locked_cached,
@@ -2023,6 +2024,9 @@ class ModelInstanceService:
                     update={"retry_pending": True}
                 )
                 source.update(
+                    # Runtime deletion is scoped by name, not Worker. Give each
+                    # handoff a name distinct from all previous generations.
+                    name=router_recovery_workload_name(instance.id, count + 1),
                     state=ModelInstanceStateEnum.PENDING,
                     state_message=rejection.message,
                     worker_id=None,

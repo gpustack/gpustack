@@ -246,6 +246,40 @@ async def test_commit_rechecks_other_models_under_the_worker_lock(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    ('old_worker', 'expected_name', 'expected_generation'),
+    [(None, 'router-7', 3), (1, 'router-7', 3), (2, 'router-7-4-rr', 4)],
+)
+async def test_router_reassignment_isolates_the_workload(
+    scheduling, old_worker, expected_name, expected_generation
+):
+    model = _model()
+    row = _instance(7, 1, worker_id=old_worker)
+    row.restart_count = 3
+    row.port = 40000
+    row.ports = [40000]
+    row.pid = 123
+    candidate, _ = await scheduler.find_candidate(
+        None,
+        scheduling,
+        model,
+        [_worker()],
+        [],
+        role='router',
+        resource_view=ResourceView([]),
+    )
+    assert candidate is not None
+    assert await scheduler.apply_candidate_to_instance(
+        None, model, row, candidate, commit=False, admission={row.id: row}
+    )
+    assert row.worker_id == 1
+    assert row.name == expected_name
+    assert row.restart_count == expected_generation
+    if expected_generation == 4:
+        assert row.port is None and row.ports is None and row.pid is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
     ('allowed', 'tried', 'eligible'),
     [
         (None, [1, 2], {3}),

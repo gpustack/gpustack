@@ -1878,14 +1878,16 @@ class ServeManager(ContainerLogPersister):
         observed = list_workloads()
         if observed is None or not names:
             return False
-        names.update(
-            item.name
-            for item in observed
-            if (getattr(item, "labels", None) or {}).get(
-                "gpustack.ai/model-instance-id"
+        scoped_router = mi.role == RoleNameEnum.ROUTER.value and not mi.spans_workers
+        if not scoped_router:
+            names.update(
+                item.name
+                for item in observed
+                if (getattr(item, "labels", None) or {}).get(
+                    "gpustack.ai/model-instance-id"
+                )
+                == str(mi.id)
             )
-            == str(mi.id)
-        )
         for name in sorted(names):
             current = get_workload(name)
             owner = (getattr(current, "labels", None) or {}).get(
@@ -1976,15 +1978,21 @@ class ServeManager(ContainerLogPersister):
             self._assigned_ports.setdefault(mi.id, set()).update(
                 model_instance_ports(mi, self._worker_id)
             )
-            for known in (mi, local):
-                metadata = (
-                    known.get_deployment_metadata(self._worker_id) if known else None
-                )
-                if metadata is not None:
-                    names.add(metadata.name)
-            persistence = self._log_persistence.get(mi.id)
-            if getattr(persistence, 'workload_name', None):
-                names.add(persistence.workload_name)
+            if mi.role == RoleNameEnum.ROUTER.value and not mi.spans_workers:
+                # Another Router generation can share the instance ID, not this name.
+                names.add(mi.name)
+            else:
+                for known in (mi, local):
+                    metadata = (
+                        known.get_deployment_metadata(self._worker_id)
+                        if known
+                        else None
+                    )
+                    if metadata is not None:
+                        names.add(metadata.name)
+                persistence = self._log_persistence.get(mi.id)
+                if getattr(persistence, 'workload_name', None):
+                    names.add(persistence.workload_name)
             if mi.id in self._starting_model_instances:
                 return False
         return self._confirm_legacy_stop(mi, current, names, delete_logs)
@@ -3511,6 +3519,13 @@ class ServeManager(ContainerLogPersister):
 
         if is_main_worker:
             with self._model_instance_start_lock:
+                local = self._model_instance_by_instance_id.get(mi.id)
+                if (
+                    mi.role == RoleNameEnum.ROUTER.value
+                    and local is not None
+                    and (local.restart_count or 0) > (mi.restart_count or 0)
+                ):
+                    return
                 self._model_instance_by_instance_id[mi.id] = mi
             # Return if all subordinate workers aren't running.
             if (
@@ -5128,6 +5143,20 @@ class ServeManager(ContainerLogPersister):
             ):
                 self._start_model_instance(mi)
             return
+        if mi.role == RoleNameEnum.ROUTER.value:
+            try:
+                current = self._clientset.model_instances.get(id=mi.id, use_cache=False)
+            except NotFoundException:
+                return
+            if (
+                current.worker_id != self._worker_id
+                or not _same_readiness_assignment(mi, current)
+                or mi.name != current.name
+                or current.state != ModelInstanceStateEnum.SCHEDULED
+                or current.draining_since is not None
+                or model_instance_legacy_stop(current) is not None
+            ):
+                return
         self._stop_model_instance(mi, clear_restart_backoff=False)
         self._start_model_instance(mi)
 
@@ -5330,6 +5359,13 @@ class ServeManager(ContainerLogPersister):
             return self._stop_managed_model_instance(
                 mi, self._managed_stopping.get(key, delete_logs)
             )
+        local = self._model_instance_by_instance_id.get(mi.id)
+        if (
+            mi.role == RoleNameEnum.ROUTER.value
+            and local is not None
+            and (local.restart_count or 0) > (mi.restart_count or 0)
+        ):
+            return
         logger.debug(f"Stopping model instance {mi.name or mi.id}")
 
         # Stop container log persistence thread

@@ -135,6 +135,7 @@ from gpustack.utils.gpu import group_gpu_ids_by_worker
 from gpustack.utils.diffusion import diffusion_model_category
 from gpustack.utils.math import largest_power_of_2_leq
 from gpustack.utils.model_source import get_draft_model_source
+from gpustack.utils.name import router_recovery_workload_name
 from gpustack.utils.vllm_topology import manual_dp_enabled, vllm_lb_mode
 from gpustack.scheduler.calculator import get_pretrained_config_with_workers
 from sqlalchemy.orm.attributes import flag_modified
@@ -972,6 +973,22 @@ async def apply_candidate_to_instance(
         return False
     model_instance.state = ModelInstanceStateEnum.SCHEDULED
     model_instance.state_message = ""
+    if (
+        model_instance.role == RoleNameEnum.ROUTER.value
+        and model_instance.worker_id is not None
+        and model_instance.worker_id != candidate.worker.id
+    ):
+        # Late cleanup on the old Worker must never address the new workload.
+        model_instance.restart_count = (model_instance.restart_count or 0) + 1
+        model_instance.name = router_recovery_workload_name(
+            model_instance.id, model_instance.restart_count
+        )
+        model_instance.pid = None
+        model_instance.port = None
+        model_instance.ports = None
+        model_instance.named_ports = None
+        model_instance.router_peer_snapshot = None
+        model_instance.model_config_snapshot = None
     model_instance.worker_id = candidate.worker.id
     model_instance.worker_name = candidate.worker.name
     model_instance.worker_ip = candidate.worker.ip

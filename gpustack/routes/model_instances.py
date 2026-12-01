@@ -18,6 +18,7 @@ from gpustack.server.services import ModelInstanceService
 from gpustack.server.controllers import model_members_stale
 from gpustack.server.worker_request import request_to_worker, stream_to_worker
 from gpustack.utils.command import resolve_executor_backend
+from gpustack.utils.name import is_router_recovery_workload_name
 from gpustack.worker.logs import LogOptionsDep
 from gpustack.api.exceptions import (
     HTTPException as APIHTTPException,
@@ -1251,6 +1252,8 @@ async def create_model_instance(
         raise NotFoundException(message="Model not found")
     parent = await Model.one_by_id(session, model_instance_in.model_id)
     assert_resource_visible(ctx, parent, not_found_message="Model not found")
+    if is_router_recovery_workload_name(model_instance_in.name):
+        raise BadRequestException(message="Router recovery workload names are reserved")
     # Instances inherit the authorized model's tenant and cluster scope.
     # Explicit bindings must agree with the parent, including a NULL cluster.
     for field in ("owner_principal_id", "cluster_id"):
@@ -1770,6 +1773,26 @@ def _merge_legacy_stop_report(instance, ctx, report, current_worker):
     return servers
 
 
+def _preserve_router_identity(
+    instance: ModelInstance,
+    update: ModelInstanceUpdate,
+    reporting_worker_id: Optional[int],
+) -> None:
+    if instance.role == RoleNameEnum.ROUTER.value:
+        _validate_router_worker_update(instance, update, reporting_worker_id)
+        if update.name != instance.name:
+            raise ConflictException(message="Router workload name is server-owned")
+        if update.role != instance.role:
+            raise ConflictException(message="Router role is server-owned")
+        update.computed_resource_claim = instance.computed_resource_claim
+    elif getattr(update.computed_resource_claim, 'cpu_millicores', None) is not None:
+        raise BadRequestException(
+            message="Router CPU reservations are made by the scheduler"
+        )
+    if update.name != instance.name and is_router_recovery_workload_name(update.name):
+        raise BadRequestException(message="Router recovery workload names are reserved")
+
+
 def _preserve_managed_fields(
     instance: ModelInstance,
     update: ModelInstanceUpdate,
@@ -1782,13 +1805,7 @@ def _preserve_managed_fields(
     incoming = get_model_instance_workloads(update)
     guard = model_instance_legacy_stop(instance)
     rejection = router_cpu_rejection(instance)
-    if instance.role == RoleNameEnum.ROUTER.value:
-        _validate_router_worker_update(instance, update, reporting_worker_id)
-        update.computed_resource_claim = instance.computed_resource_claim
-    elif getattr(update.computed_resource_claim, 'cpu_millicores', None) is not None:
-        raise BadRequestException(
-            message="Router CPU reservations are made by the scheduler"
-        )
+    _preserve_router_identity(instance, update, reporting_worker_id)
     if (
         update.distributed_servers is None
         and instance.distributed_servers is not None
@@ -1873,6 +1890,10 @@ def _validate_router_worker_update(
     worker_id: Optional[int],
 ) -> None:
     if worker_id is None:
+        if update.worker_id != instance.worker_id or (update.restart_count or 0) != (
+            instance.restart_count or 0
+        ):
+            raise ConflictException(message="Router assignment is server-owned")
         return
     if worker_id != instance.worker_id or worker_id != update.worker_id:
         raise ConflictException(message="Report does not match the active Router")
@@ -2090,12 +2111,9 @@ async def _update_model_instance(session, ctx, id, model_instance_in):
     current_worker = (
         await _locked_reporting_worker(session, ctx) if worker_report else None
     )
-    if worker_report:
-        model_instance = await ModelInstance.one_by_id(
-            session, id, for_update=True, refresh=True
-        )
-    else:
-        model_instance = await ModelInstance.one_by_id(session, id, for_update=True)
+    model_instance = await ModelInstance.one_by_id(
+        session, id, for_update=True, refresh=True
+    )
     assert_resource_visible(
         ctx,
         model_instance,

@@ -5293,6 +5293,31 @@ def test_legacy_stop_reaps_owned_zombie_before_orphan_identity_scan(
     terminate.assert_not_called()
 
 
+def test_legacy_router_cleanup_does_not_delete_replacement(managed, monkeypatch):
+    s = managed
+    old = s.instance
+    old.role = 'router'
+    old.distributed_servers = None
+    labels = {'gpustack.ai/model-instance-id': str(old.id)}
+    retired = SimpleNamespace(name=old.name, labels=labels)
+    replacement = SimpleNamespace(name=f'{old.name}-replacement', labels=labels)
+    s.runtime.append(retired)
+    remove = s.delete.side_effect
+
+    def delete_after_replacement_exists(name):
+        s.runtime.append(replacement)
+        remove(name)
+
+    s.delete.side_effect = delete_after_replacement_exists
+    monkeypatch.setattr(s.serve, '_legacy_preparers_absent', lambda _: True)
+
+    s.serve._legacy_stop_runtime_absent(old, {old.name})
+    s.serve._legacy_stop_runtime_absent(old, {old.name})
+
+    s.delete.assert_called_once_with(old.name)
+    assert s.runtime == [replacement]
+
+
 @pytest.mark.parametrize('event_type', [EventType.DELETED, EventType.UPDATED])
 def test_ordinary_deleted_manifest_cleans_all_local_rank_tasks(managed, event_type):
     state = managed
