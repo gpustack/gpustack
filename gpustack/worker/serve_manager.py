@@ -374,6 +374,14 @@ class _LocalPortReservationChanged(RuntimeError):
         self.ports = ports
 
 
+def _same_readiness_assignment(observed, current) -> bool:
+    return (
+        observed.worker_id == current.worker_id
+        and (observed.restart_count or 0) == (current.restart_count or 0)
+        and get_model_instance_workloads(current) is None
+    )
+
+
 def _model_lifecycle(method, *, blocking: bool = True):
     @wraps(method)
     def serialized(self, *args, **kwargs):
@@ -516,6 +524,7 @@ class ServeManager(ContainerLogPersister):
         # the state sync, for the optional periodic backstop. Starts "now" so
         # the first forced reconciliation is one full period in, not immediate.
         self._last_state_reconcile_time: float = time.time()
+        self._refresh_after_readiness_conflict = threading.Event()
 
         os.makedirs(self._serve_log_dir, exist_ok=True)
 
@@ -2178,12 +2187,22 @@ class ServeManager(ContainerLogPersister):
         # during a reconnect window can see an empty-but-"authoritative" cache
         # and surface healthy instances as stale. So confirm reap candidates
         # against a fresh, unpaginated, uncached fetch — this only touches the
-        # DB when something looks reapable or on the periodic reconciliation.
-        if reap_ids or force_authoritative:
-            response = self._clientset.model_instances.list(
-                params={"page": -1},
-                use_cache=False,
-            )
+        # DB when there is a conflict, a reap candidate, or a scheduled check.
+        readiness_conflict = self._refresh_after_readiness_conflict.is_set()
+        if reap_ids or force_authoritative or readiness_conflict:
+            # A rejected readiness observation may refer to a former assignment.
+            # Reuse the same authoritative view for reaping and fresh probes.
+            if readiness_conflict:
+                self._refresh_after_readiness_conflict.clear()
+            try:
+                response = self._clientset.model_instances.list(
+                    params={"page": -1},
+                    use_cache=False,
+                )
+            except Exception:
+                if readiness_conflict:
+                    self._refresh_after_readiness_conflict.set()
+                raise
             # Any successful authoritative fetch counts as a reconciliation —
             # whether triggered by the timer or by a reap candidate — so reset
             # the timer here (list() raises on API failure, so a failed fetch
@@ -5119,6 +5138,13 @@ class ServeManager(ContainerLogPersister):
                 id=mi.id,
                 report=build_member_state_report(mi, self._worker_id, **fields),
             )
+        if (
+            fields.get("state", mi.state) == ModelInstanceStateEnum.RUNNING
+            and get_model_instance_workloads(mi) is None
+        ):
+            return self._update_model_instance(
+                mi.id, readiness_observation=mi, **fields
+            )
         return self._update_model_instance(mi.id, **fields)
 
     def _uses_group_recovery(self, mi: ModelInstance) -> bool:
@@ -5134,17 +5160,36 @@ class ServeManager(ContainerLogPersister):
             raise RuntimeError('Instance recovery policy is not initialized')
         return requires_group_recovery(mi)
 
-    def _update_model_instance(self, id: int, **kwargs):
+    def _update_model_instance(
+        self,
+        id: int,
+        *,
+        readiness_observation: Optional[ModelInstance] = None,
+        **kwargs,
+    ):
         """
         Update model instance with given fields.
 
         Args:
             id: The ID of the model instance to update.
+            readiness_observation: The legacy assignment on which readiness was observed.
             **kwargs: The fields to update, group by field name and value.
         """
 
         try:
             mi_public = self._clientset.model_instances.get(id=id)
+            if readiness_observation is not None:
+                # Keep the report in the generation that supplied the probe
+                # target. A cached GET can be either ahead of or behind it.
+                if not _same_readiness_assignment(readiness_observation, mi_public):
+                    mi_public = self._clientset.model_instances.get(
+                        id=id, use_cache=False
+                    )
+                    if not _same_readiness_assignment(readiness_observation, mi_public):
+                        self._refresh_after_readiness_conflict.set()
+                        raise RuntimeError(
+                            "Instance assignment changed during readiness check"
+                        )
             if get_model_instance_workloads(mi_public) is not None:
                 current = self._clientset.model_instances.get(id=id, use_cache=False)
                 tracked = self._model_instance_by_instance_id.get(id)
@@ -5166,6 +5211,10 @@ class ServeManager(ContainerLogPersister):
             logger.warning(
                 f"Model instance with ID {id} not found when trying to update."
             )
+        except HTTPException as exc:
+            if readiness_observation is not None and exc.status_code == 409:
+                self._refresh_after_readiness_conflict.set()
+            raise
 
     def _stop_model_instance(
         self,
