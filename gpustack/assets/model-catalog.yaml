@@ -54,6 +54,8 @@ model_sets:
       source: huggingface
       huggingface_repo_id: Qwen/Qwen3-0.6B
       backend: vLLM
+      env:
+        GPUSTACK_VLLM_AUTO_QWEN3_REASONING_PARSER: "1"
       backend_parameters:
         - --reasoning-parser=deepseek_r1
         - --max-model-len=8192

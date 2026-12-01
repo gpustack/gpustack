@@ -1718,7 +1718,26 @@ def test_sglang_local_kv_cache_has_no_accelerator_gate():
     ]
 
 
-def test_vllm_command_args_include_late_system_flags_as_injected():
+@pytest.mark.parametrize(
+    'opt_in,runner_version,user_args,expected_parser',
+    [
+        (False, '0.33.0', [], None),
+        (True, '0.33.0', [], None),
+        (True, '0.8.3', ['--reasoning-parser=deepseek_r1'], 'deepseek_r1'),
+        (True, '0.8.5', ['--reasoning-parser=deepseek_r1'], 'deepseek_r1'),
+        (True, None, ['--reasoning-parser=deepseek_r1'], 'deepseek_r1'),
+        (True, 'custom-tag', ['--reasoning-parser=deepseek_r1'], 'deepseek_r1'),
+        (False, '0.33.0', ['--reasoning-parser=deepseek_r1'], 'deepseek_r1'),
+        (True, '0.33.0', ['--reasoning-parser=deepseek_r1'], 'qwen3'),
+        (True, '0.33.0', ['--reasoning-parser', 'deepseek_r1'], 'qwen3'),
+        (True, '0.33.0', ['--reasoning-parser=other'], 'other'),
+    ],
+)
+def test_vllm_command_args_include_late_system_flags_as_injected(
+    opt_in, runner_version, user_args, expected_parser
+):
+    from gpustack.utils.command import find_parameter
+
     backend = VLLMServer.__new__(VLLMServer)
     backend.inference_backend = None
     backend._model_path = "/models/llm"
@@ -1734,7 +1753,8 @@ def test_vllm_command_args_include_late_system_flags_as_injected():
     backend._model = types.SimpleNamespace(
         name="llm",
         backend=BackendEnum.VLLM,
-        backend_parameters=[],
+        backend_parameters=[*user_args, '--max-model-len=8192'],
+        env={'GPUSTACK_VLLM_AUTO_QWEN3_REASONING_PARSER': '1'} if opt_in else None,
         backend_version=None,
         image_name=None,
         categories=[],
@@ -1747,7 +1767,16 @@ def test_vllm_command_args_include_late_system_flags_as_injected():
         types.SimpleNamespace(vendor="NVIDIA", arch_family=None)
     ]
 
-    arguments, injected = backend._build_command_args(port=4000, is_distributed=False)
+    arguments, injected = backend._build_command_args(
+        port=4000, is_distributed=False, runner_version=runner_version
+    )
+    assert (
+        find_parameter(arguments, ['reasoning-parser'], tokenized=True)
+        == expected_parser
+    )
+    assert sum(arg.partition('=')[0] == '--reasoning-parser' for arg in arguments) == (
+        0 if expected_parser is None else 1
+    )
 
     assert arguments[-6:] == [
         "--host",
@@ -1757,7 +1786,13 @@ def test_vllm_command_args_include_late_system_flags_as_injected():
         "--served-model-name",
         "llm",
     ]
-    assert injected == [
+    assert backend._model.backend_parameters == [*user_args, '--max-model-len=8192']
+    assert '--max-model-len=8192' in arguments
+    assert injected == (
+        ["--reasoning-parser=qwen3"]
+        if expected_parser == 'qwen3' and len(user_args) == 1
+        else ["--reasoning-parser", "qwen3"] if expected_parser == 'qwen3' else []
+    ) + [
         "--host",
         "192.168.50.10",
         "--port",
@@ -1765,6 +1800,34 @@ def test_vllm_command_args_include_late_system_flags_as_injected():
         "--served-model-name",
         "llm",
     ]
+
+
+@pytest.mark.parametrize('explicit_entrypoint', [False, True])
+def test_vllm_catalog_parser_survives_role_env_and_preserves_entrypoint(
+    explicit_entrypoint,
+):
+    fallback = [] if explicit_entrypoint else ['--reasoning-parser=deepseek_r1']
+    backend = _vllm_backend_for_composition('prefill', [], fallback)
+    backend._model_spec = types.SimpleNamespace(
+        env={'GPUSTACK_VLLM_AUTO_QWEN3_REASONING_PARSER': '1'}
+    )
+    backend._model.env = {'ROLE_SETTING': '1'}
+    entrypoint = ['vllm', 'serve']
+    if explicit_entrypoint:
+        entrypoint.append('--reasoning-parser=deepseek_r1')
+    argv, _ = backend._build_command_args(
+        port=4000, is_distributed=False, entrypoint=entrypoint, runner_version='0.33.0'
+    )
+    flags = [
+        token
+        for token in entrypoint + argv
+        if token.partition('=')[0] == '--reasoning-parser'
+    ]
+    assert flags == (
+        ['--reasoning-parser=deepseek_r1']
+        if explicit_entrypoint
+        else ['--reasoning-parser=qwen3']
+    )
 
 
 def test_vllm_command_args_exclude_user_backend_parameters_from_injected():
@@ -4067,7 +4130,10 @@ def test_sglang_smg_policy_rejects_unknown_capabilities(parameters, dependencies
         split_sglang_smg_parameters(parameters, dependencies)
 
 
-def test_resolved_image_capabilities_follow_selected_runner_and_reset(monkeypatch):
+@pytest.mark.parametrize('source_type', [None, 'official', 'url'])
+def test_resolved_image_capabilities_follow_selected_runner_and_reset(
+    monkeypatch, source_type
+):
     import gpustack.worker.backends.base as base_module
 
     runner = _make_versioned_runner('13.0', 'selected-image')
@@ -4085,12 +4151,18 @@ def test_resolved_image_capabilities_follow_selected_runner_and_reset(monkeypatc
     )
     server.inference_backend = None
     server._get_device_info = lambda: ('cuda', '13.0', None)
-    server._fetch_runner_overrides = lambda: []
+    server._fetch_runner_overrides = lambda: (
+        [types.SimpleNamespace(source_type=source_type)] if source_type else []
+    )
     assert server._resolve_image()[0] == 'selected-image'
     assert server._resolved_image_dependencies == {'sglang-router': '0.3.2'}
+    assert server._resolved_official_runner_version == (
+        None if source_type == 'url' else '0.10.2'
+    )
     server._model.image_name = 'custom-image'
     assert server._resolve_image()[0] == 'custom-image'
     assert server._resolved_image_dependencies is None
+    assert server._resolved_official_runner_version is None
 
 
 def test_ordinary_sglang_legacy_launcher_does_not_forward_smg_policy():
