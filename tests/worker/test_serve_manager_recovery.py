@@ -6,7 +6,7 @@ import asyncio
 import httpx
 import pytest
 
-from gpustack.api.exceptions import NotFoundException
+from gpustack.api.exceptions import HTTPException, NotFoundException
 from gpustack.schemas.models import (
     BackendEnum,
     DistributedServerCoordinateModeEnum,
@@ -302,6 +302,152 @@ def test_recovered_subordinate_unblocks_main_health_check(recovery, mode):
     for client in recovery.clients:
         client.model_instances.update.assert_not_called()
         client.workers.get.assert_not_called()
+
+
+@pytest.mark.parametrize("change", ["restart", "reassign"])
+def test_legacy_readiness_conflict_reobserves_assignment_without_blocking_peers(
+    recovery, monkeypatch, change
+):
+    manager = recovery.managers[0]
+    client = recovery.clients[0].model_instances
+    old = recovery.instance.model_copy(deep=True)
+    old.distributed_servers = None
+    old.worker_id = 1
+    old.restart_count = 0
+    second = old.model_copy(deep=True, update={"id": 9, "name": "peer"})
+    rows = {old.id: old, second.id: second}
+    stale = old.model_copy(deep=True)
+    changed_on_server = False
+    events = []
+    manager._model_instance_by_instance_id[old.id] = old
+    stop = MagicMock()
+    monkeypatch.setattr(manager, "_stop_model_instance", stop)
+
+    def listing(params=None, use_cache=True):
+        if not use_cache:
+            events.append("refresh")
+        return SimpleNamespace(
+            items=[
+                item.model_copy(deep=True)
+                for item in ([stale, rows[second.id]] if use_cache else rows.values())
+            ]
+        )
+
+    def get(id, use_cache=True):
+        if id == old.id and not use_cache:
+            events.append("refresh")
+        row = stale if id == old.id and use_cache else rows[id]
+        return row.model_copy(deep=True)
+
+    def ready(backend, mi, *args):
+        events.append(("probe", mi.id, mi.restart_count, mi.port))
+        return True
+
+    def update(id, model_update):
+        nonlocal changed_on_server
+        events.append(("put", id, model_update.restart_count, model_update.port))
+        if id == old.id and not changed_on_server:
+            changed_on_server = True
+            rows[id] = old.model_copy(
+                deep=True,
+                update={
+                    "worker_id": 2 if change == "reassign" else 1,
+                    "restart_count": 1,
+                    "port": 8001,
+                },
+            )
+        if (model_update.restart_count, model_update.worker_id) != (
+            rows[id].restart_count,
+            rows[id].worker_id,
+        ):
+            raise HTTPException(
+                409, "Conflict", "Readiness report does not match the active assignment"
+            )
+        rows[id].state = model_update.state
+        return rows[id]
+
+    client.list.side_effect = listing
+    client.get.side_effect = get
+    client.update.side_effect = update
+    monkeypatch.setattr(serve_manager, "is_ready", ready)
+    manager.sync_model_instances_state()
+    assert events == [
+        ("probe", old.id, 0, 8000),
+        ("put", old.id, 0, 8000),
+        ("probe", second.id, 0, 8000),
+        ("put", second.id, 0, 8000),
+    ]
+    events.clear()
+    manager.sync_model_instances_state()
+    assert events[0] == "refresh"
+    if change == "reassign":
+        stop.assert_called_once_with(old, delete_logs=True)
+    else:
+        stop.assert_not_called()
+    requests = [event for event in events if event != "refresh"]
+    assert requests == (
+        []
+        if change == "reassign"
+        else [("probe", old.id, 1, 8001), ("put", old.id, 1, 8001)]
+    )
+
+
+def test_legacy_readiness_cannot_cross_a_reassignment_during_probe(
+    recovery, monkeypatch
+):
+    old = recovery.instance.model_copy(deep=True)
+    old.distributed_servers = None
+    old.restart_count = 0
+    current = old.model_copy(deep=True, update={"restart_count": 1, "port": 8001})
+    client = recovery.clients[0].model_instances
+    client.list.side_effect = lambda: SimpleNamespace(items=[old])
+    client.get.side_effect = lambda **kwargs: current
+    probes = []
+
+    def ready(backend, mi, *args):
+        probes.append((mi.id, mi.restart_count, mi.port))
+        return True
+
+    monkeypatch.setattr(serve_manager, "is_ready", ready)
+    recovery.managers[0].sync_model_instances_state()
+
+    assert probes == [(old.id, 0, 8000)]
+    client.update.assert_not_called()
+
+
+@pytest.mark.parametrize("status", [409, 503])
+def test_only_readiness_conflicts_force_refresh_and_failed_refresh_is_retried(
+    recovery, status
+):
+    manager = recovery.managers[0]
+    client = recovery.clients[0].model_instances
+    mi = recovery.instance
+    mi.distributed_servers = None
+    error = HTTPException(
+        status, "Conflict" if status == 409 else "Unavailable", "rejected"
+    )
+    client.update.side_effect = error
+    with pytest.raises(HTTPException) as raised:
+        manager._report_model_instance(mi, state=ModelInstanceStateEnum.RUNNING)
+    assert raised.value is error
+
+    reads = []
+
+    def listing(params=None, use_cache=True):
+        reads.append(use_cache)
+        if not use_cache and reads.count(False) == 1:
+            raise httpx.ReadTimeout("server unavailable")
+        return SimpleNamespace(items=[])
+
+    client.list.side_effect = listing
+    if status == 409:
+        with pytest.raises(httpx.ReadTimeout):
+            manager.sync_model_instances_state()
+    manager.sync_model_instances_state()
+    manager.sync_model_instances_state()
+    assert reads == (
+        [True, False, True, False, True] if status == 409 else [True, True]
+    )
 
 
 @pytest.mark.parametrize("initially_ready", [True, False])

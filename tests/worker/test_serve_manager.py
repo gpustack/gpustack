@@ -3887,7 +3887,7 @@ def test_state_sync_waits_for_sglang_health_before_running(
         patch.object(manager, "_ensure_container_log_persistence"),
         patch.object(manager, "_get_model", return_value=model),
         patch.object(manager, "_get_health_check_path", return_value=health_check_path),
-        patch.object(manager, "_update_model_instance") as update,
+        patch.object(manager, "_report_model_instance") as update,
         patch(
             "gpustack.worker.serve_manager.get_meta_from_running_instance",
             return_value={},
@@ -3903,7 +3903,7 @@ def test_state_sync_waits_for_sglang_health_before_running(
         manager.sync_model_instances_state()
 
     update.assert_called_once_with(
-        mi.id, state=ModelInstanceStateEnum.RUNNING, state_message=""
+        mi, state=ModelInstanceStateEnum.RUNNING, state_message=""
     )
     requested_path = health_check_path or "/health"
     assert [call.args[0] for call in get.call_args_list] == [
@@ -3952,7 +3952,7 @@ def test_state_sync_continues_after_model_is_deleted(cache_deleted_model):
         patch.object(manager, "_is_provisioning", return_value=False),
         patch.object(manager, "_ensure_container_log_persistence"),
         patch.object(manager, "_get_health_check_path", return_value=None),
-        patch.object(manager, "_update_model_instance") as update,
+        patch.object(manager, "_report_model_instance") as update,
         patch(
             "gpustack.worker.serve_manager.get_meta_from_running_instance",
             return_value={},
@@ -3963,7 +3963,7 @@ def test_state_sync_continues_after_model_is_deleted(cache_deleted_model):
         manager.sync_model_instances_state()
 
     update.assert_called_once_with(
-        ready.id, state=ModelInstanceStateEnum.RUNNING, state_message=""
+        ready, state=ModelInstanceStateEnum.RUNNING, state_message=""
     )
 
 
