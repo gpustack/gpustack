@@ -5065,10 +5065,14 @@ class ServeManager(ContainerLogPersister):
                 id=mi.id,
                 report=build_member_state_report(mi, self._worker_id, **fields),
             )
-        if (
-            fields.get("state", mi.state) == ModelInstanceStateEnum.RUNNING
-            and get_model_instance_workloads(mi) is None
-        ):
+        readiness = fields.get(
+            "state", mi.state
+        ) == ModelInstanceStateEnum.RUNNING or any(
+            isinstance(value, ModelInstanceSubordinateWorker)
+            and value.state == ModelInstanceStateEnum.RUNNING
+            for value in fields.values()
+        )
+        if readiness and get_model_instance_workloads(mi) is None:
             return self._update_model_instance(
                 mi.id, readiness_observation=mi, **fields
             )
