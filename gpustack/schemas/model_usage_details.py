@@ -9,6 +9,14 @@ from gpustack.mixins import BaseModelMixin
 from gpustack.schemas.common import UTCDateTime
 from gpustack.schemas.model_usage import OperationEnum
 
+# The only two outcomes a usage-detail row can record: ``200`` for a request
+# that completed, ``500`` for one that failed or was interrupted. The gateway
+# plugin reports the value; a report without one is classified by ingest from
+# ``completed`` (see ``metrics_collector._resolve_status_code``).
+USAGE_STATUS_OK = 200
+USAGE_STATUS_ERROR = 500
+USAGE_STATUS_CODES = (USAGE_STATUS_OK, USAGE_STATUS_ERROR)
+
 
 class ModelUsageDetails(SQLModel, BaseModelMixin, table=True):
     """
@@ -88,6 +96,14 @@ class ModelUsageDetails(SQLModel, BaseModelMixin, table=True):
     completed: bool = Field(
         default=False,
         sa_column=Column(Boolean, nullable=False, server_default=false()),
+    )
+    # Per-request outcome, ``USAGE_STATUS_OK`` (200) or ``USAGE_STATUS_ERROR``
+    # (500). Two values on purpose: the audit page and billing reconciliation
+    # need "did this request succeed", not the full HTTP status vocabulary, and
+    # a 200 / 500 pair keeps the filter and the export column unambiguous.
+    status_code: int = Field(
+        default=USAGE_STATUS_ERROR,
+        sa_column=Column(Integer, nullable=False, server_default="500"),
     )
     operation: Optional[OperationEnum] = Field(default=None)
     # Wall-clock anchors reported by the proxy (UnixMilli on the wire,
@@ -200,6 +216,10 @@ class ModelUsageDetailsArchive(SQLModel, BaseModelMixin, table=True):
     completed: bool = Field(
         default=False,
         sa_column=Column(Boolean, nullable=False, server_default=false()),
+    )
+    status_code: int = Field(
+        default=USAGE_STATUS_ERROR,
+        sa_column=Column(Integer, nullable=False, server_default="500"),
     )
     operation: Optional[OperationEnum] = Field(default=None)
     started_at: Optional[datetime] = Field(
