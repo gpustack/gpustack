@@ -137,7 +137,9 @@ async def test_seen_row_leaving_query_is_removed_by_id(monkeypatch):
     monkeypatch.setattr(GPUInstanceType, "subscribe", subscribe)
     frames = [
         json.loads(frame)
-        async for frame in GPUInstanceType.streaming(fuzzy_fields={"name": "a10"})
+        async for frame in GPUInstanceType.streaming(
+            fuzzy_fields={"name": "a10"}, send_delete_for_previously_delivered=True
+        )
     ]
     assert [f["type"] for f in frames] == [2, 3, 1, 3]
     assert frames[1]["data"] == {"id": 7}
@@ -154,7 +156,8 @@ async def test_seen_id_only_delete_needs_no_row_for_the_predicate(monkeypatch):
     frames = [
         json.loads(frame)
         async for frame in GPUInstanceType.streaming(
-            filter_func=lambda row: row.cluster_id == 1
+            filter_func=lambda row: row.cluster_id == 1,
+            send_delete_for_previously_delivered=True,
         )
     ]
     assert frames[-1]["type"] == EventType.DELETED.value
