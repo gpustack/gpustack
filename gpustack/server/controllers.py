@@ -190,6 +190,7 @@ from gpustack.server.sources.core import gather_and_merge, sha256_of
 from gpustack.server.bus import (
     Event,
     EventType,
+    changed_scalar,
     event_bus,
     event_changed,
     event_field,
@@ -1078,11 +1079,10 @@ class CacheServiceController:
                 EventType.DELETED,
             ):
                 continue
-            # An id-only DELETE payload (see Event) cannot tell us which
-            # cluster to reconcile, which reads the same as a worker with no
-            # cluster: nothing to do here, and the resync loop heals it.
             cluster_id = event_field(event.data, "cluster_id")
             if cluster_id is None:
+                if event.type == EventType.DELETED:
+                    self._resync_requested.set()
                 continue
             # Of the update stream, only (un)soft-deletion and label
             # changes (which move a worker in or out of per_node services'
@@ -7282,21 +7282,6 @@ class ClusterController:
             raise
 
 
-def _changed_scalar(value: Any) -> Any:
-    """Normalize a ``changed_fields`` scalar side to its plain value.
-
-    The two producers of change events store different shapes for a
-    scalar column: the local ``find_history`` path records
-    ``(hist.deleted, hist.added)`` — sequences that are empty on the
-    None side of a None↔value transition — while the cross-instance
-    ``detect_changes`` path records a flat ``(old, new)``. Both
-    collapse to the scalar (None included).
-    """
-    if isinstance(value, (tuple, list)):
-        return value[0] if value else None
-    return value
-
-
 async def notify_model_ai_proxy_change(
     session: AsyncSession, model_ids: "Set[int]"
 ) -> None:
@@ -7631,16 +7616,16 @@ class ModelProviderController:
                     return
         else:
             config_change = changed.get("config")
-            # _changed_scalar normalizes both producer shapes: the local
+            # changed_scalar normalizes both producer shapes: the local
             # find_history path stores ([old], [new]) and the cross-instance
             # detect_changes path stores a flat (old, new).
             old_value = (
-                _changed_scalar(config_change[0])
+                changed_scalar(config_change[0])
                 if config_change and len(config_change) > 0
                 else None
             )
             new_value = (
-                _changed_scalar(config_change[1])
+                changed_scalar(config_change[1])
                 if config_change and len(config_change) > 1
                 else None
             )
@@ -7705,15 +7690,19 @@ class ModelProviderController:
         if "config" not in changed_fields:
             return
 
-        # the changed field "config" must have old and new value, otherwise it's not a valid update event for config change.
-        # index 0 of the tuple is the old value, index 1 is the new value.
-        # each value must be a list with only 1 element as it is a norman field instead of relationship field.
-        old_config = changed_fields["config"][0][0]
-        if isinstance(changed_fields["config"][0][0], BaseModel):
-            old_config = changed_fields["config"][0][0].model_dump()
-        new_config = changed_fields["config"][1][0]
-        if isinstance(changed_fields["config"][1][0], BaseModel):
-            new_config = changed_fields["config"][1][0].model_dump()
+        old_config, new_config = (
+            changed_scalar(side) for side in changed_fields["config"]
+        )
+        old_config = (
+            old_config.model_dump()
+            if isinstance(old_config, BaseModel)
+            else old_config or {}
+        )
+        new_config = (
+            new_config.model_dump()
+            if isinstance(new_config, BaseModel)
+            else new_config or {}
+        )
 
         # use hardcoded fields to determine whether to notify.
         # For ProviderConfigType, including:
@@ -7944,8 +7933,8 @@ class ModelRouteTargetController:
                     await notify_model_ai_proxy_change(
                         session,
                         {
-                            _changed_scalar(old_model_id),
-                            _changed_scalar(new_model_id),
+                            changed_scalar(old_model_id),
+                            changed_scalar(new_model_id),
                         },
                     )
         except Exception as e:
