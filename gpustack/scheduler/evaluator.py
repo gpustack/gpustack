@@ -638,7 +638,7 @@ async def evaluate_group(
         view.root,
         demands,
         capacity,
-        view.scopes(),
+        view.scopes() if demands else view.layers,
         gather_request(group_model),
         attendants=attendants,
     )

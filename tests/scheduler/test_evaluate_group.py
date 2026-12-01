@@ -83,6 +83,7 @@ async def _run(placement, commit_map=None, spec=None, workers=None, demand_map=N
     view = SimpleNamespace(
         root=SimpleNamespace(descendant_worker_ids=lambda: [1, 2]),
         scopes=lambda: [],
+        layers=[],
     )
 
     with (

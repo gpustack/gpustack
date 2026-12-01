@@ -148,6 +148,22 @@ async def test_router_preflight_and_placement_share_cpu_accounting(
 
 
 @pytest.mark.asyncio
+async def test_router_cpu_refusal_is_available_when_another_worker_fits(scheduling):
+    candidate, messages = await scheduler.find_candidate(
+        None,
+        scheduling,
+        _model(),
+        [_worker(1, cores=1), _worker(2)],
+        [],
+        role='router',
+        resource_view=ResourceView([]),
+    )
+
+    assert candidate.worker.id == 2
+    assert 'Worker worker-1: CPU capacity 1000m available' in ''.join(messages)
+
+
+@pytest.mark.asyncio
 async def test_group_slot_simulation_subtracts_its_first_router(scheduling):
     model = _model(cpu=1.5, replicas=2)
     group = GroupCapacity(

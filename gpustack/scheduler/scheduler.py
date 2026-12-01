@@ -254,10 +254,12 @@ class Scheduler:
         Evaluate the model instance's metadata.
         """
         instance_id = instance.id
+        is_router = getattr(instance, 'role', None) == RoleNameEnum.ROUTER.value
         recovering_router = _is_unassigned_recovering_router(instance)
+        evaluation_identity = None
         async with async_session() as session:
             try:
-                if getattr(instance, 'role', None) == RoleNameEnum.ROUTER.value:
+                if is_router:
                     instance = await ModelInstance.one_by_id(
                         session, instance.id, for_update=True, refresh=True
                     )
@@ -287,6 +289,12 @@ class Scheduler:
                         )
                         instance.distributed_servers = servers
                     await ModelInstanceService(session).update(instance)
+                elif is_router:
+                    # The retry is already claimed. Release its row lock before
+                    # querying Workers or parsing remote model metadata.
+                    await session.commit()
+                if is_router:
+                    evaluation_identity = _scheduling_identity(instance)
 
                 # Get available workers for potential remote parsing
                 workers = await Worker.all(session)
@@ -301,7 +309,7 @@ class Scheduler:
                             model, sorted_workers
                         )
                         if await self.check_model_distributability(
-                            session, model, instance
+                            session, model, instance, evaluation_identity
                         ):
                             return
                     else:
@@ -339,20 +347,44 @@ class Scheduler:
                         type(e).__name__,
                     )
                     return
+                logger.error("Failed to evaluate instance %s: %s", instance_id, e)
                 try:
-                    instance.state = ModelInstanceStateEnum.ERROR
                     rejection = router_cpu_rejection(instance)
-                    instance.state_message = (
-                        f"{rejection.message}\n{e}" if rejection else str(e)
+                    await self._record_evaluation_error(
+                        session,
+                        instance,
+                        f"{rejection.message}\n{e}" if rejection else str(e),
+                        evaluation_identity,
                     )
-                    await ModelInstanceService(session).update(instance)
                 except Exception as ue:
                     logger.error(
                         f"Failed to update model instance: {ue}. Original error: {e}"
                     )
 
+    async def _record_evaluation_error(self, session, instance, message, identity):
+        if identity is not None:
+            current = await ModelInstance.one_by_id(
+                session, instance.id, for_update=True, refresh=True
+            )
+            if (
+                current is None
+                or current.deleted_at is not None
+                or _scheduling_identity(current) != identity
+                or current.draining_since is not None
+                or model_instance_legacy_stop(current) is not None
+            ):
+                return
+            instance = current
+        instance.state = ModelInstanceStateEnum.ERROR
+        instance.state_message = message
+        await ModelInstanceService(session).update(instance)
+
     async def check_model_distributability(
-        self, session: AsyncSession, model: Model, instance: ModelInstance
+        self,
+        session: AsyncSession,
+        model: Model,
+        instance: ModelInstance,
+        evaluation_identity=None,
     ):
         if (
             not model.distributable
@@ -361,11 +393,12 @@ class Scheduler:
         ):
             worker_gpu_ids = group_gpu_ids_by_worker(model.gpu_selector.gpu_ids)
             if len(worker_gpu_ids) > 1:
-                instance.state = ModelInstanceStateEnum.ERROR
-                instance.state_message = (
-                    "The model is not distributable to multiple workers."
+                await self._record_evaluation_error(
+                    session,
+                    instance,
+                    "The model is not distributable to multiple workers.",
+                    evaluation_identity,
                 )
-                await ModelInstanceService(session).update(instance)
                 return True
         return False
 
@@ -573,6 +606,14 @@ class Scheduler:
                 logger.debug(
                     f"Model instance(ID: {instance.id}) was deleted before scheduling due"
                 )
+                return
+            if getattr(
+                instance, 'role', None
+            ) == RoleNameEnum.ROUTER.value and _scheduling_identity(
+                model_instance
+            ) != _scheduling_identity(
+                instance
+            ):
                 return
 
             model_instances = await ModelInstance.all(
@@ -1495,7 +1536,7 @@ async def find_candidate(
             "No workers meet the resource requirements."
         ]
         messages.extend(resource_fit_messages)
-    elif candidate and candidate.overcommit:
+    elif candidate and (candidate.overcommit or cpu_only):
         messages.extend(candidates_selector.get_messages())
 
     # Return the candidate and messages.

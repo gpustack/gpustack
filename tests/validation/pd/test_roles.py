@@ -10,6 +10,7 @@ produces a deployment that behaves unlike what the user typed.
 from contextlib import contextmanager
 
 import pytest
+from pydantic import ValidationError
 
 from gpustack.api.exceptions import BadRequestException
 from gpustack.validation.pd.roles import validate_roles
@@ -77,6 +78,15 @@ def test_router_cpu_request_must_be_finite_and_positive(cpu):
 def test_router_accepts_default_or_fractional_cpu(cpu):
     role = RoleSpec(name='router', resources=RoleResources(cpu=cpu))
     validate_roles(_model(roles=[role]))
+
+
+@pytest.mark.parametrize(
+    'memory', [float('nan'), float('inf'), float('-inf'), 'nan', 'inf']
+)
+def test_router_memory_must_parse_as_integer_bytes(memory):
+    with pytest.raises(ValidationError) as error:
+        RoleResources(memory=memory)
+    assert error.value.errors()[0]['loc'] == ('memory',)
 
 
 def test_minimal_pd_group_is_accepted():

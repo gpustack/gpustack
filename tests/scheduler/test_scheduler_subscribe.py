@@ -259,6 +259,13 @@ async def test_recovery_event_survives_coordinator_enrichment(monkeypatch):
     [
         pytest.param('scheduled', None, None, id='already-assigned'),
         pytest.param('pending', None, None, id='claim'),
+        pytest.param('analyzing', None, None, id='release-existing-claim'),
+        pytest.param(
+            'analyzing',
+            'workers',
+            ValueError('stale error'),
+            id='reassigned-during-evaluation',
+        ),
         pytest.param(
             'pending', 'instance', TimeoutError('read timeout'), id='instance-timeout'
         ),
@@ -305,17 +312,26 @@ async def test_recovery_claim_rechecks_the_row_under_lock(
     row = event_row.model_copy(deep=True, update={'state': state})
     if state == 'scheduled':
         row.worker_id = 2
-    db = SimpleNamespace()
+    if state == 'analyzing':
+        row.updated_at -= timedelta(minutes=4)
+        row.distributed_servers.router_cpu_rejection.retry_pending = False
+    db = SimpleNamespace(commit=AsyncMock())
 
     @asynccontextmanager
     async def session():
         yield db
 
     monkeypatch.setattr(scheduling, 'async_session', session)
-    get = AsyncMock(
-        return_value=row,
-        side_effect=[failure, row] if failed_read == 'instance' else None,
-    )
+    refreshed = None
+    if state == 'analyzing' and failure is not None:
+        refreshed = row.model_copy(
+            update={'worker_id': 2, 'state': 'running', 'restart_count': 2}
+        )
+    get = AsyncMock(return_value=row)
+    if failed_read == 'instance':
+        get.side_effect = [failure, row]
+    elif refreshed is not None:
+        get.side_effect = [row, refreshed]
     monkeypatch.setattr(ModelInstance, 'one_by_id', get)
     monkeypatch.setattr(
         scheduling.Model, 'one_by_id', AsyncMock(return_value=SimpleNamespace())
@@ -329,28 +345,44 @@ async def test_recovery_claim_rechecks_the_row_under_lock(
         scheduling, 'prioritize_workers_with_model_files', AsyncMock(return_value=[])
     )
     monkeypatch.setattr(scheduling, 'is_gguf_model', lambda model: False)
-    monkeypatch.setattr(
-        scheduling, 'evaluate_pretrained_config', AsyncMock(return_value=False)
-    )
+
+    async def evaluate(*args, **kwargs):
+        if state == 'analyzing':
+            db.commit.assert_awaited_once()
+        return False
+
+    monkeypatch.setattr(scheduling, 'evaluate_pretrained_config', evaluate)
     monkeypatch.setattr(scheduling, '_record_pd_connector_variant', lambda *args: False)
     persist = AsyncMock()
     monkeypatch.setattr(scheduling.ModelInstanceService, 'update', persist)
 
     await scheduler._evaluate_instance(event_row)
 
-    get.assert_awaited_once_with(db, row.id, for_update=True, refresh=True)
+    get.assert_any_await(db, row.id, for_update=True, refresh=True)
     if state == 'scheduled':
         persist.assert_not_awaited()
         workers.assert_not_awaited()
+        return
+    if refreshed is not None:
+        db.commit.assert_awaited_once()
+        assert get.await_count == 2
+        assert refreshed.state == 'running'
+        persist.assert_not_awaited()
+        assert await scheduler._queue.empty()
         return
     if isinstance(failure, ValueError):
         assert row.state == 'error'
         assert row.state_message == 'OutOfcpu\npermanent error'
         assert not scheduler._should_schedule(row)
         return
+    if state == 'analyzing':
+        persist.assert_not_awaited()
+        db.commit.assert_awaited_once()
+        assert not await scheduler._queue.empty()
+        return
     if failure:
         assert row.state_message == 'OutOfcpu'
-        assert scheduler._queue.empty()
+        assert await scheduler._queue.empty()
         if failed_read == 'instance':
             persist.assert_not_awaited()
             workers.assert_not_awaited()

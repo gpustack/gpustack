@@ -538,7 +538,7 @@ class CustomBackendResourceFitSelector(ScheduleCandidatesSelector):
                     str(event_msg),
                 )
 
-        if not candidates and cpu_refusals:
+        if cpu_refusals:
             cpu_refusals = (
                 cpu_refusals
                 if len(cpu_refusals) <= 5
@@ -547,6 +547,7 @@ class CustomBackendResourceFitSelector(ScheduleCandidatesSelector):
                     f"{len(cpu_refusals) - 5} more CPU refusals.\n",
                 ]
             )
+            logger.debug("Router CPU refusals: %s", "".join(cpu_refusals).rstrip())
             self._set_messages()
             self._messages.extend(cpu_refusals)
         return candidates
