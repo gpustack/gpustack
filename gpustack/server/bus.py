@@ -82,15 +82,21 @@ def _list_delta(history: Tuple[Any, Any], relationship: bool) -> ListDelta:
     return ListDelta.between(snapshot(old), snapshot(new)) or ListDelta([], [])
 
 
+def _row_key(row: Any) -> Tuple[str, Any]:
+    """Distinguish pending relationship members until a database ID is available."""
+    row_id = event_field(row, "id")
+    return ("id", row_id) if row_id is not None else ("object", id(row))
+
+
 def _merge_list_deltas(first: ListDelta, second: ListDelta) -> ListDelta:
-    removed = {event_field(row, "id"): row for row in first.removed}
-    added = {event_field(row, "id"): row for row in first.added}
+    removed = {_row_key(row): row for row in first.removed}
+    added = {_row_key(row): row for row in first.added}
     for row in second.removed:
-        key = event_field(row, "id")
+        key = _row_key(row)
         if added.pop(key, None) is None:
             removed[key] = row
     for row in second.added:
-        key = event_field(row, "id")
+        key = _row_key(row)
         if removed.pop(key, None) is None:
             added[key] = row
     return ListDelta(list(removed.values()), list(added.values()))
@@ -100,15 +106,9 @@ def _merge_updates(previous: Event, latest: Event) -> Event:
     """Retain differences since this subscriber last consumed the row."""
     unknown = previous.changes_unknown or latest.changes_unknown
     if not previous.changed_fields or not latest.changed_fields:
-        # A bare update requests a full recheck from consumers that use the
-        # empty dict as their signal. If we suppress known fields too, consumers
-        # using the explicit marker must recheck those fields as well.
-        return replace(
-            latest,
-            changed_fields={},
-            changes_unknown=unknown
-            or bool(previous.changed_fields or latest.changed_fields),
-        )
+        # Consumers interpret a bare diff differently. Preserve the latest
+        # diff and signal any known history discarded from the earlier update.
+        return replace(latest, changes_unknown=unknown or bool(previous.changed_fields))
     merged = dict(previous.changed_fields)
     relationships = getattr(type(latest.data), "__sqlmodel_relationships__", {})
     for name, change in latest.changed_fields.items():
