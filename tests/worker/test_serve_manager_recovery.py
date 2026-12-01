@@ -392,14 +392,24 @@ def test_legacy_readiness_conflict_reobserves_assignment_without_blocking_peers(
     )
 
 
+@pytest.mark.parametrize("follower", [False, True])
 def test_legacy_readiness_cannot_cross_a_reassignment_during_probe(
-    recovery, monkeypatch
+    recovery, monkeypatch, follower
 ):
     old = recovery.instance.model_copy(deep=True)
-    old.distributed_servers = None
+    if not follower:
+        old.distributed_servers = None
     old.restart_count = 0
-    current = old.model_copy(deep=True, update={"restart_count": 1, "port": 8001})
-    client = recovery.clients[0].model_instances
+    current = old.model_copy(
+        deep=True,
+        update={
+            "restart_count": 1,
+            "port": 8001,
+            "state": ModelInstanceStateEnum.RUNNING,
+        },
+    )
+    worker_index = int(follower)
+    client = recovery.clients[worker_index].model_instances
     client.list.side_effect = lambda: SimpleNamespace(items=[old])
     client.get.side_effect = lambda **kwargs: current
     probes = []
@@ -409,9 +419,15 @@ def test_legacy_readiness_cannot_cross_a_reassignment_during_probe(
         return True
 
     monkeypatch.setattr(serve_manager, "is_ready", ready)
-    recovery.managers[0].sync_model_instances_state()
+    recovery.managers[worker_index].sync_model_instances_state()
 
-    assert probes == [(old.id, 0, 8000)]
+    if follower:
+        recovery.get_workload.assert_called_once_with(old.name + "-f0")
+        recovery.clients[worker_index].workers.get.assert_called_once_with(
+            2, use_cache=False
+        )
+    else:
+        assert probes == [(old.id, 0, 8000)]
     client.update.assert_not_called()
 
 
