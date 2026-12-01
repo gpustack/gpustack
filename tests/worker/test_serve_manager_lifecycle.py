@@ -3205,6 +3205,33 @@ def test_reconnect_snapshot_cannot_reap_an_instance_still_assigned(manager):
     assert len(serve._assigned_ports[instance.id]) == 14
 
 
+def test_reap_cannot_delete_router_reassigned_during_reconciliation(manager):
+    serve, clientset = manager
+    old = _instance().model_copy(
+        update={
+            'role': 'router',
+            'worker_id': serve._worker_id,
+            'distributed_servers': None,
+            'restart_count': 1,
+        }
+    )
+    remote = old.model_copy(update={'worker_id': 3, 'restart_count': 2})
+    replacement = old.model_copy(update={'name': 'router-1-3-rr', 'restart_count': 3})
+    serve._model_instance_by_instance_id[old.id] = old
+
+    def list_instances(**kwargs):
+        if not kwargs.get('use_cache', True):
+            serve._model_instance_by_instance_id[old.id] = replacement
+        return SimpleNamespace(items=[remote])
+
+    clientset.model_instances.list.side_effect = list_instances
+    with patch('gpustack.worker.serve_manager.delete_workload') as delete:
+        serve.sync_model_instances_state()
+
+    delete.assert_not_called()
+    assert serve._model_instance_by_instance_id[old.id] is replacement
+
+
 def test_recreation_can_retry_after_old_instance_finishes_cleanup(manager):
     serve, clientset = manager
     old, replacement = _instance(1), _instance(2)

@@ -2159,9 +2159,11 @@ class ServeManager(ContainerLogPersister):
         # Snapshot local state BEFORE the list call. Reversing this order
         # races with CREATED events and reaps freshly-assigned instances.
         with self._model_instance_start_lock:
-            local_instances = list(self._model_instance_by_instance_id.items())
+            local_instances = dict(self._model_instance_by_instance_id)
         local_assigned_ids = {
-            mid for mid, mi in local_instances if self._is_local_model_instance(mi)
+            mid
+            for mid, mi in local_instances.items()
+            if self._is_local_model_instance(mi)
         }
 
         # Read from the watch-backed cache. It holds the full set, so the
@@ -2234,6 +2236,10 @@ class ServeManager(ContainerLogPersister):
                 # A start can still create a process or container. Keep its
                 # reservations until the next pass can stop the finished start.
                 continue
+            # Match the Router workload to the snapshot that the reap evaluated.
+            observed = local_instances[stale_id]
+            if observed.role == RoleNameEnum.ROUTER.value:
+                stale = observed
             logger.info(
                 f"Reaping stale model instance {stale.name} (id={stale_id}); "
                 f"server no longer reports it assigned to this worker."
