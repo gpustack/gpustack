@@ -18,8 +18,9 @@ from gpustack.schemas.gpu_devices import GPUDevice
 from gpustack.schemas.models import CategoryEnum, ModelCreate, SourceEnum
 from gpustack.scheduler.model_registry import detect_model_type
 from gpustack.scheduler.scheduler import get_vllm_override_architectures
-from gpustack.server.catalog import read_builtin_catalog_text
+from gpustack.server.catalog import get_model_set_specs, read_builtin_catalog_text
 from gpustack.schemas.source import SourceContent, SourceTypeEnum
+from gpustack.schemas.catalog_source import CatalogModelEntry
 from gpustack.utils.hub import match_hugging_face_files, match_model_scope_file_paths
 from gpustack.utils.compat_importlib import pkg_resources
 from gpustack.utils.command import find_parameter, resolve_executor_backend
@@ -62,6 +63,31 @@ def _packaged_model_set_specs(catalog_file=None):
         name: model_set.specs
         for name, model_set in _packaged_model_sets(catalog_file).items()
     }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "catalog_file", ["model-catalog.yaml", "model-catalog-modelscope.yaml"]
+)
+async def test_qwen3_06b_catalog_keeps_an_ota_fallback(catalog_file, monkeypatch):
+    catalog_path = pkg_resources.files("gpustack.assets").joinpath(catalog_file)
+    model_set = _packaged_model_sets(str(catalog_path))["Qwen3-0.6B"]
+    published = next(spec for spec in model_set.specs if spec.mode == "standard")
+    assert (
+        find_parameter(published.backend_parameters, ["reasoning-parser"])
+        == "deepseek_r1"
+    )
+    entry = SimpleNamespace(id=1, kind=KIND_MODEL_SET, payload=model_set.model_dump())
+    monkeypatch.setattr(CatalogModelEntry, "one_by_id", AsyncMock(return_value=entry))
+    spec = next(
+        spec for spec in await get_model_set_specs(None, 1) if spec.mode == "standard"
+    )
+    assert spec.backend == "vLLM"
+    assert spec.env["GPUSTACK_VLLM_AUTO_QWEN3_REASONING_PARSER"] == "1"
+    assert (
+        find_parameter(spec.backend_parameters, ["reasoning-parser"]) == "deepseek_r1"
+    )
+    assert find_parameter(spec.backend_parameters, ["max-model-len"]) == "8192"
 
 
 @pytest.mark.asyncio

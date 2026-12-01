@@ -47,6 +47,7 @@ from gpustack.schemas.runner_source import (
     RunnerOverrideEntryPublic,
     merged_backend_runners,
 )
+from gpustack.schemas.source import SourceTypeEnum
 from gpustack.schemas.models import (
     member_worker_ids,
     get_backend,
@@ -221,6 +222,8 @@ class InferenceServer(ABC):
 
     _runner_overrides: Optional[List[RunnerOverrideEntryPublic]] = None
     """The runner overrides this deploy resolved images against, fetched once."""
+
+    _resolved_official_runner_version: Optional[str] = None
 
     _model_spec = None
     """The model as the server holds it, before the role's overrides are
@@ -1947,6 +1950,7 @@ exec "$@"
 
         """
         self._resolved_image_dependencies = None
+        self._resolved_official_runner_version = None
         model = spec if spec is not None else self._model
         if inference_backend is _INHERIT:
             inference_backend = self.inference_backend
@@ -1969,6 +1973,10 @@ exec "$@"
 
         def get_docker_image(bvr: BackendVersionedRunner) -> str:
             selected = bvr.variants[0].services[0].versions[0].platforms[0]
+            if all(row.source_type == SourceTypeEnum.OFFICIAL for row in overrides):
+                self._resolved_official_runner_version = (
+                    _get_service_version_from_versioned_runner(bvr)
+                )
             dependencies = getattr(selected, "dependencies", None)
             self._resolved_image_dependencies = (
                 dict(dependencies) if dependencies is not None else None
