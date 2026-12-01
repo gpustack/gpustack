@@ -1972,16 +1972,33 @@ exec "$@"
         """
 
         def get_docker_image(bvr: BackendVersionedRunner) -> str:
-            selected = bvr.variants[0].services[0].versions[0].platforms[0]
-            if all(row.source_type == SourceTypeEnum.OFFICIAL for row in overrides):
-                self._resolved_official_runner_version = (
-                    _get_service_version_from_versioned_runner(bvr)
-                )
+            variant = bvr.variants[0]
+            selected_service = variant.services[0]
+            selected_version = selected_service.versions[0]
+            selected = selected_version.platforms[0]
+            # Grouping drops source information. Match the selected leaf, not
+            # the whole override document or other candidates for this service.
+            matching_rows = [
+                row
+                for row in overrides
+                if row.backend == runners[0].backend
+                and row.backend_version == bvr.version
+                and row.backend_variant == variant.variant
+                and row.service == selected_service.service
+                and row.service_version == selected_version.version
+                and row.platform == selected.platform
+            ]
+            if not overrides or (
+                len(matching_rows) == 1
+                and matching_rows[0].docker_image == selected.docker_image
+                and matching_rows[0].source_type == SourceTypeEnum.OFFICIAL
+            ):
+                self._resolved_official_runner_version = selected_version.version
             dependencies = getattr(selected, "dependencies", None)
             self._resolved_image_dependencies = (
                 dict(dependencies) if dependencies is not None else None
             )
-            return bvr.variants[0].services[0].versions[0].platforms[0].docker_image
+            return selected.docker_image
 
         backend, runtime_version, arch_family = self._get_device_info()
         if not backend:
