@@ -4130,30 +4130,58 @@ def test_sglang_smg_policy_rejects_unknown_capabilities(parameters, dependencies
         split_sglang_smg_parameters(parameters, dependencies)
 
 
-@pytest.mark.parametrize('source_type', [None, 'official', 'url'])
+@pytest.mark.parametrize(
+    'source_type,custom_slot',
+    [
+        (None, None),
+        ('official', None),
+        ('url', None),
+        ('official', {'service': 'vllm'}),
+        ('official', {'platform': 'linux/arm64'}),
+        ('official', {'backend': 'rocm'}),
+        ('official', {'backend_variant': 'other'}),
+        ('official', {'backend_version': '12.9'}),
+        ('official', {'service_version': '0.9.0'}),
+    ],
+)
 def test_resolved_image_capabilities_follow_selected_runner_and_reset(
-    monkeypatch, source_type
+    monkeypatch, source_type, custom_slot
 ):
     import gpustack.worker.backends.base as base_module
+    from gpustack.schemas.runner_source import RunnerOverrideEntry
 
     runner = _make_versioned_runner('13.0', 'selected-image')
     runner.variants[0].services[0].versions[0].platforms[0].dependencies = {
         'sglang-router': '0.3.2'
     }
-    monkeypatch.setattr(
-        base_module,
-        'merged_backend_runners',
-        lambda *_, **__: [types.SimpleNamespace(versions=[runner])],
+    if source_type is None:
+        monkeypatch.setattr(
+            base_module,
+            'merged_backend_runners',
+            lambda *_, **__: [types.SimpleNamespace(versions=[runner])],
+        )
+    monkeypatch.setattr(base_module.platform, 'system_arch', lambda: 'linux/amd64')
+    slot = dict(
+        backend='cuda',
+        backend_version='13.0',
+        service='sglang',
+        service_version='0.10.2',
+        platform='linux/amd64',
+        docker_image='selected-image',
+        dependencies={'sglang-router': '0.3.2'},
     )
+    overrides = []
+    if source_type:
+        overrides.append(RunnerOverrideEntry(**slot, source_type=source_type))
+    if custom_slot:
+        overrides.append(RunnerOverrideEntry(**(slot | custom_slot), source_type='url'))
     server = SGLangServer.__new__(SGLangServer)
     server._model = types.SimpleNamespace(
         image_name=None, backend='sglang', backend_version=None
     )
     server.inference_backend = None
     server._get_device_info = lambda: ('cuda', '13.0', None)
-    server._fetch_runner_overrides = lambda: (
-        [types.SimpleNamespace(source_type=source_type)] if source_type else []
-    )
+    server._fetch_runner_overrides = lambda: overrides
     assert server._resolve_image()[0] == 'selected-image'
     assert server._resolved_image_dependencies == {'sglang-router': '0.3.2'}
     assert server._resolved_official_runner_version == (
