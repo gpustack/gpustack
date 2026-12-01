@@ -114,6 +114,26 @@ def make_worker(name="hopper", vendor="nvidia", cc="9.0", arch_family=None):
 
 
 @pytest.mark.asyncio
+async def test_catalog_defaults_preserve_the_declared_environment(monkeypatch):
+    catalog_env = {
+        "GPUSTACK_SKIP_MODEL_EVALUATION": "1",
+        "VLLM_LOGGING_LEVEL": "INFO",
+    }
+    model = make_model("model-catalog.yaml")
+    catalog_spec = model.model_copy(update={"env": catalog_env})
+    monkeypatch.setattr(
+        evaluator,
+        "get_catalog_spec_by_source_key",
+        AsyncMock(return_value=catalog_spec),
+    )
+
+    assert await evaluator.set_default_spec(None, model, [])
+    assert model.env == catalog_env
+    assert model.env is not catalog_spec.env
+    assert catalog_spec.env == catalog_env
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "cc,cache_dtype",
     [
@@ -149,6 +169,28 @@ async def test_hopper_and_blackwell_rtx_share_default_recipe(packaged_catalog):
     assert await evaluator.set_default_spec(None, model, workers)
     assert find_parameter(model.backend_parameters, ["kv-cache-dtype"]) == "fp8"
     assert "--moe-backend=marlin" in model.backend_parameters
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("backend", ["vLLM", "SGLang"])
+async def test_direct_h3_selection_carries_catalog_metadata(packaged_catalog, backend):
+    source = (
+        "huggingface" if packaged_catalog == "model-catalog.yaml" else "model_scope"
+    )
+    model = ModelSpec(
+        name="user-alias",
+        backend=backend,
+        source=source,
+        **(
+            {"huggingface_repo_id": "MiniMaxAI/MiniMax-H3"}
+            if source == "huggingface"
+            else {"model_scope_model_id": "MiniMax/MiniMax-H3"}
+        ),
+        meta={"custom": "preserved"},
+    )
+    assert await evaluator.set_default_spec(None, model, [make_worker()])
+    assert model.meta == {"custom": "preserved", "video": {"family": "minimax_h3"}}
+    assert model.backend_parameters
 
 
 @pytest.mark.asyncio

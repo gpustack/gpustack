@@ -66,6 +66,7 @@ from gpustack.schemas.models import (
     servable_instances,
     BackendEnum,
     BackendSourceEnum,
+    DECISION_IMAGE_INPUT_META_KEY,
     DegradationReasonEnum,
     LoraListEntry,
     ModelSource,
@@ -92,6 +93,11 @@ from gpustack.schemas.models import (
 from gpustack.schemas.gpu_instance_types import GPUInstanceType
 from gpustack.utils.model_instance_workers import (
     get_model_instance_workloads,
+    inference_proxy_unavailable,
+    maintenance_inference_path_unavailable,
+    managed_worker_observed_ready,
+    managed_workload_serving_apis,
+    model_instance_endpoints,
     sglang_smg_mode,
     has_model_instance_stop_barrier,
     requires_model_instance_stop_barrier,
@@ -127,20 +133,12 @@ from gpustack.schemas.cache_providers import (
     render_optional_template,
     resolved_field_values,
 )
-from gpustack.schemas.pd_modes import PDTensorParallelPairingEnum
 from gpustack.server.cache_provider_catalog import (
     builtin_catalog_text,
     get_cache_provider,
 )
 from gpustack.validation.pd.pairing import undecidable_factors
-from gpustack.validation.pd.parameters import (
-    PAIRING_ANY_PARALLELISM,
-    PAIRING_TP,
-    role_parameters,
-    tensor_parallel_rule,
-    violates_tensor_parallel_direction,
-)
-from gpustack.utils.command import find_last_int_parameter, find_last_parameter
+from gpustack.utils.envs import should_skip_model_evaluation
 from gpustack.utils.pd_router_launch import router_backend_definition
 from gpustack.utils.hub import is_mmproj_file
 from gpustack.server import pd_membership
@@ -247,7 +245,9 @@ from gpustack.routes.plugins import (
 from gpustack.routes.plugins.decision_service.providers import (
     DECISION_PROVIDER_TYPES,
     decision_model_referencing_route_ids,
+    derive_decision_image_input,
     ensure_decision_model_entry,
+    refresh_decision_image_input,
     render_decision_model_entry,
     sync_decision_provider_entry,
 )
@@ -4107,22 +4107,9 @@ def _pd_pairing_roles(model: Model) -> Tuple[Optional[RoleSpec], Optional[RoleSp
 
 
 def _pairing_unverified(model: Model) -> bool:
-    """Whether a pairing factor was declared on one role and left silent on the
-    other, so admission could not judge it.
-
-    Placement has nothing to do with this one: like
-    `_engine_version_below_recipe_floor` it is a property of the spec and is
-    true from the moment the group is created. What it buys is an honest answer
-    to a question the user believes was already settled -- the pairing
-    pre-check refuses mismatched context windows and tensor parallelisms, so a
-    group that was accepted reads as a group that was checked, and until now a
-    single silent role was enough to make that untrue.
-
-    Not "the pair is wrong". `validation.pd.parameters` spells out why the silent
-    side's value cannot be resolved here for any of these factors, and most
-    deployments this marks are correct. The claim is only that nothing verified
-    them.
-    """
+    """Whether a pairing factor has an unresolved effective value."""
+    if should_skip_model_evaluation(getattr(model, "env", None)):
+        return False
     prefill, decode = _pd_pairing_roles(model)
     if prefill is None or decode is None:
         return False
@@ -4133,83 +4120,6 @@ def _pairing_unverified(model: Model) -> bool:
             getattr(model, "backend_parameters", None),
             model=model,
         )
-    )
-
-
-def _placed_tensor_parallelism(
-    model: Model, role: RoleSpec, instances: Sequence[ModelInstance]
-) -> List[int]:
-    """The tensor parallelism each placed member of this role actually runs.
-
-    A declared `--tensor-parallel-size` is the answer for every member of the
-    role. Absent one, a single-worker member runs the cards it was given --
-    that is `get_auto_parallelism_arguments` in both backends, not a guess --
-    which is precisely the number the spec could not supply at admission.
-
-    Two shapes contribute nothing rather than a number: a member spanning
-    workers, where `cal_distributed_parallelism_arguments` splits the world
-    size into tp and pp further down, and a role that writes dp or pp without
-    tp, which suppresses the injection entirely and falls back to the engine's
-    own default.
-    """
-    parameters = role_parameters(role, getattr(model, "backend_parameters", None))
-    declared = find_last_int_parameter(parameters, PAIRING_TP)
-    if declared is None and find_last_parameter(parameters, PAIRING_ANY_PARALLELISM):
-        return []
-
-    widths: List[int] = []
-    for instance in instances:
-        if instance.role != role.name or instance.worker_id is None:
-            continue
-        if declared is not None:
-            widths.append(declared)
-            continue
-        servers = getattr(instance, "distributed_servers", None)
-        if servers is not None and getattr(servers, "subordinate_workers", None):
-            continue
-        cards = len(getattr(instance, "gpu_indexes", None) or [])
-        if cards:
-            widths.append(cards)
-    return widths
-
-
-def _pairing_tp_misplaced(model: Model, instances: Sequence[ModelInstance]) -> bool:
-    """Whether the cards the members actually got break the recipe's
-    tensor-parallel direction.
-
-    The admission check reads the spec, and for this one factor the spec is
-    routinely silent: a role that writes no parallelism and pins no cards runs
-    whatever the scheduler hands it. That is the gap this closes -- the same
-    rule, applied where the number finally exists.
-
-    Compared at the extremes rather than pairwise, because the router pairs at
-    random: a group is only as good as its narrowest decode against its widest
-    prefill, and one member of each is enough for a transfer to land on the
-    shape the connector cannot serve.
-    """
-    from gpustack.server.pd_mode_catalog import get_pd_mode
-
-    prefill, decode = _pd_pairing_roles(model)
-    if prefill is None or decode is None:
-        return False
-
-    disaggregation = model.disaggregation
-    mode_name = disaggregation.mode.value
-    rule = tensor_parallel_rule(get_pd_mode(mode_name))
-    if rule == PDTensorParallelPairingEnum.ANY:
-        return False
-
-    prefill_widths = _placed_tensor_parallelism(model, prefill, instances)
-    decode_widths = _placed_tensor_parallelism(model, decode, instances)
-    if not prefill_widths or not decode_widths:
-        return False
-
-    if rule == PDTensorParallelPairingEnum.DECODE_GE_PREFILL:
-        return violates_tensor_parallel_direction(
-            rule, prefill_tp=max(prefill_widths), decode_tp=min(decode_widths)
-        )
-    return violates_tensor_parallel_direction(
-        rule, prefill_tp=min(prefill_widths), decode_tp=max(decode_widths)
     )
 
 
@@ -4323,15 +4233,6 @@ async def _degradation_reasons(
         # placement. Worth saying because the pre-check refuses the mismatches
         # it CAN see, so acceptance reads as verification.
         reasons.append(DegradationReasonEnum.PAIRING_UNVERIFIED.value)
-
-    if _pairing_tp_misplaced(model, instances):
-        # The other half of the same gap, and the half that can be answered:
-        # once the members are placed their cards are the tensor parallelism,
-        # so the direction the recipe declares finally applies to a deployment
-        # rather than to a description. Marked and not enforced -- these
-        # members are already running, and taking them down to report their
-        # shape would cost more than the report is worth.
-        reasons.append(DegradationReasonEnum.PAIRING_TP_MISPLACED.value)
 
     return reasons, state_message
 
@@ -5083,19 +4984,22 @@ async def ensure_route_generic_proxy_router_config(
     model_route: ModelRoute,
     effective_name: str,
     extensions_api: ExtensionsHigressIoV1Api,
-    generic_proxy_enabled: bool,
+    alias_enabled: bool,
 ):
     """
-    Reconcile the single aliasNameMapping entry that maps /model/proxy/<route_id>/...
-    to this route's effective model name. When ``generic_proxy_enabled`` is False
-    (generic proxy disabled or route deleted), the entry is removed and other
-    routes are untouched.
+    Reconcile the single aliasNameMapping entry that maps this route's id to
+    its effective model name. The entry is what ``/model/proxy/<route_id>/...``
+    resolves through, and what the route-id half of a self-routing video job
+    id resolves through (``mcp_handler.async_video_regexes``); the caller
+    decides whether either applies (``mcp_handler.route_alias_enabled``).
+    When ``alias_enabled`` is False the entry is removed and other routes are
+    untouched.
 
     ``effective_name`` is the fully-qualified model name including the
     Org name prefix (e.g. ``org1/qwen3-0.6b``) for non-platform Orgs;
     platform Org keeps the unprefixed ``model_route.name``.
     """
-    route_name = effective_name if generic_proxy_enabled else None
+    route_name = effective_name if alias_enabled else None
     await mcp_handler.ensure_wasm_plugin(
         api=extensions_api,
         name=mcp_handler.gpustack_generic_proxy_router_name,
@@ -5194,6 +5098,13 @@ async def sync_gateway(
         model_route.id,
         options=[selectinload(ModelRoute.route_targets)],
     )
+    if model_route_from_db is not None and event.type != EventType.DELETED:
+        # The reconcile-side refresh of the decision image contract: the
+        # writes that have no route API path of their own (a provider
+        # deleted or retyped under its targets, a target cascading away)
+        # land here through the route event, and the periodic resync covers
+        # the rest. Write-on-difference, so a healthy route is left alone.
+        await refresh_decision_image_input(session, model_route.id)
     destinations = []
     fallback_destinations = []
     if not model_route_from_db:
@@ -5252,13 +5163,18 @@ async def sync_gateway(
     )
     # Generic-proxy router: inject x-higress-llm-model when /model/proxy/<id>/
     # is hit, so the existing main ingress header matcher + fallback chain apply.
+    # A video route needs the same entry for its job follow-ups, whose
+    # self-routing id names the route by id and carries no model of its own.
+    # Read off the fresh row: the category sync that makes a route a video
+    # route lands as a route update the event payload may predate.
     await ensure_route_generic_proxy_router_config(
         cfg=cfg,
         model_route=model_route,
         effective_name=effective_name,
         extensions_api=extensions_api,
-        generic_proxy_enabled=(
-            event_type != EventType.DELETED and bool(model_route.generic_proxy)
+        alias_enabled=(
+            event_type != EventType.DELETED
+            and mcp_handler.route_alias_enabled(model_route_from_db)
         ),
     )
 
@@ -5498,16 +5414,28 @@ class WorkerController:
             # Coalesced updates can hide availability fields behind a label edit.
             # Managed availability is rechecked against current persisted state.
             await self._reconcile_cache_instances(session, worker, event.type)
+            changed = (event.changed_fields or {}).keys()
             availability_changed = event.type == EventType.DELETED or (
                 event.type == EventType.UPDATED
-                and bool({"state", "unreachable"} & (event.changed_fields or {}).keys())
+                and bool({"state", "unreachable"} & changed)
             )
             unavailable = (
                 event.type == EventType.DELETED
                 or self._managed_worker_unavailable(worker)
             )
-            if not availability_changed and not unavailable:
+            maintenance = worker.state == WorkerStateEnum.MAINTENANCE
+            # A later update may replace the field delta for a reconnect.
+            if not (availability_changed or unavailable or maintenance):
                 return
+            legacy_unreachable = worker.unreachable or worker.state in (
+                WorkerStateEnum.UNREACHABLE,
+                WorkerStateEnum.NOT_READY,
+            )
+            reconcile_legacy = legacy_allowed and (
+                event.type == EventType.DELETED
+                or maintenance_inference_path_unavailable(worker)
+                or (not maintenance and availability_changed and legacy_unreachable)
+            )
 
             all_instances = await ModelInstance.all_by_field(
                 session, "cluster_id", worker.cluster_id
@@ -5541,7 +5469,7 @@ class WorkerController:
                                 instance.restart_count or 0,
                                 allow_restart=False,
                             )
-                    elif availability_changed and legacy_allowed:
+                    elif reconcile_legacy:
                         matched_instances.append((instance, match))
             if not matched_instances:
                 return
@@ -5557,26 +5485,19 @@ class WorkerController:
                     )
                 return
 
-            if (
-                worker.unreachable
-                or worker.state == WorkerStateEnum.UNREACHABLE
-                or worker.state == WorkerStateEnum.NOT_READY
-            ):
-                await self.update_impacted_instance_states_to_unreachable(
-                    session,
-                    matched_instances,
-                    worker.name,
-                )
-                return
+            await self.update_impacted_instance_states_to_unreachable(
+                session, matched_instances, worker
+            )
 
     @staticmethod
     def _managed_worker_unavailable(worker: Optional[Worker]) -> bool:
-        if worker is None:
+        if worker is None or worker.deleted_at is not None:
             return True
+        if worker.state == WorkerStateEnum.MAINTENANCE:
+            return maintenance_inference_path_unavailable(worker)
         return (
-            worker.deleted_at is not None
-            or worker.unreachable
-            or worker.state not in (WorkerStateEnum.READY, WorkerStateEnum.MAINTENANCE)
+            worker.unreachable
+            or worker.state != WorkerStateEnum.READY
             or is_offline(worker.heartbeat_time, envs.WORKER_HEARTBEAT_GRACE_PERIOD)[0]
         )
 
@@ -5605,12 +5526,21 @@ class WorkerController:
             await session.commit()
             return
         match = get_model_instance_worker_match(current, worker_id=worker.id)
-        if (
-            not match.matched
-            or (deleted and live_worker is not None and live_worker.deleted_at is None)
-            or (not deleted and not self._managed_worker_unavailable(live_worker))
+        if not match.matched or (
+            deleted and live_worker is not None and live_worker.deleted_at is None
         ):
             await session.commit()
+            return
+        if not deleted and not self._managed_worker_unavailable(live_worker):
+            await self._restore_observed_maintenance_path(session, current, live_worker)
+            return
+        if (
+            not deleted
+            and live_worker is not None
+            and live_worker.deleted_at is None
+            and live_worker.state == WorkerStateEnum.MAINTENANCE
+        ):
+            await self._check_managed_maintenance_paths(session, current, live_worker)
             return
         patch = {}
         message = f"Worker {worker.id} is unavailable."
@@ -5650,6 +5580,55 @@ class WorkerController:
         else:
             await session.commit()
 
+    @staticmethod
+    async def _restore_observed_maintenance_path(session, instance, worker):
+        # A fresh runtime observation and the restored connection can arrive
+        # in either order. Consume the stored observation under the same locks.
+        servers = instance.distributed_servers
+        if (
+            servers is not None
+            and servers.workloads
+            and worker.id in servers.maintenance_pending_worker_ids
+            and not inference_proxy_unavailable(worker)
+            and managed_worker_observed_ready(servers.workloads, worker.id)
+        ):
+            servers = servers.model_copy(deep=True)
+            servers.maintenance_pending_worker_ids.remove(worker.id)
+            await ModelInstanceService(session).update(
+                instance, {"distributed_servers": servers}
+            )
+        else:
+            await session.commit()
+
+    @staticmethod
+    async def _check_managed_maintenance_paths(session, instance, worker):
+        service = ModelInstanceService(session)
+        servers = instance.distributed_servers
+        owners = {endpoint.worker_id for endpoint in model_instance_endpoints(instance)}
+        if servers is None or not servers.workloads or worker.id not in owners:
+            await session.commit()
+            return
+
+        servers = servers.model_copy(deep=True)
+        patch = {"distributed_servers": servers}
+        lost = {worker.id}
+        if await service.managed_maintenance_paths_unavailable(instance, worker):
+            lost = owners
+            patch.update(
+                state=ModelInstanceStateEnum.UNREACHABLE,
+                state_message="No inference endpoint is reachable during worker maintenance",
+            )
+        # Preserve process and headless-member facts. Only the withdrawn API
+        # owners must confirm local readiness before those paths rejoin routing.
+        for workload in servers.workloads:
+            if workload.worker_id in lost:
+                for api in managed_workload_serving_apis(workload):
+                    api.ready = False
+        servers.maintenance_pending_worker_ids = sorted(
+            lost.union(servers.maintenance_pending_worker_ids)
+        )
+        await service.update(instance, patch)
+
     async def _reconcile_cache_instances(
         self, session: AsyncSession, worker: Worker, event_type: EventType
     ) -> None:
@@ -5666,11 +5645,43 @@ class WorkerController:
         self,
         session,
         matched_instances,
-        worker_name,
+        worker: Worker,
     ):
+        worker_name = worker.name
+        maintenance = worker.state == WorkerStateEnum.MAINTENANCE
         instance_names = set()
         subordinate_worker_names = set()
         for instance, match in matched_instances:
+            if maintenance:
+                if not match.is_main_worker:
+                    continue
+                # Each instance update commits and releases the worker lock.
+                # Recheck the shared path before writing the next instance.
+                current = await Worker.one_by_id(
+                    session, worker.id, for_update=True, refresh=True
+                )
+                if (
+                    current is None
+                    or current.deleted_at is not None
+                    or current.cluster_id != worker.cluster_id
+                    or not maintenance_inference_path_unavailable(current)
+                ):
+                    # This worker event no longer applies to any remaining instance.
+                    break
+                restart_count = instance.restart_count
+                instance = await ModelInstance.one_by_id(
+                    session, instance.id, for_update=True, refresh=True
+                )
+                if (
+                    instance is None
+                    or instance.deleted_at is not None
+                    or instance.cluster_id != current.cluster_id
+                    or instance.restart_count != restart_count
+                    or instance.worker_id != current.id
+                    or model_instance_legacy_stop(instance) is not None
+                    or get_model_instance_workloads(instance) is not None
+                ):
+                    continue
             patch = {}
             distributed_servers_changed = False
             if (
@@ -5717,11 +5728,16 @@ class WorkerController:
         if event.type not in (EventType.UPDATED, EventType.DELETED):
             return
         worker: Worker = event.data
-        changed_fields = event.changed_fields
-        if not worker or (not changed_fields and event.type != EventType.DELETED):
+        changed_fields = event.changed_fields or {}
+        if not worker:
             return
         state_changed: Optional[Tuple[Any, Any]] = (changed_fields or {}).get(
             "state", None
+        )
+        # Losing or restoring one serving path can leave the replica count
+        # unchanged. Rebuild from live workers even after coalesced updates.
+        maintenance_path = worker.state == WorkerStateEnum.MAINTENANCE or (
+            state_changed is not None and WorkerStateEnum.MAINTENANCE in state_changed
         )
         proxy_mode_changed: Optional[Tuple[Any, Any]] = (changed_fields or {}).get(
             "proxy_mode", None
@@ -5742,7 +5758,8 @@ class WorkerController:
         # Rank readiness can settle before Worker availability. Its recovery
         # event must wake the model even when no rank facts change afterward.
         should_notify_children = (
-            state_changed is not None
+            maintenance_path
+            or state_changed is not None
             or "unreachable" in (changed_fields or {})
             or proxy_address_changed is not None
             or proxy_mode_changed is not None
@@ -5820,6 +5837,11 @@ class WorkerController:
                 # ``ready_replicas`` has already settled has no other
                 # trigger left.
                 worker_changed_fields = {}
+                if maintenance_path:
+                    worker_changed_fields["worker_inference_path"] = (
+                        None,
+                        maintenance_inference_path_unavailable(worker),
+                    )
                 if address_changes or event.type == EventType.DELETED:
                     worker_changed_fields["worker_address"] = (None, address_changes)
                 if proxy_address_changed is not None:
@@ -7373,14 +7395,9 @@ async def notify_model_route_target(session: AsyncSession, model: Model, event: 
         # has to reach the target even when the RUNNING count did not move
         # (a group whose upstream registration flips, for instance).
         #
-        # The ``worker_*`` fields are synthetic: no column of that name
-        # exists on Model. ``WorkerController._notify_relatives`` passes
-        # them when a TUNNEL worker's proxy address or mode changes,
-        # because the model's destinations are computed from the tunnel
-        # address -- and when the tunnel recovers after
-        # ``ready_replicas`` has already gone back up, the replica-count
-        # path never fires again, so this is the only trigger that
-        # rebuilds the gateway route.
+        # WorkerController._notify_relatives synthesizes the worker_* fields.
+        # In particular, worker_inference_path signals a change in serving
+        # reachability that can affect routing even with the same replica count.
         related_fields = [
             "state",
             "ready_replicas",
@@ -7389,6 +7406,7 @@ async def notify_model_route_target(session: AsyncSession, model: Model, event: 
             "worker_proxy_address",
             "worker_proxy_mode",
             "worker_address",
+            "worker_inference_path",
             "instance_endpoints",
         ]
         for field in related_fields:
@@ -7488,6 +7506,16 @@ async def sync_categories_and_meta(session: AsyncSession, model: Model, event: E
             },
             **{k: v for k, v in (route.meta or {}).items() if k in plugin_meta_keys},
         }
+        # The decision image spelling is a property of the route's live
+        # targets, not of the creator model alone: a typesafe provider
+        # target publishes the hosted spelling (it has no Model row), and a
+        # creator that no longer targets its own route must not impose its
+        # spelling. Derived from the targets so the replace publishes what
+        # the route currently adds up to -- including nothing.
+        merged_meta.pop(DECISION_IMAGE_INPUT_META_KEY, None)
+        declared = await derive_decision_image_input(session, route.id)
+        if declared is not None:
+            merged_meta[DECISION_IMAGE_INPUT_META_KEY] = declared
         if route.categories != model.categories or route.meta != merged_meta:
             await ModelRouteService(session).update(
                 model_route=route,
@@ -7769,6 +7797,8 @@ class ModelProviderController:
             "difyApiUrl",
             "claudeCustomUrl",
             "qwenDomain",
+            # a typesafe endpoint decides the same registry attributes
+            "endpoint",
         ]
         for field in related_fields:
             if old_config.get(field) != new_config.get(field):
