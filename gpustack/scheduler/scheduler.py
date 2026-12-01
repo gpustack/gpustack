@@ -13,6 +13,8 @@ from sqlalchemy.exc import TimeoutError as SQLAlchemyTimeoutError
 from sqlalchemy.orm import selectinload
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.interval import IntervalTrigger
+from asyncmy.constants.ER import LOCK_WAIT_TIMEOUT
+from asyncmy.errors import OperationalError as MySQLOperationalError
 
 from gpustack.policies.candidate_selectors.base_candidate_selector import (
     ScheduleCandidatesSelector,
@@ -727,8 +729,13 @@ def _is_unassigned_recovering_router(instance: ModelInstance) -> bool:
 
 def _is_transient_evaluation_error(exc: Exception) -> bool:
     if isinstance(exc, DBAPIError):
-        return exc.connection_invalidated or isinstance(
-            exc.orig, (TimeoutError, ConnectionError)
+        return (
+            exc.connection_invalidated
+            or isinstance(exc.orig, (TimeoutError, ConnectionError))
+            or (
+                isinstance(exc.orig, MySQLOperationalError)
+                and exc.orig.args[:1] == (LOCK_WAIT_TIMEOUT,)
+            )
         )
     return isinstance(exc, (TimeoutError, ConnectionError, SQLAlchemyTimeoutError))
 

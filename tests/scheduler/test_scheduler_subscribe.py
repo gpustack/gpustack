@@ -7,6 +7,8 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import pytest
+from asyncmy.constants.ER import LOCK_WAIT_TIMEOUT
+from asyncmy.errors import OperationalError as MySQLOperationalError
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.exc import TimeoutError as SQLAlchemyTimeoutError
 
@@ -253,6 +255,19 @@ async def test_recovery_event_survives_coordinator_enrichment(monkeypatch):
         bus.unsubscribe(topic, subscriber)
 
 
+@pytest.mark.parametrize(
+    'driver_error',
+    [
+        pytest.param(MySQLOperationalError(), id='no-errno'),
+        pytest.param(MySQLOperationalError(1054, 'Unknown column'), id='other-errno'),
+        pytest.param(ValueError(LOCK_WAIT_TIMEOUT), id='unrelated-error-type'),
+    ],
+)
+def test_other_dbapi_errors_are_not_retryable(driver_error):
+    error = OperationalError(None, None, driver_error)
+    assert not scheduling._is_transient_evaluation_error(error)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     'state, failed_read, failure',
@@ -288,6 +303,26 @@ async def test_recovery_event_survives_coordinator_enrichment(monkeypatch):
                 None, None, ConnectionError(), connection_invalidated=True
             ),
             id='disconnected',
+        ),
+        pytest.param(
+            'pending',
+            'instance',
+            OperationalError(
+                None,
+                None,
+                MySQLOperationalError(LOCK_WAIT_TIMEOUT, 'Lock wait timeout exceeded'),
+            ),
+            id='mysql-router-row-lock-timeout',
+        ),
+        pytest.param(
+            'pending',
+            'workers',
+            OperationalError(
+                None,
+                None,
+                MySQLOperationalError(LOCK_WAIT_TIMEOUT, 'Lock wait timeout exceeded'),
+            ),
+            id='mysql-evaluation-lock-timeout',
         ),
         pytest.param(
             'pending', 'workers', ValueError('permanent error'), id='permanent-error'
