@@ -342,7 +342,8 @@ async def get_cache_services(
                 # placeholders where it cannot be told which values are
                 # secrets, and the next event redacts properly.
                 row = event.data
-                # A failed projection can safely emit only a removal for this ID.
+                # If both redaction paths fail, the formatter sends an ID-only
+                # DELETED event and drops ID-only CREATED and UPDATED events.
                 event.data = {"id": event.id}
                 try:
                     async with async_session() as session:
