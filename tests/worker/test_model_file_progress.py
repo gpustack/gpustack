@@ -1330,10 +1330,11 @@ def test_modelscope_progress_ignores_stale_final_during_redownload(
 
     task._ensure_model_file_size_and_paths()
     task._report_modelscope_progress()
-    (tmp_path / 'weights.safetensors.incomplete').write_bytes(b'n' * 20)
+    incomplete = target.with_suffix('.safetensors.incomplete')
+    incomplete.write_bytes(b'n' * 20)
     task._report_modelscope_progress()
-    (tmp_path / 'weights.safetensors.incomplete').unlink()
-    target.write_bytes(b'n' * 100)
+    incomplete.write_bytes(b'n' * 100)
+    incomplete.replace(target)
     task._report_modelscope_progress()
 
     assert [
