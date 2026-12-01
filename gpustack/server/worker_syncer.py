@@ -118,22 +118,17 @@ class WorkerSyncer:
                     or _probe_identity(worker) != identities.get(worker.id)
                 ):
                     continue
-                prior = (
-                    worker.unreachable,
-                    worker.state,
-                    worker.state_message,
-                    worker.maintenance,
-                )
+                prior = (worker.unreachable, worker.state, worker.state_message)
                 if check_unreachable:
                     worker.unreachable = observed[worker.id].unreachable
-                _set_maintenance_proxy_heartbeat(worker, check_unreachable)
+                heartbeat_changed = _set_maintenance_proxy_heartbeat(
+                    worker, check_unreachable
+                )
                 worker.compute_state()
                 if (
-                    worker.unreachable,
-                    worker.state,
-                    worker.state_message,
-                    worker.maintenance,
-                ) != prior:
+                    heartbeat_changed
+                    or (worker.unreachable, worker.state, worker.state_message) != prior
+                ):
                     changed.append(worker)
                     state_to_worker_name[worker.state].append(worker.name)
             await WorkerService(session).batch_update(changed)

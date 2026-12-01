@@ -303,18 +303,29 @@ def proxy_api_instances(monkeypatch):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('mode', ['direct', 'worker', 'tunnel'])
+@pytest.mark.parametrize(
+    'mode,unreachable,address,expected_owner',
+    [
+        ('direct', True, None, 2),
+        ('worker', True, None, 2),
+        ('tunnel', False, None, 2),
+        ('direct', False, None, 1),
+        ('worker', False, None, 1),
+        ('tunnel', False, 'http://127.0.0.1:30079', 1),
+        ('tunnel', True, 'http://127.0.0.1:30079', 2),
+    ],
+)
 async def test_builtin_proxy_chooses_a_reachable_existing_api(
-    proxy_api_instances, mode
+    proxy_api_instances, mode, unreachable, address, expected_owner
 ):
     from gpustack.schemas.workers import WorkerStateEnum
 
     instance, workers = proxy_api_instances
     worker = workers[1]
     worker.state, worker.proxy_mode = WorkerStateEnum.MAINTENANCE, mode
-    worker.unreachable = mode != 'tunnel'
+    worker.unreachable, worker.proxy_address = unreachable, address
     _, endpoint = await openai_route._select_managed_endpoint(None, instance)
-    assert endpoint.worker_id == 2
+    assert endpoint.worker_id == expected_owner
 
 
 @pytest.mark.asyncio

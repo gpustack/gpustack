@@ -31,10 +31,15 @@ from gpustack.schemas.config import ModelInstanceProxyModeEnum
 from gpustack.schemas.workers import Worker, WorkerStateEnum
 
 
-def maintenance_inference_path_unavailable(worker: Worker) -> bool:
-    """Whether planned downtime cuts an inference path through this Worker."""
-    return worker.state == WorkerStateEnum.MAINTENANCE and inference_proxy_unavailable(
-        worker
+def maintenance_inference_path_unavailable(
+    worker: Worker, *, via_worker_proxy: bool = False
+) -> bool:
+    """Check planned downtime against the transport the caller actually uses.
+
+    The built-in inference API uses the Worker HTTP proxy even in DIRECT mode.
+    """
+    return worker.state == WorkerStateEnum.MAINTENANCE and (
+        inference_proxy_unavailable(worker) or (via_worker_proxy and worker.unreachable)
     )
 
 
@@ -711,7 +716,9 @@ def model_instance_endpoints(
             ):
                 return []
             apis = [w for w in workloads if w.component.api_port is not None]
-            if any(not w.component.ready and w.worker_id not in pending for w in apis):
+            if not apis or any(
+                not w.component.ready and w.worker_id not in pending for w in apis
+            ):
                 return []
             return [
                 ModelInstanceEndpoint(
