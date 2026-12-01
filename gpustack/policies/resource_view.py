@@ -43,37 +43,48 @@ def compute_worker_allocated(
     worker_id: int,
     gpu_type: Optional[str] = None,
 ) -> Allocated:
-    """Aggregate CPU, RAM and VRAM from current ModelInstance assignments.
+    """Aggregate current ModelInstance assignments for one Worker."""
+    return compute_workers_allocated(all_model_instances, (worker_id,), gpu_type)[
+        worker_id
+    ]
+
+
+def compute_workers_allocated(
+    all_model_instances: Iterable[ModelInstance],
+    worker_ids: Iterable[int],
+    gpu_type: Optional[str] = None,
+) -> Dict[int, Allocated]:
+    """Aggregate CPU, RAM and VRAM for the selected Workers in one pass.
 
     Both main and subordinate workers reserve their declared RAM and VRAM.
     Host RAM is shared across GPU types; only VRAM is filtered by GPU type.
     Backends whose subordinate processes need no host RAM declare zero.
     """
-    allocated = Allocated(ram=0, vram={})
+    allocated = {worker_id: Allocated(ram=0, vram={}) for worker_id in worker_ids}
 
-    def add_vram(claim):
+    def add_vram(worker: Allocated, claim):
         for gpu_index, vram in (claim.vram or {}).items():
-            allocated.vram[gpu_index] = allocated.vram.get(gpu_index, 0) + vram
+            worker.vram[gpu_index] = worker.vram.get(gpu_index, 0) + vram
 
     for mi in all_model_instances:
-        if mi.worker_id == worker_id:
+        primary = allocated.get(mi.worker_id)
+        if primary is not None:
             claim = mi.computed_resource_claim
             if claim is not None:
-                allocated.ram += claim.ram or 0
-                allocated.cpu_millicores += _model_cpu_millicores(mi)
+                primary.ram += claim.ram or 0
+                primary.cpu_millicores += _model_cpu_millicores(mi)
                 if mi.gpu_indexes and (
                     gpu_type is None or mi.gpu_type is None or mi.gpu_type == gpu_type
                 ):
-                    add_vram(claim)
+                    add_vram(primary, claim)
 
         if mi.distributed_servers and mi.distributed_servers.subordinate_workers:
             for sw in mi.distributed_servers.subordinate_workers:
-                if sw.worker_id != worker_id:
-                    continue
-                if sw.computed_resource_claim:
-                    allocated.ram += sw.computed_resource_claim.ram or 0
+                follower = allocated.get(sw.worker_id)
+                if follower is not None and sw.computed_resource_claim:
+                    follower.ram += sw.computed_resource_claim.ram or 0
                     if gpu_type is None or mi.gpu_type == gpu_type:
-                        add_vram(sw.computed_resource_claim)
+                        add_vram(follower, sw.computed_resource_claim)
 
     return allocated
 

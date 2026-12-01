@@ -21,6 +21,7 @@ from gpustack.api.exceptions import (
     InternalServerErrorException,
     BadRequestException,
     ForbiddenException,
+    InvalidException,
     NotFoundException,
 )
 from gpustack.schemas.common import Pagination
@@ -105,6 +106,9 @@ from gpustack.schemas.models import (
     ModelRestartResult,
     ModelsPublic,
     ScalingSchedule,
+)
+from gpustack.routes.plugins.decision_service.providers import (
+    assert_model_routes_accept_contract,
 )
 from gpustack.schemas.model_routes import (
     AccessPolicyEnum,
@@ -2523,6 +2527,7 @@ async def _persist_model_update(
     # import replaces the deployment's whole desired state, so the
     # contract is republished (or cleared) against the imported row too.
     apply_decision_image_input_meta(existing)
+    await assert_model_routes_accept_contract(session, existing)
     await record_update(session, existing, before, latest, created_by)
 
     own = await _own_model_routes(session, existing)
@@ -2610,6 +2615,11 @@ async def _persist_deployments(
                     )
                 )
         except BadRequestException as e:
+            raise BadRequestException(message=f"{label}: {e.message}")
+        except InvalidException as e:
+            # The import entry point only lets BadRequestException through
+            # as a client error; a contract refusal raised by the update
+            # (a decision backend a route cannot serve) is one.
             raise BadRequestException(message=f"{label}: {e.message}")
     return models
 
@@ -2751,6 +2761,10 @@ async def _apply_model_update(
     # and existing rows created before the contract existed heal here too
     # (any whole-object PUT republishes it).
     apply_decision_image_input_meta(model)
+    # A backend move can turn a route that also targets a typesafe provider
+    # into the mixed one target validation forbids; checked here, the one
+    # write that can change the declaration after creation.
+    await assert_model_routes_accept_contract(session, model)
     base_route = await ModelRoute.one_by_fields(
         session, {"name": model.name, "owner_principal_id": model.owner_principal_id}
     )

@@ -79,6 +79,9 @@ from gpustack.utils.vllm_topology import (
 from gpustack.utils.model_instance_workers import (
     get_model_instance_worker_match,
     get_model_instance_workloads,
+    inference_proxy_unavailable,
+    maintenance_inference_path_unavailable,
+    managed_worker_observed_ready,
     workload_topology,
     model_instance_legacy_stop,
     model_instance_metrics_source_inventory,
@@ -1448,8 +1451,25 @@ def _validate_reported_workloads(worker_id, local, incoming, registration):
         raise ConflictException(message="Use observations for registered workloads")
 
 
+def _confirm_serving_path_observation(servers, worker, report, local_workloads):
+    # A full registration may replay the stored readiness. Only a runtime
+    # observation can confirm the registered owner's APIs after a disconnect.
+    if (
+        worker is not None
+        and worker.id in servers.maintenance_pending_worker_ids
+        and report.observations
+        and report.state != ModelInstanceStateEnum.ERROR
+        and not inference_proxy_unavailable(worker)
+        and managed_worker_observed_ready(local_workloads, worker.id)
+    ):
+        servers.maintenance_pending_worker_ids.remove(worker.id)
+
+
 def _merge_workload_report(
-    instance: ModelInstance, ctx: TenantContext, report: ModelInstanceMemberReport
+    instance: ModelInstance,
+    ctx: TenantContext,
+    report: ModelInstanceMemberReport,
+    current_worker: Optional[Worker] = None,
 ) -> DistributedServers:
     """Validate and merge a local report while the caller holds the instance row lock."""
     worker = ctx.user.worker
@@ -1522,6 +1542,7 @@ def _merge_workload_report(
     except ValueError as exc:
         raise BadRequestException(message=str(exc)) from exc
     _validate_complete_manifest(instance, servers.workloads)
+    _confirm_serving_path_observation(servers, current_worker, report, workloads)
     return servers
 
 
@@ -1762,6 +1783,7 @@ def _preserve_managed_fields(
     guard = model_instance_legacy_stop(instance)
     rejection = router_cpu_rejection(instance)
     if instance.role == RoleNameEnum.ROUTER.value:
+        _validate_router_worker_update(instance, update, reporting_worker_id)
         update.computed_resource_claim = instance.computed_resource_claim
     elif getattr(update.computed_resource_claim, 'cpu_millicores', None) is not None:
         raise BadRequestException(
@@ -1845,6 +1867,32 @@ def _preserve_managed_fields(
             )
 
 
+def _validate_router_worker_update(
+    instance: ModelInstance,
+    update: ModelInstanceUpdate,
+    worker_id: Optional[int],
+) -> None:
+    if worker_id is None:
+        return
+    if worker_id != instance.worker_id or worker_id != update.worker_id:
+        raise ConflictException(message="Report does not match the active Router")
+
+    current_generation = instance.restart_count or 0
+    observed_generation = update.restart_count or 0
+    scheduling = update.state == ModelInstanceStateEnum.SCHEDULED
+    # A duplicate restart must not reset a Router that already left SCHEDULED.
+    current_round = observed_generation == current_generation and (
+        not scheduling or instance.state == ModelInstanceStateEnum.SCHEDULED
+    )
+    local_restart = (
+        instance.state == ModelInstanceStateEnum.ERROR
+        and scheduling
+        and observed_generation == current_generation + 1
+    )
+    if not (current_round or local_restart):
+        raise ConflictException(message="Report does not match the active Router")
+
+
 def _preserve_router_recovery_history(
     instance: ModelInstance,
     update: ModelInstanceUpdate,
@@ -1854,21 +1902,12 @@ def _preserve_router_recovery_history(
     if rejection is None:
         return
 
-    current_generation = instance.restart_count or 0
-    observed_generation = update.restart_count or 0
-    current_worker = instance.worker_id == reporting_worker_id == update.worker_id
-    local_restart = (
-        instance.state == ModelInstanceStateEnum.ERROR
-        and update.state == ModelInstanceStateEnum.SCHEDULED
-        and observed_generation == current_generation + 1
-    )
-    if reporting_worker_id is not None and (
-        not current_worker
-        or (observed_generation != current_generation and not local_restart)
-    ):
-        raise ConflictException(message="Report does not match the active Router")
     servers = (update.distributed_servers or instance.distributed_servers).model_copy()
-    running = current_worker and update.state == ModelInstanceStateEnum.RUNNING
+    running = (
+        reporting_worker_id is not None
+        and reporting_worker_id == instance.worker_id
+        and update.state == ModelInstanceStateEnum.RUNNING
+    )
     servers.router_cpu_rejection = None if running else rejection
     update.distributed_servers = servers
 
@@ -1951,6 +1990,50 @@ async def _locked_reporting_worker(session, ctx):
     return await Worker.one_by_id(session, worker.id, for_update=True, refresh=True)
 
 
+def _worker_readiness_snapshot(report, ctx) -> bool:
+    return (
+        isinstance(report, ModelInstanceUpdate)
+        and report.state == ModelInstanceStateEnum.RUNNING
+        and get_model_instance_workloads(report) is None
+        and ctx.user.kind == PrincipalType.SYSTEM
+        and getattr(ctx.user, "worker", None) is not None
+    )
+
+
+def _legacy_readiness_override(instance, worker, reported_state) -> dict:
+    if reported_state != ModelInstanceStateEnum.RUNNING:
+        return {}
+    # A subordinate's full snapshot includes the parent's state, but only
+    # the primary can confirm that the inference endpoint is serving.
+    if worker.id != instance.worker_id or instance.draining_since is not None:
+        return {"state": instance.state, "state_message": instance.state_message}
+    if maintenance_inference_path_unavailable(worker):
+        if instance.state == ModelInstanceStateEnum.ERROR:
+            return {"state": instance.state, "state_message": instance.state_message}
+        return {
+            "state": ModelInstanceStateEnum.UNREACHABLE,
+            "state_message": "Worker is unreachable from the server",
+        }
+    return {}
+
+
+def _legacy_snapshot_readiness(instance, update, worker):
+    if (
+        "worker_id" in update.model_fields_set
+        and update.worker_id != instance.worker_id
+    ) or (
+        "restart_count" in update.model_fields_set
+        and (update.restart_count or 0) != (instance.restart_count or 0)
+    ):
+        raise ConflictException(
+            message="Readiness report does not match the active assignment"
+        )
+    for key, value in _legacy_readiness_override(
+        instance, worker, update.state
+    ).items():
+        setattr(update, key, value)
+
+
 async def _persist_instance_update(service, instance, source):
     """Suppress duplicate reports after authorization and generation checks."""
     if isinstance(source, dict) and all(
@@ -1993,14 +2076,17 @@ async def confirm_model_instance_stop(
 async def _update_model_instance(session, ctx, id, model_instance_in):
     member_report = isinstance(model_instance_in, ModelInstanceMemberReport)
     stop_report = isinstance(model_instance_in, ModelInstanceStopReport)
-    worker = ctx.user.worker if member_report or stop_report else None
+    readiness_snapshot = _worker_readiness_snapshot(model_instance_in, ctx)
     cpu_rejection = (
         router_cpu_rejection_message(model_instance_in.state_message)
         if isinstance(model_instance_in, ModelInstanceUpdate)
         and model_instance_in.state == ModelInstanceStateEnum.ERROR
         else None
     )
-    worker_report = member_report or stop_report or cpu_rejection is not None
+    worker_report = (
+        member_report or stop_report or readiness_snapshot or cpu_rejection is not None
+    )
+    worker = ctx.user.worker if worker_report else None
     current_worker = (
         await _locked_reporting_worker(session, ctx) if worker_report else None
     )
@@ -2015,6 +2101,23 @@ async def _update_model_instance(session, ctx, id, model_instance_in):
         model_instance,
         not_found_message="Model instance not found",
     )
+
+    if member_report or readiness_snapshot:
+        # Authentication can precede a concurrent Worker deletion or rebind.
+        # The instance lock serializes registration with the deletion guard.
+        if (
+            ctx.user.kind == PrincipalType.SYSTEM
+            and worker is not None
+            and (
+                current_worker is None
+                or current_worker.deleted_at is not None
+                or current_worker.system_principal_id != ctx.user.id
+                or current_worker.cluster_id != model_instance.cluster_id
+            )
+        ):
+            raise ForbiddenException(
+                message="Worker identity is no longer bound to this instance and cluster"
+            )
 
     service = ModelInstanceService(session)
     router_failure = (
@@ -2035,28 +2138,13 @@ async def _update_model_instance(session, ctx, id, model_instance_in):
             )
         }
     elif member_report:
-        # Authentication can precede a concurrent Worker deletion or rebind.
-        # The instance lock serializes registration with the deletion guard.
-        if (
-            ctx.user.kind == PrincipalType.SYSTEM
-            and worker is not None
-            and (
-                current_worker is None
-                or current_worker.deleted_at is not None
-                or current_worker.system_principal_id != ctx.user.id
-                or current_worker.cluster_id != model_instance.cluster_id
-            )
-        ):
-            raise ForbiddenException(
-                message="Worker identity is no longer bound to this instance and cluster"
-            )
         if get_model_instance_workloads(model_instance) is None:
             source = await _legacy_runtime_fields(
-                session, model_instance, ctx, model_instance_in
+                session, model_instance, ctx, model_instance_in, current_worker
             )
         else:
             source = await _managed_report_fields(
-                session, model_instance, ctx, model_instance_in
+                session, model_instance, ctx, model_instance_in, current_worker
             )
     else:
         _preserve_download_state(model_instance, model_instance_in)
@@ -2067,6 +2155,15 @@ async def _update_model_instance(session, ctx, id, model_instance_in):
             )
             legacy = model is not None and requires_group_recovery(
                 model_instance, model
+            )
+        if (
+            readiness_snapshot
+            and not legacy
+            and get_model_instance_workloads(model_instance) is None
+            and model_instance_legacy_stop(model_instance) is None
+        ):
+            _legacy_snapshot_readiness(
+                model_instance, model_instance_in, current_worker
             )
         reporting_worker = (
             getattr(ctx.user, "worker", None)
@@ -2093,7 +2190,7 @@ async def _update_model_instance(session, ctx, id, model_instance_in):
     return model_instance
 
 
-async def _legacy_runtime_fields(session, instance, ctx, report):
+async def _legacy_runtime_fields(session, instance, ctx, report, current_worker):
     worker = ctx.user.worker
     if (
         ctx.user.kind != PrincipalType.SYSTEM
@@ -2172,6 +2269,9 @@ async def _legacy_runtime_fields(session, instance, ctx, report):
         source.pop('state', None)
         source.pop('state_message', None)
     if main:
+        source.update(
+            _legacy_readiness_override(instance, current_worker, source.get("state"))
+        )
         return source
     version = source.pop('backend_version', None)
     for field, value in source.items():
@@ -2182,7 +2282,9 @@ async def _legacy_runtime_fields(session, instance, ctx, report):
     }
 
 
-async def _managed_report_fields(session, model_instance, ctx, model_instance_in):
+async def _managed_report_fields(
+    session, model_instance, ctx, model_instance_in, current_worker
+):
     if model_instance_in.state not in (None, ModelInstanceStateEnum.ERROR):
         raise BadRequestException(
             message='Managed instance state belongs to the Server'
@@ -2209,7 +2311,7 @@ async def _managed_report_fields(session, model_instance, ctx, model_instance_in
     worker = ctx.user.worker
     source = {
         "distributed_servers": _merge_workload_report(
-            model_instance, ctx, model_instance_in
+            model_instance, ctx, model_instance_in, current_worker
         )
     }
     await _validate_workload_layout(
@@ -2239,15 +2341,21 @@ async def _managed_report_fields(session, model_instance, ctx, model_instance_in
         )
     # Diagnostics share the manifest's Worker and generation fence. A probe
     # can report failure, but cannot recover an ERROR or request RUNNING.
-    if (
-        model_instance.state
+    maintenance_fault = (
+        model_instance.state == ModelInstanceStateEnum.UNREACHABLE
+        and model_instance_in.state == ModelInstanceStateEnum.ERROR
+        and bool(model_instance.distributed_servers.maintenance_pending_worker_ids)
+        and not model_instance.distributed_servers.stop_requested
+    )
+    if model_instance.draining_since is None and (
+        maintenance_fault
+        or model_instance.state
         in (
             ModelInstanceStateEnum.SCHEDULED,
             ModelInstanceStateEnum.INITIALIZING,
             ModelInstanceStateEnum.STARTING,
             ModelInstanceStateEnum.RUNNING,
         )
-        and model_instance.draining_since is None
     ):
         if model_instance_in.state is not None:
             source["state"] = model_instance_in.state

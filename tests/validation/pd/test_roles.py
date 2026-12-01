@@ -19,6 +19,7 @@ from gpustack.schemas.models import (
     ModelCreate,
     ModelUpdate,
     PDModeEnum,
+    RoleResources,
     RoleSpec,
     ScalingSchedule,
     ScalingScheduleRule,
@@ -63,6 +64,19 @@ def test_plain_multi_role_needs_no_disaggregation():
     validate_roles(
         _model(roles=[RoleSpec(name="prefill"), RoleSpec(name="decode")], replicas=1)
     )
+
+
+@pytest.mark.parametrize('cpu', [float('inf'), float('-inf'), float('nan'), 0, -1])
+def test_router_cpu_request_must_be_finite_and_positive(cpu):
+    role = RoleSpec(name='router', resources=RoleResources(cpu=cpu))
+    with rejects('CPU request must be'):
+        validate_roles(_model(roles=[role]))
+
+
+@pytest.mark.parametrize('cpu', [None, 0.001, 1.25])
+def test_router_accepts_default_or_fractional_cpu(cpu):
+    role = RoleSpec(name='router', resources=RoleResources(cpu=cpu))
+    validate_roles(_model(roles=[role]))
 
 
 def test_minimal_pd_group_is_accepted():

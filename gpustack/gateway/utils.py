@@ -51,6 +51,7 @@ from gpustack.schemas.models import (
 from gpustack.utils.model_instance_workers import (
     ModelInstanceEndpoint,
     get_model_instance_workloads,
+    maintenance_inference_path_unavailable,
     model_instance_endpoints,
     parse_model_instance_target,
     resolve_model_instance_endpoint,
@@ -468,6 +469,15 @@ def model_instance_prefix(
     return f"{model_prefix(model_instance.model_id)}{model_instance.id}"
 
 
+def _owns_endpoint(worker, instance, endpoint) -> bool:
+    return (
+        worker is not None
+        and worker.id == endpoint.worker_id
+        and worker.deleted_at is None
+        and (instance.cluster_id is None or worker.cluster_id == instance.cluster_id)
+    )
+
+
 def model_instance_registry(
     model_instance: Union[ModelInstance, ModelInstancePublic],
     worker: Optional[Worker] = None,
@@ -477,16 +487,7 @@ def model_instance_registry(
         model_instance.distributed_servers
         and model_instance.distributed_servers.workloads is not None
     ):
-        if (
-            endpoint is None
-            or worker is None
-            or worker.id != endpoint.worker_id
-            or worker.deleted_at is not None
-            or (
-                model_instance.cluster_id is not None
-                and worker.cluster_id != model_instance.cluster_id
-            )
-        ):
+        if endpoint is None or not _owns_endpoint(worker, model_instance, endpoint):
             return None
         if endpoint not in model_instance_endpoints(model_instance):
             return None
@@ -497,6 +498,8 @@ def model_instance_registry(
                 "port": endpoint.port,
             }
         )
+    if worker is not None and maintenance_inference_path_unavailable(worker):
+        return None
     name = model_instance_prefix(model_instance)
     if endpoint is not None:
         name = endpoint.registry_name
@@ -667,16 +670,52 @@ def provider_proxy_plugin_spec(
             is_decision_config,
         )
 
-        if is_decision_config(provider.config):
-            # A Jev decision service feeds the gpustack-lb-decision-service
-            # plugin's providers catalogue, not the inference proxy;
-            # riding the ai-proxy catalogue would deploy an unreachable
-            # provider and a matchRule on a service nobody selects.
-            continue
+        is_decision = is_decision_config(provider.config)
         registry = provider_registry(provider)
         if registry is None:
             continue
         service_name = registry.get_service_name()
+        if is_decision:
+            # A Jev decision service may also serve as an inference route
+            # target. ai-proxy's systemone provider carries the decision
+            # contract natively: the Host header pinned to the provider's
+            # own endpoint (or the hosted TypeSafe default) so a
+            # Cloudflare-fronted upstream never sees a mismatched
+            # authority, the bearer credential from the static apiTokens,
+            # and the both-fields image fallback normalized to the
+            # assets-only spelling the hosted schema accepts. protocol
+            # "original" keeps the paths exactly as the client sent them.
+            dumped = ai_proxy_types.AIProxyDefaultConfig(
+                id=provider_registry_name(provider.id),
+                type=ModelProviderTypeEnum.OPENAI,
+                apiTokens=provider.api_tokens or None,
+                protocol="original",
+                failover=ai_proxy_types.FailoverConfig(enabled=False),
+                retryOnFailure=ai_proxy_types.EnableState(enabled=False),
+            ).model_dump(exclude_none=True, exclude_unset=True)
+            # The ModelProviderTypeEnum has no plugin-side systemone value;
+            # the entry ships the plugin's own provider type name. The
+            # endpoint/model ride the systemone provider's own keys
+            # (systemoneEndpoint / systemoneModel): its Host header is
+            # pinned to the endpoint's authority, so a self-hosted Jev
+            # endpoint must land under the key the provider actually reads,
+            # or the request goes out with the hosted default's Host. An
+            # unset endpoint is omitted and the plugin's hosted TypeSafe
+            # default applies.
+            dumped["type"] = "systemone"
+            if provider.config.endpoint:
+                dumped["systemoneEndpoint"] = provider.config.endpoint
+            if provider.config.model:
+                dumped["systemoneModel"] = provider.config.model
+            provider_list.append(dumped)
+            match_rules.append(
+                WasmPluginMatchRule(
+                    config={"activeProviderId": provider_registry_name(provider.id)},
+                    configDisable=False,
+                    service=[service_name],
+                )
+            )
+            continue
         default_config_data = {
             "id": provider_registry_name(provider.id),
             "apiTokens": provider.api_tokens,
@@ -1161,15 +1200,20 @@ def model_instances_registry_list(
     for model_instance in model_instances:
         if get_model_instance_workloads(model_instance) is not None:
             endpoints = model_instance_endpoints(model_instance)
-            instance_registries = [
-                model_instance_registry(
-                    model_instance,
-                    worker=(workers or {}).get(endpoint.worker_id),
-                    endpoint=endpoint,
+            instance_registries = []
+            for endpoint in endpoints:
+                worker = (workers or {}).get(endpoint.worker_id)
+                if _owns_endpoint(
+                    worker, model_instance, endpoint
+                ) and maintenance_inference_path_unavailable(worker):
+                    continue
+                instance_registries.append(
+                    model_instance_registry(
+                        model_instance, worker=worker, endpoint=endpoint
+                    )
                 )
-                for endpoint in endpoints
-            ]
-            # A missing owner or tunnel address withdraws the whole instance.
+            # Maintenance withdraws only its API; invalid ownership or runtime
+            # facts still withdraw the complete generation.
             if any(registry is None for registry in instance_registries):
                 continue
         else:
@@ -2297,6 +2341,7 @@ async def resolve_instance_address_from_model_header(
                 and worker.cluster_id != instance.cluster_id
             )
             or not worker.ip
+            or maintenance_inference_path_unavailable(worker)
         ):
             raise HTTPException(
                 status_code=404, detail="Destination Worker is unavailable"

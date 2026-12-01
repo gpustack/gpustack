@@ -49,7 +49,7 @@ from gpustack.schemas.principals import _platform_principal_id
 from gpustack.server.cache_service_resources import (
     cache_resource_reservations,
 )
-from gpustack.policies.resource_view import ResourceView, cpu_allocated_by_worker
+from gpustack.policies.resource_view import ResourceView, compute_workers_allocated
 from gpustack.scheduler.group_capacity import (
     GroupCapacity,
     attendant_demands,
@@ -303,6 +303,23 @@ def cache_service_verdict_key(service: Optional[CacheService]) -> Optional[str]:
     )
 
 
+def _model_allocations_key(
+    workers: List[Worker], model_instances: List[ModelInstance], *, include_cpu: bool
+) -> Dict[int, Dict[str, int]]:
+    allocated = compute_workers_allocated(model_instances, (w.id for w in workers))
+    key = {}
+    for worker in workers:
+        claim = allocated[worker.id]
+        fields = {"ram": claim.ram}
+        memory = getattr(getattr(worker, "status", None), "memory", None)
+        if getattr(memory, "is_unified_memory", False):
+            fields["unified_vram"] = sum(claim.vram.values())
+        if include_cpu:
+            fields["cpu_millicores"] = claim.cpu_millicores
+        key[worker.id] = fields
+    return key
+
+
 async def evaluate_model_with_cache(
     config: Config,
     session: AsyncSession,
@@ -329,10 +346,8 @@ async def evaluate_model_with_cache(
             extra={
                 "cache_service": cache_service_verdict_key(cache_service),
                 "reservations": resource_view.reservation_key(),
-                "router_cpu": (
-                    cpu_allocated_by_worker(model_instances)
-                    if _has_router(model)
-                    else None
+                "model_allocations": _model_allocations_key(
+                    workers, model_instances, include_cpu=_has_router(model)
                 ),
             },
         )
@@ -1270,6 +1285,11 @@ async def set_default_spec(
 
     modified = False
     if model_spec_in_catalog:
+        if model_spec_in_catalog.meta:
+            merged_meta = {**model_spec_in_catalog.meta, **(model.meta or {})}
+            if merged_meta != model.meta:
+                model.meta = merged_meta
+                modified = True
         if (
             model_spec_in_catalog.backend_parameters
             and model.backend_parameters is None

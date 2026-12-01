@@ -32,6 +32,7 @@ from gpustack.schemas.models import Model, servable_instances
 from gpustack.utils.model_instance_workers import (
     get_model_instance_workloads,
     model_instance_endpoints,
+    maintenance_inference_path_unavailable,
 )
 from gpustack.schemas.model_routes import (
     ModelRoute,
@@ -431,8 +432,10 @@ async def parse_form_data(request: Request) -> Tuple[aiohttp.FormData, str, bool
         model_name = form.get("model")
         stream = to_bool(form.get("stream"))
 
-        form_data = aiohttp.FormData()
-        for key, value in form.items():
+        # Keep text-only multipart requests multipart: some inference engines
+        # do not parse application/x-www-form-urlencoded request bodies.
+        form_data = aiohttp.FormData(default_to_multipart=True)
+        for key, value in form.multi_items():
             if isinstance(value, UploadFile):
                 form_data.add_field(
                     key,
@@ -464,13 +467,53 @@ async def parse_json_body(request: Request):
         )
 
 
+async def _proxy_endpoint_workers(session, instances):
+    worker_ids = {
+        worker_id
+        for instance in instances
+        for worker_id in (
+            [endpoint.worker_id for endpoint in model_instance_endpoints(instance)]
+            if get_model_instance_workloads(instance) is not None
+            else [instance.worker_id]
+        )
+        if worker_id is not None
+    }
+    workers = await Worker.all_by_ids(session, worker_ids, refresh=True)
+    return {worker.id: worker for worker in workers}
+
+
+def _proxy_endpoints(instance, workers):
+    endpoints = (
+        model_instance_endpoints(instance)
+        if get_model_instance_workloads(instance) is not None
+        else [None]
+    )
+    available = []
+    for endpoint in endpoints:
+        worker = workers.get(endpoint.worker_id if endpoint else instance.worker_id)
+        if (
+            worker is None
+            or worker.deleted_at is not None
+            or (
+                instance.cluster_id is not None
+                and worker.cluster_id != instance.cluster_id
+            )
+        ):
+            return []
+        if maintenance_inference_path_unavailable(worker, via_worker_proxy=True):
+            continue
+        available.append(endpoint)
+    return available
+
+
 async def _select_managed_endpoint(session, instance):
     rank_endpoint = None
     if get_model_instance_workloads(instance) is not None:
         from gpustack.schemas.models import ModelInstance
 
         instance = await ModelInstance.one_by_id(session, instance.id, refresh=True)
-        endpoints = model_instance_endpoints(instance) if instance is not None else []
+        workers = await _proxy_endpoint_workers(session, [instance]) if instance else {}
+        endpoints = _proxy_endpoints(instance, workers) if instance else []
         if not endpoints:
             raise ServiceUnavailableException(
                 message="No running rank endpoints available",
@@ -652,6 +695,17 @@ async def get_running_instance(
                 ),
                 is_openai_exception=True,
             )
+    workers = await _proxy_endpoint_workers(session, running_instances)
+    running_instances = [
+        instance
+        for instance in running_instances
+        if _proxy_endpoints(instance, workers)
+    ]
+    if not running_instances:
+        raise ServiceUnavailableException(
+            message="No running instances available",
+            is_openai_exception=True,
+        )
     return await load_balancer.get_instance(running_instances)
 
 

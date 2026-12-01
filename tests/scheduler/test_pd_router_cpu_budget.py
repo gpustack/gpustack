@@ -17,6 +17,7 @@ from gpustack.schemas.models import (
     DistributedServers,
     Model,
     ModelInstance,
+    ModelInstanceSubordinateWorker,
     ModelInstanceStateEnum,
     RoleResources,
     RoleSpec,
@@ -324,3 +325,58 @@ async def test_router_preflight_cache_tracks_claims_and_capacity_not_utilization
     worker.status.cpu.total = 4
     assert await evaluator.evaluate_model_with_cache(*args, [existing]) is not occupied
     assert evaluate.await_count == 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('resource', ['primary-ram', 'subordinate-ram', 'unified-vram'])
+async def test_router_preflight_rechecks_ram_reserved_by_another_model(
+    scheduling, monkeypatch, resource
+):
+    model = _model()
+    worker = _worker()
+    other = _instance(2, 2, worker_id=worker.id)
+    other.role = 'decode'
+    claim = ComputedResourceClaim(ram=7 * 1024**3)
+    if resource == 'subordinate-ram':
+        other.worker_id = 2
+        other.distributed_servers = DistributedServers(
+            subordinate_workers=[
+                ModelInstanceSubordinateWorker(
+                    worker_id=worker.id, computed_resource_claim=claim
+                )
+            ]
+        )
+    elif resource == 'unified-vram':
+        worker.status.memory.is_unified_memory = True
+        other.gpu_indexes = [0]
+        other.computed_resource_claim = ComputedResourceClaim(vram={0: claim.ram})
+    else:
+        other.computed_resource_claim = claim
+
+    async def evaluate(config, session, spec, workers, instances, **kwargs):
+        kwargs.pop('cache_service')
+        group = await evaluator.evaluate_group(
+            config, session, spec, workers, instances, **kwargs
+        )
+        return evaluator.ModelEvaluationResult(compatible=group.total is not None)
+
+    monkeypatch.setattr(evaluator, 'evaluate_cache', {})
+    monkeypatch.setattr(evaluator, 'evaluate_model_limiter', evaluator.AsyncLimiter(10))
+    monkeypatch.setattr(evaluator, 'evaluate_model', evaluate)
+    monkeypatch.setattr(
+        evaluator, 'visible_cache_service', AsyncMock(return_value=None)
+    )
+    monkeypatch.setattr(evaluator, 'cache_instances_in', AsyncMock(return_value=[]))
+    monkeypatch.setattr(evaluator.Cluster, 'one_by_id', AsyncMock(return_value=None))
+    args = (scheduling, None, model, [worker])
+
+    fit = await evaluator.evaluate_model_with_cache(*args, [], cluster_id=1)
+    blocked = await evaluator.evaluate_model_with_cache(*args, [other], cluster_id=1)
+
+    assert fit.compatible and not fit.error, fit.error_message
+    assert not blocked.compatible and not blocked.error, blocked.error_message
+    assert (
+        await evaluator.evaluate_model_with_cache(*args, [other], cluster_id=1)
+        is blocked
+    )
+    assert await evaluator.evaluate_model_with_cache(*args, [], cluster_id=1) is fit

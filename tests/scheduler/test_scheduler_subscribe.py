@@ -7,6 +7,8 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import pytest
+from sqlalchemy.exc import OperationalError
+from sqlalchemy.exc import TimeoutError as SQLAlchemyTimeoutError
 
 from gpustack.scheduler import scheduler as scheduling
 from gpustack.scheduler.scheduler import Scheduler
@@ -252,12 +254,47 @@ async def test_recovery_event_survives_coordinator_enrichment(monkeypatch):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('state', ['pending', 'scheduled'])
-async def test_recovery_claim_rechecks_the_row_under_lock(monkeypatch, state):
+@pytest.mark.parametrize(
+    'state, failed_read, failure',
+    [
+        pytest.param('scheduled', None, None, id='already-assigned'),
+        pytest.param('pending', None, None, id='claim'),
+        pytest.param(
+            'pending', 'instance', TimeoutError('read timeout'), id='instance-timeout'
+        ),
+        pytest.param(
+            'pending',
+            'workers',
+            TimeoutError('read timeout'),
+            id='worker-list-timeout',
+        ),
+        pytest.param(
+            'pending',
+            'workers',
+            SQLAlchemyTimeoutError('pool timeout'),
+            id='pool-timeout',
+        ),
+        pytest.param(
+            'pending',
+            'workers',
+            OperationalError(
+                None, None, ConnectionError(), connection_invalidated=True
+            ),
+            id='disconnected',
+        ),
+        pytest.param(
+            'pending', 'workers', ValueError('permanent error'), id='permanent-error'
+        ),
+    ],
+)
+async def test_recovery_claim_rechecks_the_row_under_lock(
+    monkeypatch, state, failed_read, failure
+):
     scheduler = Scheduler(SimpleNamespace(cache_dir=None))
     event_row = new_model_instance(7, 'router', 1, state='pending')
     event_row.role = 'router'
     event_row.worker_id = None
+    event_row.state_message = 'OutOfcpu'
     event_row.updated_at = datetime.now(timezone.utc)
     event_row.created_at = event_row.updated_at - timedelta(minutes=5)
     event_row.distributed_servers = DistributedServers(
@@ -275,12 +312,19 @@ async def test_recovery_claim_rechecks_the_row_under_lock(monkeypatch, state):
         yield db
 
     monkeypatch.setattr(scheduling, 'async_session', session)
-    get = AsyncMock(return_value=row)
+    get = AsyncMock(
+        return_value=row,
+        side_effect=[failure, row] if failed_read == 'instance' else None,
+    )
     monkeypatch.setattr(ModelInstance, 'one_by_id', get)
     monkeypatch.setattr(
         scheduling.Model, 'one_by_id', AsyncMock(return_value=SimpleNamespace())
     )
-    monkeypatch.setattr(scheduling.Worker, 'all', AsyncMock(return_value=[]))
+    workers = AsyncMock(
+        side_effect=[failure, []] if failed_read == 'workers' else None, return_value=[]
+    )
+    monkeypatch.setattr(scheduling.Worker, 'all', workers)
+    monkeypatch.setattr(ModelInstance, 'all', AsyncMock(return_value=[row]))
     monkeypatch.setattr(
         scheduling, 'prioritize_workers_with_model_files', AsyncMock(return_value=[])
     )
@@ -297,7 +341,27 @@ async def test_recovery_claim_rechecks_the_row_under_lock(monkeypatch, state):
     get.assert_awaited_once_with(db, row.id, for_update=True, refresh=True)
     if state == 'scheduled':
         persist.assert_not_awaited()
+        workers.assert_not_awaited()
         return
+    if isinstance(failure, ValueError):
+        assert row.state == 'error'
+        assert row.state_message == 'OutOfcpu\npermanent error'
+        assert not scheduler._should_schedule(row)
+        return
+    if failure:
+        assert row.state_message == 'OutOfcpu'
+        assert scheduler._queue.empty()
+        if failed_read == 'instance':
+            persist.assert_not_awaited()
+            workers.assert_not_awaited()
+            assert row.state == 'pending'
+            assert row.distributed_servers.router_cpu_rejection.retry_pending
+        else:
+            assert row.state == 'analyzing'
+            assert not scheduler._should_schedule(row)
+            row.updated_at -= timedelta(minutes=4)
+        await scheduler._enqueue_pending_instances()
+        assert workers.await_count == (1 if failed_read == 'instance' else 2)
     persist.assert_awaited_once_with(row)
     assert row.state == 'analyzing'
     assert not row.distributed_servers.router_cpu_rejection.retry_pending

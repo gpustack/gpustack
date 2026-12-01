@@ -62,6 +62,7 @@ from gpustack.schemas.models import (
     ModelUpdate,
     ModelInstanceDeploymentMetadata,
     PDModeEnum,
+    RoleNameEnum,
     role_effective_model,
 )
 from gpustack.schemas.cache_providers import CACHE_ENV_RUNTIME_VARIABLES
@@ -336,20 +337,24 @@ class InferenceServer(ABC):
 
     def _stop_when_starting(self, event: Event) -> bool:
         data = event.data
-        if calculate_group_recovery_policy(self._model_instance, None) is not None:
+        launch = self._model_instance
+        router = getattr(launch, 'role', None) == RoleNameEnum.ROUTER.value
+        group = calculate_group_recovery_policy(launch, None) is not None
+        if router or group:
             current = ModelInstance.model_validate(data)
             if (
-                (current.restart_count or 0)
-                != (self._model_instance.restart_count or 0)
+                (current.restart_count or 0) != (launch.restart_count or 0)
+                or (router and current.worker_id != launch.worker_id)
                 or model_instance_legacy_stop(current) is not None
                 or current.draining_since is not None
             ):
                 raise ModelInstanceStateError()
-            policy = self._model_instance.distributed_servers.group_recovery
-            if current.distributed_servers.group_recovery not in (None, policy):
-                raise ModelInstanceStateError()
-            current.distributed_servers.group_recovery = policy
-            data = current.model_dump()
+            if group:
+                policy = launch.distributed_servers.group_recovery
+                if current.distributed_servers.group_recovery not in (None, policy):
+                    raise ModelInstanceStateError()
+                current.distributed_servers.group_recovery = policy
+                data = current.model_dump()
         state = data["state"]
         if state == ModelInstanceStateEnum.ERROR:
             raise ModelInstanceStateError()
@@ -460,6 +465,8 @@ class InferenceServer(ABC):
             )
 
         mi = ModelInstanceUpdate(**mi_public.model_dump())
+        if getattr(self._model_instance, 'role', None) == RoleNameEnum.ROUTER.value:
+            mi.restart_count = self._model_instance.restart_count or 0
         for key, value in kwargs.items():
             setattr(mi, key, value)
 

@@ -2857,6 +2857,35 @@ def test_router_cpu_report_uses_observed_workload_generation(
         assert 'Failed to sync model instance' not in caplog.text
 
 
+@pytest.mark.parametrize('manager', [1], indirect=True)
+@pytest.mark.parametrize('local_restart', [False, True])
+def test_router_status_uses_observed_generation(manager, monkeypatch, local_restart):
+    serve, client = manager
+    observed = _instance()
+    observed.role = 'router'
+    observed.distributed_servers = None
+    observed.restart_count = 3
+    monkeypatch.setattr(
+        serve,
+        '_update_model_instance',
+        ServeManager._update_model_instance.__get__(serve),
+    )
+    client.model_instances.get.return_value = observed.model_copy(
+        update={'restart_count': 5}
+    )
+    fields = (
+        {'state': ModelInstanceStateEnum.SCHEDULED, 'restart_count': 4}
+        if local_restart
+        else {'state': ModelInstanceStateEnum.ERROR}
+    )
+
+    serve._report_model_instance(observed, **fields)
+
+    update = client.model_instances.update.call_args.kwargs['model_update']
+    assert update.state == fields['state']
+    assert update.restart_count == (4 if local_restart else 3)
+
+
 def test_failed_state_write_cancels_queued_recovery_of_running_workload(manager):
     serve, _ = manager
     instance = _failing_state_write(serve)
