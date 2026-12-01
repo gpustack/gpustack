@@ -858,17 +858,27 @@ async def test_coalesced_diff_spans_only_updates_queued_for_this_subscriber():
 @pytest.mark.asyncio
 async def test_coalesced_relationship_deltas_keep_additions_and_removals():
     from types import SimpleNamespace
-
     from gpustack.schemas.model_routes import ModelRoute
 
     subscriber = Subscriber()
     route = ModelRoute.model_construct(id=3)
     a, b, c = (SimpleNamespace(id=i) for i in (1, 2, 3))
-    for delta in [([a], [b]), ([b], [c])]:
+    x = SimpleNamespace(id=None, name="x")
+    y = SimpleNamespace(id=None, name="y")
+    for delta in [([a], [b, x, y]), ([b], [c])]:
         await subscriber.enqueue(
-            Event(type=EventType.UPDATED, data=route, changed_fields={"users": delta})
+            Event(
+                type=EventType.UPDATED,
+                id=3,
+                data=route,
+                changed_fields={"route_targets": delta},
+            )
         )
-    assert (await subscriber.receive()).changed_fields["users"] == ([a], [c])
+    assert subscriber.queue.qsize() == 1
+    assert (await subscriber.receive()).changed_fields["route_targets"] == (
+        [a],
+        [x, y, c],
+    )
 
 
 @pytest.mark.asyncio
@@ -902,7 +912,9 @@ async def test_list_column_membership_merges_remote_and_local_history(mixed):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("bare_first", [False, True])
 @pytest.mark.parametrize("remote_unknown", [False, True])
-async def test_bare_update_stays_bare_when_coalesced(bare_first, remote_unknown):
+async def test_coalescing_with_bare_update_keeps_latest_diff(
+    bare_first, remote_unknown
+):
     subscriber = Subscriber()
     bare = Event(type=EventType.UPDATED, data={"id": 9}, changes_unknown=remote_unknown)
     detailed = Event(
@@ -913,8 +925,8 @@ async def test_bare_update_stays_bare_when_coalesced(bare_first, remote_unknown)
     for event in (bare, detailed) if bare_first else (detailed, bare):
         await subscriber.enqueue(event)
     merged = await subscriber.receive()
-    assert merged.changed_fields == {}
-    assert merged.changes_unknown
+    assert merged.changed_fields == (detailed.changed_fields if bare_first else {})
+    assert merged.changes_unknown == (remote_unknown or not bare_first)
 
 
 @pytest.mark.asyncio
@@ -929,7 +941,10 @@ async def test_coalesced_known_empty_updates_keep_their_known_diff():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("remote_first", [False, True])
-@pytest.mark.parametrize(("old", "new"), [({"a": 1}, {"b": 2}), (None, None)])
+@pytest.mark.parametrize(
+    ("old", "new"),
+    [({"a": 1}, {"b": 2}), (None, None), (None, {"b": 2}), ({"a": 1}, None)],
+)
 async def test_coalesced_scalar_has_local_history_shape(remote_first, old, new):
     subscriber = Subscriber()
     middle = {"a": 2}
