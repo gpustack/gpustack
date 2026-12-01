@@ -2084,9 +2084,15 @@ async def test_user_watch_exposes_only_public_non_config_history(
     row = cache_services_route.CacheService.model_validate(
         _secretful_service().model_dump()
     )
+    monkeypatch.setitem(
+        cache_services_route.CacheServicePublic.model_fields,
+        "excluded_column",
+        SimpleNamespace(exclude=True),
+    )
     history = {
         "config": ({"credential": "retired-test-value"}, row.config),
         "internal_column": ("private-before", "private-after"),
+        "excluded_column": ("before", "after"),
         "state": ("pending", "running"),
     }
 
@@ -2112,7 +2118,7 @@ async def test_user_watch_exposes_only_public_non_config_history(
         "kv" if catalog_available else cache_services_route.SECRET_PLACEHOLDER
     )
     assert row.config.l2_storages[0].params["password"] == "hunter2"
-    assert set(history) == {"config", "internal_column", "state"}
+    assert set(history) == {"config", "internal_column", "excluded_column", "state"}
     lookup.assert_awaited_once()
 
 

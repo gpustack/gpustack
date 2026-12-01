@@ -35,6 +35,7 @@ def tenant_streaming(
     filter_func: Optional[StreamFilter] = None,
     options: Optional[List] = None,
     event_transform: Optional[Callable[[Event], Awaitable[None]]] = None,
+    send_delete_for_previously_delivered: bool = False,
 ) -> AsyncGenerator[str, None]:
     """Stream resource events within an explicit tenant context.
 
@@ -48,6 +49,8 @@ def tenant_streaming(
         filter_func: Additional business predicate, ANDed with authorization.
         options: Relationship loading options for the initial replay.
         event_transform: Public event enrichment after authorization.
+        send_delete_for_previously_delivered: Allow ID-only removals for rows
+            previously visible to this subscriber. Requires stable ownership.
 
     Returns:
         Serialized events filtered before public projection, for both replay
@@ -67,4 +70,5 @@ def tenant_streaming(
         filter_func=visibility_filter,
         options=options,
         event_transform=event_transform,
+        send_delete_for_previously_delivered=send_delete_for_previously_delivered,
     )
