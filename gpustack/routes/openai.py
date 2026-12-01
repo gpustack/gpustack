@@ -40,7 +40,7 @@ from gpustack.schemas.model_routes import (
     effective_route_name,
 )
 from gpustack.schemas.principals import Principal, platform_principal_id
-from gpustack.schemas.workers import Worker, WorkerStateEnum
+from gpustack.schemas.workers import Worker
 from gpustack.routes.model_routes import (
     _model_route_grant_conditions,
     _my_model_visibility_sql,
@@ -500,10 +500,7 @@ def _proxy_endpoints(instance, workers):
             )
         ):
             return []
-        # This API always uses the Worker's HTTP proxy, including DIRECT mode.
-        if maintenance_inference_path_unavailable(worker) or (
-            worker.state == WorkerStateEnum.MAINTENANCE and worker.unreachable
-        ):
+        if maintenance_inference_path_unavailable(worker, via_worker_proxy=True):
             continue
         available.append(endpoint)
     return available
