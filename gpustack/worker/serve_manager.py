@@ -4269,6 +4269,11 @@ class ServeManager(ContainerLogPersister):
         # Bypass the event cache before allocating ports or creating work.
         try:
             current = self._clientset.model_instances.get(id=mi.id, use_cache=False)
+            if mi.role == RoleNameEnum.ROUTER.value and (
+                current.worker_id != self._worker_id
+                or not _same_readiness_assignment(mi, current)
+            ):
+                return
             if model_instance_legacy_stop(current) is not None:
                 self._stop_model_instance(ModelInstance.model_validate(current))
                 return

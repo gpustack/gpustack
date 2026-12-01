@@ -3546,6 +3546,8 @@ def test_edit_after_recovery_decision_blocks_actual_launch(manager, role):
     instance.state = ModelInstanceStateEnum.ERROR
     assert serve._auto_restart_enabled(instance)
     instance.state = ModelInstanceStateEnum.SCHEDULED
+    instance.worker_id = serve._worker_id
+    clientset.model_instances.get.return_value = instance.model_copy(deep=True)
     clientset.models.get.return_value = serve._get_model.return_value.model_copy(
         update={"stale": True}
     )
@@ -4264,6 +4266,31 @@ def test_stale_start_snapshot_cannot_launch_after_legacy_stop_intent(
     assert stale.id not in serve._provisioning_processes
     assert stale.id not in serve._assigned_ports
     stop.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    'change',
+    [{}, {'worker_id': 3}, {'restart_count': 2}],
+    ids=['current-assignment', 'moved', 'new-generation'],
+)
+def test_router_start_requires_current_assignment(manager, change):
+    serve, client = manager
+    mi = _instance()
+    mi.role = 'router'
+    mi.worker_id = serve._worker_id
+    mi.restart_count = 1
+    mi.state = ModelInstanceStateEnum.STARTING
+    mi.distributed_servers = None
+    client.model_instances.get.return_value = mi.model_copy(update=change)
+
+    with patch.object(serve, '_launch_model_instance') as launch:
+        serve._start_model_instance(mi)
+
+    client.model_instances.get.assert_called_once_with(id=mi.id, use_cache=False)
+    if change:
+        launch.assert_not_called()
+    else:
+        launch.assert_called_once_with(mi)
 
 
 def _sglang_local_components(state):
