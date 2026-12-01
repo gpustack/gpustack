@@ -1887,3 +1887,19 @@ async def test_worker_unknown_diff_rechecks_cache_placement(monkeypatch):
     monkeypatch.setattr(cache_service_controller.Worker, "subscribe", events)
     await controller._watch_workers()
     reconcile.assert_awaited_once_with(3)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", [EventType.DELETED, EventType.UPDATED])
+async def test_worker_without_cluster_wakes_resync_only_on_delete(monkeypatch, kind):
+    controller = CacheServiceController(MagicMock())
+    reconcile = AsyncMock()
+    monkeypatch.setattr(controller, "_reconcile_cluster_services", reconcile)
+
+    async def events(**kwargs):
+        yield Event(type=kind, data={"id": 3})
+
+    monkeypatch.setattr(cache_service_controller.Worker, "subscribe", events)
+    await controller._watch_workers()
+    assert controller._resync_requested.is_set() == (kind == EventType.DELETED)
+    reconcile.assert_not_awaited()
