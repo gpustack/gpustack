@@ -7,6 +7,7 @@ cluster, and writes are reserved for system principals (worker state write-back)
 
 import json
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from datetime import datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
@@ -221,6 +222,42 @@ async def test_filtered_instance_watch_removes_only_visible_rows(
         assert frames[1]["changed_fields"] == {}
     else:
         assert frames[1]["data"]["state"] == CacheServiceStateEnum.ERROR
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("admin", [False, True])
+async def test_user_watch_projects_instance_history(monkeypatch, admin):
+    _patch_session(monkeypatch)
+    monkeypatch.setattr(
+        instances_route.CacheService,
+        "all_by_fields",
+        AsyncMock(return_value=[SimpleNamespace(id=9)]),
+    )
+    now = datetime(2026, 1, 1)
+    row = instances_route.CacheServiceInstance.model_validate(
+        {**vars(_instance_row()), "created_at": now, "updated_at": now}
+    )
+    history = {
+        "state": ("pending", "running"),
+        "deleted_at": (None, now),
+        "cache_service": ([], [{"id": 9}]),
+    }
+
+    async def subscribe(**kwargs):
+        yield Event(type=EventType.UPDATED, data=row, changed_fields=history)
+
+    monkeypatch.setattr(instances_route.CacheServiceInstance, "subscribe", subscribe)
+    ctx = replace(
+        _user_ctx(),
+        is_platform_admin=admin,
+        current_principal_id=None if admin else ORG_PRINCIPAL,
+    )
+    response = await instances_route.get_cache_service_instances(
+        ctx=ctx, params=_params(watch=True)
+    )
+    (frame,) = [json.loads(frame) async for frame in response.body_iterator]
+    assert frame["changed_fields"] == {"state": ["pending", "running"]}
+    assert set(history) == {"state", "deleted_at", "cache_service"}
 
 
 @pytest.mark.asyncio
