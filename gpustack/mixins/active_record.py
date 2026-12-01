@@ -1085,6 +1085,8 @@ class ActiveRecordMixin(ImmutableFieldsMixin):
         filter_func: Optional[Callable[[Any], Union[bool, Awaitable[bool]]]] = None,
         options: Optional[List] = None,
         event_transform: Optional[Callable[[Event], Awaitable[None]]] = None,
+        *,
+        send_delete_for_previously_delivered: bool = False,
     ) -> AsyncGenerator[str, None]:
         """Stream events matching the given criteria as JSON strings.
 
@@ -1099,8 +1101,10 @@ class ActiveRecordMixin(ImmutableFieldsMixin):
                 subscribe payload — used e.g. by /v2/workers to inject
                 allocated computed from current ModelInstance bindings so
                 the watch stream matches the REST response.
+            send_delete_for_previously_delivered: Track delivered IDs and send
+                a removal when a later delete cannot match the filters.
         """
-        delivered_ids = set()
+        delivered_ids = set() if send_delete_for_previously_delivered else None
         events = cls.subscribe(source="streaming", options=options)
         try:
             async for event in events:
@@ -1122,12 +1126,14 @@ class ActiveRecordMixin(ImmutableFieldsMixin):
                             f"event {event.id}: {e}"
                         )
                 formatted = cls._format_event(public_event)
-                if formatted is not None:
+                if formatted is None:
+                    continue
+                if delivered_ids is not None:
                     if public_event.type == EventType.DELETED:
                         delivered_ids.discard(public_event.id)
                     elif public_event.id is not None:
                         delivered_ids.add(public_event.id)
-                    yield formatted
+                yield formatted
         except asyncio.CancelledError:
             # Re-raise to ensure proper structured concurrency cancellation state
             raise
@@ -1143,13 +1149,17 @@ class ActiveRecordMixin(ImmutableFieldsMixin):
         fields: Optional[dict],
         fuzzy_fields: Optional[dict],
         filter_func: Optional[Callable[[Any], Union[bool, Awaitable[bool]]]],
-        delivered_ids: AbstractSet[Any],
+        delivered_ids: Optional[AbstractSet[Any]],
     ) -> Optional[Event]:
         """Project a matching event, or send an ID-only removal for a previously
         delivered row whose deletion falls outside this subscription's filters.
         Return None when the subscriber should receive no event.
         """
-        known_delete = event.type == EventType.DELETED and event.id in delivered_ids
+        known_delete = (
+            delivered_ids is not None
+            and event.type == EventType.DELETED
+            and event.id in delivered_ids
+        )
         if known_delete and is_id_only(event.data):
             # Row predicates may require attributes absent from the tombstone.
             return Event(type=EventType.DELETED, data={"id": event.id})

@@ -327,7 +327,9 @@ async def get_cache_services(
                 event.changed_fields = {
                     key: value
                     for key, value in (event.changed_fields or {}).items()
-                    if key in CacheServicePublic.model_fields and key != "config"
+                    if key in CacheServicePublic.model_fields
+                    and not CacheServicePublic.model_fields[key].exclude
+                    and key != "config"
                 }
                 if event.type == EventType.DELETED and is_id_only(event.data):
                     return

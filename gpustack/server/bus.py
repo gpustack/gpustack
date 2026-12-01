@@ -4,6 +4,8 @@ from dataclasses import replace
 from enum import Enum
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
+from sqlalchemy import inspect
+
 from gpustack.envs import EVENT_BUS_SUBSCRIBER_QUEUE_SIZE
 
 # Re-export from coordinator.base for backward compatibility
@@ -110,20 +112,25 @@ def _merge_updates(previous: Event, latest: Event) -> Event:
         # diff and signal any known history discarded from the earlier update.
         return replace(latest, changes_unknown=unknown or bool(previous.changed_fields))
     merged = dict(previous.changed_fields)
-    relationships = getattr(type(latest.data), "__sqlmodel_relationships__", {})
+    mapper = inspect(type(latest.data), raiseerr=False)
+    relationships = mapper.relationships if mapper is not None else {}
     for name, change in latest.changed_fields.items():
         if name not in merged:
             merged[name] = change
             continue
         first = merged[name]
-        relationship = name in relationships
-        if (
-            relationship
+        relationship = relationships.get(name)
+        if relationship is not None and not relationship.uselist:
+            # To-one notifications can carry a pair of model summaries.
+            merged[name] = (first[0], change[1])
+        elif (
+            relationship is not None
             or isinstance(first, ListDelta)
             or isinstance(change, ListDelta)
         ):
             merged[name] = _merge_list_deltas(
-                _list_delta(first, relationship), _list_delta(change, relationship)
+                _list_delta(first, relationship is not None),
+                _list_delta(change, relationship is not None),
             )
         else:
             before = changed_scalar(first[0])
