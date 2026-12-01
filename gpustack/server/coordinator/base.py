@@ -10,7 +10,10 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Tuple
 from enum import Enum
+import json
 import logging
+
+from fastapi.encoders import jsonable_encoder
 
 logger = logging.getLogger(__name__)
 
@@ -60,7 +63,7 @@ class Event:
     ``changed_fields`` maps each detected change to its old and new values.
     ``changes_unknown`` is receiver-local metadata. It is true when a remote
     update arrived without a cached row to compare, or when a coalesced
-    update includes such an event.
+    update includes such an event or suppresses known fields alongside a bare update.
 
     ``id`` is the reliable identifier for a row-backed event: it is derived
     from ``data`` when the event is constructed locally and carried
@@ -148,6 +151,27 @@ class Event:
             # changed_fields is not transmitted, subscribers detect changes locally
             id=data.get("id"),
         )
+
+
+def encode_watch_event(event: Event) -> str:
+    """Serialize one public watch frame without receiver-local metadata."""
+    payload = jsonable_encoder(event, exclude={"changes_unknown"})
+    return json.dumps(payload, separators=(",", ":")) + "\n\n"
+
+
+def changed_scalar(value: Any) -> Any:
+    """Normalize a ``changed_fields`` scalar side to its plain value.
+
+    The two producers of change events store different shapes for a
+    scalar column: the local ``find_history`` path records
+    ``(hist.deleted, hist.added)`` — sequences that are empty on the
+    None side of a None↔value transition — while the cross-instance
+    ``detect_changes`` path records a flat ``(old, new)``. Both
+    collapse to the scalar (None included).
+    """
+    if isinstance(value, (tuple, list)):
+        return value[0] if value else None
+    return value
 
 
 def is_id_only(data: Any) -> bool:

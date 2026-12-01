@@ -41,7 +41,7 @@ from gpustack.gpu_instances.cluster_apis_util import principal_namespace_identif
 from gpustack.schemas import Cluster
 from gpustack.schemas.clusters import is_gpu_service_cluster
 from gpustack.schemas.principals import PLATFORM_PRINCIPAL_NAME, Principal
-from gpustack.api.watch import encode_watch_event
+from gpustack.server.coordinator.base import encode_watch_event
 from gpustack.server.bus import Event, EventType
 
 logger = logging.getLogger(__name__)

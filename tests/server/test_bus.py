@@ -850,7 +850,7 @@ async def test_coalesced_diff_spans_only_updates_queued_for_this_subscriber():
         await fast.enqueue(event)
         assert (await fast.receive()).changed_fields == diff
     assert (await slow.receive()).changed_fields == {
-        "state": ("pending", "pending"),
+        "state": (["pending"], ["pending"]),
         "port": (None, 123),
     }
 
@@ -897,3 +897,55 @@ async def test_list_column_membership_merges_remote_and_local_history(mixed):
             Event(type=EventType.UPDATED, data=row, changed_fields=changes)
         )
     assert (await subscriber.receive()).changed_fields["members"] == ([d], [c])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bare_first", [False, True])
+@pytest.mark.parametrize("remote_unknown", [False, True])
+async def test_bare_update_stays_bare_when_coalesced(bare_first, remote_unknown):
+    subscriber = Subscriber()
+    bare = Event(type=EventType.UPDATED, data={"id": 9}, changes_unknown=remote_unknown)
+    detailed = Event(
+        type=EventType.UPDATED,
+        data={"id": 9},
+        changed_fields={"state_message": ("old", "new")},
+    )
+    for event in (bare, detailed) if bare_first else (detailed, bare):
+        await subscriber.enqueue(event)
+    merged = await subscriber.receive()
+    assert merged.changed_fields == {}
+    assert merged.changes_unknown
+
+
+@pytest.mark.asyncio
+async def test_coalesced_known_empty_updates_keep_their_known_diff():
+    subscriber = Subscriber()
+    for _ in range(2):
+        await subscriber.enqueue(Event(type=EventType.UPDATED, data={"id": 9}))
+    merged = await subscriber.receive()
+    assert merged.changed_fields == {}
+    assert not merged.changes_unknown
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("remote_first", [False, True])
+@pytest.mark.parametrize(("old", "new"), [({"a": 1}, {"b": 2}), (None, None)])
+async def test_coalesced_scalar_has_local_history_shape(remote_first, old, new):
+    subscriber = Subscriber()
+    middle = {"a": 2}
+    before = [] if old is None else [old]
+    after = [] if new is None else [new]
+    changes = (
+        ((old, middle), ([middle], after))
+        if remote_first
+        else ((before, [middle]), (middle, new))
+    )
+    for change in changes:
+        await subscriber.enqueue(
+            Event(
+                type=EventType.UPDATED,
+                data={"id": 9},
+                changed_fields={"config": change},
+            )
+        )
+    assert (await subscriber.receive()).changed_fields["config"] == (before, after)

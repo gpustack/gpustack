@@ -30,7 +30,7 @@ from sqlalchemy.orm.exc import FlushError
 from sqlalchemy.orm.state import InstanceState
 from gpustack.schemas.common import PaginatedList, Pagination
 from gpustack.mixins.immutable import ImmutableFieldsMixin
-from gpustack.api.watch import encode_watch_event
+from gpustack.server.coordinator.base import encode_watch_event
 from gpustack.server.bus import Event, EventType, event_bus, is_id_only
 from gpustack.server.cache import locked_cached, delete_cache_by_key, class_key
 from gpustack.server.db import async_session

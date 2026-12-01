@@ -10,6 +10,7 @@ from gpustack.envs import EVENT_BUS_SUBSCRIBER_QUEUE_SIZE
 from gpustack.server.coordinator.base import (
     Event,
     EventType,
+    changed_scalar,
     event_changed,
     event_field,
     is_id_only,
@@ -53,6 +54,7 @@ __all__ = [
     # coordinator.base because this is the module consumers -- in-tree and
     # plugins alike -- already import Event/EventType from, and handling
     # both shapes is not optional for any of them. See Event's docstring.
+    'changed_scalar',
     'event_changed',
     'event_field',
     'is_id_only',
@@ -96,9 +98,20 @@ def _merge_list_deltas(first: ListDelta, second: ListDelta) -> ListDelta:
 
 def _merge_updates(previous: Event, latest: Event) -> Event:
     """Retain differences since this subscriber last consumed the row."""
-    merged = dict(previous.changed_fields or {})
+    unknown = previous.changes_unknown or latest.changes_unknown
+    if not previous.changed_fields or not latest.changed_fields:
+        # A bare update requests a full recheck from consumers that use the
+        # empty dict as their signal. If we suppress known fields too, consumers
+        # using the explicit marker must recheck those fields as well.
+        return replace(
+            latest,
+            changed_fields={},
+            changes_unknown=unknown
+            or bool(previous.changed_fields or latest.changed_fields),
+        )
+    merged = dict(previous.changed_fields)
     relationships = getattr(type(latest.data), "__sqlmodel_relationships__", {})
-    for name, change in (latest.changed_fields or {}).items():
+    for name, change in latest.changed_fields.items():
         if name not in merged:
             merged[name] = change
             continue
@@ -113,13 +126,18 @@ def _merge_updates(previous: Event, latest: Event) -> Event:
                 _list_delta(first, relationship), _list_delta(change, relationship)
             )
         else:
-            merged[name] = (first[0], change[1])
+            before = changed_scalar(first[0])
+            after = changed_scalar(change[1])
+            merged[name] = (
+                [] if before is None else [before],
+                [] if after is None else [after],
+            )
     # The detector advances for every update, even while this subscriber's
     # earlier update is queued. Later diffs cannot recover an unknown baseline.
     return replace(
         latest,
         changed_fields=merged,
-        changes_unknown=previous.changes_unknown or latest.changes_unknown,
+        changes_unknown=unknown,
     )
 
 
