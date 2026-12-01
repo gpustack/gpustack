@@ -14,6 +14,7 @@ import asyncio
 import calendar
 import logging
 from datetime import datetime, timezone
+from typing import Optional
 
 from apscheduler.triggers.cron import CronTrigger
 from sqlalchemy import and_, delete, insert, or_, select
@@ -62,6 +63,18 @@ def _assert_archive_shape_aligned() -> None:
             f"Only on hot: {sorted(only_hot)}; "
             f"only on archive: {sorted(only_archive)}."
         )
+
+
+def archive_cutoff(now: Optional[datetime] = None) -> datetime:
+    """The naive-UTC instant before which hot rows are due for archival.
+
+    The single definition of the retention boundary, shared by the sweep and
+    by readers that need to know whether a date range can still hold hot
+    rows (the audit list, which consults the archive table only past it).
+    """
+    if now is None:
+        now = datetime.now(timezone.utc).replace(tzinfo=None)
+    return _months_ago(now, envs.USAGE_DETAILS_RETENTION_MONTHS)
 
 
 class UsageDetailsArchiver:
@@ -127,10 +140,7 @@ class UsageDetailsArchiver:
 
     async def archive_once(self) -> int:
         """Drain rows older than the retention cutoff. Returns total moved."""
-        cutoff = _months_ago(
-            datetime.now(timezone.utc).replace(tzinfo=None),
-            self._retention_months,
-        )
+        cutoff = archive_cutoff()
         moved_total = 0
         while True:
             moved = await self._archive_batch(cutoff)
