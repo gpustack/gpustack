@@ -5655,8 +5655,8 @@ class WorkerController:
             if maintenance:
                 if not match.is_main_worker:
                     continue
-                # The main worker owns the legacy inference API. Recheck the
-                # path under lock so a queued disconnect cannot undo a reconnect.
+                # Each instance update commits and releases the worker lock.
+                # Recheck the shared path before writing the next instance.
                 current = await Worker.one_by_id(
                     session, worker.id, for_update=True, refresh=True
                 )
@@ -5666,6 +5666,7 @@ class WorkerController:
                     or current.cluster_id != worker.cluster_id
                     or not maintenance_inference_path_unavailable(current)
                 ):
+                    # This worker event no longer applies to any remaining instance.
                     break
                 restart_count = instance.restart_count
                 instance = await ModelInstance.one_by_id(
@@ -7394,14 +7395,9 @@ async def notify_model_route_target(session: AsyncSession, model: Model, event: 
         # has to reach the target even when the RUNNING count did not move
         # (a group whose upstream registration flips, for instance).
         #
-        # The ``worker_*`` fields are synthetic: no column of that name
-        # exists on Model. ``WorkerController._notify_relatives`` passes
-        # them when a TUNNEL worker's proxy address or mode changes,
-        # because the model's destinations are computed from the tunnel
-        # address -- and when the tunnel recovers after
-        # ``ready_replicas`` has already gone back up, the replica-count
-        # path never fires again, so this is the only trigger that
-        # rebuilds the gateway route.
+        # WorkerController._notify_relatives synthesizes the worker_* fields.
+        # In particular, worker_inference_path signals a change in serving
+        # reachability that can affect routing even with the same replica count.
         related_fields = [
             "state",
             "ready_replicas",

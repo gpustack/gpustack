@@ -1323,6 +1323,22 @@ def test_maintenance_withdraws_only_unavailable_api_owner(
     assert destinations[0][2].domain.startswith('10.0.0.1:')
 
 
+def test_hybrid_without_serving_apis_has_no_endpoints(
+    managed_rank_instance, rank_workers
+):
+    from gpustack.utils.model_instance_workers import model_instance_endpoints
+    from tests.routes.test_worker_proxy import hybrid_instance
+
+    instance = hybrid_instance.__wrapped__(managed_rank_instance)
+    for workload in instance.distributed_servers.workloads:
+        workload.component.api_port = None
+        workload.component.dp_size = None
+        workload.component.ready = None
+
+    assert model_instance_endpoints(instance) == []
+    assert model_instances_registry_list([instance], rank_workers) == []
+
+
 @pytest.mark.parametrize('failure', ['runtime', 'readiness', 'deleted', 'foreign'])
 def test_maintenance_does_not_bypass_generation_readiness(
     independent_api_instance, rank_workers, failure
