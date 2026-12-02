@@ -17,6 +17,8 @@ from gpustack.api.tenant import (
 from gpustack.schemas.clusters import Cluster
 from gpustack.schemas.custom_recipes import (
     CustomRecipe,
+    CustomRecipeImportRequest,
+    CustomRecipeImportResult,
     CustomRecipeIn,
     CustomRecipePublic,
     CustomRecipesPublic,
@@ -24,7 +26,12 @@ from gpustack.schemas.custom_recipes import (
 from gpustack.schemas.models import SourceEnum
 from gpustack.schemas.workers import Worker
 from gpustack.server.catalog_recipes import reconcile_recipe_entries
-from gpustack.server.custom_recipes import custom_recipes_of, prepare_custom_recipe
+from gpustack.server.custom_recipes import (
+    custom_recipes_of,
+    merge_recipe_import,
+    prepare_custom_recipe,
+    read_recipe_import,
+)
 from gpustack.server.deps import SessionDep, TenantContextDep
 from gpustack.server.recipes import cluster_workers
 
@@ -78,7 +85,9 @@ async def _visible_workers(session, ctx: TenantContext) -> List[Worker]:
     return [worker for worker in workers if worker.cluster_id in visible]
 
 
-async def _stored(session, ctx: TenantContext, recipe_in: CustomRecipeIn) -> dict:
+async def _stored(
+    session, ctx: TenantContext, recipe_in: CustomRecipeIn, label: str = ""
+) -> dict:
     # A checkpoint's local path may be on any worker of a cluster the caller
     # sees; it is named on the checkpoint or by a configuration deploying
     # from it.
@@ -89,7 +98,7 @@ async def _stored(session, ctx: TenantContext, recipe_in: CustomRecipeIn) -> dic
     try:
         recipe = await prepare_custom_recipe(recipe_in, workers)
     except ValueError as e:
-        raise BadRequestException(message=str(e))
+        raise BadRequestException(message=f"{label}{e}")
     return recipe.model_dump(mode="json", exclude_defaults=True)
 
 
@@ -111,6 +120,49 @@ async def list_custom_recipes(session: SessionDep, ctx: TenantContextDep):
         rows = await custom_recipes_of(session, ctx.current_principal_id)
     rows = sorted(rows, key=lambda r: (r.name, r.owner_principal_id or 0))
     return CustomRecipesPublic(items=[_public(r) for r in rows])
+
+
+@router.post("/import", response_model=CustomRecipeImportResult)
+async def import_custom_recipes(
+    session: SessionDep, ctx: TenantContextDep, import_in: CustomRecipeImportRequest
+):
+    """Add a recipe document's configurations to the custom recipes of their
+    models in the caller's Org: one of a name a custom recipe has replaces
+    it. Every recipe is checked before any is written."""
+    owner = _new_owner(ctx)
+    try:
+        incoming = read_recipe_import(import_in.content)
+    except ValueError as e:
+        raise BadRequestException(message=str(e))
+    rows = {r.name: r for r in await custom_recipes_of(session, owner)}
+    merged = {}
+    for recipe_in in incoming:
+        name = recipe_in.name
+        base = merged.get(name)
+        if base is None and name in rows:
+            base = CustomRecipeIn(**rows[name].recipe)
+        merged[name] = merge_recipe_import(base, recipe_in)
+    stored = {
+        name: await _stored(session, ctx, recipe_in, f"{name}: ")
+        for name, recipe_in in merged.items()
+    }
+    # All of them or none: committed once, together.
+    for name, recipe in stored.items():
+        if name in rows:
+            await rows[name].update(session, {"recipe": recipe}, auto_commit=False)
+        else:
+            await CustomRecipe.create(
+                session,
+                CustomRecipe(name=name, recipe=recipe, owner_principal_id=owner),
+                auto_commit=False,
+            )
+    await session.commit()
+    await _published(session, owner)
+    return CustomRecipeImportResult(
+        created=[n for n in stored if n not in rows],
+        updated=[n for n in stored if n in rows],
+        variants=sum(len(r.variants) for r in incoming),
+    )
 
 
 @router.get("/{id}", response_model=CustomRecipePublic)
