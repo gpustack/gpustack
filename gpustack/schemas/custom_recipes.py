@@ -59,3 +59,28 @@ class CustomRecipePublic(BaseModel):
 
 class CustomRecipesPublic(BaseModel):
     items: List[CustomRecipePublic]
+
+
+class RecipeVariantRef(BaseModel):
+    # The recipe as ``/recipes`` lists it, and the configuration's name in it.
+    recipe_id: str
+    name: str
+
+
+class RecipeExportRequest(BaseModel):
+    variants: Optional[List[RecipeVariantRef]] = None
+    """Configurations to export; omitted means every one made in the UI."""
+
+
+class CustomRecipeImportRequest(BaseModel):
+    content: str
+    """A recipe document's text; the client reads the file and sends it."""
+
+
+class CustomRecipeImportResult(BaseModel):
+    # The custom recipes written, by model: new ones, and those the document
+    # added configurations to or replaced some of.
+    created: List[str]
+    updated: List[str]
+    # The configurations the document holds.
+    variants: int

@@ -13,6 +13,9 @@ from gpustack.schemas.recipes import (
     RecipeHardware,
     RecipeMatchedByEnum,
     RecipeRole,
+    RecipeVariant,
+    RecipeVariantListParams,
+    RecipeVariantRow,
     RecipeVerificationEnum,
 )
 from gpustack.schemas.runner_source import RunnerOverrideEntry
@@ -651,6 +654,12 @@ def gpu(name="NVIDIA H200", vendor="nvidia", arch_family=None):
         (H200, gpu("NVIDIA GH200 480GB"), False),
         (H200, gpu("NVIDIA H100 80GB HBM3"), False),
         (H200, gpu("H200", vendor="amd"), False),
+        # Written with the vendor, as the device reports it.
+        (
+            {**H200, "gpu_names": ["NVIDIA H200*"]},
+            gpu("H200 SXM5"),
+            True,
+        ),
         (
             {"id": "b200", "label": "B200", "vendor": "nvidia", "gpu_names": ["B200*"]},
             gpu("NVIDIA GB200"),
@@ -690,6 +699,24 @@ def gpu(name="NVIDIA H200", vendor="nvidia", arch_family=None):
 )
 def test_a_card_matches_the_hardware_a_variant_names(hardware, device, expected):
     assert service.gpu_matches(RecipeHardware(**hardware), device) is expected
+
+
+H20 = {**H200, "label": "H20", "gpu_names": ["H20", "H20 *", "H20-*"]}
+
+
+@pytest.mark.parametrize(
+    "device, expected",
+    [
+        ("NVIDIA H20", True),
+        ("NVIDIA H20-3e", True),
+        ("H20 96GB", True),
+        ("NVIDIA H200", False),
+    ],
+)
+def test_a_model_written_in_the_console_takes_its_editions_not_longer_models(
+    device, expected
+):
+    assert service.gpu_matches(RecipeHardware(**H20), gpu(device)) is expected
 
 
 @pytest.mark.parametrize(
@@ -1485,3 +1512,54 @@ def test_every_configuration_is_listed_flat_and_filtered(filters, expected):
     assert [r.variant.name for r in rows][: len(expected)] == expected
     if filters:
         assert len(rows) == len(expected)
+
+
+def row(title, model="New-8B", version=None, source="vllm-recipes", generic=False):
+    return RecipeVariantRow(
+        recipe_id=model,
+        recipe_name=model,
+        recipe_title=model,
+        generic=generic,
+        variant=RecipeVariant(
+            name=title,
+            title=title,
+            backend="vLLM",
+            backend_version=version,
+            repo_id=model,
+            origin={"source": source},
+        ),
+    )
+
+
+SORTABLE_ROWS = [
+    row("b", version=">=0.10.0", source="sgl-cookbook"),
+    row("A", model="Zeta", version="==0.9.2"),
+    row("c", model="Any", generic=True),
+    row("d", model="alpha", version=">=0.10.0.post1", source="custom"),
+]
+
+
+@pytest.mark.parametrize(
+    "sort_by, expected",
+    [
+        (None, ["b", "A", "c", "d"]),
+        ("title", ["A", "b", "c", "d"]),
+        ("-title", ["d", "c", "b", "A"]),
+        # One for any model ahead of every model's name.
+        ("model", ["c", "d", "b", "A"]),
+        # By version, any version first; alike, as listed.
+        ("backend_version", ["c", "A", "b", "d"]),
+        ("-backend_version", ["d", "b", "A", "c"]),
+        ("source,-title", ["d", "b", "c", "A"]),
+    ],
+)
+def test_configurations_are_listed_in_the_order_asked_for(sort_by, expected):
+    params = RecipeVariantListParams(sort_by=sort_by)
+
+    rows = service.sort_variant_rows(SORTABLE_ROWS, params.order_by)
+
+    assert [r.variant.title for r in rows] == expected
+
+
+def test_configurations_can_be_ordered_by_each_field_the_listing_names():
+    assert set(RecipeVariantListParams.sortable_fields) == set(service._ROW_ORDER)

@@ -1,8 +1,14 @@
 import pytest
+import yaml
 
-from gpustack.schemas.custom_recipes import CustomRecipeIn
+from gpustack.schemas.custom_recipes import (
+    CustomRecipe,
+    CustomRecipeIn,
+    RecipeVariantRef,
+)
 from gpustack.schemas.recipes import Recipe, RecipeVerificationEnum
 from gpustack.server import custom_recipes as service
+from gpustack.server.recipes import RecipeIndex
 from gpustack.utils.recipes import model_fingerprint
 
 CONFIG = {
@@ -322,3 +328,164 @@ async def test_configurations_for_any_model_name_no_checkpoint_or_feature(config
 async def test_a_models_configuration_must_name_its_checkpoint():
     with pytest.raises(ValueError, match="mine: names no model to deploy."):
         await service.prepare_custom_recipe(recipe_in(variant("mine", repo=" ")))
+
+
+def exportable_recipe():
+    return Recipe(
+        name="org/New-8B",
+        title="New-8B",
+        icon="/static/new.png",
+        models=[
+            {"repo_id": "org/New-8B", "fingerprint": "f"},
+            {"repo_id": "org/New-8B-FP8", "local_path": "/models/new-8b-fp8"},
+        ],
+        features=[
+            {"name": "tool_calling", "backend": "vLLM", "args": ["--tool"]},
+            {"name": "reasoning", "backend": "SGLang", "args": ["--reason"]},
+        ],
+        strategies={"single_node_tp": "Tensor parallel", "dep": "Data parallel"},
+        variants=[
+            variant(
+                "vllm:tp",
+                origin={"source": "vllm-recipes"},
+                verification="upstream-verified",
+                title="New-8B · vLLM",
+                strategy="single_node_tp",
+                features=["tool_calling"],
+            ),
+            variant("mine:fp8", repo="org/New-8B-FP8", origin={"source": "custom"}),
+            variant("sglang", backend="SGLang", origin={"source": "sgl-cookbook"}),
+        ],
+    )
+
+
+def exported(refs, custom_names=None):
+    index = RecipeIndex(recipes={"org/New-8B": exportable_recipe()})
+    content, count = service.export_recipe_document(index, refs, custom_names)
+    return yaml.safe_load(content), count
+
+
+def test_configurations_export_with_what_they_use_and_nothing_the_server_derives():
+    document, count = exported(
+        [RecipeVariantRef(recipe_id="org/New-8B", name="vllm:tp")]
+    )
+
+    assert count == 1
+    (recipe,) = document["recipes"]
+    assert recipe == {
+        "name": "org/New-8B",
+        "title": "New-8B",
+        "models": [{"repo_id": "org/New-8B", "fingerprint": "f"}],
+        "features": [{"name": "tool_calling", "backend": "vLLM", "args": ["--tool"]}],
+        "strategies": {"single_node_tp": "Tensor parallel"},
+        "variants": [
+            {
+                "name": "vllm:tp",
+                "backend": "vLLM",
+                "repo_id": "org/New-8B",
+                "strategy": "single_node_tp",
+                "features": ["tool_calling"],
+            }
+        ],
+    }
+
+
+def test_an_export_names_no_configuration_but_those_made_in_the_ui():
+    document, count = exported(None)
+
+    assert count == 1
+    (recipe,) = document["recipes"]
+    assert [v["name"] for v in recipe["variants"]] == ["mine:fp8"]
+    assert recipe["models"] == [
+        {"repo_id": "org/New-8B-FP8", "local_path": "/models/new-8b-fp8"}
+    ]
+
+
+def test_one_made_in_the_ui_exports_under_the_custom_recipe_holding_it():
+    rows = [
+        CustomRecipe(
+            name="org/New-8B-FP8",
+            recipe={"variants": [variant("mine:fp8", repo="org/New-8B-FP8")]},
+        )
+    ]
+
+    document, _ = exported(
+        [
+            RecipeVariantRef(recipe_id="org/New-8B", name="vllm:tp"),
+            RecipeVariantRef(recipe_id="org/New-8B", name="mine:fp8"),
+        ],
+        service.custom_recipe_names(rows),
+    )
+
+    assert [
+        (r["name"], [v["name"] for v in r["variants"]]) for r in document["recipes"]
+    ] == [
+        ("org/New-8B", ["vllm:tp"]),
+        ("org/New-8B-FP8", ["mine:fp8"]),
+    ]
+
+
+def test_an_export_of_a_configuration_there_is_not_is_refused():
+    with pytest.raises(ValueError, match="org/New-8B has no configuration gone."):
+        exported([RecipeVariantRef(recipe_id="org/New-8B", name="gone")])
+
+
+@pytest.mark.asyncio
+async def test_an_exported_configuration_imports_as_ones_own():
+    document, _ = exported(
+        [
+            RecipeVariantRef(recipe_id="org/New-8B", name="vllm:tp"),
+            RecipeVariantRef(recipe_id="org/New-8B", name="mine:fp8"),
+        ]
+    )
+
+    (recipe_in,) = service.read_recipe_import(yaml.safe_dump(document))
+    recipe = await service.prepare_custom_recipe(recipe_in)
+
+    assert [v.name for v in recipe.variants] == ["vllm:tp", "mine:fp8"]
+    assert {v.origin.source for v in recipe.variants} == {"custom"}
+    assert {v.verification for v in recipe.variants} == {
+        RecipeVerificationEnum.CUSTOM_PROVIDED
+    }
+
+
+@pytest.mark.parametrize(
+    "content, message",
+    [
+        ("recipes: [", "The document is not valid YAML"),
+        ("schema_version: 1", "The document lists no recipes under recipes."),
+        ("- name: org/New-8B", "The document lists no recipes under recipes."),
+        (
+            "recipes:\n- name: org/New-8B\n  variants: []",
+            r"recipes\[0\] \(org/New-8B\) is not a recipe",
+        ),
+    ],
+)
+def test_a_document_that_is_not_one_of_recipes_is_refused(content, message):
+    with pytest.raises(ValueError, match=message):
+        service.read_recipe_import(content)
+
+
+def test_an_import_replaces_configurations_of_the_same_name_and_adds_the_rest():
+    base = CustomRecipeIn(
+        name="org/New-8B",
+        title="Mine",
+        models=[{"repo_id": "org/New-8B", "local_path": "/old"}],
+        variants=[variant("a", env={"A": "1"}), variant("b")],
+    )
+    incoming = CustomRecipeIn(
+        name="org/New-8B",
+        title="Theirs",
+        models=[{"repo_id": "org/New-8B", "local_path": "/new"}],
+        variants=[variant("b", env={"B": "2"}), variant("c")],
+    )
+
+    merged = service.merge_recipe_import(base, incoming)
+
+    assert [(v.name, v.env) for v in merged.variants] == [
+        ("a", {"A": "1"}),
+        ("b", {"B": "2"}),
+        ("c", {}),
+    ]
+    assert [m.local_path for m in merged.models] == ["/new"]
+    assert merged.title == "Mine"

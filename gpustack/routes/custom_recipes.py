@@ -7,12 +7,18 @@ from gpustack.api.exceptions import (
 )
 from gpustack.schemas.custom_recipes import (
     CustomRecipe,
+    CustomRecipeImportRequest,
+    CustomRecipeImportResult,
     CustomRecipeIn,
     CustomRecipePublic,
     CustomRecipesPublic,
 )
 from gpustack.server.catalog_recipes import reconcile_recipe_entries
-from gpustack.server.custom_recipes import prepare_custom_recipe
+from gpustack.server.custom_recipes import (
+    merge_recipe_import,
+    prepare_custom_recipe,
+    read_recipe_import,
+)
 from gpustack.server.deps import SessionDep
 from gpustack.server.recipes import cluster_workers
 
@@ -36,7 +42,7 @@ async def _row_or_404(session, id: int) -> CustomRecipe:
     return row
 
 
-async def _stored(session, recipe_in: CustomRecipeIn) -> dict:
+async def _stored(session, recipe_in: CustomRecipeIn, label: str = "") -> dict:
     # A checkpoint's local path may be on any worker, of any cluster.
     workers = (
         await cluster_workers(session)
@@ -46,7 +52,7 @@ async def _stored(session, recipe_in: CustomRecipeIn) -> dict:
     try:
         recipe = await prepare_custom_recipe(recipe_in, workers)
     except ValueError as e:
-        raise BadRequestException(message=str(e))
+        raise BadRequestException(message=f"{label}{e}")
     return recipe.model_dump(mode="json", exclude_defaults=True)
 
 
@@ -55,6 +61,42 @@ async def list_custom_recipes(session: SessionDep):
     rows = await CustomRecipe.all(session)
     return CustomRecipesPublic(
         items=[_public(r) for r in sorted(rows, key=lambda r: r.name)]
+    )
+
+
+@router.post("/import", response_model=CustomRecipeImportResult)
+async def import_custom_recipes(
+    session: SessionDep, import_in: CustomRecipeImportRequest
+):
+    """Add a recipe document's configurations to the custom recipes of their
+    models: one of a name a custom recipe has replaces it. Every recipe is
+    checked before any is written."""
+    try:
+        incoming = read_recipe_import(import_in.content)
+    except ValueError as e:
+        raise BadRequestException(message=str(e))
+    rows = {r.name: r for r in await CustomRecipe.all(session)}
+    merged = {}
+    for recipe_in in incoming:
+        name = recipe_in.name
+        base = merged.get(name)
+        if base is None and name in rows:
+            base = CustomRecipeIn(**rows[name].recipe)
+        merged[name] = merge_recipe_import(base, recipe_in)
+    stored = {
+        name: await _stored(session, recipe_in, f"{name}: ")
+        for name, recipe_in in merged.items()
+    }
+    for name, recipe in stored.items():
+        if name in rows:
+            await rows[name].update(session, {"recipe": recipe})
+        else:
+            await CustomRecipe.create(session, CustomRecipe(name=name, recipe=recipe))
+    await reconcile_recipe_entries(session)
+    return CustomRecipeImportResult(
+        created=[n for n in stored if n not in rows],
+        updated=[n for n in stored if n in rows],
+        variants=sum(len(r.variants) for r in incoming),
     )
 
 

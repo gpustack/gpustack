@@ -1,12 +1,14 @@
 import math
+from datetime import datetime, timezone
 from typing import List, Optional, Tuple
 
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, Depends, Request, Response
 
 from gpustack.api.exceptions import BadRequestException, NotFoundException
 from gpustack.api.tenant import TenantContext, assert_cluster_visible
 from gpustack.schemas.clusters import Cluster
 from gpustack.schemas.common import PaginatedList, Pagination
+from gpustack.schemas.custom_recipes import CustomRecipe, RecipeExportRequest
 from gpustack.schemas.models import ModelSource
 from gpustack.schemas.recipes import (
     Recipe,
@@ -17,12 +19,18 @@ from gpustack.schemas.recipes import (
     RecipePublic,
     RecipeRenderRequest,
     RecipeSummaries,
+    RecipeVariantListParams,
     RecipeVariantRow,
     RecipeRenderResponse,
 )
 from gpustack.schemas.workers import Worker
 from gpustack.server import recipes as recipe_service
-from gpustack.server.deps import ListParamsDep, SessionDep, TenantContextDep
+from gpustack.server.custom_recipes import (
+    custom_recipe_names,
+    export_recipe_document,
+)
+from gpustack.server.deps import SessionDep, TenantContextDep
+from gpustack.utils.export_limits import attachment_headers
 
 router = APIRouter()
 
@@ -71,7 +79,7 @@ async def list_recipes(session: SessionDep, search: Optional[str] = None):
 @router.get("/variants", response_model=PaginatedList[RecipeVariantRow])
 async def list_recipe_variants(
     session: SessionDep,
-    params: ListParamsDep,
+    params: RecipeVariantListParams = Depends(),
     search: Optional[str] = None,
     source: Optional[str] = None,
     backend: Optional[str] = None,
@@ -81,6 +89,7 @@ async def list_recipe_variants(
     """Every recipe's configurations, flat, a page at a time."""
     index = await recipe_service.load_recipe_index(session)
     rows = recipe_service.variant_rows(index, search, source, backend, vendor, verified)
+    rows = recipe_service.sort_variant_rows(rows, params.order_by)
     page, per_page = params.page, params.perPage
     start = (page - 1) * per_page
     return PaginatedList[RecipeVariantRow](
@@ -90,6 +99,33 @@ async def list_recipe_variants(
             perPage=per_page,
             total=len(rows),
             totalPage=math.ceil(len(rows) / per_page),
+        ),
+    )
+
+
+@router.post("/export")
+async def export_recipes(session: SessionDep, export_in: RecipeExportRequest):
+    """Download configurations as a recipe document, to import here or
+    elsewhere as custom recipes.
+
+    POST rather than GET: ``/export`` would otherwise read as a recipe's id.
+    """
+    index = await recipe_service.load_recipe_index(session)
+    custom_names = custom_recipe_names(await CustomRecipe.all(session))
+    exported_at = datetime.now(timezone.utc)
+    try:
+        content, count = export_recipe_document(
+            index, export_in.variants, custom_names, exported_at
+        )
+    except ValueError as e:
+        raise NotFoundException(message=str(e))
+    if count == 0:
+        raise BadRequestException(message="There are no configurations to export.")
+    return Response(
+        content=content,
+        media_type="application/x-yaml",
+        headers=attachment_headers(
+            f"gpustack-recipes-{exported_at:%Y%m%d-%H%M%S}.yaml"
         ),
     )
 
