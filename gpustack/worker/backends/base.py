@@ -87,6 +87,7 @@ from gpustack.utils.model_config import (
 )
 from gpustack.utils.profiling import time_decorator
 from gpustack.utils import platform
+from gpustack.observability.trace_proxy import configure_engine_trace_proxy_env
 from gpustack.utils.version import pick_runtime_version
 from gpustack.utils.runtime import transform_workload_plan
 from gpustack.worker.log_export import pod_log_labels
@@ -1009,6 +1010,40 @@ class InferenceServer(ABC):
             del env["UCX_NET_DEVICES"]
         return env
 
+    def _set_engine_trace_headers(self, env: Dict[str, str]) -> None:
+        if self._config._local_trace_proxy_endpoint:
+            configure_engine_trace_proxy_env(
+                env,
+                self._clientset.headers,
+                self._model_instance.model_id,
+                self._model_instance.id,
+            )
+
+    def _engine_trace_endpoint(self) -> Optional[str]:
+        # A PD role may replace its environment. Read the deployment's intent
+        # before role projection so every managed engine and Router honors it.
+        deployment = self._model_spec or self._model
+        disabled = (deployment.env or {}).get("GPUSTACK_DISABLE_ENGINE_TRACING", "")
+        if disabled.strip().lower() in {"1", "true"}:
+            return None
+
+        config = self._config
+        endpoint = config.effective_trace_otlp_endpoint
+        if (
+            endpoint
+            and not config._local_trace_proxy_endpoint
+            and config.get_trace_tls_dir()
+        ):
+            logger.warning(
+                "Skipping automatic engine tracing for instance %s because the "
+                "collector requires TLS and no local OTLP trace proxy endpoint is "
+                "available. Restart the instance after the proxy recovers to enable "
+                "automatic engine tracing.",
+                self._model_instance.name,
+            )
+            return None
+        return endpoint
+
     def _get_configured_env(self, **kwargs) -> Dict[str, str]:
         """
         Get the environment variables for the model instance.
@@ -1739,7 +1774,7 @@ exec "$@"
         default_args: List[str],
         model_path: Optional[str] = None,
         port: Optional[int] = None,
-    ) -> List[str]:
+    ) -> Tuple[List[str], bool]:
         """
         Seed startup arguments from a run_command on the model or a
         non-built-in version configuration. Callers append managed arguments.
@@ -1750,11 +1785,12 @@ exec "$@"
         - port: Port used to replace {{port}}; if None, fall back to self._model_instance.port.
 
         Returns:
-            The initial command arguments before managed arguments are appended.
+            A tuple of initial command arguments and whether the default command
+            was selected. Callers may then append managed arguments.
         """
 
         if not self.inference_backend:
-            return default_args
+            return default_args, True
 
         version = self._model.backend_version
         # A run_command on the model wins: it belongs to this deployment, while
@@ -1762,7 +1798,7 @@ exec "$@"
         run_command = self._model.run_command
         if not run_command:
             if not version:
-                return default_args
+                return default_args, True
 
             version_config = None
             try:
@@ -1780,7 +1816,7 @@ exec "$@"
                 or version_config.built_in_frameworks is not None
                 or not version_config.run_command
             ):
-                return default_args
+                return default_args, True
             run_command = version_config.run_command
 
         resolved_model_path = model_path if model_path is not None else self._model_path
@@ -1800,10 +1836,10 @@ exec "$@"
             env=self._model.env,
         )
         if command:
-            return shlex.split(command)
+            return shlex.split(command), False
 
         # Return original default_args by default
-        return default_args
+        return default_args, True
 
     @staticmethod
     def _override_entrypoint(
@@ -1988,6 +2024,8 @@ exec "$@"
             image_name, backend_version
 
         """
+        if spec is None:
+            self._resolved_runner_image = False
         self._resolved_image_dependencies = None
         model = spec if spec is not None else self._model
         if inference_backend is _INHERIT:
@@ -2015,6 +2053,8 @@ exec "$@"
             self._resolved_image_dependencies = (
                 dict(dependencies) if dependencies is not None else None
             )
+            if spec is None:
+                self._resolved_runner_image = True
             return bvr.variants[0].services[0].versions[0].platforms[0].docker_image
 
         backend, runtime_version, arch_family = self._get_device_info()

@@ -153,7 +153,7 @@ class VoxBoxServer(InferenceServer):
             self._config.data_dir,
         ]
         # Allow version-specific command override if configured (before appending extra args)
-        arguments = self.build_versioned_command_args(
+        arguments, _ = self.build_versioned_command_args(
             arguments,
             model_path=self._model_path,
             port=port,
