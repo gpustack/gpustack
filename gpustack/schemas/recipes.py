@@ -16,10 +16,11 @@ of its own.
 
 from datetime import date
 from enum import Enum
-from typing import Any, Dict, List, Optional
+from typing import Any, ClassVar, Dict, List, Optional
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from gpustack.schemas.common import ListParams
 from gpustack.schemas.gpu_filters import GPUFilters
 from gpustack.schemas.model_sets import SizeUnit
 from gpustack.schemas.models import ModelSource, SourceEnum
@@ -374,6 +375,15 @@ class RecipeSummary(BaseModel):
 
 class RecipeSummaries(BaseModel):
     items: List[RecipeSummary] = Field(default_factory=list)
+
+
+class RecipeVariantListParams(ListParams):
+    sortable_fields: ClassVar[List[str]] = [
+        "title",
+        "model",
+        "backend_version",
+        "source",
+    ]
 
 
 class RecipeVariantRow(BaseModel):

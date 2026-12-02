@@ -3,14 +3,17 @@ fills in before storing one, and how one joins the recipe of the same model."""
 
 import json
 import logging
-from typing import Dict, Iterable, List, Optional
+from datetime import datetime, timezone
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 
+import yaml
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from gpustack.schemas.custom_recipes import (
     CUSTOM_RECIPE_SOURCE,
     CustomRecipe,
     CustomRecipeIn,
+    RecipeVariantRef,
 )
 from gpustack.schemas.models import ModelSource, SourceEnum
 from gpustack.schemas.recipes import (
@@ -25,6 +28,7 @@ from gpustack.schemas.workers import Worker
 from gpustack.server.pd_mode_catalog import get_pd_mode
 from gpustack.server.recipes import (
     GENERIC_RECIPE_NAME,
+    RecipeIndex,
     read_model_config,
     recipe_repos,
 )
@@ -235,3 +239,179 @@ def merge_custom_recipes(
         name = joined_recipe(custom, merged)
         merged[name] = merge_custom_recipe(merged.get(name), custom)
     return merged
+
+
+# What the server works out for a configuration itself: an import is told it
+# again, so a document leaves it out.
+_DERIVED_VARIANT_FIELDS = {
+    "origin",
+    "verification",
+    "title",
+    "title_publisher",
+    "title_qualifier",
+}
+
+_LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+
+
+def _exported_recipe(
+    recipe: Recipe, variants: List[RecipeVariant], name: str
+) -> Dict[str, Any]:
+    """``recipe`` as a document holds it for ``variants``, under ``name``:
+    the checkpoints, features and strategies they use, and nothing of the
+    model's details but its title, which the recipe it joins has."""
+    repos = {v.repo_id for v in variants}
+    used = {(name, v.backend) for v in variants for name in v.features}
+    strategies = {v.strategy for v in variants}
+    entry = {
+        "name": name,
+        "title": recipe.title,
+        "models": [
+            m.model_dump(mode="json", exclude_defaults=True)
+            for m in recipe.models
+            if m.repo_id in repos
+        ],
+        "modelscope_ids": {
+            repo: ms for repo, ms in recipe.modelscope_ids.items() if repo in repos
+        },
+        "features": [
+            f.model_dump(mode="json", exclude_defaults=True)
+            for f in recipe.features
+            if (f.name, f.backend) in used
+        ],
+        "strategies": {k: v for k, v in recipe.strategies.items() if k in strategies},
+        "variants": [
+            v.model_dump(
+                mode="json", exclude_defaults=True, exclude=_DERIVED_VARIANT_FIELDS
+            )
+            for v in variants
+        ],
+    }
+    return {k: v for k, v in entry.items() if v or k in ("name", "title")}
+
+
+def export_recipe_document(
+    index: RecipeIndex,
+    refs: Optional[List[RecipeVariantRef]],
+    custom_names: Optional[Dict[Tuple[str, str], str]] = None,
+    exported_at: Optional[datetime] = None,
+) -> Tuple[str, int]:
+    """The configurations ``refs`` names as a recipe document, the one the
+    platform's recipes are written in, which ``/custom-recipes/import`` takes
+    back; with ``refs`` omitted, every one made in the UI. Returns the
+    document and how many configurations it holds.
+
+    One made in the UI is written under the name of the custom recipe that
+    holds it, ``custom_names`` by its checkpoint and name, so an import
+    returns it there: a custom recipe of one checkpoint may join the recipe
+    of another. Any other is written under its recipe's name.
+
+    Raises:
+        ValueError: a configuration ``refs`` names is not one.
+    """
+    if refs is None:
+        refs = [
+            RecipeVariantRef(recipe_id=rid, name=v.name)
+            for rid, recipe in index.recipes.items()
+            for v in recipe.variants
+            if v.origin.source == CUSTOM_RECIPE_SOURCE
+        ]
+    custom_names = custom_names or {}
+    # (recipe id, name written) -> its configurations, in the order asked.
+    chosen: Dict[Tuple[str, str], List[RecipeVariant]] = {}
+    for ref in refs:
+        recipe = index.recipes.get(ref.recipe_id)
+        variant = next(
+            (v for v in (recipe.variants if recipe else []) if v.name == ref.name),
+            None,
+        )
+        if variant is None:
+            raise ValueError(f"{ref.recipe_id} has no configuration {ref.name}.")
+        name = GENERIC_RECIPE_NAME if recipe.generic else recipe.name
+        if variant.origin.source == CUSTOM_RECIPE_SOURCE:
+            name = custom_names.get((variant.repo_id, variant.name), name)
+        written = chosen.setdefault((ref.recipe_id, name), [])
+        if variant not in written:
+            written.append(variant)
+    # Lazy import: gpustack.extension pulls in the server stack.
+    from gpustack.extension import resolve_version_info
+
+    exported_at = exported_at or datetime.now(timezone.utc)
+    header = (
+        f"# Exported from GPUStack {resolve_version_info()[0]} "
+        f"at {exported_at:%Y-%m-%dT%H:%M:%SZ}\n"
+    )
+    document = {
+        "schema_version": 1,
+        "recipes": [
+            _exported_recipe(index.recipes[rid], variants, name)
+            for (rid, name), variants in chosen.items()
+        ],
+    }
+    content = header + yaml.safe_dump(document, sort_keys=False, allow_unicode=True)
+    return content, sum(len(v) for v in chosen.values())
+
+
+def read_recipe_import(raw: str) -> List[CustomRecipeIn]:
+    """The recipes a document to import holds, as the UI would submit them:
+    every configuration the admin's own, whoever wrote it.
+
+    Raises:
+        ValueError: it is not a recipe document, or a recipe in it is not one.
+    """
+    try:
+        data = yaml.load(raw or "", Loader=_LOADER)
+    except yaml.YAMLError as e:
+        raise ValueError(f"The document is not valid YAML: {e}")
+    recipes = data.get("recipes") if isinstance(data, dict) else None
+    if not isinstance(recipes, list) or not recipes:
+        raise ValueError("The document lists no recipes under recipes.")
+    imported = []
+    for i, entry in enumerate(recipes):
+        name = entry.get("name") if isinstance(entry, dict) else None
+        label = f"recipes[{i}] ({name})" if name else f"recipes[{i}]"
+        try:
+            for variant in entry.get("variants") or []:
+                for key in ("origin", "verification"):
+                    variant.pop(key, None)
+            imported.append(CustomRecipeIn(**entry))
+        except Exception as e:
+            raise ValueError(f"{label} is not a recipe: {e}")
+    return imported
+
+
+def merge_recipe_import(
+    base: Optional[CustomRecipeIn], incoming: CustomRecipeIn
+) -> CustomRecipeIn:
+    """The custom recipe ``base`` with what a document holds for its model:
+    a configuration of a name it has takes the place of its own, the others
+    are added, as are checkpoints, features and strategies, the document's
+    winning. Its title stays its own."""
+    if base is None:
+        return incoming
+
+    def merged(own: list, theirs: list, key) -> list:
+        keys = {key(x) for x in theirs}
+        return [x for x in own if key(x) not in keys] + list(theirs)
+
+    return base.model_copy(
+        update={
+            "variants": merged(base.variants, incoming.variants, lambda v: v.name),
+            "models": merged(base.models, incoming.models, lambda m: m.repo_id),
+            "features": merged(
+                base.features, incoming.features, lambda f: (f.name, f.backend)
+            ),
+            "modelscope_ids": {**base.modelscope_ids, **incoming.modelscope_ids},
+            "strategies": {**base.strategies, **incoming.strategies},
+        }
+    )
+
+
+def custom_recipe_names(rows: Iterable[Any]) -> Dict[Tuple[str, str], str]:
+    """The custom recipe holding each configuration made in the UI, by the
+    configuration's checkpoint and name, from the stored ``rows``."""
+    return {
+        (variant.get("repo_id", ""), variant["name"]): row.name
+        for row in rows
+        for variant in row.recipe.get("variants", [])
+    }

@@ -767,6 +767,40 @@ def variant_rows(
     return rows
 
 
+_VERSION = re.compile(r"\d+(?:\.\d+)*(?:\.post\d+)?")
+
+
+def _version_key(specifier: Optional[str]) -> Tuple:
+    """The version a specifier names, comparable: none, as any version, first."""
+    found = _VERSION.search(specifier or "")
+    try:
+        return (1, Version(found.group())) if found else (0,)
+    except InvalidVersion:
+        return (0,)
+
+
+# Field -> what a row is ordered by. A configuration for any model is listed
+# as "any model", ahead of every model's name.
+_ROW_ORDER = {
+    "title": lambda row: row.variant.title.lower(),
+    "model": lambda row: "" if row.generic else row.recipe_title.lower(),
+    "backend_version": lambda row: _version_key(row.variant.backend_version),
+    "source": lambda row: row.variant.origin.source,
+}
+
+
+def sort_variant_rows(
+    rows: List[RecipeVariantRow], order_by: Optional[List[Tuple[str, str]]]
+) -> List[RecipeVariantRow]:
+    """``rows`` in the order ``order_by`` asks for, (field, ``asc``/``desc``)
+    pairs, the first deciding most; rows alike in all of them keep the
+    order they were listed in."""
+    rows = list(rows)
+    for name, direction in reversed(order_by or []):
+        rows.sort(key=_ROW_ORDER[name], reverse=direction == "desc")
+    return rows
+
+
 def to_public(recipe: Recipe) -> RecipePublic:
     return RecipePublic(id=recipe_id(recipe.name), **recipe.model_dump())
 
@@ -965,9 +999,12 @@ def gpu_matches(hardware: RecipeHardware, gpu: GPUDeviceStatus) -> bool:
         if (variant or "").lower() != hardware.vendor_variant.lower():
             return False
     if hardware.gpu_names:
+        # A pattern written with the vendor ("NVIDIA H200*") reads as the name
+        # it is compared with.
         name = normalize_gpu_name(gpu.name)
         return any(
-            fnmatch.fnmatchcase(name, pattern.lower()) for pattern in hardware.gpu_names
+            fnmatch.fnmatchcase(name, normalize_gpu_name(pattern))
+            for pattern in hardware.gpu_names
         )
     return True
 
