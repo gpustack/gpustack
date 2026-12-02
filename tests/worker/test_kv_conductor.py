@@ -197,7 +197,7 @@ def test_conductor_does_not_get_queried_for_model_metadata(monkeypatch):
     assert get_meta_from_running_instance(_instance(), 'KV Conductor', None) == {}
 
 
-def test_conductor_is_excluded_from_inference_metrics_inventory():
+def test_conductor_uses_only_its_native_metrics_inventory():
     instance = _instance(
         distributed_servers=None,
         model_id=1,
@@ -205,7 +205,10 @@ def test_conductor_is_excluded_from_inference_metrics_inventory():
         ports=[30100],
         restart_count=0,
     )
-    assert model_instance_metrics_source_inventory(instance) == []
+    sources = model_instance_metrics_source_inventory(instance)
+    assert len(sources) == 1
+    assert sources[0].kind == 'kv_conductor'
+    assert sources[0].metrics_port == 30100
     instance.role = 'prefill'
     assert model_instance_metrics_source_inventory(instance)[0].metrics_port == 30100
 

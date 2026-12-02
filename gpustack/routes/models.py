@@ -1,4 +1,5 @@
 import asyncio
+import aiohttp
 import logging
 import math
 import traceback
@@ -27,6 +28,7 @@ from gpustack.api.exceptions import (
 )
 from gpustack.schemas.common import Pagination
 from gpustack.schemas.model_metrics import (
+    KVConductorStatus,
     MetricRole,
     MetricSection,
     MetricView,
@@ -39,6 +41,7 @@ from gpustack.monitoring.models import (
     parse_instance_ids as _monitoring_instance_ids,
 )
 from gpustack.monitoring.hardware import collect_model_resource_metrics
+from gpustack.monitoring.motor import collect_kv_conductor_status, motor_upstream_ids
 from gpustack.monitoring.time_range import (
     collect_monitoring_capabilities,
     monitoring_interval,
@@ -183,7 +186,9 @@ from gpustack.utils.grafana import (
     resolve_grafana_base_url,
 )
 from gpustack.utils.lora_model_source import lora_route_name_for
+from gpustack.server.pd_router_membership import router_worker_ips
 from gpustack.utils.model_instance_workers import (
+    is_motor_metrics_router,
     get_model_instance_workloads,
     requires_model_instance_stop_barrier,
 )
@@ -587,6 +592,11 @@ async def get_model_metrics(
     model, instances, upstreams, seconds = await _monitoring_population(
         session, ctx, id, instance_ids, role, window, start, end
     )
+    routers = [instance for instance in instances if is_motor_metrics_router(instance)]
+    motor_peers = {}
+    if routers and section != 'llm':
+        ips = await router_worker_ips(session, model.cluster_id)
+        motor_peers = await motor_upstream_ids(session, model, routers, upstreams, ips)
     return await collect_model_metrics(
         model,
         instances,
@@ -596,12 +606,34 @@ async def get_model_metrics(
         statistics=tuple(dict.fromkeys(statistic.split(','))),
         section=section,
         upstream_instances=upstreams,
+        **({'motor_upstream_ids': motor_peers} if motor_peers else {}),
         client=getattr(request.app.state, 'http_client_no_proxy', None),
         ingress_context=(
             'filtered' if instance_ids is not None or role != 'all' else 'deployment'
         ),
         **({'start': start, 'end': end} if start is not None else {}),
     )
+
+
+@router.get("/{id}/kv-conductor-status", response_model=KVConductorStatus)
+async def get_model_kv_conductor_status(
+    request: Request, session: SessionDep, ctx: TenantContextDep, id: int
+) -> KVConductorStatus:
+    """Read the latest authorized managed Conductor and publisher observations."""
+    model, instances, _, _ = await _monitoring_population(
+        session, ctx, id, None, 'all', '1h'
+    )
+    if not any(instance.role == 'kv-conductor' for instance in instances):
+        return KVConductorStatus(model_id=model.id)
+    ips = await router_worker_ips(session, model.cluster_id)
+    routers = [instance for instance in instances if is_motor_metrics_router(instance)]
+    peers = await motor_upstream_ids(session, model, routers, instances, ips)
+    args = model, instances, ips, peers
+    client = getattr(request.app.state, 'http_client_no_proxy', None)
+    if client is not None:
+        return await collect_kv_conductor_status(*args, client=client)
+    async with aiohttp.ClientSession() as client:
+        return await collect_kv_conductor_status(*args, client=client)
 
 
 @router.get("/{id}/resource-metrics", response_model=ModelResourceMetrics)
