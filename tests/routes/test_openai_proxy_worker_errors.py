@@ -27,7 +27,7 @@ from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanE
 from opentelemetry.trace import SpanKind
 
 from gpustack.api import middlewares
-from gpustack.api.auth import get_current_user
+from gpustack.api.auth import OptionalCaller, get_optional_caller
 from gpustack.api.exceptions import (
     GatewayTimeoutException,
     ServiceUnavailableException,
@@ -74,6 +74,8 @@ def _request():
     request.headers = {"content-type": "application/json"}
     request.json = AsyncMock(return_value={"model": "qwen3", "stream": False})
     request.receive = AsyncMock(side_effect=asyncio.Event().wait)
+    request.state.api_key = None
+    request.state.internal_inference = False
     return request
 
 
@@ -104,6 +106,11 @@ def _stub_pipeline(monkeypatch):
         AsyncMock(return_value=True),
     )
     monkeypatch.setattr(openai_route, "mutate_request", MagicMock())
+    monkeypatch.setattr(
+        openai_route.UserService,
+        "model_allowed_for_user",
+        AsyncMock(return_value=True),
+    )
     monkeypatch.setattr(
         openai_route, "get_running_instance", AsyncMock(return_value=instance)
     )
@@ -158,7 +165,9 @@ def test_native_request_id_matches_worker_and_access_log(
             }
         )
     )
-    app.dependency_overrides[get_current_user] = lambda: SimpleNamespace(id=1)
+    app.dependency_overrides[get_optional_caller] = lambda: OptionalCaller(
+        user=SimpleNamespace(id=1), has_credentials=True
+    )
     _stub_pipeline(monkeypatch)
     returned_headers = {"x-gpustack-request-id": "upstream-id"}
     body = b'data: [DONE]\n\n' if stream and status_code == 200 else b'{"id":"engine"}'
@@ -243,9 +252,9 @@ def test_public_worker_proxy_context_and_model_usage(
     async def authenticate(request: Request):
         user = SimpleNamespace(id=1)
         request.state.user = user
-        return user
+        return OptionalCaller(user=user, has_credentials=True)
 
-    app.dependency_overrides[get_current_user] = authenticate
+    app.dependency_overrides[get_optional_caller] = authenticate
     collect = AsyncMock()
     monkeypatch.setattr(middlewares, "accumulate_gateway_metrics", collect)
     _stub_pipeline(monkeypatch)
@@ -339,7 +348,8 @@ async def _proxy(monkeypatch, *, status_code=None, body=b"", error=None, headers
         error=error,
     )
     return await openai_route.proxy_request_by_model(
-        request=request, user=SimpleNamespace(id=1)
+        request=request,
+        caller=OptionalCaller(user=SimpleNamespace(id=1), has_credentials=True),
     )
 
 
@@ -424,7 +434,9 @@ async def test_disconnect_cancels_non_streaming_worker_request(monkeypatch, phas
     app.add_middleware(ModelUsageMiddleware)
     app.add_middleware(RefreshTokenMiddleware)
     app.state.jwt_manager = None
-    app.dependency_overrides[get_current_user] = lambda: SimpleNamespace(id=1)
+    app.dependency_overrides[get_optional_caller] = lambda: OptionalCaller(
+        user=SimpleNamespace(id=1), has_credentials=True
+    )
     started = asyncio.Event()
     cancelled = asyncio.Event()
     disconnect = asyncio.Event()

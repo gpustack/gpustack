@@ -6,8 +6,8 @@ from fastapi import APIRouter, Request, Response, Depends
 from gpustack.api.exceptions import (
     NotFoundException,
     ForbiddenException,
-    UnauthorizedException,
     BadRequestException,
+    UnauthorizedException,
 )
 from gpustack.server.services import ModelRouteService, UserService
 from gpustack.schemas.api_keys import ApiKey
@@ -16,15 +16,13 @@ from gpustack.schemas.models import AccessPolicyEnum
 from gpustack.server.deps import SessionDep
 from gpustack.api.auth import (
     api_key_header_auth,
-    basic_auth,
-    cookie_auth,
-    bearer_auth,
-    authenticate_gateway_asserted_identity,
     authenticate_request,
+    bearer_auth,
     credentials_exception,
     gateway_token_auth,
     inference_scope,
     is_policy_rejection,
+    resolve_optional_caller,
     GATEWAY_ASSERTED_KEY_REF_HEADER,
     GATEWAY_DOWNSTREAM_CONN_HEADER,
 )
@@ -88,25 +86,12 @@ async def _resolve_caller(
 
     Returns ``(user, api_key, consumer, identity_asserted)``.
     """
-    user, api_key = await authenticate_gateway_asserted_identity(request, session)
-    if user is not None:
-        return (
-            user,
-            api_key,
-            _build_consumer(getattr(api_key, "access_key", None), user),
-            True,
-        )
-
-    cookie_token = await cookie_auth(request)
-    x_api_key = await api_key_header_auth(request)
     try:
-        user = await authenticate_request(
-            request=request,
-            basic_credentials=await basic_auth(request),
-            bearer_token=await bearer_auth(request),
-            x_api_key=x_api_key,
-            cookie_token=cookie_token,
+        caller = await resolve_optional_caller(
+            request,
             session=session,
+            allow_gateway_assertion=True,
+            authenticator=authenticate_request,
         )
     except UnauthorizedException as e:
         if is_policy_rejection(e):
@@ -119,12 +104,16 @@ async def _resolve_caller(
     except Exception as e:
         logger.error(f"Error during authentication: {e}")
         raise e
-    api_key = getattr(request.state, "api_key", None)
+
+    if caller.user is None:
+        logger.debug("Unauthenticated request to server token-auth endpoint")
+        return None, None, "none", False
+
     return (
-        user,
-        api_key,
-        _build_consumer(getattr(api_key, "access_key", None), user),
-        False,
+        caller.user,
+        caller.api_key,
+        _build_consumer(getattr(caller.api_key, "access_key", None), caller.user),
+        caller.identity_asserted,
     )
 
 
