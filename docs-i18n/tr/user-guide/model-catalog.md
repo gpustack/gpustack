@@ -16,8 +16,6 @@ Model Kataloğu, GPUStack ayarlı modellerin bir indeksidir.
 
 Model kartına tıklayarak Model Kataloğundan bir modeli dağıtabilirsiniz. Bir model dağıtım yapılandırma sayfası görünecektir. Dağıtım yapılandırmasını inceleyip özelleştirebilir ve modeli dağıtmak için `Save` düğmesine tıklayabilirsiniz.
 
-Qwen3-0.6B için vLLM ön ayarı, `GPUSTACK_VLLM_AUTO_QWEN3_REASONING_PARSER=1` ayarını içerir ve `--reasoning-parser=deepseek_r1` parametresini yedek olarak saklar. Bu ayar etkin olduğunda Worker, vLLM 0.9.0 ve üzeri sürümlere sahip resmi Runner'larda başlatma sırasında yedek ayrıştırıcıyı `qwen3` ile değiştirir. Eski Worker ve Runner sürümleri ile özel imajlar saklanan parametreyi kullanmaya devam edebilir. Otomatik seçim yerine `deepseek_r1` kullanmak için ortam ayarını kaldırın veya değerini `0` yapın. Bu ayarın bulunmadığı mevcut dağıtımlar değişmez. PD rolü için açıkça belirtilen değer dağıtım ayarına göre önceliklidir; rol değeri belirtilmemişse dağıtım ayarı kullanılır.
-
 ## Model Kataloğunu Özelleştir { #customize-model-catalog }
 
 `--model-catalog-file` işaretini kullanarak GPUStack sunucu yapılandırması aracılığıyla bir YAML dosyası sağlayarak Model Kataloğunu özelleştirebilirsiniz. Yerel bir dosya yolunu veya bir URL'yi kabul eder. Şema için yerleşik model kataloğu dosyasına [buradan](https://github.com/gpustack/gpustack/blob/main/gpustack/assets/model-catalog.yaml) başvurabilirsiniz.

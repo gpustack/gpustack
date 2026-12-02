@@ -54,10 +54,8 @@ model_sets:
       source: model_scope
       model_scope_model_id: Qwen/Qwen3-0.6B
       backend: vLLM
-      env:
-        GPUSTACK_VLLM_AUTO_QWEN3_REASONING_PARSER: "1"
       backend_parameters:
-        - --reasoning-parser=deepseek_r1
+        - --reasoning-parser=qwen3
         - --max-model-len=8192
 - name: Qwen3-8B
   description: Qwen3 is a family of large language models in Qwen series, offering a comprehensive suite of dense and mixture-of-experts (MoE) models. Built upon extensive training, Qwen3 delivers groundbreaking advancements in reasoning, instruction-following, agent capabilities, and multilingual support.
@@ -101,7 +99,7 @@ model_sets:
       model_scope_model_id: Qwen/Qwen3-8B-FP8
       backend: vLLM
       backend_parameters:
-        - --reasoning-parser=deepseek_r1
+        - --reasoning-parser=qwen3
         - --max-model-len=32768
     - mode: standard
       quantization: BF16
@@ -109,7 +107,7 @@ model_sets:
       model_scope_model_id: Qwen/Qwen3-8B
       backend: vLLM
       backend_parameters:
-        - --reasoning-parser=deepseek_r1
+        - --reasoning-parser=qwen3
         - --max-model-len=32768
 - name: Falcon-H1R-7B
   description: Falcon-H1R-7B is a reasoning-specialized language model built on top of Falcon-H1-7B-Base, featuring a Hybrid-Head Language Model (Transformer-SSM) architecture that delivers outstanding performance in mathematics, programming, and instruction following.
@@ -177,7 +175,7 @@ model_sets:
       model_scope_model_id: Qwen/Qwen3-14B-FP8
       backend: vLLM
       backend_parameters:
-        - --reasoning-parser=deepseek_r1
+        - --reasoning-parser=qwen3
         - --max-model-len=32768
     - mode: standard
       quantization: BF16
@@ -185,7 +183,7 @@ model_sets:
       model_scope_model_id: Qwen/Qwen3-14B
       backend: vLLM
       backend_parameters:
-        - --reasoning-parser=deepseek_r1
+        - --reasoning-parser=qwen3
         - --max-model-len=32768
 - name: Qwen3-32B
   description: Qwen3 is a family of large language models in Qwen series, offering a comprehensive suite of dense and mixture-of-experts (MoE) models. Built upon extensive training, Qwen3 delivers groundbreaking advancements in reasoning, instruction-following, agent capabilities, and multilingual support.
@@ -229,7 +227,7 @@ model_sets:
       model_scope_model_id: Qwen/Qwen3-32B-FP8
       backend: vLLM
       backend_parameters:
-        - --reasoning-parser=deepseek_r1
+        - --reasoning-parser=qwen3
         - --max-model-len=32768
     - mode: standard
       quantization: BF16
@@ -237,7 +235,7 @@ model_sets:
       model_scope_model_id: Qwen/Qwen3-32B
       backend: vLLM
       backend_parameters:
-        - --reasoning-parser=deepseek_r1
+        - --reasoning-parser=qwen3
         - --max-model-len=32768
 - name: Qwen3-Coder-Next
   description: Qwen3-Coder-Next is a super-efficient coding model with 80B total parameters and 3B activated parameters (MoE architecture). It achieves performance comparable to models with 10-20x more active parameters, excelling at long-horizon reasoning, complex tool usage, and IDE integration.
