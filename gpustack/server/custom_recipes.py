@@ -29,11 +29,16 @@ from gpustack.server.pd_mode_catalog import get_pd_mode
 from gpustack.server.recipes import (
     GENERIC_RECIPE_NAME,
     RecipeIndex,
-    read_model_config,
+    read_model_file,
     recipe_repos,
 )
 from gpustack.server.sources.core import sha256_of
-from gpustack.utils.recipes import model_fingerprint, quantization_key
+from gpustack.utils.recipes import (
+    MODELSLIM_DESCRIPTION,
+    declares_quantization,
+    model_fingerprint,
+    quantization_key,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -67,7 +72,8 @@ async def _describe_checkpoints(recipe: Recipe, workers: List[Worker]) -> None:
             model.local_path = variant.repo_id
         if model.fingerprint:
             continue
-        config = await read_model_config(_checkpoint_source(variant, model), workers)
+        source = _checkpoint_source(variant, model)
+        config = await read_model_file(source, workers)
         if config is None and model.local_path:
             raise ValueError(
                 f"{variant.repo_id}: no config.json could be read at "
@@ -76,7 +82,14 @@ async def _describe_checkpoints(recipe: Recipe, workers: List[Worker]) -> None:
         if config is None:
             continue
         model.fingerprint = model_fingerprint(config)
-        model.quantization_key = quantization_key(config)
+        # A ModelSlim checkpoint's config reads as unquantized; its
+        # description beside it says how it is stored.
+        description = (
+            None
+            if declares_quantization(config)
+            else await read_model_file(source, workers, MODELSLIM_DESCRIPTION)
+        )
+        model.quantization_key = quantization_key(config, description)
     for variant in recipe.variants:
         variant.quantization_key = (
             variant.quantization_key or known[variant.repo_id].quantization_key

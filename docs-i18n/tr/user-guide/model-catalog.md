@@ -110,6 +110,8 @@ model_sets:
 
 Dağıtım tarifleri, dağıtım formunun bir model için kataloğun kendi belirtimlerinin yanında sunduğu yapılandırmalardır: her biri hangi arka uç, sürüm, parametreler ve donanım için yazıldığını belirtir ve vLLM Recipes ile SGLang Cookbook'tan içe aktarılır. Tarifler katalogla birlikte gelir: yerleşik ve resmi kataloglar, yanlarında yayımlanan tarif belgesini ([`model-recipes.yaml`](https://github.com/gpustack/gpustack/blob/main/gpustack/assets/model-recipes.yaml)) getirir ve resmi tarifler resmi katalogdan ayrı olarak güncellenir.
 
+Görüntü, video ve metinden konuşmaya modellerinin tarifleri aynı sitedeki vLLM-Omni tariflerinden gelir. Bir tarifin oluşturduğu her görev, örneğin metinden videoya, tarifin belirttiği her donanımda ayrı bir yapılandırma olur ve görevin adı yapılandırmanın başlığının sonunda yer alır. Tek bir komutun aynı şekilde sunduğu görevler tek bir yapılandırmadır. Donanım belirtmeyen bir tarif herhangi bir donanım için sunulur ve en büyük çalışanında kaynağın belirttiği GPU belleği bulunan bir kümeye uyar. Bu yapılandırmalar vLLM-Omni içeren bir vLLM sürümü gerektirir. Yalnızca o model için oluşturulmuş bir imaj gerektiren yapılandırma içe aktarılmaz; `--num-gpus` içinde paralellik bayraklarının çarpımından fazla GPU belirten yapılandırma da içe aktarılmaz, çünkü GPUStack paralellik bayraklarının çarpımı kadar GPU zamanlar.
+
 Kendi kataloğunuz tarifleri `recipes` altında listeleyebilir; her biri bu belgenin şemasına uyar:
 
 ```yaml
@@ -222,7 +224,7 @@ Bir tarifin her modeli şu alanlara sahiptir:
 | repo_id | string | Kontrol noktasının deposu; yalnızca yerel kopyasıyla bilinen bir kontrol noktası için dizini. |
 | local_path | string | İsteğe bağlı, özel bir tarifte. Kontrol noktasının bir kopyasını içeren sunucu veya worker dizini: internet erişimi olmayan bir küme için `config.json` hub yerine buradan okunur. |
 | fingerprint | string | *Generated.* `config.json` dosyasının mimari ve boyut alanlarının özeti; yerel bir kopyayı, ince ayarlı bir modeli veya başka bir yayımcının nicemlemesini bu model olarak tanır. |
-| quantization_key | string | *Generated.* Ağırlıklarının nasıl saklandığı, `config.json` dosyasından okunur. |
+| quantization_key | string | *Generated.* Ağırlıklarının nasıl saklandığı, `config.json` dosyasından okunur; ModelSlim ile Ascend için nicemlenmiş ve `config.json` dosyası nicemleme belirtmeyen bir kontrol noktası için `quant_model_description.json` dosyasından okunur, örneğin `modelslim:w8a8_dynamic`. |
 
 Bir tarifin her yapılandırması şu alanlara sahiptir:
 
