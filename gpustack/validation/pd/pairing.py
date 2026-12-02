@@ -33,6 +33,7 @@ from gpustack.validation.pd.parameters import (
     compare_must_match,
     role_parameters,
 )
+from gpustack.utils.hybrid_attention import is_hybrid_attention
 
 
 def _validate_connector_json(parameters: List[str], role: str) -> None:
@@ -106,9 +107,18 @@ def _nixl_mtp_enabled(
 
 
 def _check_nixl_mtp_pairing(
-    field, prefill, decode, prefill_params, decode_params, *, replicas: int
+    field,
+    prefill,
+    decode,
+    prefill_params,
+    decode_params,
+    *,
+    replicas: int,
+    pretrained_config: Optional[Any],
 ) -> None:
     if field("disaggregation").mode != PDModeEnum.VLLM_NIXL:
+        return
+    if pretrained_config is None or not is_hybrid_attention(pretrained_config):
         return
     schedule = field("scaling_schedule")
     if schedule and schedule.enabled:
@@ -234,7 +244,13 @@ def validate_role_pairing(  # noqa: C901
     if stored is not None and "replicas" not in model_in.model_fields_set:
         replicas = stored.replicas
     _check_nixl_mtp_pairing(
-        field, prefill, decode, prefill_params, decode_params, replicas=replicas
+        field,
+        prefill,
+        decode,
+        prefill_params,
+        decode_params,
+        replicas=replicas,
+        pretrained_config=pretrained_config,
     )
 
     verdict, prefill_len, decode_len = compare_max_model_len(

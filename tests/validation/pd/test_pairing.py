@@ -61,7 +61,9 @@ def test_nixl_rejects_single_role_mtp(index):
     roles = _roles()
     roles[index].speculative_config = SpeculativeConfig(enabled=True, algorithm="mtp")
     with rejects(f"{roles[index].name} with MTP enabled"):
-        validate_role_pairing(_model_in(roles))
+        validate_role_pairing(
+            _model_in(roles), pretrained_config={"layer_types": ["linear_attention"]}
+        )
 
 
 @pytest.mark.parametrize(
@@ -76,17 +78,23 @@ def test_nixl_rejects_single_role_mtp(index):
 def test_nixl_matches_effective_raw_mtp(parameters):
     model = _model_in(_roles(decode_params=[]), backend_parameters=parameters)
     with rejects("prefill with MTP enabled"):
-        validate_role_pairing(model)
+        validate_role_pairing(
+            model, pretrained_config={"layer_types": ["linear_attention"]}
+        )
 
 
 def test_nixl_mtp_inheritance_and_recovery():
     model = _model_in(_roles())
     model.speculative_config = SpeculativeConfig(enabled=True, algorithm="mtp")
-    validate_role_pairing(model)
+    validate_role_pairing(
+        model, pretrained_config={"layer_types": ["linear_attention"]}
+    )
     model.roles[0].speculative_config = SpeculativeConfig(enabled=False)
     stored = Model.model_validate(model)
     with rejects("decode with MTP enabled"):
-        validate_role_pairing(model)
+        validate_role_pairing(
+            model, pretrained_config={"layer_types": ["linear_attention"]}
+        )
     stop = ModelUpdate(
         name=model.name,
         source=model.source,
@@ -104,7 +112,11 @@ def test_nixl_mtp_inheritance_and_recovery():
         stored=stored,
     )
     with rejects("decode with MTP enabled"):
-        validate_role_pairing(stop.model_copy(update={"replicas": 1}), stored=stored)
+        validate_role_pairing(
+            stop.model_copy(update={"replicas": 1}),
+            stored=stored,
+            pretrained_config={"layer_types": ["linear_attention"]},
+        )
     schedule = ScalingSchedule(
         enabled=True,
         baseline_replicas=1,
@@ -116,7 +128,9 @@ def test_nixl_mtp_inheritance_and_recovery():
     )
     with rejects("decode with MTP enabled"):
         validate_role_pairing(
-            stop.model_copy(update={"scaling_schedule": schedule}), stored=stored
+            stop.model_copy(update={"scaling_schedule": schedule}),
+            stored=stored,
+            pretrained_config={"layer_types": ["linear_attention"]},
         )
     validate_role_pairing(
         stop.model_copy(
@@ -127,12 +141,18 @@ def test_nixl_mtp_inheritance_and_recovery():
         ),
         stored=stored,
     )
-    validate_role_pairing(model, skip_compatibility=True)
+    validate_role_pairing(
+        model,
+        skip_compatibility=True,
+        pretrained_config={"layer_types": ["linear_attention"]},
+    )
     model.roles[0].speculative_config = SpeculativeConfig(
         enabled=True, algorithm="mtp", num_draft_tokens=1
     )
     model.speculative_config.num_draft_tokens = 4
-    validate_role_pairing(model)
+    validate_role_pairing(
+        model, pretrained_config={"layer_types": ["linear_attention"]}
+    )
 
 
 @pytest.mark.parametrize("mode", [PDModeEnum.VLLM_MOONCAKE, PDModeEnum.CUSTOM])
