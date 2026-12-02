@@ -2309,3 +2309,95 @@ async def test_media_category_uses_component_weights_and_single_worker(
     assert selector.should_skip_candidate_func(
         selector.find_multi_worker_multi_gpu_candidates
     )
+
+
+@pytest.mark.parametrize(
+    "case_name, workers, gpu_ids, tp_size, vram_claim_gib, expected_overcommit",
+    [
+        # One 16 GiB GPU cannot hold the ~57 GiB claim.
+        (
+            "one_small_gpu",
+            [linux_nvidia_2_4080_16gx2()],
+            ["host4080:cuda:0"],
+            None,
+            None,
+            True,
+        ),
+        # Splitting the claim over two 16 GiB GPUs still exceeds each GPU.
+        (
+            "two_small_gpus",
+            [linux_nvidia_2_4080_16gx2()],
+            ["host4080:cuda:0", "host4080:cuda:1"],
+            2,
+            None,
+            True,
+        ),
+        # One 80 GiB GPU holds the claim.
+        (
+            "one_large_gpu",
+            [linux_nvidia_5_a100_80gx2()],
+            ["llm01-A100:cuda:0"],
+            None,
+            None,
+            False,
+        ),
+        # Each GPU holds the full diffusion claim, so a 20 GiB claim fits
+        # one 24 GiB GPU on each of two workers.
+        (
+            "two_workers_claim_fits",
+            [linux_nvidia_1_4090_24gx1(), linux_nvidia_3_4090_24gx1()],
+            ["host4090:cuda:0", "host-2-4090:cuda:0"],
+            None,
+            20,
+            False,
+        ),
+        # A 30 GiB claim does not fit a 24 GiB GPU on either worker.
+        (
+            "two_workers_claim_short",
+            [linux_nvidia_1_4090_24gx1(), linux_nvidia_3_4090_24gx1()],
+            ["host4090:cuda:0", "host-2-4090:cuda:0"],
+            None,
+            30,
+            True,
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_manual_diffusion_vram_overcommit(
+    config, case_name, workers, gpu_ids, tp_size, vram_claim_gib, expected_overcommit
+):
+    """Manually selected GPUs must hold a non-LLM model's VRAM claim."""
+    m = new_model(
+        1,
+        "test_name",
+        1,
+        huggingface_repo_id="Qwen/Qwen-Image",
+        categories=[CategoryEnum.IMAGE],
+        backend_parameters=[f"--tp-size={tp_size}"] if tp_size else [],
+        gpu_selector=GPUSelector(gpu_ids=gpu_ids),
+    )
+    if vram_claim_gib:
+        m.env = {"GPUSTACK_MODEL_VRAM_CLAIM": str(vram_claim_gib * 1024**3)}
+    m.backend = BackendEnum.SGLANG
+    mis = []
+
+    with patch(
+        'gpustack.schemas.workers.Worker.all',
+        return_value=workers,
+    ):
+        selector = SGLangResourceFitSelector(
+            config, m, mis, resource_view=ResourceView(mis)
+        )
+        candidates = await selector.select_candidates(workers)
+
+    assert len(candidates) == 1, case_name
+    used_gpus = len(candidates[0].gpu_indexes) + sum(
+        len(sw.gpu_indexes) for sw in candidates[0].subordinate_workers or []
+    )
+    assert used_gpus == len(gpu_ids), case_name
+    assert bool(candidates[0].overcommit) is expected_overcommit, case_name
+    messages = "\n".join(selector.get_messages())
+    if expected_overcommit:
+        assert "Manual GPU selection resulted in resource overcommit." in messages
+    else:
+        assert "overcommit" not in messages
