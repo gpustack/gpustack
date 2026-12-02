@@ -122,3 +122,43 @@ async def test_a_definition_change_streams_the_retirement_then_the_replacement(
         EventType.CREATED.value,
     ]
     assert [f["data"]["id"] for f in frames] == [7, 8]
+    assert all("changes_unknown" not in frame for frame in frames)
+
+
+@pytest.mark.asyncio
+async def test_seen_row_leaving_query_is_removed_by_id(monkeypatch):
+    async def subscribe(**kwargs):
+        yield _event(EventType.UPDATED, _row())
+        yield _event(EventType.DELETED, _row(name="hidden"))
+        yield _event(EventType.DELETED, {"id": 7})
+        yield _event(EventType.CREATED, _row())
+        yield _event(EventType.DELETED, _row())
+
+    monkeypatch.setattr(GPUInstanceType, "subscribe", subscribe)
+    frames = [
+        json.loads(frame)
+        async for frame in GPUInstanceType.streaming(
+            fuzzy_fields={"name": "a10"}, send_delete_for_previously_delivered=True
+        )
+    ]
+    assert [f["type"] for f in frames] == [2, 3, 1, 3]
+    assert frames[1]["data"] == {"id": 7}
+    assert frames[3]["data"]["name"] == "a10g"
+
+
+@pytest.mark.asyncio
+async def test_seen_id_only_delete_needs_no_row_for_the_predicate(monkeypatch):
+    async def subscribe(**kwargs):
+        yield _event(EventType.CREATED, _row())
+        yield _event(EventType.DELETED, {"id": 7})
+
+    monkeypatch.setattr(GPUInstanceType, "subscribe", subscribe)
+    frames = [
+        json.loads(frame)
+        async for frame in GPUInstanceType.streaming(
+            filter_func=lambda row: row.cluster_id == 1,
+            send_delete_for_previously_delivered=True,
+        )
+    ]
+    assert frames[-1]["type"] == EventType.DELETED.value
+    assert frames[-1]["data"] == {"id": 7}

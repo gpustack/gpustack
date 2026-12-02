@@ -21,6 +21,7 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field as PydanticField,
+    PrivateAttr,
     field_serializer,
     field_validator,
     model_validator,
@@ -50,6 +51,7 @@ from gpustack.schemas.links import (
 )
 from gpustack.utils.name import bounded_follower_name
 from gpustack.utils.command import find_parameter, find_bool_parameter
+from gpustack.utils.envs import should_skip_model_evaluation
 from gpustack.schemas.model_routes import (
     ModelRoute,
     ModelRouteTarget,
@@ -81,6 +83,7 @@ class CategoryEnum(str, Enum):
     LLM = "llm"
     EMBEDDING = "embedding"
     IMAGE = "image"
+    VIDEO = "video"
     RERANKER = "reranker"
     SPEECH_TO_TEXT = "speech_to_text"
     TEXT_TO_SPEECH = "text_to_speech"
@@ -542,13 +545,18 @@ ROUTER_DEFAULT_MEMORY = 2 * 1024**3
 class RoleSpec(BaseModel):
     """One role of a multi-role deployment.
 
-    Every deployment field left as ``None`` inherits the ``Model``-level field
-    of the same name; giving it a value overrides it. The override surface is
+    By default, deployment fields left as ``None`` inherit the ``Model``-level field,
+    except when ``backend`` selects an independent launch configuration:
+    its version, image and command then belong entirely to this role, and a
+    null version means Auto. The override surface is
     deliberately the *whole* of ``backend_parameters`` and ``env`` rather than
     a PD-specific subset: on Ascend, prefill and decode differ in nearly every
     performance-related parameter, down to ``HCCL_CONNECT_TIMEOUT`` (120 vs
     1200) and ``HCCL_BUFFSIZE`` (2560 vs 1024). Any narrower surface runs out
     immediately.
+
+    ``env_mode`` lets a role overlay its environment on the deployment's
+    defaults or choose its own complete environment.
 
     Note that the inherit-when-None rule is not applied here: the projection
     onto an effective per-role Model happens on the read path, and its result
@@ -568,8 +576,30 @@ class RoleSpec(BaseModel):
     backend_version: Optional[str] = None
     image_name: Optional[str] = None
     run_command: Optional[str] = None
+
+    @field_validator("run_command", mode="before")
+    @classmethod
+    def normalize_run_command(cls, value):
+        """A blank role command leaves invocation generation to its backend."""
+        return "" if isinstance(value, str) and not value.strip() else value
+
+    @field_validator("backend", mode="before")
+    @classmethod
+    def normalize_backend(cls, value):
+        """Empty backend inputs retain the deployment's launch configuration."""
+        return value.strip() or None if isinstance(value, str) else value
+
     backend_parameters: Optional[List[str]] = None
     env: Optional[Dict[str, str]] = None
+    env_mode: Optional[Literal["merge", "replace"]] = Field(
+        default=None,
+        description=(
+            "Merge deployment environment variables with role overrides or "
+            "replace them with the role environment. Replace treats null env "
+            "as an empty map. Omit env_mode for legacy null inheritance and "
+            "whole-map replacement."
+        ),
+    )
     gpu_selector: Optional[GPUSelector] = None
     worker_selector: Optional[Dict[str, str]] = None
     gpu_type_selector: Optional[GPUTypeSelector] = None
@@ -1002,58 +1032,8 @@ class DegradationReasonEnum(str, Enum):
     release line the floor was ever measured against."""
 
     PAIRING_UNVERIFIED = "pairing_unverified"
-    """A pairing factor whose two effective values GPUStack could not compare —
-    usually one role declaring it and the other going silent.
-
-    The factors prefill and decode must share — the context window, the tensor
-    parallelism, the dtypes, the block size, the KV cache layout. Comparing
-    them only when *both* roles write them down would pass a group where one
-    side is silent by not checking it, and that is the ordinary way a group is
-    misconfigured: edit prefill, leave decode alone.
-
-    **A marker and not a 400, because the silent side's value is genuinely
-    unknown here.** Substituting the engines' defaults was the obvious repair
-    and is wrong for every one of these: an unwritten `--tensor-parallel-size`
-    is the member's card count and not 1, since GPUStack injects it itself; an
-    unwritten `--dtype` is `auto`, which needs the checkpoint's config to
-    resolve and admission has no session to fetch one; `--block-size` and
-    `--kv-cache-layout` are settled by the platform and the attention backend,
-    `VLLM_KV_CACHE_LAYOUT` included, so any constant written down would drift
-    into a false alarm on a later vLLM. A pair this marker describes is very
-    often correct — what it reports is that nothing verified it, which is not
-    the same claim as "this is broken".
-
-    **An explicit `auto` is silence, not a third value.** `--dtype auto`
-    against `--dtype float16` lands here rather than being refused: on a float16
-    checkpoint the two are the same run, and telling them apart needs the config
-    file admission cannot open. Writing `auto` down does not turn a question
-    into an answer.
-
-    A divergence GPUStack *can* prove — two concrete values that differ — is
-    still refused at admission. Both sides silent is deliberately not marked:
-    two roles taking the same default from the same engine on the same model
-    agree whatever it resolves to."""
-
     PAIRING_TP_MISPLACED = "pairing_tp_misplaced"
-    """The cards the members actually got break the recipe's tensor-parallel
-    direction.
-
-    The admission check can only read the spec, and the spec routinely does not
-    contain the number: a role that writes no `--tensor-parallel-size` and pins
-    no cards runs whatever the scheduler gives it. Placement is where that
-    stops being unknown — every member's `gpu_indexes` is written down, the
-    engines derive tp from exactly that for a single-worker member, and the
-    direction the recipe declares (`PDMode.pairing.tensor_parallel`) can
-    finally be applied to the deployment that exists rather than the one that
-    was described.
-
-    **Marked, never enforced.** By the time this is knowable the members are
-    placed and, usually, serving; failing them would take down a group to
-    report a shape it is already running. Under NIXL the shape does break —
-    a decode narrower than its prefill raises an `IndexError` inside decode on
-    first transfer — but that failure belongs to the engine and arrives with
-    its own message. This is the attribution: the reason that IndexError exists
-    is a placement, and the placement is written on the model."""
+    """Supports reading persisted states with this reason."""
 
     def __str__(self):
         return self.value
@@ -1447,6 +1427,8 @@ class RoleEffectiveModel(ModelBase):
     """
 
     id: Optional[int] = None
+    # PD metadata reads can honor the deployment opt-out after replacing env.
+    _deployment_skip_model_evaluation: Optional[bool] = PrivateAttr(default=None)
 
     # Deliberately left unhashable, which is what `Model` is too — SQLModel
     # sets `__hash__ = None` on a table class the same way pydantic does for
@@ -1459,9 +1441,40 @@ class RoleEffectiveModel(ModelBase):
 # The RoleSpec fields that describe the role itself rather than override a
 # Model field. Everything else is an override, derived rather than listed so
 # that adding one to RoleSpec cannot silently fail to be projected.
-_ROLE_OWN_FIELDS = frozenset({"name", "dependencies", "resources"})
+_ROLE_OWN_FIELDS = frozenset({"name", "dependencies", "resources", "env_mode"})
 
 _ROLE_OVERRIDE_FIELDS = frozenset(RoleSpec.model_fields) - _ROLE_OWN_FIELDS
+
+ROLE_BACKEND_FIELDS = ("backend", "backend_version", "image_name", "run_command")
+
+
+def role_backend_field(
+    role: RoleSpec, field: str, default: Optional[str] = None
+) -> Optional[str]:
+    """Read a backend-group field with the role's inheritance rule.
+
+    An explicit backend owns all four fields; null version means Auto and
+    null image/command lets that backend generate its launch configuration.
+    """
+    value = getattr(role, field, None)
+    return (
+        value
+        if getattr(role, "backend", None) is not None or value is not None
+        else default
+    )
+
+
+def role_effective_env(
+    role: Optional[RoleSpec], model_env: Optional[Dict[str, str]]
+) -> Optional[Dict[str, str]]:
+    """Resolve the role's user environment from its deployment defaults."""
+    role_env = getattr(role, "env", None)
+    mode = getattr(role, "env_mode", None)
+    if mode == "merge":
+        return {**(model_env or {}), **(role_env or {})}
+    if mode == "replace":
+        return role_env or {}
+    return model_env if role_env is None else role_env
 
 
 def find_role(model, role_name: Optional[str]) -> Optional[RoleSpec]:
@@ -1616,8 +1629,9 @@ def role_container_resources(model, role_name: Optional[str]) -> RoleResources:
 def role_effective_model(model, role_name: Optional[str]):
     """Return `model` with the named role's overrides applied.
 
-    A `RoleSpec` field left as None means "inherit the Model field of the same
-    name". Nothing downstream performs that merge: the worker's start path
+    A role with an explicit backend owns its backend, version, image and
+    command as one group. Other fields left as None inherit the Model field
+    of the same name. Nothing downstream performs that merge: the worker's start path
     reads `self._model.<field>` in dozens of places and the scheduler's
     filters, selectors and scorers read a Model in dozens more, all of them
     expecting a single set of values. So the merge happens once, here, at the
@@ -1649,9 +1663,21 @@ def role_effective_model(model, role_name: Optional[str]):
         return model
 
     projected = RoleEffectiveModel.model_validate(model)
+    if projected.disaggregation is not None:
+        deployment_flag = getattr(model, "_deployment_skip_model_evaluation", None)
+        projected._deployment_skip_model_evaluation = (
+            should_skip_model_evaluation(projected.env)
+            if deployment_flag is None
+            else deployment_flag
+        )
     for field in _ROLE_OVERRIDE_FIELDS:
-        value = getattr(role, field, None)
-        if value is None:
+        value = (
+            role_effective_env(role, projected.env)
+            if field == "env"
+            else getattr(role, field, None)
+        )
+        independent_backend = role.backend is not None and field in ROLE_BACKEND_FIELDS
+        if value is None and not independent_backend:
             continue
         # Copy, so that mutating a projected list in place — the worker
         # substitutes `{data_dir}` into `backend_parameters` that way — cannot
@@ -2098,6 +2124,11 @@ class DistributedServers(BaseModel):
     workloads: Optional[List[ModelInstanceWorkload]] = PydanticField(
         default=None, json_schema_extra={"readOnly": True}
     )
+    # After losing their serving paths during maintenance, these API owners
+    # must confirm their local readiness before their endpoints rejoin routing.
+    maintenance_pending_worker_ids: List[int] = PydanticField(
+        default_factory=list, json_schema_extra={"readOnly": True}
+    )
     # Server releases physical teardown after any traffic drain window.
     stop_requested: bool = PydanticField(
         default=False, json_schema_extra={"readOnly": True}
@@ -2127,6 +2158,8 @@ class DistributedServers(BaseModel):
     def validate_legacy_stop(self):
         if (self.orchestration_mode == "managed") != (self.workloads is not None):
             raise ValueError("Orchestration mode must match the workload manifest")
+        if self.workloads is None:
+            self.maintenance_pending_worker_ids = []
         if self.legacy_stop is not None and self.workloads is not None:
             raise ValueError("A legacy stop guard cannot replace a managed manifest")
         return self
@@ -2614,7 +2647,7 @@ def is_llm_model(model: Model):
 
 def is_omni_model(model: Model) -> bool:
     """
-    Check if the model is an omni model (Image or Audio category).
+    Check if the model is an omni model (image, video, or audio generation).
     Args:
         model: Model to check.
     """
@@ -2626,6 +2659,7 @@ def is_omni_model(model: Model) -> bool:
 
     OMNI_CATEGORIES = (
         CategoryEnum.IMAGE,
+        CategoryEnum.VIDEO,
         CategoryEnum.TEXT_TO_SPEECH,
     )
     return any(cat in model.categories for cat in OMNI_CATEGORIES)
@@ -2638,6 +2672,19 @@ def is_image_model(model: Model):
         model: Model to check.
     """
     return "image" in model.categories
+
+
+def is_video_model(model: Model) -> bool:
+    """Check whether the model generates video."""
+    return CategoryEnum.VIDEO in (model.categories or [])
+
+
+def is_image_or_video_model(model: Model) -> bool:
+    """Check whether the model generates images or video."""
+    return any(
+        category in (model.categories or [])
+        for category in (CategoryEnum.IMAGE, CategoryEnum.VIDEO)
+    )
 
 
 def is_embedding_model(model: Model):
@@ -2668,6 +2715,79 @@ def is_decision_model(model: Model) -> bool:
     return "decision" in (model.categories or [])
 
 
+# The decision API image-parameter contract, keyed by serving backend name
+# (lowercase). vLLM's /v1/systemone request schema (StructuredDecisionRequest,
+# ``extra="forbid"``) accepts ``images`` only, so a decision request that also
+# carries ``assets`` is rejected by request validation before the model runs.
+# Engines absent from this map (e.g. the vLLM-SR d3 series, which accepts both
+# spellings) carry no declaration on purpose: a None field means "no contract
+# known" and consumers keep their current behavior.
+_DECISION_IMAGE_INPUT_BY_BACKEND = {BackendEnum.VLLM.value.lower(): "images"}
+
+# The model.meta key the declaration is published under. The Model
+# controller's categories/meta sync carries it onto the route row, and
+# /v1/models?with_meta=true hands it to clients (the Playground's decision
+# model dropdown): an entry whose meta carries "images" must not also send
+# ``assets``; a missing key means "no declaration" — keep the current
+# request construction.
+DECISION_IMAGE_INPUT_META_KEY = "decision_image_input"
+
+
+# The provider-side contract, published alongside the backend-keyed ones: a
+# gpustack-lb-typesafe decision provider serves the hosted TypeSafe spelling,
+# where images ride the top-level ``assets`` map ONLY — a top-level
+# ``images`` array alongside ``assets`` is rejected with api_usage_error.
+DECISION_IMAGE_INPUT_ASSETS = "assets"
+
+
+def decision_image_input(backend: Optional[str]) -> Optional[str]:
+    """
+    The image parameter name the backend's decision API accepts, or None when
+    the backend carries no declaration.
+
+    Args:
+        backend: The serving backend name of the decision deployment.
+
+    Returns:
+        ``"images"``, or None when the backend is undeclared or unknown.
+    """
+    if not backend:
+        return None
+    return _DECISION_IMAGE_INPUT_BY_BACKEND.get(backend.strip().lower())
+
+
+def apply_decision_image_input_meta(model: "Model") -> bool:
+    """
+    Record (or clear) the deployment's decision-API image-parameter contract
+    in ``model.meta``.
+
+    Called from model evaluation, after categories are settled: the key is
+    written for a decision deployment whose serving backend declares a
+    contract, and removed when the deployment stops being one (category or
+    backend changed) so a stale declaration cannot outlive its model.
+
+    Args:
+        model: The model being evaluated.
+
+    Returns:
+        Whether ``model.meta`` was modified.
+    """
+    declared = (
+        decision_image_input(get_backend(model)) if is_decision_model(model) else None
+    )
+    meta = dict(model.meta or {})
+    if declared is None:
+        if DECISION_IMAGE_INPUT_META_KEY not in meta:
+            return False
+        del meta[DECISION_IMAGE_INPUT_META_KEY]
+    else:
+        if meta.get(DECISION_IMAGE_INPUT_META_KEY) == declared:
+            return False
+        meta[DECISION_IMAGE_INPUT_META_KEY] = declared
+    model.meta = meta
+    return True
+
+
 def get_backend(model: Model) -> str:
     if model.backend:
         return model.backend
@@ -2676,6 +2796,13 @@ def get_backend(model: Model) -> str:
         return BackendEnum.CUSTOM
 
     return BackendEnum.VLLM
+
+
+# Canonical glob identifying multimodal projector GGUF files by llama.cpp
+# naming convention. Shared by mmproj matching (get_mmproj_filename) and by
+# main-model selection, which must treat these files as never-loadable as the
+# main model (they are CLIP weights for --mmproj only).
+MMPROJ_GGUF_PATTERN = "*mmproj*.gguf"
 
 
 def get_mmproj_filename(model: Union[Model, ModelSource]) -> Optional[str]:
@@ -2691,4 +2818,4 @@ def get_mmproj_filename(model: Union[Model, ModelSource]) -> Optional[str]:
         if mmproj and Path(mmproj).name == mmproj:
             return mmproj
 
-    return "*mmproj*.gguf"
+    return MMPROJ_GGUF_PATTERN

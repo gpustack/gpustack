@@ -25,7 +25,7 @@ GPUStack, küme tabanlı çalışan yönetimini destekler ve birden fazla küme 
    - `Specify the worker IP` veya çalışanın `Auto-detect the Worker IP` olmasına izin verin. Çalışan IP'sine sunucudan erişilebildiğinden emin olun.
    - Çalışan konteyneri için bir `Additional Volume Mount` belirtin. Montaj yolu mevcut model dosyalarını yeniden kullanmak için kullanılabilir.
 
-7. `Run command` çalışan konteynerini oluşturmak ve başlatmak için. Bash betiğini kopyalayın ve ortamınızda çalıştırın.
+7. `Run command` adımında oluşturulan komutu kopyalayıp çalışan düğümde çalıştırın. Komutu kendiniz yazıyorsanız küme kayıt belirtecini `--token` ile iletin veya çalışan konteynerinde `GPUSTACK_TOKEN` ortam değişkenini ayarlayın.
 
 Cluster oluşturulduktan sonra çalışan de eklenebilir.
 
@@ -304,10 +304,12 @@ cache_dir: "/var/lib/gpustack/cache"
 log_dir: "/var/lib/gpustack/log"
 bin_dir: "/var/lib/gpustack/bin"
 # ========= container & image ===========
+container_namespace: "gpustack"
 image_name_override: "gpustack/gpustack:main"
 image_repo: "gpustack/gpustack"
 # ========= service & networking ===========
 worker_ifname: en0
+# kv_transfer_ifname: "ens5f0"
 worker_port: 10150
 worker_metrics_port: 10151
 disable_worker_metrics: false
@@ -325,9 +327,13 @@ enable_hf_transfer: false
 insecure_tls: false
 ```
 
+`kv_transfer_ifname`, yerleşik vLLM NIXL ve SGLang NIXL dağıtımlarında KV aktarımı için kümenin varsayılan cihazını belirler. Düğümlerdeki arayüz adları farklıysa **İşçi Düğümü Düzenle** penceresinden her düğümün yerel cihazını belirtin. Bkz. [KV Aktarım Arayüzü](pd-disaggregation.md#the-kv-transfer-interface).
+
 Yukarıdaki YAML, `Worker Configuration YAML` için şu anda desteklenen tüm seçenekleri listeler. Her seçeneğin anlamı için GPUStack [config dosyası belgelerinin](../cli-reference/start.md#config-file) tamamına bakın. `proxy_mode` seçeneği, sunucunun çalışana nasıl ulaştığını kontrol eder - bkz. [Çalışan Bağlantı Modları](#worker-connection-modes).
 
-Varsayılan kapsayıcı kaydı artık burada `Docker` veya `Kubernetes` kümeler için ayarlanmamaktadır; bunun yerine `Advanced` ayarlarındaki küme düzeyi `Default Container Registry` seçeneğini kullanarak yapılandırın. `Kubernetes` kümeler için ad alanı da aynı şekilde `Namespace` seçeneği aracılığıyla yapılandırılır (bkz. [Kubernetes Küme Seçenekleri](#kubernetes-cluster-options)).
+`container_namespace`, GPUStack'in varsayılan çalışan, çalıştırıcı ve çalışma zamanı imajları için `gpustack` ad alanını değiştirir. Örneğin kümenin `Default Container Registry` değeri `registry.example.com` ve `container_namespace: gpustack-ai` olarak ayarlandığında, varsayılan çalışan imajı `registry.example.com/gpustack-ai/gpustack:<version>` olarak çözümlenir; çalıştırıcı ve çalışma zamanı imajları ise sırasıyla `registry.example.com/gpustack-ai/runner` ve `registry.example.com/gpustack-ai/runtime` altında çözümlenir. Açıkça belirtilen `image_name_override` bu ayarın önüne geçer. Açıkça belirtilen küme `image_repo` değeri yalnızca çalışan imajını geçersiz kılar; çalıştırıcı ve çalışma zamanı imajları `container_namespace` kullanmaya devam eder.
+
+Varsayılan konteyner kayıt defteri, `Docker` veya `Kubernetes` kümeleri için bu YAML içinde ayarlanmaz; bunun yerine `Advanced` ayarlarındaki küme düzeyi `Default Container Registry` seçeneğiyle yapılandırın. `Kubernetes` kümelerinde `Namespace` seçeneği, konteyner imajı ad alanını değil Kubernetes kaynak ad alanını kontrol eder (bkz. [Kubernetes Küme Seçenekleri](#kubernetes-cluster-options)).
 
 ## Çalışan Bağlantı Modları { #worker-connection-modes }
 
@@ -338,6 +344,10 @@ Varsayılan kapsayıcı kaydı artık burada `Docker` veya `Kubernetes` kümeler
 - `tunnel` — çalışan sunucuya tek bir **giden** WebSocket bağlantısı tutar; sunucu çalışana yalnızca bu tünelden ulaşır. Çalışan sunucudan gelen bağlantıları kabul edemediğinde bu modu kullanın.
 
 Varsayılan değer, sunucu içindeki yerleşik çalışan için `direct` ve bağımsız çalışanlar için `worker`'dir.
+
+!!! note
+
+    Hangi vekil modu kullanılırsa kullanılsın, Kubernetes dağıtımlarında çalışanın `--server-url` adresi (kayıt, kalp atışları, watch'lar ve tünel WebSocket'i) Higress ağ geçidinden **geçmeden** sunucuya ulaşmalıdır. Ağ geçidinin ingress adresini gösteriyorsa, ağ geçidinin yeniden başlatılması veya OOMKill edilmesi tüm çalışanları aynı anda keser; sonuçları için [Çalışanları Sunucuya Doğrudan Bağlama](../installation/helm.md#connecting-workers-directly-to-the-server) bölümüne bakın. Sunucunun küme içi Service adresini tercih edin. Docker ve gömülü kurulumlar farklıdır: orada sunucunun `port`'u (varsayılan 80) gömülü Higress dinleyicisinin kendisidir ve API `api_port`'ta (varsayılan 30080) dinler; bu yüzden istek Host'unu kullanan varsayılan Add Worker komutu çalışanları ağ geçidi üzerinden bağlar. `--server-url` için API portunu yalnızca çalışanlar o porta ulaşabiliyorsa kullanın.
 
 ### Tünel Modu (Güvenlik Duvarı veya NAT Arkasındaki Çalışan) { #tunnel-mode-worker-behind-a-firewall-or-nat }
 

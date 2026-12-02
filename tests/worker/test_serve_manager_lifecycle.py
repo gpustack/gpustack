@@ -2725,6 +2725,157 @@ def test_running_instance_without_ports_has_no_inference_endpoint(manager, ports
     assert serve.get_instance_port_by_model_instance_id(instance.id) is None
 
 
+@pytest.mark.parametrize(
+    "state, queued_for_recovery",
+    [
+        (ModelInstanceStateEnum.RUNNING, False),
+        (ModelInstanceStateEnum.UNREACHABLE, False),
+        (ModelInstanceStateEnum.ERROR, True),
+    ],
+)
+def test_replayed_instance_is_not_launched(manager, state, queued_for_recovery):
+    serve, _ = manager
+    if serve._worker_id != 1:
+        pytest.skip("CREATED only starts an instance on its main worker")
+    instance = _instance()
+    instance.state = state
+
+    with patch.object(serve, "_launch_model_instance") as launch:
+        serve._dispatch_model_instance_event(
+            Event(type=EventType.CREATED, data=instance)
+        )
+
+    launch.assert_not_called()
+    assert (instance.id in serve._error_model_instances) is queued_for_recovery
+
+
+def _terminate_mock():
+    from gpustack.worker import serve_manager
+
+    return serve_manager.terminate_multiprocessing_process
+
+
+def _failing_state_write(serve):
+    if serve._worker_id != 1:
+        pytest.skip("A follower's workload is torn down before it is relaunched")
+    instance = _instance()
+    instance.state = ModelInstanceStateEnum.STARTING
+    serve._update_model_instance.side_effect = ReadTimeout("update unavailable")
+    return instance
+
+
+def test_failed_state_write_keeps_running_workload(manager):
+    serve, _ = manager
+    instance = _failing_state_write(serve)
+
+    with patch("gpustack.worker.serve_manager.delete_workload") as delete:
+        serve._start_model_instance(instance)
+
+    delete.assert_not_called()
+    _terminate_mock().assert_called_once()
+    assert _terminate_mock().call_args.args[0].pid == 1234
+    assert instance.id not in serve._provisioning_processes
+    assert instance.id not in serve._error_model_instances
+    assert serve._update_model_instance.call_count == 1
+
+
+def test_failed_state_write_keeps_workload_without_tracked_process(manager):
+    serve, _ = manager
+    instance = _failing_state_write(serve)
+
+    def fail_after_process_is_untracked(*args, **kwargs):
+        serve._provisioning_processes.pop(instance.id)
+        raise ReadTimeout("update unavailable")
+
+    serve._update_model_instance.side_effect = fail_after_process_is_untracked
+
+    with patch("gpustack.worker.serve_manager.delete_workload") as delete:
+        serve._start_model_instance(instance)
+
+    delete.assert_not_called()
+    _terminate_mock().assert_not_called()
+
+
+def test_failed_state_write_cancels_queued_recovery_of_running_workload(manager):
+    serve, _ = manager
+    instance = _failing_state_write(serve)
+    serve._error_model_instances[instance.id] = instance
+    serve._pending_model_instance_errors[instance.id] = {"state_message": "unreported"}
+
+    with patch("gpustack.worker.serve_manager.delete_workload") as delete:
+        serve._start_model_instance(instance)
+
+    delete.assert_not_called()
+    assert instance.id not in serve._error_model_instances
+    assert instance.id not in serve._pending_model_instance_errors
+
+
+def test_failed_state_write_keeps_workload_when_lookup_fails(manager):
+    serve, _ = manager
+    instance = _failing_state_write(serve)
+
+    with (
+        patch(
+            "gpustack.worker.serve_manager.get_workload",
+            side_effect=RuntimeError("runtime unavailable"),
+        ),
+        patch("gpustack.worker.serve_manager.delete_workload") as delete,
+    ):
+        serve._start_model_instance(instance)
+
+    delete.assert_not_called()
+    _terminate_mock().assert_called_once()
+    assert instance.id not in serve._provisioning_processes
+
+
+@pytest.mark.parametrize(
+    "state, workload",
+    [
+        (ModelInstanceStateEnum.STARTING, None),
+        (
+            ModelInstanceStateEnum.SCHEDULED,
+            SimpleNamespace(state=WorkloadStatusStateEnum.RUNNING),
+        ),
+    ],
+)
+def test_failed_state_write_without_workload_to_keep_fails_launch(
+    manager, state, workload
+):
+    serve, _ = manager
+    instance = _failing_state_write(serve)
+    instance.state = state
+
+    with (
+        patch("gpustack.worker.serve_manager.get_workload", return_value=workload),
+        patch("gpustack.worker.serve_manager.delete_workload") as delete,
+        pytest.raises(ReadTimeout, match="update unavailable"),
+    ):
+        serve._start_model_instance(instance)
+
+    delete.assert_called_once()
+    assert instance.id in serve._error_model_instances
+
+
+def test_failed_state_write_under_group_recovery_fails_launch(manager):
+    serve, client = manager
+    instance = _failing_state_write(serve)
+    instance.backend = BackendEnum.VLLM
+    assert instance.distributed_servers.group_recovery is True
+    client.model_instances.report_workloads.side_effect = ReadTimeout(
+        "update unavailable"
+    )
+
+    with (
+        patch("gpustack.worker.serve_manager.delete_workload") as delete,
+        pytest.raises(ReadTimeout, match="update unavailable"),
+    ):
+        serve._launch_model_instance(instance)
+
+    delete.assert_called_once()
+    _terminate_mock().assert_not_called()
+    assert instance.id in serve._error_model_instances
+
+
 def test_successful_launch_cancels_pending_failure_recovery(manager):
     serve, clientset = manager
     instance = _instance()
@@ -4491,6 +4642,7 @@ def test_smg_stop_keeps_engine_and_port_claims(smg, worker_state):
 @pytest.mark.parametrize('public_model', [False, True])
 def test_smg_server_pending_attempt_creates_only_cpu_and_is_adopted(smg, public_model):
     s = smg
+    s.serve._config.log_pod_release = "trace-test"
     if public_model:
         from gpustack.schemas.models import ModelPublic
 
@@ -4531,6 +4683,7 @@ def test_smg_server_pending_attempt_creates_only_cpu_and_is_adopted(smg, public_
         assert plan.name == item.name
         assert plan.containers[0].image == 'mirror/engine:v1'
         assert plan.labels['gpustack.ai/component-attempt'] == '1'
+        assert plan.labels['gpustack.ai/log-role'] == 'router'
 
 
 @pytest.mark.parametrize('unknown', ['list', 'lookup', 'worker', 'delete_pending'])
@@ -4698,6 +4851,7 @@ def test_initial_cpu_create_failure_keeps_already_created_engine(smg):
     s = smg
     if s.serve._worker_id != 1:
         return
+    s.serve._config.log_pod_release = "trace-test"
     local = _local_manifest(s)
     for w in local:
         w.state = ModelInstanceWorkloadStateEnum.PENDING
@@ -4715,6 +4869,10 @@ def test_initial_cpu_create_failure_keeps_already_created_engine(smg):
 
     s.create.side_effect = fail_cpu
     assert s.serve._start_managed_workloads(s.instance, local, _managed_plans(local))
+    assert {
+        plan.labels['gpustack.ai/component-kind']: plan.labels['gpustack.ai/log-role']
+        for (plan,), _kwargs in s.create.call_args_list
+    } == {'sglang_engine': 'engine', 'sglang_smg': 'router'}
     assert any(w.name == 'engine-1' for w in s.runtime)
     assert not s.serve._managed_stopping
     assert all(not c.args[0].startswith('engine') for c in s.delete.call_args_list)

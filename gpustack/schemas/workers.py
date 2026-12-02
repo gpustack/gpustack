@@ -2,7 +2,13 @@ from datetime import datetime, timezone
 from enum import Enum
 from typing import ClassVar, Dict, Optional, Any, TYPE_CHECKING
 from typing_extensions import Annotated, deprecated
-from pydantic import ConfigDict, BaseModel, PositiveInt, field_validator
+from pydantic import (
+    ConfigDict,
+    BaseModel,
+    PositiveInt,
+    field_validator,
+    Field as PydanticField,
+)
 from urllib.parse import urlparse
 from sqlmodel import (
     Field,
@@ -279,6 +285,14 @@ class SystemInfo(BaseModel):
 class Maintenance(BaseModel):
     enabled: bool = False
     message: Optional[str] = None
+    worker_proxy_heartbeat_lost: Optional[bool] = PydanticField(
+        default=None,
+        json_schema_extra={"readOnly": True},
+        description=(
+            "Server-observed heartbeat loss for a worker inference proxy when "
+            "active reachability checks are disabled."
+        ),
+    )
 
 
 class WorkerStatus(SystemInfo):
@@ -301,7 +315,13 @@ class WorkerStatus(SystemInfo):
     hand-filled label always wins over a discovered fact.
     """
 
-    kv_transfer_ifname: Optional[str] = None
+    kv_transfer_ifname: Optional[str] = Field(
+        default=None,
+        description=(
+            "KV transfer interface reported from the Worker's local startup "
+            "configuration. Null when unset."
+        ),
+    )
     """
     What this worker was TOLD its KV-transfer NIC is -- `--kv-transfer-ifname`, verbatim,
     and `None` when the operator set nothing.
@@ -314,8 +334,8 @@ class WorkerStatus(SystemInfo):
     here with a non-null `ifname` there means derived; non-null means the
     operator is still typing it in.
 
-    A worker-local setting, and deliberately not promoted to a cluster-wide
-    one: see `Config.kv_transfer_ifname` for why a NIC name must not be broadcast.
+    The startup value stays separate from the server's Worker override and
+    cluster default.
     """
 
     model_config = ConfigDict(from_attributes=True)
@@ -383,11 +403,7 @@ class WorkerLabelsUpdate(BaseModel):
     labels: Dict[str, str]
 
 
-class WorkerUpdate(SQLModel):
-    """
-    WorkerUpdate: updatable fields for Worker
-    """
-
+class _WorkerEditableFields(SQLModel):
     name: str = Field(index=True, unique=True)
     labels: Dict[str, str] = Field(sa_column=Column(JSON), default={})
     maintenance: Optional[Maintenance] = Field(
@@ -396,7 +412,17 @@ class WorkerUpdate(SQLModel):
     )
 
 
-class WorkerCreate(WorkerStatusStored, WorkerUpdate):
+class WorkerUpdate(_WorkerEditableFields):
+    kv_transfer_ifname: Optional[str] = Field(
+        default=None,
+        description=(
+            "KV transfer interface override for this Worker. Omit to preserve "
+            "the current override or supply null to clear it."
+        ),
+    )
+
+
+class WorkerCreate(WorkerStatusStored, _WorkerEditableFields):
     cluster_id: Optional[int] = Field(
         sa_column=Column(Integer, ForeignKey("clusters.id"), nullable=False),
         default=None,
@@ -416,6 +442,15 @@ class WorkerCreate(WorkerStatusStored, WorkerUpdate):
 
 
 class WorkerBase(WorkerCreate):
+    kv_transfer_ifname: Optional[str] = Field(
+        default=None,
+        sa_column=Column(Text, nullable=True),
+        description=(
+            "Administrator-set KV transfer interface override for this Worker. "
+            "A null value inherits the startup setting, cluster default, or "
+            "automatic selection."
+        ),
+    )
     state: WorkerStateEnum = WorkerStateEnum.NOT_READY
     heartbeat_time: Optional[datetime] = Field(
         sa_column=Column(UTCDateTime), default=None
@@ -625,6 +660,14 @@ class WorkerPublic(
     updated_at: datetime
     me: Optional[bool] = None  # Indicates if the worker is the current worker
     provision_progress: Optional[str] = None  # Indicates the provisioning progress
+    cluster_kv_transfer_ifname: Optional[str] = Field(
+        default=None,
+        description=(
+            "Cluster KV transfer interface default. Populated when an "
+            "authenticated Worker reads its own record with GET "
+            "/v2/workers/{id}. Null when unset or in other responses."
+        ),
+    )
 
     worker_uuid: Optional[str] = Field(default=None, exclude=True)
     machine_id: Optional[str] = Field(default=None, exclude=True)
@@ -634,6 +677,7 @@ class WorkerRegistrationPublic(WorkerPublic):
     token: str
     worker_uuid: str
     worker_config: Optional["PredefinedConfigNoDefaults"] = None
+    trace_proxy_enabled: bool = False
 
 
 WorkersPublic = PaginatedList[WorkerPublic]

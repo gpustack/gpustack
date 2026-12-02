@@ -82,6 +82,7 @@ def boundary(monkeypatch):
 
     service = SimpleNamespace(update=AsyncMock(side_effect=update))
     monkeypatch.setattr(routes, 'ModelService', lambda session: service)
+    monkeypatch.setattr(routes.Model, 'one_by_fields', AsyncMock(return_value=None))
     monkeypatch.setattr(routes, 'assert_cluster_belongs_to_org', AsyncMock())
     monkeypatch.setattr(routes, 'validate_model_in', AsyncMock())
     monkeypatch.setattr(routes, 'validate_shared_kv_cache', AsyncMock())

@@ -5,6 +5,7 @@ import hashlib
 from urllib.parse import urlparse
 from typing import List, Dict, Any, Optional, Union
 from datetime import datetime, timezone
+from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 from fastapi import APIRouter, Depends
 from fastapi.responses import StreamingResponse
@@ -31,7 +32,10 @@ from gpustack.schemas.model_provider import (
 )
 from gpustack.routes.plugins.decision_service.providers import (
     DECISION_PROVIDER_TYPES,
+    assert_routes_accept_decision_contract,
     is_decision_config,
+    provider_target_route_ids,
+    refresh_routes_decision_image_input,
 )
 from gpustack.routes.plugins.decision_service.plugin import (
     decision_referencing_route_ids,
@@ -341,6 +345,9 @@ async def update_model_provider(
     id: int,
     input: ModelProviderUpdate,
 ):
+    # Unlocked, deliberately: the cascade below deletes target rows while
+    # this row would be held, the reverse of the target write path's order
+    # (target rows, then provider reads); locking here would deadlock.
     provider = await ModelProvider.one_by_id(session=session, id=id)
     assert_resource_visible(
         ctx,
@@ -366,24 +373,34 @@ async def update_model_provider(
                 message=f"Model provider with name '{input.name}' already exists."
             )
     deleted_models = deleted_model_names(provider.models or [], input.models or [])
-    # An ordinary provider already serving inference targets cannot become a
-    # decision service: the targets would survive the type flip (their
-    # validation only runs on target writes) while the provider drops out
-    # of the ai-proxy catalogue -- routes pointing at nothing.
-    if is_decision_config(input.config) and not is_decision_config(provider.config):
-        existing_targets = await ModelRouteTarget.all_by_field(
-            session, "provider_id", id
-        )
-        if existing_targets:
-            raise InvalidException(
-                message=(
-                    f"provider {provider.name} is referenced by "
-                    f"{len(existing_targets)} inference route target(s); it "
-                    "cannot change to a decision-service type "
-                    "(gpustack-lb-typesafe) while those targets exist. "
-                    "Remove the targets first."
+    # A decision service is a legitimate inference target too (a passthrough
+    # provider), so a provider may move onto or off the decision types while
+    # targets reference it. The move changes the decision image spelling the
+    # referencing routes publish, so they are refreshed once the write lands.
+    was_decision = is_decision_config(provider.config)
+    type_changes = is_decision_config(input.config) != was_decision
+    # Collected before the write: removing models deletes their targets,
+    # and a route that loses its last one is no longer found afterwards.
+    route_ids = []
+    if type_changes or deleted_models:
+        route_ids = await provider_target_route_ids(session, id)
+    if not was_decision and is_decision_config(input.config):
+        # Target validation only runs on target writes: a route already
+        # sharing this provider with an images-only decision deployment
+        # must not gain an assets-only target by moving the provider. Only
+        # routes with a target that survives this write's model removals
+        # count: one losing its last target on the provider is not mixed
+        # once the write lands.
+        await assert_routes_accept_decision_contract(
+            session,
+            (
+                route_ids
+                if not deleted_models
+                else await provider_target_route_ids(
+                    session, id, dropping_model_names=deleted_models
                 )
-            )
+            ),
+        )
     try:
         input_dict = input.model_dump(exclude={"api_tokens"})
         if input.api_tokens is not None:
@@ -409,8 +426,61 @@ async def update_model_provider(
         raise InternalServerErrorException(
             message=f"Failed to update provider {id}: {e}"
         )
-    updated_provider = await ModelProvider.one_by_id(session=session, id=id)
-    return ModelProvider._convert_to_public_class(updated_provider)
+    # Reloaded: ``update`` leaves the ORM ``config`` as the raw input dict,
+    # which the decision predicate would read as non-decision -- both the
+    # type-change check below and the route derivation (the same instance
+    # through the identity map) need the hydrated config.
+    updated_provider = await ModelProvider.one_by_id(
+        session=session, id=id, refresh=True
+    )
+    # Serialized before the refresh: its rollback expires the instance, and
+    # the response must describe the write that committed regardless.
+    result = (
+        ModelProvider._convert_to_public_class(updated_provider)
+        if updated_provider is not None
+        else None
+    )
+    # Either the spelling the provider serves changed, or the targets the
+    # routes add up to did; both can move the declaration.
+    if updated_provider is not None and (type_changes or deleted_models):
+        await _refresh_routes_decision_image_input_best_effort(session, id, route_ids)
+    return result
+
+
+async def _refresh_routes_decision_image_input_best_effort(
+    session: AsyncSession, provider_id: int, route_ids: List[int]
+) -> None:
+    """Refresh the routes' decision image declaration after a provider write
+    has committed, without failing the request on a refresh error.
+
+    The provider write is already durable when this runs: a DB error while
+    re-deriving meta must not turn it into a 500, and the session must be
+    rolled back so the caller's remaining work does not hit
+    PendingRollbackError. The route reconcile re-runs the same derivation
+    (route events and the periodic resync), so a missed refresh is
+    repaired there.
+
+    Args:
+        session: Database session.
+        provider_id: The provider whose routes are refreshed; for the log.
+        route_ids: The routes to refresh.
+    """
+    try:
+        await refresh_routes_decision_image_input(session, route_ids)
+    except Exception:
+        try:
+            await session.rollback()
+        except Exception:
+            logger.exception(
+                "Rollback failed while recovering the decision_image_input "
+                "refresh for provider %s routes",
+                provider_id,
+            )
+        logger.exception(
+            "Failed to refresh decision_image_input for the routes of "
+            "provider %s after the write; the reconcile will retry",
+            provider_id,
+        )
 
 
 @router.delete(
@@ -467,16 +537,47 @@ async def delete_model_provider(session: SessionDep, ctx: TenantContextDep, id: 
                         + ", ".join(names)
                     )
                 )
+    # The cascade removes the provider's targets, so the routes to refresh
+    # are collected first; a decision provider's routes drop their ``assets``
+    # declaration (or fall back to a remaining deployment's) right here
+    # rather than at their next write.
+    decision_route_ids = (
+        await provider_target_route_ids(session, id)
+        if is_decision_config(existing.config)
+        else []
+    )
     try:
         await existing.delete(session=session)
     except Exception as e:
         raise InternalServerErrorException(
             message=f"Failed to delete provider {id}: {e}"
         )
+    await _refresh_routes_decision_image_input_best_effort(
+        session, id, decision_route_ids
+    )
 
 
 def get_model_name(model: Dict[str, Any]) -> Optional[str]:
     return model.get("id", model.get("name", None))
+
+
+def _normalize_provider_model_id(
+    provider_type: ModelProviderTypeEnum,
+    model_id: Optional[str],
+) -> Optional[str]:
+    """Return the bare model identifier expected by inference and test-model.
+
+    Gemini's ``/v1beta/openai/models`` endpoint prefixes each returned ``id``
+    with ``models/`` (e.g. ``models/gemini-2.5-flash``), whereas both
+    ``/v1beta/openai/chat/completions`` and ai-proxy's
+    ``/{apiVersion}/models/{model}:generateContent`` path take the unprefixed
+    model name.
+    """
+    if not isinstance(model_id, str):
+        return None
+    if provider_type == ModelProviderTypeEnum.GEMINI and model_id.startswith("models/"):
+        model_id = model_id.removeprefix("models/")
+    return model_id or None
 
 
 categories_to_infer = [
@@ -650,7 +751,7 @@ async def get_models_from_provider(
             if isinstance(status, str) and status:
                 if status.lower() not in ("published", "retiring"):
                     continue
-        model_id = get_model_name(item)
+        model_id = _normalize_provider_model_id(input.config.type, get_model_name(item))
         if not model_id:
             continue
         categories = determine_model_category(input.config.type, item)

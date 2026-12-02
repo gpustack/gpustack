@@ -53,14 +53,20 @@ kubectl version
 Установите последнюю стабильную версию. Если `--version` опущено, Helm автоматически обрабатывает новейшую стабильную версию чарта и пропускает сборки для разработчиков и предварительные версии:
 
 ```bash
-helm install gpustack oci://registry-1.docker.io/gpustack/gpustack-chart \
+helm install gpustack-server oci://registry-1.docker.io/gpustack/gpustack-chart \
   --namespace gpustack-system --create-namespace
 ```
+
+!!! note
+
+    Имя выпуска намеренно `gpustack-server`, а не `gpustack`: при регистрации собственного кластера сервера как рабочего (через **Register Cluster**) в том же пространстве имен `gpustack-system` устанавливается рабочий выпуск Helm с фиксированным именем `gpustack`. Отдельное имя для выпуска сервера позволяет избежать этого конфликта, поэтому регистрация кластера в том же пространстве имен и последующее обновление его воркеров не несут риска конфликта имен выпусков. Существующая установка с выпуском `gpustack` продолжает работать; команду `helm upgrade gpustack-server …` выполняйте только при установке с именем, указанным выше.
+
+    Это справедливо для значения по умолчанию `worker.enabled=false`. Если вы включите управляемые чартом воркеры в выпуске сервера (`worker.enabled=true`), выпуск сервера также отрендерит объекты с фиксированными именами — ConfigMap `worker-config`, Service `worker` и Secret `registration-token` — и регистрация того же пространства имен будет отклонена предварительной проверкой bootstrap (после того как манифест регистрации уже заменит Secret `registration-token`, который читает pod сервера). В этом случае зарегистрируйте кластер в другом пространстве имен.
 
 Чтобы закрепить конкретную версию, добавьте `--version <chart-version>` (версия чарта соответствует выпуску GPUStack, например `2.2.0`):
 
 ```bash
-helm install gpustack oci://registry-1.docker.io/gpustack/gpustack-chart \
+helm install gpustack-server oci://registry-1.docker.io/gpustack/gpustack-chart \
   --namespace gpustack-system --create-namespace \
   --version <chart-version>
 ```
@@ -68,7 +74,7 @@ helm install gpustack oci://registry-1.docker.io/gpustack/gpustack-chart \
 По умолчанию субчарт `higress-core` включён и развертывается вместе с GPUStack. Если в вашем кластере уже установлен Higress, отключите встроенный Higress и укажите GPUStack на существующий экземпляр:
 
 ```bash
-helm install gpustack oci://registry-1.docker.io/gpustack/gpustack-chart \
+helm install gpustack-server oci://registry-1.docker.io/gpustack/gpustack-chart \
   --namespace gpustack-system --create-namespace \
   --set higress-core.enabled=false \
   --set gateway.ingressClassname=<your-higress-ingressclass>
@@ -84,7 +90,7 @@ helm install gpustack oci://registry-1.docker.io/gpustack/gpustack-chart \
 git clone https://github.com/gpustack/gpustack.git
 cd gpustack/charts
 helm dependency update ./gpustack-chart
-helm install gpustack ./gpustack-chart \
+helm install gpustack-server ./gpustack-chart \
   --namespace gpustack-system --create-namespace
 ```
 
@@ -120,17 +126,17 @@ kubectl get ingressclass higress
 kubectl get pods -n gpustack-system -w
 ```
 
-Получите первоначальный пароль администратора:
+Получите первоначальный пароль администратора. Pod сервера называется `<release-name>-server-0` (`gpustack-server-server-0` для выпуска по умолчанию `gpustack-server`):
 
 ```bash
-kubectl exec -it -n gpustack-system gpustack-server-0 -- \
+kubectl exec -it -n gpustack-system gpustack-server-server-0 -- \
   cat /var/lib/gpustack/initial_admin_password
 ```
 
-Если вы не установили `server.ingress.hostname`, получите адрес пользовательского интерфейса GPUStack из входа:
+Если вы не установили `server.ingress.hostname`, получите адрес пользовательского интерфейса GPUStack из входа, имя которого совпадает с именем выпуска (`gpustack-server` по умолчанию):
 
 ```bash
-kubectl get ingress -n gpustack-system gpustack \
+kubectl get ingress -n gpustack-system gpustack-server \
   -o jsonpath="{.status.loadBalancer.ingress[0].ip}"
 ```
 
@@ -143,7 +149,7 @@ kubectl get ingress -n gpustack-system gpustack \
 Worker DaemonSet по умолчанию отключены (`worker.enabled=false`). При включении чарт создаёт DaemonSet для CPU-воркеров (`<release>-worker`) и по одному DaemonSet для каждого производителя GPU из `worker.gpuVendors` (с именем `<release>-worker-<vendor>`).
 
 ```bash
-helm install gpustack oci://registry-1.docker.io/gpustack/gpustack-chart \
+helm install gpustack-server oci://registry-1.docker.io/gpustack/gpustack-chart \
   --namespace gpustack-system --create-namespace \
   --set worker.enabled=true \
   --set 'worker.gpuVendors={nvidia}'
@@ -160,7 +166,7 @@ helm install gpustack oci://registry-1.docker.io/gpustack/gpustack-chart \
 Рабочий DaemonSet ЦП охватывает узлы, на которые не претендует ни один поставщик графического процессора, через `nodeSelector` `feature.gpustack.ai/acceleratable: "false"`. Установите `worker.cpuEnabled=false`, чтобы оставить эти узлы в покое — обычно, когда плоскость управления разделяет кластер с узлами графического процессора и не должна привлекать рабочих:
 
 ```bash
-helm install gpustack oci://registry-1.docker.io/gpustack/gpustack-chart \
+helm install gpustack-server oci://registry-1.docker.io/gpustack/gpustack-chart \
   --namespace gpustack-system --create-namespace \
   --set worker.enabled=true \
   --set worker.cpuEnabled=false \
@@ -176,7 +182,7 @@ helm install gpustack oci://registry-1.docker.io/gpustack/gpustack-chart \
 По умолчанию GPUStack использует встроенную базу данных PostgreSQL. Чтобы использовать внешнюю базу данных PostgreSQL или MySQL, установите `server.externalDatabaseURL`:
 
 ```bash
-helm install gpustack oci://registry-1.docker.io/gpustack/gpustack-chart \
+helm install gpustack-server oci://registry-1.docker.io/gpustack/gpustack-chart \
   --namespace gpustack-system --create-namespace \
   --set server.externalDatabaseURL="postgresql://user:password@host:port/dbname"
 ```
@@ -202,17 +208,104 @@ server:
 ```
 
 ```bash
-helm install gpustack oci://registry-1.docker.io/gpustack/gpustack-chart \
+helm install gpustack-server oci://registry-1.docker.io/gpustack/gpustack-chart \
   --namespace gpustack-system --create-namespace \
   -f values.yaml
 ```
+
+### Настройка ресурсов шлюза Higress { #sizing-the-higress-gateway }
+
+Шлюз Higress (Envoy) обрабатывает весь клиентский трафик инференса. Его потребление памяти растет с частотой изменения маршрутов/конфигурации и числом одновременных соединений, а LLM-нагрузки долго удерживают соединения из-за потоковых ответов — поэтому при постоянной нагрузке память продолжает расти. Входящий в комплект субчарт `higress-core` по умолчанию задает и requests, и limits `2` CPU / `2Gi`, чего недостаточно для длительной эксплуатации; поэтому чарт GPUStack повышает **limits** шлюза до `4` CPU / `4096Mi` (requests остаются значениями субчарта по умолчанию — `2` CPU / `2048Mi`).
+
+!!! warning
+
+    OOMKill шлюза — это не только прерывание инференса. Все находящиеся в обработке запросы через шлюз обрываются, а если воркеры обращаются к серверу через адрес шлюза, все соединения воркеров обрываются одновременно, вызывая массовое переподключение по всему кластеру, из-за чего модельные сервисы могут стать недоступными. См. [Прямое подключение воркеров к серверу](#connecting-workers-directly-to-the-server) ниже.
+
+Правила настройки:
+
+- **Следите за памятью до того, как она упрётся в лимит.** Встроенный Prometheus собирает статистику Envoy шлюза, поэтому настройте алерты на `envoy_server_memory_allocated` и `envoy_server_memory_heap_size` (см. `gateway.namespace`, если Higress работает в другом пространстве имён). `container_memory_working_set_bytes` — метрика kubelet/cAdvisor, она доступна только из кластерного Prometheus. Если в обычной работе память приближается к лимиту, повышайте `higress-core.gateway.resources.limits.memory` — не дожидайтесь первого OOMKill.
+- **Держите минимум 2 реплики для доступности.** У Deployment шлюза по умолчанию `2` реплики (`higress-core.gateway.replicas`), поэтому роллинг-перезапуск или отказ одного Pod не обрывает весь трафик. Реплики не снижают память на Pod от нагрузки на конфигурацию и соединения — каждая реплика хранит полный набор маршрутов, — но распределяют трафик запросов, так что на каждом Pod одновременно обрабатывается меньше крупных запросов (см. ниже). Обратите внимание, что `higress-core.gateway.service.externalTrafficPolicy` равен `Local`: для Service типа LoadBalancer/NodePort внешний LB должен проверять `healthCheckNodePort`, иначе узлы без Pod шлюза отбрасывают трафик.
+- **Лимит памяти — то, что защищает от OOM.** В подчарте есть HPA по утилизации CPU. Он сглаживает нагрузку, но **не** защищает от OOM: память шлюза растёт с числом соединений и размером запросов, а не с CPU. Даже с автоскейлингом оставляйте запас в лимите памяти.
+- **HPA переопределяет `replicas`.** При `higress-core.gateway.autoscaling.enabled=true` Deployment больше не использует `replicas`, а `autoscaling.minReplicas` подчарта по умолчанию равен `1`, поэтому одно лишь включение HPA позволяет шлюзу сжаться до одного Pod. Если HPA включён, задайте `autoscaling.minReplicas` не меньше `2`.
+
+```yaml
+# values.yaml
+higress-core:
+  gateway:
+    replicas: 2
+    resources:
+      requests:
+        cpu: 2000m
+        memory: 4096Mi
+      limits:
+        cpu: 4000m
+        memory: 8192Mi   # raise further if memory keeps climbing
+    autoscaling:
+      enabled: true
+      minReplicas: 2    # the HPA ignores `replicas`; keep this >= 2
+      maxReplicas: 5
+      targetCPUUtilizationPercentage: 80
+```
+
+#### Планирование ёмкости под запросы с картинками { #sizing-for-image-requests }
+
+Нагрузка от маршрутов и соединений — постоянная часть потребления; резкий рост даёт размер запроса. Плагины шлюза, которые просматривают или переписывают запрос, буферизуют тело запроса целиком, поэтому память растёт вместе с байтами запросов в обработке — число одновременных запросов, умноженное на размер тела. Чаще всего до этого доходят запросы с картинками в base64: в JSON каждая картинка занимает в 1,33 раза больше своего размера.
+
+Цифры ниже получены на одном Pod шлюза (2 CPU / 4Gi) со стандартной цепочкой плагинов GPUStack и mock-апстриром: по 60 секунд стриминговой нагрузки на случай, каждый случай — с только что запущенного Pod. Это ориентир по порядку величины, а не формула для расчёта:
+
+| Картинки | Тело запроса | Одновременно | В обработке | Память сверх холостого хода |
+|---|---|---|---|---|
+| 1 | 1,3 МБ | 64 | 85 МБ | около 0,1 GiB |
+| 8 | 10,7 МБ | 4 | 43 МБ | около 0,2 GiB |
+| 32 | 42,7 МБ | 4 | 171 МБ | около 1,8 GiB |
+| 32 | 42,7 МБ | 16 | 683 МБ | **OOMKilled** |
+
+Стоимость одного запроса растёт быстрее, чем само тело, и после окончания нагрузки память не возвращается сразу, поэтому планируйте по байтам в обработке, а не по числу запросов. Для Pod с 4Gi держите тела запросов в обработке суммарно ниже примерно 200 МБ или повышайте `higress-core.gateway.resources.limits.memory` (для трафика со многими картинками разумно начать с 8Gi); дополнительные реплики тоже помогают, поскольку распределяют запросы.
+
+Для дальнейшей настройки Higress обратитесь к [документации Higress по Helm](https://higress.cn/en/docs/latest/ops/deploy-by-helm).
+
+### Прямое подключение воркеров к серверу { #connecting-workers-directly-to-the-server }
+
+Регистрация, хартбиты и watch моделей/экземпляров между воркером и сервером (а в режиме прокси `tunnel` — ещё и постоянный WebSocket) — это трафик плоскости управления, он не зависит от клиентского инференс-трафика и **не должен проходить через шлюз Higress**: иначе при перезапуске шлюза или OOMKill все соединения воркеров рвутся одновременно.
+
+Для воркеров, управляемых чартом, всё уже настроено правильно: при `worker.enabled=true` и незаданном `worker.serverURL` воркеры регистрируются через внутрикластерный Service (`http://<release>-server.<namespace>.svc:<server.apiPort>`), полностью минуя шлюз. Если вы задаёте адрес сами, предпочитайте Service типа ClusterIP (`<release>-server-cluster-ip`), а не этот headless: headless-имя резолвится в IP Pod, которые могут устареть при переходе сервера на другую реплику.
+
+Проверить стоит кластеры, зарегистрированные через **Register Cluster** (или любой воркер, запущенный с `--server-url`). `worker.serverURL` в манифесте регистрации выдаёт сервер, который разрешает адрес в таком порядке: собственный **Server URL** кластера, затем `server_external_url`, затем Host запроса. Значит, если у кластера нет переопределения, это *внешний* URL сервера. В Helm-развёртывании это обычно адрес ingress, то есть шлюз Higress. В такой схеме последствия OOM шлюза шире, чем потерянные запросы:
+
+- Все воркеры одновременно теряют соединения с сервером. В режиме `tunnel` обрываются все инференс-потоки, передаваемые через туннели, а туннельный клиент переподключается с экспоненциальной задержкой (от 1 до 60 секунд с джиттером). В режимах `direct`/`worker` туннеля нет, но watch моделей и экземпляров — долгоживущие HTTP-потоки, они тоже обрываются, после чего происходит массовое переподключение и повторное получение списков; хартбиты — периодические вызовы, которые просто завершаются ошибкой и повторяются в следующем цикле.
+
+- Если простой превышает льготный период хартбитов (`GPUSTACK_WORKER_HEARTBEAT_GRACE_PERIOD`, по умолчанию 150 с), воркеры помечаются офлайн и их маршруты моделей отзываются — модельные сервисы становятся недоступны, хотя процессы инференса продолжают работать.
+
+Чтобы отвязать плоскость управления от шлюза, направьте воркеры на адрес, который достигает сервера напрямую:
+
+- **Кластеры из Register Cluster:** задайте в кластере **Server URL** — прямой адрес (внутрикластерный Service, если воркеры в кластере сервера, иначе выделенный NodePort/LoadBalancer на Service сервера), затем заново получите и примените манифест регистрации. Делайте это в кластере, а не через `helm upgrade --set worker.serverURL=…`: при следующем применении манифеста bootstrap Job переустановит worker-релиз со значениями, отрендеренными сервером, и URL шлюза вернётся. Не добавляйте и второй worker-only релиз рядом с релизом из манифеста: получатся дублирующие DaemonSet воркеров (их Pod останутся в Pending из-за port anti-affinity при `hostNetwork`) и второй оператор.
+
+- **Воркеры вне Kubernetes:** запускайте их с `--server-url`, указывающим на прямой адрес.
+
+- **Воркеры, установленные Helm без манифеста регистрации:** worker-only релиз в кластере сервера. Он живёт в том же пространстве имён, что и релиз сервера, поэтому не должен рендерить Secret, которые уже принадлежат этому релизу: задайте `imagePullSecret.create: false` и укажите в `registrationTokenSecretName` Secret сервера `registration-token` (`worker.enabled` по умолчанию `false`, а `server` и `higress-core` по умолчанию включены, поэтому все три тоже нужно указать явно):
+
+```yaml
+# values.yaml for a worker-only release in the server's cluster
+server:
+  enabled: false
+higress-core:
+  enabled: false
+imagePullSecret:
+  create: false
+registrationTokenSecretName: registration-token
+worker:
+  enabled: true
+  serverURL: http://gpustack-server-server-cluster-ip.gpustack-system.svc:30080
+```
+
+Тогда шлюз несёт только клиентский инференс-трафик, и его перезапуск больше не затрагивает регистрацию, хартбиты и watch воркеров. О самих режимах прокси см. [Режимы подключения воркеров](../user-guide/cluster-management.md#worker-connection-modes).
 
 ### Получение образов из частного реестра { #pulling-images-from-a-private-registry }
 
 Чтобы загружать все образы (сервера/воркера GPUStack, higress-plugins и входящих в комплект компонентов higress-core: gateway/controller/pilot) из зеркального частного реестра, переопределите `global.hub`. Благодаря распространению глобальных значений Helm одна настройка применяется ко всем образам:
 
 ```bash
-helm install gpustack oci://registry-1.docker.io/gpustack/gpustack-chart \
+helm install gpustack-server oci://registry-1.docker.io/gpustack/gpustack-chart \
   --namespace gpustack-system --create-namespace \
   --set global.hub=myregistry.example.com
 ```
@@ -222,7 +315,7 @@ helm install gpustack oci://registry-1.docker.io/gpustack/gpustack-chart \
 Чтобы предоставить учетные данные извлечения, чарт может создать секрет `docker-registry` с именем `gpustack-image-pull-secret` и подключить его ко всем модулям:
 
 ```bash
-helm install gpustack oci://registry-1.docker.io/gpustack/gpustack-chart \
+helm install gpustack-server oci://registry-1.docker.io/gpustack/gpustack-chart \
   --namespace gpustack-system --create-namespace \
   --set imagePullSecret.credentials.registry=registry.example.com \
   --set imagePullSecret.credentials.username=myuser \
@@ -267,6 +360,11 @@ global:
 | `server.nodeSelector`                  | `{}`                     | Серверный модуль nodeSelector; заменяет `global.nodeSelector`, если не пусто. |
 | `gateway.ingressClassname`             | `higress`                | Higress Имя IngressClass; при обнаружении включает режим шлюза внутри кластера. |
 | `higress-core.enabled`                 | `true`                   | Разверните входящий в комплект шлюз Higress; отключить, если он уже установлен. |
+| `higress-core.gateway.replicas`        | `2`                      | Число реплик шлюза Higress; держите >= 2 для доступности. |
+| `higress-core.gateway.resources`       | limits `4` CPU / `4096Mi` | Ресурсы шлюза; limits повышены относительно значений субчарта. См. [Настройка ресурсов шлюза Higress](#sizing-the-higress-gateway). |
+| `higress-core.gateway.autoscaling.enabled` | `false`              | HPA шлюза по CPU; не предотвращает OOM — задавайте лимиты памяти с запасом в любом случае. |
+| `higress-core.gateway.autoscaling.minReplicas` | `1`                      | Минимум реплик при включённом HPA. HPA переопределяет `replicas`; ставьте не меньше 2. |
+| `worker.serverURL`                     | `""`                     | Адрес сервера для регистрации воркеров; пусто — используется внутрикластерный Service сервера. Не маршрутизируйте через шлюз. |
 | `worker.enabled`                       | `false`                  | Создавать манифесты DaemonSet для воркеров. |
 | `worker.gpuVendors`                    | `[nvidia]`               | поставщики графических процессоров; один набор DaemonSet от каждого поставщика плюс набор демонов ЦП. |
 | `worker.cpuEnabled`                    | `true`                   | Создавать манифест DaemonSet для CPU-воркеров; `false` требуется поставщик графического процессора. |
@@ -314,10 +412,11 @@ global:
     kubectl delete resourceflavors.kueue.x-k8s.io --all
     ```
 
-4. Удалите релиз. Не передавайте `--wait`: хук очистки Node Feature Discovery после удаления блокирует ожидание завершения дольше, чем задано в `--timeout`. Если принудительно завершить Helm, созданные для очистки ресурсы RBAC останутся без владельца (на шаге 5 они удаляются вручную — выполните шаг 5 и в случае, когда `--wait` не использовался):
+4. Удалите **все** выпуски GPUStack в пространстве имен. В конфигурации, которую рекомендует эта страница — сервер установлен как `gpustack-server` со значением по умолчанию `worker.enabled=false`, а тот же кластер зарегистрирован через **Register Cluster**, что устанавливает рабочий выпуск с именем `gpustack` в `gpustack-system` — оператор, Kueue и Node Feature Discovery принадлежат рабочему выпуску, а не выпуску сервера, поэтому удаление только выпуска сервера оставляет рабочий выпуск и его контроллеры запущенными. Проверьте `helm list -n gpustack-system` и удалите каждый показанный выпуск GPUStack. Если вы зарегистрировали кластер в другом пространстве имен (например, при включенном `worker.enabled=true` в выпуске сервера — см. примечание выше), повторите удаление и в том пространстве имен: его рабочий выпуск несет собственные оператор, Kueue и Node Feature Discovery. Не передавайте `--wait`: хук очистки Node Feature Discovery после удаления блокирует ожидание завершения дольше, чем задано в `--timeout`. Если принудительно завершить Helm, созданные для очистки ресурсы RBAC останутся без владельца (на шаге 5 они удаляются вручную — выполните шаг 5 и в случае, когда `--wait` не использовался):
 
     ```bash
-    helm uninstall gpustack -n gpustack-system
+    helm list -n gpustack-system -q | grep -E '^gpustack(-server)?$' \
+      | xargs -r -n 1 helm uninstall -n gpustack-system
     ```
 
 5. Удалите то, что не удаляет `helm uninstall`. Helm никогда не удаляет CRD, а оператор регистрирует admission webhooks и APIServices, не принадлежащие ни одному релизу. После исчезновения Service оператора оба механизма блокируют запросы при ошибке обращения к нему (fail closed), а webhooks не позволяют снять финализаторы приведённой ниже командой, пока сами не будут удалены:
@@ -343,7 +442,7 @@ global:
 
     ```bash
     kubectl get crd -o json | jq -r '.items[]
-      | select(((.metadata.annotations // {})["meta.helm.sh/release-name"] // "") == "gpustack")
+      | select(((.metadata.annotations // {})["meta.helm.sh/release-name"] // "") | test("^gpustack(-server)?$"))
       | .metadata.name'
     ```
 
@@ -359,9 +458,10 @@ global:
 
     Собственные CRD провайдера кластера никогда не являются объектами GPUStack для удаления — например, `*.k3s.cattle.io` и `helm.cattle.io` в кластере k3s принадлежат кластеру.
 
-7. *(Необязательно)* Удалите пространство имен, которое включает в себя объекты Higress, загрузочную карту ConfigMap, ServiceAccount и регистрационный токен Secret. Знайте, что с этим связано: пространство имен содержит PVC сервера (`gpustack-data-dir-gpustack-server-0`, `<volumeClaimTemplate>-<statefulset>-<ordinal>`), в котором хранятся постоянные данные сервера — встроенная база данных PostgreSQL с ее пользователями, моделями и кластерами. В политике возврата `Delete` (по умолчанию `local-path`) базовый том также удаляется. Сохраните пространство имен, если вам нужны данные для переустановки; в противном случае удалите пространство имен (и сначала PVC, если политика восстановления еще не удалила его):
+7. *(Необязательно)* Удалите пространство имен, которое включает в себя объекты Higress, загрузочную карту ConfigMap, ServiceAccount и регистрационный токен Secret. Знайте, что с этим связано: пространство имен содержит PVC сервера (с именем `gpustack-data-dir-<release-name>-server-0`, например `gpustack-data-dir-gpustack-server-server-0` для выпуска по умолчанию `gpustack-server`), в котором хранятся постоянные данные сервера — встроенная база данных PostgreSQL с ее пользователями, моделями и кластерами. В политике возврата `Delete` (по умолчанию `local-path`) базовый том также удаляется. Сохраните пространство имен, если вам нужны данные для переустановки; в противном случае удалите пространство имен (и сначала PVC, если политика восстановления еще не удалила его):
 
     ```bash
-    kubectl delete pvc gpustack-data-dir-gpustack-server-0 -n gpustack-system
+    kubectl get pvc -n gpustack-system -o name | grep -E '^persistentvolumeclaim/gpustack-data-dir-.*-server-0$' \
+      | xargs -r -n 1 kubectl delete -n gpustack-system
     kubectl delete namespace gpustack-system
     ```

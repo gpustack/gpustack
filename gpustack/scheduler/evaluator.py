@@ -77,6 +77,7 @@ from gpustack.utils.gpu import (
     compare_compute_capability,
 )
 from gpustack.utils.command import flatten_to_argv
+from gpustack.utils.envs import should_skip_model_evaluation
 from gpustack.utils.hybrid_attention import (
     HYBRID_MODEL_DOC_URL,
     is_hybrid_attention,
@@ -1216,7 +1217,7 @@ async def evaluate_model_metadata(
 
         await _evaluate_model_architecture(model, workers)
     except Exception as e:
-        if model.env and model.env.get("GPUSTACK_SKIP_MODEL_EVALUATION"):
+        if should_skip_model_evaluation(model.env):
             logger.warning(f"Ignore model evaluation error for model {model.name}: {e}")
             return True, []
 
@@ -1263,6 +1264,11 @@ async def set_default_spec(
 
     modified = False
     if model_spec_in_catalog:
+        if model_spec_in_catalog.meta:
+            merged_meta = {**model_spec_in_catalog.meta, **(model.meta or {})}
+            if merged_meta != model.meta:
+                model.meta = merged_meta
+                modified = True
         if (
             model_spec_in_catalog.backend_parameters
             and model.backend_parameters is None

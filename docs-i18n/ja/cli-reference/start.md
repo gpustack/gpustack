@@ -46,7 +46,8 @@ gpustack start [OPTIONS]
 | `--insecure-tls`                            | `False`                                | GPUStack自身のHTTPS接続（ワーカーからサーバー、サーバーから外部認証IdP）のTLS検証を省略します。他の方法でサーバー証明書を検証できない、信頼済みネットワーク向けです。 |
 | `--bin-dir` 値                           | （空）                                | 追加バイナリー（バージョン別のバックエンド実行ファイルなど）を保存するディレクトリー。 |
 | `--pipx-path` 値                         | （空）                                | バージョン別のバックエンドをインストールするためのpipx実行ファイルのパス。 |
-| `--system-default-container-registry` 値 | `docker.io`                            | GPUStackがシステム用および推論用イメージを取得するデフォルトのコンテナーレジストリー。<br/>GPUStackの業務用イメージはすべて`gpustack`名前空間に配置してください。多階層の名前空間が必要な場合も、`awesome.com/amazing-group/amazing-subgroup/gpustack`のように最終階層を`gpustack`にします。このフラグ（またはサーバー/ワーカーの設定キー`system_default_container_registry`、環境変数`GPUSTACK_SYSTEM_DEFAULT_CONTAINER_REGISTRY`）には、`awesome.com/amazing-group/amazing-subgroup`のように親のパスを指定してください。<br/>イメージを`gpustack`名前空間に配置できない場合（例：`gpustack-ai`）、`--image-repo`と`--benchmark-image-repo`を適宜変更してください。 |
+| `--system-default-container-registry` 値 | `docker.io`                            | GPUStackがシステム用および推論用イメージを取得するデフォルトのコンテナーレジストリー。<br/>GPUStackの業務用イメージはすべて`gpustack`名前空間に配置してください。多階層の名前空間が必要な場合も、`awesome.com/amazing-group/amazing-subgroup/gpustack`のように最終階層を`gpustack`にします。このフラグ（またはサーバー/ワーカーの設定キー`system_default_container_registry`、環境変数`GPUSTACK_SYSTEM_DEFAULT_CONTAINER_REGISTRY`）には、`awesome.com/amazing-group/amazing-subgroup`のように親のパスを指定してください。<br/>デフォルトのGPUStackワーカー、ランナー、ランタイムイメージを別の名前空間に移すには、サーバー/ワーカーの設定キー`container_namespace`を設定してください。`--image-repo`と`--benchmark-image-repo`は、リポジトリー個別の上書きに使用します。 |
+| `--container-namespace` 値               | （空）                                | GPUStack のワーカー、ランナー、ランタイム、ベンチマーク、キャッシュサービスイメージのデフォルト名前空間。`container_namespace` 設定キーまたは `GPUSTACK_CONTAINER_NAMESPACE` 環境変数でも設定できます。 |
 | `--image-repo` 値                        | `gpustack/gpustack`                    | GPUStackコンテナーのデフォルトのイメージリポジトリーを上書きします。値にタグを含めないでください。GPUStackがバージョンタグを自動で付加します。<br/>イメージ`gpustack/gpustack:<tag>`が`gpustack`名前空間の外（例：`awesome.com/amazing-group/amazing-subgroup/gpustack-ai/gpustack:<tag>`）にある場合、まず`--system-default-container-registry=awesome.com/amazing-group/amazing-subgroup`で親の名前空間を含むレジストリーを指定し、次にこのフラグ（またはサーバー/ワーカーの設定キー`image_repo`、環境変数`GPUSTACK_IMAGE_REPO`）を`gpustack-ai/gpustack`に設定してください。 |
 | `--gateway-mode` 値                      | `auto`                                 | ゲートウェイの動作モード。選択肢はembedded、in-cluster、external、disabled、auto（デフォルト）です。 |
 | `--gateway-kubeconfig` 値                | （空）                                | ゲートウェイ用kubeconfigファイルのパス。gateway-modeがexternalの場合のみ有効です。 |
@@ -54,12 +55,16 @@ gpustack start [OPTIONS]
 | `--trusted-proxy-cidrs` 値               | (empty)                                | ゲートウェイ前方にデプロイされたプロキシの CIDR ネットワーク(複数回指定可)。クライアント IP の解決では、これらのプロキシを通じて `X-Forwarded-For` を右からたどります。未設定の場合はゲートウェイ自身が観測したアドレスのみが使用され、クライアントが送る転送ヘッダーで送信元アドレスを偽装することはできません。前方のプロキシが自身で `X-Forwarded-For` を追加する場合にのみ設定してください。 |
 | `--service-discovery-name` 値            | （空）                                | DNS上のサービスディスカバリーサービス名。サービスディスカバリーを使用してKubernetesにデプロイする場合のみ有効です。 |
 | `--namespace` 値                         | （空）                                | GPUStackがゲートウェイのルーティングルールとモデルインスタンスをデプロイするKubernetes名前空間。 |
+| `--disable-tracing` | `False` | GPUStack が管理するトレースのエクスポートと組み込み Tempo を無効にします。 |
+| `--trace-otlp-endpoint` value | (空) | トレースを外部レシーバーにエクスポートするための OTLP/gRPC の `host:port`。設定すると組み込み Tempo に代わって使用されます。 |
+| `--log-otlp-endpoint` value | (空) | 構造化ログの収集とエクスポートを有効にする完全な OTLP/HTTP ログ URL。例は `http://<collector-host>:4318/v1/logs` です。 |
 
 ### サーバーオプション { #server-options }
 
 | <div style="width:180px">フラグ</div>              | <div style="width:100px">デフォルト</div>           | 説明 |
 |--------------------------------------------------|--------------------------------------------------|-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | `--port` 値                                   | `80`                                             | サーバーがバインドするポート。 |
+| `-t` 値, `--token` 値                          | （空）                                              | サーバーのみの新規インストールでは、トークンを指定すると組み込みの `Default Cluster` が作成されます。`--enable-worker` 使用時にトークンを省略すると、サーバーが生成し、組み込みワーカーも同じトークンを使います。既存のトークンは保持され、有効な値が `<data-dir>/token` に書き込まれます。 |
 | `--tls-port` 値                               | `443`                                            | TLSサーバーがバインドするポート。 |
 | `--api-port` 値                               | `30080`                                          | GPUStack APIサーバーがバインドするポート。 |
 | `--proxy-port` 値                             | `30079`                                          | GPUStackプロキシサーバーがバインドするポート。 |
@@ -118,24 +123,34 @@ gpustack start [OPTIONS]
 | `--saml-sp-attribute-prefix` 値               | （空）                                          | SAML Service Providerの属性プレフィックス。--external-auth-\*で指定した属性を取得する際に使用します。 |
 | `--gateway-concurrency` 値                    | `16`                                             | 組み込みゲートウェイの同時接続数。 |
 | `--disable-builtin-observability`                | `False`                                          | 組み込みGrafanaおよびPrometheusサービスを無効にします。 |
+| `--trace-query-url` value | (空) | デプロイの詳細画面から Tempo に問い合わせるための HTTP(S) ベース URL。 |
 | `--builtin-prometheus-port` 値                | `19090`                                          | 組み込みPrometheusサービスのポート。 |
 | `--builtin-grafana-port` 値                   | `13000`                                          | 組み込みGrafanaサービスのポート。 |
 | `--prometheus-url` 値                         | （空）                                          | クエリー先となる外部PrometheusのベースURL。未設定の場合、有効になっていれば組み込みPrometheusを使用します。可観測性を独自のスタックに委譲する構成でも、メトリクスに依存する機能（モデルとPDのダッシュボード、帯域幅のセルフチェック）を動作させるために設定します。 |
 | `--grafana-url` 値                            | （空）                                          | ダッシュボードのリダイレクトとプロキシーに使用するGrafanaのベースURL。コンテナー内専用のホスト名ではなく、ブラウザーから到達できる必要があります。設定すると組み込みGrafanaとPrometheusは無効になります。外部Grafanaを使用する場合のみ必要です。 |
 | `--grafana-worker-dashboard-uid` 値           | （空）                                          | ワーカーダッシュボードへのリダイレクトに使用するGrafanaダッシュボードUID。 |
 | `--grafana-model-dashboard-uid` 値            | （空）                                          | モデルダッシュボードへのリダイレクトに使用するGrafanaダッシュボードUID。 |
+| `--benchmark-archive-max-total-bytes` 値 | `0`                                              | サーバーが共有ポリシーを初期化する際に設定するベンチマークアーカイブの総容量上限（バイト）。0 は無制限です。適用中の上限はベンチマークページのアーカイブストレージから変更できます。 |
+| `--benchmark-archive-retention-days` 値           | （空）                                              | 保存日数。未設定の場合はベンチマークの保存期間に従います。 |
+| `--benchmark-archive-sample-step-seconds` 値      | `5`                                              | 監視グラフの要求サンプリング間隔（秒）。 |
+| `--benchmark-archive-source-interval-seconds` 値  | （空）                                              | 外部 Prometheus の対象データソースの実効更新間隔（秒）。 |
+| `--benchmark-archive-flush-interval-seconds` 値   | `60`                                             | チェックポイント保存間隔（秒）。終了時には最終保存を別途予約します。 |
+| `--benchmark-archive-settle-seconds` 値           | `30`                                             | ベンチマーク終了後にメトリクスの確定を待つ秒数。 |
+| `--benchmark-archive-max-concurrency` 値          | `2`                                              | Server ごとの同時アーカイブ処理数。 |
+| `--benchmark-archive-max-run-bytes` 値            | `268435456`                                      | 圧縮データと展開済みデータそれぞれのサイズ上限（バイト）。 |
 
 ### ワーカーオプション { #worker-options }
 
 | <div style="width:180px">フラグ</div>      | <div style="width:100px">デフォルト</div> | 説明 |
 |------------------------------------------|----------------------------------------|----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| `-t` 値, `--token` 値              | 自動生成。                        | ワーカー登録に使用する共有シークレット。 |
+| `-t` 値, `--token` 値              | （空）                                | ワーカーでは、同じオプションで参加先クラスターの登録トークンを指定します。`Add Worker` → `Run command` から取得できます。組み込みの `Default Cluster` ではサーバーの `<data-dir>/token` からも取得できます。再起動時の再登録にもこのトークンを使用します。 |
 | `-s` 値, `--server-url` 値         | （空）                                | 接続先のサーバー。 |
 | `--worker-name` 値                    | （空）                                | ワーカーノード名。デフォルトではホスト名を使用します。 |
 | `--worker-ip` 値                      | （空）                                | ワーカーノードのIPアドレス。デフォルトでは自動検出します。 |
 | `--disable-worker-metrics`               | `False`                                | メトリクスを無効にします。 |
 | `--worker-metrics-port` 値            | `10151`                                | メトリクスを公開するポート。 |
 | `--worker-port` 値                    | `10150`                                | ワーカーがバインドするポート。すべてのワーカーで同じ値を使用してください。 |
+| `--worker-trace-proxy-port` 値 | （自動） | Worker の OTLP トレースプロキシがループバックで待ち受けるポート。既定では自動割り当てされたポートを保存し、再起動時に再利用します。 (`GPUSTACK_WORKER_TRACE_PROXY_PORT`) |
 | `--service-port-range` 値             | `40000-40063`                          | 推論サービスのポート範囲。'N1-N2'形式の文字列で指定します。範囲の両端を含みます。 |
 | `--ray-port-range` 値                 | `41000-41999`                          | Rayサービス（vLLMの分散デプロイで使用）のポート範囲。'N1-N2'形式の文字列で指定します。範囲の両端を含みます。 |
 | `--log-dir` 値                        | （空）                                | ログを保存するディレクトリー。 |
@@ -143,7 +158,7 @@ gpustack start [OPTIONS]
 | `--enable-hf-transfer`                   | `False`                                | ［非推奨］huggingface_hub v1.0でhf_transferのサポートが削除されたため、このフラグは効果を持ちません。現在のデフォルトのダウンローダーはhf_xetです。 |
 | `--enable-hf-xet`                        | `False`                                | ［非推奨］Hugging Face Xetを使用したモデルファイルのダウンロードを有効にします。 |
 | `--worker-ifname` 値                  | （空）                                | ワーカーノードのネットワークインターフェース名。デフォルトでは自動検出します。 |
-| `--kv-transfer-ifname` 値                      | （空）                                | 分離型（prefill/decode）デプロイでKVキャッシュ転送に使用するネットワークインターフェース。ホストにルーティング可能なインターフェースが1つだけある場合は自動検出します。複数ある場合は指定が必要です。誤ったインターフェースを選ぶと、エンジンが相手から到達できないアドレスを通知するためです。 |
+| `--kv-transfer-ifname` 値                      | （空）                                | 組み込みの vLLM NIXL と SGLang NIXL のデプロイで KV 転送に使用するインターフェースです。設定例には、Linux インターフェース `ens5f0`、RDMA HCA ポート `mlx5_2:1`、カンマ区切りのデバイス一覧 `ens5f0,ens6f0` があります。[KV 転送のインターフェース](../user-guide/pd-disaggregation.md#the-kv-transfer-interface)を参照してください。 |
 | `--proxy-mode` 値                     | （空）                                | モデルインスタンスへのアクセスに使用するプロキシーモード：`direct`、`worker`、`tunnel`（ワーカーがサーバーへ接続する方式。ファイアウォール/NAT配下のワーカー向け）。組み込みワーカーのデフォルトは`direct`、スタンドアロンワーカーは`worker`です。 |
 | `--benchmark-image-repo` 値           | `gpustack/benchmark-runner`            | GPUStackベンチマークコンテナーのデフォルトのイメージリポジトリーを上書きします。`--image-repo`と異なり、この値はそのまま使用されるためタグを含めてください。<br/>イメージ`gpustack/benchmark-runner:<tag>`が`gpustack`名前空間の外（例：`awesome.com/amazing-group/amazing-subgroup/gpustack-ai/benchmark-runner:<tag>`）にある場合、まず`--system-default-container-registry=awesome.com/amazing-group/amazing-subgroup`で親の名前空間を含むレジストリーを指定し、次にこのフラグ（またはワーカーの設定キー`benchmark_image_repo`、環境変数`GPUSTACK_BENCHMARK_IMAGE_REPO`）を`gpustack-ai/benchmark-runner:<tag>`に設定してください。 |
 | `--benchmark-dir` 値                  | `<data-dir>/benchmarks`                | ベンチマーク結果を保存するディレクトリー。 |
@@ -170,6 +185,7 @@ data_dir: /path/to/data_dir
 cache_dir: /path/to/cache_dir
 benchmark_dir: /path/to/benchmark_dir
 benchmark_image_repo: gpustack/benchmark-runner
+container_namespace: gpustack
 token: your_token
 huggingface_token: your_huggingface_token
 insecure_tls: false

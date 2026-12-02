@@ -15,6 +15,7 @@ from gpustack.schemas.models import (
     ModelInstance,
     Model,
     CategoryEnum,
+    is_image_or_video_model,
     SourceEnum,
     is_llm_model,
     get_backend,
@@ -142,9 +143,16 @@ def group_workers_by_gpu_type(workers: List[Worker]) -> Dict[str, List[Worker]]:
             gpus.setdefault(gpu.type, []).append(gpu)
 
         # Add worker to each GPU type group
-        for gpu_type in gpus.keys():
-            w = worker.model_copy()
-            w.status.gpu_devices = gpus[gpu_type]
+        for gpu_type, gpus_of_type in gpus.items():
+            # Each group gets its own status: a shallow worker copy shares it,
+            # so every group of a mixed worker would end up with the last type.
+            w = worker.model_copy(
+                update={
+                    "status": worker.status.model_copy(
+                        update={"gpu_devices": gpus_of_type}
+                    )
+                }
+            )
             gpu_type_to_workers.setdefault(gpu_type, []).append(w)
 
     return gpu_type_to_workers
@@ -363,7 +371,7 @@ async def estimate_model_vram(
     This is the minimum requirement to help us decide how many GPUs are needed for the model.
     If users explicitly set parameters like tp & pp, this estimation is not needed.
 
-    Formula for Diffusion (Image) models:
+    Formula for diffusion image and video generation models:
 
         VRAM = WEIGHT_SIZE
 
@@ -389,7 +397,7 @@ async def estimate_model_vram(
     timeout_in_seconds = 15
 
     try:
-        if model.categories and CategoryEnum.IMAGE in model.categories:
+        if is_image_or_video_model(model):
             weight_size = await asyncio.wait_for(
                 estimate_diffusion_model_vram(model, token, workers, session),
                 timeout=timeout_in_seconds,

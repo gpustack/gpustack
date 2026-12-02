@@ -18,7 +18,7 @@ Please note the following limitations when deploying GPUStack on Kubernetes:
 
 - GPUStack Server is deployed as a StatefulSet and currently does not support more than one replica.
 - By default, the built-in `Postgres` database is used at startup. It is recommended to specify an external database using the `server.externalDatabaseURL` parameter.
-- By default, the StatefulSet uses `volumeClaimTemplates` (10Gi PVC), which requires a default `StorageClass` to be configured in your cluster (in k3s, the default is `local-path`). Alternatively, set `server.dataVolume.hostPath` to use a host path volume instead of a PVC.
+- By default, the Server StatefulSet requests a `100Gi` PVC per replica using the cluster's default `StorageClass` (`local-path` in k3s). Set `server.dataVolume.size` to request a different capacity, or set `server.dataVolume.hostPath` to use a host path volume.
 - Higress plugins are served by a dedicated Deployment installed alongside GPUStack. It runs on the gpustack server image by default, so its plugin modules stay version-locked to the server. When the Higress gateway restarts, it will attempt to download the plugins from this service. If the service is unavailable, the gateway's startup will be blocked until the plugins are accessible.
 - The bundled `higress-core` sub-chart deploys Higress as the cluster's ingress controller. If another ingress controller is already running in the cluster, set `higress-core.enabled=false` and configure `gateway.ingressClassname` to use the existing Higress instance instead.
 
@@ -43,20 +43,23 @@ kubectl version
 The GPUStack Helm chart is published as an OCI artifact to Docker Hub at `oci://registry-1.docker.io/gpustack/gpustack-chart`. Install GPUStack directly from the registry:
 
 ```bash
-helm install -n gpustack-system gpustack oci://registry-1.docker.io/gpustack/gpustack-chart --create-namespace
+helm install -n gpustack-system gpustack-server oci://registry-1.docker.io/gpustack/gpustack-chart --create-namespace
 ```
 
 To install a specific chart version, append `--version <chart-version>`:
 
 ```bash
-helm install -n gpustack-system gpustack oci://registry-1.docker.io/gpustack/gpustack-chart --create-namespace \
+helm install -n gpustack-system gpustack-server oci://registry-1.docker.io/gpustack/gpustack-chart --create-namespace \
   --version <chart-version>
 ```
+
+For a source checkout, run `helm dependency update charts/gpustack-chart`
+before rendering or packaging the chart.
 
 By default, the `higress-core` sub-chart is enabled and deployed alongside GPUStack. If you already have Higress installed in your cluster, disable the bundled Higress and point GPUStack to your existing instance:
 
 ```bash
-helm install -n gpustack-system gpustack oci://registry-1.docker.io/gpustack/gpustack-chart --create-namespace \
+helm install -n gpustack-system gpustack-server oci://registry-1.docker.io/gpustack/gpustack-chart --create-namespace \
   --set higress-core.enabled=false \
   --set gateway.ingressClassname=<your-higress-ingressclass>
 ```
@@ -82,6 +85,43 @@ kubectl get ingressclass higress
 ```
 
 If you need to customize Higress parameters, refer to the [Higress documentation](https://higress.cn/en/docs/latest/ops/deploy-by-helm).
+
+### Observability
+
+Setting `logging.endpoint` enables the release's Alloy Deployment using
+`grafana/alloy:v1.22.0`. The chart mounts the Alloy ConfigMap at
+`/etc/gpustack/logging`. Alloy stores Kubernetes log read positions in an
+`emptyDir`. Replacing its Pod can replay logs that Kubernetes still retains.
+
+With tracing enabled and `tracing.endpoint` empty, the Server release runs a
+separate `grafana/tempo:2.10.10` Deployment. It reads the mounted ConfigMap at
+`/etc/tempo/config.yaml` and stores the WAL and blocks under `/var/tempo`.
+By default, Tempo uses an `emptyDir` and replacing its Pod discards traces stored
+there. Set `tracing.tempo.existingClaim` to an existing PVC in the
+release namespace to retain traces across Pod replacements. The volume must be
+writable by UID or group `10001`. The default Tempo volume works without a
+StorageClass. Upgrading from a release that ran Tempo in a Server Pod leaves
+the old `<data_dir>/tempo` files on the Server volume and starts Tempo on its
+own volume.
+
+Tempo removes aged blocks during periodic cleanup. Total disk use depends on
+ingest volume, WAL, compaction, and blocks pending deletion.
+
+All Server Pods query Tempo via
+`https://<release>-tempo.<namespace>.svc.<cluster-domain>:3200` with mTLS, including
+when there is one Server. The Server and bundled Higress write to Tempo with
+mTLS. Workers and engines use an instance-authenticated local proxy and the
+Server's authenticated ingest API; they do not receive Tempo client certificates.
+Worker-only releases can use this API without an explicit receiver address.
+A live Helm upgrade reuses the generated TLS Secret. Offline
+rendering generates fresh certificates. For GitOps, create a Secret with
+`ca.crt`, `server.crt`, `server.key`, `client.crt`, `client.key`, `tls.crt`, and
+`tls.key`, then set
+`tracing.tempo.queryTLSSecretName`. `tls.crt` and `tls.key` must contain the same
+client certificate and key as `client.crt` and `client.key`; Higress loads these
+aliases through SDS. The server certificate must cover the full
+Tempo Service DNS name. To renew certificates, sign them with the same CA,
+create a new Secret, and update the Helm value to roll the Tempo and Server Pods.
 
 ### GPUStack Helm Chart Parameters
 
@@ -109,7 +149,15 @@ If you need to customize Higress parameters, refer to the [Higress documentation
 | server.ingress.tls.key                   | null                              | Ingress TLS private key content                                           |
 | server.externalDatabaseURL               | null                              | External database connection string                                       |
 | server.dataVolume.hostPath               | null                              | Host path for data volume; if set, uses hostPath instead of PVC           |
-| server.dataVolume.size                   | 10Gi                              | Server data volume size (PVC)                                             |
+| server.dataVolume.size                   | `100Gi`                           | PVC storage request per Server replica. An explicit empty value falls back to `10Gi`. |
+| logging.endpoint                         | `""`                              | Full OTLP/HTTP logs ingest URL. A value enables the release's Alloy Deployment. |
+| tracing.enabled                          | true                              | Enable GPUStack-managed tracing. |
+| tracing.endpoint                         | `""`                              | External OTLP/gRPC `host:port`. A value overrides built-in Tempo. With a built-in Server receiver, Worker-only releases use the authenticated Server API. |
+| tracing.queryURL                         | `""`                              | Tempo HTTP(S) base URL for trace queries. The built-in Service URL is used by default when the release deploys Tempo. |
+| tracing.advertiseEndpoint                | `""`                              | Override the external OTLP/gRPC address in Worker registration commands. Built-in Tempo always uses the Server API. |
+| tracing.tempo.retention                  | `168h`                            | Built-in Tempo block retention. Use a positive Go duration such as `72h`. Invalid or empty values use `168h`. |
+| tracing.tempo.existingClaim               | `""`                              | Existing PVC for built-in Tempo. An empty value selects `emptyDir`. |
+| tracing.tempo.queryTLSSecretName          | `""`                              | Existing mTLS Secret for built-in Tempo queries and ingestion, including the client `tls.crt` / `tls.key` aliases used by Higress. |
 | server.apiPort                           | 30080                             | API service port                                                          |
 | server.metricsPort                       | 10161                             | Metrics port                                                              |
 | server.environmentConfig                 | {}                                | Extra environment variables for GPUStack server                           |
@@ -186,13 +234,17 @@ worker:
 To pull all images (gpustack server/worker and higress-plugins, the bundled higress-core gateway/controller/pilot, and the gpustack-operator with the Kueue / NFD / CSI charts under it) from a mirrored private registry, override `global.hub`:
 
 ```bash
-helm install -n gpustack-system gpustack oci://registry-1.docker.io/gpustack/gpustack-chart --create-namespace \
+helm install -n gpustack-system gpustack-server oci://registry-1.docker.io/gpustack/gpustack-chart --create-namespace \
   --set global.hub=myregistry.example.com
 ```
 
 One value covers every image. `higress-core` reads `global.hub` natively (the Istio convention it inherits), and the `gpustack-operator` chart — along with the Kueue / NFD / CSI charts vendored under it — accepts it as an alias for the `global.imageRegistry` its own tree uses.
 
 The `image.repository` values include the namespace (e.g. `gpustack/gpustack`), so `global.hub` only needs the registry host. Mirrors that flatten namespaces are not covered by it: those need the per-image `repository` values overridden individually.
+
+Tempo and Alloy also use `global.hub`, which defaults to `docker.io`. For a
+private registry, mirror `grafana/tempo:2.10.10` and `grafana/alloy:v1.22.0` under
+their existing `grafana` namespace.
 
 > `global.hub` reaches the `gpustack-operator` sub-chart tree through an alias that chart added in **0.8.7**. When this chart is pinned to an older operator — check the dependency version in `Chart.yaml` — a mirrored install with `worker.enabled=true` needs one more value, or the operator, Kueue, NFD and the CSI drivers keep pulling from Docker Hub:
 >
@@ -212,14 +264,14 @@ GPUStack supports two ways to configure image pull credentials, which may be com
 1. Reference one or more existing Secrets in the release namespace:
 
    ```bash
-   helm install -n gpustack-system gpustack oci://registry-1.docker.io/gpustack/gpustack-chart --create-namespace \
+   helm install -n gpustack-system gpustack-server oci://registry-1.docker.io/gpustack/gpustack-chart --create-namespace \
      --set global.imagePullSecrets[0].name=my-existing-secret
    ```
 
 2. Provide registry credentials; the chart creates a `docker-registry` Secret named `gpustack-image-pull-secret` and references it automatically:
 
    ```bash
-   helm install -n gpustack-system gpustack oci://registry-1.docker.io/gpustack/gpustack-chart --create-namespace \
+   helm install -n gpustack-system gpustack-server oci://registry-1.docker.io/gpustack/gpustack-chart --create-namespace \
      --set imagePullSecret.credentials.registry=registry.example.com \
      --set imagePullSecret.credentials.username=myuser \
      --set imagePullSecret.credentials.password=mypassword
@@ -248,11 +300,11 @@ higress-core:
 After installing all required charts, retrieve the initial admin password for the GPUStack server with:
 
 ```bash
-kubectl exec -it -n gpustack-system gpustack-server-0 -- cat /var/lib/gpustack/initial_admin_password
+kubectl exec -it -n gpustack-system gpustack-server-server-0 -- cat /var/lib/gpustack/initial_admin_password
 ```
 
 If you did not specify `server.ingress.hostname`, you can obtain the GPUStack Server UI address with:
 
 ```bash
-kubectl get ingress -n gpustack-system gpustack -o jsonpath="{.status.loadBalancer.ingress[0].ip}"
+kubectl get ingress -n gpustack-system gpustack-server -o jsonpath="{.status.loadBalancer.ingress[0].ip}"
 ```

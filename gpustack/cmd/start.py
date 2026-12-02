@@ -12,7 +12,7 @@ import yaml
 from gpustack.config.config import set_global_config
 from gpustack import envs
 from gpustack.extension import Plugin, iter_plugin_classes, resolve_version_info
-from gpustack.logging import setup_logging
+from gpustack.logging import setup_application_logging
 from gpustack.utils.envs import get_gpustack_env, get_gpustack_env_bool
 from gpustack.worker.worker import Worker
 from gpustack.config import Config
@@ -128,8 +128,14 @@ def start_cmd_options(parser_server: argparse.ArgumentParser):
     common_group.add_argument(
         "--system-default-container-registry",
         type=str,
-        help="Default container registry for GPUStack to pull system and inference images. The default is 'docker.io'. Keep all GPUStack business images under the 'gpustack' namespace; if a multi-level namespace is required, keep 'gpustack' as the last level (e.g. 'awesome.com/amazing-group/amazing-subgroup/gpustack') and set this to the parent path (e.g. 'awesome.com/amazing-group/amazing-subgroup'). If the images cannot stay under the 'gpustack' namespace (e.g. 'gpustack-ai'), adjust --image-repo and --benchmark-image-repo accordingly.",
+        help="Default container registry for GPUStack to pull system and inference images. The default is 'docker.io'. Keep all GPUStack business images under the 'gpustack' namespace; if a multi-level namespace is required, keep 'gpustack' as the last level (e.g. 'awesome.com/amazing-group/amazing-subgroup/gpustack') and set this to the parent path (e.g. 'awesome.com/amazing-group/amazing-subgroup'). If the images cannot stay under the 'gpustack' namespace, set the container_namespace config key to change it for GPUStack worker, runner and runtime images; use --image-repo and --benchmark-image-repo for repository-specific overrides.",
         default=get_gpustack_env("SYSTEM_DEFAULT_CONTAINER_REGISTRY"),
+    )
+    common_group.add_argument(
+        "--container-namespace",
+        type=str,
+        help="Default namespace for GPUStack worker, runner, runtime, benchmark and cache service images.",
+        default=get_gpustack_env("CONTAINER_NAMESPACE"),
     )
     common_group.add_argument(
         "--image-name-override",
@@ -183,6 +189,15 @@ def start_cmd_options(parser_server: argparse.ArgumentParser):
         type=str,
         help="Kubernetes namespace for GPUStack to deploy gateway routing rules and model instances.",
         default=os.getenv("POD_NAMESPACE"),
+    )
+
+    common_group.add_argument(
+        "-t",
+        "--token",
+        type=str,
+        help="Initial registration token for the server's built-in Default Cluster, "
+        "or the target cluster's registration token when starting a worker.",
+        default=get_gpustack_env("TOKEN"),
     )
 
     server_group = parser_server.add_argument_group("Server settings")
@@ -340,6 +355,29 @@ def start_cmd_options(parser_server: argparse.ArgumentParser):
     )
 
     # Observability settings
+    common_group.add_argument(
+        "--disable-tracing",
+        action=OptionalBoolAction,
+        help="Disable GPUStack-managed trace export and embedded Tempo.",
+        default=get_gpustack_env_bool("DISABLE_TRACING"),
+    )
+    common_group.add_argument(
+        "--trace-otlp-endpoint",
+        type=str,
+        help="OTLP/gRPC host:port for exporting traces to an external receiver. Overrides embedded Tempo when set.",
+        default=get_gpustack_env("TRACE_OTLP_ENDPOINT"),
+    )
+    common_group.add_argument(
+        "--log-otlp-endpoint",
+        type=str,
+        help="Full OTLP/HTTP logs URL (e.g. http://<collector-host>:4318/v1/logs) to enable structured log collection and export.",
+        default=get_gpustack_env("LOG_OTLP_ENDPOINT"),
+    )
+    server_group.add_argument(
+        "--trace-query-url",
+        help="Tempo HTTP base URL for deployment request tracing.",
+        default=get_gpustack_env("TRACE_QUERY_URL"),
+    )
     server_group.add_argument(
         "--disable-builtin-observability",
         action=OptionalBoolAction,
@@ -606,14 +644,54 @@ def start_cmd_options(parser_server: argparse.ArgumentParser):
         default=get_gpustack_env("EXTERNAL_AUTH_POST_LOGOUT_REDIRECT_KEY"),
     )
 
+    for name, help_text in (
+        (
+            'max_total_bytes',
+            'Total benchmark archive capacity in bytes when the server first '
+            'initializes the shared policy. Use 0 for unlimited. Change the '
+            'active limit under Archive Storage on the Benchmarks page.',
+        ),
+        (
+            'retention_days',
+            'Benchmark archive retention in days. When unset, archives are '
+            'retained with the benchmark record.',
+        ),
+        (
+            'sample_step_seconds',
+            'Requested interval in seconds between saved benchmark monitoring points.',
+        ),
+        (
+            'source_interval_seconds',
+            'Effective interval in seconds at which the external Prometheus '
+            'sources used by benchmark charts are updated.',
+        ),
+        (
+            'flush_interval_seconds',
+            'Seconds between saved benchmark archive checkpoints. Final capture '
+            'is scheduled separately when the benchmark ends.',
+        ),
+        (
+            'settle_seconds',
+            'Seconds to wait for source metrics to finish arriving after the benchmark ends.',
+        ),
+        (
+            'max_concurrency',
+            'Maximum concurrent benchmark archive jobs per server.',
+        ),
+        (
+            'max_run_bytes',
+            'Maximum size in bytes for each of the compressed and uncompressed '
+            'forms of a benchmark archive.',
+        ),
+    ):
+        server_group.add_argument(
+            '--benchmark-archive-' + name.replace('_', '-'),
+            type=int,
+            help=help_text,
+            default=get_gpustack_env('BENCHMARK_ARCHIVE_' + name.upper()),
+        )
+
     worker_group = parser_server.add_argument_group("Worker settings")
-    worker_group.add_argument(
-        "-t",
-        "--token",
-        type=str,
-        help="Shared secret used to add a worker.",
-        default=get_gpustack_env("TOKEN"),
-    )
     worker_group.add_argument(
         "-s",
         "--server-url",
@@ -636,7 +714,11 @@ def start_cmd_options(parser_server: argparse.ArgumentParser):
     worker_group.add_argument(
         "--kv-transfer-ifname",
         type=str,
-        help="Network interface name carrying the KV transfer plane of disaggregated serving. Falls back to the auto-detected worker interface when this host has only one candidate interface; required on a multi-NIC host.",
+        help=(
+            "Interface for KV transfer in built-in vLLM NIXL and SGLang NIXL. "
+            "Takes a UCX device or comma-separated device list, such as ens5f0 or "
+            "mlx5_2:1,mlx5_3:1."
+        ),
         default=get_gpustack_env("KV_TRANSFER_IFNAME"),
     )
     worker_group.add_argument(
@@ -650,6 +732,12 @@ def start_cmd_options(parser_server: argparse.ArgumentParser):
         type=int,
         help="Port to bind the worker to.",
         default=get_gpustack_env("WORKER_PORT"),
+    )
+    worker_group.add_argument(
+        "--worker-trace-proxy-port",
+        type=int,
+        help="Loopback port for the Worker OTLP trace proxy. Defaults to a persistent automatically assigned port.",
+        default=get_gpustack_env("WORKER_TRACE_PROXY_PORT"),
     )
     worker_group.add_argument(
         "--service-port-range",
@@ -790,7 +878,7 @@ def run(args: argparse.Namespace):
     try:
         cfg = parse_args(args)
         export_insecure_tls_env(cfg)
-        setup_logging(cfg.debug)
+        setup_application_logging(cfg, "worker" if cfg.server_url else "server")
         debug_env_info()
         set_third_party_env(cfg=cfg)
         start_tracemalloc_if_enabled()
@@ -828,6 +916,9 @@ def run_server(cfg: Config):
 def run_worker(cfg: Config):
     # Spawned workers initialize process-local tracing before allocating state.
     start_tracemalloc_if_enabled()
+    if not cfg.server_url:
+        # Embedded workers start in a new process; standalone workers use run()'s setup.
+        setup_application_logging(cfg, "worker")
     set_global_config(cfg)
     worker = Worker(cfg)
     worker.start()
@@ -875,6 +966,7 @@ def set_common_options(args, config_data: dict):
         "huggingface_token",
         "insecure_tls",
         "system_default_container_registry",
+        "container_namespace",
         "image_name_override",
         "image_repo",
         "benchmark_image_repo",
@@ -889,6 +981,9 @@ def set_common_options(args, config_data: dict):
         "trusted_proxy_cidrs",
         "service_discovery_name",
         "namespace",
+        "disable_tracing",
+        "trace_otlp_endpoint",
+        "log_otlp_endpoint",
     ]
 
     for option in options:
@@ -896,6 +991,9 @@ def set_common_options(args, config_data: dict):
 
 
 def set_server_options(args, config_data: dict):
+    for option in Config.model_fields:
+        if option.startswith('benchmark_archive_'):
+            set_config_option(args, config_data, option)
     options = [
         "metrics_port",
         "database_port",
@@ -960,6 +1058,7 @@ def set_server_options(args, config_data: dict):
         "builtin_grafana_port",
         "prometheus_url",
         "grafana_url",
+        "trace_query_url",
         "grafana_worker_dashboard_uid",
         "grafana_model_dashboard_uid",
     ]
@@ -977,6 +1076,7 @@ def set_worker_options(args, config_data: dict):
         "kv_transfer_ifname",
         "worker_name",
         "worker_port",
+        "worker_trace_proxy_port",
         "disable_worker_metrics",
         "worker_metrics_port",
         "service_port_range",

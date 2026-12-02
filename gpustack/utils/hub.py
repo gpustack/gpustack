@@ -3,7 +3,7 @@ import logging
 import gzip
 import os
 import tempfile
-from typing import Dict, List, Optional, Any
+from typing import Dict, Iterable, List, Optional, Any, Tuple
 from pathlib import Path
 import fnmatch
 from threading import Lock
@@ -23,13 +23,15 @@ from requests.exceptions import HTTPError
 from gpustack.config.config import get_global_config
 from gpustack.schemas import ModelFile
 from gpustack.schemas.models import (
-    CategoryEnum,
+    is_image_or_video_model,
     Model,
     SourceEnum,
     get_mmproj_filename,
 )
+from gpustack.schemas.models import MMPROJ_GGUF_PATTERN
 from gpustack.utils.cache import is_cached, load_cache, save_cache
 from gpustack.utils import model_config
+from gpustack.utils.diffusion import normalize_diffusers_model_index
 
 logger = logging.getLogger(__name__)
 
@@ -180,11 +182,21 @@ def match_hugging_face_files(
     return matching_files
 
 
+def _list_repo_cache_key(repo_id: str, source: str, root_dir_only: bool) -> str:
+    return f"{source}:{repo_id}:{root_dir_only}"
+
+
 def is_repo_cached(repo_id: str, source: str) -> bool:
     if not repo_id or not source:
         return False
-    cache_key = f"{source}:{repo_id}"
-    return is_cached(LIST_REPO_CACHE_DIR, cache_key)
+    # list_repo keeps one entry per listing depth, and either one proves that the
+    # repository was reachable.
+    return any(
+        is_cached(
+            LIST_REPO_CACHE_DIR, _list_repo_cache_key(repo_id, source, root_dir_only)
+        )
+        for root_dir_only in (False, True)
+    )
 
 
 def list_repo(
@@ -194,7 +206,7 @@ def list_repo(
     cache_expiration: Optional[int] = None,
     root_dir_only: bool = False,
 ) -> List[Dict[str, any]]:
-    cache_key = f"{source}:{repo_id}:{root_dir_only}"
+    cache_key = _list_repo_cache_key(repo_id, source, root_dir_only)
     cached_result, is_succ = load_cache(
         LIST_REPO_CACHE_DIR, cache_key, cache_expiration
     )
@@ -288,6 +300,8 @@ def read_repo_file_content(  # noqa: C901
     model: Model,
     file_path: str,
     token: Optional[str] = None,
+    *,
+    raise_on_error: bool = False,
 ) -> Optional[Dict[str, Any]]:
     """
     Read a JSON config file from the model's source.
@@ -296,10 +310,17 @@ def read_repo_file_content(  # noqa: C901
     - ModelScope: downloads a snapshot matching `file_path` and cleaned automatically after reading locally.
     - Local Path: reads from the local directory only (no worker broadcast).
 
-    Returns None if the file cannot be found or read.
+    Returns None if the file cannot be found or read. With raise_on_error,
+    unavailable repositories and read failures raise instead of returning None.
     """
     try:
         if model.source == SourceEnum.HUGGING_FACE:
+            if raise_on_error:
+                api = HfApi(token=token)
+                if not api.file_exists(model.huggingface_repo_id, file_path):
+                    # A missing or inaccessible repository is not a negative file check.
+                    api.repo_info(model.huggingface_repo_id)
+                    return None
             hffs = HfFileSystem(token=token)
             repo_path = f"{model.huggingface_repo_id}/{file_path}"
             with hffs.open(repo_path, "rb") as f:
@@ -354,6 +375,12 @@ def read_repo_file_content(  # noqa: C901
             if not local_path or not os.path.isdir(local_path):
                 return None
             fp = os.path.join(local_path, file_path)
+            if raise_on_error:
+                try:
+                    with open(fp, "r", encoding="utf-8") as f:
+                        return json.load(f)
+                except FileNotFoundError:
+                    return None
             if os.path.exists(fp):
                 with open(fp, "r", encoding="utf-8") as f:
                     return json.load(f)
@@ -362,6 +389,8 @@ def read_repo_file_content(  # noqa: C901
         else:
             return None
     except Exception as e:
+        if raise_on_error:
+            raise
         source_key = (
             model.huggingface_repo_id
             or model.model_scope_model_id
@@ -372,20 +401,53 @@ def read_repo_file_content(  # noqa: C901
         return None
 
 
+def sum_weight_file_sizes(files: Iterable[Tuple[str, int]]) -> int:
+    """
+    Sum the sizes of the weight files that hold one copy of the model weights.
+
+    A repository can ship the same weights in several forms, and engines load only
+    one of them, so summing by extension alone counts the model more than once:
+    - vLLM and SGLang load *.safetensors when any exist and fall back to *.bin
+      otherwise. Example: https://huggingface.co/mistralai/Mistral-7B-v0.1
+    - consolidated.safetensors duplicates the other *.safetensors files when there
+      are any, and is the only copy in Mistral-format repositories. Examples:
+      https://huggingface.co/mistralai/Voxtral-Small-24B-2507 (duplicate),
+      https://huggingface.co/mistralai/Pixtral-12B-2409 (only copy)
+
+    Args:
+        files: The (file name, size) pairs of one directory.
+    Returns:
+        int: The size of the model weights
+    """
+    sizes = {
+        name: size
+        for name, size in files
+        if name.endswith((".safetensors", ".bin", ".pt", ".pth"))
+    }
+    has_other_safetensors = any(
+        name.endswith(".safetensors") and name != "consolidated.safetensors"
+        for name in sizes
+    )
+    if has_other_safetensors:
+        sizes.pop("consolidated.safetensors", None)
+    has_safetensors = any(name.endswith(".safetensors") for name in sizes)
+    return sum(
+        size
+        for name, size in sizes.items()
+        if not (has_safetensors and name.endswith(".bin"))
+    )
+
+
 def get_model_weight_size(model: Model, token: Optional[str] = None) -> int:
     """
-    Get the size of the model weights. This is the sum of all the weight files with extensions
-    .safetensors, .bin, .pt, .pth in the root directory only.
+    Get the size of the model weights in the root directory only, see
+    sum_weight_file_sizes for which files count.
     Args:
         model: Model to get the weight size for
         token: Optional Hugging Face API token
     Returns:
         int: The size of the model weights
     """
-    weight_file_extensions = (".safetensors", ".bin", ".pt", ".pth")
-    # consolidated.safetensors is usually a duplicate of other weight files. Exclude by default.
-    # Example: https://huggingface.co/mistralai/Voxtral-Small-24B-2507
-    exclude_files = ["consolidated.safetensors"]
     if model.source == SourceEnum.HUGGING_FACE:
         repo_id = model.huggingface_repo_id
     elif model.source == SourceEnum.MODEL_SCOPE:
@@ -393,13 +455,8 @@ def get_model_weight_size(model: Model, token: Optional[str] = None) -> int:
     else:
         raise ValueError(f"Unknown source {model.source}")
     repo_file_infos = list_repo(repo_id, model.source, token=token, root_dir_only=True)
-    return sum(
-        file.get("size", 0)
-        for file in repo_file_infos
-        if (
-            file.get("name", "").endswith(weight_file_extensions)
-            and file.get("name", "") not in exclude_files
-        )
+    return sum_weight_file_sizes(
+        (file.get("name", ""), file.get("size", 0)) for file in repo_file_infos
     )
 
 
@@ -421,8 +478,8 @@ def get_diffusion_model_weight_size(model: Model, token: Optional[str] = None) -
         repo_id = model.model_scope_model_id
     else:
         raise ValueError(f"Unknown source {model.source}")
-    if not model.categories or CategoryEnum.IMAGE not in model.categories:
-        raise ValueError("Model is not an image model")
+    if not is_image_or_video_model(model):
+        raise ValueError("Model is not an image or video generation model")
 
     # In different repositories, model files may be stored in different dir.
     # However, during runtime, the diffusers loads components from corresponding dir according to the pipeline defined in model_index.json.
@@ -529,6 +586,27 @@ quantization_list = [
 ]
 
 
+def is_mmproj_file(file_path: str) -> bool:
+    """Multimodal projector files are CLIP weights that can only be loaded
+    via --mmproj, never as the main model. Matched case-insensitively
+    (fnmatch is case-sensitive on Linux) against the file name only, so this
+    is safe for absolute local paths where a cache directory (e.g.
+    ".../mmproj-cache/org/model/model-Q8_0.gguf") must not disqualify the
+    main weights."""
+    return fnmatch.fnmatch(Path(file_path).name.lower(), MMPROJ_GGUF_PATTERN.lower())
+
+
+def is_mmproj_repo_path(repo_path: str) -> bool:
+    """Same projector detection for repository-relative paths, where the
+    full path is significant: a projector may live in an "mmproj/" subfolder
+    with an otherwise plain file name, and the extra-file matcher identifies
+    it by the full repo path. Repository paths carry no cache prefix, so
+    matching the whole string cannot produce false positives."""
+    return is_mmproj_file(repo_path) or fnmatch.fnmatch(
+        Path(repo_path).as_posix().lower(), MMPROJ_GGUF_PATTERN.lower()
+    )
+
+
 def get_hugging_face_model_min_gguf_path(
     model_id: str,
     token: Optional[str] = None,
@@ -536,7 +614,9 @@ def get_hugging_face_model_min_gguf_path(
     api = HfApi(token=token)
     files = api.list_repo_files(model_id)
 
-    gguf_files = sorted([f for f in files if f.endswith(".gguf")])
+    gguf_files = sorted(
+        [f for f in files if f.endswith(".gguf") and not is_mmproj_repo_path(f)]
+    )
     if not gguf_files:
         return None
 
@@ -581,7 +661,9 @@ def get_model_scope_model_min_gguf_path(
     files = api.get_model_files(model_id, recursive=True)
     file_paths: List[str] = [file["Path"] for file in files]
 
-    gguf_files = sorted([f for f in file_paths if f.endswith(".gguf")])
+    gguf_files = sorted(
+        [f for f in file_paths if f.endswith(".gguf") and not is_mmproj_repo_path(f)]
+    )
     if not gguf_files:
         return None
 
@@ -593,54 +675,12 @@ def get_model_scope_model_min_gguf_path(
     return gguf_files[0]
 
 
-def has_diffusers_model_index(
-    model: Model,
-    token: Optional[str] = None,
-) -> bool:
-    """Check whether the model source contains a model_index.json with
-    the key "_diffusers_version".
-
-    This function only handles direct file access (Hub sources and local files).
-    For LOCAL_PATH models that require worker queries, use
-    check_diffusers_model_index_from_workers() in calculator.py instead.
-
-    Supported sources:
-    - Hugging Face: checks via HfFileSystem
-    - ModelScope: downloads only model_index.json via snapshot_download and inspects
-    - Local Path: reads model_index.json in the local directory only
-
-    Args:
-        model: Model to check
-        token: Optional Hugging Face API token
-
-    Returns:
-        True if model_index.json contains _diffusers_version, False otherwise
-    """
-    try:
-        data = read_repo_file_content(model, "model_index.json", token=token)
-        if data is None:
-            return False
-
-        # The typical structure is a dict containing _diffusers_version
-        if isinstance(data, dict) and "_diffusers_version" in data:
-            return True
-        # Some repos might have a list structure; check items for the key
-        if isinstance(data, list):
-            for item in data:
-                if isinstance(item, dict) and "_diffusers_version" in item:
-                    return True
-
-        return False
-    except Exception as e:
-        # Best-effort detection; do not raise on error
-        try:
-            source_key = (
-                model.huggingface_repo_id
-                or model.model_scope_model_id
-                or model.local_path
-                or "<unknown>"
-            )
-            logger.error(f"Failed to check model_index.json for {source_key}: {e}")
-        except Exception:
-            pass
-        return False
+def get_diffusers_model_index(
+    model: Model, token: Optional[str] = None
+) -> Optional[Dict[str, Any]]:
+    """Read Diffusers metadata without discarding the pipeline identity."""
+    return normalize_diffusers_model_index(
+        read_repo_file_content(
+            model, "model_index.json", token=token, raise_on_error=True
+        )
+    )

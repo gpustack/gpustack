@@ -25,7 +25,7 @@ from gpustack.policies.scorers.model_file_locality_scorer import (
     ModelFileLocalityScorer,
 )
 from gpustack.policies.scorers.score_chain import CandidateScoreChain
-from gpustack.config.config import Config, get_global_config
+from gpustack.config.config import Config
 from gpustack.policies.base import (
     ModelInstanceScheduleCandidate,
     ScheduleCandidatesScorer,
@@ -71,11 +71,12 @@ from gpustack.schemas.models import (
     Model,
     ModelInstance,
     ModelInstanceStateEnum,
+    apply_decision_image_input_meta,
     get_backend,
     is_gguf_model,
     DistributedServerCoordinateModeEnum,
-    SourceEnum,
     is_omni_model,
+    is_image_or_video_model,
     role_effective_model,
     role_container_resources,
     role_takes_no_accelerator,
@@ -108,7 +109,7 @@ from gpustack.topology.view import TopologyView, build_view
 from gpustack.scheduler.calculator import (
     GPUOffloadEnum,
     calculate_gguf_model_resource_claim,
-    check_diffusers_model_index_from_workers,
+    get_diffusers_model_index_with_workers,
 )
 from gpustack.server.cache_services import resolve_instance_cache_config_safe
 from gpustack.validation.pd.parameters import DIFFER
@@ -123,8 +124,9 @@ from gpustack.server.services import (
     ModelFileService,
 )
 from gpustack.utils.command import find_last_parameter, find_parameter
+from gpustack.utils.envs import should_skip_model_evaluation
 from gpustack.utils.gpu import group_gpu_ids_by_worker
-from gpustack.utils.hub import has_diffusers_model_index
+from gpustack.utils.diffusion import diffusion_model_category
 from gpustack.utils.math import largest_power_of_2_leq
 from gpustack.utils.model_source import get_draft_model_source
 from gpustack.utils.vllm_topology import manual_dp_enabled, vllm_lb_mode
@@ -1499,57 +1501,35 @@ async def evaluate_gguf_model(
         gpus_per_replica_modified = set_model_gpus_per_replica(model)
         should_update = should_update or gpus_per_replica_modified
 
-    return should_update
+    # The GGUF ladder settles categories too (decision GGUFs exist), so the
+    # decision-API image-parameter contract is published/cleared on this
+    # path as well — a vLLM-served decision GGUF must reach the route with
+    # the key, and a reclassified one must lose it.
+    return apply_decision_image_input_meta(model) or should_update
 
 
 async def evaluate_diffusion_model(
-    model: Model,
-    workers: Optional[List[Worker]] = None,
-):
-    """
-    Evaluate diffusion model and update model categories.
+    model: Model, workers: Optional[List[Worker]] = None
+) -> bool:
+    """Classify generation artifacts while retaining explicit video declarations."""
+    from gpustack.utils.video import get_video_capabilities, update_video_metadata
 
-    Args:
-        model: Model to evaluate
-        workers: Optional list of workers (for LOCAL_PATH remote read)
-
-    Returns:
-        True if the model is a diffusion model, False otherwise
-    """
-    # vLLM/SGLang support Diffusers (image) models.
-    # If the source (HF/ModelScope/Local Path) contains model_index.json with "_diffusers_version",
-    # classify as IMAGE directly.
-    if model.categories and CategoryEnum.IMAGE not in model.categories:
+    if model.categories and not is_image_or_video_model(model):
         return False
-
-    hf_token = get_global_config().huggingface_token
-
-    # For Hub sources and local files, use hub.py function
-    if model.source in (SourceEnum.HUGGING_FACE, SourceEnum.MODEL_SCOPE):
-        is_diffusers = await asyncio.wait_for(
-            asyncio.to_thread(has_diffusers_model_index, model, token=hf_token),
-            timeout=10,
-        )
-    # For LOCAL_PATH, try local first, then workers
-    elif model.source == SourceEnum.LOCAL_PATH:
-        # Try local read first
-        is_diffusers = await asyncio.wait_for(
-            asyncio.to_thread(has_diffusers_model_index, model, token=hf_token),
-            timeout=10,
-        )
-        # If not found locally and workers are provided, query workers
-        if not is_diffusers and workers:
-            is_diffusers = await asyncio.wait_for(
-                check_diffusers_model_index_from_workers(model, workers),
-                timeout=10,
-            )
-    else:
-        return False
-
-    if is_diffusers:
-        model.categories = [CategoryEnum.IMAGE]
+    update_video_metadata(model)
+    if get_video_capabilities(model) is not None:
+        if not model.categories:
+            model.categories = [CategoryEnum.VIDEO]
         return True
-    return False
+    if CategoryEnum.VIDEO in (model.categories or []):
+        return True
+    index = await get_diffusers_model_index_with_workers(model, workers)
+    if index is None:
+        return False
+    update_video_metadata(model, index)
+    if not model.categories:
+        model.categories = [diffusion_model_category(index)]
+    return True
 
 
 async def prioritize_workers_with_model_files(
@@ -1603,10 +1583,24 @@ async def evaluate_pretrained_config(
     Returns:
         True if the model's categories are updated, False otherwise.
     """
+    modified = await _evaluate_pretrained_config_core(model, workers, raise_raw)
+    # Runs on every successful evaluation path — including the core's early
+    # returns (diffusion classification, skipped architecture check): a
+    # category change down one of those must still publish or clear the
+    # decision-API image-parameter contract.
+    return apply_decision_image_input_meta(model) or modified
+
+
+async def _evaluate_pretrained_config_core(
+    model: Union[Model, ModelSpec],
+    workers: Optional[List[Worker]] = None,
+    raise_raw: bool = False,
+) -> bool:
+    original_meta = model.meta
     # 1) try to evaluate as diffusion model
     try:
-        is_image_category = await evaluate_diffusion_model(model, workers=workers)
-        if is_image_category:
+        is_diffusion = await evaluate_diffusion_model(model, workers=workers)
+        if is_diffusion:
             return True
     except Exception:
         pass
@@ -1660,20 +1654,19 @@ async def evaluate_pretrained_config(
             f"Unsupported architecture: {architectures}. {UNSUPPORTED_MODEL_REMEDY}"
         )
 
-    meta_modified = False
+    meta_modified = model.meta != original_meta
     if not model.meta and (known_meta := get_model_meta(pretrained_config)):
         model.meta = known_meta
         meta_modified = True
 
     layout_config = await _pd_layout_config(model, pretrained_config, workers)
+    pairing_factors = (
+        []
+        if should_skip_model_evaluation(model.env)
+        else environment_pairing_factors(model, pretrained_config=layout_config)
+    )
     pairing_error = next(
-        (
-            factor.message
-            for factor in environment_pairing_factors(
-                model, pretrained_config=layout_config
-            )
-            if factor.verdict == DIFFER
-        ),
+        (factor.message for factor in pairing_factors if factor.verdict == DIFFER),
         None,
     )
     if pairing_error:
@@ -1713,7 +1706,11 @@ async def _pd_layout_config(
         return config
     mode = get_pd_mode(model.disaggregation.mode)
     if not mode or (
-        not mode.connector_variants and not environment_pairing_needs_config(model)
+        not mode.connector_variants
+        and (
+            should_skip_model_evaluation(model.env)
+            or not environment_pairing_needs_config(model)
+        )
     ):
         return config
     effective = _pd_prefill_model(model)

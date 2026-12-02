@@ -25,7 +25,7 @@ GPUStack поддерживает управление воркерами на �
    - `Specify the worker IP`, или пусть рабочий `Auto-detect the Worker IP`. Убедитесь, что рабочий IP-адрес доступен с сервера.
    - Укажите `Additional Volume Mount` для рабочего контейнера. Путь монтирования можно использовать для повторного использования существующих файлов модели.
 
-7. `Run command`, чтобы создать и запустить рабочий контейнер. Скопируйте сценарий bash и запустите его в своей среде.
+7. Скопируйте команду на шаге `Run command` и выполните её на рабочем узле. Если вы составляете команду самостоятельно, передайте токен регистрации кластера через `--token` или задайте `GPUSTACK_TOKEN` в контейнере рабочего узла.
 
 Рабочий также может быть добавлен после создания кластера.
 
@@ -304,10 +304,12 @@ cache_dir: "/var/lib/gpustack/cache"
 log_dir: "/var/lib/gpustack/log"
 bin_dir: "/var/lib/gpustack/bin"
 # ========= container & image ===========
+container_namespace: "gpustack"
 image_name_override: "gpustack/gpustack:main"
 image_repo: "gpustack/gpustack"
 # ========= service & networking ===========
 worker_ifname: en0
+# kv_transfer_ifname: "ens5f0"
 worker_port: 10150
 worker_metrics_port: 10151
 disable_worker_metrics: false
@@ -325,9 +327,13 @@ enable_hf_transfer: false
 insecure_tls: false
 ```
 
+`kv_transfer_ifname` задаёт устройство по умолчанию для передачи KV-кэша в кластере во встроенных режимах vLLM NIXL и SGLang NIXL. Если имена интерфейсов на узлах различаются, укажите локальные устройства в окне **Редактировать Worker** для каждого узла. См. [Интерфейс передачи KV-кэша](pd-disaggregation.md#the-kv-transfer-interface).
+
 В приведенном выше YAML-файле перечислены все поддерживаемые в настоящее время параметры для `Worker Configuration YAML`. Значение каждой опции см. в полной документации по файлу конфигурации GPUStack [](../cli-reference/start.md#config-file). Опция `proxy_mode` управляет тем, как сервер достигает воркера — см. [Режимы подключения воркера](#worker-connection-modes).
 
-Реестр контейнеров по умолчанию больше не задается здесь ни для кластеров `Docker`, ни для `Kubernetes`; Вместо этого настройте его с помощью опции `Default Container Registry` уровня кластера в настройках `Advanced`. Для кластеров `Kubernetes` пространство имен также настраивается с помощью параметра `Namespace` (см. [Параметры кластера Kubernetes](#kubernetes-cluster-options)).
+`container_namespace` заменяет пространство имён `gpustack` для стандартных образов воркера, раннера и среды выполнения GPUStack. Например, если задать для кластера `Default Container Registry` значение `registry.example.com`, а `container_namespace: gpustack-ai`, стандартный образ воркера будет разрешён в `registry.example.com/gpustack-ai/gpustack:<version>`, а образы раннера и среды выполнения — в `registry.example.com/gpustack-ai/runner` и `registry.example.com/gpustack-ai/runtime` соответственно. Явно заданный `image_name_override` имеет приоритет над этим параметром. Явно заданный `image_repo` кластера переопределяет его только для образа воркера; образы раннера и среды выполнения продолжают использовать `container_namespace`.
+
+Реестр контейнеров по умолчанию не задаётся в этом YAML ни для кластеров `Docker`, ни для `Kubernetes`; настройте его с помощью опции `Default Container Registry` уровня кластера в настройках `Advanced`. Для кластеров `Kubernetes` параметр `Namespace` управляет пространством имён ресурсов Kubernetes, а не пространством имён образов контейнеров (см. [Параметры кластера Kubernetes](#kubernetes-cluster-options)).
 
 ## Режимы подключения рабочих { #worker-connection-modes }
 
@@ -338,6 +344,10 @@ insecure_tls: false
 - `tunnel` — воркер поддерживает одно **исходящее** WebSocket-соединение с сервером, и сервер обращается к нему только через туннель. Используйте этот режим, когда воркер не может принимать входящие соединения от сервера.
 
 Значение по умолчанию — `direct` для встроенного воркера внутри сервера и `worker` для автономного воркера.
+
+!!! note
+
+    В любом режиме прокси `--server-url` воркера (регистрация, хартбиты, watch и WebSocket туннеля) должен достигать сервера **напрямую, минуя шлюз Higress**, в Kubernetes-развёртываниях: если он указывает на ingress-адрес шлюза, перезапуск шлюза или OOMKill отключает все воркеры разом — последствия описаны в [Подключении воркеров к серверу напрямую](../installation/helm.md#connecting-workers-directly-to-the-server). Предпочитайте внутрикластерный адрес Service сервера. В Docker и встроенных развёртываниях всё иначе: там `port` сервера (по умолчанию 80) — это и есть слушатель встроенного Higress, а API слушает `api_port` (по умолчанию 30080), поэтому команда Add Worker по умолчанию (она использует Host запроса) соединяет воркеры через шлюз; указывайте в `--server-url` порт API только если воркеры могут до него достучаться.
 
 ### Туннельный режим (воркер за брандмауэром или NAT) { #tunnel-mode-worker-behind-a-firewall-or-nat }
 

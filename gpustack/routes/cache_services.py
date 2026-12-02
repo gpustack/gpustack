@@ -64,11 +64,12 @@ from gpustack.server.cache_provider_catalog import (
 )
 from gpustack.server.cache_service_resources import load_resource_view
 from gpustack.server.services import CacheServiceInstanceService, CacheServiceService
+from gpustack.server.bus import EventType, is_id_only
 from gpustack.server.db import async_session
 from gpustack.schemas.principals import OrgRole
-from gpustack.server.cache_service_metrics import (
+from gpustack.monitoring.prometheus import parse_window as parse_metrics_window
+from gpustack.monitoring.cache import (
     collect_cache_service_metrics,
-    parse_window as parse_metrics_window,
 )
 from gpustack.server.deps import ListParamsDep, SessionDep, TenantContextDep
 from gpustack.server.worker_request import stream_to_worker
@@ -322,6 +323,16 @@ async def get_cache_services(
         if not _system_caller(ctx):
 
             async def redact_event(event):
+                # A config diff carries both credential-bearing snapshots.
+                event.changed_fields = {
+                    key: value
+                    for key, value in (event.changed_fields or {}).items()
+                    if key in CacheServicePublic.model_fields
+                    and not CacheServicePublic.model_fields[key].exclude
+                    and key != "config"
+                }
+                if event.type == EventType.DELETED and is_id_only(event.data):
+                    return
                 # One read per event, which a cache service's own change rate
                 # makes cheap; the stream has no session of its own to reuse.
                 #
@@ -332,19 +343,23 @@ async def get_cache_services(
                 # everything the configuration carries — a reader sees
                 # placeholders where it cannot be told which values are
                 # secrets, and the next event redacts properly.
+                row = event.data
+                # If both redaction paths fail, the formatter sends an ID-only
+                # DELETED event and drops ID-only CREATED and UPDATED events.
+                event.data = {"id": event.id}
                 try:
                     async with async_session() as session:
                         provider = await get_cache_provider(
-                            session, _provider_name_of(event.data)
+                            session, _provider_name_of(row)
                         )
-                    event.data = _redacted_for_user(event.data, provider)
+                    event.data = _redacted_for_user(row, provider)
                 except Exception as e:
                     logger.warning(
                         f"Could not read the cache provider catalog while "
                         f"redacting a streamed cache service; masking every "
-                        f"configured value for this event: {e}"
+                        f"configured value for this event: {type(e).__name__}"
                     )
-                    event.data = _redacted_blindly(event.data)
+                    event.data = _redacted_blindly(row)
 
             event_transform = redact_event
         return StreamingResponse(

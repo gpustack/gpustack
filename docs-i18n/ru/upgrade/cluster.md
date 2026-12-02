@@ -28,13 +28,21 @@ docker run -d --name gpustack-worker \
   ... \
   gpustack/gpustack:vx.y.z \
   --server-url http://your_gpustack_server_url \
-  --token your_worker_token \
+  --token your_cluster_registration_token \
   --advertise-address your_worker_ip
 ```
 
 !!! tip
 
     Вы можете получить актуальную команду `docker run` для целевой версии из пользовательского интерфейса GPUStack: на странице `Clusters` откройте шаг `Add Worker` кластера и скопируйте сгенерированный `Run command`.
+
+### Включение трассировки на существующих воркерах Docker { #enable-tracing-on-existing-docker-workers }
+
+Когда на сервере включён встроенный Tempo, обновлённые воркеры Docker автоматически пересылают трассировки через API сервера с аутентификацией без публикации порта `4317`. Для связи сервера со встроенным Tempo требуется взаимный TLS.
+
+Чтобы перейти на внешний приёмник, сначала пересоздайте контейнер сервера с `GPUSTACK_TRACE_OTLP_ENDPOINT=<server-reachable-host>:<port>` и оставьте `GPUSTACK_TRACE_INGEST_URL` незаданной. Затем пересоздайте контейнер каждого воркера с `-e GPUSTACK_TRACE_OTLP_ENDPOINT=<worker-reachable-host>:<port>`, сохранив прежнее имя воркера и том данных, чтобы сохранить его идентификатор.
+
+После обновления перезапустите существующие экземпляры моделей, чтобы они получили собственные учётные данные трассировки.
 
 ## Кластер Kubernetes { #kubernetes-cluster }
 
@@ -46,6 +54,8 @@ docker run -d --name gpustack-worker \
 4. Запустите команду в среде, где установлен `kubectl` и `kubeconfig` настроен для целевого кластера. При этом обновленные манифесты будут повторно применены, а оператор переведет рабочие DaemonSets на новую версию.
 
 Как только рабочие модули достигают `Ready`, в кластере запускается новая версия.
+
+Для релиза Helm только с воркерами повторно примените сгенерированную конфигурацию регистрации или задайте `tracing.endpoint` равным адресу приёмника, доступному воркерам и контейнерам инференса. Экспорт журналов настраивается отдельно с помощью `logging.endpoint`. См. [Настройка Helm](../user-guide/observability.md#configure-helm).
 
 ## Кластер облачных провайдеров { #cloud-provider-cluster }
 

@@ -28,13 +28,21 @@ docker run -d --name gpustack-worker \
   ... \
   gpustack/gpustack:vx.y.z \
   --server-url http://your_gpustack_server_url \
-  --token your_worker_token \
+  --token your_cluster_registration_token \
   --advertise-address your_worker_ip
 ```
 
 !!! tip
 
     GPUStack kullanıcı arayüzünden hedef sürüm için güncel bir `docker run` komutu alabilirsiniz: `Clusters` sayfasında kümenin `Add Worker` adımını açın ve oluşturulan `Run command`'i kopyalayın.
+
+### Mevcut Docker Worker'larında İzlemeyi Etkinleştirme { #enable-tracing-on-existing-docker-workers }
+
+Sunucuda yerleşik Tempo etkinleştirildiğinde, yükseltilen Docker Worker'ları `4317` portunu açmadan kimlik doğrulamalı Sunucu API'si üzerinden izleri otomatik olarak iletir. Sunucu ile yerleşik Tempo arasındaki bağlantı karşılıklı TLS gerektirir.
+
+Harici bir alıcıya geçmek için önce Sunucu kapsayıcısını `GPUSTACK_TRACE_OTLP_ENDPOINT=<server-reachable-host>:<port>` ile yeniden oluşturun ve `GPUSTACK_TRACE_INGEST_URL` değişkenini ayarlamayın. Ardından her Worker kapsayıcısını `-e GPUSTACK_TRACE_OTLP_ENDPOINT=<worker-reachable-host>:<port>` ile yeniden oluşturun. Worker kimliğini korumak için mevcut Worker adını ve veri birimini kullanın.
+
+Yükseltmeden sonra örneğe özel iz kimlik bilgilerini almak için mevcut model örneklerini yeniden başlatın.
 
 ## Kubernetes Kümesi { #kubernetes-cluster }
 
@@ -46,6 +54,8 @@ Kubernetes kümesindeki çalışanlar, küme kaydı sırasında uygulanan bildir
 4. Komutu, hedef küme için `kubectl`'in kurulu olduğu ve `kubeconfig`'in yapılandırıldığı bir ortamda çalıştırın. Bu, güncellenen bildirimleri yeniden uygular ve Operatör, çalışan DaemonSets'i yeni sürüme aktarır.
 
 Çalışan bölmeleri `Ready`'e ulaştığında küme yeni sürümü çalıştırır.
+
+Yalnızca Worker içeren bir Helm sürümü için oluşturulan kayıt yapılandırmasını yeniden uygulayın veya `tracing.endpoint` değerini Worker'ların ve çıkarım kapsayıcılarının erişebileceği alıcı adresine ayarlayın. Günlük dışa aktarımını `logging.endpoint` üzerinden ayrı olarak yapılandırın. Bkz. [Helm'i Yapılandırma](../user-guide/observability.md#configure-helm).
 
 ## Bulut Sağlayıcı Kümesi { #cloud-provider-cluster }
 

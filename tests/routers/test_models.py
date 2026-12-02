@@ -245,6 +245,7 @@ async def test_create_model_admin_all_mode_rejects_missing_cluster(monkeypatch):
 async def _run_update(monkeypatch, ctx, cluster_return):
     """Drive update_model for an owned model pointed at ``cluster_return``."""
     model = MagicMock()
+    model.name = "m1"
     model.owner_principal_id = CUSTOM_ORG_ID
     monkeypatch.setattr(
         "gpustack.routes.models.Model.one_by_id",
@@ -297,6 +298,8 @@ async def test_update_model_rejects_missing_cluster(monkeypatch):
 
 def _stored_model(backend, image_name=None, run_command=None, backend_version=None):
     model = MagicMock()
+    # The updates below keep this name, so no rename check runs.
+    model.name = "m1"
     model.owner_principal_id = CUSTOM_ORG_ID
     model.cluster_id = CLUSTER_ID
     model.backend = backend
@@ -347,6 +350,11 @@ async def _capture_update_patch(monkeypatch, model, model_in, *, apply_schedule=
         "gpustack.routes.models.ModelRoute.one_by_fields", AsyncMock(return_value=None)
     )
     monkeypatch.setattr(models_route, "revoke_model_access_cache", AsyncMock())
+    # The route-contract check reads the routes targeting the model; what
+    # this helper captures is the patch the update writes.
+    monkeypatch.setattr(
+        models_route, "assert_model_routes_accept_contract", AsyncMock()
+    )
 
     session = MagicMock()
     session.commit = AsyncMock()
@@ -851,6 +859,7 @@ async def test_update_model_rejects_gpu_selector_on_vgpu_model(monkeypatch):
 
     stored = MagicMock()
     stored.owner_principal_id = CUSTOM_ORG_ID
+    stored.name = "m1"
     stored.cluster_id = CLUSTER_ID
     stored.gpu_type_selector = GPUTypeSelector(
         type="pool-a100",

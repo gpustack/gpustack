@@ -28,13 +28,21 @@ docker run -d --name gpustack-worker \
   ... \
   gpustack/gpustack:vx.y.z \
   --server-url http://your_gpustack_server_url \
-  --token your_worker_token \
+  --token your_cluster_registration_token \
   --advertise-address your_worker_ip
 ```
 
 !!! tip
 
     対象バージョンの最新の `docker run` コマンドは GPUStack UI から取得できます。`Clusters` ページでクラスターの `Add Worker` ステップを開き、生成された `Run command` をコピーします。
+
+### 既存の Docker ワーカーでトレースを有効にする { #enable-tracing-on-existing-docker-workers }
+
+サーバーで組み込み Tempo が有効な場合、アップグレード後の Docker ワーカーはポート `4317` を公開せずに、認証が必要なサーバー API 経由でトレースを自動転送します。サーバーと組み込み Tempo の間の通信には相互 TLS が必要です。
+
+外部レシーバーに切り替えるには、まず `GPUSTACK_TRACE_OTLP_ENDPOINT=<server-reachable-host>:<port>` を設定し、`GPUSTACK_TRACE_INGEST_URL` を未設定のままにして、サーバーコンテナーを再作成します。次に、`-e GPUSTACK_TRACE_OTLP_ENDPOINT=<worker-reachable-host>:<port>` を指定して各ワーカーコンテナーを再作成します。ワーカーの識別情報を維持するため、既存のワーカー名とデータボリュームをそのまま使用してください。
+
+アップグレード後に既存のモデルインスタンスを再起動し、インスタンス専用のトレース認証情報を取得してください。
 
 ## Kubernetes クラスター { #kubernetes-cluster }
 
@@ -46,6 +54,8 @@ Kubernetes クラスターのワーカーは、クラスター登録時に適用
 4. `kubectl` がインストールされ、対象クラスター用の `kubeconfig` が設定された環境でコマンドを実行します。更新されたマニフェストが再適用され、Operator がワーカーの DaemonSet を新しいバージョンにローリング更新します。
 
 ワーカー Pod が `Ready` になれば、クラスターは新しいバージョンで稼働しています。
+
+ワーカー専用の Helm リリースでは、生成された登録構成を再適用するか、ワーカーと推論コンテナーから到達できる受信先のアドレスを `tracing.endpoint` に指定します。ログのエクスポートは `logging.endpoint` で個別に設定します。[Helm の設定](../user-guide/observability.md#configure-helm)を参照してください。
 
 ## クラウドプロバイダーのクラスター { #cloud-provider-cluster }
 

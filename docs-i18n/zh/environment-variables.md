@@ -109,6 +109,24 @@ TLS 协议版本配置会写入 `GPUSTACK_GATEWAY_MIRROR_INGRESS_NAME` 指定的
 | `GPUSTACK_HIGRESS_EXT_AUTH_TIMEOUT_MS`                | 网关身份认证调用超时时间，单位为毫秒。    | `gateway_plugin.gpustack-ext-auth.config.authz.timeout`    | `30000`                              | Server     |
 | `GPUSTACK_GATEWAY_AI_STATISTICS_PLUGIN_CONTENT_TYPES` | 纳入 token 用量计量的内容类型，以逗号分隔。   | `gateway_plugin.ai-statistics.config.enable_content_types` | `application/json,text/event-stream` | Server     |
 
+### 推理可观测性配置 { #inference-observability-configuration }
+
+| 变量 | 描述 | 默认值 | 作用范围 |
+| --- | --- | --- | --- |
+| `GPUSTACK_DISABLE_TRACING` | 禁用 GPUStack 管理的追踪上报和内置 Tempo。 | `false` | Server & Worker |
+| `GPUSTACK_TRACE_OTLP_ENDPOINT` | 外部追踪接收端的 OTLP/gRPC `host:port`。配置后替代默认的内置 Tempo 接收端。 | — | Server & Worker |
+| `GPUSTACK_TRACE_ADVERTISE_ENDPOINT` | 新生成的 Worker 注册命令中使用的外部 OTLP/gRPC 接收端地址，格式为 `host:port`。启用 Server 追踪写入 API 时（包括使用内置 Tempo 时），GPUStack 会忽略此设置。 | — | Server |
+| `GPUSTACK_TRACE_QUERY_URL` | 部署详情查询 Trace 使用的 Tempo HTTP(S) 基础 URL。 | — | Server |
+| `GPUSTACK_LOG_OTLP_ENDPOINT` | 完整的 OTLP/HTTP 日志写入 URL，例如 `http://<collector-host>:4318/v1/logs`。设置后启用结构化日志上报。 | — | Server & Worker |
+| `GPUSTACK_LOG_REDACT_PATTERNS` | 由非空 RE2 正则表达式组成的 JSON 数组，用于掩码上报日志中的匹配内容。参见[对上报日志脱敏](user-guide/observability.md#redact-exported-logs)。 | `[]` | Server & Worker |
+
+### 追踪存储配置 { #trace-storage-configuration }
+
+| 变量 | 描述 | 默认值 | 作用范围 |
+| --- | --- | --- | --- |
+| `GPUSTACK_BUILTIN_TEMPO_OTLP_LISTEN_ADDRESS` | Docker 内置 Tempo 的 OTLP/gRPC 接收端监听的 IP 地址（默认端口为 `4317`）。使用远程 Worker 时保留默认回环地址。Worker 的本地追踪代理通过需要认证的 Server API 转发 Span，Tempo 客户端证书保留在 Server 上。 | `127.0.0.1` | Server |
+| `GPUSTACK_BUILTIN_TEMPO_RETENTION` | Docker 内置 Tempo 的块保留时间。请使用正数的 Go 时长，例如 `72h`。值无效时会记录警告并采用 `168h`。参见[推理日志和追踪](user-guide/observability.md#inference-logs-and-traces)。 | `168h` | Server |
+
 ### 用量跟踪配置 { #usage-tracking-configuration }
 
 | 变量                                           | 说明                                                                                                                                                                                                                                        | 默认值      | 适用对象 |
@@ -190,6 +208,7 @@ TLS 协议版本配置会写入 `GPUSTACK_GATEWAY_MIRROR_INGRESS_NAME` 指定的
 |------------------------------------------------------------------|---------------------------------------------------------------------------------------------------------------------------------|---------|----------------|
 | `GPUSTACK_WORKER_HEARTBEAT_INTERVAL`                             | Worker 心跳间隔，单位为秒。                                                                                           | `30`    | Worker         |
 | `GPUSTACK_WORKER_STATUS_SYNC_INTERVAL`                           | Worker 状态同步间隔，单位为秒。                                                                              | `30`    | Worker         |
+| `GPUSTACK_KV_TRANSFER_IFNAME`                                    | Worker 启动时读取此变量，用来指定内置 vLLM NIXL 和 SGLang NIXL 部署的 KV 传输接口。示例包括 Linux 接口 `ens5f0`、RDMA HCA 端口 `mlx5_2:1`，以及以逗号分隔的设备列表 `ens5f0,ens6f0`。参见 [KV 传输接口](user-guide/pd-disaggregation.md#the-kv-transfer-interface)。 | (empty) | Worker         |
 | `GPUSTACK_WORKER_UNREACHABLE_CHECK_MODE`                         | Worker 不可达检测模式。可选值：`auto`、`enabled`、`disabled`。`auto` 在 Worker 数量 > 50 时禁用检测。            | `auto`  | Server         |
 | `GPUSTACK_WORKER_HEARTBEAT_GRACE_PERIOD`                         | Worker 心跳宽限期，单位为秒。                                                                                       | `150`   | Server         |
 | `GPUSTACK_MODEL_INSTANCE_RESCHEDULE_GRACE_PERIOD`                | 模型实例重新调度宽限期，单位为秒。                                                                              | `300`   | Server         |
@@ -227,7 +246,7 @@ TLS 协议版本配置会写入 `GPUSTACK_GATEWAY_MIRROR_INGRESS_NAME` 指定的
 | `GPUSTACK_MODEL_RAM_CLAIM`                              | 用户声明的 RAM 需求（单位为字节），供调度器进行容量规划。设置 `GPUSTACK_NON_MODEL_WORKLOAD=true` 时，还会作为容器内存限制，必须为不小于 64 MiB（67108864 字节）的整数。 | (empty) | 模型 |
 | `GPUSTACK_MODEL_VRAM_CLAIM`                               | 用户声明的模型 VRAM 需求（单位为 Byte），供调度器进行容量规划。                                                                                                                                                                                                                        | (empty) | 模型          |
 | `GPUSTACK_APPLY_QWEN3_RERANKER_TEMPLATES`                 | 向请求体应用 Qwen3 reranker 模板。使用方法请参阅 https://huggingface.co/Qwen/Qwen3-Reranker-0.6B。                                                                                                                                                                                                    | (empty) | 模型          |
-| `GPUSTACK_SKIP_MODEL_EVALUATION`                          | 在部署时跳过模型评估或验证步骤。                                                                                                                                                                                                                                                            | (empty) | 模型          |
+| `GPUSTACK_SKIP_MODEL_EVALUATION`                          | 在部署顶层 `env` 中设置非空值（例如 `1`），模型元数据评估出错时仍可继续预检。模型目录的规格可以提供该变量的默认值。预检照常校验输入，并在条件允许时估算资源需求。对于 PD，此设置还会跳过 P/D 配对检查和早期卡型检查。实际调度和启动时的检查照常执行。 | (empty) | 模型          |
 | `GPUSTACK_MANUAL_DP` | GPUStack 2.3.1 之后新增。设为 `1`，可在新版 vLLM MP 部署中保留通过多个独立部署手动部署 DP 的方式。 | `0` | 模型 |
 | `GPUSTACK_SKIP_GPU_COUNT_CHECK`                           | 跳过“手动选择的 GPU 数量必须等于并行 world size（tp×pp×dp）”的验证。仅在手动选择 GPU 时生效，不影响自动调度。适用于并行参数有意不同于所选 GPU 数量的手动单节点部署。 | (empty) | 模型          |
 | `GPUSTACK_DISABLE_METRICS`                                | 禁用模型指标的暴露和采集。                                                                                                                                                                                                                                                                        | (empty) | 模型          |

@@ -1,5 +1,6 @@
 import asyncio
 import logging
+from dataclasses import replace
 from typing import Optional
 from unittest.mock import patch
 
@@ -7,8 +8,17 @@ import pytest
 from sqlmodel import SQLModel
 from sqlalchemy.orm import Session
 
-from gpustack.mixins.active_record import CommitEvent, send_post_commit_events
+from gpustack.mixins.active_record import (
+    ActiveRecordMixin,
+    CommitEvent,
+    send_post_commit_events,
+)
 
+from gpustack.schemas.cache_services import (
+    CacheService,
+    CacheServiceInstance,
+    CacheServiceStateEnum,
+)
 from gpustack.server.bus import (
     Event,
     EventBus,
@@ -17,7 +27,11 @@ from gpustack.server.bus import (
     event_field,
     resolve_event_id,
 )
-from gpustack.server.coordinator.cache import clear_all_caches, get_change_detector
+from gpustack.server.coordinator.cache import (
+    EventCacheManager,
+    clear_all_caches,
+    get_change_detector,
+)
 
 
 @pytest.mark.asyncio
@@ -326,6 +340,15 @@ def _crossed_instances(event: Event) -> Event:
     return Event.from_dict(event.to_dict())
 
 
+def test_unknown_diff_is_preserved_by_replace_and_stays_local():
+    event = Event(type=EventType.UPDATED, data={"id": 17}, changes_unknown=True)
+
+    assert replace(event).changes_unknown
+    assert event == replace(event, changes_unknown=False)
+    assert "changes_unknown" not in event.to_dict()
+    assert not _crossed_instances(event).changes_unknown
+
+
 def test_cross_instance_delete_payload_is_id_only():
     """The shape every consumer has to tolerate, pinned.
 
@@ -467,6 +490,96 @@ def test_every_configurable_content_source_is_registered():
     ):
         topic = model.__name__.lower()
         assert get_model_for_topic(topic) is model, topic
+
+
+@pytest.fixture(
+    params=[
+        (CacheService, {"provider_name": "LMCache"}),
+        (CacheServiceInstance, {"cache_service_id": 7, "worker_id": 3}),
+    ],
+    ids=["service", "instance"],
+)
+def cache_row(request):
+    model, fields = request.param
+    return model.model_validate({"id": 17, "name": "cache", "cluster_id": 1, **fields})
+
+
+@pytest.mark.asyncio
+async def test_cross_instance_cache_creation_reaches_subscriber(cache_row):
+    row = cache_row
+    model = type(row)
+    topic = model.__name__.lower()
+    bus = EventBus()
+    subscriber = bus.subscribe(topic, source="test")
+
+    with (
+        patch("gpustack.server.coordinator.cache._cache_manager", EventCacheManager()),
+        patch("gpustack.server.db.async_session", _FakeSession),
+        patch.object(model, "one_by_id", return_value=row),
+    ):
+        await bus._process_coordinator_event(
+            Event(type=EventType.CREATED, data={"id": row.id}), topic
+        )
+        delivered = await asyncio.wait_for(subscriber.receive(), timeout=1)
+
+    assert delivered.type == EventType.CREATED
+    assert delivered.data is row
+
+
+@pytest.mark.asyncio
+async def test_first_remote_cache_update_after_preload_reports_changes(cache_row):
+    from gpustack.server.server import Server
+
+    model = type(cache_row)
+    topic = model.__name__.lower()
+    changes = {"state": CacheServiceStateEnum.RUNNING}
+    if isinstance(cache_row, CacheServiceInstance):
+        changes["port"] = 5000
+    updated = model.model_validate({**cache_row.model_dump(), **changes})
+    server = Server(config=None, worker_process=None)
+    server._coordinator = _FakeDistributedCoordinator()
+    bus = EventBus()
+    subscriber = bus.subscribe(topic, source="test")
+
+    with (
+        patch("gpustack.server.coordinator.cache._cache_manager", EventCacheManager()),
+        patch("gpustack.server.server.async_session", _FakeSession),
+        patch.object(ActiveRecordMixin, "all", return_value=[]),
+        patch.object(model, "all", return_value=[cache_row]),
+        patch("gpustack.server.db.async_session", _FakeSession),
+        patch.object(model, "one_by_id", return_value=updated),
+    ):
+        await server._preload_change_detector_cache()
+        await bus._process_coordinator_event(
+            Event(type=EventType.UPDATED, data={"id": cache_row.id}), topic
+        )
+        delivered = await asyncio.wait_for(subscriber.receive(), timeout=1)
+
+    for field, value in changes.items():
+        assert delivered.changed_fields[field] == (getattr(cache_row, field), value)
+
+
+@pytest.mark.asyncio
+async def test_coalescing_preserves_an_unknown_remote_diff(cache_row):
+    model = type(cache_row)
+    topic = model.__name__.lower()
+    bus = EventBus()
+    subscriber = bus.subscribe(topic, source="test")
+    observer = bus.subscribe(topic, source="test")
+    with (
+        patch("gpustack.server.coordinator.cache._cache_manager", EventCacheManager()),
+        patch("gpustack.server.db.async_session", _FakeSession),
+        patch.object(model, "one_by_id", return_value=cache_row),
+    ):
+        for first in (True, False):
+            await bus._process_coordinator_event(
+                Event(type=EventType.UPDATED, data={"id": cache_row.id}), topic
+            )
+            observed = await asyncio.wait_for(observer.receive(), timeout=1)
+            assert observed.changes_unknown is first
+        delivered = await asyncio.wait_for(subscriber.receive(), timeout=1)
+        assert delivered.changes_unknown
+        assert delivered.changed_fields == {}
 
 
 async def _deliver(event_type, warm_cache):
@@ -721,3 +834,133 @@ async def test_local_write_sharpens_changed_fields_of_a_later_remote_event():
 
     delivered = subscriber.queue.get_nowait()
     assert delivered.changed_fields.get("state") == ("READY", "NOT_READY")
+
+
+@pytest.mark.asyncio
+async def test_coalesced_diff_spans_only_updates_queued_for_this_subscriber():
+    slow, fast = Subscriber(), Subscriber()
+    changes = [
+        {"state": ("pending", "running")},
+        {"port": (None, 123)},
+        {"state": ("running", "pending")},
+    ]
+    for diff in changes:
+        event = Event(type=EventType.UPDATED, data={"id": 9}, changed_fields=diff)
+        await slow.enqueue(event)
+        await fast.enqueue(event)
+        assert (await fast.receive()).changed_fields == diff
+    assert (await slow.receive()).changed_fields == {
+        "state": (["pending"], ["pending"]),
+        "port": (None, 123),
+    }
+
+
+@pytest.mark.asyncio
+async def test_coalesced_relationship_deltas_keep_additions_and_removals():
+    from types import SimpleNamespace
+    from gpustack.schemas.model_routes import ModelRoute
+
+    subscriber = Subscriber()
+    route = ModelRoute.model_construct(id=3)
+    a, b, c = (SimpleNamespace(id=i) for i in (1, 2, 3))
+    x = SimpleNamespace(id=None, name="x")
+    y = SimpleNamespace(id=None, name="y")
+    for delta in [([a], [b, x, y]), ([b], [c])]:
+        await subscriber.enqueue(
+            Event(
+                type=EventType.UPDATED,
+                id=3,
+                data=route,
+                changed_fields={"route_targets": delta},
+            )
+        )
+    assert subscriber.queue.qsize() == 1
+    assert (await subscriber.receive()).changed_fields["route_targets"] == (
+        [a],
+        [x, y, c],
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mixed", [False, True])
+async def test_list_column_membership_merges_remote_and_local_history(mixed):
+    from pydantic import BaseModel
+
+    from gpustack.server.coordinator.cache import ChangeDetector
+
+    class Row(BaseModel):
+        id: int
+        members: list
+
+    detector = ChangeDetector("sample")
+    a, b, c, d = ({"id": i} for i in range(4))
+    rows = [Row(id=7, members=members) for members in ([a, d], [b], [a, c])]
+    first = detector.detect_changes(rows[0], rows[1])
+    second = (
+        {"members": ([rows[1].members], [rows[2].members])}
+        if mixed
+        else detector.detect_changes(rows[1], rows[2])
+    )
+    subscriber = Subscriber()
+    for row, changes in zip(rows[1:], (first, second)):
+        await subscriber.enqueue(
+            Event(type=EventType.UPDATED, data=row, changed_fields=changes)
+        )
+    assert (await subscriber.receive()).changed_fields["members"] == ([d], [c])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bare_first", [False, True])
+@pytest.mark.parametrize("remote_unknown", [False, True])
+async def test_coalescing_with_bare_update_keeps_latest_diff(
+    bare_first, remote_unknown
+):
+    subscriber = Subscriber()
+    bare = Event(type=EventType.UPDATED, data={"id": 9}, changes_unknown=remote_unknown)
+    detailed = Event(
+        type=EventType.UPDATED,
+        data={"id": 9},
+        changed_fields={"state_message": ("old", "new")},
+    )
+    for event in (bare, detailed) if bare_first else (detailed, bare):
+        await subscriber.enqueue(event)
+    merged = await subscriber.receive()
+    assert merged.changed_fields == (detailed.changed_fields if bare_first else {})
+    assert merged.changes_unknown == (remote_unknown or not bare_first)
+
+
+@pytest.mark.asyncio
+async def test_coalesced_known_empty_updates_keep_their_known_diff():
+    subscriber = Subscriber()
+    for _ in range(2):
+        await subscriber.enqueue(Event(type=EventType.UPDATED, data={"id": 9}))
+    merged = await subscriber.receive()
+    assert merged.changed_fields == {}
+    assert not merged.changes_unknown
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("remote_first", [False, True])
+@pytest.mark.parametrize(
+    ("old", "new"),
+    [({"a": 1}, {"b": 2}), (None, None), (None, {"b": 2}), ({"a": 1}, None)],
+)
+async def test_coalesced_scalar_has_local_history_shape(remote_first, old, new):
+    subscriber = Subscriber()
+    middle = {"a": 2}
+    before = [] if old is None else [old]
+    after = [] if new is None else [new]
+    changes = (
+        ((old, middle), ([middle], after))
+        if remote_first
+        else ((before, [middle]), (middle, new))
+    )
+    for change in changes:
+        await subscriber.enqueue(
+            Event(
+                type=EventType.UPDATED,
+                data={"id": 9},
+                changed_fields={"config": change},
+            )
+        )
+    assert (await subscriber.receive()).changed_fields["config"] == (before, after)

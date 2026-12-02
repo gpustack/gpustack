@@ -115,6 +115,24 @@ warning.
 | `GPUSTACK_HIGRESS_EXT_AUTH_TIMEOUT_MS`                | Gateway authentication call timeout, in milliseconds.    | `gateway_plugin.gpustack-ext-auth.config.authz.timeout`    | `30000`                              | Server     |
 | `GPUSTACK_GATEWAY_AI_STATISTICS_PLUGIN_CONTENT_TYPES` | Comma-separated content types metered for token usage.   | `gateway_plugin.ai-statistics.config.enable_content_types` | `application/json,text/event-stream` | Server     |
 
+### Inference Observability Configuration
+
+| Variable | Description | Default | Scope |
+| --- | --- | --- | --- |
+| `GPUSTACK_DISABLE_TRACING` | Disable GPUStack-managed trace export and embedded Tempo. | `false` | Server & Worker |
+| `GPUSTACK_TRACE_OTLP_ENDPOINT` | External OTLP/gRPC `host:port` for trace export. Setting it replaces the default embedded Tempo receiver. | — | Server & Worker |
+| `GPUSTACK_TRACE_ADVERTISE_ENDPOINT` | External OTLP/gRPC receiver `host:port` advertised in new Worker registration commands. GPUStack ignores this setting when Server trace ingest is enabled, including with built-in Tempo. | — | Server |
+| `GPUSTACK_TRACE_QUERY_URL` | Tempo HTTP(S) base URL for querying traces in deployment details. | — | Server |
+| `GPUSTACK_LOG_OTLP_ENDPOINT` | Full OTLP/HTTP logs ingest URL, such as `http://<collector-host>:4318/v1/logs`. Setting it enables structured log export. | — | Server & Worker |
+| `GPUSTACK_LOG_REDACT_PATTERNS` | A JSON array of non-empty RE2 patterns to mask matches in exported logs. See [Redact Exported Logs](user-guide/observability.md#redact-exported-logs). | `[]` | Server & Worker |
+
+### Trace Storage Configuration
+
+| Variable | Description | Default | Scope |
+| --- | --- | --- | --- |
+| `GPUSTACK_BUILTIN_TEMPO_OTLP_LISTEN_ADDRESS` | Bind IP for the embedded Docker Tempo OTLP/gRPC receiver (default port `4317`). Keep the loopback default for remote Workers. Their local trace proxy sends spans through the authenticated Server API, and Tempo client certificates stay on the Server. | `127.0.0.1` | Server |
+| `GPUSTACK_BUILTIN_TEMPO_RETENTION` | Block retention for embedded Docker Tempo. Use a positive Go duration such as `72h`. An invalid value logs a warning and falls back to `168h`. See [Inference Logs and Traces](user-guide/observability.md#inference-logs-and-traces). | `168h` | Server |
+
 ### Usage Tracking Configuration
 
 | Variable                                           | Description                                                                                                                                                                                                                                        | Default      | Applies to |
@@ -201,6 +219,7 @@ These weights and windows apply to deployments that declare roles — a prefill-
 |------------------------------------------------------------------|---------------------------------------------------------------------------------------------------------------------------------|---------|----------------|
 | `GPUSTACK_WORKER_HEARTBEAT_INTERVAL`                             | Worker heartbeat interval in seconds.                                                                                           | `30`    | Worker         |
 | `GPUSTACK_WORKER_STATUS_SYNC_INTERVAL`                           | Worker status synchronization interval in seconds.                                                                              | `30`    | Worker         |
+| `GPUSTACK_KV_TRANSFER_IFNAME`                                    | Worker startup setting for the KV transfer interface in built-in vLLM NIXL and SGLang NIXL deployments. Examples include the Linux interface `ens5f0`, the RDMA HCA port `mlx5_2:1`, and a comma-separated device list such as `ens5f0,ens6f0`. See [KV interface selection](user-guide/pd-disaggregation.md#the-kv-transfer-interface). | (empty) | Worker         |
 | `GPUSTACK_WORKER_UNREACHABLE_CHECK_MODE`                         | Worker unreachable check mode. Options: `auto`, `enabled`, `disabled`. `auto` disables check when worker count > 50.            | `auto`  | Server         |
 | `GPUSTACK_WORKER_HEARTBEAT_GRACE_PERIOD`                         | Worker heartbeat grace period in seconds.                                                                                       | `150`   | Server         |
 | `GPUSTACK_MODEL_INSTANCE_RESCHEDULE_GRACE_PERIOD`                | Model instance reschedule grace period in seconds.                                                                              | `300`   | Server         |
@@ -238,7 +257,7 @@ These weights and windows apply to deployments that declare roles — a prefill-
 | `GPUSTACK_MODEL_RAM_CLAIM`                              | User-declared RAM requirement (in bytes) for scheduler capacity planning. With `GPUSTACK_NON_MODEL_WORKLOAD=true`, also sets the container memory limit and must be an integer of at least 64 MiB (67108864 bytes). | (empty) | Model |
 | `GPUSTACK_MODEL_VRAM_CLAIM`                               | User-declared VRAM requirement (in Byte) for the model, used by the scheduler for capacity planning.                                                                                                                                                                                                                        | (empty) | Model          |
 | `GPUSTACK_APPLY_QWEN3_RERANKER_TEMPLATES`                 | Apply Qwen3 reranker templates to the request body. See instructions in https://huggingface.co/Qwen/Qwen3-Reranker-0.6B.                                                                                                                                                                                                    | (empty) | Model          |
-| `GPUSTACK_SKIP_MODEL_EVALUATION`                          | Skips the model evaluation or validation step during deployment.                                                                                                                                                                                                                                                            | (empty) | Model          |
+| `GPUSTACK_SKIP_MODEL_EVALUATION`                          | Set a non-empty value such as `1` in the deployment's top-level `env` to continue the preview after model metadata evaluation errors. Catalog model specs can supply this value as a default. The preview still validates inputs and estimates resources when possible. For PD, the flag also skips P/D pairing checks and the early accelerator type check. Actual scheduling and startup checks still apply. | (empty) | Model          |
 | `GPUSTACK_MANUAL_DP`                                      | Added after GPUStack 2.3.1. Set to `1` to preserve manual DP across separate deployments with newer vLLM MP versions.                                                                                                                                                                                                       | `0`     | Model          |
 | `GPUSTACK_SKIP_GPU_COUNT_CHECK`                           | Skips the validation that the manually selected GPU count must equal the parallelism world size (tp×pp×dp). Only takes effect when GPUs are manually selected; auto-scheduling is never affected. Use for manual single-node deployments where the parallelism parameters intentionally differ from the selected GPU count. | (empty) | Model          |
 | `GPUSTACK_DISABLE_METRICS`                                | Disables metric expose and collection for the model.                                                                                                                                                                                                                                                                        | (empty) | Model          |

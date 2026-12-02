@@ -1,8 +1,11 @@
+import json
+from pathlib import Path
+
 import pytest
-from tenacity import retry, stop_after_attempt, wait_fixed
 from transformers import PretrainedConfig
 from gpustack.utils import hub, model_config
 from gpustack.utils.hub import (
+    FileEntry,
     get_hugging_face_model_min_gguf_path,
     get_model_scope_model_min_gguf_path,
     get_model_weight_size,
@@ -10,6 +13,7 @@ from gpustack.utils.hub import (
     match_model_scope_file_paths,
     read_repo_file_content,
 )
+from gpustack.worker.downloaders import select_model_scope_file_info
 from gpustack.schemas.models import (
     Model,
     SourceEnum,
@@ -55,113 +59,137 @@ def test_hub_auth_errors_report_restricted_access(monkeypatch, status):
         )
 
 
-def test_get_hub_model_weight_size():
-    model_to_weight_sizes = [
+@pytest.fixture(
+    params=json.loads(
+        (Path(__file__).parents[1] / "fixtures/hub/weight_metadata.json").read_text()
+    ),
+    ids=lambda metadata: metadata["name"],
+)
+def weight_metadata(request):
+    return request.param
+
+
+@pytest.mark.parametrize("source", [SourceEnum.HUGGING_FACE, SourceEnum.MODEL_SCOPE])
+def test_get_hub_model_weight_size(monkeypatch, weight_metadata, source):
+    repo_id = f"fixtures/{weight_metadata['name']}"
+
+    def hf_files(self, path, recursive=False):
+        assert path == repo_id
+        assert recursive is False
+        return [
+            {"name": f"{repo_id}/{file['path']}", "size": file["size"], "type": "file"}
+            for file in weight_metadata["files"]
+        ]
+
+    def ms_files(self, model_id, recursive=True):
+        assert model_id == repo_id
+        assert recursive is False
+        return [
+            {"Path": file["path"], "Size": file["size"]}
+            for file in weight_metadata["files"]
+        ]
+
+    monkeypatch.setattr(hub.HfFileSystem, "ls", hf_files)
+    monkeypatch.setattr(hub.HubApi, "get_model_files", ms_files)
+    monkeypatch.setattr(hub, "load_cache", lambda *args: (None, False))
+    monkeypatch.setattr(hub, "save_cache", lambda *args: True)
+    model_id_field = (
+        "huggingface_repo_id"
+        if source == SourceEnum.HUGGING_FACE
+        else "model_scope_model_id"
+    )
+    model = Model(source=source, **{model_id_field: repo_id})
+
+    assert get_model_weight_size(model) == weight_metadata["expected_size"]
+
+
+def test_get_hf_min_gguf_file_skips_mmproj(monkeypatch):
+    # mmproj files sort before the main weights alphabetically; the main
+    # model must be selected regardless of ordering or quantization match.
+    files = [
+        "mmproj-vllm-d3-mini-Q8_0.gguf",
+        "vllm-d3-mini-Q8_0.gguf",
+    ]
+    monkeypatch.setattr(
+        'gpustack.utils.hub.HfApi.list_repo_files', lambda self, model_id: files
+    )
+
+    got = get_hugging_face_model_min_gguf_path('ggml-org/vllm-d3-mini-GGUF')
+    assert got == "vllm-d3-mini-Q8_0.gguf"
+
+
+@pytest.mark.parametrize(
+    "path,expected",
+    [
+        ("mmproj-vllm-d3-mini-Q8_0.gguf", True),
+        # Case-insensitive: fnmatch is case-sensitive on Linux.
+        ("MMPROJ-vllm-d3-mini-Q8_0.GGUF", True),
+        # File-name matching only: a cache directory whose name contains
+        # "mmproj" must not disqualify main weights.
+        ("/srv/mmproj-cache/huggingface/org/model/model-Q8_0.gguf", False),
         (
-            Model(
-                source=SourceEnum.HUGGING_FACE,
-                huggingface_repo_id="Qwen/Qwen2-0.5B-Instruct",
-            ),
-            988_097_824,
+            "/var/lib/gpustack/cache/model_scope/ggml-org/m/vllm-d3-mini-Q8_0.gguf",
+            False,
         ),
-        (
-            Model(
-                source=SourceEnum.HUGGING_FACE,
-                huggingface_repo_id="Qwen/Qwen2-VL-7B-Instruct",
-            ),
-            16_582_831_200,
-        ),
-        (
-            Model(
-                source=SourceEnum.HUGGING_FACE,
-                huggingface_repo_id="Qwen/Qwen2.5-72B-Instruct-GPTQ-Int4",
-            ),
-            41_621_048_632,
-        ),
-        (
-            Model(
-                source=SourceEnum.HUGGING_FACE,
-                huggingface_repo_id="unsloth/Llama-3.3-70B-Instruct-bnb-4bit",
-            ),
-            39_518_238_055,
-        ),
-        (
-            Model(
-                source=SourceEnum.HUGGING_FACE,
-                huggingface_repo_id="deepseek-ai/DeepSeek-R1",
-            ),
-            688_586_727_753,
-        ),
-        (
-            Model(
-                source=SourceEnum.HUGGING_FACE,
-                huggingface_repo_id="Systran/faster-whisper-large-v3",
-            ),
-            3_087_284_237,
-        ),
-        (
-            Model(
-                source=SourceEnum.MODEL_SCOPE,
-                model_scope_model_id="Qwen/Qwen2-0.5B-Instruct",
-            ),
-            988_097_824,
-        ),
-        (
-            Model(
-                source=SourceEnum.MODEL_SCOPE,
-                model_scope_model_id="Qwen/Qwen2-VL-7B-Instruct",
-            ),
-            16_582_831_200,
-        ),
-        (
-            Model(
-                source=SourceEnum.MODEL_SCOPE,
-                model_scope_model_id="Qwen/Qwen2.5-72B-Instruct-GPTQ-Int4",
-            ),
-            41_621_048_632,
-        ),
-        (
-            Model(
-                source=SourceEnum.MODEL_SCOPE,
-                model_scope_model_id="unsloth/Llama-3.3-70B-Instruct-bnb-4bit",
-            ),
-            39_518_238_055,
-        ),
-        (
-            Model(
-                source=SourceEnum.MODEL_SCOPE,
-                model_scope_model_id="deepseek-ai/DeepSeek-R1",
-            ),
-            688_586_727_753,
-        ),
-        (
-            Model(
-                source=SourceEnum.MODEL_SCOPE,
-                model_scope_model_id="gpustack/faster-whisper-large-v3",
-            ),
-            3_087_284_237,
-        ),
-        (
-            Model(
-                source=SourceEnum.MODEL_SCOPE,
-                model_scope_model_id="gpustack/CosyVoice2-0.5B",
-            ),
-            2_557_256_546,
-            # The CosyVoice2-0.5B repository contains a subdirectory named CosyVoice-BlankEN,
-            # which is optional and should be excluded from weight calculations.
-        ),
+    ],
+)
+def test_is_mmproj_file(path, expected):
+    assert hub.is_mmproj_file(path) is expected
+
+
+@pytest.mark.parametrize(
+    "path,expected",
+    [
+        # Repo-relative matching also catches a projector that lives in an
+        # "mmproj/" subfolder with a plain file name.
+        ("mmproj/vllm-d3-mini-Q8_0.gguf", True),
+        ("MMProj/vllm-d3-mini-Q8_0.gguf", True),
+        ("mmproj-vllm-d3-mini-Q8_0.gguf", True),
+        ("vllm-d3-mini-Q8_0.gguf", False),
+        ("subdir/vllm-d3-mini-Q8_0.gguf", False),
+    ],
+)
+def test_is_mmproj_repo_path(path, expected):
+    assert hub.is_mmproj_repo_path(path) is expected
+
+
+def test_get_ms_min_gguf_file_skips_mmproj(monkeypatch):
+    files = [
+        "mmproj-vllm-d3-mini-Q8_0.gguf",
+        "vllm-d3-mini-Q8_0.gguf",
+    ]
+    monkeypatch.setattr(
+        'gpustack.utils.hub.HubApi.get_model_files',
+        lambda self, model_id, recursive=True: [{"Path": f} for f in files],
+    )
+
+    got = get_model_scope_model_min_gguf_path('ggml-org/vllm-d3-mini-GGUF')
+    assert got == "vllm-d3-mini-Q8_0.gguf"
+
+
+def _ms_source(file_path):
+    from gpustack.schemas.models import ModelSource, SourceEnum
+
+    return ModelSource(
+        source=SourceEnum.MODEL_SCOPE,
+        model_scope_model_id='ggml-org/vllm-d3-mini-GGUF',
+        model_scope_file_path=file_path,
+    )
+
+
+def test_select_model_scope_file_info_keeps_main_file_first():
+    # The first entry feeds resolved_path; the projector must never sort
+    # ahead of the main weights, even when the user pattern also matches it.
+    files = [
+        FileEntry('mmproj-vllm-d3-mini-Q8_0.gguf', 366894720),
+        FileEntry('vllm-d3-mini-Q8_0.gguf', 5157835264),
     ]
 
-    for model, expected_weight_size in model_to_weight_sizes:
-        computed = get_hub_model_weight_size_with_retry(model)
-        assert (
-            computed == expected_weight_size
-        ), f"weight_size mismatch for {model}, computed: {computed}, expected: {expected_weight_size}"
-
-
-@retry(stop=stop_after_attempt(3), wait=wait_fixed(2))
-def get_hub_model_weight_size_with_retry(model: Model) -> int:
-    return get_model_weight_size(model)
+    got = select_model_scope_file_info(files, _ms_source('*Q8_0.gguf'))
+    assert [f.rfilename for f in got] == [
+        'vllm-d3-mini-Q8_0.gguf',
+        'mmproj-vllm-d3-mini-Q8_0.gguf',
+    ]
 
 
 def test_get_hf_min_gguf_file():

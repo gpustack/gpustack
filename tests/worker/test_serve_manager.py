@@ -27,10 +27,12 @@ from gpustack.schemas.models import (
     DistributedServers,
     ModelInstanceSubordinateWorker,
     ModelInstanceStateEnum,
+    ModelInstanceWorkload,
     SourceEnum,
 )
 from gpustack.server.bus import Event, EventType
 from gpustack.worker import log_sources
+from gpustack.worker.log_export import EngineLogExport
 from gpustack.worker.log_sources import (
     CappedLogWriter,
     ServeLogKind,
@@ -70,7 +72,7 @@ from gpustack.worker.serve_manager import (
     _LogPersistence,
 )
 from gpustack_runtime.deployer import WorkloadStatusStateEnum
-from tests.utils.model import new_model, new_model_instance
+from tests.utils.model import new_model, new_model_instance, new_model_instance_workload
 
 
 def _fake_stop_event(max_waits: int = 100):
@@ -183,6 +185,15 @@ def _get_workload_sequence(states):
         return remaining.pop(0) if len(remaining) > 1 else remaining[0]
 
     return next_state
+
+
+def test_invalid_log_endpoint_skips_engine_archives(tmp_path):
+    cfg = SimpleNamespace(
+        log_dir=str(tmp_path), log_otlp_endpoint="http://collector:4318"
+    )
+    manager = ServeManager(lambda: 1, MagicMock(), cfg)
+    assert manager._log_export is None
+    assert not (tmp_path / "engine-export").exists()
 
 
 def _build_serve_manager(worker_id: int = 1):
@@ -1740,6 +1751,58 @@ def test_cleanup_old_logs_keeps_only_current_and_previous_restart(tmp_path: Path
         f"{mid}.container.1.log",
         f"{mid}.container.2.log",
     ]
+
+
+@pytest.mark.parametrize("delete_instance", [False, True])
+def test_worker_registers_and_retires_managed_engine_archives(
+    tmp_path, delete_instance
+):
+    manager, _clients = _build_serve_manager(worker_id=1)
+    serve_dir = tmp_path / "serve"
+    manager._serve_log_dir = str(serve_dir)
+    manager._log_export = EngineLogExport(tmp_path)
+    instance = new_model_instance(19, "managed", 5, worker_id=1)
+    instance.cluster_id = 2
+    instance.restart_count = 4
+    instance.distributed_servers = DistributedServers(
+        orchestration_mode="managed", workloads=[]
+    )
+    manager._record_log_sources(instance)
+    aliases = tmp_path / "engine-export/archives"
+    assert not aliases.exists()
+
+    instance.distributed_servers.workloads = [
+        ModelInstanceWorkload(**new_model_instance_workload(name=name, dp_rank=rank))
+        for rank, name in enumerate(("engine-a", "engine-b"))
+    ]
+    manager._record_log_sources(instance)
+    alias = next(aliases.iterdir())
+    assert alias.name.startswith("2.1.5.19.4.engine.")
+    for name, archive in log_sources.engine_log_targets(instance, 1):
+        path = (
+            container_log_path(serve_dir, instance.name, instance.id, 4)
+            if archive is None
+            else sidecar_container_log_path(
+                serve_dir, instance.name, instance.id, archive, 4
+            )
+        )
+        path.write_text(name)
+        assert (alias / path.name).read_text() == name
+
+    manager._cleanup_old_logs(instance.id, 5)
+    assert 4 in restart_log_dirs(serve_dir, instance.id)
+    engine_log = container_log_path(serve_dir, instance.name, instance.id, 4)
+    with engine_log.open("a") as stream:
+        stream.write("\nERROR final engine error\n")
+    if delete_instance:
+        manager._purge_instance_logs(instance.id)
+    else:
+        manager._cleanup_old_logs(instance.id, 6)
+    assert not restart_log_dirs(serve_dir, instance.id)
+    assert not engine_log.exists()
+    assert (
+        alias / "container.log"
+    ).read_text() == "engine-a\nERROR final engine error\n"
 
 
 def test_cleanup_old_logs_restart_zero_purges_all(tmp_path: Path):
@@ -3887,7 +3950,7 @@ def test_state_sync_waits_for_sglang_health_before_running(
         patch.object(manager, "_ensure_container_log_persistence"),
         patch.object(manager, "_get_model", return_value=model),
         patch.object(manager, "_get_health_check_path", return_value=health_check_path),
-        patch.object(manager, "_update_model_instance") as update,
+        patch.object(manager, "_report_model_instance") as update,
         patch(
             "gpustack.worker.serve_manager.get_meta_from_running_instance",
             return_value={},
@@ -3903,7 +3966,7 @@ def test_state_sync_waits_for_sglang_health_before_running(
         manager.sync_model_instances_state()
 
     update.assert_called_once_with(
-        mi.id, state=ModelInstanceStateEnum.RUNNING, state_message=""
+        mi, state=ModelInstanceStateEnum.RUNNING, state_message=""
     )
     requested_path = health_check_path or "/health"
     assert [call.args[0] for call in get.call_args_list] == [
@@ -3952,7 +4015,7 @@ def test_state_sync_continues_after_model_is_deleted(cache_deleted_model):
         patch.object(manager, "_is_provisioning", return_value=False),
         patch.object(manager, "_ensure_container_log_persistence"),
         patch.object(manager, "_get_health_check_path", return_value=None),
-        patch.object(manager, "_update_model_instance") as update,
+        patch.object(manager, "_report_model_instance") as update,
         patch(
             "gpustack.worker.serve_manager.get_meta_from_running_instance",
             return_value={},
@@ -3963,7 +4026,7 @@ def test_state_sync_continues_after_model_is_deleted(cache_deleted_model):
         manager.sync_model_instances_state()
 
     update.assert_called_once_with(
-        ready.id, state=ModelInstanceStateEnum.RUNNING, state_message=""
+        ready, state=ModelInstanceStateEnum.RUNNING, state_message=""
     )
 
 
@@ -4032,6 +4095,35 @@ def test_sglang_diffusion_readiness_with_unknown_or_known_version(
         get.assert_called_once_with(f"http://10.0.0.1:8000{expected_path}", timeout=5)
     else:
         get.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "version,expected_path",
+    [
+        ("0.5.5.post2", None),
+        ("0.5.5.post3", "/health"),
+        ("0.5.8", "/health"),
+    ],
+)
+def test_auto_role_readiness_uses_the_resolved_instance_version(version, expected_path):
+    model = new_model(
+        1,
+        "diffusion",
+        huggingface_repo_id="example/diffusion",
+        backend=BackendEnum.SGLANG,
+        categories=[CategoryEnum.IMAGE],
+        backend_version=None,
+    )
+    mi = new_model_instance(1, "diffusion", 1, worker_id=1)
+    mi.worker_ip, mi.port, mi.backend_version = "10.0.0.1", 8000, version
+    with patch("gpustack.worker.serve_manager.requests.get") as get:
+        get.return_value = SimpleNamespace(status_code=200)
+        assert is_ready(BackendEnum.SGLANG, mi, None, model) is True
+    if expected_path:
+        get.assert_called_once_with("http://10.0.0.1:8000/health", timeout=5)
+    else:
+        get.assert_not_called()
+    assert model.backend_version is None
 
 
 @pytest.mark.parametrize("status_code, expected_ready", [(200, True), (404, False)])
@@ -5474,3 +5566,99 @@ def test_component_health_waits_for_main_engine_manifest(component_health, caplo
     )
     state.sync()
     assert len(state.jobs) == 2
+
+
+@pytest.mark.parametrize(
+    'kind', ['missing_mode', 'no_router', 'missing_custom_command']
+)
+def test_router_without_a_resolved_launch_keeps_the_generic_probe(monkeypatch, kind):
+    from gpustack.schemas.models import DisaggregationSpec
+    from gpustack.schemas.pd_modes import PDMode
+    from gpustack.worker.serve_manager import is_inference_ready
+
+    model = _group_model()
+    model.backend = BackendEnum.CUSTOM
+    if kind == 'missing_custom_command':
+        model.disaggregation = DisaggregationSpec(mode='custom')
+    else:
+        monkeypatch.setattr(
+            'gpustack.server.pd_mode_catalog.get_pd_mode',
+            lambda name: None if kind == 'missing_mode' else PDMode(name='custom'),
+        )
+    router = _member(3, 'router')
+    router.worker_ip, router.port = '10.0.0.3', 9000
+    with patch('gpustack.worker.serve_manager.requests.post') as post:
+        post.return_value = SimpleNamespace(status_code=200)
+        assert is_inference_ready(router, model) is True
+    post.assert_not_called()
+
+
+def test_registered_backend_router_command_is_probed_through_the_manager():
+    from gpustack.schemas.models import DisaggregationSpec
+    from gpustack.schemas.inference_backend import InferenceBackend
+    from gpustack.worker.pd_router import apply_managed_router
+
+    manager, _ = _build_serve_manager()
+    model = _group_model()
+    model.disaggregation = DisaggregationSpec(mode='custom')
+    model.roles[-1].backend = 'router-custom'
+    definition = InferenceBackend(
+        backend_name='router-custom', default_run_command='router --port {{port}}'
+    )
+    projected = apply_managed_router(model, 'router', inference_backend=definition)
+    manager._router_backend = lambda model, role: definition
+    router = _member(3, 'router')
+    router.worker_ip, router.port = '10.0.0.3', 9000
+    with patch('gpustack.worker.serve_manager.requests.post') as post:
+        post.return_value = SimpleNamespace(status_code=200)
+        assert manager._probe_running_instance(router, projected, 15) is True
+    post.assert_called_once()
+
+
+@pytest.mark.parametrize('recipe_fallback', [True, False])
+@pytest.mark.parametrize(
+    'role_env,expected',
+    [
+        (None, True),
+        ({}, True),
+        ({'GPUSTACK_MODEL_INFERENCE_HEALTH_CHECK_ENABLED': 'false'}, False),
+    ],
+)
+def test_router_projection_keeps_backend_health_settings_in_manager_and_refresh(
+    recipe_fallback, role_env, expected
+):
+    from gpustack.schemas.inference_backend import InferenceBackend, VersionConfigDict
+    from gpustack.worker.serve_manager import _get_inference_health_check_config
+
+    manager, clientset = _build_serve_manager()
+    model = _group_model()
+    model.env = None
+    model.roles[-1].backend = 'router-custom'
+    model.roles[-1].env = role_env
+    definition = InferenceBackend(
+        backend_name='router-custom',
+        default_version='1',
+        default_env={
+            'GPUSTACK_MODEL_INFERENCE_HEALTH_CHECK_ENABLED': 'true',
+            'ADVERTISE_HOST': '{{worker_ip}}',
+        },
+        default_run_command=None if recipe_fallback else 'router --port {{port}}',
+        version_configs=VersionConfigDict(
+            root={
+                '1': {
+                    'image_name': 'router:1',
+                    'env': {'GPUSTACK_MODEL_INFERENCE_HEALTH_CHECK_INTERVAL': '42'},
+                }
+            }
+        ),
+    )
+    clientset.models.get.return_value = model
+    manager._inference_backend_manager.get_backend_by_name.return_value = definition
+    router = _member(3, 'router')
+    for projection in [manager._get_model(router), manager._refresh_model(router)]:
+        settings = _get_inference_health_check_config(projection, 'router')
+        assert settings['enabled'] is expected
+        assert settings['interval'] == 42
+        assert projection.env['ADVERTISE_HOST'] == '{{worker_ip}}'
+    assert model.roles[-1].env == role_env
+    assert model.env is None

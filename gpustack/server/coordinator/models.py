@@ -30,6 +30,12 @@ class _ModelRegistry:
         'modelinstance': lambda: _import_model(
             'gpustack.schemas.models', 'ModelInstance'
         ),
+        'cacheservice': lambda: _import_model(
+            'gpustack.schemas.cache_services', 'CacheService'
+        ),
+        'cacheserviceinstance': lambda: _import_model(
+            'gpustack.schemas.cache_services', 'CacheServiceInstance'
+        ),
         'modelfile': lambda: _import_model('gpustack.schemas.model_files', 'ModelFile'),
         'modelroute': lambda: _import_model(
             'gpustack.schemas.model_routes', 'ModelRoute'

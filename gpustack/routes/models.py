@@ -3,7 +3,7 @@ import logging
 import math
 import traceback
 from datetime import datetime, timezone
-from typing import Any, Dict, List, NamedTuple, Optional, Set, Tuple, Union
+from typing import Annotated, Any, Dict, List, NamedTuple, Optional, Set, Tuple, Union
 from fastapi import APIRouter, Depends, Query, Request, Response
 from pydantic import BaseModel
 from fastapi.responses import RedirectResponse, StreamingResponse
@@ -21,9 +21,27 @@ from gpustack.api.exceptions import (
     InternalServerErrorException,
     BadRequestException,
     ForbiddenException,
+    InvalidException,
     NotFoundException,
 )
 from gpustack.schemas.common import Pagination
+from gpustack.schemas.model_metrics import (
+    MetricRole,
+    MetricSection,
+    MetricView,
+    ModelMetrics,
+    ModelMonitoringCapabilities,
+    ModelResourceMetrics,
+)
+from gpustack.monitoring.models import (
+    collect_model_metrics,
+    parse_instance_ids as _monitoring_instance_ids,
+)
+from gpustack.monitoring.hardware import collect_model_resource_metrics
+from gpustack.monitoring.time_range import (
+    collect_monitoring_capabilities,
+    monitoring_interval,
+)
 from gpustack.schemas.inference_backend import is_custom_backend
 from gpustack.schemas.models import (
     CategoryEnum,
@@ -34,15 +52,16 @@ from gpustack.schemas.models import (
     get_backend,
     ModelListParams,
     shared_cache_service_ids_by_role,
+    role_backend_field,
 )
 from gpustack.schemas.cache_services import (
     CacheService,
     CacheServiceAttachedMetrics,
     ModelCacheMetricsPublic,
 )
-from gpustack.server.cache_service_metrics import (
+from gpustack.monitoring.prometheus import parse_window as parse_metrics_window
+from gpustack.monitoring.cache import (
     collect_model_cache_metrics,
-    parse_window as parse_metrics_window,
 )
 from gpustack.schemas.deployment_document import (
     OVERWRITABLE_FIELDS,
@@ -78,6 +97,7 @@ from gpustack.server.deps import (
 from gpustack.schemas.models import (
     ExtendedKVCacheConfig,
     LoraListEntry,
+    apply_decision_image_input_meta,
     Model,
     ModelCreate,
     ModelSpecBase,
@@ -87,6 +107,9 @@ from gpustack.schemas.models import (
     ModelsPublic,
     ScalingSchedule,
 )
+from gpustack.routes.plugins.decision_service.providers import (
+    assert_model_routes_accept_contract,
+)
 from gpustack.schemas.model_routes import (
     AccessPolicyEnum,
     ModelRoute,
@@ -94,7 +117,7 @@ from gpustack.schemas.model_routes import (
     TargetStateEnum,
 )
 from gpustack.schemas.links import ModelRoutePrincipalLink
-from gpustack.schemas.principals import PrincipalType, platform_principal_id
+from gpustack.schemas.principals import OrgRole, PrincipalType, platform_principal_id
 from gpustack.server.services import (
     ModelRouteService,
     ModelInstanceService,
@@ -133,7 +156,11 @@ from gpustack.routes.model_common import (
     model_state_stream_filter,
 )
 from gpustack.config.config import get_global_config
-from gpustack.utils.grafana import build_model_dashboard_url, resolve_grafana_base_url
+from gpustack.utils.grafana import (
+    build_model_dashboard_url,
+    model_monitoring_dashboard_params,
+    resolve_grafana_base_url,
+)
 from gpustack.utils.lora_model_source import lora_route_name_for
 from gpustack.utils.model_instance_workers import (
     get_model_instance_workloads,
@@ -282,8 +309,40 @@ async def get_model_dashboard(
     ctx: TenantContextDep,
     id: int,
     request: Request,
+    window: Optional[str] = None,
+    instance_ids: Optional[str] = None,
+    role: Optional[MetricRole] = None,
+    start: Optional[float] = None,
+    end: Optional[float] = None,
 ):
-    model = await _get_model(session=session, ctx=ctx, id=id)
+    extra_params = None
+    if any(value is not None for value in (window, instance_ids, role, start, end)):
+        model, selected, _, seconds = await _monitoring_population(
+            session, ctx, id, instance_ids, role or 'all', window or '1h', start, end
+        )
+        if not model.disaggregation and role not in (None, 'all'):
+            raise BadRequestException(message="The model dashboard has no role filter")
+        if instance_ids is not None and not selected:
+            raise BadRequestException(message="No instances match the selected role")
+        if (
+            model.disaggregation
+            and instance_ids is not None
+            and not any(i.role in ('prefill', 'decode', 'router') for i in selected)
+        ):
+            raise BadRequestException(
+                message="No supported PD roles match the selection"
+            )
+        extra_params = model_monitoring_dashboard_params(
+            model,
+            selected,
+            window_seconds=seconds,
+            role=role or 'all',
+            restrict_instances=instance_ids is not None,
+            start=start,
+            end=end,
+        )
+    else:
+        model = await _get_model(session=session, ctx=ctx, id=id)
 
     cfg = get_global_config()
 
@@ -300,6 +359,7 @@ async def get_model_dashboard(
         resolve_grafana_base_url(cfg, request),
         model,
         cluster_name=cluster.name if cluster is not None else None,
+        extra_params=extra_params,
         request=request,
     )
     if dashboard_url is None:
@@ -400,6 +460,136 @@ async def get_model_cache_metrics(
         attached,
         window_seconds,
         client=getattr(request.app.state, "http_client_no_proxy", None),
+    )
+
+
+async def _monitoring_population(
+    session, ctx, id, instance_ids, role, window, start=None, end=None
+):
+    # The router tier also enforces organization ownership. Keep direct handler
+    # calls and SYSTEM runtime credentials behind the same monitoring boundary.
+    if ctx is None or getattr(ctx.user, 'kind', None) == PrincipalType.SYSTEM:
+        raise ForbiddenException(message="Model monitoring requires a user principal")
+    ctx.assert_org_role(OrgRole.OWNER)
+    try:
+        seconds = (
+            monitoring_interval(parse_metrics_window(window)).seconds
+            if start is None and end is None
+            else monitoring_interval(0, start, end).seconds
+        )
+    except ValueError as exc:
+        raise BadRequestException(message="Invalid monitoring window") from exc
+    requested = _monitoring_instance_ids(instance_ids)
+    model = await Model.one_by_id(session, id, options=[selectinload(Model.instances)])
+    assert_resource_visible(ctx, model, not_found_message="Model not found")
+    if model.deleted_at is not None:
+        raise NotFoundException(message="Model not found")
+    visible = []
+    for instance in model.instances:
+        if instance.model_id != model.id or instance.deleted_at is not None:
+            continue
+        try:
+            assert_resource_visible(
+                ctx, instance, not_found_message="Model instance not found"
+            )
+        except NotFoundException:
+            continue
+        visible.append(instance)
+    if requested is not None and not requested.issubset({i.id for i in visible}):
+        raise NotFoundException(message="Model instance not found")
+    selected = [i for i in visible if requested is None or i.id in requested]
+    if role != 'all':
+        selected = [i for i in selected if i.role == role]
+    return model, sorted(selected, key=lambda instance: instance.id), visible, seconds
+
+
+@router.get("/{id}/metrics", response_model=ModelMetrics)
+async def get_model_metrics(
+    request: Request,
+    session: SessionDep,
+    ctx: TenantContextDep,
+    id: int,
+    window: str = '1h',
+    instance_ids: Optional[str] = None,
+    role: MetricRole = 'all',
+    view: MetricView = 'aggregate',
+    statistic: Annotated[
+        str,
+        Query(
+            pattern=r'^(avg|p50|p95|p99)(,(avg|p50|p95|p99)){0,3}$',
+            description=(
+                'Comma-separated latency trend statistics: avg, p50, p95, p99. '
+                'Defaults to all four. Interval summaries always include all four.'
+            ),
+        ),
+    ] = 'avg,p50,p95,p99',
+    section: MetricSection = 'all',
+    start: Optional[float] = None,
+    end: Optional[float] = None,
+) -> ModelMetrics:
+    """Engine observations for the authorized current instance population."""
+    model, instances, upstreams, seconds = await _monitoring_population(
+        session, ctx, id, instance_ids, role, window, start, end
+    )
+    return await collect_model_metrics(
+        model,
+        instances,
+        window_seconds=seconds,
+        role=role,
+        view=view,
+        statistics=tuple(dict.fromkeys(statistic.split(','))),
+        section=section,
+        upstream_instances=upstreams,
+        client=getattr(request.app.state, 'http_client_no_proxy', None),
+        ingress_context=(
+            'filtered' if instance_ids is not None or role != 'all' else 'deployment'
+        ),
+        **({'start': start, 'end': end} if start is not None else {}),
+    )
+
+
+@router.get("/{id}/resource-metrics", response_model=ModelResourceMetrics)
+async def get_model_resource_metrics(
+    request: Request,
+    session: SessionDep,
+    ctx: TenantContextDep,
+    id: int,
+    window: str = '1h',
+    instance_ids: Optional[str] = None,
+    role: MetricRole = 'all',
+    device_id: Optional[str] = None,
+    all_devices: bool = False,
+    start: Optional[float] = None,
+    end: Optional[float] = None,
+) -> ModelResourceMetrics:
+    """History of independently visible devices associated with the deployment."""
+    model, instances, _, seconds = await _monitoring_population(
+        session, ctx, id, instance_ids, role, window, start, end
+    )
+    return await collect_model_resource_metrics(
+        model,
+        instances,
+        ctx,
+        session,
+        window_seconds=seconds,
+        device_id=device_id,
+        all_devices=all_devices,
+        client=getattr(request.app.state, 'http_client_no_proxy', None),
+        **({'start': start, 'end': end} if start is not None else {}),
+    )
+
+
+@router.get("/{id}/monitoring-capabilities", response_model=ModelMonitoringCapabilities)
+async def get_model_monitoring_capabilities(
+    request: Request,
+    session: SessionDep,
+    ctx: TenantContextDep,
+    id: int,
+) -> ModelMonitoringCapabilities:
+    """Sanitized storage-policy hints behind the same Model visibility guard."""
+    model, _, _, _ = await _monitoring_population(session, ctx, id, None, 'all', '1h')
+    return await collect_monitoring_capabilities(
+        model.id, client=getattr(request.app.state, 'http_client_no_proxy', None)
     )
 
 
@@ -575,6 +765,7 @@ async def validate_model_in(
     *,
     cluster_id: Optional[int] = None,
     stored: Optional[Model] = None,
+    owner_principal_id: Optional[int] = None,
 ):
     from gpustack.validation.pd.common import effective_model_spec
 
@@ -584,7 +775,13 @@ async def validate_model_in(
     effective = effective_model_spec(model_in, stored)
     _validate_non_model_workload(effective)
     manual_dp = _validate_manual_dp_config(effective)
-    await validate_pd_config(session, model_in, cluster_id=cluster_id, stored=stored)
+    await validate_pd_config(
+        session,
+        model_in,
+        cluster_id=cluster_id,
+        stored=stored,
+        owner_principal_id=owner_principal_id,
+    )
 
     # API responses use short LoRA names; compare their stored form when
     # deciding whether a request only pauses an unchanged deployment.
@@ -633,13 +830,12 @@ async def validate_model_in(
 
         if param_gpu_layers:
             int_param_gpu_layers = safe_int(param_gpu_layers, None)
-            if (
-                not param_gpu_layers.isdigit()
-                or int_param_gpu_layers < 0
-                or int_param_gpu_layers > 999
+            # llama.cpp reads -1 as "auto" and -2 as "all".
+            if param_gpu_layers not in ("-1", "-2") and (
+                not param_gpu_layers.isdigit() or int_param_gpu_layers > 999
             ):
                 raise BadRequestException(
-                    message="Invalid backend parameter --gpu-layers. Please provide an integer in the range 0-999 (inclusive)."
+                    message="Invalid backend parameter --gpu-layers. Please provide -1 (auto), -2 (all), or an integer in the range 0-999 (inclusive)."
                 )
 
             if (
@@ -1101,7 +1297,7 @@ def _cache_declarations(
                 role.name,
                 ext,
                 role.backend or model_backend,
-                role.backend_version or model_version,
+                role_backend_field(role, "backend_version", model_version),
             )
         )
 
@@ -1511,6 +1707,26 @@ async def _assert_model_name_available(
     await _assert_route_name_available(session, model_in, target_org_id)
 
 
+async def _assert_model_update_name_available(
+    session: AsyncSession, model: Model, model_in: ModelUpdate
+) -> None:
+    """Reject a rename onto a name another model in the same Org holds.
+
+    Answers with the conflict create gives for a taken model name, before the
+    per-Org unique constraint would reject the write at flush.
+    """
+    if "name" not in model_in.model_fields_set or model_in.name == model.name:
+        return
+    existing = await Model.one_by_fields(
+        session,
+        {"name": model_in.name, "owner_principal_id": model.owner_principal_id},
+    )
+    if existing and existing.id != model.id:
+        raise AlreadyExistsException(
+            message=f"Model with name '{model_in.name}' already exists."
+        )
+
+
 async def _validate_model_spec(
     session: AsyncSession, model_in: ModelCreate, target_org_id: int
 ) -> None:
@@ -1523,7 +1739,7 @@ async def _validate_model_spec(
     model_in.scaling_schedule = _preserve_scaling_schedule_pause(
         model_in.scaling_schedule, allow_override=True
     )
-    await validate_model_in(session, model_in)
+    await validate_model_in(session, model_in, owner_principal_id=target_org_id)
     # Server-side assignment, after validation: validation must see the replica
     # count the caller submitted, not the schedule-driven one.
     apply_scaling_schedule_baseline(model_in)
@@ -1588,6 +1804,12 @@ async def _persist_model_create(
         model_in_dict["access_policy"] = AccessPolicyEnum.ALLOWED_PRINCIPALS
 
     model: Model = await Model.create(session, source=model_in_dict, auto_commit=False)
+    # The pre-create evaluation runs on a ModelSpec copy whose meta (this
+    # contract included) never reaches the persisted row, and nothing
+    # re-evaluates a stored model afterward — so the write path itself
+    # publishes the decision-API image-parameter contract, and the Model
+    # controller's categories/meta sync carries it onto the route.
+    apply_decision_image_input_meta(model)
     await append_revision(session, model, 1, created_by)
     if not model_in.enable_model_route:
         return model
@@ -1694,6 +1916,13 @@ async def _create_model_route(
 async def create_model(
     session: SessionDep, ctx: TenantContextDep, model_in: ModelCreate
 ):
+    if model_in.cluster_id is None:
+        # The column is NOT NULL, so an omitted cluster_id would only surface
+        # after the insert fails, as a bare 500. The requirement lives on this
+        # route rather than the schema because import entries share
+        # ModelCreate and resolve their cluster by name during import
+        # planning, which can legitimately parse without one.
+        raise BadRequestException(message="cluster_id is required to create a model")
     target_org_id, cluster = await _resolve_target_org(
         ctx, session, model_in.cluster_id
     )
@@ -2324,6 +2553,11 @@ async def _persist_model_update(
     if patch["scaling_schedule"] and patch["scaling_schedule"].paused:
         patch["replicas"] = 0
     await ModelService(session).update(existing, patch, auto_commit=False)
+    # Same decision-API image contract as the create and PUT paths: an
+    # import replaces the deployment's whole desired state, so the
+    # contract is republished (or cleared) against the imported row too.
+    apply_decision_image_input_meta(existing)
+    await assert_model_routes_accept_contract(session, existing)
     await record_update(session, existing, before, latest, created_by)
 
     own = await _own_model_routes(session, existing)
@@ -2412,6 +2646,11 @@ async def _persist_deployments(
                 )
         except BadRequestException as e:
             raise BadRequestException(message=f"{label}: {e.message}")
+        except InvalidException as e:
+            # The import entry point only lets BadRequestException through
+            # as a client error; a contract refusal raised by the update
+            # (a decision backend a route cannot serve) is one.
+            raise BadRequestException(message=f"{label}: {e.message}")
     return models
 
 
@@ -2478,6 +2717,8 @@ async def _apply_model_update(
     session: AsyncSession, ctx: TenantContext, model: Model, model_in: ModelUpdate
 ) -> Model:
     """Validate and apply configuration, including derived routes, without committing."""
+    await _assert_model_update_name_available(session, model, model_in)
+
     # Block re-pointing a model at another Org's (e.g. the Default org's
     # shared) or a non-visible cluster: its cluster must stay owned by the
     # model's Org.
@@ -2547,6 +2788,15 @@ async def _apply_model_update(
     )
 
     await ModelService(session).update(model, model_in, auto_commit=False)
+    # Same contract as the create path: an update is the one write that can
+    # change the deployment's category or serving backend after creation,
+    # and existing rows created before the contract existed heal here too
+    # (any whole-object PUT republishes it).
+    apply_decision_image_input_meta(model)
+    # A backend move can turn a route that also targets a typesafe provider
+    # into the mixed one target validation forbids; checked here, the one
+    # write that can change the declaration after creation.
+    await assert_model_routes_accept_contract(session, model)
     base_route = await ModelRoute.one_by_fields(
         session, {"name": model.name, "owner_principal_id": model.owner_principal_id}
     )
