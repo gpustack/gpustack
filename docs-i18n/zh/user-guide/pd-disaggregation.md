@@ -270,4 +270,4 @@ NVIDIA Mooncake 要求推理镜像中包含其 transfer-engine 运行时和 RDMA
 - **组空闲期间死亡的成员，要到下一次请求时才会被发现。** 检测沿请求路径执行，没有流量就没有检测机会；router 后台扫描每分钟运行一次。空闲期后的首批请求会重试，然后绕过死亡成员路由。
 - 组内所有成员必须使用相同 GPU 类型；混用卡型的组无法原子准入。
 - 角色仅限 prefill、decode 和 router。
-- **感知前缀的路由用于选择 prefill，不用于选择 decode。** Prefill 才是共享前缀能够带来收益的位置，因此内置模式按近似前缀匹配路由；decode 在整个生成过程中持有请求，因此采用轮询保持负载均衡。`vllm-ascend-mooncake` 模式两侧都保留 router 自身的默认值。
+- **路由策略。** `vllm-nixl` 和 `vllm-ascend-mooncake` 启用 `--enable-igw` 时，Prefill 和 Decode 共用一个全局策略。默认值为 `cache_aware`，可在 Router 角色中用 `--policy` 修改。静态 `vllm-mooncake` 和 SGLang 等支持分段策略的模式，可以用 `--prefill-policy` 和 `--decode-policy` 分别设置。

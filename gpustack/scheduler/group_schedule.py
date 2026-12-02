@@ -38,6 +38,7 @@ from gpustack.schemas.clusters import Cluster, GatherStrategyEnum
 from gpustack.schemas.models import (
     Model,
     ModelInstance,
+    RoleNameEnum,
     role_effective_model,
     role_takes_no_accelerator,
 )
@@ -210,8 +211,13 @@ async def schedule_group(
         # The router, checked but never assigned here: it is created a pass
         # later by the dependency gate, from peer addresses that do not exist
         # yet. Passing it in is what stops a group being admitted onto hardware
-        # with no room for the one member that answers requests.
-        attendants=[RoleDemand(**d) for d in attendant_demands(model)],
+        # with no room for the one member that answers requests. Conductor
+        # has already been placed and is accounted for by the resource view.
+        attendants=[
+            RoleDemand(**d)
+            for d in attendant_demands(model)
+            if d['role'] != RoleNameEnum.KV_CONDUCTOR
+        ],
         # Rank, not decide: a worker the solver has already found roomier or
         # less loaded wins whatever this says.
         preference={worker_id: 0 for worker_id in warm},

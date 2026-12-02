@@ -9,6 +9,7 @@ from typing import Optional, Union
 
 from sqlmodel.ext.asyncio.session import AsyncSession
 
+from gpustack.api.exceptions import BadRequestException
 from gpustack.schemas.models import Model, ModelCreate, ModelSpecBase, ModelUpdate
 from gpustack.utils.envs import should_skip_model_evaluation
 
@@ -20,6 +21,8 @@ async def validate_pd_config(
     cluster_id: Optional[int] = None,
     stored: Optional[Model] = None,
     owner_principal_id: Optional[int] = None,
+    plan_verified: bool = False,
+    for_evaluation: bool = False,
 ) -> None:
     """Validate the effective PD configuration before accepting a deployment.
 
@@ -28,6 +31,7 @@ async def validate_pd_config(
         model_in: The submitted deployment specification.
         cluster_id: The cluster selected by the caller.
         stored: The stored deployment supplying omitted update fields.
+        for_evaluation: The read-only resource check can run before a plan is confirmed.
     """
     from gpustack.validation.pd.pairing import validate_role_pairing
     from gpustack.validation.pd.placement import validate_gather_layer
@@ -45,9 +49,10 @@ async def validate_pd_config(
     from gpustack.schemas.models import find_role
     from gpustack.server.pd_mode_catalog import get_pd_mode
     from gpustack.schemas.pd_modes import PDRouterProtocolEnum
-    from gpustack.api.exceptions import BadRequestException
 
     effective = effective_model_spec(model_in, stored)
+    if not plan_verified and not for_evaluation:
+        _validate_legacy_pd_options(effective, stored=stored)
     scope = (
         getattr(stored, 'owner_principal_id', None) if stored else owner_principal_id
     )
@@ -80,8 +85,52 @@ async def validate_pd_config(
         pretrained_config=config,
         skip_compatibility=skip_evaluation,
     )
-    if not skip_evaluation:
+    if not skip_evaluation and not plan_verified:
         await validate_pd_mode_runtime(
             session, model_in, cluster_id=cluster_id, stored=stored
         )
     await validate_gather_layer(session, model_in, cluster_id=cluster_id, stored=stored)
+
+
+def _validate_legacy_pd_options(
+    model: ModelSpecBase, *, stored: Optional[Model] = None
+) -> None:
+    from gpustack.schemas.inference_backend import is_built_in_pd_router
+    from gpustack.schemas.models import find_role
+    from gpustack.utils.pd_router_launch import is_native_vllm_router_selection
+
+    disaggregation = model.disaggregation
+    if disaggregation is None:
+        return
+    for name, selected in (
+        ("E/P/D", disaggregation.topology == "epd"),
+        ("Pinning a PD recipe revision", disaggregation.recipe_revision is not None),
+        ("Enabling PD recipe features", bool(disaggregation.features)),
+    ):
+        if selected:
+            raise BadRequestException(
+                message=f"{name} requires a versioned execution plan."
+            )
+    for role in model.roles or []:
+        if role.name == "router" and role.backend == "sgl-router":
+            raise BadRequestException(
+                message="Selecting sgl-router requires a versioned execution plan."
+            )
+        if is_native_vllm_router_selection(role):
+            raise BadRequestException(
+                message="Selecting standalone vLLM Router requires a versioned execution plan."
+            )
+        if role.name == "router" and is_built_in_pd_router(role.backend):
+            previous = find_role(stored, 'router') if stored else None
+            fields = ('backend', 'backend_version', 'image_name', 'run_command')
+            if previous is None or any(
+                getattr(previous, field) != getattr(role, field) for field in fields
+            ):
+                raise BadRequestException(
+                    message=f"Selecting {role.backend} requires a versioned execution plan."
+                )
+        suppressions = role.default_suppressions
+        if suppressions and (suppressions.backend_parameters or suppressions.env):
+            raise BadRequestException(
+                message=f"Suppressing defaults for '{role.name}' requires a versioned execution plan."
+            )

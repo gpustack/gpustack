@@ -44,6 +44,7 @@ from gpustack.schemas.common import (
     UTCDateTime,
     pydantic_column_type,
 )
+from gpustack.schemas.pd_modes import PDMode
 from gpustack.mixins import BaseModelMixin
 from gpustack.schemas.links import (
     ModelInstanceDraftModelFileLink,
@@ -69,6 +70,7 @@ from gpustack.schemas.clusters import GatherStrategyEnum
 if TYPE_CHECKING:
     from gpustack.schemas.model_files import ModelFile
     from gpustack.schemas.clusters import Cluster
+    from gpustack.schemas.pd_mode_resolution import PDResolvedRole
 
 # Models
 
@@ -481,15 +483,13 @@ class SpeculativeConfig(BaseModel):
 
 
 class RoleNameEnum(str, Enum):
-    """Role names the API accepts.
+    """Roles used by disaggregated deployments."""
 
-    The data model allows any name — the API validation layer is what limits
-    it to these three.
-    """
-
+    ENCODER = "encoder"
     PREFILL = "prefill"
     DECODE = "decode"
     ROUTER = "router"
+    KV_CONDUCTOR = "kv-conductor"
 
     def __str__(self):
         return self.value
@@ -510,8 +510,8 @@ class PortBand(BaseModel):
 class RoleResources(BaseModel):
     """What a role's container asks for besides accelerators.
 
-    Only meaningful for a role that holds no weights — today the router — and
-    that is why it is not a Model-level field with the usual inherit-when-None
+    Only meaningful for a role that holds no weights, such as the router or
+    KV Conductor. It is not a Model-level field with the usual inherit-when-None
     rule: prefill and decode get these numbers from sizing, and a hand-typed
     value there would only fight the estimate.
     """
@@ -540,6 +540,11 @@ class RoleResources(BaseModel):
 # turning it into a declared default changes no placement decision.
 ROUTER_DEFAULT_CPU = 2.0
 ROUTER_DEFAULT_MEMORY = 2 * 1024**3
+
+
+class RoleDefaultSuppressions(BaseModel):
+    backend_parameters: List[str] = Field(default_factory=list)
+    env: List[str] = Field(default_factory=list)
 
 
 class RoleSpec(BaseModel):
@@ -591,6 +596,7 @@ class RoleSpec(BaseModel):
 
     backend_parameters: Optional[List[str]] = None
     env: Optional[Dict[str, str]] = None
+    default_suppressions: Optional[RoleDefaultSuppressions] = None
     env_mode: Optional[Literal["merge", "replace"]] = Field(
         default=None,
         description=(
@@ -814,6 +820,9 @@ class GatherSpec(BaseModel):
 
 class DisaggregationSpec(BaseModel):
     mode: PDModeEnum
+    topology: Optional[Literal['pd', 'epd']] = None
+    recipe_revision: Optional[int] = Field(default=None, ge=1)
+    features: List[str] = Field(default_factory=list)
 
     vendor: Optional[str] = None
     """Which accelerator vendor this group runs on, e.g. "nvidia".
@@ -1187,6 +1196,23 @@ class ModelBase(ModelSpecBase):
     access_policy: AccessPolicyEnum = Field(default=AccessPolicyEnum.AUTHED)
 
 
+class PDLegacyStatus(BaseModel):
+    status: Literal["registered", "incomplete", "stopped"]
+    known: List[str] = PydanticField(default_factory=list)
+    missing: List[str] = PydanticField(default_factory=list)
+
+
+class PDRevisionState(BaseModel):
+    """References owned by the deployment's replica and apply controllers."""
+
+    running_revision_id: Optional[int] = None
+    target_revision_id: Optional[int] = None
+    last_successful_revision_id: Optional[int] = None
+    execution_id: Optional[str] = None
+    legacy_registration: Optional[PDLegacyStatus] = None
+    legacy_review_required: bool = False
+
+
 class Model(ModelBase, BaseModelMixin, table=True):
     __tablename__ = 'models'
     __table_args__ = (
@@ -1252,6 +1278,10 @@ class Model(ModelBase, BaseModelMixin, table=True):
     one an operator needs to restart again, and a guard with no expiry would
     answer 409 forever."""
 
+    pd_revision_state: Optional[PDRevisionState] = Field(
+        sa_type=pydantic_column_type(PDRevisionState), default=None
+    )
+
     instances: list["ModelInstance"] = Relationship(
         sa_relationship_kwargs={"cascade": "delete", "lazy": "noload"},
         back_populates="model",
@@ -1293,6 +1323,18 @@ class ModelListParams(ListParams):
     ]
 
 
+class PDCommitContext(BaseModel):
+    """Revision numbers observed while previewing a deployment."""
+
+    expected_saved_revision: Optional[int] = PydanticField(default=None, ge=1)
+    expected_running_revision: Optional[int] = PydanticField(default=None, ge=1)
+    expected_target_revision: Optional[int] = PydanticField(default=None, ge=1)
+
+
+class PDPlanCommit(PDCommitContext):
+    preview_token: str = PydanticField(min_length=1, max_length=128)
+
+
 class ModelWriteBase(ModelBase):
     """The API write boundary: a request-only base for the create/update
     schemas.
@@ -1308,6 +1350,8 @@ class ModelWriteBase(ModelBase):
     where an unchanged echo passes and only a change to an unknown string
     is rejected.
     """
+
+    pd_plan_commit: Optional[PDPlanCommit] = Field(default=None, exclude=True)
 
 
 class ModelCreate(ModelWriteBase):
@@ -1364,9 +1408,44 @@ class ModelRestartResult(BaseModel):
     message: Optional[str] = None
 
 
+class PDRevisionStatus(BaseModel):
+    """Model revision numbers associated with saved and running PD configuration."""
+
+    saved_revision: Optional[int] = None
+    running_revision: Optional[int] = None
+    target_revision: Optional[int] = None
+    last_successful_revision: Optional[int] = None
+
+
+class PDPlanRoleSummary(BaseModel):
+    backend: Optional[str] = None
+    backend_version: Optional[str] = None
+    image_name: Optional[str] = None
+    image_source: Optional[str] = None
+    manifest_digest: Optional[str] = None
+    platform: Optional[str] = None
+
+
+class PDPlanSummary(BaseModel):
+    mode: str
+    topology: str
+    recipe_revision: int
+    router: str
+    features: List[str] = PydanticField(default_factory=list)
+    roles: Dict[str, PDPlanRoleSummary]
+
+
 class ModelPublic(
     ModelBase,
 ):
+    _frozen_pd_mode: Optional[PDMode] = PrivateAttr(default=None)
+    _frozen_pd_router: Optional["PDResolvedRole"] = PrivateAttr(default=None)
+    _frozen_pd_role_platforms: Dict[str, str] = PrivateAttr(default_factory=dict)
+    _configured_kv_conductor: bool = PrivateAttr(default=False)
+    _frozen_pd_entrypoints: Dict[str, Optional[List[str]]] = PrivateAttr(
+        default_factory=dict
+    )
+
     id: int
     created_at: datetime
     updated_at: datetime
@@ -1382,6 +1461,11 @@ class ModelPublic(
     restarting_since: Optional[datetime] = None
     # Populated only by the detail endpoint; None on list responses.
     has_stale_lora_instances: Optional[bool] = None
+    pd_revision_status: Optional[PDRevisionStatus] = None
+    pd_running_plan: Optional[PDPlanSummary] = None
+    pd_legacy_status: Optional[PDLegacyStatus] = None
+    pd_legacy_recovery_requires_preview: bool = False
+    pd_catalog_update_revision: Optional[int] = None
 
     deleted_at: Optional[datetime] = PydanticField(
         default=None, json_schema_extra={"readOnly": True}
@@ -1426,6 +1510,11 @@ class RoleEffectiveModel(ModelBase):
     wrong thing anyway.
     """
 
+    _frozen_pd_mode: Optional[PDMode] = PrivateAttr(default=None)
+    _frozen_pd_router: Optional["PDResolvedRole"] = PrivateAttr(default=None)
+
+    _rendered_router_parameters: Optional[List[str]] = PrivateAttr(default=None)
+
     id: Optional[int] = None
     # PD metadata reads can honor the deployment opt-out after replacing env.
     _deployment_skip_model_evaluation: Optional[bool] = PrivateAttr(default=None)
@@ -1441,7 +1530,9 @@ class RoleEffectiveModel(ModelBase):
 # The RoleSpec fields that describe the role itself rather than override a
 # Model field. Everything else is an override, derived rather than listed so
 # that adding one to RoleSpec cannot silently fail to be projected.
-_ROLE_OWN_FIELDS = frozenset({"name", "dependencies", "resources", "env_mode"})
+_ROLE_OWN_FIELDS = frozenset(
+    {"name", "dependencies", "resources", "env_mode", "default_suppressions"}
+)
 
 _ROLE_OVERRIDE_FIELDS = frozenset(RoleSpec.model_fields) - _ROLE_OWN_FIELDS
 
@@ -1592,7 +1683,7 @@ def member_worker_ids(entry) -> List[int]:
 def role_takes_no_accelerator(model, role_name: Optional[str]) -> bool:
     """Whether this role should be placed without claiming any GPU.
 
-    The router, and only the router. It is a proxy — it forwards requests to
+    The router is a proxy that forwards requests to
     the members that hold the weights and loads none itself — so this is a
     property of what the role *is*, and the answer cannot depend on anyone
     remembering to tick anything. That holds for a router the user brings
@@ -1601,6 +1692,8 @@ def role_takes_no_accelerator(model, role_name: Optional[str]) -> bool:
     router a card would book a proxy at the whole model — leaving it
     unschedulable beside the prefill and decode it serves.
     """
+    if role_name == RoleNameEnum.KV_CONDUCTOR:
+        return True
     role = find_role(model, role_name)
     if role is None:
         return False
@@ -1610,7 +1703,7 @@ def role_takes_no_accelerator(model, role_name: Optional[str]) -> bool:
 def role_container_resources(model, role_name: Optional[str]) -> RoleResources:
     """CPU and memory for a role that claims no accelerator.
 
-    Returns the declared values where given and the router floor otherwise, so
+    Returns the declared values where given and the role's defaults otherwise, so
     a caller never has to know whether the deployment said anything. Callers
     that also handle accelerator-bearing roles must gate on
     `role_takes_no_accelerator` first: this returns the floor for any role
@@ -1618,6 +1711,18 @@ def role_container_resources(model, role_name: Optional[str]) -> RoleResources:
     """
     role = find_role(model, role_name)
     declared = role.resources if role else None
+    if role_name == RoleNameEnum.KV_CONDUCTOR:
+        from gpustack.utils.motor_kv_conductor import (
+            KV_CONDUCTOR_CPU,
+            KV_CONDUCTOR_MEMORY,
+        )
+
+        return RoleResources(
+            cpu=declared.cpu if declared and declared.cpu else KV_CONDUCTOR_CPU,
+            memory=(
+                declared.memory if declared and declared.memory else KV_CONDUCTOR_MEMORY
+            ),
+        )
     return RoleResources(
         cpu=(declared.cpu if declared and declared.cpu else ROUTER_DEFAULT_CPU),
         memory=(
@@ -1663,6 +1768,8 @@ def role_effective_model(model, role_name: Optional[str]):
         return model
 
     projected = RoleEffectiveModel.model_validate(model)
+    projected._frozen_pd_mode = getattr(model, "_frozen_pd_mode", None)
+    projected._frozen_pd_router = getattr(model, "_frozen_pd_router", None)
     if projected.disaggregation is not None:
         deployment_flag = getattr(model, "_deployment_skip_model_evaluation", None)
         projected._deployment_skip_model_evaluation = (
@@ -1683,6 +1790,11 @@ def role_effective_model(model, role_name: Optional[str]):
         # substitutes `{data_dir}` into `backend_parameters` that way — cannot
         # reach back into the role held by `model.roles`.
         setattr(projected, field, copy.deepcopy(value))
+    if role_name == RoleNameEnum.KV_CONDUCTOR:
+        projected.worker_selector = copy.deepcopy(role.worker_selector)
+        projected.gpu_selector = None
+        projected.gpu_type_selector = None
+        projected.env = copy.deepcopy(role.env or {})
     return projected
 
 
@@ -1719,6 +1831,7 @@ class ModelConfigSnapshot(BaseModel):
     backend_parameters: Optional[List[str]] = None
     env: Optional[Dict[str, str]] = None
     image_name: Optional[str] = None
+    launch_image: Optional[str] = None
     run_command: Optional[str] = None
     extended_kv_cache: Optional[ExtendedKVCacheConfig] = None
     speculative_config: Optional[SpeculativeConfig] = None
@@ -2390,8 +2503,19 @@ class ModelInstanceBase(SQLModel, ModelSource):
 
 class ModelInstance(ModelInstanceBase, BaseModelMixin, table=True):
     __tablename__ = 'model_instances'
-    __immutable_fields__: ClassVar[Tuple[str, ...]] = ("model_id", "cluster_id")
+    __immutable_fields__: ClassVar[Tuple[str, ...]] = (
+        "model_id",
+        "cluster_id",
+        "pd_revision_id",
+    )
     id: Optional[int] = Field(default=None, primary_key=True)
+    adapter_state: Optional[Dict[str, Dict[str, Any]]] = Field(
+        sa_column=Column(JSON(none_as_null=True), nullable=True),
+        default=None,
+        exclude=True,
+    )
+    """Server-owned state of this instance, partitioned by adapter."""
+    pd_revision_id: Optional[int] = Field(default=None)
     model_config_snapshot: Optional[ModelConfigSnapshot] = Field(
         default=None,
         sa_column=Column(pydantic_column_type(ModelConfigSnapshot), nullable=True),
@@ -2445,13 +2569,29 @@ class ModelInstance(ModelInstanceBase, BaseModelMixin, table=True):
             stmt = stmt.execution_options(populate_existing=True)
         return (await session.exec(stmt)).first()
 
+    @property
+    def image_name(self) -> Optional[str]:
+        """Image selected by the Worker which started this running instance."""
+        snapshot = self.model_config_snapshot
+        if self.state != ModelInstanceStateEnum.RUNNING or snapshot is None:
+            return None
+        identity = snapshot.launch_identity
+        if (
+            identity is None
+            or identity.instance_id != self.id
+            or identity.worker_id != self.worker_id
+            or identity.restart_count != (self.restart_count or 0)
+        ):
+            return None
+        return snapshot.launch_image
+
     # overwrite the hash to use in uniquequeue
     def __hash__(self):
         return self.id
 
 
 class ModelInstanceCreate(ModelInstanceBase):
-    pass
+    pd_revision_id: Optional[int] = None
 
 
 class ModelInstanceUpdate(ModelInstanceBase):
@@ -2476,6 +2616,8 @@ class ModelInstancePublic(
     ModelInstanceBase,
 ):
     id: int
+    pd_revision_id: Optional[int] = None
+    image_name: Optional[str] = None
     created_at: datetime
     updated_at: datetime
 

@@ -87,14 +87,12 @@ class CustomServer(InferenceServer):
             is_distributed=deployment_metadata.distributed,
         )
 
-        command = None
         launch = getattr(self, '_router_launch', None)
-        if launch is not None:
-            command = launch.entrypoint
-        elif self.inference_backend:
-            command = self.inference_backend.get_container_entrypoint(
-                self._model.backend_version
-            )
+        command = (
+            launch.entrypoint
+            if launch is not None
+            else self._get_configured_entrypoint()
+        )
 
         command_args, injected = self._build_command_args(entrypoint=command)
 
@@ -284,8 +282,18 @@ class CustomServer(InferenceServer):
             # Router commands have already been rendered into quoted argv.
             # Substituting again would interpret template-looking runtime data.
             command_args = shlex.split(self._model.run_command or "")
+            from gpustack.server.pd_mode_catalog import pd_mode_for_model
             from gpustack.utils.pd_router_launch import resolve_router_launch
 
+            mode = pd_mode_for_model(source_model)
+            if mode and mode.router and mode.router.sglang_kv_events:
+                from gpustack.worker.sglang_pd_router import (
+                    TOKENIZER_TEMPLATE,
+                    bind_sglang_tokenizer,
+                )
+
+                if TOKENIZER_TEMPLATE in command_args:
+                    command_args = bind_sglang_tokenizer(command_args, self._model_path)
             launch = getattr(self, '_router_launch', None) or resolve_router_launch(
                 source_model, getattr(self, 'inference_backend', None)
             )
@@ -295,6 +303,10 @@ class CustomServer(InferenceServer):
                 not command_args or not command_args[0]
             ):
                 raise ValueError("Managed PD router requires an explicit command")
+        elif getattr(source_model, "_frozen_pd_mode", None) is not None:
+            command_args, _ = self.build_versioned_command_args(
+                [], port=self._get_serving_port()
+            )
         else:
             selected_gpu_indexes = sorted(
                 d.index for d in self._get_selected_gpu_devices()

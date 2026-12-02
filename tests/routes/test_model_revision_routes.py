@@ -9,6 +9,7 @@ from httpx import ASGITransport, AsyncClient
 from gpustack.api.exceptions import (
     BadRequestException,
     ConflictException,
+    ForbiddenException,
     InternalServerErrorException,
     NotFoundException,
     register_handlers,
@@ -16,7 +17,13 @@ from gpustack.api.exceptions import (
 from gpustack.routes import model_revisions as routes
 from gpustack.routes import models as model_routes
 from gpustack.schemas.model_revisions import ModelRevision, ModelRollbackRequest
-from gpustack.schemas.models import Model, ModelCreate, ModelUpdate
+from gpustack.schemas.models import (
+    Model,
+    ModelCreate,
+    ModelUpdate,
+    PDRevisionState,
+    PDRevisionStatus,
+)
 from gpustack.schemas.principals import PrincipalType
 from gpustack.server.model_revisions import deployment_spec
 from gpustack.server.deps import get_session, get_tenant_context
@@ -71,6 +78,62 @@ async def test_preview_only_compares_configuration(setup, monkeypatch):
     validate.assert_not_awaited()
     assert "valid" not in result.model_dump()
     assert "errors" not in result.model_dump()
+
+
+@pytest.mark.asyncio
+async def test_rollback_compares_frozen_plans_without_exposing_them(setup):
+    setup.target.spec = deepcopy(setup.latest.spec)
+    setup.target.plan = {"schema_version": 1, "env": {"TOKEN": "fixture-secret"}}
+    setup.latest.plan = {"schema_version": 1, "env": {"TOKEN": "replacement-secret"}}
+    body = ModelRollbackRequest(target_revision=1)
+    preview = await routes.preview_model_rollback(setup.session, setup.ctx, 1, body)
+    detail = await routes.get_model_revision(setup.session, setup.ctx, 1, 1)
+
+    assert preview.changed and preview.plan_changed
+    assert not preview.changes
+    assert "fixture-secret" not in preview.model_dump_json()
+    assert "fixture-secret" not in detail.model_dump_json()
+
+
+@pytest.mark.asyncio
+async def test_rollback_rejects_changed_apply_state(setup, monkeypatch):
+    setup.model.pd_revision_state = PDRevisionState()
+    read_status = AsyncMock(
+        side_effect=[
+            PDRevisionStatus(saved_revision=3, running_revision=2),
+            PDRevisionStatus(saved_revision=3, running_revision=2, target_revision=3),
+        ]
+    )
+    monkeypatch.setattr(routes, "pd_revision_status", read_status)
+    preview = await routes.preview_model_rollback(
+        setup.session, setup.ctx, 1, ModelRollbackRequest(target_revision=1)
+    )
+    assert preview.running_revision == 2
+    assert preview.apply_target_revision is None
+
+    with pytest.raises(ConflictException) as changed:
+        await routes.rollback_model(
+            setup.session,
+            setup.ctx,
+            1,
+            ModelRollbackRequest(
+                target_revision=preview.target_revision,
+                expected_saved_revision=preview.current_revision,
+                expected_running_revision=preview.running_revision,
+                expected_target_revision=preview.apply_target_revision,
+            ),
+        )
+    assert "Refresh the rollback preview" in changed.value.message
+
+
+@pytest.mark.asyncio
+async def test_versioned_pd_rollback_requires_a_historical_plan(setup):
+    setup.latest.plan = {}
+    with pytest.raises(ConflictException) as missing:
+        await routes.rollback_model(
+            setup.session, setup.ctx, 1, ModelRollbackRequest(target_revision=1)
+        )
+    assert "no recorded execution plan" in missing.value.message
 
 
 @pytest.mark.asyncio
@@ -233,6 +296,7 @@ async def test_authorized_user_can_read_saved_configuration(setup, history_app):
     assert response.status_code == 200
     assert response.json()["spec"]["env"] == {"EXAMPLE": "historical"}
     assert response.json()["created_by"] == 99
+    assert response.json()["plan"] is None
     assert set(response.json()) == {
         "id",
         "model_id",
@@ -240,6 +304,7 @@ async def test_authorized_user_can_read_saved_configuration(setup, history_app):
         "created_at",
         "created_by",
         "spec",
+        "plan",
     }
     setup.session.exec.assert_not_awaited()
     routes.prepare_history_read.assert_awaited_once_with(setup.session, setup.ctx, 1)
@@ -334,6 +399,19 @@ async def test_latest_cannot_be_deleted(setup, monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "field",
+    ["running_revision_id", "target_revision_id", "last_successful_revision_id"],
+)
+async def test_referenced_revision_cannot_be_deleted(setup, field):
+    setup.model.pd_revision_state = PDRevisionState(**{field: setup.target.id})
+    with pytest.raises(ConflictException):
+        await routes.delete_model_revision(setup.session, setup.ctx, 1, 1)
+    setup.session.execute.assert_not_awaited()
+    setup.session.commit.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_old_revision_is_deleted_and_committed(setup):
     result = await routes.delete_model_revision(setup.session, setup.ctx, 1, 1)
     assert result.status_code == 204
@@ -412,7 +490,9 @@ def save_boundary(setup, monkeypatch):
     monkeypatch.setattr(
         model_routes, "_apply_model_update", AsyncMock(return_value=setup.model)
     )
-    monkeypatch.setattr(model_routes, "record_update", AsyncMock())
+    monkeypatch.setattr(
+        model_routes, "record_update", AsyncMock(return_value=setup.latest)
+    )
     monkeypatch.setattr(model_routes, "revoke_model_access_cache", AsyncMock())
     return ModelUpdate.model_validate(setup.model.model_dump())
 
@@ -493,6 +573,24 @@ async def test_create_failure_logs_stack_without_payload(setup, monkeypatch, cap
 
 
 @pytest.mark.asyncio
+async def test_rollback_passes_the_stored_plan_to_transactional_write(
+    setup, save_boundary
+):
+    setup.target.spec = deepcopy(setup.latest.spec)
+    setup.target.plan = {"schema_version": 1, "recipe_revision": 1}
+    from gpustack.schemas.models import PDRevisionState
+
+    setup.latest.plan = {"schema_version": 1, "recipe_revision": 2}
+    setup.model.pd_revision_state = PDRevisionState()
+    await routes.rollback_model(
+        setup.session, setup.ctx, 1, ModelRollbackRequest(target_revision=1)
+    )
+    commit_plan = model_routes.record_update.await_args.kwargs
+    assert commit_plan["plan"] == setup.target.plan
+    setup.session.commit.assert_awaited_once()
+
+
+@pytest.mark.asyncio
 async def test_worker_runtime_write_does_not_create_history(
     setup, save_boundary, monkeypatch
 ):
@@ -536,3 +634,51 @@ async def test_import_update_records_before_route_side_effects(setup, monkeypatc
     assert record.await_args.args[4] == 99
     assert setup.model.env == {"EXAMPLE": "new"}
     setup.session.commit.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("member_revision", [2, 3, 1, None])
+async def test_worker_report_on_bound_plan_only_updates_metadata(
+    setup, monkeypatch, member_revision
+):
+    from gpustack.schemas.models import ModelInstance, PDRevisionState
+
+    setup.model.pd_revision_state = PDRevisionState(
+        running_revision_id=2, target_revision_id=3, execution_id="qa"
+    )
+    setup.ctx.user.kind = PrincipalType.SYSTEM
+    setup.ctx.user.worker = SimpleNamespace(id=5, cluster_id=setup.model.cluster_id)
+    member = SimpleNamespace(pd_revision_id=member_revision)
+    members = AsyncMock(return_value=[member])
+    monkeypatch.setattr(ModelInstance, "all_by_fields", members)
+    service = SimpleNamespace(update=AsyncMock())
+    monkeypatch.setattr(model_routes, "ModelService", lambda session: service)
+    payload = ModelUpdate.model_validate(
+        {
+            **setup.model.model_dump(),
+            "backend_version": "reported",
+            "meta": {"max_model_len": 2048},
+        }
+    )
+
+    if member_revision in (2, 3):
+        await model_routes.save_model_update(
+            setup.session, setup.ctx, setup.model, payload
+        )
+        service.update.assert_awaited_once_with(
+            setup.model, {"meta": {"max_model_len": 2048}}, auto_commit=False
+        )
+        setup.session.commit.assert_awaited_once()
+    else:
+        with pytest.raises(ForbiddenException) as forbidden:
+            await model_routes.save_model_update(
+                setup.session, setup.ctx, setup.model, payload
+            )
+        assert "no member" in forbidden.value.message
+        service.update.assert_not_awaited()
+        setup.session.commit.assert_not_awaited()
+        setup.session.rollback.assert_awaited_once()
+    members.assert_awaited_once_with(
+        setup.session,
+        fields={"model_id": setup.model.id, "worker_id": 5, "deleted_at": None},
+    )

@@ -23,6 +23,8 @@ the network or the database and answer nothing about placement:
 - `get_pretrained_config_with_workers` -- a HuggingFace download. Pinned to
   Llama-3.1-8B's published hyperparameters so the VRAM estimate is a fixed
   number rather than whatever the hub serves today.
+- `get_model_weight_size` -- HuggingFace repository metadata, using the
+  size of the Llama-3.1-8B BF16 parameter tensors.
 - the `async_session` behind `BackendFrameworkFilter`, and the session handed
   to `schedule_group` -- both pure reads (runner catalog, cache instances).
 - `Cluster.one_by_id` -- the row the cluster topology is read from.
@@ -45,6 +47,7 @@ from gpustack.schemas.models import (
     Model,
     ModelInstance,
     ModelInstanceStateEnum,
+    ModelPublic,
     RoleSpec,
     SourceEnum,
 )
@@ -52,6 +55,7 @@ from gpustack.scheduler import group_schedule
 from gpustack.scheduler.group_capacity import GroupCapacity
 from gpustack.topology.tree import NODE_LAYER
 from gpustack.scheduler.group_schedule import schedule_group
+from gpustack.schemas.workers import KernelInfo
 from tests.fixtures.workers.fixtures import (
     linux_nvidia_22_H100_80gx8,
     linux_nvidia_23_H100_80gx8,
@@ -90,6 +94,14 @@ LLAMA_31_8B = SimpleNamespace(
 
 async def _pretrained_config(model, workers=None, trust_remote_code=False):
     return LLAMA_31_8B
+
+
+@pytest.fixture(autouse=True)
+def llama_weight_bytes(monkeypatch):
+    monkeypatch.setattr(
+        "gpustack.policies.utils.get_model_weight_size",
+        lambda model, token=None: 16_060_522_496,
+    )
 
 
 def _read_only_session():
@@ -499,6 +511,32 @@ async def test_c_a_router_that_fits_is_checked_but_not_assigned(config):
 
     assert messages == []
     assert "router" not in placed
+
+
+@pytest.mark.asyncio
+async def test_group_counts_arm64_attendant_without_using_it_for_amd64_engines(config):
+    model = ModelPublic.model_validate(
+        {
+            **_pd_model(1, 1).model_dump(),
+            'created_at': '2026-11-30T00:00:00Z',
+            'updated_at': '2026-11-30T00:00:00Z',
+        }
+    )
+    model._frozen_pd_role_platforms = {
+        'prefill': 'linux/amd64',
+        'decode': 'linux/amd64',
+        'router': 'linux/arm64',
+    }
+    x86, arm = _fleet('H100x8', 2)
+    x86.status.kernel = KernelInfo(name='Linux', architecture='x86_64')
+    arm.status.kernel = KernelInfo(name='Linux', architecture='aarch64')
+    placed, messages = await _place(config, model, [x86, arm])
+    assert messages == []
+    assert {worker for worker, _ in _cards(placed)} == {x86.id}
+
+    missing, messages = await _place(config, model, [x86])
+    assert missing is None
+    assert any('linux/arm64' in message for message in messages)
 
 
 @pytest.mark.asyncio

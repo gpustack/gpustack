@@ -16,14 +16,18 @@ import pytest
 from gpustack.policies.resource_view import ResourceView
 
 from gpustack.scheduler import scheduler
+from gpustack.schemas.model_revisions import PDExecutionConfig
 from gpustack.schemas.model_sets import ModelSpec
 from gpustack.schemas.models import (
     BackendEnum,
     DisaggregationSpec,
     Model,
+    ModelPublic,
     PDModeEnum,
     RoleSpec,
 )
+from gpustack.worker.pd_execution import project_pd_execution_model
+from gpustack.schemas.workers import PD_CONFIGURED_KV_CONDUCTOR
 
 
 def _model(**kwargs):
@@ -71,6 +75,7 @@ class _RecordingSelector:
         type(self).seen.append(self)
 
     async def select_candidates(self, workers):
+        self.workers = workers
         return []
 
     def get_messages(self):
@@ -126,6 +131,110 @@ async def _run(model, role=None):
     # so None is what the sibling selector tests pass too.
     return await scheduler.find_candidate(
         None, SimpleNamespace(cache_dir=None), model, [_worker()], [], role=role
+    )
+
+
+@pytest.mark.asyncio
+async def test_bound_cpu_router_selects_only_its_manifest_platform(harness):
+    model = ModelPublic.model_validate(
+        {
+            **_pd_model().model_dump(),
+            'created_at': '2026-11-30T00:00:00Z',
+            'updated_at': '2026-11-30T00:00:00Z',
+        }
+    )
+    config = PDExecutionConfig.model_validate(
+        {
+            'revision': 1,
+            'spec': model.model_dump(),
+            'plan': {
+                'mode': 'vllm-nixl',
+                'topology': 'pd',
+                'router': 'vLLM Router',
+                'recipe_revision': 1,
+                'catalog_digest': 'sha256:fixture',
+                'mode_spec': {'name': 'vllm-nixl'},
+                'roles': {
+                    role.name: {
+                        'backend': role.backend if role.name != 'router' else 'Custom',
+                        'command_source': 'recipe',
+                        'artifact': {
+                            'image_name': 'example/image',
+                            'manifest_digest': 'sha256:' + 'a' * 64,
+                            'platform': (
+                                'linux/arm64/v8'
+                                if role.name == 'router'
+                                else 'linux/amd64'
+                            ),
+                        },
+                    }
+                    for role in model.roles
+                },
+            },
+        }
+    )
+    model = project_pd_execution_model(model, config)
+    assert '_frozen_pd_role_platforms' not in model.model_dump()
+    x86 = _worker()
+    x86.status = SimpleNamespace(
+        kernel=SimpleNamespace(name='Linux', architecture='x86_64')
+    )
+    arm = SimpleNamespace(
+        id=8,
+        name='node-b',
+        status=SimpleNamespace(
+            kernel=SimpleNamespace(name='Linux', architecture='aarch64')
+        ),
+    )
+    await scheduler.find_candidate(
+        None, SimpleNamespace(cache_dir=None), model, [x86, arm], [], role='router'
+    )
+    _, selected = _selected(harness)
+    assert selected.workers == [arm]
+
+
+@pytest.mark.asyncio
+async def test_conductor_can_use_a_standalone_cpu_worker(harness):
+    model = _pd_model()
+    model.worker_selector = {"pool": "engines"}
+    model.roles.append(RoleSpec(name="kv-conductor", backend="KV Conductor"))
+    ready_worker = SimpleNamespace(
+        id=7,
+        name="cpu-worker",
+        ip="192.0.2.10",
+        status=SimpleNamespace(
+            kernel=SimpleNamespace(name="Linux", architecture="aarch64"),
+            pd_execution_features=[PD_CONFIGURED_KV_CONDUCTOR],
+            gpu_devices=[],
+        ),
+    )
+    old_worker = SimpleNamespace(
+        id=8,
+        name="old-cpu-worker",
+        ip="192.0.2.11",
+        status=SimpleNamespace(
+            kernel=SimpleNamespace(name="Linux", architecture="aarch64"),
+            pd_execution_features=[],
+            gpu_devices=[],
+        ),
+    )
+    await scheduler.find_candidate(
+        None,
+        SimpleNamespace(cache_dir=None),
+        model,
+        [ready_worker, old_worker],
+        [],
+        role="kv-conductor",
+    )
+    name, selector = _selected(harness)
+    assert name == "CustomBackendResourceFitSelector"
+    assert selector.cpu_only
+    assert selector.model.worker_selector is None
+    assert selector.workers == [ready_worker]
+    filters = harness.filters_seen[0]
+    assert not any(
+        isinstance(rule, (scheduler.PDModeRuntimeFilter, scheduler.LocalPathFilter))
+        for rule in filters
     )
 
 

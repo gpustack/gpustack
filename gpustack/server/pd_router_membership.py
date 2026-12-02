@@ -7,11 +7,15 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from gpustack.schemas.models import Model, ModelInstance, ModelInstanceCreate
 from gpustack.schemas.pd_modes import PDRouterMembershipUpdateEnum
 from gpustack.schemas.workers import Worker
-from gpustack.server.pd_mode_catalog import get_pd_mode
-from gpustack.utils.pd_router_launch import router_backend_definition
+from gpustack.server.pd_mode_catalog import pd_mode_for_model
+from gpustack.utils.pd_router_launch import (
+    resolve_router_launch,
+    router_backend_definition,
+)
 from gpustack.utils.pd_router_membership import (
     membership_update_policy,
     router_peer_snapshot,
+    startup_router_tracks_encoder,
 )
 
 MEMBERSHIP_REFRESH_REASON = "router membership changed; rebuilding router"
@@ -21,10 +25,26 @@ def membership_policy(
     model: Model, inference_backend=None
 ) -> PDRouterMembershipUpdateEnum:
     """Resolve the catalog policy with user-authored commands respected."""
-    mode = (
-        get_pd_mode(model.disaggregation.mode.value) if model.disaggregation else None
-    )
+    mode = pd_mode_for_model(model)
     return membership_update_policy(model, mode, inference_backend)
+
+
+def tracks_startup_encoder(model: Model, inference_backend=None) -> bool:
+    """Use the Worker launch's Encoder snapshot policy for reconciliation."""
+    return startup_router_tracks_encoder(
+        pd_mode_for_model(model),
+        resolve_router_launch(model, inference_backend).command,
+    )
+
+
+def recorded_router_peers(
+    router: ModelInstance, *, include_encoder: bool
+) -> Optional[List[Dict[str, Any]]]:
+    """Compare the stored snapshot using the Router's startup peer roles."""
+    snapshot = router.router_peer_snapshot
+    if snapshot is None or include_encoder:
+        return snapshot
+    return [peer for peer in snapshot if peer.get('role') != 'encoder']
 
 
 async def expected_router_peers(
@@ -33,11 +53,15 @@ async def expected_router_peers(
     instances: Sequence[ModelInstance],
     group_id: Optional[str],
     worker_ip_by_id: Optional[Mapping[int, str]] = None,
+    *,
+    include_encoder: bool,
 ) -> List[Dict[str, Any]]:
     """Use the same worker addresses and filters as command rendering."""
     if worker_ip_by_id is None:
         worker_ip_by_id = await router_worker_ips(session, model.cluster_id)
-    return router_peer_snapshot(instances, group_id, worker_ip_by_id)
+    return router_peer_snapshot(
+        instances, group_id, worker_ip_by_id, include_encoder=include_encoder
+    )
 
 
 async def router_worker_ips(
@@ -105,6 +129,12 @@ async def seed_router_peer_snapshots(
     backend = await router_backend_definition(session, model, cached=True)
     if membership_policy(model, backend) != PDRouterMembershipUpdateEnum.RESTART:
         return
-    snapshot = await expected_router_peers(session, model, instances, group_id)
+    snapshot = await expected_router_peers(
+        session,
+        model,
+        instances,
+        group_id,
+        include_encoder=tracks_startup_encoder(model, backend),
+    )
     for router in routers:
         router.router_peer_snapshot = snapshot

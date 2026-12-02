@@ -1,13 +1,24 @@
 """Deployment configuration snapshots, history reads and transactional writes."""
 
-from typing import Any, Dict, Optional
+from copy import deepcopy
+from typing import Any, Dict, Optional, Sequence, Union
 
-from sqlalchemy import delete
+from pydantic import ValidationError
+from sqlalchemy import delete, func, or_
+from sqlalchemy.orm import aliased, load_only
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from gpustack.api.tenant import TenantContext, assert_resource_visible
-from gpustack.schemas.models import Model, ModelBase
+from gpustack.schemas.models import (
+    Model,
+    ModelBase,
+    PDPlanRoleSummary,
+    PDPlanSummary,
+    PDRevisionState,
+    PDRevisionStatus,
+)
+from gpustack.schemas.pd_mode_resolution import PDDeploymentPlan
 from gpustack.schemas.model_revisions import ModelRevision
 
 # An explicit projection keeps new runtime fields out of saved configuration.
@@ -113,8 +124,19 @@ async def prepare_history_read(
     await session.commit()
 
 
+def execution_spec(spec: Dict[str, Any]) -> Dict[str, Any]:
+    """Compare launch inputs independently of active role counts."""
+    executable = {key: value for key, value in spec.items() if key != "replicas"}
+    if spec.get("roles"):
+        executable["roles"] = [
+            {key: value for key, value in role.items() if key != "replicas"}
+            for role in spec["roles"]
+        ]
+    return executable
+
+
 async def latest_revision(
-    session: AsyncSession, model_id: int
+    session: AsyncSession, model_id: int, *, for_update: bool = True
 ) -> Optional[ModelRevision]:
     # Locking reads also see the latest committed history under MySQL's
     # repeatable-read isolation after waiting for the parent row lock.
@@ -123,9 +145,19 @@ async def latest_revision(
         .where(ModelRevision.model_id == model_id)
         .order_by(ModelRevision.revision.desc())
         .limit(1)
-        .with_for_update()
     )
+    if for_update:
+        statement = statement.with_for_update()
     return (await session.exec(statement)).first()
+
+
+async def model_revision_by_id(
+    session: AsyncSession, model_id: int, revision_id: int
+) -> Optional[ModelRevision]:
+    statement = select(ModelRevision).where(
+        ModelRevision.model_id == model_id, ModelRevision.id == revision_id
+    )
+    return (await session.exec(statement)).one_or_none()
 
 
 async def ensure_baseline(session: AsyncSession, model: Model) -> ModelRevision:
@@ -136,16 +168,26 @@ async def ensure_baseline(session: AsyncSession, model: Model) -> ModelRevision:
     return latest
 
 
+class _UnspecifiedPlan:
+    pass
+
+
+_UNSPECIFIED_PLAN = _UnspecifiedPlan()
+
+
 async def append_revision(
     session: AsyncSession,
     model: Model,
     revision: int,
     created_by: Optional[int] = None,
+    *,
+    plan: Optional[Dict[str, Any]] = None,
 ) -> ModelRevision:
     item = ModelRevision(
         model_id=model.id,
         revision=revision,
         spec=deployment_spec(model),
+        plan=deepcopy(plan),
         created_by=created_by,
     )
     session.add(item)
@@ -159,11 +201,176 @@ async def record_update(
     before: Dict[str, Any],
     latest: ModelRevision,
     created_by: Optional[int] = None,
-) -> None:
-    """Compare the live before/after configuration, excluding background writes."""
-    if deployment_spec(model) != before:
-        await append_revision(session, model, latest.revision + 1, created_by)
+    *,
+    plan: Union[Dict[str, Any], _UnspecifiedPlan, None] = _UNSPECIFIED_PLAN,
+    force_revision: bool = False,
+) -> ModelRevision:
+    """Record a configuration or plan change under the model row lock."""
+    spec_changed = deployment_spec(model) != before
+    if isinstance(plan, _UnspecifiedPlan):
+        if spec_changed and latest.plan is not None:
+            raise ValueError("A managed deployment edit must supply the resulting plan")
+        plan_changed = False
+        plan = None
+    else:
+        plan_changed = plan != latest.plan
+    if spec_changed or plan_changed or force_revision:
+        latest = await append_revision(
+            session, model, latest.revision + 1, created_by, plan=plan
+        )
     await prune_revisions(session, model)
+    return latest
+
+
+def protected_pd_revisions(model: Model) -> Dict[int, str]:
+    state = model.pd_revision_state
+    if state is None:
+        return {}
+    references = (
+        (state.last_successful_revision_id, "The last successful PD revision"),
+        (state.target_revision_id, "The PD apply target"),
+        (state.running_revision_id, "The running PD revision"),
+    )
+    return {revision: reason for revision, reason in references if revision is not None}
+
+
+def public_pd_plan(data: Optional[Dict[str, Any]]) -> Optional[PDPlanSummary]:
+    """Expose component identities without execution inputs."""
+    if data is None:
+        return None
+    try:
+        plan = PDDeploymentPlan.model_validate(data)
+    except ValidationError:
+        return None
+    return PDPlanSummary(
+        mode=plan.mode,
+        topology=plan.topology,
+        recipe_revision=plan.recipe_revision,
+        router=plan.router,
+        features=plan.features,
+        roles={
+            name: PDPlanRoleSummary(
+                backend=role.backend,
+                backend_version=role.backend_version,
+                image_name=role.pull_reference,
+                image_source=role.image_source,
+                manifest_digest=(
+                    role.artifact.manifest_digest if role.artifact else None
+                ),
+                platform=role.artifact.platform if role.artifact else None,
+            )
+            for name, role in plan.roles.items()
+        },
+    )
+
+
+async def pd_revision_status(
+    session: AsyncSession, model: Model, *, include_legacy: bool = False
+) -> Optional[PDRevisionStatus]:
+    """Use only history metadata in the deployment's own model scope."""
+    state = model.pd_revision_state
+    if not include_legacy and not _has_pd_revision_status(model):
+        return None
+
+    head = aliased(ModelRevision)
+    latest = (
+        select(head.id)
+        .where(head.model_id == model.id)
+        .order_by(head.revision.desc())
+        .limit(1)
+        .scalar_subquery()
+    )
+    found = await session.exec(
+        select(ModelRevision.id, ModelRevision.revision).where(
+            ModelRevision.model_id == model.id,
+            or_(
+                ModelRevision.id == latest,
+                ModelRevision.id.in_(list(protected_pd_revisions(model))),
+            ),
+        )
+    )
+    return _pd_revision_status(state, dict(found.all()))
+
+
+def _has_pd_revision_status(model: Model) -> bool:
+    state = model.pd_revision_state
+    return state is not None and (
+        not state.legacy_review_required
+        or bool(
+            state.running_revision_id
+            or state.target_revision_id
+            or state.last_successful_revision_id
+        )
+    )
+
+
+def _pd_revision_status(
+    state: Optional[PDRevisionState], revisions: Dict[int, int]
+) -> PDRevisionStatus:
+    return PDRevisionStatus(
+        saved_revision=max(revisions.values(), default=None),
+        running_revision=revisions.get(state.running_revision_id) if state else None,
+        target_revision=revisions.get(state.target_revision_id) if state else None,
+        last_successful_revision=(
+            revisions.get(state.last_successful_revision_id) if state else None
+        ),
+    )
+
+
+async def list_pd_revision_status(
+    session: AsyncSession, models: Sequence[Model]
+) -> tuple[Dict[int, ModelRevision], Dict[int, PDRevisionStatus]]:
+    """Load revision status for the already-authorized page in two queries."""
+    by_model = {model.id: model for model in models if _has_pd_revision_status(model)}
+    if not by_model:
+        return {}, {}
+    model_ids = list(by_model)
+    latest = (
+        select(
+            ModelRevision.model_id, func.max(ModelRevision.revision).label("version")
+        )
+        .where(ModelRevision.model_id.in_(model_ids))
+        .group_by(ModelRevision.model_id)
+        .subquery()
+    )
+    statement = (
+        select(ModelRevision)
+        .join(
+            latest,
+            (ModelRevision.model_id == latest.c.model_id)
+            & (ModelRevision.revision == latest.c.version),
+        )
+        .options(
+            load_only(
+                ModelRevision.model_id, ModelRevision.revision, ModelRevision.plan
+            )
+        )
+    )
+    heads = {row.model_id: row for row in (await session.exec(statement)).all()}
+    versions = {model_id: {} for model_id in model_ids}
+    for model_id, head in heads.items():
+        versions[model_id][head.id] = head.revision
+    protected_ids = {
+        revision_id
+        for model in by_model.values()
+        for revision_id in protected_pd_revisions(model)
+    }
+    if protected_ids:
+        protected = await session.exec(
+            select(
+                ModelRevision.model_id, ModelRevision.id, ModelRevision.revision
+            ).where(
+                ModelRevision.model_id.in_(model_ids),
+                ModelRevision.id.in_(protected_ids),
+            )
+        )
+        for model_id, revision_id, revision in protected.all():
+            versions[model_id][revision_id] = revision
+
+    return heads, {
+        model_id: _pd_revision_status(model.pd_revision_state, versions[model_id])
+        for model_id, model in by_model.items()
+    }
 
 
 async def prune_revisions(session: AsyncSession, model: Model) -> None:
@@ -180,8 +387,10 @@ async def prune_revisions(session: AsyncSession, model: Model) -> None:
     )
     boundary = (await session.exec(statement)).first()
     if boundary is not None:
-        await session.execute(
-            delete(ModelRevision).where(
-                ModelRevision.model_id == model.id, ModelRevision.revision < boundary
-            )
+        statement = delete(ModelRevision).where(
+            ModelRevision.model_id == model.id, ModelRevision.revision < boundary
         )
+        protected = protected_pd_revisions(model)
+        if protected:
+            statement = statement.where(ModelRevision.id.not_in(list(protected)))
+        await session.execute(statement)

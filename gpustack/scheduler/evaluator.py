@@ -1228,7 +1228,9 @@ async def evaluate_model_input(
     cluster_id: Optional[int] = None,
 ) -> Tuple[bool, List[str]]:
     try:
-        await validate_model_in(session, model, cluster_id=cluster_id)
+        await validate_model_in(
+            session, model, cluster_id=cluster_id, for_evaluation=True
+        )
     except HTTPException as e:
         return False, [e.message]
     except Exception as e:

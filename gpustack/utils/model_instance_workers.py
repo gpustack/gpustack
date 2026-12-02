@@ -26,6 +26,7 @@ from gpustack.utils.command import (
     find_bool_parameter,
     find_parameter,
 )
+from gpustack.utils.motor_kv_conductor import KV_CONDUCTOR_ROLE
 
 from gpustack.schemas.config import ModelInstanceProxyModeEnum
 from gpustack.schemas.workers import Worker, WorkerStateEnum
@@ -467,6 +468,8 @@ def model_instance_metrics_source_inventory(
     instance: ModelInstanceBase,
 ) -> List[ModelInstanceMetricsSource]:
     """Describe registered listeners, including tasks not currently scrape-ready."""
+    if instance.role == KV_CONDUCTOR_ROLE:
+        return []
     if model_instance_legacy_stop(instance) is not None:
         return []
     workloads = get_model_instance_workloads(instance)

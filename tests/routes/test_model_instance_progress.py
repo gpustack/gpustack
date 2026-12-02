@@ -21,6 +21,7 @@ from gpustack.client.model_instance_client import ModelInstanceClient
 from gpustack.schemas.model_files import ModelFileStateEnum
 from gpustack.schemas.models import (
     BackendEnum,
+    DisaggregationSpec,
     DistributedServerCoordinateModeEnum,
     DistributedServers,
     ModelInstance,
@@ -31,6 +32,8 @@ from gpustack.schemas.models import (
     ModelInstanceStateEnum,
     ModelInstanceSubordinateWorker,
     ModelInstanceUpdate,
+    PDLegacyStatus,
+    PDRevisionState,
     SourceEnum,
 )
 from gpustack.schemas.principals import PrincipalType
@@ -143,6 +146,7 @@ async def test_instance_deleted_watch_filters_private_changes(data):
         data=data,
         changed_fields={
             'model_config_snapshot': (None, {}),
+            'adapter_state': (None, {'motor_v1': {'next_id': 2}}),
             'state': ('running', 'error'),
         },
     )
@@ -642,6 +646,148 @@ def report_api(monkeypatch):
         service=service,
         session=session,
     )
+
+
+def _legacy_pd_api_model(api, monkeypatch, *, migrated=True):
+    api.instance.group_id = "1-v1"
+    api.instance.role = "prefill"
+    model = new_model(
+        1,
+        "test",
+        huggingface_repo_id="org/repo",
+        disaggregation=DisaggregationSpec(mode="vllm-nixl"),
+        pd_revision_state=(
+            PDRevisionState(
+                legacy_review_required=True,
+                legacy_registration=PDLegacyStatus(status="registered"),
+            )
+            if migrated
+            else None
+        ),
+    )
+    monkeypatch.setattr(routes.Model, "one_by_id", AsyncMock(return_value=model))
+    return model
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("migrated", [False, True])
+async def test_old_worker_retry_cannot_resume_an_unbound_migrated_pd_member(
+    report_api, monkeypatch, migrated
+):
+    api = report_api
+    _legacy_pd_api_model(api, monkeypatch, migrated=migrated)
+    api.instance.distributed_servers = None
+    api.instance.state = ModelInstanceStateEnum.ERROR
+    payload = {
+        **api.instance.model_dump(mode="json"),
+        "state": "scheduled",
+        "restart_count": 1,
+    }
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=api.app), base_url="http://test"
+    ) as client:
+        response = await client.put("/model-instances/7", json=payload)
+
+    assert response.status_code == (409 if migrated else 200), response.text
+    assert api.instance.state == ("error" if migrated else "scheduled")
+    if migrated:
+        assert "preview" in response.text.lower()
+        api.service.update.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_old_worker_can_observe_but_cannot_launch_migrated_pd(
+    report_api, monkeypatch
+):
+    api = report_api
+    _legacy_pd_api_model(api, monkeypatch)
+    api.instance.distributed_servers = None
+    api.instance.state = ModelInstanceStateEnum.RUNNING
+    monkeypatch.setattr(routes, "model_members_stale", AsyncMock(return_value=False))
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=api.app), base_url="http://test"
+    ) as client:
+        observed = await client.get("/model-instances/7")
+        assert observed.status_code == 200
+        checked = await client.get("/model-instances/7?check_configuration=true")
+        assert checked.status_code == 409
+        payload = observed.json()
+        payload["state"] = "unreachable"
+        report = await client.put("/model-instances/7", json=payload)
+        assert report.status_code == 200, report.text
+        assert api.instance.state == ModelInstanceStateEnum.UNREACHABLE
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ["prepare", "register"])
+async def test_unbound_migrated_pd_cannot_prepare_or_register_task(
+    report_api, monkeypatch, operation
+):
+    api = report_api
+    _legacy_pd_api_model(api, monkeypatch)
+    api.instance.state = ModelInstanceStateEnum.SCHEDULED
+    response = (
+        await put(api, [], preparation={"port": 40000, "ports": [40000], "pid": 123})
+        if operation == "prepare"
+        else await put(api)
+    )
+    assert response.status_code == 409, response.text
+    api.service.update.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_bound_registration_reads_launch_revision_with_pending_edits(
+    report_api, monkeypatch
+):
+    api = report_api
+    model = _legacy_pd_api_model(api, monkeypatch, migrated=False)
+    model.pd_revision_state = PDRevisionState(running_revision_id=11, execution_id="v1")
+    model.backend_parameters = ["--tensor-parallel-size=4"]
+    api.instance.pd_revision_id = 11
+    frozen = model.model_copy(
+        update={"backend_parameters": ["--tensor-parallel-size=1"]}
+    )
+    resolve = AsyncMock(return_value=frozen)
+    monkeypatch.setattr(routes, "load_pd_execution_model", resolve, raising=False)
+    monkeypatch.setattr(routes, "model_members_stale", AsyncMock(return_value=True))
+    validate = MagicMock()
+    monkeypatch.setattr(routes, "_validate_external_rank_layout", validate)
+
+    response = await put(api)
+
+    assert response.status_code == 200, response.text
+    resolve.assert_awaited_once_with(api.session, model, 11)
+    assert validate.call_args.args[1].backend_parameters == ["--tensor-parallel-size=1"]
+    assert model.backend_parameters == ["--tensor-parallel-size=4"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("binding", ["migrated", "bound", "superseded"])
+async def test_pd_instance_replacement_obeys_the_current_execution_binding(
+    report_api, monkeypatch, binding
+):
+    api = report_api
+    model = _legacy_pd_api_model(api, monkeypatch, migrated=binding == "migrated")
+    api.instance.state = ModelInstanceStateEnum.RUNNING
+    if binding != "migrated":
+        api.instance.pd_revision_id = 11
+        model.pd_revision_state = PDRevisionState(
+            running_revision_id=11,
+            target_revision_id=12 if binding == "superseded" else None,
+            execution_id="next" if binding == "superseded" else "v1",
+        )
+    stale = AsyncMock(return_value=True)
+    monkeypatch.setattr(routes, "model_members_stale", stale)
+    api.service.delete = AsyncMock(return_value=True)
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=api.app), base_url="http://test"
+    ) as client:
+        response = await client.delete("/model-instances/7")
+
+    assert response.status_code == (200 if binding == "bound" else 409), response.text
+    assert api.service.delete.await_count == int(binding == "bound")
+    stale.assert_not_awaited()
 
 
 async def put(api, items=None, generation=0, **fields):

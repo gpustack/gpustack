@@ -28,6 +28,7 @@ from gpustack.schemas.config import GatewayModeEnum, ModelInstanceProxyModeEnum
 from gpustack.schemas.models import (
     BackendEnum,
     ComputedResourceClaim,
+    DisaggregationSpec,
     DistributedServerCoordinateModeEnum,
     DistributedServers,
     Model,
@@ -37,6 +38,7 @@ from gpustack.schemas.models import (
     ModelInstanceSubordinateWorker,
     ModelInstanceWorkload,
     ModelInstanceWorkloadStateEnum,
+    PDRevisionState,
     SourceEnum,
 )
 from gpustack.server.bus import Event, EventBus, EventType
@@ -525,6 +527,69 @@ def legacy_recovery(managed_recovery):
         DistributedServerCoordinateModeEnum.INITIALIZE_LATER
     )
     return ctx
+
+
+@pytest.mark.asyncio
+async def test_failed_unbound_legacy_pd_does_not_stop_healthy_distributed_peers(
+    legacy_recovery,
+):
+    ctx = legacy_recovery
+    ctx.model.disaggregation = DisaggregationSpec(mode="vllm-nixl")
+    ctx.model.pd_revision_state = PDRevisionState(legacy_review_required=True)
+    ctx.instance.group_id = "1-before-upgrade"
+    ctx.instance.role = "prefill"
+    ctx.instance.distributed_servers.subordinate_workers[0].state = (
+        ModelInstanceStateEnum.ERROR
+    )
+
+    await ctx.service.reconcile_managed_instance(ctx.instance.id, 0)
+
+    assert ctx.instance.state == ModelInstanceStateEnum.RUNNING
+    assert ctx.instance.distributed_servers.legacy_stop is None
+    ctx.write.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("binding", ["migrated", "active", "superseded"])
+async def test_managed_pd_retry_obeys_running_plan_and_migration_fence(
+    managed_recovery, monkeypatch, binding
+):
+    from gpustack.server import pd_runtime
+
+    ctx = managed_recovery
+    ctx.model.disaggregation = DisaggregationSpec(mode="vllm-nixl")
+    ctx.model.pd_revision_state = PDRevisionState(
+        legacy_review_required=binding == "migrated",
+        running_revision_id=None if binding == "migrated" else 11,
+        target_revision_id=12 if binding == "superseded" else None,
+        execution_id="next" if binding == "superseded" else "running",
+    )
+    ctx.instance.group_id = "1-running"
+    ctx.instance.role = "prefill"
+    if binding != "migrated":
+        ctx.instance.pd_revision_id = 11
+        ctx.model.stale = True
+        ctx.model.restart_on_error = False
+    ctx.instance.state = ModelInstanceStateEnum.ERROR
+    for workload in ctx.instance.distributed_servers.workloads:
+        workload.state = ModelInstanceWorkloadStateEnum.STOPPED
+    frozen = ctx.model.model_copy(update={"restart_on_error": True})
+    load = AsyncMock(return_value=frozen)
+    monkeypatch.setattr(pd_runtime, "load_pd_execution_model", load)
+
+    await ctx.service.reconcile_managed_instance(ctx.instance.id, 0)
+
+    if binding == "active":
+        load.assert_awaited_once_with(ctx.session, ctx.model, 11)
+        assert ctx.instance.state == ModelInstanceStateEnum.SCHEDULED
+        assert ctx.instance.restart_count == 1
+        assert ctx.instance.pd_revision_id == 11
+        assert ctx.instance.ports == [40000]
+    else:
+        load.assert_not_awaited()
+        assert ctx.instance.state == ModelInstanceStateEnum.ERROR
+        assert ctx.instance.restart_count == 0
+        ctx.write.assert_not_awaited()
 
 
 @pytest.mark.asyncio

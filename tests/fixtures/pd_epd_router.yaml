@@ -1,0 +1,29 @@
+name: vllm-nixl
+roles:
+  encoder: {}
+  prefill:
+    ports: [{ name: ec_control, inject_to: args }]
+    args:
+      - --ec-transfer-config
+      - '{"ec_connector":"ECMooncakeConnector","ec_role":"ec_consumer","ec_ip":"{{worker_ip}}","ec_port":{{ports.ec_control}}}'
+  decode: {}
+router:
+  protocol: two_hop
+  image: vllm/vllm-router:v0.1.17
+  entrypoint: [/usr/local/bin/vllm-router]
+  connection_args: [--vllm-pd-disaggregation, --kv-connector, nixl]
+  membership_update: restart
+  peers:
+    style: repeated_flag
+    prefill: { flag: --prefill, value: 'http://{{peer.ip}}:{{peer.port}}' }
+    decode: { flag: --decode, value: 'http://{{peer.ip}}:{{peer.port}}' }
+    json_args:
+      - flag: --epd-config
+        value:
+          encoder_urls:
+            each: encoder
+            value: 'http://{{peer.ip}}:{{peer.port}}'
+          consumer_zmq_addrs:
+            each: prefill
+            key: 'http://{{peer.ip}}:{{peer.port}}'
+            value: 'tcp://{{peer.ip}}:{{peer.ports.ec_control}}'

@@ -1,7 +1,14 @@
 from enum import Enum
-from typing import Dict, List, Optional
+from typing import Dict, List, Literal, Optional
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
+
+from gpustack.schemas.inference_backend import CommonParameter
+from gpustack.schemas.models import ModelSpecBase, PDCommitContext, RoleResources
+from gpustack.schemas.pd_modes import PDMode, PDPortSpec, PDRecipeRevision
+
+PD_EXECUTION_SCHEMA_VERSION = 1
+VLLM_KV_EVENT_WRAPPER = "gpustack-vllm-kv-events"
 
 
 class PDModeUnresolvedCode(str, Enum):
@@ -121,3 +128,155 @@ class PDModeResolution(BaseModel):
     """Everything the cluster's workers report. Empty means unknown."""
 
     options: List[PDModeEligibility] = []
+
+
+class PDDeploymentSpec(ModelSpecBase):
+    cluster_id: Optional[int] = Field(default=None, ge=1)
+
+
+class PDDeploymentResolveRequest(BaseModel):
+    deployment: PDDeploymentSpec
+    model_id: Optional[int] = Field(default=None, ge=1)
+
+
+class PDBundleArtifact(BaseModel):
+    name: str
+    version: str
+    entrypoint: str
+    args: List[str] = Field(default_factory=list)
+    launch_mode: str
+    cli_flags: Optional[List[str]] = None
+
+
+class PDDependencyProbe(BaseModel):
+    schema_version: int
+    status: str
+    checked: List[str]
+    mapping_digest: str
+    image_manifest_digest: str
+    platform: str
+    source_revision: str
+
+
+class PDImageArtifact(BaseModel):
+    image_name: str
+    platform: Optional[str] = None
+    manifest_digest: Optional[str] = None
+    index_digest: Optional[str] = None
+    dependencies: Dict[str, str] = Field(default_factory=dict)
+    dependency_probe: Optional[PDDependencyProbe] = None
+    bundles: Optional[List[PDBundleArtifact]] = None
+
+    @property
+    def pull_reference(self) -> str:
+        """Reconstruct the pull reference for artifact-only execution records."""
+        if not self.manifest_digest:
+            return self.image_name
+        name = self.image_name.partition('@')[0]
+        repository, slash, leaf = name.rpartition('/')
+        return f"{repository}{slash}{leaf.partition(':')[0]}@{self.manifest_digest}"
+
+
+class PDResolvedRole(BaseModel):
+    backend: Optional[str] = None
+    backend_version: Optional[str] = None
+    image_name: Optional[str] = None
+    run_command: Optional[str] = None
+    entrypoint: Optional[List[str]] = None
+    backend_parameters: List[str] = Field(default_factory=list)
+    env: Dict[str, str] = Field(default_factory=dict)
+    command_source: str
+    image_source: Optional[str] = None
+    parameter_sources: Dict[str, str] = Field(default_factory=dict)
+    env_sources: Dict[str, str] = Field(default_factory=dict)
+    required_args: List[str] = Field(default_factory=list)
+    required_env: Dict[str, str] = Field(default_factory=dict)
+    peer_defaults: List[str] = Field(default_factory=list)
+    """Editable preview templates for generated Router peer arguments."""
+    ports: List[PDPortSpec] = Field(default_factory=list)
+    artifact: Optional[PDImageArtifact] = None
+    bundle: Optional[PDBundleArtifact] = None
+    health_check_path: Optional[str] = None
+    resources: Optional[RoleResources] = None
+    capabilities: List[str] = Field(default_factory=list)
+    common_parameters: List[CommonParameter] = Field(default_factory=list)
+
+    @property
+    def pull_reference(self) -> Optional[str]:
+        """Return the saved role tag or explicit digest verbatim.
+
+        Fall back to the artifact's pull reference when present.
+        """
+        if self.image_name:
+            return self.image_name
+        return self.artifact.pull_reference if self.artifact else None
+
+
+class PDDeploymentPlan(BaseModel):
+    schema_version: Literal[1] = PD_EXECUTION_SCHEMA_VERSION
+    mode: str
+    topology: Literal['pd', 'epd']
+    recipe_revision: int
+    router: str
+    vendor: Optional[str] = None
+    features: List[str] = Field(default_factory=list)
+    catalog_digest: str
+    mode_spec: PDMode
+    roles: Dict[str, PDResolvedRole]
+
+
+PDResolutionStatus = Literal['satisfied', 'mismatch', 'needs_confirmation']
+
+
+class PDResolutionReason(BaseModel):
+    code: str
+    message: str
+    role: Optional[str] = None
+    setting: Optional[str] = None
+
+
+class PDDeploymentCandidate(BaseModel):
+    router: str
+    recipe_revision: int
+    status: PDResolutionStatus
+    reasons: List[PDResolutionReason] = Field(default_factory=list)
+    role_versions: Dict[str, Optional[str]] = Field(default_factory=dict)
+
+
+class PDRelatedVerification(BaseModel):
+    """A measured scope for the selected recipe, independent of admissibility."""
+
+    recipe_revision: Optional[int] = None
+    platform: str
+    model: str
+    results: List[str]
+    outcome: Literal['passed', 'failed'] = 'passed'
+
+
+class PDDeploymentResolution(BaseModel):
+    status: PDResolutionStatus
+    plan: Optional[PDDeploymentPlan] = None
+    candidates: List[PDDeploymentCandidate] = Field(default_factory=list)
+    reasons: List[PDResolutionReason] = Field(default_factory=list)
+    related_verifications: List[PDRelatedVerification] = Field(default_factory=list)
+    can_commit: bool = False
+    preview_token: Optional[str] = None
+    commit_context: Optional[PDCommitContext] = None
+
+
+class PDRecipeListItem(BaseModel):
+    mode: str
+    display_name: Optional[str] = None
+    hardware: List[str]
+    engine: List[str]
+    transport: Optional[str] = None
+    topology: str
+    router: str
+    default: bool
+    revisions: List[PDRecipeRevision]
+    matched_revisions: List[int]
+
+
+class PDRecipeList(BaseModel):
+    items: List[PDRecipeListItem]
+    facets: Dict[str, Dict[str, int]]

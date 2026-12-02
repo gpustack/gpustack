@@ -2,6 +2,7 @@ import logging
 from typing import Dict, List, Tuple, Optional
 
 from gpustack.policies.base import WorkerFilter
+from gpustack.scheduler.pd_artifact_platform import worker_matches_artifact_platform
 from gpustack.schemas.models import Model, get_backend, BackendEnum
 from gpustack.schemas.workers import Worker
 from gpustack.schemas.inference_backend import (
@@ -13,6 +14,7 @@ from gpustack.schemas.runner_source import (
     merged_service_runners,
 )
 from gpustack.server.db import async_session
+from gpustack.server.motor_config import MOTOR_IMAGE_PLATFORM, MOTOR_PROGRAM_VERSION
 from gpustack_runtime.detector.ascend import get_ascend_cann_variant
 from gpustack_runtime.detector import ManufacturerEnum
 
@@ -178,6 +180,26 @@ class BackendFrameworkFilter(WorkerFilter):
         # catalog, so there is no runner entry to match it against.
         if self.model.backend == BackendEnum.CUSTOM or self.model.image_name:
             return workers, []
+
+        # The managed Motor image is CPU-only and comes from the PD recipe.
+        # An unbound draft has no image yet, so match the built-in platform
+        # directly instead of looking for the Coordinator in the CANN catalog.
+        if self.backend_name == "MindIE-Motor" and self.model.backend_version in (
+            None,
+            MOTOR_PROGRAM_VERSION,
+        ):
+            matching = [
+                worker
+                for worker in workers
+                if worker_matches_artifact_platform(worker, MOTOR_IMAGE_PLATFORM)
+            ]
+            messages = []
+            if len(matching) != len(workers):
+                messages.append(
+                    f"Matched {len(matching)}/{len(workers)} Workers for "
+                    f"MindIE-Motor image platform {MOTOR_IMAGE_PLATFORM}."
+                )
+            return matching, messages
 
         async with async_session() as session:
             inference_backends = await InferenceBackend.all(session)

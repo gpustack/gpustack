@@ -17,9 +17,20 @@ the router rather than pretending it has a role entry, since `vllm-nixl`'s
 catalog entry keeps the router under `router:` and not under `roles:`.
 """
 
+import json
 import logging
 import shlex
-from typing import TYPE_CHECKING, Dict, List, Mapping, NamedTuple, Optional, Sequence
+from typing import (
+    TYPE_CHECKING,
+    Dict,
+    List,
+    Mapping,
+    NamedTuple,
+    Optional,
+    Sequence,
+    Set,
+    Tuple,
+)
 
 from pydantic import BaseModel
 
@@ -38,15 +49,25 @@ from gpustack.utils.command import (
 
 from gpustack.schemas.pd_modes import (
     PDMode,
+    PDPeerJSONArg,
     PDPeerStyleEnum,
     PDRouter,
     PDRouterProtocolEnum,
 )
 from gpustack.utils.pd_router_launch import resolve_router_launch
-from gpustack.utils.template import render, render_values
+from gpustack.utils.template import placeholders, render, render_values
 from gpustack.utils.pd_router_command import (
+    normalize_vllm_igw_policy,
     render_router_command_template,
     router_environment,
+    uses_vllm_igw_policy,
+    router_peer_url_host,
+)
+
+from gpustack.validation.pd.effective import (
+    argument_groups,
+    suppressed_environment,
+    suppressed_parameters,
 )
 
 logger = logging.getLogger(__name__)
@@ -145,6 +166,8 @@ class RouterPlan(BaseModel):
 
     image: Optional[str] = None
     command: List[str] = []
+    user_parameters: List[str] = []
+    """Operator-supplied argv at the end of the command, excluded from diagnostics."""
     env: Dict[str, str] = {}
     """Environment the router binary needs to come up, from the catalog. Not
     KV-transfer configuration — see `PDRouter.env`."""
@@ -320,7 +343,23 @@ def _peer_scope(peer: PeerAddress) -> Dict[str, object]:
     return scope
 
 
-def _repeated_flag(spec: Mapping[str, str], peers: Sequence[PeerAddress]) -> List[str]:
+def _render_peer_template(
+    template: str, peer: PeerAddress, variables: Optional[Mapping[str, object]] = None
+) -> str:
+    scope = {**(variables or {}), **_peer_scope(peer)}
+    if "://{{peer.ip}}" in template:
+        scope["peer.ip"] = router_peer_url_host(peer.ip)
+    for name in placeholders(template):
+        if scope.get(name) is None or scope.get(name) == "":
+            raise RouterPeersUnavailable(
+                f"Peer {peer.ip}:{peer.port} has no value for '{name}'."
+            )
+    return render(template, scope, context="router peer address")
+
+
+def _repeated_flag(
+    spec: Mapping[str, str], peers: Sequence[PeerAddress], *, strict: bool
+) -> List[str]:
     """`--prefill http://a:1 --prefill http://b:2` (vLLM router, SGLang router)."""
     flag = spec.get("flag")
     value = spec.get("value")
@@ -329,7 +368,11 @@ def _repeated_flag(spec: Mapping[str, str], peers: Sequence[PeerAddress]) -> Lis
     args: List[str] = []
     for peer in peers:
         args.append(flag)
-        rendered = render(value, _peer_scope(peer), context="router peer address")
+        rendered = (
+            _render_peer_template(value, peer)
+            if strict
+            else render(value, _peer_scope(peer), context="router peer address")
+        )
         # A peer address is a positional pair for some routers
         # (`--prefill URL BOOTSTRAP_PORT`), and argv carries the split, not the
         # string. Splitting here rather than in the catalog keeps the catalog
@@ -354,10 +397,44 @@ def _parallel_lists(spec: Mapping[str, str], peers: Sequence[PeerAddress]) -> Li
     return [host_flag, *hosts, port_flag, *ports]
 
 
+def _unique_peer_addresses(
+    role: str, addresses: Sequence[PeerAddress]
+) -> List[PeerAddress]:
+    by_endpoint: Dict[Tuple[str, int], PeerAddress] = {}
+    for address in addresses:
+        endpoint = (router_peer_url_host(address.ip), address.port)
+        if endpoint in by_endpoint and by_endpoint[endpoint].ports != address.ports:
+            raise RouterPeersUnavailable(
+                f"The {role} role has conflicting named ports for {endpoint[0]}:{endpoint[1]}."
+            )
+        by_endpoint[endpoint] = address
+    return [by_endpoint[endpoint] for endpoint in sorted(by_endpoint)]
+
+
+def _json_peer_payload(arg: PDPeerJSONArg, peers: PeerMap) -> Dict[str, object]:
+    payload: Dict[str, object] = {}
+    for name, field in arg.value.items():
+        addresses = _require_peer_addresses(peers, field.each)
+        values = [_render_peer_template(field.value, peer) for peer in addresses]
+        if field.key is None:
+            payload[name] = list(dict.fromkeys(values))
+            continue
+        keys = [_render_peer_template(field.key, peer) for peer in addresses]
+        if len(set(keys)) != len(keys):
+            raise RouterPeersUnavailable(
+                f"Peers of role {field.each} produce duplicate keys in '{name}'."
+            )
+        payload[name] = dict(zip(keys, values))
+    return payload
+
+
 def render_router(
     mode: PDMode,
     variables: Mapping[str, object],
     peers: PeerMap,
+    *,
+    parameters: Optional[List[str]] = None,
+    suppressed: Optional[Set[str]] = None,
 ) -> Optional[RouterPlan]:
     """Render the router of `mode` for a group whose peers are `peers`.
 
@@ -378,28 +455,68 @@ def render_router(
     if router.peers.style == PDPeerStyleEnum.USER_PROVIDED:
         return None
 
-    command = [
-        render(part, variables, context="router command") for part in router.command
-    ]
-    if mode.name == "vllm-mooncake" and "intra_node_data_parallel_size" in variables:
-        command.extend(
-            [
-                "--intra-node-data-parallel-size",
-                str(variables["intra_node_data_parallel_size"]),
-            ]
-        )
+    from gpustack.worker.sglang_pd_router import TOKENIZER_TEMPLATE
 
-    # Peer flags go after the declared command rather than interleaved: the
-    # catalog's command is the invariant part of the invocation and the peer
-    # list is the part that changes on every scale, and keeping them apart is
-    # what lets a scale re-render the tail without re-deriving the head.
-    peer_args = _router_peer_args(router, peers, "prefill") + _router_peer_args(
-        router, peers, "decode"
-    )
+    overrides = argument_groups(parameters or [])
+    suppressed = suppressed or set()
+    replaced = suppressed | {name for name, _ in overrides if name}
+
+    if router.peers.json_args:
+        # Both representations must use the same endpoints and ordering.
+        peers = {
+            role: _unique_peer_addresses(role, peers.get(role) or [])
+            for role in router.peers.required_roles
+        }
+    if router.peers.style == PDPeerStyleEnum.SGLANG_WORKER_URLS:
+        from gpustack.worker.sglang_pd_router import render_sglang_worker_urls
+
+        peer_args = (
+            [] if "--worker-urls" in replaced else render_sglang_worker_urls(peers)
+        )
+    else:
+        peer_args = _router_peer_args(router, peers, "prefill", replaced)
+        peer_args += _router_peer_args(router, peers, "decode", replaced)
+    for arg in router.peers.json_args:
+        if arg.flag not in replaced:
+            payload = json.dumps(_json_peer_payload(arg, peers), separators=(",", ":"))
+            peer_args.extend([arg.flag, payload])
+
+    default_command = router.command
+    if mode.name == "vllm-mooncake" and "intra_node_data_parallel_size" in variables:
+        default_command = [
+            *default_command,
+            "--intra-node-data-parallel-size",
+            str(variables["intra_node_data_parallel_size"]),
+        ]
+    replaced_command_flags = replaced | set(router.platform_owned_flags)
+    command = [
+        (
+            part
+            if router.sglang_kv_events and part == TOKENIZER_TEMPLATE
+            else render(part, variables, context="router command")
+        )
+        for name, tokens in argument_groups(default_command, tokenized=True)
+        if name not in replaced_command_flags
+        for part in tokens
+    ]
+    command += peer_args
+    user_parameters = [
+        token
+        for flag, tokens in overrides
+        for token in _render_router_override(router, flag, tokens, variables, peers)
+    ]
+    if uses_vllm_igw_policy(mode.name, command + user_parameters):
+        command, user_parameters = normalize_vllm_igw_policy(command, user_parameters)
+        if any(name == "--policy" for name, _ in overrides):
+            user_parameters += command[-2:]
+            del command[-2:]
+        elif "--policy" in suppressed:
+            del command[-2:]
 
     return RouterPlan(
         image=render(router.image, variables, context="router image"),
-        command=command + peer_args,
+        command=command + user_parameters,
+        user_parameters=user_parameters,
         env={
             key: render(value, variables, context=f"router env '{key}'")
             for key, value in router.env.items()
@@ -410,22 +527,103 @@ def render_router(
     )
 
 
-def _router_peer_args(router: PDRouter, peers: PeerMap, role: str) -> List[str]:
-    spec = getattr(router.peers, role)
-    if not spec:
-        return []
-    addresses = list(peers.get(role) or [])
+def _require_peer_addresses(peers: PeerMap, role: str) -> Sequence[PeerAddress]:
+    addresses = peers.get(role)
     if not addresses:
         raise RouterPeersUnavailable(
             f"No {role} address is available for the router. The router is "
             f"created only after its dependencies report ready, so this "
             f"means a member was lost between that check and this render."
         )
+    return addresses
+
+
+def _router_peer_args(
+    router: PDRouter, peers: PeerMap, role: str, replaced: Set[str]
+) -> List[str]:
+    spec = getattr(router.peers, role)
+    if not spec:
+        return []
     if router.peers.style == PDPeerStyleEnum.REPEATED_FLAG:
-        return _repeated_flag(spec, addresses)
+        if spec.get("flag") in replaced:
+            return []
+        addresses = _require_peer_addresses(peers, role)
+        return _repeated_flag(spec, addresses, strict=bool(router.peers.json_args))
     if router.peers.style == PDPeerStyleEnum.PARALLEL_LISTS:
-        return _parallel_lists(spec, addresses)
+        if {spec.get("host_flag"), spec.get("port_flag")} <= replaced:
+            return []
+        addresses = _require_peer_addresses(peers, role)
+        return [
+            token
+            for name, tokens in argument_groups(
+                _parallel_lists(spec, addresses), tokenized=True
+            )
+            if name not in replaced
+            for token in tokens
+        ]
     raise RouterPeersUnavailable(f"Peer style '{router.peers.style}' has no renderer.")
+
+
+def _render_router_override(
+    router: PDRouter,
+    flag: str,
+    tokens: List[str],
+    variables: Mapping[str, object],
+    peers: PeerMap,
+) -> List[str]:
+    """Render the same live placeholders shown in the editable parameter list."""
+    if not any(placeholders(token) for token in tokens):
+        return tokens
+
+    requested = set().union(*(placeholders(token) for token in tokens))
+    scope = dict(variables)
+    for arg in router.peers.json_args:
+        if flag != arg.flag:
+            continue
+        needed = {name for name in arg.value if name + "_json" in requested}
+        if needed:
+            selected = arg.model_copy(
+                update={"value": {k: arg.value[k] for k in needed}}
+            )
+            for name, value in _json_peer_payload(selected, peers).items():
+                scope[name + "_json"] = json.dumps(value, separators=(",", ":"))
+
+    lists = {}
+    if flag == "--worker-urls" and "worker_urls" in requested:
+        from gpustack.worker.sglang_pd_router import render_sglang_worker_urls
+
+        lists["{{worker_urls}}"] = render_sglang_worker_urls(peers)[1:]
+
+    for role in ("prefill", "decode"):
+        spec = getattr(router.peers, role) or {}
+        if flag == spec.get("flag") and any(
+            key.startswith("peer.") for key in requested
+        ):
+            return [
+                _render_peer_template(token, peer, scope)
+                for peer in _require_peer_addresses(peers, role)
+                for token in tokens
+            ]
+        if flag == spec.get("host_flag") and role + "_hosts" in requested:
+            lists["{{" + role + "_hosts}}"] = [
+                peer.ip for peer in _require_peer_addresses(peers, role)
+            ]
+        if flag == spec.get("port_flag") and role + "_ports" in requested:
+            lists["{{" + role + "_ports}}"] = [
+                str(peer.port) for peer in _require_peer_addresses(peers, role)
+            ]
+
+    result = []
+    for token in tokens:
+        if token in lists:
+            result.extend(lists[token])
+            continue
+        name, separator, value = token.partition("=")
+        if separator and is_parameter_key(name) and value in lists:
+            result.extend([name, *lists[value]])
+            continue
+        result.append(render(token, scope, context="router parameter"))
+    return result
 
 
 def is_managed_router(model, role_name: Optional[str], inference_backend=None) -> bool:
@@ -437,14 +635,14 @@ def _managed_router(
     model, role_name: Optional[str], inference_backend=None
 ) -> Optional[PDRouter]:
     from gpustack.schemas.models import RoleNameEnum, find_role
-    from gpustack.server.pd_mode_catalog import get_pd_mode
+    from gpustack.server.pd_mode_catalog import pd_mode_for_model
 
     if role_name != RoleNameEnum.ROUTER.value or find_role(model, role_name) is None:
         return None
     disaggregation = getattr(model, "disaggregation", None)
     if disaggregation is None:
         return None
-    mode = get_pd_mode(disaggregation.mode.value)
+    mode = pd_mode_for_model(model)
     if mode is None or mode.router is None:
         return None
     launch = resolve_router_launch(model, inference_backend)
@@ -516,7 +714,7 @@ def apply_managed_router(
         find_role,
         role_effective_model,
     )
-    from gpustack.server.pd_mode_catalog import get_pd_mode
+    from gpustack.server.pd_mode_catalog import pd_mode_for_model
 
     if not is_managed_router(model, role_name, inference_backend):
         return model
@@ -538,14 +736,20 @@ def apply_managed_router(
     # rendering, including for recipes without a default Router invocation.
     projected.run_command = launch.command
 
-    mode = get_pd_mode(model.disaggregation.mode.value)
+    mode = pd_mode_for_model(model)
     # Resolve defaults for both launch phases and every command source. User
     # env overrides backend/recipe defaults; only the worker knows runtime values.
+    role = find_role(model, role_name)
+    suppressed_env = suppressed_environment(role)
     projected.env = router_environment(
         model,
         {
-            **(mode.router.env if not launch.uses_backend_command else {}),
-            **launch.env,
+            key: value
+            for key, value in {
+                **(mode.router.env if not launch.uses_backend_command else {}),
+                **launch.env,
+            }.items()
+            if key not in suppressed_env
         },
     )
     if peers is None or variables is None:
@@ -554,7 +758,6 @@ def apply_managed_router(
 
     disaggregation = model.disaggregation
     mode_name = disaggregation.mode.value
-    role = find_role(model, role_name)
     declared = role.backend_parameters if role else None
     if (
         mode_name == "vllm-mooncake"
@@ -583,29 +786,39 @@ def apply_managed_router(
             )
         )
     else:
-        plan = render_router(mode, variables, peers)
+        plan = render_router(
+            mode,
+            variables,
+            peers,
+            parameters=declared,
+            suppressed=suppressed_parameters(role),
+        )
         if plan is None:
             return projected
-        projected.run_command = shlex.join(plan.command)
+        # Keep rendered overrides separate so launch diagnostics can exclude
+        # user values, including arbitrary arguments that may contain secrets.
+        split_at = len(plan.command) - len(plan.user_parameters)
+        projected.run_command = shlex.join(plan.command[:split_at])
+        projected._rendered_router_parameters = plan.user_parameters
     if not (role and role.image_name):
         projected.image_name = plan.image
-    # Two different things arrive in this field and only one of them belongs
-    # to the router.
-    #
-    # *Inherited* parameters are the group's engine parameters, projected here
-    # like every other Model-level field — and the custom backend appends them
-    # to whatever command it is given, which put `--max-model-len=8192` on a
-    # `vllm-router` invocation that has no such flag. Those are dropped.
-    #
-    # Parameters the deployment wrote *on the router role* are the opposite
-    # case: someone asked for a specific routing policy or breaker threshold.
-    # Appending them works because every tunable flag is last-wins — verified
-    # against both shipped wheels, `--decode-policy round_robin
-    # --decode-policy cache_aware` parses to `cache_aware`. The flags the
-    # platform renders from placement facts are refused at admission instead,
-    # because `--prefill` and `--decode` are `action="append"` there and a
-    # second one adds a phantom peer rather than replacing the injected one.
-    projected.backend_parameters = list(declared) if declared is not None else []
+    projected.backend_parameters = list(declared or [])
+    command = shlex.split(projected.run_command or "")
+    overrides = flatten_to_argv(projected.backend_parameters)
+    if custom_command and uses_vllm_igw_policy(mode_name, command + overrides):
+        command, remaining = normalize_vllm_igw_policy(command, overrides)
+        command[-1] = render(command[-1], variables, context="router policy")
+        projected.run_command = shlex.join(command)
+        if remaining != overrides:
+            projected.backend_parameters = [
+                (
+                    f"{key}={shlex.quote(value)}"
+                    if sep and is_parameter_key(key)
+                    else token
+                )
+                for token in remaining
+                for key, sep, value in [token.partition("=")]
+            ]
 
     return projected
 

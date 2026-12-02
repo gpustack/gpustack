@@ -1081,6 +1081,122 @@ def test_an_override_row_without_a_probe_carries_none():
     (entry,) = runner_source._parse_runner_json(json.dumps([_entry("1.0.0")]))
 
     assert entry.dependencies is None
+    assert entry.artifact is None
+    runner = runner_source._to_runner(entry)
+    assert type(runner) is Runner
+    assert "bundles" not in runner.to_dict()
+
+
+@pytest.mark.asyncio
+async def test_runner_source_round_trips_digest_bound_artifact_facts():
+    manifest = "sha256:" + "a" * 64
+    launcher = {
+        "name": "vllm-router",
+        "version": "0.1.17",
+        "entrypoint": "/opt/venv/bin/vllm-router",
+        "args": [],
+        "launch_mode": "python_launcher",
+        "cli_flags": ["--enable-igw"],
+    }
+    entry = {
+        **_entry("1.0.0"),
+        "dependencies": {"lmcache": "0.5.4", "vllm-router": "0.1.17"},
+        "image_manifest_digest": manifest,
+        "image_index_digest": "sha256:" + "b" * 64,
+        "dependency_probe": {
+            "schema_version": 1,
+            "status": "complete",
+            "checked": ["nixl"],
+            "mapping_digest": "sha256:" + "c" * 64,
+            "image_manifest_digest": manifest,
+            "platform": "linux/amd64",
+            "source_revision": "0123456789abcdef",
+        },
+        "bundles": [
+            {
+                "name": "vllm-router",
+                "version": "0.1.17",
+                "entrypoint": "/usr/local/bin/vllm-router",
+                "args": [],
+                "launch_mode": "native_binary",
+                "cli_flags": ["--epd-config"],
+            },
+            launcher,
+            dict(launcher, version="0.1.15", entrypoint="/usr/bin/vllm-router"),
+        ],
+    }
+    canonical = normalize_runner_json(json.dumps([entry]), strict=True)
+    (saved,) = runner_source._parse_runner_json(canonical, strict=True)
+    assert saved.dependencies == entry["dependencies"]
+    assert saved.artifact.manifest_digest == manifest
+    assert saved.artifact.index_digest == entry["image_index_digest"]
+    assert saved.artifact.dependency_probe == entry["dependency_probe"]
+    native, compact, former_launcher = saved.artifact.router_entrypoints
+    assert native == entry["bundles"][0]
+    assert compact == {
+        **{key: value for key, value in launcher.items() if key != "version"},
+        "dependency": "vllm-router",
+    }
+    assert former_launcher == entry["bundles"][2]
+    assert json.loads(canonical)[0]["bundles"] == entry["bundles"]
+
+    public = runner_source.RunnerOverrideEntryPublic.model_validate(
+        saved, from_attributes=True
+    )
+    assert "artifact" not in public.model_dump()
+    assert public.bundles == entry["bundles"]
+    assert public.image_manifest_digest == manifest
+    assert public.dependency_probe == entry["dependency_probe"]
+
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    try:
+        async with engine.begin() as connection:
+            await connection.run_sync(RunnerOverrideEntry.__table__.create)
+        async with AsyncSession(engine) as session:
+            await reconcile_runner_overrides(
+                session,
+                [SourceContent("official", SourceTypeEnum.OFFICIAL, canonical)],
+            )
+        async with AsyncSession(engine) as session:
+            rows = await RunnerOverrideEntry.paginated_by_query(session)
+            assert rows.items[0].artifact == saved.artifact
+            response = runner_source.RunnerOverrideEntriesPublic.model_validate(
+                rows, from_attributes=True
+            )
+            assert response.items[0].model_dump(
+                include={"dependencies", "bundles", "image_manifest_digest"}
+            ) == {
+                "dependencies": entry["dependencies"],
+                "bundles": entry["bundles"],
+                "image_manifest_digest": manifest,
+            }
+    finally:
+        await engine.dispose()
+
+    runner = runner_source._to_runner(saved)
+    assert runner.dependencies["lmcache"] == "0.5.4"
+    assert runner.to_dict()["bundles"] == entry["bundles"]
+    assert runner_source._entry_from_runner(runner).artifact == saved.artifact
+    assert runner_source._to_runner(public).to_dict() == runner.to_dict()
+    assert runner_source.merged_runners([saved])[0].to_dict() == runner.to_dict()
+
+
+def test_invalid_artifact_error_identifies_the_runner_source_entry():
+    source = [_entry("1.0.0"), dict(_entry("2.0.0"), bundles="invalid")]
+
+    with pytest.raises(ValueError, match=r"entry #1 is invalid"):
+        normalize_runner_json(json.dumps(source), strict=True)
+
+
+def test_runner_source_preserves_an_observed_empty_bundle_list():
+    entry = dict(_entry("1.0.0"), bundles=[])
+    (saved,) = runner_source._parse_runner_json(json.dumps([entry]), strict=True)
+    assert saved.artifact.router_entrypoints == []
+    public = runner_source.RunnerOverrideEntryPublic.model_validate(
+        saved, from_attributes=True
+    )
+    assert public.bundles == []
+    assert runner_source._to_runner(saved).to_dict()["bundles"] == []
 
 
 def test_normalize_runner_json_leaves_the_source_stamp_out():

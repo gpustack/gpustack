@@ -47,6 +47,8 @@ from gpustack.policies.scorers.status_scorer import StatusScorer
 from gpustack.schemas.inference_backend import (
     InferenceBackend,
     get_built_in_backend,
+    is_built_in_pd_router,
+    VersionConfigDict,
 )
 from gpustack.schemas.links import ModelRoutePrincipalLink
 from gpustack.schemas.model_files import ModelFile, ModelFileStateEnum
@@ -86,6 +88,7 @@ from gpustack.schemas.models import (
     RoleStatus,
     SourceEnum,
     get_backend,
+    find_role,
     is_decision_model,
     member_worker_ids,
     role_effective_model,
@@ -203,6 +206,15 @@ from gpustack.server.cache import delete_cache_by_key
 from gpustack.utils.model_source import get_draft_model_source
 from gpustack import envs
 from gpustack.server.db import async_session
+from gpustack.server.pd_runtime import (
+    bound_member_may_launch,
+    bound_members_stale,
+    execution_revision_id,
+    legacy_pd_member_requires_preview,
+    legacy_pd_recovery_requires_preview,
+    load_pd_execution_model,
+    pd_state_after_reconcile,
+)
 from gpustack.server.services import (
     CacheServiceInstanceService,
     ModelFileService,
@@ -676,8 +688,15 @@ class ModelController:
             ):
                 continue
             allow_restart = True
-            if instance.group_id and instance.state == ModelInstanceStateEnum.ERROR:
-                allow_restart = not await model_members_stale(session, model, instances)
+            if getattr(instance, "pd_revision_id", None) is not None:
+                allow_restart = bound_member_may_launch(model, instance)
+            elif legacy_pd_member_requires_preview(model, instance):
+                allow_restart = False
+            elif instance.group_id and instance.state == ModelInstanceStateEnum.ERROR:
+                legacy = [
+                    i for i in instances if getattr(i, "pd_revision_id", None) is None
+                ]
+                allow_restart = not await model_members_stale(session, model, legacy)
             due = await service.reconcile_managed_instance(
                 instance.id,
                 instance.restart_count or 0,
@@ -1918,7 +1937,7 @@ class CacheServiceController:
 def _replica_sync_intent(model: Model) -> dict:
     return model.model_dump(
         include=(set(ModelBase.model_fields) - {'ready_replicas'})
-        | {'deleted_at', 'restarting_since'}
+        | {'deleted_at', 'restarting_since', 'pd_revision_state'}
     )
 
 
@@ -2404,6 +2423,10 @@ async def model_members_stale(
         True if a stamped member differs from the current configuration, False
         if all stamped members match, or None if no member has a stamp.
     """
+    stale = await bound_members_stale(session, model, instances)
+    if stale is not None:
+        return stale
+
     digested = [i for i in instances if i.spec_digest]
     if not digested:
         return None
@@ -2447,6 +2470,9 @@ def _generation_group_id(model: Model, digest: str) -> str:
     the router matches its peers on, and two models that happen to share a
     spec must not be able to resolve each other's members.
     """
+    revision_state = model.pd_revision_state
+    if revision_state is not None and revision_state.execution_id:
+        return f"{model.id}-{revision_state.execution_id}"
     return f"{model.id}-{digest.split(':')[-1][:16]}"
 
 
@@ -2457,8 +2483,12 @@ def _gpu_roles(model: Model) -> List[RoleSpec]:
     This is the set that forms atomically and the set Kueue's
     `pod-group-total-count` counts: a 4P4D is 8, not 9.
     """
+    from gpustack.schemas.models import role_takes_no_accelerator
+
     return [
-        role for role in (model.roles or []) if role.name != RoleNameEnum.ROUTER.value
+        role
+        for role in (model.roles or [])
+        if not role_takes_no_accelerator(model, role.name)
     ]
 
 
@@ -2494,7 +2524,9 @@ def _dependencies_ready(
     running = {
         member.role
         for member in members
-        if member.state == ModelInstanceStateEnum.RUNNING and member.role
+        if member.state == ModelInstanceStateEnum.RUNNING
+        and member.role
+        and member.draining_since is None
     }
     return all(name in running for name in required)
 
@@ -2505,6 +2537,8 @@ async def _build_instance_create(
     role: RoleSpec,
     group_id: str,
     digest: str,
+    *,
+    pd_revision_id: Optional[int] = None,
 ) -> ModelInstanceCreate:
     """One member row of `role` in the generation `group_id`.
 
@@ -2556,6 +2590,7 @@ async def _build_instance_create(
         role=role.name,
         group_id=group_id,
         spec_digest=digest,
+        pd_revision_id=pd_revision_id,
         distributed_servers=(
             DistributedServers(workloads=[])
             if model.disaggregation is not None
@@ -2611,7 +2646,9 @@ async def _refresh_static_routers(session, model, generation, spec_moved):
     from gpustack.server.pd_router_membership import (
         expected_router_peers,
         membership_policy,
+        recorded_router_peers,
         router_refresh_ready,
+        tracks_startup_encoder,
     )
 
     if spec_moved:
@@ -2622,15 +2659,15 @@ async def _refresh_static_routers(session, model, generation, spec_moved):
     routers = pd_membership.router_instances(generation)
     if not routers:
         return
+    include_encoder = tracks_startup_encoder(model, backend)
     snapshot = await expected_router_peers(
-        session, model, generation, routers[0].group_id
+        session, model, generation, routers[0].group_id, include_encoder=include_encoder
     )
-    changed = [
-        router
-        for router in routers
-        if router.router_peer_snapshot != snapshot
-        and router_refresh_ready(model, snapshot, router.router_peer_snapshot)
-    ]
+    changed = []
+    for router in routers:
+        previous = recorded_router_peers(router, include_encoder=include_encoder)
+        if previous != snapshot and router_refresh_ready(model, snapshot, previous):
+            changed.append(router)
     if changed:
         logger.info(
             f"Rebuilding {len(changed)} router(s) of model {model.name} "
@@ -2640,14 +2677,23 @@ async def _refresh_static_routers(session, model, generation, spec_moved):
 
 
 async def _form_model_group(
-    session: AsyncSession, model: Model, group_id: str, digest: str
+    session: AsyncSession,
+    model: Model,
+    group_id: str,
+    digest: str,
+    *,
+    pd_revision_id: Optional[int] = None,
+    roles: Optional[List[RoleSpec]] = None,
 ) -> None:
     """Create the initial GPU roles together while the caller holds the parent lock."""
     pending = []
-    for role in _gpu_roles(model):
+    binding = {"pd_revision_id": pd_revision_id} if pd_revision_id is not None else {}
+    for role in _gpu_roles(model) if roles is None else roles:
         for _ in range(role.replicas):
             pending.append(
-                await _build_instance_create(session, model, role, group_id, digest)
+                await _build_instance_create(
+                    session, model, role, group_id, digest, **binding
+                )
             )
     if not pending:
         return
@@ -2662,6 +2708,22 @@ async def _form_model_group(
         f"Formed group {group_id} for model {model.name} "
         f"with {len(pending)} members"
     )
+
+
+def _forming_group_roles(
+    model: Model, generation: Sequence[ModelInstance]
+) -> Optional[List[RoleSpec]]:
+    companion = next(
+        (role for role in model.roles if role.name == "kv-conductor"), None
+    )
+    if not generation:
+        return [companion] if companion is not None else _gpu_roles(model)
+    if companion is None or any(member.role != companion.name for member in generation):
+        return None
+    gpu_roles = _gpu_roles(model)
+    if all(_dependencies_ready(model, role, generation) for role in gpu_roles):
+        return gpu_roles
+    return None
 
 
 async def _sync_replicas_per_role(
@@ -2739,21 +2801,27 @@ async def _sync_replicas_per_role(
         generation = []
         generation_digest = digest
 
-    if not generation:
-        # First formation is atomic and contains ONLY the GPU roles. Two
-        # reasons, and they point the same way: Kueue's pod-group admission
-        # counts members against a declared total, so a group whose rows
-        # appear in batches is repeatedly judged incomplete; and the
-        # router cannot be in this transaction at all, since it has no peers
-        # to render yet (see `_role_dependencies`).
-        await _form_model_group(session, model, group_id, generation_digest)
+    revision_id = execution_revision_id(model, generation)
+    binding = {"pd_revision_id": revision_id} if revision_id is not None else {}
+    runtime_model = await load_pd_execution_model(session, model, revision_id)
+
+    legacy_unbound = revision_id is None and legacy_pd_recovery_requires_preview(model)
+    forming = (
+        None if legacy_unbound else _forming_group_roles(runtime_model, generation)
+    )
+    if forming is not None:
+        await _form_model_group(
+            session,
+            runtime_model,
+            group_id,
+            generation_digest,
+            roles=forming,
+            **binding,
+        )
         if not await _lock_replica_sync_intent(session, model, intent):
             return 0
         generation = await ModelInstance.all_by_field(session, "model_id", model.id)
         generation = [i for i in generation if i.group_id == group_id]
-        # Deliberately no early return: the router still has to be considered
-        # below, and it becomes creatable the moment its dependencies report
-        # ready — which may already be true on a later pass.
 
     # Before the per-role arithmetic, not after: a member whose window has
     # passed is gone as far as the ratio is concerned, and leaving it in the
@@ -2787,35 +2855,37 @@ async def _sync_replicas_per_role(
     # predate the edit is a cross-generation pairing like any other.
     # Use the same version write-back exemption as the model's stale marker:
     # recording the build the members already run does not change their spec.
-    spec_moved = bool(await model_members_stale(session, model, generation))
+    spec_moved = revision_id is None and bool(
+        await model_members_stale(session, model, generation)
+    )
 
-    for role in model.roles:
+    for role in runtime_model.roles:
         if not await _lock_replica_sync_intent(session, model, intent):
             return 0
         have = [i for i in generation if i.role == role.name]
         if len(have) < role.replicas:
-            if spec_moved:
+            if spec_moved or legacy_unbound:
                 logger.info(
-                    f"Not replacing {role.replicas - len(have)} missing "
-                    f"{role.name} member(s) of model {model.name}: the spec has "
-                    f"changed since group {group_id} was formed, and a new "
-                    f"member would run the edited spec beside peers that do "
-                    f"not. Stop the deployment, wait for all instances to be "
-                    f"removed, then start it to rebuild the whole group."
+                    "Waiting for a reviewed or applied plan before replacing %s "
+                    "%s member(s) of model %s in group %s.",
+                    role.replicas - len(have),
+                    role.name,
+                    model.name,
+                    group_id,
                 )
                 continue
-            if not _dependencies_ready(model, role, generation):
+            if not _dependencies_ready(runtime_model, role, generation):
                 continue
             pending = [
                 await _build_instance_create(
-                    session, model, role, group_id, generation_digest
+                    session, runtime_model, role, group_id, generation_digest, **binding
                 )
                 for _ in range(role.replicas - len(have))
             ]
             from gpustack.server.pd_router_membership import seed_router_peer_snapshots
 
             await seed_router_peer_snapshots(
-                session, model, generation, group_id, pending
+                session, runtime_model, generation, group_id, pending
             )
             await ModelInstanceService(session).batch_create(pending)
             logger.debug(
@@ -2823,11 +2893,16 @@ async def _sync_replicas_per_role(
                 f"model {model.name} in group {group_id}"
             )
         elif len(have) > role.replicas:
-            await _scale_down_role(session, model, role, have, generation)
+            draining = {"expected_intent": intent} if revision_id is not None else {}
+            await _scale_down_role(
+                session, runtime_model, role, have, generation, **draining
+            )
 
     if not await _lock_replica_sync_intent(session, model, intent):
         return 0
-    await _refresh_static_routers(session, model, generation, spec_moved)
+    await _refresh_static_routers(
+        session, runtime_model, generation, spec_moved or legacy_unbound
+    )
     return _next_drain_due(generation)
 
 
@@ -2874,6 +2949,8 @@ async def _scale_down_role(
     role: RoleSpec,
     have: List[ModelInstance],
     generation: Sequence[ModelInstance],
+    *,
+    expected_intent: Optional[dict] = None,
 ):
     """Take this role's surplus members out of rotation.
 
@@ -2915,7 +2992,9 @@ async def _scale_down_role(
         return
 
     now = datetime.now(timezone.utc)
-    intent = _replica_sync_intent(model)
+    intent = (
+        expected_intent if expected_intent is not None else _replica_sync_intent(model)
+    )
     for candidate in candidates[:excess]:
         if not await _lock_replica_sync_intent(session, model, intent):
             return
@@ -3291,6 +3370,11 @@ async def ensure_instance_model_file(session: AsyncSession, instance: ModelInsta
         or (instance.restart_count or 0) != restart_count
         or instance.state != ModelInstanceStateEnum.INITIALIZING
     ):
+        return
+
+    if instance.role == "kv-conductor" and instance.pd_revision_id is not None:
+        instance.state = ModelInstanceStateEnum.STARTING
+        await ModelInstanceService(session).update(instance)
         return
 
     model = await Model.one_by_id(session, instance.model_id)
@@ -4034,7 +4118,7 @@ def _engine_version_below_recipe_floor(model: Model) -> bool:
     from packaging.version import Version
 
     from gpustack.schemas.models import role_takes_no_accelerator, role_backend_field
-    from gpustack.server.pd_mode_catalog import get_pd_mode
+    from gpustack.server.pd_mode_catalog import pd_mode_for_model
     from gpustack.utils.version import version_in_range
 
     def _is_self_described_build(pinned_version: str) -> bool:
@@ -4075,8 +4159,7 @@ def _engine_version_below_recipe_floor(model: Model) -> bool:
     if disaggregation is None:
         return False
 
-    mode_name = disaggregation.mode.value
-    mode = get_pd_mode(mode_name)
+    mode = pd_mode_for_model(model)
     if mode is None or not mode.backend_versions:
         # `custom` declares no range because it injects nothing, and a recipe
         # that has not stated a floor has not claimed one. Both are "no answer",
@@ -4449,25 +4532,33 @@ async def _router_dial(
     return worker.get_dial_address() or fallback, None, None
 
 
-async def _record_static_router_membership(session, model, instances):
+async def _record_static_router_membership(session, model, instances, backend=None):
     """Keep stale startup metadata out of the deployment's RUNNING state."""
     from gpustack.server.pd_router_membership import (
         expected_router_peers,
         MEMBERSHIP_REFRESH_REASON,
+        recorded_router_peers,
         router_refresh_ready,
         router_worker_ips,
+        tracks_startup_encoder,
     )
 
     routers = pd_membership.router_instances(instances)
     reason = "waiting for router startup after membership update"
     ok = bool(routers)
     worker_ips = await router_worker_ips(session, model.cluster_id) if routers else {}
+    include_encoder = tracks_startup_encoder(model, backend)
     for router in routers:
         snapshot = await expected_router_peers(
-            session, model, instances, router.group_id, worker_ip_by_id=worker_ips
+            session,
+            model,
+            instances,
+            router.group_id,
+            worker_ip_by_id=worker_ips,
+            include_encoder=include_encoder,
         )
-        if router.router_peer_snapshot != snapshot:
-            previous = router.router_peer_snapshot
+        previous = recorded_router_peers(router, include_encoder=include_encoder)
+        if previous != snapshot:
             if (
                 previous is not None
                 and all(peer in snapshot for peer in previous)
@@ -4501,29 +4592,55 @@ async def _reconcile_router_membership(
     Router transport failures are recorded and retried on the next pass.
     Database lookup errors propagate so the caller can roll back its transaction.
     """
-    from gpustack.server.pd_mode_catalog import get_pd_mode
+    from gpustack.server.pd_mode_catalog import pd_mode_for_model
 
     if model.disaggregation is None:
         pd_membership.forget(model.id)
         return
 
     from gpustack.schemas.pd_modes import PDRouterMembershipUpdateEnum
-    from gpustack.server.pd_router_membership import (
-        membership_policy,
-        router_worker_ips,
-    )
+    from gpustack.server.pd_router_membership import membership_policy
+
+    mode = pd_mode_for_model(model)
+    if (
+        model.disaggregation.topology == "epd"
+        and mode
+        and mode.name in ("sglang-mooncake", "sglang-nixl")
+    ):
+        from gpustack.server.sglang_epd import reconcile_sglang_encoders
+
+        reason = await reconcile_sglang_encoders(
+            session, model, instances, _router_dial
+        )
+        if reason:
+            pd_membership.record(
+                model.id, pd_membership.MembershipOutcome(ok=False, reason=reason)
+            )
+            return
+    if mode and mode.router and mode.router.adapter == "motor_v1":
+        from gpustack.server.motor_membership import reconcile_motor_router
+
+        await reconcile_motor_router(session, model, instances, _router_dial)
+        return
 
     backend = await router_backend_definition(session, model, cached=True)
     policy = membership_policy(model, backend)
     if policy == PDRouterMembershipUpdateEnum.RESTART:
-        await _record_static_router_membership(session, model, instances)
+        await _record_static_router_membership(session, model, instances, backend)
         return
     if policy == PDRouterMembershipUpdateEnum.MANUAL:
         pd_membership.forget(model.id)
         return
 
+    await _reconcile_dynamic_router_membership(session, model, instances, mode)
+
+
+async def _reconcile_dynamic_router_membership(
+    session: AsyncSession, model: Model, instances: List[ModelInstance], mode
+) -> None:
+    from gpustack.server.pd_router_membership import router_worker_ips
+
     mode_name = model.disaggregation.mode.value
-    mode = get_pd_mode(mode_name)
     routers = pd_membership.router_instances(instances)
     if not routers:
         pd_membership.record(
@@ -4748,13 +4865,20 @@ async def _restart_unreachable_routers(
     path exists for, a member whose port changed under a router that still
     holds its previous address.
     """
-    from gpustack.schemas.models import ModelInstanceStateEnum
-
-    for instance in instances:
-        if instance.role != RoleNameEnum.ROUTER.value:
-            continue
-        if instance.state != ModelInstanceStateEnum.RUNNING:
-            continue
+    eligible = [
+        instance
+        for instance in instances
+        if instance.role == RoleNameEnum.ROUTER.value
+        and instance.state == ModelInstanceStateEnum.RUNNING
+        and not legacy_pd_member_requires_preview(model, instance)
+        and (
+            instance.pd_revision_id is None or bound_member_may_launch(model, instance)
+        )
+    ]
+    if not eligible:
+        return
+    pd_membership.note_restart_ordered(model.id)
+    for instance in eligible:
         logger.warning(
             "Router %s of model %s has been unreachable for %d passes; "
             "deleting it so a fresh one is created with the group's current "
@@ -4786,6 +4910,11 @@ async def sync_model_status(session: AsyncSession, model: Model) -> bool:  # noq
         return False
 
     instances = await ModelInstance.all_by_field(session, "model_id", model.id)
+
+    members = [i for i in instances if getattr(i, "group_id", None)]
+    runtime_model = await load_pd_execution_model(
+        session, model, execution_revision_id(model, members)
+    )
 
     # `ready_replicas` keeps its exact pre-PD meaning: a plain count of
     # RUNNING instances, router included. `exporter.py` publishes it as
@@ -4828,7 +4957,7 @@ async def sync_model_status(session: AsyncSession, model: Model) -> bool:  # noq
                 cache_reason = instance.cache_config.reason
 
     role_status: Optional[Dict[str, RoleStatus]] = None
-    if model.roles:
+    if runtime_model.roles:
         # `desired` can only come from `roles[].replicas`: an instance that was
         # never created has no state, so the ratio is not derivable from the
         # scan alone (F7 3.2). `ready` is counted per role out of the same
@@ -4844,7 +4973,7 @@ async def sync_model_status(session: AsyncSession, model: Model) -> bool:  # noq
                 ready=ready_by_role.get(role.name, 0),
                 draining=draining_by_role.get(role.name, 0),
             )
-            for role in model.roles
+            for role in runtime_model.roles
         }
 
     # Reconcile BEFORE deriving the state. A router process that is up is
@@ -4856,7 +4985,7 @@ async def sync_model_status(session: AsyncSession, model: Model) -> bool:  # noq
     #
     # The catalog chooses API read-back or comparison with startup peers.
     # Static membership changes stay PARTIAL until a replacement router starts.
-    await _reconcile_router_membership(session, model, instances)
+    await _reconcile_router_membership(session, runtime_model, instances)
 
     # The one failure a restart can fix, and only after it has persisted.
     #
@@ -4877,12 +5006,11 @@ async def sync_model_status(session: AsyncSession, model: Model) -> bool:  # noq
     # never settled into a state anyone could inspect. With it off the group
     # stays where it failed and says why; `POST /{id}/restart` is the manual
     # way out.
-    if model.restart_on_error and pd_membership.should_restart_router(model.id):
-        pd_membership.note_restart_ordered(model.id)
+    if runtime_model.restart_on_error and pd_membership.should_restart_router(model.id):
         await _restart_unreachable_routers(session, model, instances)
 
     state, state_message = derive_model_state(
-        model,
+        runtime_model,
         ready_replicas=ready_replicas,
         instance_count=len(instances),
         role_status=role_status,
@@ -4890,7 +5018,14 @@ async def sync_model_status(session: AsyncSession, model: Model) -> bool:  # noq
     )
 
     membership = membership_outcome_for(model.id)
-    if state == ModelStateEnum.PARTIAL and membership and not membership.ok:
+    router_role = find_role(runtime_model, RoleNameEnum.ROUTER)
+    if (
+        state == ModelStateEnum.PARTIAL
+        and membership
+        and not membership.ok
+        and router_role is not None
+        and _dependencies_ready(runtime_model, router_role, instances)
+    ):
         state_message = (
             "; ".join(
                 message for message in (state_message, membership.reason) if message
@@ -4934,6 +5069,7 @@ async def sync_model_status(session: AsyncSession, model: Model) -> bool:  # noq
     if not pending_stop and (model.replicas == 0 or state == ModelStateEnum.RUNNING):
         restarting_since = None
 
+    pd_state = pd_state_after_reconcile(model, instances, state)
     if (
         model.ready_replicas != ready_replicas
         or model.state != state
@@ -4942,6 +5078,7 @@ async def sync_model_status(session: AsyncSession, model: Model) -> bool:  # noq
         or model.stale != stale
         or model.degradations != degradations
         or model.restarting_since != restarting_since
+        or model.pd_revision_state != pd_state
     ):
         model.ready_replicas = ready_replicas
         model.state = state
@@ -4950,6 +5087,7 @@ async def sync_model_status(session: AsyncSession, model: Model) -> bool:  # noq
         model.stale = stale
         model.degradations = degradations
         model.restarting_since = restarting_since
+        model.pd_revision_state = pd_state
         await ModelService(session).update(model)
         updated = True
     else:
@@ -5893,7 +6031,7 @@ class WorkerController:
 
 class InferenceBackendController:
     """
-    Leader-only controller that seeds the built-in inference engines and the
+    Leader-only controller that seeds the built-in inference engines, Routers and the
     BUILTIN community-backend source, then materializes the Platform-NULL
     community backends from all enabled InferenceBackendSource rows.
 
@@ -5941,6 +6079,38 @@ class InferenceBackendController:
                 await InferenceBackend.create(session, built_in_backend)
                 logger.info(
                     f"Init built-in backend {built_in_backend.backend_name} in database"
+                )
+            elif (
+                is_built_in_pd_router(backend.backend_name)
+                and backend.backend_source == BackendSourceEnum.COMMUNITY
+            ):
+                # Promote the former community sgl-router card without changing
+                # its id. That card's packaged version carried an executable
+                # name, but no Runner artifact. Real versions now come from the
+                # Runner, and separately authored image versions are retained.
+                versions = dict(backend.version_configs.root)
+                previous = versions.get('0.1.0')
+                if (
+                    backend.backend_name == 'sgl-router'
+                    and previous
+                    and previous.entrypoint == 'sgl-router'
+                    and not previous.image_name
+                    and previous.pd_router
+                    and previous.pd_router.compatible_with == 'sgl-router'
+                ):
+                    versions.pop('0.1.0')
+                await backend.update(
+                    session,
+                    {
+                        "is_built_in": True,
+                        "backend_source": BackendSourceEnum.BUILT_IN,
+                        "enabled": True,
+                        "description": built_in_backend.description,
+                        "version_configs": VersionConfigDict(root=versions),
+                        "default_version": None,
+                        "source_name": None,
+                        "source_type": None,
+                    },
                 )
             elif backend.backend_source is None:
                 # Update existing backend without backend_source

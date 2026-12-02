@@ -28,6 +28,7 @@ from gpustack.observability.tracing import (
 from gpustack.schemas.models import (
     BackendEnum,
     ModelInstance,
+    PDModeEnum,
     SpeculativeAlgorithmEnum,
     SpeculativeConfig,
     ModelInstanceDeploymentMetadata,
@@ -38,7 +39,10 @@ from gpustack.schemas.models import (
     ModelInstanceWorkload,
     ModelInstanceComponent,
     ModelInstanceWorkloadStateEnum,
+    RoleNameEnum,
+    find_role,
 )
+from gpustack.schemas.pd_mode_resolution import VLLM_KV_EVENT_WRAPPER
 from gpustack.utils import network
 from gpustack.utils.command import (
     ExecutorBackend,
@@ -51,6 +55,7 @@ from gpustack.utils.command import (
     resolve_executor_backend,
 )
 from gpustack.utils.envs import sanitize_env
+from gpustack.utils.hybrid_attention import is_hybrid_attention
 from gpustack.utils.unit import byte_to_gib
 from gpustack.utils.vllm_kv_cache import ascend_local_kv_cache_unsupported_reason
 from gpustack.utils.vllm_topology import (
@@ -70,6 +75,7 @@ from gpustack.utils.vllm_topology import (
 from gpustack.utils.version import version_in_range
 from gpustack.utils.model_config import get_hf_text_config
 from gpustack.utils.template import render_values
+from gpustack.validation.pd.effective import suppressed_environment
 from gpustack.worker.pd_injection import managed_pd_engine_id
 from gpustack.utils.model_instance_workers import get_model_instance_workloads
 from gpustack.worker.kv_transfer import (
@@ -241,15 +247,7 @@ class VLLMServer(InferenceServer):
         if not image:
             raise ValueError("Failed to get vLLM backend image")
 
-        command = ["vllm", "serve"]
-        if self.inference_backend:
-            entrypoint = self.inference_backend.get_container_entrypoint(
-                self._model.backend_version
-            )
-            if entrypoint:
-                command = entrypoint
-
-        command_script = self._get_serving_command_script(env)
+        command = self._get_configured_entrypoint(["vllm", "serve"])
 
         command_args, injected = self._build_command_args(
             port=self._get_serving_port(),
@@ -261,6 +259,8 @@ class VLLMServer(InferenceServer):
             deployment_metadata=deployment_metadata,
             env=env,
         )
+        self._set_epd_nixl_conv_state_layout(env, command_args)
+        command_script = self._get_serving_command_script(env)
 
         try:
             self._update_model_instance(
@@ -959,11 +959,14 @@ class VLLMServer(InferenceServer):
     ) -> List[str]:
         """Keep non-managed options from a direct vllm serve command."""
         argv = normalize_vllm_parameters(arguments, tokenized=True)
-        if not (len(argv) > 1 and Path(argv[0]).name == "vllm" and argv[1] == "serve"):
+        entrypoints = {"vllm", VLLM_KV_EVENT_WRAPPER}
+        if not (
+            len(argv) > 1 and Path(argv[0]).name in entrypoints and argv[1] == "serve"
+        ):
             argv = normalize_vllm_parameters(list(command or []) + argv, tokenized=True)
         if (
             len(argv) < 3
-            or Path(argv[0]).name != "vllm"
+            or Path(argv[0]).name not in entrypoints
             or argv[1] != "serve"
             or any(token in {"&&", "||", "|", ";", ">", "<", "&"} for token in argv)
         ):
@@ -1165,6 +1168,8 @@ class VLLMServer(InferenceServer):
         """Validate the connector endpoint shared by managed PD launch modes."""
         injection = self._pd_injection(dp_rank=dp_rank, port=port)
         arguments = list(argv)
+        if injection is not None:
+            arguments = injection.apply_kv_transfer_override(arguments)
         positions = [
             index
             for index, token in enumerate(arguments)
@@ -1207,17 +1212,9 @@ class VLLMServer(InferenceServer):
         if dp_rank is not None:
             variables["dp_rank"] = dp_rank
         env = dict(injection.env) if injection else {}
+        if injection:
+            variables.update(injection.variables)
         supplied = render_values(self._model_env_for_launch(injection), variables) or {}
-        for name in (
-            "VLLM_NIXL_SIDE_CHANNEL_HOST",
-            "VLLM_NIXL_SIDE_CHANNEL_PORT",
-            "VLLM_MOONCAKE_BOOTSTRAP_PORT",
-            "HCCL_IF_IP",
-        ):
-            if name in env and name in supplied and supplied[name] != env[name]:
-                raise ValueError(
-                    f"{name} conflicts with the reserved connector endpoint managed by GPUStack"
-                )
         env.update(supplied)
         for path, content in (injection.files if injection else {}).items():
             rank_path = (
@@ -1258,6 +1255,38 @@ class VLLMServer(InferenceServer):
             if isinstance(child, dict):
                 VLLMServer._pd_engine_identity(child, engine_id)
                 child.pop("engine_id", None)
+
+    def _set_epd_nixl_conv_state_layout(
+        self, env: Dict[str, str], command_args: List[str]
+    ) -> None:
+        # NIXL's three-read transfer requires the dimension-first (DS) layout
+        # for the recurrent layers of a hybrid model.
+        variable = "VLLM_SSM_CONV_STATE_LAYOUT"
+        role = self._model_instance.role
+        disaggregation = self._model.disaggregation
+        version = self._model.backend_version
+        if (
+            variable in env
+            or role not in (RoleNameEnum.PREFILL, RoleNameEnum.DECODE)
+            or disaggregation is None
+            or disaggregation.topology != "epd"
+            or disaggregation.mode == PDModeEnum.CUSTOM
+            or not version
+            or compare_versions(version, "0.32.0") < 0
+            or variable in suppressed_environment(find_role(self._model_spec, role))
+        ):
+            return
+
+        descriptor = descriptor_in(command_args)
+        if not descriptor or descriptor.get("kv_connector") != "NixlConnector":
+            return
+        try:
+            model_config = self._get_pretrained_config()
+        except RuntimeError as exc:
+            logger.debug("Could not detect the model's NIXL state layout: %s", exc)
+            return
+        if is_hybrid_attention(model_config):
+            env[variable] = "DS"
 
     def _get_configured_env(
         self,
@@ -1508,11 +1537,21 @@ class VLLMServer(InferenceServer):
             default_arguments
         )
 
+        parallelism_parameters = self._model.backend_parameters
+        if (
+            getattr(getattr(self._model, "disaggregation", None), "topology", None)
+            == "epd"
+        ):
+            # Consider versioned commands and alternate option spellings before
+            # supplying GPUStack's defaults. The actual argv is left alone.
+            parallelism_parameters = normalize_vllm_parameters(
+                [*(entrypoint or []), *arguments, *(parallelism_parameters or [])]
+            )
         arguments.extend(self._build_omni_arguments(ctx))
         arguments.extend(self._build_max_model_len_arguments(ctx))
         arguments.extend(
             get_auto_parallelism_arguments(
-                self._model.backend_parameters,
+                parallelism_parameters,
                 self._model_instance,
                 ctx.is_distributed,
                 ctx.deployment_metadata,

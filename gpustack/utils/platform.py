@@ -45,8 +45,12 @@ def arch() -> str:
     Get the architecture of the machine in a standardized format.
     If the architecture is not recognized, return the native architecture.
     """
-    na = native_arch()
-    return _ARCH_ALIAS_MAPPING.get(native_arch(), na)
+    return normalize_architecture(native_arch())
+
+
+def normalize_architecture(value: str) -> str:
+    normalized = value.lower()
+    return _ARCH_ALIAS_MAPPING.get(normalized, normalized)
 
 
 def system_arch() -> str:

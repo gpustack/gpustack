@@ -58,13 +58,21 @@ from gpustack.policies.worker_filters.gather_floor_filter import GatherFloorFilt
 from gpustack.scheduler.model_registry import detect_model_type
 from gpustack.scheduler.meta_registry import get_model_meta
 from gpustack.scheduler.queue import AsyncUniqueQueue
+from gpustack.scheduler.pd_artifact_platform import (
+    filter_pd_artifact_workers,
+    role_artifact_platform,
+    worker_matches_artifact_platform,
+    worker_matches_kv_conductor,
+)
 from gpustack.policies.worker_filters.status_filter import StatusFilter
 from gpustack import envs
 from gpustack.schemas.inference_backend import is_built_in_backend
 from gpustack.schemas.clusters import Cluster, GatherStrategyEnum
+from gpustack.schemas.pd_mode_resolution import PD_EXECUTION_SCHEMA_VERSION
 from gpustack.schemas.workers import Worker, WorkerStateEnum
 from gpustack.schemas.models import (
     ROUTER_DEFAULT_MEMORY,
+    RoleNameEnum,
     BackendEnum,
     CategoryEnum,
     DistributedServers,
@@ -113,6 +121,7 @@ from gpustack.validation.pd.environment import (
     environment_pairing_factors,
     environment_pairing_needs_config,
 )
+from gpustack.server.pd_runtime import load_pd_execution_model
 from gpustack.server.services import (
     ModelInstanceService,
     ModelService,
@@ -266,6 +275,11 @@ class Scheduler:
                     instance.state = ModelInstanceStateEnum.ANALYZING
                     instance.state_message = "Evaluating resource requirements"
                     await ModelInstanceService(session).update(instance)
+
+                if getattr(instance, "pd_revision_id", None) is not None:
+                    # Evaluation already resolved the deployable plan before saving.
+                    await self._queue.put(instance)
+                    return
 
                 # Get available workers for potential remote parsing
                 workers = await Worker.all(session)
@@ -542,6 +556,21 @@ class Scheduler:
                 )
                 return
 
+            revision_id = getattr(model_instance, "pd_revision_id", None)
+            if model is not None and revision_id is not None:
+                model = await load_pd_execution_model(session, model, revision_id)
+                workers = [
+                    worker
+                    for worker in workers
+                    if PD_EXECUTION_SCHEMA_VERSION
+                    in (getattr(worker.status, "pd_execution_versions", None) or [])
+                ]
+                if not workers:
+                    state_message = (
+                        f"No Worker supports PD execution plan schema "
+                        f"{PD_EXECUTION_SCHEMA_VERSION}"
+                    )
+
             model_instances = await ModelInstance.all(
                 session, options=[selectinload(ModelInstance.model)]
             )
@@ -596,8 +625,11 @@ class Scheduler:
                     # placed; a sibling that came back here keeps its own, and
                     # every later attempt is measured against it.
                     model_instance.computed_resource_claim = None
-                if messages and model_requires_managed_worker_binding(
-                    _model_cohort(model_instances, model.id), model.id
+                if messages and (
+                    revision_id is not None
+                    or model_requires_managed_worker_binding(
+                        _model_cohort(model_instances, model.id), model.id
+                    )
                 ):
                     model_instance.state_message = (
                         "No suitable workers.\nDetails:\n" + "".join(messages)
@@ -658,6 +690,7 @@ def _scheduling_identity(row):
         row.worker_id,
         row.model_id,
         row.group_id,
+        getattr(row, 'pd_revision_id', None),
         row.spec_digest,
         get_model_instance_workloads(row) is not None,
         tuple(sorted(member_worker_ids(row))),
@@ -713,6 +746,20 @@ async def _lock_scheduling_admission(
     if set(indexed) != worker_ids or any(
         not _worker_admitted(w, model, required, require_ready=w.id in candidate_ids)
         for w in workers
+    ):
+        await session.rollback()
+        return None
+    role_by_id = {row.id: row.role for row in expected}
+    if any(
+        not worker_matches_artifact_platform(
+            indexed[worker_id], role_artifact_platform(model, role_by_id.get(identity))
+        )
+        or (
+            role_by_id.get(identity) == RoleNameEnum.KV_CONDUCTOR
+            and not worker_matches_kv_conductor(model, indexed[worker_id])
+        )
+        for identity, candidate in candidates.items()
+        for worker_id in _candidate_worker_ids((candidate,))
     ):
         await session.rollback()
         return None
@@ -1143,6 +1190,21 @@ def _instance_scheduling_model(
     )
 
 
+def placement_worker_filters(model, role, require_managed_worker: bool = False):
+    """Use the appropriate worker filters for live placement and estimates."""
+    common = [LabelMatchingFilter(model), StatusFilter(model, require_managed_worker)]
+    if role == RoleNameEnum.KV_CONDUCTOR:
+        return [ClusterFilter(model), *common]
+    return [
+        ClusterFilter(model),
+        GPUMatchingFilter(model),
+        *common,
+        BackendFrameworkFilter(model),
+        LocalPathFilter(model),
+        PDModeRuntimeFilter(model),
+    ]
+
+
 async def find_candidate(
     session: AsyncSession,
     config: Config,
@@ -1216,12 +1278,17 @@ async def find_candidate(
     # are properties of the MODEL and its ROLES, and the projection below
     # flattens the roles away.
     topology = await _group_topology(session, model, group_id, workers)
+    workers, platform_messages = filter_pd_artifact_workers(model, role, workers)
     anchors = [
         spec.name
         for spec in (model.roles or [])
         if not role_takes_no_accelerator(model, spec.name)
     ]
-    floor = _gather_floor(model, group_id, model_instances, topology, anchors)
+    floor = (
+        None
+        if role == RoleNameEnum.KV_CONDUCTOR
+        else _gather_floor(model, group_id, model_instances, topology, anchors)
+    )
     proximity = (
         TopologyProximityScorer(
             group_id,
@@ -1243,15 +1310,7 @@ async def find_candidate(
     managed_sglang = managed_sglang and role is None and sglang_smg_mode(model)
 
     # Filter workers.
-    filters = [
-        ClusterFilter(model),
-        GPUMatchingFilter(model),
-        LabelMatchingFilter(model),
-        StatusFilter(model, require_managed),
-        BackendFrameworkFilter(model),
-        LocalPathFilter(model),
-        PDModeRuntimeFilter(model),
-    ]
+    filters = placement_worker_filters(model, role, require_managed)
     if floor is not None:
         # Last, so its message names the workers the cheaper filters left --
         # "kept 0 of 1" after a label selector has already cut the fleet to one
@@ -1260,6 +1319,7 @@ async def find_candidate(
 
     worker_filter_chain = WorkerFilterChain(filters)
     workers, filter_messages = await worker_filter_chain.filter(workers)
+    filter_messages = platform_messages + filter_messages
     messages = (
         [str(ListMessageBuilder(filter_messages)) + "\n"] if filter_messages else []
     )
@@ -1634,7 +1694,7 @@ async def _evaluate_pretrained_config_core(
         model.meta = known_meta
         meta_modified = True
 
-    layout_config = await _pd_layout_config(model, pretrained_config, workers)
+    layout_config = await pd_layout_config(model, pretrained_config, workers)
     pairing_factors = (
         []
         if should_skip_model_evaluation(model.env)
@@ -1671,7 +1731,7 @@ def _pd_prefill_model(model: Union[Model, ModelSpec]):
     )
 
 
-async def _pd_layout_config(
+async def pd_layout_config(
     model: Union[Model, ModelSpec], config, workers: Optional[List[Worker]]
 ):
     """Inspect source KV layout even when an architecture override supplies categories."""
@@ -1709,7 +1769,6 @@ def _record_pd_connector_variant(
     import hashlib
 
     from gpustack.server.pd_mode_catalog import get_pd_mode
-    from gpustack.utils.pd_connector import pd_connector_variant
 
     if not model.disaggregation:
         return False
@@ -1738,9 +1797,32 @@ def _record_pd_connector_variant(
         and meta.get("pd_connector_variant") in mode.connector_variants
     ):
         return False
+    variant = detect_pd_connector_variant(
+        config, effective.backend_parameters, architectures
+    )
+    # Members must keep one connector even if metadata becomes readable after
+    # another member starts. The Ascend fallback supports both KV layouts.
+    model.meta = {
+        **meta,
+        "pd_connector_variant": variant or mode.default_connector_variant,
+        "pd_connector_variant_source": signature,
+    }
+    return True
+
+
+def detect_pd_connector_variant(
+    config,
+    backend_parameters: Optional[List[str]],
+    architectures: Optional[List[str]] = None,
+    *,
+    tokenized: bool = False,
+) -> Optional[str]:
+    """Resolve the source KV layout with the engine's effective HF overrides."""
+    from gpustack.utils.pd_connector import pd_connector_variant
+
     layout_config = config
     overrides = find_last_parameter(
-        effective.backend_parameters, ["hf-overrides", "hf_overrides"]
+        backend_parameters, ["hf-overrides", "hf_overrides"], tokenized=tokenized
     )
     if overrides:
         if isinstance(layout_config, dict):
@@ -1751,22 +1833,15 @@ def _record_pd_connector_variant(
             base = vars(layout_config)
         parsed = _parse_hf_overrides(overrides)
         layout_config = (
-            {"architectures": architectures, **base, **parsed}
+            {"architectures": architectures or [], **base, **parsed}
             if parsed is not None
             else None
         )
     variant = pd_connector_variant(layout_config)
     # Override fragments cannot rule out hybrid fields in an unreadable source.
     if config is None and variant == "standard":
-        variant = None
-    # Members must keep one connector even if metadata becomes readable after
-    # another member starts. The Ascend fallback supports both KV layouts.
-    model.meta = {
-        **meta,
-        "pd_connector_variant": variant or mode.default_connector_variant,
-        "pd_connector_variant_source": signature,
-    }
-    return True
+        return None
+    return variant
 
 
 def _parse_hf_overrides(raw: str) -> Optional[Dict]:

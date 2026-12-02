@@ -5,10 +5,48 @@ import pytest
 
 from gpustack.schemas.models import RoleSpec
 from gpustack.utils.pd_router_command import (
+    references_router_peers,
     render_router_command_template,
+    router_command_management,
     router_environment,
     validate_router_command_template,
 )
+
+
+@pytest.mark.parametrize(
+    "source,arguments",
+    [
+        (
+            'router --encoders {{encoder_urls | join(",")}}',
+            ["--encoders", "http://10.0.0.1:8041,http://[2001:db8::1]:8042"],
+        ),
+        (
+            "router {% for e in encoder %}--encoder {{e.url}} {% endfor %}",
+            [
+                "--encoder",
+                "http://10.0.0.1:8041",
+                "--encoder",
+                "http://[2001:db8::1]:8042",
+            ],
+        ),
+    ],
+)
+def test_encoder_templates_require_ready_peers_and_refresh_on_membership_change(
+    source, arguments
+):
+    validate_router_command_template(source, env={"encoder_urls": "spoofed"})
+    assert references_router_peers(source)
+    assert router_command_management(source) == "restart"
+    with pytest.raises(ValueError, match="no ready encoder"):
+        render_router_command_template(source, {}, {}, env={"encoder_urls": "spoofed"})
+
+    peers = {
+        "encoder": [
+            SimpleNamespace(ip="10.0.0.1", port=8041, ports={}),
+            SimpleNamespace(ip="2001:db8::1", port=8042, ports={}),
+        ],
+    }
+    assert render_router_command_template(source, {}, peers) == ["router", *arguments]
 
 
 def test_router_environment_combines_defaults_deployment_and_role():

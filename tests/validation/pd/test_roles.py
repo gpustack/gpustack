@@ -102,7 +102,7 @@ def test_duplicate_role_name_is_rejected():
 def test_unknown_role_name_is_rejected():
     # The data model allows any name; this validation does not.
     with rejects("Unsupported role name"):
-        validate_roles(_model(roles=[RoleSpec(name="encoder")]))
+        validate_roles(_model(roles=[RoleSpec(name="unsupported-role")]))
 
 
 def test_router_is_pinned_to_one_replica():
@@ -114,6 +114,46 @@ def test_router_is_pinned_to_one_replica():
                     RoleSpec(name="decode"),
                     RoleSpec(name="router", replicas=2),
                 ]
+            )
+        )
+
+
+def test_motor_kv_conductor_can_declare_cpu_resources():
+    validate_roles(
+        _model(
+            roles=[
+                RoleSpec(name="prefill"),
+                RoleSpec(name="decode"),
+                RoleSpec(name="router", backend="MindIE-Motor"),
+                RoleSpec(
+                    name="kv-conductor",
+                    backend="KV Conductor",
+                    worker_selector={"pool": "cpu"},
+                    resources={"cpu": 2, "memory": 1 << 30},
+                ),
+            ],
+            disaggregation=DisaggregationSpec(
+                mode="vllm-ascend-mooncake",
+                topology="pd",
+                features=["kv_event_routing"],
+            ),
+            replicas=1,
+        )
+    )
+
+
+def test_conductor_role_requires_motor_events():
+    with rejects("MindIE-Motor KV Event Routing"):
+        validate_roles(
+            _model(
+                roles=[
+                    RoleSpec(name="prefill"),
+                    RoleSpec(name="decode"),
+                    RoleSpec(name="router", backend="MindIE-Motor"),
+                    RoleSpec(name="kv-conductor"),
+                ],
+                disaggregation=_pd(),
+                replicas=1,
             )
         )
 

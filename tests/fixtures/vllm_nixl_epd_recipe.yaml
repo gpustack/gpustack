@@ -1,0 +1,85 @@
+topology: epd
+router: vLLM Router
+default: true
+revisions:
+  - revision: 1
+    requires:
+      encoder: ">=0.30.0"
+      prefill: ">=0.30.0"
+      decode: ">=0.30.0"
+      router: ">=0.1.17"
+    mode_spec:
+      name: vllm-nixl
+      transport: NIXL
+      backends: [vLLM]
+      backend_versions: ">=0.30.0"
+      gpu_filters: { vendor: [nvidia] }
+      kv_lease:
+        connector: nixl
+        param: kv_lease_duration
+        inject_to: connector_extra_config
+        settable: true
+        engine_default: 30
+        gpustack_default: 60
+        expired_metric: vllm:nixl_num_kv_expired_reqs
+      roles:
+        encoder:
+          args:
+            - --ec-transfer-config
+            - '{"ec_connector":"ECMooncakeConnector","ec_role":"ec_producer","ec_connector_extra_config":{"mooncake_protocol":"rdma"}}'
+        prefill:
+          ports:
+            - { name: kv_side_channel, count: 1, inject_to: env }
+            - { name: ec_control, count: 1, inject_to: args }
+          args:
+            - --enable-mm-embeds
+            - --ec-transfer-config
+            - '{"ec_connector":"ECMooncakeConnector","ec_role":"ec_consumer","ec_ip":"{{worker_ip}}","ec_port":{{ports.ec_control}},"ec_connector_extra_config":{"mooncake_protocol":"rdma"}}'
+          connector:
+            kv_connector: NixlConnector
+            kv_role: kv_producer
+            kv_load_failure_policy: "{{kv_load_failure_policy}}"
+            kv_connector_extra_config: { kv_lease_duration: "{{kv_lease_duration}}" }
+          env:
+            VLLM_NIXL_SIDE_CHANNEL_HOST: "{{worker_ip}}"
+            VLLM_NIXL_SIDE_CHANNEL_PORT: "{{ports.kv_side_channel}}"
+            UCX_NET_DEVICES: "{{net_device}}"
+        decode:
+          ports:
+            - { name: kv_side_channel, count: 1, inject_to: env }
+          args: [--enable-mm-embeds]
+          connector:
+            kv_connector: NixlConnector
+            kv_role: kv_consumer
+            kv_load_failure_policy: "{{kv_load_failure_policy}}"
+          env:
+            VLLM_NIXL_SIDE_CHANNEL_HOST: "{{worker_ip}}"
+            VLLM_NIXL_SIDE_CHANNEL_PORT: "{{ports.kv_side_channel}}"
+            UCX_NET_DEVICES: "{{net_device}}"
+      router:
+        protocol: two_hop
+        image: vllm/vllm-router:v0.1.17
+        entrypoint: [/usr/local/bin/vllm-router]
+        connection_args: [--vllm-pd-disaggregation, --kv-connector, nixl, --host, "{{worker_ip}}", --port, "{{port}}", --prometheus-host, "{{worker_ip}}", --prometheus-port, "{{ports.prometheus}}"]
+        membership_update: restart
+        health_path: /health
+        capabilities: { metrics: true, models_endpoint: true, kv_expired_metric: true }
+        ports:
+          - { name: prometheus, count: 1, inject_to: args }
+        tunable_args:
+          - { flag: --prefill-policy, default: cache_aware }
+          - { flag: --decode-policy, default: round_robin }
+        peers:
+          style: repeated_flag
+          prefill: { flag: --prefill, value: "http://{{peer.ip}}:{{peer.port}}" }
+          decode: { flag: --decode, value: "http://{{peer.ip}}:{{peer.port}}" }
+          json_args:
+            - flag: --epd-config
+              value:
+                encoder_urls:
+                  each: encoder
+                  value: "http://{{peer.ip}}:{{peer.port}}"
+                consumer_zmq_addrs:
+                  each: prefill
+                  key: "http://{{peer.ip}}:{{peer.port}}"
+                  value: "tcp://{{peer.ip}}:{{peer.ports.ec_control}}"

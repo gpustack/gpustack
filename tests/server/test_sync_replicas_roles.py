@@ -25,11 +25,14 @@ import pytest
 
 from gpustack.schemas.models import (
     BackendEnum,
+    DisaggregationSpec,
     DistributedServers,
     Model,
     ModelInstance,
     ModelInstanceStateEnum,
     ModelStateEnum,
+    PDLegacyStatus,
+    PDRevisionState,
     RoleSpec,
     SourceEnum,
 )
@@ -113,6 +116,7 @@ class _Recorder:
 
     def __init__(self):
         self.created = []
+        self.created_batches = []
         self.deleted = []
 
     def __call__(self, session):
@@ -124,6 +128,7 @@ class _Recorder:
 
     async def _batch_create(self, instances):
         self.created.extend(instances)
+        self.created_batches.append(instances)
         return instances
 
     async def _create(self, instance):
@@ -375,6 +380,67 @@ async def test_a_group_fans_out_to_the_sum_of_its_gpu_roles():
     recorder = await _run(_model(replicas=1, roles=_pd_roles()), [])
 
     assert _by_role(recorder.created) == {"prefill": 1, "decode": 1}
+    assert not recorder.deleted
+
+
+@pytest.mark.asyncio
+async def test_conductor_readiness_precedes_atomic_gpu_group_formation():
+    roles = _pd_roles(prefill=4, decode=4)
+    for role in roles[:2]:
+        role.dependencies = ["kv-conductor"]
+    roles.append(RoleSpec(name="kv-conductor", dependencies=[]))
+    model = _model(roles=roles)
+
+    initial = await _run(model, [])
+    assert [_by_role(batch) for batch in initial.created_batches] == [
+        {"kv-conductor": 1}
+    ]
+    companion = initial.created[0]
+    conductor = _instance(
+        1,
+        role="kv-conductor",
+        group_id=companion.group_id,
+        spec_digest=companion.spec_digest,
+        state=ModelInstanceStateEnum.STARTING,
+    )
+
+    starting = await _run(model, [conductor])
+    assert starting.created_batches == []
+
+    conductor.state = ModelInstanceStateEnum.RUNNING
+    ready = await _run(model, [conductor])
+    assert [_by_role(batch) for batch in ready.created_batches] == [
+        {"prefill": 4, "decode": 4}
+    ]
+    assert {member.group_id for member in ready.created} == {conductor.group_id}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("surviving_prefill", [False, True])
+@pytest.mark.parametrize("acknowledged", [False, True])
+async def test_unbound_legacy_group_does_not_form_or_replace(
+    surviving_prefill, acknowledged
+):
+    model = _model(
+        roles=_pd_roles(),
+        disaggregation=DisaggregationSpec(mode="vllm-nixl"),
+        pd_revision_state=PDRevisionState(
+            legacy_review_required=True,
+            legacy_registration=(
+                PDLegacyStatus(status="registered", known=["Observed legacy metadata"])
+                if acknowledged
+                else None
+            ),
+        ),
+    )
+    members = (
+        [_instance(1, role="prefill", group_id="1-before-upgrade", spec_digest=CURRENT)]
+        if surviving_prefill
+        else []
+    )
+    recorder = await _run(model, members)
+
+    assert not recorder.created
     assert not recorder.deleted
 
 
@@ -1201,6 +1267,61 @@ async def _static_group(mode="vllm-mooncake", prefill=1):
         members, "g", {1: "10.0.0.1"}
     )
     return model, members
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'mode,command,encoder_is_startup_peer',
+    [
+        ('sglang-nixl', None, False),
+        ('vllm-nixl', None, True),
+        ('sglang-nixl', "router --encoders {{encoder_urls | join(',')}}", True),
+    ],
+)
+async def test_static_epd_router_tracks_only_encoder_peers_used_at_startup(
+    mode, command, encoder_is_startup_peer
+):
+    from gpustack.server import controllers, pd_membership
+    from gpustack.server.pd_mode_catalog import load_pd_mode_catalog
+    from gpustack.utils.pd_router_membership import router_peer_snapshot
+
+    model, members = await _static_group(mode)
+    model.disaggregation.topology = 'epd'
+    recipe = next(
+        r for r in load_pd_mode_catalog().recipes[mode] if r.topology == 'epd'
+    )
+    model._frozen_pd_mode = recipe.revisions[0].mode_spec
+    model.roles.insert(0, RoleSpec(name='encoder', replicas=1))
+    router = members[-1]
+    if mode.startswith('sglang-'):
+        model.roles[-1].backend_parameters = ['--prefill=http://10.0.0.1:8001']
+    model.roles[-1].run_command = command
+    encoder = _instance(4, 'encoder', 'g', CURRENT)
+    encoder.worker_id, encoder.port = 1, 8004
+    members.insert(0, encoder)
+    router.router_peer_snapshot = router_peer_snapshot(members, 'g', {1: '10.0.0.1'})
+    assert any(peer['role'] == 'encoder' for peer in router.router_peer_snapshot)
+    encoder.restart_count = 1
+
+    result = await _run(model, members)
+    assert [member.role for member in result.deleted] == (
+        ['router'] if encoder_is_startup_peer else []
+    )
+
+    workers = AsyncMock(return_value=[SimpleNamespace(id=1, ip='10.0.0.1')])
+    with patch('gpustack.schemas.workers.Worker.all_by_field', workers):
+        await controllers._record_static_router_membership(_pass(), model, members)
+    try:
+        assert pd_membership.outcome_for(model.id).ok is not encoder_is_startup_peer
+    finally:
+        pd_membership.forget(model.id)
+
+    result = await _run(model, members[:-1])
+    [created] = result.created
+    assert created.role == 'router'
+    assert any(peer['role'] == 'encoder' for peer in created.router_peer_snapshot) is (
+        encoder_is_startup_peer
+    )
 
 
 @pytest.mark.asyncio

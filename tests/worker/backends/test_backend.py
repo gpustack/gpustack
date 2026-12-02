@@ -3800,10 +3800,12 @@ def test_ascend_pd_unsupported_device_still_disables_cache(caplog):
         ("router --peers {{prefill_urls | join(',')}}", False),
         ("router {% for p in prefill %}--peer {{p.url}} {% endfor %}", True),
         ("router --peers {{prefill_urls | join(',')}}", True),
+        ("router --encoders {{encoder_urls | join(',')}}", False),
     ],
 )
+@pytest.mark.parametrize('catalog_mode', ['vllm-mooncake', 'sglang-nixl'])
 def test_managed_router_records_the_same_peers_it_renders(
-    monkeypatch, command, inherited
+    monkeypatch, command, inherited, catalog_mode
 ):
     from unittest.mock import MagicMock
     from gpustack.schemas.models import (
@@ -3821,9 +3823,7 @@ def test_managed_router_records_the_same_peers_it_renders(
         name="m",
         source=SourceEnum.HUGGING_FACE,
         huggingface_repo_id="org/repo",
-        disaggregation=DisaggregationSpec(
-            mode="custom" if inherited else "vllm-mooncake"
-        ),
+        disaggregation=DisaggregationSpec(mode="custom" if inherited else catalog_mode),
         run_command="engine --model /model",
         roles=[
             RoleSpec(
@@ -3849,6 +3849,9 @@ def test_managed_router_records_the_same_peers_it_renders(
         last_restart_time=None,
     )
     draining = types.SimpleNamespace(**{**vars(peer), "id": 2, "draining_since": "now"})
+    encoder = types.SimpleNamespace(
+        **{**vars(peer), 'id': 4, 'role': 'encoder', 'port': 8004, 'named_ports': {}}
+    )
     server = _StubServer.__new__(_StubServer)
     if inherited:
         from gpustack.schemas.inference_backend import InferenceBackend
@@ -3866,7 +3869,11 @@ def test_managed_router_records_the_same_peers_it_renders(
         id=3,
     )
     server._clientset = MagicMock()
-    server._clientset.model_instances.list.return_value.items = [peer, draining]
+    server._clientset.model_instances.list.return_value.items = [
+        peer,
+        draining,
+        encoder,
+    ]
     server._clientset.workers.get.return_value = types.SimpleNamespace(ip="10.0.0.1")
     server._template_variables = MagicMock(return_value={})
     server._pd_template_variables = MagicMock(return_value={})
@@ -3877,11 +3884,14 @@ def test_managed_router_records_the_same_peers_it_renders(
     monkeypatch.setattr(renderer, "apply_managed_router", apply)
     server._apply_managed_router(model)
     assert apply.call_args.kwargs["peers"] == {
-        "prefill": [renderer.PeerAddress("10.0.0.1", 8000, {"bootstrap": 9000})]
+        "prefill": [renderer.PeerAddress("10.0.0.1", 8000, {"bootstrap": 9000})],
+        'encoder': [renderer.PeerAddress('10.0.0.1', 8004, {})],
     }
     assert "intra_node_data_parallel_size" not in apply.call_args.kwargs["variables"]
+    startup_peers = [peer, encoder] if command else [peer]
     server._update_model_instance.assert_called_once_with(
-        3, router_peer_snapshot=router_peer_snapshot([peer], "g", {7: "10.0.0.1"})
+        3,
+        router_peer_snapshot=router_peer_snapshot(startup_peers, "g", {7: "10.0.0.1"}),
     )
 
 
@@ -4474,15 +4484,24 @@ def _managed_pd_backend_case(mode, env=None, *, hybrid=False):
         ('vllm-ascend-mooncake', 'HCCL_IF_IP', '10.99.0.1'),
     ],
 )
-def test_managed_pd_rejects_reserved_endpoint_env_conflicts(mode, key, value, hybrid):
+def test_managed_pd_uses_explicit_endpoint_env_values(mode, key, value, hybrid):
     backend, plan = _managed_pd_backend_case(mode, {key: value}, hybrid=hybrid)
     configure = (
         backend._configure_hybrid_workload
         if hybrid
         else backend._configure_external_workload
     )
-    with pytest.raises(ValueError, match='reserved connector'):
-        configure(plan, ['vllm', 'serve'], ['/models/moe'])
+    configure(plan, ['vllm', 'serve'], ['/models/moe'])
+    if hybrid:
+        assert {env.name: env.value for env in plan.containers[0].envs}[key] == value
+        return
+    tasks = json.loads(
+        next(
+            f.content for f in plan.containers[0].files if f.path.endswith('tasks.json')
+        )
+    )['tasks']
+    assert tasks
+    assert all(task['env'][key] == value for task in tasks)
 
 
 @pytest.mark.parametrize('port', [None, 40200, 49999])

@@ -1,0 +1,172 @@
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import pytest
+
+from gpustack.api.exceptions import ConflictException, ForbiddenException
+from gpustack.routes import model_instances as routes
+from gpustack.schemas.model_revisions import ModelRevision
+from gpustack.schemas.models import (
+    ModelInstance,
+    ModelInstanceCreate,
+    ModelInstancePublic,
+    ModelInstanceUpdate,
+)
+from gpustack.schemas.principals import PrincipalType
+from gpustack.schemas.workers import PD_CONFIGURED_KV_CONDUCTOR
+
+
+@pytest.fixture
+def launch_config(monkeypatch):
+    instance = ModelInstance(
+        id=2,
+        model_id=8,
+        name="prefill",
+        model_name="model",
+        worker_id=9,
+        cluster_id=5,
+        pd_revision_id=12,
+        group_id="8-execution1",
+        role="prefill",
+    )
+    revision = ModelRevision(
+        id=12,
+        model_id=8,
+        revision=3,
+        spec={"backend_version": None},
+        plan={
+            "schema_version": 1,
+            "mode": "vllm-nixl",
+            "mode_spec": {"name": "vllm-nixl"},
+            "topology": "pd",
+            "recipe_revision": 1,
+            "router": "vLLM Router",
+            "catalog_digest": "sha256:fixture",
+            "roles": {
+                "prefill": {"backend_version": "0.33", "command_source": "recipe"}
+            },
+        },
+    )
+    session = SimpleNamespace()
+    worker = SimpleNamespace(id=9, cluster_id=5)
+    reader = AsyncMock(return_value=revision)
+    monkeypatch.setattr(ModelInstance, "one_by_id", AsyncMock(return_value=instance))
+    monkeypatch.setattr(routes, "model_revision_by_id", reader)
+    monkeypatch.setattr(routes, "assert_resource_visible", lambda *args, **kwargs: None)
+    return SimpleNamespace(
+        ctx=SimpleNamespace(
+            user=SimpleNamespace(kind=PrincipalType.SYSTEM, worker=worker)
+        ),
+        session=session,
+        instance=instance,
+        revision=revision,
+        reader=reader,
+    )
+
+
+@pytest.mark.asyncio
+async def test_frozen_config_is_the_assigned_members_revision(launch_config):
+    result = await routes.get_pd_execution_config(
+        launch_config.session, launch_config.ctx, launch_config.instance.id
+    )
+    launch_config.reader.assert_awaited_once_with(launch_config.session, 8, 12)
+    assert result.revision == 3
+    assert result.plan.roles["prefill"].backend_version == "0.33"
+    assert result.spec == launch_config.revision.spec
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("invalid", ["user", "unassigned", "wrong_cluster"])
+async def test_execution_config_requires_the_assigned_bound_worker(
+    launch_config, invalid
+):
+    if invalid == "user":
+        launch_config.ctx.user.kind = PrincipalType.USER
+    elif invalid == "unassigned":
+        launch_config.ctx.user.worker.id = 10
+    else:
+        launch_config.ctx.user.worker.cluster_id = 6
+
+    with pytest.raises(ForbiddenException):
+        await routes.get_pd_execution_config(
+            launch_config.session, launch_config.ctx, launch_config.instance.id
+        )
+    launch_config.reader.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_unknown_plan_schema_cannot_start(launch_config):
+    launch_config.revision.plan["schema_version"] = 99
+    with pytest.raises(ConflictException):
+        await routes.get_pd_execution_config(
+            launch_config.session, launch_config.ctx, launch_config.instance.id
+        )
+
+
+@pytest.mark.asyncio
+async def test_only_configured_conductor_requires_the_worker_feature(launch_config):
+    role = "kv-conductor"
+    worker = launch_config.ctx.user.worker
+    worker.status = SimpleNamespace(pd_execution_features=[])
+    launch_config.instance.role = role
+    launch_config.revision.plan["roles"][role] = {"command_source": "recipe"}
+
+    async def call():
+        return await routes.get_pd_execution_config(
+            launch_config.session, launch_config.ctx, launch_config.instance.id
+        )
+
+    assert role in (await call()).plan.roles
+
+    launch_config.revision.spec["roles"] = [{"name": role}]
+    with pytest.raises(ConflictException):
+        await call()
+
+    launch_config.instance.role = "prefill"
+    assert (await call()).spec["roles"] == []
+    assert launch_config.revision.spec["roles"] == [{"name": role}]
+
+    launch_config.instance.role = role
+    worker.status.pd_execution_features = [PD_CONFIGURED_KV_CONDUCTOR]
+    assert role in (await call()).plan.roles
+
+
+def test_adapter_state_is_internal_to_the_instance(launch_config):
+    instance = launch_config.instance
+    instance.adapter_state = {"motor_v1": {"next_id": 2}}
+    assert "adapter_state" in ModelInstance.model_fields
+    assert "adapter_state" not in instance.model_dump()
+    for schema in (ModelInstanceCreate, ModelInstanceUpdate, ModelInstancePublic):
+        assert "adapter_state" not in schema.model_fields
+
+
+def test_public_instance_image_is_observed_in_this_launch(launch_config):
+    from datetime import datetime, timezone
+
+    from gpustack.schemas.models import (
+        ModelConfigSnapshot,
+        ModelInstanceLaunchIdentity,
+        ModelInstanceStateEnum,
+    )
+
+    instance = launch_config.instance
+    instance.created_at = instance.updated_at = datetime.now(timezone.utc)
+    instance.source = "local_path"
+    instance.local_path = "/model"
+    instance.state = ModelInstanceStateEnum.RUNNING
+    instance.restart_count = 2
+    instance.model_config_snapshot = ModelConfigSnapshot(
+        image_name="example/desired:tag",
+        launch_image="registry.local/example/real@sha256:abc",
+        launch_identity=ModelInstanceLaunchIdentity(
+            instance_id=instance.id,
+            worker_id=instance.worker_id,
+            pid=123,
+            restart_count=2,
+        ),
+    )
+    assert ModelInstancePublic.model_validate(instance).image_name.endswith(
+        "sha256:abc"
+    )
+    instance.restart_count += 1
+    assert ModelInstancePublic.model_validate(instance).image_name is None

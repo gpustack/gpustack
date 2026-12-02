@@ -1,0 +1,234 @@
+{
+  "schema_version": 1,
+  "records": [
+    {
+      "recipe": {
+        "mode": "vllm-ascend-mooncake",
+        "topology": "pd",
+        "router": "vLLM Router"
+      },
+      "outcome": "failed",
+      "platform": "linux/arm64",
+      "versions": {
+        "prefill": "0.30.0",
+        "decode": "0.30.0",
+        "router": "0.1.17"
+      },
+      "scope": {
+        "model": "Qwen3.5-0.8B",
+        "hardware": "Ascend 910B, 1P1D",
+        "features": [],
+        "tested_runner_manifest": "sha256:10731d1957583e22312f0f18d9d6a6a9192f3d8adc1ccc6be518a510cc2b3811",
+        "results": [
+          "CANN 0.30.0 with MooncakeHybridConnector failed KV transfer in all six Router and Gateway stop/EOS controls on Ascend 910B.",
+          "Direct Decode returned the expected stop tokens in each control."
+        ]
+      },
+      "evidence": "V05 Hybrid causal controls (causal/cases.tsv; causal/check.log)"
+    },
+    {
+      "recipe": {
+        "mode": "vllm-ascend-mooncake",
+        "topology": "pd",
+        "router": "vLLM Router",
+        "revision": 3
+      },
+      "platform": "linux/arm64",
+      "versions": {
+        "prefill": "0.30.0",
+        "decode": "0.30.0",
+        "router": "0.1.17"
+      },
+      "scope": {
+        "model": "Qwen3.5-0.8B",
+        "hardware": "Ascend 910B2, 1P1D, TP1/DP1",
+        "features": [],
+        "tested_runner_manifest": "sha256:10731d1957583e22312f0f18d9d6a6a9192f3d8adc1ccc6be518a510cc2b3811",
+        "results": [
+          "CANN 0.30.0 with MooncakeConnectorV1 and the hybrid KV-cache manager enabled passed all six Router and Gateway stop/EOS controls.",
+          "The fixed Router preserved the expected stop token or EOS with one local Decode token and no connector exception in each control."
+        ]
+      },
+      "evidence": "V05 Ascend V1 HMA opt-in controls (evidence/cases.tsv; evidence/check.log)"
+    },
+    {
+      "recipe": {
+        "mode": "vllm-nixl",
+        "revision": 1,
+        "router": "vLLM Router",
+        "topology": "pd"
+      },
+      "revision_digest": "sha256:226b7fd07d324c0599f5739abc430d4f7a0342f7666c259224e4acd54e3fbb37",
+      "platform": "linux/amd64",
+      "versions": {
+        "decode": "0.33.0",
+        "prefill": "0.33.0",
+        "router": "0.1.17"
+      },
+      "scope": {
+        "model": "Qwen3-0.6B",
+        "hardware": "RTX 4090, one Docker Worker",
+        "features": [],
+        "results": [
+          "OpenAI JSON HTTP 200 with answer 42",
+          "OpenAI SSE HTTP 200 and DONE"
+        ]
+      },
+      "verification_scope": {
+        "mode_scope_digest": "sha256:6fc0e4cf52c3fad5d7d6615baa79dea49015a94ee9d50c281f260b5e8d1aae14",
+        "effective_config_digest": "sha256:4cad7e12b22366e380d1b4d6d73b4fa6aa01e304c3943fbed79e24b77401eb99",
+        "model": {
+          "artifact": "Qwen/Qwen3-0.6B",
+          "revision": "sha256:206df01a73085d2984f166cc405fc8d24e2fb2f7da1917234a78146843ac9a77"
+        },
+        "hardware": {
+          "accelerators": [
+            "NVIDIA GeForce RTX 4090, 610.43.02",
+            "NVIDIA GeForce RTX 4090, 610.43.02"
+          ],
+          "runtime": "Docker",
+          "vendor": "nvidia",
+          "workers": 1
+        },
+        "features": [],
+        "transport": "NIXL",
+        "roles": {
+          "decode": {
+            "backend": "vLLM",
+            "image_digest": "sha256:d47b96db42eb295adb5e7ea6f3fcf6c7e15ae6b3c6906b6284ede284656c2840",
+            "platform": "linux/amd64",
+            "replicas": 1,
+            "version": "0.33.0"
+          },
+          "prefill": {
+            "backend": "vLLM",
+            "image_digest": "sha256:d47b96db42eb295adb5e7ea6f3fcf6c7e15ae6b3c6906b6284ede284656c2840",
+            "platform": "linux/amd64",
+            "replicas": 1,
+            "version": "0.33.0"
+          },
+          "router": {
+            "backend": "vLLM Router",
+            "image_digest": "sha256:d47b96db42eb295adb5e7ea6f3fcf6c7e15ae6b3c6906b6284ede284656c2840",
+            "platform": "linux/amd64",
+            "replicas": 1,
+            "version": "0.1.17"
+          }
+        },
+        "placement": {
+          "decode": [
+            0
+          ],
+          "prefill": [
+            0
+          ],
+          "router": []
+        }
+      },
+      "evidence": "V01 exact-scope run (v01-exact-scope.json; v01-current-catalog-scope.log)"
+    },
+    {
+      "recipe": {
+        "mode": "sglang-nixl",
+        "topology": "pd",
+        "router": "sgl-router",
+        "revision": 1
+      },
+      "platform": "linux/amd64",
+      "versions": {
+        "prefill": "0.5.23",
+        "decode": "0.5.23",
+        "router": "0.1.0"
+      },
+      "scope": {
+        "model": "Qwen3-0.6B",
+        "framework": "CUDA",
+        "features": [],
+        "results": [
+          "Gateway inference passed with the native SGLang Router.",
+          "Gateway inference passed again after replacing Prefill and recreating the Router."
+        ]
+      },
+      "evidence": "V04 Gateway and replacement receipt (qa-v04-native-sglang-proof.json)"
+    },
+    {
+      "recipe": {
+        "mode": "sglang-nixl",
+        "topology": "pd",
+        "router": "sgl-router",
+        "revision": 1
+      },
+      "platform": "linux/amd64",
+      "versions": {
+        "prefill": "0.5.23",
+        "decode": "0.5.23",
+        "router": "0.1.0"
+      },
+      "scope": {
+        "model": "Qwen3-0.6B",
+        "framework": "CUDA",
+        "features": ["kv_event_routing"],
+        "replicas": { "prefill": 2, "decode": 1, "router": 1 },
+        "results": [
+          "Each Prefill had an active event publisher.",
+          "Warming each Prefill separately advanced the Router's event ingestion counter."
+        ]
+      },
+      "evidence": "V04 two-Prefill event ingestion receipts (qa-v04-native-sglang-events-2p-prefill-0 and -1)"
+    },
+    {
+      "recipe": {
+        "mode": "vllm-nixl",
+        "topology": "pd",
+        "router": "vLLM Router",
+        "revision": 2
+      },
+      "platform": "linux/amd64",
+      "versions": {
+        "prefill": "0.33.0",
+        "decode": "0.33.0",
+        "router": "0.1.17"
+      },
+      "scope": {
+        "model": "Qwen3-0.6B",
+        "framework": "CUDA",
+        "features": ["kv_event_routing"],
+        "replicas": { "prefill": 2, "decode": 1, "router": 1 },
+        "tested_runner_manifest": "sha256:a186ee4435c143cc13381d8993472a655730a5163d316897eb25702f4e957f22",
+        "results": [
+          "The first matching Gateway chat request used the warmed Prefill and reused 1232 tokens.",
+          "The token ID path used the warmed Prefill and reused 1216 tokens."
+        ]
+      },
+      "evidence": "V04 Gateway chat and token ID receipts (v04-vllm-proof.json; v04-vllm-token-ids-proof.json)"
+    },
+    {
+      "recipe": {
+        "mode": "vllm-ascend-mooncake",
+        "topology": "pd",
+        "router": "MindIE-Motor",
+        "revision": 1
+      },
+      "platform": "linux/arm64",
+      "versions": {
+        "prefill": "0.30.0",
+        "decode": "0.30.0",
+        "router": "3.3.0",
+        "kv-conductor": "0.1.0"
+      },
+      "scope": {
+        "model": "Qwen3-0.6B",
+        "hardware": "Ascend A2",
+        "features": ["kv_event_routing"],
+        "replicas": { "prefill": 2, "decode": 1, "router": 1, "kv-conductor": 1 },
+        "tested_runner_manifest": "sha256:10731d1957583e22312f0f18d9d6a6a9192f3d8adc1ccc6be518a510cc2b3811",
+        "tested_router_and_conductor_manifest": "sha256:31c3153799f2324d58c2260f3e851a3bca95b0d360be518556d72c659d015f66",
+        "results": [
+          "After swapping the warmed Prefill, each request reused 640 tokens. The unwarmed Prefill stayed at zero.",
+          "Gateway JSON and SSE recovered after replacing Prefill."
+        ]
+      },
+      "evidence": "V05 two-Prefill and replacement runs (v05-two-prefill.log; v05-two-prefill-final.log; v05-replaced-inference.log)"
+    }
+  ]
+}
