@@ -11,6 +11,7 @@ from sqlalchemy.orm import selectinload
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.interval import IntervalTrigger
 
+from gpustack.api.exceptions import ConflictException
 from gpustack.policies.candidate_selectors.base_candidate_selector import (
     ScheduleCandidatesSelector,
 )
@@ -558,7 +559,18 @@ class Scheduler:
 
             revision_id = getattr(model_instance, "pd_revision_id", None)
             if model is not None and revision_id is not None:
-                model = await load_pd_execution_model(session, model, revision_id)
+                try:
+                    model = await load_pd_execution_model(session, model, revision_id)
+                except ConflictException as error:
+                    if model_instance.state != ModelInstanceStateEnum.ANALYZING:
+                        return
+                    locked = await _lock_scheduling_instances(session, [model_instance])
+                    if locked is not None:
+                        model_instance = locked[0]
+                        model_instance.state = ModelInstanceStateEnum.ERROR
+                        model_instance.state_message = error.message
+                        await ModelInstanceService(session).update(model_instance)
+                    return
                 workers = [
                     worker
                     for worker in workers
