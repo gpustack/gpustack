@@ -11,7 +11,12 @@ from gpustack.schemas.models import (
     ModelCreate,
     ModelSpecBase,
     ModelUpdate,
+    PDModeEnum,
     RoleNameEnum,
+    RoleSpec,
+    SpeculativeAlgorithmEnum,
+    SpeculativeConfig,
+    role_backend_field,
 )
 from gpustack.schemas.pd_modes import iter_placeholders
 from gpustack.utils.command import find_last_parameter, flatten_to_argv
@@ -63,6 +68,84 @@ def _toggle_enabled(toggle, parameters: List[str]) -> bool:
         elif name == toggle.disable_flag:
             enabled = False
     return enabled
+
+
+def _nixl_mtp_enabled(
+    role: RoleSpec, inherited: Optional[SpeculativeConfig], parameters: List[str]
+) -> Optional[bool]:
+    flags = ("--speculative-config", "--speculative_config")
+    argv = flatten_to_argv(parameters)
+    keys = [arg.split("=", 1)[0] for arg in argv]
+    has_object = any(key in flags for key in keys)
+    dotted = [
+        key for key in keys if key.startswith(tuple(f"{flag}." for flag in flags))
+    ]
+    if dotted:
+        if has_object:
+            return None  # Do not infer how vLLM merges mixed whole and dotted JSON.
+        method = find_last_parameter(
+            argv, [f"{flag[2:]}.method" for flag in flags], tokenized=True
+        )
+        return True if method == "mtp" else None
+    if has_object:
+        raw = find_last_parameter(argv, [flag[2:] for flag in flags], tokenized=True)
+        try:
+            config = json.loads(raw) if raw is not None else None
+        except ValueError:
+            return None
+        if isinstance(config, dict) and config.get("method") == "mtp":
+            return True
+        return None
+
+    effective = role.speculative_config or inherited
+    if effective is None or not effective.enabled:
+        return False
+    if effective.algorithm == SpeculativeAlgorithmEnum.MTP:
+        return True
+    return None
+
+
+def _check_nixl_mtp_pairing(
+    field, prefill, decode, prefill_params, decode_params, *, replicas: int
+) -> None:
+    if field("disaggregation").mode != PDModeEnum.VLLM_NIXL:
+        return
+    schedule = field("scaling_schedule")
+    if schedule and schedule.enabled:
+        if schedule.paused:
+            return
+    elif replicas == 0:
+        return
+
+    for role, parameters in ((prefill, prefill_params), (decode, decode_params)):
+        if (role.backend or field("backend") or BackendEnum.VLLM) != BackendEnum.VLLM:
+            return
+        if any(
+            role_backend_field(role, name, field(name))
+            for name in ("image_name", "run_command")
+        ):
+            return
+        if (
+            find_last_parameter(
+                parameters, ["kv-transfer-config", "kv_transfer_config"]
+            )
+            is not None
+        ):
+            return
+
+    inherited = field("speculative_config")
+    left = _nixl_mtp_enabled(prefill, inherited, prefill_params)
+    right = _nixl_mtp_enabled(decode, inherited, decode_params)
+    if left is None or right is None or left == right:
+        return
+    enabled, disabled = (prefill, decode) if left else (decode, prefill)
+    raise BadRequestException(
+        message=(
+            f"vllm-nixl cannot pair {enabled.name} with MTP enabled and "
+            f"{disabled.name} with speculative decoding disabled. Disable MTP on "
+            "both roles or configure compatible MTP on both roles."
+        )
+    )
 
 
 def _check_pairing_toggles(
@@ -146,6 +229,13 @@ def validate_role_pairing(  # noqa: C901
 
     if skip_compatibility:
         return
+
+    replicas = model_in.replicas
+    if stored is not None and "replicas" not in model_in.model_fields_set:
+        replicas = stored.replicas
+    _check_nixl_mtp_pairing(
+        field, prefill, decode, prefill_params, decode_params, replicas=replicas
+    )
 
     verdict, prefill_len, decode_len = compare_max_model_len(
         prefill_params, decode_params

@@ -11,9 +11,13 @@ from gpustack.schemas.models import (
     GPUSelector,
     Model,
     ModelCreate,
+    ModelUpdate,
     PDModeEnum,
     RoleSpec,
+    ScalingSchedule,
+    ScalingScheduleRule,
     SourceEnum,
+    SpeculativeConfig,
 )
 from gpustack.validation.pd.pairing import undecidable_factors
 
@@ -50,6 +54,98 @@ def _roles(prefill_params=None, decode_params=None):
         RoleSpec(name="decode", replicas=1, backend_parameters=decode_params),
         RoleSpec(name="router", replicas=1, cpu_only=True),
     ]
+
+
+@pytest.mark.parametrize("index", [0, 1])
+def test_nixl_rejects_single_role_mtp(index):
+    roles = _roles()
+    roles[index].speculative_config = SpeculativeConfig(enabled=True, algorithm="mtp")
+    with rejects(f"{roles[index].name} with MTP enabled"):
+        validate_role_pairing(_model_in(roles))
+
+
+@pytest.mark.parametrize(
+    "parameters",
+    [
+        ["--speculative-config", '{"method":"mtp"}'],
+        ['--speculative-config={"method":"mtp"}'],
+        ["--speculative-config.method=mtp"],
+        ["--speculative-config.method", "mtp"],
+    ],
+)
+def test_nixl_matches_effective_raw_mtp(parameters):
+    model = _model_in(_roles(decode_params=[]), backend_parameters=parameters)
+    with rejects("prefill with MTP enabled"):
+        validate_role_pairing(model)
+
+
+def test_nixl_mtp_inheritance_and_recovery():
+    model = _model_in(_roles())
+    model.speculative_config = SpeculativeConfig(enabled=True, algorithm="mtp")
+    validate_role_pairing(model)
+    model.roles[0].speculative_config = SpeculativeConfig(enabled=False)
+    stored = Model.model_validate(model)
+    with rejects("decode with MTP enabled"):
+        validate_role_pairing(model)
+    stop = ModelUpdate(
+        name=model.name,
+        source=model.source,
+        huggingface_repo_id=model.huggingface_repo_id,
+        replicas=0,
+    )
+    validate_role_pairing(stop, stored=stored)
+    stored.replicas = 0
+    validate_role_pairing(
+        ModelUpdate(
+            name=model.name,
+            source=model.source,
+            huggingface_repo_id=model.huggingface_repo_id,
+        ),
+        stored=stored,
+    )
+    with rejects("decode with MTP enabled"):
+        validate_role_pairing(stop.model_copy(update={"replicas": 1}), stored=stored)
+    schedule = ScalingSchedule(
+        enabled=True,
+        baseline_replicas=1,
+        rules=[
+            ScalingScheduleRule(
+                name="peak", start_cron="0 9 * * *", duration_seconds=3600, replicas=1
+            )
+        ],
+    )
+    with rejects("decode with MTP enabled"):
+        validate_role_pairing(
+            stop.model_copy(update={"scaling_schedule": schedule}), stored=stored
+        )
+    validate_role_pairing(
+        stop.model_copy(
+            update={
+                "replicas": 1,
+                "scaling_schedule": schedule.model_copy(update={"paused": True}),
+            }
+        ),
+        stored=stored,
+    )
+    validate_role_pairing(model, skip_compatibility=True)
+    model.roles[0].speculative_config = SpeculativeConfig(
+        enabled=True, algorithm="mtp", num_draft_tokens=1
+    )
+    model.speculative_config.num_draft_tokens = 4
+    validate_role_pairing(model)
+
+
+@pytest.mark.parametrize("mode", [PDModeEnum.VLLM_MOONCAKE, PDModeEnum.CUSTOM])
+def test_nixl_mtp_check_does_not_apply_to_other_recipes(mode):
+    model = _model_in(_roles(), mode=mode)
+    model.roles[0].speculative_config = SpeculativeConfig(enabled=True, algorithm="mtp")
+    validate_role_pairing(model)
+
+
+def test_nixl_mtp_does_not_guess_unknown_raw_configuration():
+    model = _model_in(_roles(decode_params=['--speculative-config={"model":"draft"}']))
+    model.roles[0].speculative_config = SpeculativeConfig(enabled=True, algorithm="mtp")
+    validate_role_pairing(model)
 
 
 # --- the one nothing else checks ------------------------------------------- #
