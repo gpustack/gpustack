@@ -15,6 +15,7 @@ from gpustack.config.config import Config
 from gpustack import envs
 from gpustack.logging import log_export_configured
 from gpustack.observability.tracing import inference_tracing
+from gpustack.observability.request_traces import TempoQueryClient
 from gpustack.routes import ui
 from gpustack.routes.routes import api_router, inference_router
 from gpustack.schemas.config import GatewayModeEnum
@@ -62,8 +63,24 @@ def create_app(cfg: Config) -> FastAPI:
             connector=connector, trust_env=True
         )
         app.state.http_client_no_proxy = aiohttp.ClientSession(connector=connector)
+        tempo_client = None
         ingest_client = None
         try:
+            if cfg.get_trace_query_url():
+                try:
+                    tempo_client = TempoQueryClient(
+                        _tempo_http_client(
+                            cfg.trace_query_tls_dir
+                            or (
+                                cfg.get_trace_tls_dir()
+                                if cfg.use_builtin_tempo() and not cfg.trace_query_url
+                                else None
+                            )
+                        )
+                    )
+                except OSError:
+                    logger.exception("Unable to load Tempo query client credentials")
+                app.state.tempo_query_client = tempo_client
             if cfg.get_trace_ingest_url():
                 # Managed ingest must have valid credentials before serving requests.
                 ingest_client = _tempo_http_client(cfg.get_trace_tls_dir())
@@ -79,6 +96,8 @@ def create_app(cfg: Config) -> FastAPI:
             app.state.inference_tracer = None
             if ingest_client is not None:
                 await ingest_client.close()
+            if tempo_client is not None:
+                await tempo_client.close()
             await app.state.http_client.close()
             await app.state.http_client_no_proxy.close()
 
