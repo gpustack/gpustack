@@ -452,6 +452,96 @@ def test_a_repository_s_modelscope_id_is_found_by_its_name(
     assert ids.unresolved == []
 
 
+@pytest.mark.parametrize(
+    "variant, expected",
+    [
+        ({"env": {"VLLM_USE_MODELSCOPE": "True"}}, True),
+        ({"env": {"SGLANG_USE_MODELSCOPE": "1"}}, True),
+        ({"env": {"VLLM_USE_MODELSCOPE": "false"}}, False),
+        ({"env": {}}, False),
+        (
+            {
+                "env": {},
+                "disaggregation": {"roles": [{"env": {"VLLM_USE_MODELSCOPE": "true"}}]},
+            },
+            True,
+        ),
+    ],
+)
+def test_a_variant_upstream_downloads_from_modelscope_is_told_by_its_env(
+    variant, expected
+):
+    assert importer.deploys_from_modelscope(variant) is expected
+
+
+def test_a_checkpoint_upstream_downloads_from_modelscope_is_deployed_from_there():
+    draft = importer.RecipeDraft(name="org/New-8B", title="New-8B")
+    draft.variants = [
+        {"name": "nvidia", "repo_id": "org/New-8B", "env": {}},
+        {
+            "name": "ascend",
+            "repo_id": "OrgCN/New-8B-w8a8",
+            "label": "W8A8",
+            "env": {"VLLM_USE_MODELSCOPE": "True"},
+        },
+    ]
+
+    assert importer.mark_modelscope_checkpoints(draft) == {"orgcn/new-8b-w8a8"}
+    assert draft.variants[0] == {"name": "nvidia", "repo_id": "org/New-8B", "env": {}}
+    # Written beside the repository it says where to find.
+    assert list(draft.variants[1]) == ["name", "repo_id", "source", "label", "env"]
+    assert draft.variants[1]["source"] == "model_scope"
+
+
+MS_FILES = f"{importer.MODELSCOPE_ENDPOINT}/models/OrgCN/New-8B-w8a8/resolve/master"
+HF_FILES = f"{importer.HF_ENDPOINT}/OrgCN/New-8B-w8a8/resolve/main"
+UNQUANTIZED_CONFIG = {"architectures": ["NewForCausalLM"], "hidden_size": 4096}
+W8A8 = {"model_quant_type": "W8A8_DYNAMIC", "model.layers.0.mlp.weight": "W8A8_DYNAMIC"}
+
+
+@pytest.mark.parametrize(
+    "documents, on_modelscope, quantization",
+    [
+        # Only ModelScope serves it, and it is deployed from there.
+        (
+            {
+                f"{MS_FILES}/config.json": UNQUANTIZED_CONFIG,
+                f"{MS_FILES}/quant_model_description.json": W8A8,
+            },
+            True,
+            "modelslim:w8a8_dynamic",
+        ),
+        # On Hugging Face, ModelSlim's description is read beside its config.
+        (
+            {
+                f"{HF_FILES}/config.json": UNQUANTIZED_CONFIG,
+                f"{HF_FILES}/quant_model_description.json": W8A8,
+            },
+            False,
+            "modelslim:w8a8_dynamic",
+        ),
+        ({f"{HF_FILES}/config.json": UNQUANTIZED_CONFIG}, False, "none"),
+    ],
+)
+def test_a_checkpoint_is_identified_by_its_files_where_it_is_deployed_from(
+    documents, on_modelscope, quantization
+):
+    found = importer.fetch_hub_info(
+        FakeFetcher(documents), "OrgCN/New-8B-w8a8", on_modelscope
+    )
+
+    assert found.fingerprint == importer.model_fingerprint(UNQUANTIZED_CONFIG)
+    assert found.quantization_key == quantization
+
+
+def test_a_checkpoint_deployed_from_hugging_face_is_not_read_on_modelscope():
+    fetcher = FakeFetcher({f"{MS_FILES}/config.json": UNQUANTIZED_CONFIG})
+
+    found = importer.fetch_hub_info(fetcher, "OrgCN/New-8B-w8a8")
+
+    assert found.fingerprint is None
+
+
 def test_an_organization_s_models_come_from_where_it_publishes_on_modelscope(
     tmp_path,
 ):
@@ -666,8 +756,25 @@ def test_a_model_one_node_does_not_hold_spans_workers_with_the_heads_command(
     )
 
 
-def test_a_configuration_on_a_non_release_image_is_left_out(tmp_path):
+def test_a_configuration_on_a_non_release_image_asks_for_the_release_named(
+    tmp_path,
+):
     documents = upstream()
+    documents[f"{API}/org/New-8B/hw/h200.json"][
+        "docker_image"
+    ] = "vllm/vllm-openai:new-8b-preview"
+    document, _ = run(documents, tmp_path / "recipes.yaml")
+
+    (recipe,) = document["recipes"]
+    tp = next(v for v in recipe["variants"] if v["strategy"] == "single_node_tp")
+    assert tp["backend_version"] == ">=0.30.0"
+
+
+def test_a_configuration_on_a_non_release_image_naming_no_release_is_left_out(
+    tmp_path,
+):
+    documents = upstream()
+    documents[f"{API}/org/New-8B.json"]["model"].pop("min_vllm_version")
     documents[f"{API}/org/New-8B/hw/h200.json"][
         "docker_image"
     ] = "vllm/vllm-openai:new-8b-preview"
@@ -679,6 +786,28 @@ def test_a_configuration_on_a_non_release_image_is_left_out(tmp_path):
         "single_node_dep",
         "pd_cluster",
     }
+
+
+@pytest.mark.parametrize(
+    "image, min_version, vendor, expected",
+    [
+        ("vllm/vllm-openai:v0.31.0", None, "nvidia", (True, "0.31.0")),
+        ("vllm/vllm-openai:qwen38", "0.17.0", "nvidia", (True, None)),
+        ("vllm/vllm-openai-rocm:nightly", "0.17.0", "amd", (True, None)),
+        ("vllm/vllm-openai:qwen38", None, "nvidia", (False, None)),
+        # vllm-ascend numbers its versions on a line of its own.
+        (
+            "quay.io/ascend/vllm-ascend:nightly-main-a5",
+            "0.17.0",
+            "ascend",
+            (False, None),
+        ),
+    ],
+)
+def test_a_non_release_image_runs_on_the_release_its_recipe_names(
+    image, min_version, vendor, expected
+):
+    assert importer.engine_image(image, min_version, vendor) == expected
 
 
 def test_a_nightly_recipe_is_left_out(tmp_path):
@@ -1052,3 +1181,214 @@ def test_flags_are_paired_with_their_values(tokens, expected):
 )
 def test_only_release_images_are_imported(image, release, version):
     assert importer.release_image_version(image) == (release, version)
+
+
+OMNI_FLOORS = {"nvidia": "0.27.1", "amd": "0.29.0"}
+
+
+@pytest.fixture
+def omni_floors(monkeypatch):
+    """The lowest vLLM version GPUStack's runner images ship vLLM-Omni in."""
+    monkeypatch.setattr(importer, "omni_floors", lambda: dict(OMNI_FLOORS))
+
+
+def omni_upstream(hf_id="org/Video-14B", hardware=None, tasks=None, **overrides):
+    """A one-recipe vLLM API for a video model, which the site renders per
+    hardware, variant and task on request."""
+    tasks = tasks or [
+        {"id": "t2v", "label": "Text to Video"},
+        {"id": "i2v", "key": "first_frame", "label": "First Frame"},
+    ]
+    meta = {"title": "Video-14B", "provider": "Org", "tasks": ["omni"]}
+    if hardware:
+        meta["hardware"] = hardware
+    recipe = {
+        "hf_id": hf_id,
+        "meta": meta,
+        "model": {"min_vllm_version": "0.28.0"},
+        "source": {"sha": "abc123"},
+        "variants": {"default": {"precision": "bf16", "vram_minimum_gb": 40}},
+        "omni": {"tasks": tasks},
+    }
+    recipe.update(overrides)
+    return {
+        f"{API}/models.json": [{"hf_id": hf_id, "json": f"/{hf_id}.json"}],
+        f"{API}/taxonomy.json": {"hardware_profiles": {}},
+        f"{API}/strategies.json": {},
+        f"{API}/{hf_id}.json": recipe,
+        f"{HF}/api/models/{hf_id}": {"createdAt": "2026-10-01T00:00:00.000Z"},
+    }
+
+
+def render_omni(documents, task, command, hardware=None, env=None, selected=None):
+    """The site's rendering of one configuration; ``selected`` is what it
+    rendered instead, where it falls back to its default."""
+    hf_id = documents[f"{API}/models.json"][0]["hf_id"]
+    query = {"variant": "default", "task": task}
+    if hardware:
+        query["hardware"] = hardware
+    url = f"{API}/{hf_id}.json?{importer.urllib.parse.urlencode(query)}"
+    documents[url] = {
+        "command": command,
+        "env": env or {},
+        "selection": {**query, "hardware": hardware or "h200", **(selected or {})},
+    }
+
+
+def test_an_omni_model_takes_each_task_the_site_renders_on_its_hardware(
+    tmp_path, omni_floors
+):
+    documents = omni_upstream(hardware={"h200": "verified"})
+    render_omni(
+        documents,
+        "t2v",
+        "vllm serve org/Video-14B \\\n  --host 0.0.0.0 \\\n  --vae-use-tiling"
+        " \\\n  --port 8000 \\\n  --omni",
+        hardware="h200",
+        env={"VLLM_WORKER_MULTIPROC_METHOD": "spawn"},
+    )
+    render_omni(
+        documents,
+        "first_frame",
+        "vllm serve /path/to/Video-14B --task-type fl2va --omni",
+        hardware="h200",
+    )
+    document, _ = run(documents, tmp_path / "recipes.yaml")
+
+    (recipe,) = document["recipes"]
+    assert recipe["categories"] == ["video"]
+    assert recipe["upstream"][0]["source"] == importer.SOURCE_VLLM_OMNI
+    assert recipe["capabilities"] == ["T2V", "I2V"]
+    variants = {v["strategy"]: v for v in recipe["variants"]}
+    t2v = variants["t2v"]
+    assert t2v["backend_parameters"] == ["--vae-use-tiling", "--omni"]
+    assert t2v["env"] == {"VLLM_WORKER_MULTIPROC_METHOD": "spawn"}
+    assert t2v["strategy_short"] == "Text to Video"
+    assert t2v["hardware"]["id"] == "h200"
+    assert t2v["verification"] == importer.VERIFIED
+    # The recipe's own floor is above the first GPUStack image with vLLM-Omni.
+    assert t2v["backend_version"] == ">=0.28.0"
+    # A path left to the operator is the recipe's checkpoint.
+    first_frame = variants["first_frame"]
+    assert first_frame["repo_id"] == "org/Video-14B"
+    assert first_frame["backend_parameters"] == ["--task-type=fl2va", "--omni"]
+
+
+def test_tasks_one_command_serves_alike_are_one_configuration(tmp_path, omni_floors):
+    documents = omni_upstream(hardware={"h200": "verified"})
+    for task in ("t2v", "first_frame"):
+        render_omni(documents, task, "vllm serve org/Video-14B --omni", "h200")
+    document, _ = run(documents, tmp_path / "recipes.yaml")
+
+    (recipe,) = document["recipes"]
+    (variant,) = recipe["variants"]
+    # Serving every task, it needs none named.
+    assert variant["strategy"] is None
+    assert "strategy_short" not in variant or not variant["strategy_short"]
+
+
+def test_an_omni_model_declaring_no_hardware_takes_its_default_rendering_on_any(
+    tmp_path, omni_floors
+):
+    documents = omni_upstream(tasks=["t2v"])
+    render_omni(
+        documents,
+        "t2v",
+        "vllm serve org/Video-14B --deploy-config vllm_omni/deploy/video.yaml --omni",
+    )
+    document, _ = run(documents, tmp_path / "recipes.yaml")
+
+    (recipe,) = document["recipes"]
+    (variant,) = recipe["variants"]
+    assert variant["hardware"] is None
+    assert variant["verification"] == importer.PROVIDED
+    assert variant["vram_gb"] == 40
+    # As recent as the vendor shipping vLLM-Omni latest needs.
+    assert variant["backend_version"] == ">=0.29.0"
+    # Named as vLLM-Omni finds it in its own package, wherever it runs from.
+    assert variant["backend_parameters"] == ["--deploy-config=video.yaml", "--omni"]
+
+
+@pytest.mark.parametrize(
+    "command, overrides, selected, reason",
+    [
+        (
+            "vllm serve org/Video-14B --omni",
+            {},
+            {"hardware": "b300"},
+            "not rendered for this hardware",
+        ),
+        (
+            "vllm serve org/Video-14B --omni",
+            {"model": {"docker_image": {"nvidia": "vllm/vllm-omni:video-14b"}}},
+            None,
+            "non-release image vllm/vllm-omni:video-14b",
+        ),
+        (
+            "vllm serve org/Video-14B --num-gpus 4 --usp 2 --cfg-parallel-size 2"
+            " --omni",
+            {},
+            None,
+            "4 GPUs that its parallelism flags do not multiply to",
+        ),
+        (
+            "vllm serve org/Video-14B --lora /path/to/lora --omni",
+            {},
+            None,
+            "parameter left to the operator",
+        ),
+    ],
+)
+def test_an_omni_configuration_gpustack_cannot_run_as_rendered_is_left_out(
+    tmp_path, omni_floors, command, overrides, selected, reason
+):
+    documents = omni_upstream(hardware={"h200": "verified"}, tasks=["t2v"], **overrides)
+    render_omni(documents, "t2v", command, "h200", selected=selected)
+    document, report = run(documents, tmp_path / "recipes.yaml")
+
+    assert all(not r["variants"] for r in document["recipes"])
+    assert report.skipped["org/Video-14B:default:h200:t2v"] == reason
+
+
+def test_an_omni_model_on_hardware_no_gpustack_image_serves_it_on_is_left_out(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(importer, "omni_floors", lambda: {"amd": "0.29.0"})
+    documents = omni_upstream(hardware={"h200": "verified"}, tasks=["t2v"])
+    render_omni(documents, "t2v", "vllm serve org/Video-14B --omni", "h200")
+    _, report = run(documents, tmp_path / "recipes.yaml")
+
+    assert report.skipped["org/Video-14B:default:h200:t2v"] == (
+        "no GPUStack vLLM image with vLLM-Omni on nvidia"
+    )
+
+
+def test_a_speech_to_speech_model_is_left_out(tmp_path, omni_floors):
+    documents = omni_upstream(tasks=[{"id": "a2a", "label": "Speech"}])
+    document, report = run(documents, tmp_path / "recipes.yaml")
+
+    assert document["recipes"] == []
+    assert report.skipped["org/Video-14B"] == "no omni task GPUStack serves"
+
+
+@pytest.mark.parametrize("omni_window_days, added", [(None, False), (365, True)])
+def test_an_omni_model_may_be_given_a_window_of_its_own(
+    tmp_path, omni_floors, omni_window_days, added
+):
+    documents = omni_upstream(tasks=["t2v"])
+    render_omni(documents, "t2v", "vllm serve org/Video-14B --omni")
+    documents[f"{HF}/api/models/org/Video-14B"] = {
+        "createdAt": "2026-03-01T00:00:00.000Z"
+    }
+
+    document, _ = importer.import_recipes(
+        FakeFetcher(documents),
+        tmp_path / "recipes.yaml",
+        None,
+        TODAY,
+        90,
+        vllm_api=API,
+        omni_window_days=omni_window_days,
+    )
+
+    assert bool(document["recipes"]) is added

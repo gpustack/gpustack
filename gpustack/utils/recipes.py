@@ -6,7 +6,9 @@ fine-tune carries no repository id. What every copy of a model does carry is its
 model are the same in all of them. ``model_fingerprint`` hashes those fields, so
 the importer and the server compute the same key from the same config;
 ``quantization_key`` names how the weights are stored, which is what narrows a
-recipe down to the variants written for the checkpoint in hand.
+recipe down to the variants written for the checkpoint in hand. A checkpoint
+ModelSlim quantized for Ascend says so in ``quant_model_description.json``
+beside a ``config.json`` that reads as unquantized, so that file is read too.
 ``external_repos`` finds the other repositories a recipe's parameters download,
 which the server points at ModelScope where Hugging Face is out of reach.
 """
@@ -36,6 +38,11 @@ FINGERPRINT_FIELDS = (
 _TEXT_CONFIG_KEYS = ("text_config", "llm_config", "language_config")
 
 UNQUANTIZED = "none"
+
+# Where ModelSlim, which quantizes checkpoints for Ascend, records the scheme;
+# its ``config.json`` names none.
+MODELSLIM_DESCRIPTION = "quant_model_description.json"
+MODELSLIM = "modelslim"
 
 
 def _text_config(config: Dict[str, Any]) -> Dict[str, Any]:
@@ -87,7 +94,23 @@ def _compressed_tensors_key(quantization: Dict[str, Any]) -> Optional[str]:
     return None
 
 
-def quantization_key(config: Optional[Dict[str, Any]]) -> str:
+def _quantization_config(config: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    quantization = config.get("quantization_config") or _text_config(config).get(
+        "quantization_config"
+    )
+    return quantization if isinstance(quantization, dict) and quantization else None
+
+
+def declares_quantization(config: Optional[Dict[str, Any]]) -> bool:
+    """Whether ``config.json`` says how its weights are quantized. One that does
+    not may still be ModelSlim's, told by its ``MODELSLIM_DESCRIPTION``."""
+    return isinstance(config, dict) and _quantization_config(config) is not None
+
+
+def quantization_key(
+    config: Optional[Dict[str, Any]],
+    description: Optional[Dict[str, Any]] = None,
+) -> str:
     """How a checkpoint's weights are stored.
 
     ``quant_method`` alone is too coarse for two common methods: ModelOpt
@@ -96,17 +119,21 @@ def quantization_key(config: Optional[Dict[str, Any]]) -> str:
 
     Args:
         config: The model's ``config.json`` as a dict.
+        description: Its ``MODELSLIM_DESCRIPTION``, read where ``config``
+            declares no quantization.
 
     Returns:
         ``"none"`` for an unquantized checkpoint, otherwise the method,
-        e.g. ``"fp8"``, ``"modelopt:nvfp4"``, ``"compressed-tensors:int4"``.
+        e.g. ``"fp8"``, ``"modelopt:nvfp4"``, ``"compressed-tensors:int4"``,
+        ``"modelslim:w8a8_dynamic"``.
     """
     if not isinstance(config, dict):
         return UNQUANTIZED
-    quantization = config.get("quantization_config") or _text_config(config).get(
-        "quantization_config"
-    )
-    if not isinstance(quantization, dict) or not quantization:
+    quantization = _quantization_config(config)
+    if quantization is None:
+        scheme = (description or {}).get("model_quant_type")
+        if isinstance(scheme, str) and scheme and scheme.upper() != "FLOAT":
+            return f"{MODELSLIM}:{scheme.lower()}"
         return UNQUANTIZED
 
     method = str(quantization.get("quant_method") or "").lower()
