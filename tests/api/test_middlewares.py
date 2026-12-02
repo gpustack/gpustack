@@ -7,11 +7,13 @@ usage flush batch.
 """
 
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
 from gpustack.api import middlewares
 from gpustack.api.exceptions import ForbiddenException, NotFoundException
+from gpustack.schemas.model_usage import OperationEnum
 
 
 class _FakeSessionCtx:
@@ -79,3 +81,39 @@ async def test_resolve_direct_consumer_org_non_member_dropped(monkeypatch):
         monkeypatch, exc=ForbiddenException(message="Not a member of organization 7")
     )
     assert await middlewares._resolve_direct_consumer_org(_REQUEST, _USER, "7") is None
+
+
+@pytest.mark.asyncio
+async def test_record_model_usage_allows_anonymous_caller(monkeypatch):
+    recorded = []
+
+    async def _fake_accumulate(metrics):
+        recorded.extend(metrics)
+
+    resolve_org = AsyncMock(return_value="42")
+    monkeypatch.setattr(middlewares, "accumulate_gateway_metrics", _fake_accumulate)
+    monkeypatch.setattr(middlewares, "_resolve_direct_consumer_org", resolve_org)
+
+    request = SimpleNamespace(
+        state=SimpleNamespace(
+            model=SimpleNamespace(id=1, name="qwen3", cluster_id=2),
+            model_route_id=9,
+        ),
+        headers={"x-organization-id": "42"},
+    )
+    usage = SimpleNamespace(
+        total_tokens=15,
+        prompt_tokens=10,
+        completion_tokens=5,
+        prompt_tokens_details=None,
+    )
+
+    await middlewares.record_model_usage(request, usage, OperationEnum.CHAT_COMPLETION)
+
+    resolve_org.assert_not_awaited()
+    assert len(recorded) == 1
+    metric = recorded[0]
+    assert metric.user_id is None
+    assert metric.access_key is None
+    assert metric.organization_id is None
+    assert metric.model_route_id == 9

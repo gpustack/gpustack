@@ -5,7 +5,7 @@ from fastapi import APIRouter, Request
 from pydantic import BaseModel
 
 from gpustack.routes.openai import proxy_request_by_model
-from gpustack.server.deps import CurrentUserDep
+from gpustack.server.deps import OptionalCallerDep
 
 router = APIRouter()
 
@@ -45,6 +45,6 @@ class RerankResponse(BaseModel):
 @router.post("/rerank", response_model=RerankResponse)
 async def rerank(
     request: Request,
-    user: CurrentUserDep,
+    caller: OptionalCallerDep,
 ):
-    return await proxy_request_by_model(request, user)
+    return await proxy_request_by_model(request, caller)

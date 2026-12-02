@@ -79,6 +79,14 @@ Fallback targets (`fallback_status_codes`) are handled by the separate fallback 
 5. For the `Allowed Users` scope, select the users you want to authorize for this route and click `>` to confirm.
 6. Click the `Save` button.
 
+### Public Route Access
+
+Routes configured with the `Public` access scope allow unauthenticated inference requests through the API gateway. The server's own OpenAI-compatible endpoints (`/v1/*`, `/v1-openai/*`, and `/v1/rerank`) keep their authentication gate by default; enable anonymous access there with `GPUSTACK_OPENAI_PUBLIC_ACCESS=true`.
+
+- **Enabling anonymous server access**: Set `GPUSTACK_OPENAI_PUBLIC_ACCESS=true` on the server to let `Public` routes serve anonymous requests on the server's `POST` inference endpoints. Missing or invalid credentials (such as a placeholder bearer token) are then treated as anonymous access, matching the gateway `/token-auth` behavior. Calling `GET /v1/models` without credentials lists ready `Public` routes, while sending invalid credentials to `GET /v1/models` still returns `401`.
+- **Default behavior**: With the switch off (the default), every server inference endpoint requires authentication regardless of the route access policy. This keeps the server API port safe when it is reachable from untrusted networks.
+- **Network isolation & scope limits**: When enabled, any caller that can reach the server API port directly can invoke `Public` local models without rate limiting or gateway quota checks; restrict direct access to the server API port to trusted networks. Note that direct server endpoints only proxy local model targets (external MaaS provider targets return `503`) and do not expose gateway-only paths such as `/v2/rerank` or `/v1/messages`.
+
 ## Edit Route
 
 1. Go to `Routes` page.

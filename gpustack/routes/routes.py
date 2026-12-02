@@ -67,7 +67,6 @@ from gpustack.api.auth import (
     get_cluster_principal,
     get_worker_principal,
     management_scope,
-    inference_scope,
     require_system_route_access,
 )
 from gpustack.api.tenant import require_org_role
@@ -515,9 +514,10 @@ management_router.include_router(
     include_in_schema=False,
 )
 
-inference_router = APIRouter(
-    dependencies=[Depends(get_current_user), Depends(inference_scope)]
-)
+# Inference routes authorize per-request inside the handlers so PUBLIC model
+# routes can allow anonymous access while non-PUBLIC routes enforce
+# authentication, inference scope, and allowed_model_names.
+inference_router = APIRouter()
 
 inference_router.include_router(
     openai.get_legacy_api_router(),

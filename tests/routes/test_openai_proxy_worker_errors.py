@@ -18,6 +18,7 @@ from unittest.mock import AsyncMock, MagicMock
 import aiohttp
 import pytest
 
+from gpustack.api.auth import OptionalCaller
 from gpustack.api.exceptions import (
     GatewayTimeoutException,
     ServiceUnavailableException,
@@ -51,6 +52,8 @@ def _request():
     request.url.path = "/v1/chat/completions"
     request.method = "POST"
     request.headers = {"content-type": "application/json"}
+    request.state.api_key = None
+    request.state.internal_inference = False
     return request
 
 
@@ -82,6 +85,11 @@ def _stub_pipeline(monkeypatch):
         ),
     )
     monkeypatch.setattr(openai_route, "mutate_request", MagicMock())
+    monkeypatch.setattr(
+        openai_route.UserService,
+        "model_allowed_for_user",
+        AsyncMock(return_value=True),
+    )
     monkeypatch.setattr(
         openai_route, "get_running_instance", AsyncMock(return_value=instance)
     )
@@ -136,7 +144,8 @@ async def _proxy(monkeypatch, *, status_code=None, body=b"", error=None, headers
         error=error,
     )
     return await openai_route.proxy_request_by_model(
-        request=request, user=SimpleNamespace(id=1)
+        request=request,
+        caller=OptionalCaller(user=SimpleNamespace(id=1), has_credentials=True),
     )
 
 

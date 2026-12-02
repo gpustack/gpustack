@@ -743,10 +743,14 @@ async def store_usage_metrics(
             # record can be a USER (human via login + API key) or a
             # SYSTEM principal (worker proxying inference). No kind
             # filter, no User-shape implication.
-            users = await Principal.all_by_fields(
-                session=session,
-                fields={},
-                extra_conditions=[Principal.id.in_(dedup_user_ids)],
+            users = (
+                await Principal.all_by_fields(
+                    session=session,
+                    fields={},
+                    extra_conditions=[Principal.id.in_(dedup_user_ids)],
+                )
+                if dedup_user_ids
+                else []
             )
             api_keys = await ApiKey.all_by_fields(
                 session=session,

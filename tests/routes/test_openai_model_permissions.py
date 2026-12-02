@@ -3,11 +3,11 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from fastapi import APIRouter, Depends, FastAPI, Request
+from fastapi import APIRouter, FastAPI, Request
 from httpx import ASGITransport, AsyncClient
 
-from gpustack.api.auth import get_current_user, inference_scope
-from gpustack.api.tenant import TenantContext, get_tenant_context
+from gpustack.api.auth import OptionalCaller, get_optional_caller
+from gpustack.api.tenant import TenantContext
 from gpustack.routes import openai as openai_route
 from gpustack.schemas.api_keys import PermissionScope
 from gpustack.server.db import get_session
@@ -63,13 +63,24 @@ async def test_model_list_respects_key_permissions(
         ]
     )
 
-    async def current_user(request: Request):
+    async def optional_caller(request: Request) -> OptionalCaller:
+        request.state.user = user
         if use_key:
             request.state.api_key = key
-        return user
+        return OptionalCaller(
+            user=user,
+            api_key=key if use_key else None,
+            has_credentials=True,
+        )
+
+    monkeypatch.setattr(
+        openai_route,
+        "resolve_tenant_context",
+        AsyncMock(return_value=ctx),
+    )
 
     app = FastAPI()
-    router = APIRouter(dependencies=[Depends(inference_scope)])
+    router = APIRouter()
     api_router = (
         openai_route.get_api_router()
         if prefix == "/v1"
@@ -77,9 +88,8 @@ async def test_model_list_respects_key_permissions(
     )
     router.include_router(api_router, prefix=prefix)
     app.include_router(router)
-    app.dependency_overrides[get_current_user] = current_user
+    app.dependency_overrides[get_optional_caller] = optional_caller
     app.dependency_overrides[get_session] = lambda: session
-    app.dependency_overrides[get_tenant_context] = lambda: ctx
 
     async with AsyncClient(
         transport=ASGITransport(app=app), base_url="http://test"

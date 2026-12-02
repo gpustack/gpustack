@@ -1,5 +1,6 @@
 import asyncio
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from functools import lru_cache
 import hmac
@@ -462,6 +463,109 @@ async def _run_authenticated_hooks(
                 raise InternalServerErrorException(
                     message="Authentication policy hook failed"
                 )
+
+
+@dataclass
+class OptionalCaller:
+    """Resolved identity (or lack thereof) for an optional-auth endpoint."""
+
+    user: Optional[User] = None
+    api_key: Optional[ApiKey] = None
+    has_credentials: bool = False
+    error: Optional[UnauthorizedException] = None
+    identity_asserted: bool = False
+
+
+async def resolve_optional_caller(
+    request: Request,
+    session: Optional[AsyncSession] = None,
+    *,
+    allow_gateway_assertion: bool = False,
+    authenticator=None,
+) -> OptionalCaller:
+    """Resolve the caller without raising on missing or invalid credentials.
+
+    Reuses an identity already populated on ``request.state.user`` (e.g. from
+    an upstream router dependency such as ``get_worker_principal``). Only tries
+    gateway identity assertion when ``allow_gateway_assertion`` is True (used by
+    ``/token-auth``; inference routes must never accept gateway assertion
+    headers). Leaves ``request.state.user`` and ``request.state.api_key`` unset
+    when authentication fails.
+    """
+    existing_user: Optional[User] = getattr(request.state, "user", None)
+    if existing_user is not None:
+        return OptionalCaller(
+            user=existing_user,
+            api_key=getattr(request.state, "api_key", None),
+            has_credentials=True,
+        )
+
+    if allow_gateway_assertion:
+        async with _optional_session(session) as s:
+            asserted_user, asserted_key = await authenticate_gateway_asserted_identity(
+                request, s
+            )
+        if asserted_user is not None:
+            return OptionalCaller(
+                user=asserted_user,
+                api_key=asserted_key,
+                has_credentials=True,
+                identity_asserted=True,
+            )
+
+    cookie_token = await cookie_auth(request) if hasattr(request, "cookies") else None
+    x_api_key = await api_key_header_auth(request)
+    basic_credentials = await basic_auth(request)
+    bearer_token = await bearer_auth(request)
+    headers = getattr(request, "headers", None)
+    raw_auth = headers.get("authorization") if headers is not None else None
+    has_credentials = bool(
+        basic_credentials or bearer_token or x_api_key or cookie_token or raw_auth
+    )
+
+    if not has_credentials and authenticator is None:
+        return OptionalCaller(
+            user=None,
+            api_key=None,
+            has_credentials=False,
+            error=None,
+        )
+
+    auth_fn = authenticator or authenticate_request
+    try:
+        user = await auth_fn(
+            request=request,
+            basic_credentials=basic_credentials,
+            bearer_token=bearer_token,
+            x_api_key=x_api_key,
+            cookie_token=cookie_token,
+            session=session,
+        )
+    except UnauthorizedException as exc:
+        if is_policy_rejection(exc):
+            # An on_authenticated hook denied an admitted request. Serving it
+            # anonymously on a PUBLIC route would turn a deliberate denial
+            # into a success.
+            raise
+        return OptionalCaller(
+            user=None,
+            api_key=None,
+            has_credentials=has_credentials,
+            error=exc,
+        )
+
+    return OptionalCaller(
+        user=user,
+        api_key=getattr(request.state, "api_key", None),
+        has_credentials=True,
+    )
+
+
+async def get_optional_caller(request: Request) -> OptionalCaller:
+    """FastAPI dependency that resolves an optional caller with a short-lived DB session."""
+    caller = await resolve_optional_caller(request, allow_gateway_assertion=False)
+    request.state.auth_error = caller.error
+    return caller
 
 
 async def get_admin_user(
