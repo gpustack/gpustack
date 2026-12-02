@@ -69,6 +69,9 @@ from gpustack.server.recipe_titles import title_variants
 from gpustack.schemas.workers import GPUDeviceStatus, Worker, WorkerStateEnum
 from gpustack.utils.model_catalog import filter_specs_by_gpu
 from gpustack.utils.recipes import (
+    MODELSLIM,
+    MODELSLIM_DESCRIPTION,
+    declares_quantization,
     external_repos,
     model_fingerprint,
     quantization_key,
@@ -338,26 +341,23 @@ def on_modelscope(recipe: Recipe) -> Optional[Recipe]:
     offered = {(f.name, f.backend) for f in features}
 
     variants = []
-    # A checkpoint already on ModelScope, or a local copy, as a custom
-    # recipe may name, is deployed as it is.
-    kept = {
-        v.repo_id.lower()
-        for v in recipe.variants
-        if v.source in (SourceEnum.MODEL_SCOPE, SourceEnum.LOCAL_PATH)
-    }
+    # A variant already deploying from ModelScope, or from a local copy, as
+    # upstream or a custom recipe may write it, is deployed as it is; another
+    # variant of its checkpoint, from Hugging Face, is still converted.
+    own = (SourceEnum.MODEL_SCOPE, SourceEnum.LOCAL_PATH)
+    kept = {v.repo_id.lower() for v in recipe.variants if v.source in own}
     for variant in recipe.variants:
         params = _on_modelscope_params(variant.backend_parameters, ids)
         repo = variant.repo_id.lower()
-        if (repo not in ids and repo not in kept) or params is None:
+        as_is = variant.source in own
+        if (repo not in ids and not as_is) or params is None:
             continue
         names = [n for n in variant.features if (n, variant.backend) in offered]
         variants.append(
             variant.model_copy(
                 update={
-                    "source": (
-                        variant.source if repo in kept else SourceEnum.MODEL_SCOPE
-                    ),
-                    "repo_id": variant.repo_id if repo in kept else ids[repo],
+                    "source": variant.source if as_is else SourceEnum.MODEL_SCOPE,
+                    "repo_id": variant.repo_id if as_is else ids[repo],
                     "backend_parameters": params,
                     "env": _modelscope_env(
                         variant.backend, variant.backend_parameters, variant.env
@@ -375,7 +375,13 @@ def on_modelscope(recipe: Recipe) -> Optional[Recipe]:
         m.model_copy(update={"repo_id": ids[m.repo_id.lower()]})
         for m in recipe.models
         if m.repo_id.lower() in ids
-    ] + [m for m in recipe.models if m.repo_id.lower() in kept]
+    ]
+    listed = {m.repo_id.lower() for m in models}
+    models += [
+        m
+        for m in recipe.models
+        if m.repo_id.lower() in kept and m.repo_id.lower() not in listed
+    ]
     home = recipe.home
     hub_page = f"https://huggingface.co/{recipe.name}"
     if home and home.rstrip("/").lower() == hub_page.lower() and models:
@@ -793,11 +799,12 @@ async def catalog_with_recipes(
 # --- identification -----------------------------------------------------------
 
 
-async def read_model_config(
-    source: ModelSource, workers: List[Worker]
+async def read_model_file(
+    source: ModelSource, workers: List[Worker], filename: str = "config.json"
 ) -> Optional[Dict[str, Any]]:
-    """The model's ``config.json``, from wherever the model lives: the hub, the
-    server's disk, or a worker's. None when it cannot be read."""
+    """A JSON file of the model's, ``config.json`` by default, from wherever the
+    model lives: the hub, the server's disk, or a worker's. None when it
+    cannot be read."""
     from gpustack.scheduler.calculator import read_local_path_file_from_workers
     from gpustack.utils.hub import read_repo_file_content
 
@@ -806,23 +813,40 @@ async def read_model_config(
             if not source.local_path:
                 return None
             if os.path.isdir(source.local_path):
-                return await asyncio.to_thread(
-                    read_repo_file_content, source, "config.json"
-                )
+                return await asyncio.to_thread(read_repo_file_content, source, filename)
             return await read_local_path_file_from_workers(
                 ModelSpec(name="recipe-identify", **source.model_dump()),
-                "config.json",
+                filename,
                 workers,
+                missing_ok=filename != "config.json",
             )
         return await asyncio.to_thread(
             read_repo_file_content,
             source,
-            "config.json",
+            filename,
             token=get_global_config().huggingface_token,
         )
     except Exception as e:
-        logger.debug(f"Cannot read config.json of {source.readable_source}: {e}")
+        logger.debug(f"Cannot read {filename} of {source.readable_source}: {e}")
         return None
+
+
+async def read_quantization(
+    source: ModelSource, workers: List[Worker], config: Optional[Dict[str, Any]]
+) -> str:
+    """How the model's weights are stored: as ``config`` says, or, where it
+    says nothing, as a ModelSlim description beside it does."""
+    if not isinstance(config, dict) or declares_quantization(config):
+        return quantization_key(config)
+    description = await read_model_file(source, workers, MODELSLIM_DESCRIPTION)
+    return quantization_key(config, description)
+
+
+def _stores_modelslim(recipe: Recipe) -> bool:
+    keys = [v.quantization_key for v in recipe.variants] + [
+        m.quantization_key for m in recipe.models
+    ]
+    return any(k and k.startswith(f"{MODELSLIM}:") for k in keys)
 
 
 def variants_for_repo(recipe: Recipe, repo_id: str) -> List[str]:
@@ -874,12 +898,18 @@ async def identify(
     if response.matches:
         return response
 
-    config = await read_model_config(source, workers)
+    config = await read_model_file(source, workers)
     fingerprint = model_fingerprint(config)
     if not fingerprint:
         return response
-    response.quantization_key = quantization_key(config)
-    for rid in index.by_fingerprint.get(fingerprint, []):
+    rids = index.by_fingerprint.get(fingerprint, [])
+    # A ModelSlim checkpoint's config reads as unquantized; its description,
+    # one more read, is worth it only where a recipe has such configurations.
+    if any(_stores_modelslim(index.recipes[rid]) for rid in rids):
+        response.quantization_key = await read_quantization(source, workers, config)
+    else:
+        response.quantization_key = quantization_key(config)
+    for rid in rids:
         recipe = index.recipes[rid]
         response.matches.append(
             RecipeMatch(

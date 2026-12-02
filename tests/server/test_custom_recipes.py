@@ -32,14 +32,32 @@ def recipe_in(*variants, name="org/New-8B"):
 @pytest.fixture(autouse=True)
 def configs(monkeypatch):
     """``config.json`` as the hub would answer, per repository, and the
-    server's or a worker's disk, per directory."""
+    server's or a worker's disk, per directory; another file by its path in
+    the repository or directory."""
     served = {"org/New-8B": CONFIG, "/models/new-8b-fp8": FP8_CONFIG}
 
-    async def read(source, workers):
-        return served.get(source.local_path or source.huggingface_repo_id)
+    async def read(source, workers, filename="config.json"):
+        where = source.local_path or source.huggingface_repo_id
+        return served.get(where if filename == "config.json" else f"{where}/{filename}")
 
-    monkeypatch.setattr(service, "read_model_config", read)
+    monkeypatch.setattr(service, "read_model_file", read)
     return served
+
+
+@pytest.mark.asyncio
+async def test_a_local_copy_modelslim_quantized_is_stored_as_quantized(configs):
+    configs["/models/new-8b-w8a8"] = CONFIG
+    configs["/models/new-8b-w8a8/quant_model_description.json"] = {
+        "model_quant_type": "W8A8_DYNAMIC"
+    }
+
+    recipe = await service.prepare_custom_recipe(
+        recipe_in(variant("mine:w8a8", repo="/models/new-8b-w8a8", source="local_path"))
+    )
+
+    (model,) = recipe.models
+    assert model.quantization_key == "modelslim:w8a8_dynamic"
+    assert recipe.variants[0].quantization_key == "modelslim:w8a8_dynamic"
 
 
 @pytest.mark.asyncio

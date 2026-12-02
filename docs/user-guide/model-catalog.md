@@ -106,6 +106,8 @@ model_sets:
 
 Deployment recipes are the configurations the deployment form offers for a model, beside the catalog's own specs: the backend, version, parameters and hardware each was written for, imported from vLLM Recipes and the SGLang Cookbook. They come with the catalog: the packaged and official catalogs each bring the recipe document published beside them ([`model-recipes.yaml`](https://github.com/gpustack/gpustack/blob/main/gpustack/assets/model-recipes.yaml)), and the official recipes update apart from the official catalog.
 
+Image, video and text-to-speech models come from the vLLM-Omni recipes on the same site. Each task a recipe renders, such as text to video, is a configuration of its own on each hardware the recipe declares, and the task's name ends the configuration's title. Tasks that one command serves alike are a single configuration. A recipe that declares no hardware is offered for any hardware and fits a cluster whose largest worker has the GPU memory upstream states. These configurations need a vLLM version that ships vLLM-Omni. A configuration is left out when it needs an image built for that model alone, or when it names more GPUs in `--num-gpus` than its parallelism flags multiply to: GPUStack schedules the GPUs the parallelism flags multiply to.
+
 A catalog of your own can list recipes under `recipes`, each following the schema of that document:
 
 ```yaml
@@ -218,7 +220,7 @@ Each model of a recipe has the following fields:
 | repo_id          | string | The checkpoint's repository, or for one known by its local copy alone, its directory. |
 | local_path       | string | Optional, on a custom recipe. A directory on the server or a worker holding a copy of the checkpoint: its `config.json` is read from there instead of from the hub, as a cluster without internet access needs. |
 | fingerprint      | string | *Generated.* A hash of the architecture and size fields of its `config.json`, which identifies a local copy, a fine-tune or another publisher's quantization as this model. |
-| quantization_key | string | *Generated.* How its weights are stored, read from its `config.json`. |
+| quantization_key | string | *Generated.* How its weights are stored, read from its `config.json`, or, for a checkpoint ModelSlim quantized for Ascend, whose `config.json` names no quantization, from its `quant_model_description.json`, e.g. `modelslim:w8a8_dynamic`. |
 
 Each variant of a recipe has the following fields:
 

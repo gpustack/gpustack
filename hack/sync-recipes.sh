@@ -11,7 +11,8 @@ source "${ROOT_DIR}/hack/lib/init.sh"
 # cookbook. vLLM recipes is read from its published JSON API. The cookbook lives in
 # the sglang repository, which exports the command each of its cells renders; only
 # those exports and the pages and configs naming their images are checked out, at
-# SGLANG_REF. An image tagged latest stands for the newest SGLang release tag.
+# SGLANG_REF. An image tagged latest stands for the release SGLang marks latest
+# on GitHub: a version tag is pushed while its release is still being prepared.
 # Models the packaged catalogs name are imported whatever their age, since the
 # catalog deploys through their recipes.
 #
@@ -25,12 +26,12 @@ source "${ROOT_DIR}/hack/lib/init.sh"
 # and configs; without it those models are reported and left out.
 SGLANG_REPO="${SGLANG_REPO:-https://github.com/sgl-project/sglang.git}"
 SGLANG_REF="${SGLANG_REF:-main}"
+SGLANG_LATEST_RELEASE_URL="${SGLANG_LATEST_RELEASE_URL:-https://api.github.com/repos/sgl-project/sglang/releases/latest}"
 RECIPES_AGENT="${RECIPES_AGENT:-}"
 
 function sglang_latest_release() {
-  git ls-remote --tags --refs "${SGLANG_REPO}" 'v*' |
-    sed -n 's#.*refs/tags/v\([0-9][0-9.]*\(\.post[0-9]*\)\{0,1\}\)$#\1#p' |
-    sort -V | tail -n 1
+  curl --fail --silent --show-error --location "${SGLANG_LATEST_RELEASE_URL}" |
+    sed -n 's#^ *"tag_name": *"v\([0-9][0-9.]*\(\.post[0-9]*\)\{0,1\}\)",*$#\1#p'
 }
 
 function sync_recipes() {
@@ -45,6 +46,9 @@ function sync_recipes() {
   git -C "${workdir}/sglang" sparse-checkout set \
     python/sglang/cli/_commands docs/cookbook docs/src/snippets/configs
   release="$(sglang_latest_release)"
+  if [[ -z "${release}" ]]; then
+    gpustack::log::fatal "no SGLang release found at ${SGLANG_LATEST_RELEASE_URL}"
+  fi
   gpustack::log::info "the newest SGLang release is ${release}"
 
   local unresolved="${workdir}/modelscope-unresolved.txt"

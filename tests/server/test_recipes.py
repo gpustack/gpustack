@@ -12,6 +12,7 @@ from gpustack.schemas.recipes import (
     RecipeFitEnum,
     RecipeHardware,
     RecipeMatchedByEnum,
+    RecipeModel,
     RecipeRole,
     RecipeVariant,
     RecipeVariantListParams,
@@ -216,7 +217,7 @@ async def test_a_local_copy_is_matched_by_fingerprint_and_its_quantization(
     monkeypatch, quantization, expected
 ):
     config = dict(CONFIG, quantization_config=quantization) if quantization else CONFIG
-    monkeypatch.setattr(service, "read_model_config", AsyncMock(return_value=config))
+    monkeypatch.setattr(service, "read_model_file", AsyncMock(return_value=config))
     source = ModelSource(source=SourceEnum.LOCAL_PATH, local_path="/data/whatever")
 
     response = await service.identify(None, source, [])
@@ -327,10 +328,81 @@ def test_a_checkpoint_known_by_its_local_copy_deploys_from_its_path():
     )
 
 
+W8A8 = RECIPE.model_copy(
+    update={
+        "models": RECIPE.models
+        + [
+            RecipeModel(
+                repo_id="OrgCN/New-8B-w8a8",
+                fingerprint=FINGERPRINT,
+                quantization_key="modelslim:w8a8_dynamic",
+            )
+        ],
+        "variants": RECIPE.variants
+        + [
+            RecipeVariant(
+                **variant(
+                    "vllm:w8a8:ascend_910b:single_node_tp",
+                    repo="OrgCN/New-8B-w8a8",
+                    source=SourceEnum.MODEL_SCOPE,
+                    quantization_key="modelslim:w8a8_dynamic",
+                )
+            )
+        ],
+    }
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "description, expected",
+    [
+        (
+            {"model_quant_type": "W8A8_DYNAMIC"},
+            ["vllm:w8a8:ascend_910b:single_node_tp"],
+        ),
+        (None, ["vllm:default:h200:single_node_tp", "sglang:h200:default"]),
+    ],
+)
+async def test_a_local_copy_modelslim_quantized_is_offered_its_configurations(
+    monkeypatch, description, expected
+):
+    monkeypatch.setattr(
+        service,
+        "load_recipe_index",
+        AsyncMock(return_value=service.RecipeIndex.build([W8A8])),
+    )
+    files = {"config.json": CONFIG, "quant_model_description.json": description}
+
+    async def read(source, workers, filename="config.json"):
+        return files[filename]
+
+    monkeypatch.setattr(service, "read_model_file", read)
+    source = ModelSource(source=SourceEnum.LOCAL_PATH, local_path="/data/w8a8")
+
+    response = await service.identify(None, source, [])
+
+    (match,) = response.matches
+    assert match.variants == expected
+
+
+@pytest.mark.asyncio
+async def test_a_recipe_without_modelslim_configurations_reads_only_the_config(
+    monkeypatch,
+):
+    read = AsyncMock(return_value=CONFIG)
+    monkeypatch.setattr(service, "read_model_file", read)
+    source = ModelSource(source=SourceEnum.LOCAL_PATH, local_path="/data/whatever")
+
+    await service.identify(None, source, [])
+
+    read.assert_awaited_once_with(source, [])
+
+
 @pytest.mark.asyncio
 async def test_an_unknown_model_matches_nothing(monkeypatch):
     other = dict(CONFIG, num_hidden_layers=64)
-    monkeypatch.setattr(service, "read_model_config", AsyncMock(return_value=other))
+    monkeypatch.setattr(service, "read_model_file", AsyncMock(return_value=other))
     source = ModelSource(source=SourceEnum.HUGGING_FACE, huggingface_repo_id="x/y")
 
     assert (await service.identify(None, source, [])).matches == []
@@ -464,6 +536,27 @@ def test_a_checkpoint_needing_no_hugging_face_is_deployed_as_it_is(source, repo)
 
     assert [(v.source, v.repo_id) for v in recipe.variants] == [(source, repo)]
     assert [m.repo_id for m in recipe.models] == [repo]
+
+
+def test_a_checkpoint_one_variant_deploys_from_modelscope_converts_the_others():
+    both = Recipe(
+        name="org/Both-8B",
+        title="Both-8B",
+        models=[{"repo_id": "org/Both-8B"}],
+        modelscope_ids={"org/Both-8B": "org/Both-8B"},
+        variants=[
+            variant("nvidia", repo="org/Both-8B"),
+            variant("ascend", repo="org/Both-8B", source=SourceEnum.MODEL_SCOPE),
+        ],
+    )
+
+    recipe = service.on_modelscope(both)
+
+    assert [(v.name, v.source) for v in recipe.variants] == [
+        ("nvidia", SourceEnum.MODEL_SCOPE),
+        ("ascend", SourceEnum.MODEL_SCOPE),
+    ]
+    assert [m.repo_id for m in recipe.models] == ["org/Both-8B"]
 
 
 def test_a_recipe_deploys_from_modelscope_what_modelscope_has():
@@ -848,6 +941,45 @@ def test_a_variant_for_a_vendor_the_cluster_lacks_names_the_vendor_not_a_version
         ["nvidia"],
         None,
     )
+
+
+VIDEO = Recipe(
+    name="org/Video-14B",
+    title="Video-14B",
+    categories=["video"],
+    models=[{"repo_id": "org/Video-14B"}],
+    variants=[
+        {
+            "name": "vllm:default:any:t2v",
+            "backend": "vLLM",
+            "backend_version": ">=0.29.0",
+            "repo_id": "org/Video-14B",
+            "vram_gb": 40,
+            "backend_parameters": ["--vae-use-tiling", "--omni"],
+            "origin": {"source": "vllm-omni"},
+        }
+    ],
+)
+
+
+@pytest.mark.parametrize(
+    "vram_gb, fit", [(40, RecipeFitEnum.MATCHED), (4096, RecipeFitEnum.INCOMPATIBLE)]
+)
+def test_an_upstream_configuration_for_any_hardware_is_sized_by_its_memory(
+    vram_gb, fit
+):
+    video = VIDEO.variants[0].model_copy(update={"vram_gb": vram_gb})
+
+    result = service.static_fit(video, [linux_nvidia_26_H200_141gx8()], CUDA_VERSIONS)
+
+    assert result.fit == fit
+
+
+def test_an_image_or_video_configuration_deploys_as_its_category():
+    rendered = service.render_variant(VIDEO, VIDEO.variants[0], {}, "0.33.0")
+
+    assert rendered.categories == ["video"]
+    assert rendered.backend_parameters == ["--vae-use-tiling", "--omni"]
 
 
 def disaggregated_variant(prefill_workers=1, **fields):

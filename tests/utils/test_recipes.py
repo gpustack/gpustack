@@ -1,6 +1,11 @@
 import pytest
 
-from gpustack.utils.recipes import UNQUANTIZED, model_fingerprint, quantization_key
+from gpustack.utils.recipes import (
+    UNQUANTIZED,
+    declares_quantization,
+    model_fingerprint,
+    quantization_key,
+)
 
 QWEN_8B = {
     "architectures": ["Qwen3ForCausalLM"],
@@ -109,3 +114,26 @@ def test_quantization_key_names_how_weights_are_stored(quantization, expected):
     if quantization is not None:
         config["quantization_config"] = quantization
     assert quantization_key(config) == expected
+
+
+@pytest.mark.parametrize(
+    "description, expected",
+    [
+        ({"model_quant_type": "W8A8_DYNAMIC"}, "modelslim:w8a8_dynamic"),
+        ({"model_quant_type": "W4A8"}, "modelslim:w4a8"),
+        ({"model_quant_type": "FLOAT"}, UNQUANTIZED),
+        ({}, UNQUANTIZED),
+        (None, UNQUANTIZED),
+    ],
+)
+def test_a_modelslim_checkpoint_is_told_by_its_description(description, expected):
+    # ModelSlim leaves config.json as the unquantized model's.
+    assert quantization_key(QWEN_8B, description) == expected
+
+
+def test_a_config_naming_its_quantization_is_taken_over_a_description():
+    config = with_changes(QWEN_8B, quantization_config={"quant_method": "fp8"})
+
+    assert declares_quantization(config)
+    assert not declares_quantization(QWEN_8B)
+    assert quantization_key(config, {"model_quant_type": "W8A8"}) == "fp8"
