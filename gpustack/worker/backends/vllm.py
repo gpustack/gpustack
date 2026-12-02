@@ -46,7 +46,6 @@ from gpustack.utils.command import (
 )
 from gpustack.utils.envs import sanitize_env
 from gpustack.utils.unit import byte_to_gib
-from gpustack.utils.version import version_in_range
 from gpustack.utils.vllm_kv_cache import ascend_local_kv_cache_unsupported_reason
 from gpustack.utils.vllm_topology import (
     MultinodeShape,
@@ -80,8 +79,6 @@ from gpustack.worker.backends.base import (
 )
 
 logger = logging.getLogger(__name__)
-
-_AUTO_QWEN3_REASONING_PARSER = "GPUSTACK_VLLM_AUTO_QWEN3_REASONING_PARSER"
 
 # vLLM only accepts a fixed set of values for --max-lora-rank; a rank in between
 # must be rounded up to the next allowed value.
@@ -236,7 +233,6 @@ class VLLMServer(InferenceServer):
         image = self._get_configured_image()
         if not image:
             raise ValueError("Failed to get vLLM backend image")
-        runner_version = self._resolved_official_runner_version
 
         command = ["vllm", "serve"]
         if self.inference_backend:
@@ -256,7 +252,6 @@ class VLLMServer(InferenceServer):
             ),
             entrypoint=command,
             deployment_metadata=deployment_metadata,
-            runner_version=runner_version,
         )
 
         try:
@@ -1267,7 +1262,6 @@ class VLLMServer(InferenceServer):
 
         # Apply GPUStack's inference environment setup
         env = super()._get_configured_env()
-        env.pop(_AUTO_QWEN3_REASONING_PARSER, None)
 
         # Optimize environment variables
         # -- Disable OpenMP parallelism to avoid resource contention, increases model loading.
@@ -1521,7 +1515,6 @@ class VLLMServer(InferenceServer):
         is_distributed: bool,
         entrypoint: Optional[List[str]] = None,
         deployment_metadata: Optional[ModelInstanceDeploymentMetadata] = None,
-        runner_version: Optional[str] = None,
     ) -> Tuple[List[str], List[str]]:
         """
         Build vLLM command arguments for container execution.
@@ -1579,36 +1572,7 @@ class VLLMServer(InferenceServer):
 
         # Inject user-defined backend parameters
         user_backend_parameters = self._flatten_backend_param()
-        parser_override: List[str] = []
         arguments.extend(user_backend_parameters)
-
-        if (
-            self._uses_catalog_qwen3_reasoning_parser()
-            and runner_version
-            and version_in_range(runner_version, ">=0.9.0")
-        ):
-            # The saved fallback remains usable by older Workers. Change only
-            # its launch-time copy, not parameters from an entrypoint or command.
-            flags = {"--reasoning-parser", "--reasoning_parser"}
-            if (
-                sum(
-                    arg.partition("=")[0] in flags
-                    for arg in [*(entrypoint or []), *arguments]
-                )
-                == 1
-            ):
-                for index, token in enumerate(user_backend_parameters):
-                    offset = len(arguments) - len(user_backend_parameters) + index
-                    if token == "--reasoning-parser=deepseek_r1":
-                        arguments[offset] = "--reasoning-parser=qwen3"
-                        user_backend_parameters[index] = arguments[offset]
-                        parser_override = [arguments[offset]]
-                    elif token == "--reasoning-parser" and user_backend_parameters[
-                        index + 1 : index + 2
-                    ] == ["deepseek_r1"]:
-                        arguments[offset + 1] = "qwen3"
-                        user_backend_parameters[index + 1] = "qwen3"
-                        parser_override = [token, "qwen3"]
 
         extend_args_no_exist(
             arguments,
@@ -1631,20 +1595,7 @@ class VLLMServer(InferenceServer):
         injected = self._get_injected_backend_parameters(
             arguments, user_backend_parameters, entrypoint
         )
-        return arguments, parser_override + injected
-
-    def _uses_catalog_qwen3_reasoning_parser(self) -> bool:
-        # A role can override this setting without losing the deployment
-        # default when its environment names only unrelated keys.
-        effective_env = getattr(self._model, "env", None) or {}
-        deployment_env = getattr(self._model_spec, "env", None) or {}
-        return (
-            effective_env.get(
-                _AUTO_QWEN3_REASONING_PARSER,
-                deployment_env.get(_AUTO_QWEN3_REASONING_PARSER),
-            )
-            == "1"
-        )
+        return arguments, injected
 
     def _make_args_context(
         self,

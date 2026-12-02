@@ -16,8 +16,6 @@ translation_status: translated
 
 单击模型卡片即可从模型目录部署模型。页面会显示模型部署配置，可以检查和自定义部署配置，然后单击 `Save` 按钮部署模型。
 
-Qwen3-0.6B 的 vLLM 预设包含 `GPUSTACK_VLLM_AUTO_QWEN3_REASONING_PARSER=1`，并保留 `--reasoning-parser=deepseek_r1` 作为回退参数。启用该设置时，Worker 会在使用 vLLM 0.9.0 及以上版本的官方 Runner 上启动模型时将回退解析器替换为 `qwen3`。旧版 Worker、旧版 Runner 和自定义镜像仍可使用保存的参数。如需固定使用 `deepseek_r1` 而不是自动选择，请删除该环境变量或将其设为 `0`。未配置该设置的现有部署不受影响。 PD 角色显式设置的值优先于部署级设置；角色未设置时继承部署级设置。
-
 ## 自定义模型目录 { #customize-model-catalog }
 
 可以在 GPUStack Server 配置中使用 `--model-catalog-file` 参数提供 YAML 文件，以自定义模型目录。它接受本地文件路径或 URL。结构定义可参考[内置模型目录文件](https://github.com/gpustack/gpustack/blob/main/gpustack/assets/model-catalog.yaml)。

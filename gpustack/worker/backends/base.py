@@ -47,7 +47,6 @@ from gpustack.schemas.runner_source import (
     RunnerOverrideEntryPublic,
     merged_backend_runners,
 )
-from gpustack.schemas.source import SourceTypeEnum
 from gpustack.schemas.models import (
     member_worker_ids,
     get_backend,
@@ -222,8 +221,6 @@ class InferenceServer(ABC):
 
     _runner_overrides: Optional[List[RunnerOverrideEntryPublic]] = None
     """The runner overrides this deploy resolved images against, fetched once."""
-
-    _resolved_official_runner_version: Optional[str] = None
 
     _model_spec = None
     """The model as the server holds it, before the role's overrides are
@@ -1950,7 +1947,6 @@ exec "$@"
 
         """
         self._resolved_image_dependencies = None
-        self._resolved_official_runner_version = None
         model = spec if spec is not None else self._model
         if inference_backend is _INHERIT:
             inference_backend = self.inference_backend
@@ -1972,33 +1968,12 @@ exec "$@"
         """
 
         def get_docker_image(bvr: BackendVersionedRunner) -> str:
-            variant = bvr.variants[0]
-            selected_service = variant.services[0]
-            selected_version = selected_service.versions[0]
-            selected = selected_version.platforms[0]
-            # Grouping drops source information. Match the selected leaf, not
-            # the whole override document or other candidates for this service.
-            matching_rows = [
-                row
-                for row in overrides
-                if row.backend == runners[0].backend
-                and row.backend_version == bvr.version
-                and row.backend_variant == variant.variant
-                and row.service == selected_service.service
-                and row.service_version == selected_version.version
-                and row.platform == selected.platform
-            ]
-            if not overrides or (
-                len(matching_rows) == 1
-                and matching_rows[0].docker_image == selected.docker_image
-                and matching_rows[0].source_type == SourceTypeEnum.OFFICIAL
-            ):
-                self._resolved_official_runner_version = selected_version.version
+            selected = bvr.variants[0].services[0].versions[0].platforms[0]
             dependencies = getattr(selected, "dependencies", None)
             self._resolved_image_dependencies = (
                 dict(dependencies) if dependencies is not None else None
             )
-            return selected.docker_image
+            return bvr.variants[0].services[0].versions[0].platforms[0].docker_image
 
         backend, runtime_version, arch_family = self._get_device_info()
         if not backend:

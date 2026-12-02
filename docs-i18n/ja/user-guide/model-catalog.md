@@ -12,8 +12,6 @@
 
 モデルカードをクリックすると、カタログからモデルをデプロイできます。モデルデプロイの構成ページが開くので、構成を確認・調整し、`Save` ボタンをクリックしてデプロイします。
 
-Qwen3-0.6B の vLLM プリセットでは `GPUSTACK_VLLM_AUTO_QWEN3_REASONING_PARSER=1` が設定され、フォールバックとして `--reasoning-parser=deepseek_r1` が保存されます。この設定を有効にすると、vLLM 0.9.0 以降の公式 Runner では、Worker が起動時にフォールバックを `qwen3` に置き換えます。旧バージョンの Worker や Runner、カスタムイメージは引き続き保存済みのパラメーターを使用できます。自動選択せず `deepseek_r1` に固定するには、環境変数を削除するか `0` に設定してください。この設定を持たない既存のデプロイには影響しません。 PD ロールに値を明示するとデプロイの設定より優先され、省略するとデプロイの設定を継承します。
-
 ## モデルカタログのカスタマイズ { #customize-model-catalog }
 
 GPUStack Server の構成で `--model-catalog-file` フラグに YAML ファイルを指定すると、モデルカタログをカスタマイズできます。ローカルファイルパスまたは URL を指定できます。スキーマは、[組み込みのモデルカタログファイル](https://github.com/gpustack/gpustack/blob/main/gpustack/assets/model-catalog.yaml)を参照してください。

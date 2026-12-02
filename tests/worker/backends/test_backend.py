@@ -1718,26 +1718,7 @@ def test_sglang_local_kv_cache_has_no_accelerator_gate():
     ]
 
 
-@pytest.mark.parametrize(
-    'opt_in,runner_version,user_args,expected_parser',
-    [
-        (False, '0.33.0', [], None),
-        (True, '0.33.0', [], None),
-        (True, '0.8.3', ['--reasoning-parser=deepseek_r1'], 'deepseek_r1'),
-        (True, '0.8.5', ['--reasoning-parser=deepseek_r1'], 'deepseek_r1'),
-        (True, None, ['--reasoning-parser=deepseek_r1'], 'deepseek_r1'),
-        (True, 'custom-tag', ['--reasoning-parser=deepseek_r1'], 'deepseek_r1'),
-        (False, '0.33.0', ['--reasoning-parser=deepseek_r1'], 'deepseek_r1'),
-        (True, '0.33.0', ['--reasoning-parser=deepseek_r1'], 'qwen3'),
-        (True, '0.33.0', ['--reasoning-parser', 'deepseek_r1'], 'qwen3'),
-        (True, '0.33.0', ['--reasoning-parser=other'], 'other'),
-    ],
-)
-def test_vllm_command_args_include_late_system_flags_as_injected(
-    opt_in, runner_version, user_args, expected_parser
-):
-    from gpustack.utils.command import find_parameter
-
+def test_vllm_command_args_include_late_system_flags_as_injected():
     backend = VLLMServer.__new__(VLLMServer)
     backend.inference_backend = None
     backend._model_path = "/models/llm"
@@ -1753,8 +1734,7 @@ def test_vllm_command_args_include_late_system_flags_as_injected(
     backend._model = types.SimpleNamespace(
         name="llm",
         backend=BackendEnum.VLLM,
-        backend_parameters=[*user_args, '--max-model-len=8192'],
-        env={'GPUSTACK_VLLM_AUTO_QWEN3_REASONING_PARSER': '1'} if opt_in else None,
+        backend_parameters=[],
         backend_version=None,
         image_name=None,
         categories=[],
@@ -1767,16 +1747,7 @@ def test_vllm_command_args_include_late_system_flags_as_injected(
         types.SimpleNamespace(vendor="NVIDIA", arch_family=None)
     ]
 
-    arguments, injected = backend._build_command_args(
-        port=4000, is_distributed=False, runner_version=runner_version
-    )
-    assert (
-        find_parameter(arguments, ['reasoning-parser'], tokenized=True)
-        == expected_parser
-    )
-    assert sum(arg.partition('=')[0] == '--reasoning-parser' for arg in arguments) == (
-        0 if expected_parser is None else 1
-    )
+    arguments, injected = backend._build_command_args(port=4000, is_distributed=False)
 
     assert arguments[-6:] == [
         "--host",
@@ -1786,13 +1757,7 @@ def test_vllm_command_args_include_late_system_flags_as_injected(
         "--served-model-name",
         "llm",
     ]
-    assert backend._model.backend_parameters == [*user_args, '--max-model-len=8192']
-    assert '--max-model-len=8192' in arguments
-    assert injected == (
-        ["--reasoning-parser=qwen3"]
-        if expected_parser == 'qwen3' and len(user_args) == 1
-        else ["--reasoning-parser", "qwen3"] if expected_parser == 'qwen3' else []
-    ) + [
+    assert injected == [
         "--host",
         "192.168.50.10",
         "--port",
@@ -1800,38 +1765,6 @@ def test_vllm_command_args_include_late_system_flags_as_injected(
         "--served-model-name",
         "llm",
     ]
-
-
-@pytest.mark.parametrize('explicit_entrypoint', [False, True])
-@pytest.mark.parametrize(
-    'deployment_setting,role_setting,auto_selected',
-    [('1', None, True), ('1', '0', False), ('0', '1', True)],
-)
-def test_vllm_catalog_parser_survives_role_env_and_preserves_entrypoint(
-    explicit_entrypoint, deployment_setting, role_setting, auto_selected
-):
-    setting = 'GPUSTACK_VLLM_AUTO_QWEN3_REASONING_PARSER'
-    fallback = [] if explicit_entrypoint else ['--reasoning-parser=deepseek_r1']
-    backend = _vllm_backend_for_composition('prefill', [], fallback)
-    backend._model_spec = types.SimpleNamespace(env={setting: deployment_setting})
-    backend._model.env = {'ROLE_SETTING': '1'}
-    if role_setting is not None:
-        backend._model.env[setting] = role_setting
-    entrypoint = ['vllm', 'serve']
-    if explicit_entrypoint:
-        entrypoint.append('--reasoning-parser=deepseek_r1')
-    argv, _ = backend._build_command_args(
-        port=4000, is_distributed=False, entrypoint=entrypoint, runner_version='0.33.0'
-    )
-    flags = [
-        token
-        for token in entrypoint + argv
-        if token.partition('=')[0] == '--reasoning-parser'
-    ]
-    expected_parser = (
-        'qwen3' if not explicit_entrypoint and auto_selected else 'deepseek_r1'
-    )
-    assert flags == [f'--reasoning-parser={expected_parser}']
 
 
 def test_vllm_command_args_exclude_user_backend_parameters_from_injected():
@@ -4134,67 +4067,30 @@ def test_sglang_smg_policy_rejects_unknown_capabilities(parameters, dependencies
         split_sglang_smg_parameters(parameters, dependencies)
 
 
-@pytest.mark.parametrize(
-    'source_type,custom_slot',
-    [
-        (None, None),
-        ('official', None),
-        ('url', None),
-        ('official', {'service': 'vllm'}),
-        ('official', {'platform': 'linux/arm64'}),
-        ('official', {'backend': 'rocm'}),
-        ('official', {'backend_variant': 'other'}),
-        ('official', {'backend_version': '12.9'}),
-        ('official', {'service_version': '0.9.0'}),
-    ],
-)
-def test_resolved_image_capabilities_follow_selected_runner_and_reset(
-    monkeypatch, source_type, custom_slot
-):
+def test_resolved_image_capabilities_follow_selected_runner_and_reset(monkeypatch):
     import gpustack.worker.backends.base as base_module
-    from gpustack.schemas.runner_source import RunnerOverrideEntry
 
     runner = _make_versioned_runner('13.0', 'selected-image')
     runner.variants[0].services[0].versions[0].platforms[0].dependencies = {
         'sglang-router': '0.3.2'
     }
-    if source_type is None:
-        monkeypatch.setattr(
-            base_module,
-            'merged_backend_runners',
-            lambda *_, **__: [types.SimpleNamespace(versions=[runner])],
-        )
-    monkeypatch.setattr(base_module.platform, 'system_arch', lambda: 'linux/amd64')
-    slot = dict(
-        backend='cuda',
-        backend_version='13.0',
-        service='sglang',
-        service_version='0.10.2',
-        platform='linux/amd64',
-        docker_image='selected-image',
-        dependencies={'sglang-router': '0.3.2'},
+    monkeypatch.setattr(
+        base_module,
+        'merged_backend_runners',
+        lambda *_, **__: [types.SimpleNamespace(versions=[runner])],
     )
-    overrides = []
-    if source_type:
-        overrides.append(RunnerOverrideEntry(**slot, source_type=source_type))
-    if custom_slot:
-        overrides.append(RunnerOverrideEntry(**(slot | custom_slot), source_type='url'))
     server = SGLangServer.__new__(SGLangServer)
     server._model = types.SimpleNamespace(
         image_name=None, backend='sglang', backend_version=None
     )
     server.inference_backend = None
     server._get_device_info = lambda: ('cuda', '13.0', None)
-    server._fetch_runner_overrides = lambda: overrides
+    server._fetch_runner_overrides = lambda: []
     assert server._resolve_image()[0] == 'selected-image'
     assert server._resolved_image_dependencies == {'sglang-router': '0.3.2'}
-    assert server._resolved_official_runner_version == (
-        None if source_type == 'url' else '0.10.2'
-    )
     server._model.image_name = 'custom-image'
     assert server._resolve_image()[0] == 'custom-image'
     assert server._resolved_image_dependencies is None
-    assert server._resolved_official_runner_version is None
 
 
 def test_ordinary_sglang_legacy_launcher_does_not_forward_smg_policy():
