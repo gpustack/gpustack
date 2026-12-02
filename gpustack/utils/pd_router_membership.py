@@ -21,6 +21,7 @@ from gpustack.schemas.pd_modes import (
     PDRouterMembershipUpdateEnum,
 )
 from gpustack.utils.pd_router_command import (
+    references_router_peers,
     router_command_management,
     router_environment,
 )
@@ -182,9 +183,9 @@ def router_peer_snapshot(
 def startup_router_tracks_encoder(
     mode: Optional[PDMode], command: Optional[str]
 ) -> bool:
-    """Check the catalog peer protocol while respecting user template ownership."""
+    """Check whether the Router command consumes Encoder startup peers."""
     if command:
-        return True
+        return references_router_peers(command, role="encoder")
     peers = mode.router.peers if mode and mode.router else None
     return bool(peers and "encoder" in peers.required_roles)
 

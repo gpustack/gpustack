@@ -80,19 +80,22 @@ def is_router_command_template(command: Optional[str]) -> bool:
     return bool(command and ("{{" in command or "{%" in command))
 
 
-def references_router_peers(command: Optional[str]) -> bool:
-    """Recognize peer names even in expressions that cannot render as argv."""
+def references_router_peers(
+    command: Optional[str], *, role: Optional[str] = None
+) -> bool:
+    """Recognize peer references, optionally restricted to one startup role."""
     if not command:
         return False
+    names = _PEER_NAMES if role is None else {role, f"{role}_urls"}
     if len(command) <= _MAX_SOURCE:
         try:
             syntax = Environment().parse(command)
-            return any(node.name in _PEER_NAMES for node in syntax.find_all(nodes.Name))
+            return any(node.name in names for node in syntax.find_all(nodes.Name))
         except (TemplateSyntaxError, RecursionError):
             pass
     # Invalid or oversized expressions still cannot send peer placeholders to
     # an engine. Scan their text without an unbounded template parse.
-    return bool(_PEER_REFERENCE.search(command))
+    return role is None and bool(_PEER_REFERENCE.search(command))
 
 
 def router_environment(

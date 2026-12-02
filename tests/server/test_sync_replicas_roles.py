@@ -1276,6 +1276,22 @@ async def _static_group(mode="vllm-mooncake", prefill=1):
         ('sglang-nixl', None, False),
         ('vllm-nixl', None, True),
         ('sglang-nixl', "router --encoders {{encoder_urls | join(',')}}", True),
+        (
+            'sglang-nixl',
+            "router --prefills {{prefill_urls | join(',')}} "
+            "--decodes {{decode_urls | join(',')}}",
+            False,
+        ),
+        (
+            'vllm-nixl',
+            'router {% for peer in prefill %} --prefill {{peer.url}} {% endfor %}',
+            False,
+        ),
+        (
+            'vllm-nixl',
+            'router {% for peer in encoder %} --encoder {{peer.url}} {% endfor %}',
+            True,
+        ),
     ],
 )
 async def test_static_epd_router_tracks_only_encoder_peers_used_at_startup(

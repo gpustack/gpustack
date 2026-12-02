@@ -3793,19 +3793,20 @@ def test_ascend_pd_unsupported_device_still_disables_cache(caplog):
 
 
 @pytest.mark.parametrize(
-    "command,inherited",
+    "command,inherited,includes_encoder",
     [
-        (None, False),
-        ("router {% for p in prefill %}--peer {{p.url}} {% endfor %}", False),
-        ("router --peers {{prefill_urls | join(',')}}", False),
-        ("router {% for p in prefill %}--peer {{p.url}} {% endfor %}", True),
-        ("router --peers {{prefill_urls | join(',')}}", True),
-        ("router --encoders {{encoder_urls | join(',')}}", False),
+        (None, False, False),
+        ("router {% for p in prefill %}--peer {{p.url}} {% endfor %}", False, False),
+        ("router --peers {{prefill_urls | join(',')}}", False, False),
+        ("router {% for p in prefill %}--peer {{p.url}} {% endfor %}", True, False),
+        ("router --peers {{prefill_urls | join(',')}}", True, False),
+        ("router --encoders {{encoder_urls | join(',')}}", False, True),
+        ("router --encoders {{encoder_urls | join(',')}}", True, True),
     ],
 )
 @pytest.mark.parametrize('catalog_mode', ['vllm-mooncake', 'sglang-nixl'])
 def test_managed_router_records_the_same_peers_it_renders(
-    monkeypatch, command, inherited, catalog_mode
+    monkeypatch, command, inherited, includes_encoder, catalog_mode
 ):
     from unittest.mock import MagicMock
     from gpustack.schemas.models import (
@@ -3888,7 +3889,7 @@ def test_managed_router_records_the_same_peers_it_renders(
         'encoder': [renderer.PeerAddress('10.0.0.1', 8004, {})],
     }
     assert "intra_node_data_parallel_size" not in apply.call_args.kwargs["variables"]
-    startup_peers = [peer, encoder] if command else [peer]
+    startup_peers = [peer, encoder] if includes_encoder else [peer]
     server._update_model_instance.assert_called_once_with(
         3,
         router_peer_snapshot=router_peer_snapshot(startup_peers, "g", {7: "10.0.0.1"}),
