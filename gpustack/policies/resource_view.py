@@ -10,6 +10,18 @@ from gpustack.schemas.workers import Worker
 logger = logging.getLogger(__name__)
 
 
+def _reported_free(gpu) -> Optional[int]:
+    """What the device itself says is free, or None when it reports no usage.
+
+    A device that reports a total but no ``used`` says nothing either way, so
+    the ledger's figure stands rather than the card being read as empty.
+    """
+    used = getattr(gpu.memory, "used", None)
+    if not used:
+        return None
+    return max(gpu.memory.total - used, 0)
+
+
 def compute_worker_allocated(
     all_model_instances: List[ModelInstance],
     worker_id: int,
@@ -63,16 +75,27 @@ class ResourceView:
         self,
         model_instances: List[ModelInstance],
         reservations: Optional[Dict[int, Allocated]] = None,
+        observed_usage: bool = False,
     ) -> None:
         self._model_instances = model_instances
         self._reservations = {
             worker_id: Allocated(ram=claim.ram, vram=dict(claim.vram))
             for worker_id, claim in (reservations or {}).items()
         }
+        self._observed_usage = observed_usage
 
     def with_model_instances(self, instances: List[ModelInstance]) -> "ResourceView":
         """Replace model bindings, including any simulated assignments."""
-        return ResourceView(instances, self._reservations)
+        return ResourceView(instances, self._reservations, self._observed_usage)
+
+    def with_observed_usage(self) -> "ResourceView":
+        """Cap allocatable memory at what each device reports as free.
+
+        For clusters whose devices are shared with processes this server does
+        not schedule: nothing records those, so only the device's own report
+        accounts for them.
+        """
+        return ResourceView(self._model_instances, self._reservations, True)
 
     def has_reservation(self, worker_id: int) -> bool:
         """Whether this worker has a non-model resource reservation."""
@@ -122,6 +145,16 @@ class ResourceView:
                     ),
                     0,
                 )
+                # The ledger only covers what this server scheduled. A process
+                # started by hand or by another orchestrator holds the card
+                # without appearing in it, and offering that memory again
+                # schedules work onto space already taken. Both accounts are
+                # consulted and the tighter one wins: a claim whose container
+                # has not started yet exists only in the ledger, and memory
+                # this server cannot account for exists only in the report.
+                reported_free = _reported_free(gpu)
+                if self._observed_usage and reported_free is not None:
+                    allocatable_vram = min(allocatable_vram, reported_free)
                 allocatable.vram[gpu_index] = allocatable_vram
 
         allocatable.ram = max(

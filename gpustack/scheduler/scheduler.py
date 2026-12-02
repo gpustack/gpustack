@@ -61,7 +61,7 @@ from gpustack.scheduler.queue import AsyncUniqueQueue
 from gpustack.policies.worker_filters.status_filter import StatusFilter
 from gpustack import envs
 from gpustack.schemas.inference_backend import is_built_in_backend
-from gpustack.schemas.clusters import Cluster, GatherStrategyEnum
+from gpustack.schemas.clusters import Cluster, ClusterProvider, GatherStrategyEnum
 from gpustack.schemas.workers import Worker, WorkerStateEnum
 from gpustack.schemas.models import (
     ROUTER_DEFAULT_MEMORY,
@@ -1143,6 +1143,28 @@ def _instance_scheduling_model(
     )
 
 
+async def _with_reported_usage(
+    session: AsyncSession, model: Model, view: ResourceView
+) -> ResourceView:
+    """Price a Docker cluster's cards against what they report as used.
+
+    A Docker cluster's devices are shared with whatever else its operator runs
+    on them, and none of those processes register with this server: a card can
+    be busy with no claim recorded against it, which the ledger alone would
+    report as free memory. The device's own report is the only account of that
+    usage, so a Docker pool is priced against both.
+
+    Kubernetes pools hand out devices through a plugin that allocates and
+    reports on exactly what it owns, so their arithmetic is left unchanged.
+    """
+    if not model.cluster_id:
+        return view
+    cluster = await Cluster.one_by_id(session, model.cluster_id)
+    if getattr(cluster, "provider", None) != ClusterProvider.Docker:
+        return view
+    return view.with_observed_usage()
+
+
 async def find_candidate(
     session: AsyncSession,
     config: Config,
@@ -1204,6 +1226,7 @@ async def find_candidate(
             session, model_instances, cluster_id=model.cluster_id
         )
     )
+    resource_view = await _with_reported_usage(session, model, resource_view)
 
     # Read before projecting: the answer is a property of the ROLE — the router
     # is a proxy and loads no weights — and the projection flattens the role's
