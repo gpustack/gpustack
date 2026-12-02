@@ -254,6 +254,12 @@ model_routers = [
         "dependencies": _org_owner_only,
     },
     {
+        "router": request_traces.router,
+        "prefix": "/models",
+        "tags": ["Models"],
+        "dependencies": _org_owner_only,
+    },
+    {
         "router": model_instances.router,
         "prefix": "/model-instances",
         "tags": ["Model Instances"],
