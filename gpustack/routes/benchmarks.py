@@ -3,6 +3,7 @@ import asyncio
 import math
 import re
 import yaml
+from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 from typing import Annotated, Dict, List, Optional, Sequence
 from urllib.parse import urlparse
@@ -65,11 +66,12 @@ from gpustack.server.db import async_session
 from gpustack.server.deps import SessionDep, TenantContextDep
 from gpustack.schemas.benchmark import (
     BenchmarkTargetModeEnum,
-    DATASET_RANDOM,
+    DATASET_IMAGE_TEXT,
     DATASET_SEED_MAX,
     DATASET_SEED_MIN,
     DATASET_SHAREGPT,
     SLO_THRESHOLDS,
+    SYNTHETIC_DATASETS,
     Benchmark,
     BenchmarkCreate,
     BenchmarkFullPublic,
@@ -150,6 +152,7 @@ BENCHMARK_EXPORT_FIELD_ORDER = [
     "model_instance_name",
     "profile",
     "dataset_name",
+    "dataset_image",
     "request_rate",
     "total_requests",
     "dataset_input_tokens",
@@ -993,11 +996,10 @@ def _validate_dataset_seed(benchmark_in: BenchmarkCreate) -> None:
     stages, and a negative one is rejected outright. Both surface as a container
     that dies mid-run, which is why they are refused here instead.
 
-    Only meaningful for the synthetic Random dataset — that is the only one whose
-    prompts are generated from the seed.
+    Synthetic workloads generate prompts from the seed.
     """
     seed = benchmark_in.dataset_seed
-    if seed is None or benchmark_in.dataset_name != DATASET_RANDOM:
+    if seed is None or benchmark_in.dataset_name not in SYNTHETIC_DATASETS:
         return
     if not DATASET_SEED_MIN <= seed <= DATASET_SEED_MAX:
         raise BadRequestException(
@@ -1341,6 +1343,55 @@ async def _resolve_benchmark_gateway_url(
     return gateway_url
 
 
+def _validate_benchmark_dataset(benchmark: BenchmarkCreate, model: Model) -> None:
+    dataset = benchmark.dataset_name
+    if dataset is None:
+        raise BadRequestException(message="Field dataset_name must be specified")
+    if dataset not in (*SYNTHETIC_DATASETS, DATASET_SHAREGPT):
+        names = ", ".join(sorted((*SYNTHETIC_DATASETS, DATASET_SHAREGPT)))
+        raise BadRequestException(
+            message=f"Dataset '{dataset}' is not supported. Supported datasets: {names}."
+        )
+    if dataset in SYNTHETIC_DATASETS and (
+        benchmark.dataset_input_tokens is None
+        or benchmark.dataset_output_tokens is None
+    ):
+        raise BadRequestException(
+            message=(
+                "Fields dataset_input_tokens and dataset_output_tokens must be "
+                f"specified for '{dataset}' dataset"
+            )
+        )
+    if dataset != DATASET_IMAGE_TEXT:
+        if benchmark.dataset_image is not None:
+            raise BadRequestException(
+                message=f"Field dataset_image applies to '{DATASET_IMAGE_TEXT}' only"
+            )
+        return
+    if benchmark.dataset_image is None:
+        raise BadRequestException(
+            message=f"Field dataset_image must be specified for '{DATASET_IMAGE_TEXT}'"
+        )
+    if benchmark.turns is not None and benchmark.turns > 1:
+        raise BadRequestException(message="Synthetic image requests use a single turn")
+
+    # A weighted route can serve several models. Its image support is checked
+    # at the configured entry point by the runner's preflight.
+    if benchmark.target_mode == BenchmarkTargetModeEnum.INSTANCE:
+        # Older and custom deployments may omit modalities. Let the Runner's
+        # image preflight exercise the real endpoint before measured traffic.
+        declared = (getattr(model, "meta", None) or {}).get("input_modalities")
+        modalities = (
+            {item.lower() for item in declared if isinstance(item, str)}
+            if isinstance(declared, (list, tuple))
+            else set()
+        )
+        if modalities and "image" not in modalities:
+            raise BadRequestException(
+                message="The benchmark target does not declare image input support"
+            )
+
+
 async def validate_and_mutate_benchmark_in(  # noqa: C901
     session: SessionDep,
     benchmark_in: BenchmarkCreate,
@@ -1379,32 +1430,9 @@ async def validate_and_mutate_benchmark_in(  # noqa: C901
     # value is a request rather than the answer.
     mutated.model_instance_name = instance.name
 
-    if benchmark_in.dataset_name is None:
-        raise BadRequestException(message="Field dataset_name must be specified")
-
-    if benchmark_in.dataset_name not in [
-        DATASET_RANDOM,
-        DATASET_SHAREGPT,
-    ]:
-        raise BadRequestException(
-            message=f"Dataset '{benchmark_in.dataset_name}' is not supported. Supported datasets are '{DATASET_RANDOM}' and '{DATASET_SHAREGPT}'."
-        )
-
-    if benchmark_in.dataset_name == DATASET_RANDOM and (
-        benchmark_in.dataset_input_tokens is None
-        or benchmark_in.dataset_output_tokens is None
-    ):
-        raise BadRequestException(
-            message="Fields dataset_input_tokens and dataset_output_tokens must be specified for 'Random' dataset"
-        )
-
-    # dataset_seed is the seed the run actually uses, so make it concrete here
-    # (only the Random dataset generates from it): a client that states just the
-    # intent (dataset_seed_random, no value) gets one generated, while a pinned
-    # seed is always honored. Without this the run falls back to the benchmark
-    # runner's fixed default and replays the previous run's prompts — and the
-    # prefix cache they left behind.
-    if mutated.dataset_name == DATASET_RANDOM:
+    _validate_benchmark_dataset(benchmark_in, model)
+    mutated.dataset_image = benchmark_in.dataset_image
+    if mutated.dataset_name in SYNTHETIC_DATASETS:
         if mutated.dataset_seed is None:
             mutated.dataset_seed = generate_dataset_seed()
             mutated.dataset_seed_random = True
@@ -1960,11 +1988,46 @@ async def export_benchmarks(
     benchmarks: Sequence[Benchmark] = await Benchmark.all_by_fields(
         session, fields={}, extra_conditions=extra_conditions
     )
+    image_ids = [b.id for b in benchmarks if b.dataset_name == DATASET_IMAGE_TEXT]
+    image_stages: Dict[int, list[dict]] = defaultdict(list)
+    if image_ids:
+        stages = await BenchmarkResult.all_by_fields(
+            session,
+            fields={},
+            extra_conditions=[col(BenchmarkResult.benchmark_id).in_(image_ids)],
+        )
+        for stage in sorted(
+            stages, key=lambda row: (row.input_tokens or 0, row.sequence)
+        ):
+            exported = stage.model_dump(
+                mode="json",
+                exclude={
+                    "id",
+                    "benchmark_id",
+                    "created_at",
+                    "updated_at",
+                    "deleted_at",
+                    "raw_metrics",
+                },
+                exclude_none=True,
+            )
+            raw_metrics = stage.raw_metrics or {}
+            exported.update(
+                {
+                    key: raw_metrics[key]
+                    for key in ("image_workload", "request_modalities")
+                    if key in raw_metrics
+                }
+            )
+            image_stages[stage.benchmark_id].append(exported)
+
     exported_benchmarks = []
     for b in benchmarks:
         eb = b.model_dump(mode="json", exclude=set(exclude_fields))
         if isinstance(eb.get('snapshot'), dict):
             eb['snapshot'].pop('monitoring', None)
+        if b.dataset_name == DATASET_IMAGE_TEXT:
+            eb["stage_results"] = image_stages[b.id]
         exported_benchmarks.append(order_benchmark_export_fields(eb))
 
     export_data = {"benchmarks": exported_benchmarks}

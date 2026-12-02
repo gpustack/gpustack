@@ -13,9 +13,11 @@ from gpustack.logging import setup_logging
 from gpustack.ssl_context import insecure_tls_requested, resolve_ca_bundle
 from gpustack.schemas.benchmark import (
     BenchmarkTargetModeEnum,
-    DATASET_RANDOM,
+    DATASET_IMAGE_TEXT,
     DATASET_SHAREGPT,
     SLO_THRESHOLDS,
+    SYNTHETIC_DATASETS,
+    BenchmarkImageDataset,
     Benchmark,
     BenchmarkDeploymentMetadata,
     BenchmarkLoadModeEnum,
@@ -48,6 +50,12 @@ from gpustack.utils.runtime import transform_workload_plan
 
 logger = logging.getLogger(__name__)
 
+# These published tags predate synthetic image support. Unknown tags and custom
+# images still get a chance to declare support at run time.
+_LEGACY_BENCHMARK_RUNNER_TAGS = {
+    *(f"v0.0.{patch}" for patch in range(1, 14)),
+    "v0.0.4.post1",
+}
 # Where the CA bundle lands inside the benchmark container. It is injected as
 # file content by the runtime (see BenchmarkRunner._progress_ca_file), so this
 # path only has to make sense in the container -- nothing is written on the host.
@@ -362,6 +370,20 @@ class BenchmarkRunner:
         )
         if not image:
             raise ValueError("Failed to get image for benchmark runner workload")
+        tag_reference = image.partition("@")[0]
+        image_repo, _, tag = tag_reference.rpartition(":")
+        if (
+            self._benchmark.dataset_name == DATASET_IMAGE_TEXT
+            and (
+                image_repo == "gpustack/benchmark-runner"
+                or image_repo.endswith("/gpustack/benchmark-runner")
+            )
+            and tag in _LEGACY_BENCHMARK_RUNNER_TAGS
+        ):
+            raise ValueError(
+                "Synthetic image and text requires an updated Benchmark Runner image. "
+                "Configure a compatible image on the selected Worker."
+            )
 
         mounts = self._get_configured_mounts()
 
@@ -550,9 +572,8 @@ class BenchmarkRunner:
             "openai_http_error_detail",
         ]
 
-        # Multi-stage seed policy (auto-tune ramp / manual stages): increment the
-        # seed per stage unless the user pinned it fixed. Only affects the Random
-        # synthetic dataset (file datasets read in file order regardless of seed).
+        # Synthetic workloads derive per-stage seeds unless the user pins
+        # replay to one seed. File datasets retain their file order.
         command_args.append(
             "--seed-increment"
             if self._benchmark.dataset_seed_increment is not False
@@ -605,11 +626,14 @@ class BenchmarkRunner:
                 if value is not None:
                     command_args.extend([flag, str(value)])
         elif (
-            self._benchmark.dataset_name == DATASET_RANDOM
+            self._benchmark.dataset_name in SYNTHETIC_DATASETS
             and self._benchmark.dataset_input_tokens is not None
             and self._benchmark.dataset_output_tokens is not None
         ):
-            data = f"prompt_tokens={self._benchmark.dataset_input_tokens},output_tokens={self._benchmark.dataset_output_tokens}"
+            data_config = {
+                "prompt_tokens": self._benchmark.dataset_input_tokens,
+                "output_tokens": self._benchmark.dataset_output_tokens,
+            }
             # Data distribution — spread token lengths around the mean
             # (guidellm prompt_tokens_stdev/min/max + output_tokens_stdev/min/max).
             for attr, key in (
@@ -622,22 +646,22 @@ class BenchmarkRunner:
             ):
                 value = getattr(self._benchmark, attr, None)
                 if value is not None:
-                    data += f",{key}={value}"
+                    data_config[key] = value
             # Multi-turn synthetic conversations
             if self._benchmark.turns and self._benchmark.turns > 1:
-                data += f",turns={self._benchmark.turns}"
-            # Shared prefix: prefix_buckets is a nested list, so re-encode the whole
-            # data config as JSON (guidellm parses --data starting with "{" as JSON).
-            prefix_buckets = self._benchmark.prefix_buckets
-            if prefix_buckets:
-                data_dict: dict = {}
-                for pair in data.split(","):
-                    k, _, v = pair.partition("=")
-                    k = k.strip()
-                    v = v.strip()
-                    data_dict[k] = int(v) if v.lstrip("-").isdigit() else v
-                data_dict["prefix_buckets"] = prefix_buckets
-                data = json.dumps(data_dict)
+                data_config["turns"] = self._benchmark.turns
+            if self._benchmark.prefix_buckets:
+                data_config["prefix_buckets"] = self._benchmark.prefix_buckets
+            if self._benchmark.dataset_name == DATASET_IMAGE_TEXT:
+                settings = BenchmarkImageDataset.model_validate(
+                    self._benchmark.dataset_image
+                )
+                data_config.update(kind="synthetic_image_text", **settings.model_dump())
+            data = (
+                json.dumps(data_config)
+                if "kind" in data_config or "prefix_buckets" in data_config
+                else ",".join(f"{key}={value}" for key, value in data_config.items())
+            )
             command_args.extend(["--data", data])
 
             # Always send the seed explicitly. Left out, guidellm falls back to
