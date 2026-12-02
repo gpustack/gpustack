@@ -175,10 +175,19 @@ def test_vllm_launch_reads_frozen_entrypoint_even_when_backend_changes(
 
 
 @pytest.mark.parametrize(
-    "image_name",
-    [None, "example/runner:0.33.0", "example/runner@sha256:" + "b" * 64],
+    ("image_name", "pull_reference"),
+    [
+        (None, "example/runner@sha256:" + "a" * 64),
+        ("example/runner:0.33.0", "example/runner@sha256:" + "a" * 64),
+        (
+            "example/runner:0.33.0@sha256:" + "b" * 64,
+            "example/runner:0.33.0@sha256:" + "b" * 64,
+        ),
+    ],
 )
-def test_worker_uses_bound_parameters_image_recipe_and_environment(image_name):
+def test_worker_uses_bound_parameters_image_recipe_and_environment(
+    image_name, pull_reference
+):
     digest = "sha256:" + "a" * 64
     live = {
         "id": 1,
@@ -246,7 +255,7 @@ def test_worker_uses_bound_parameters_image_recipe_and_environment(image_name):
     projected = role_effective_model(frozen, "prefill")
 
     assert projected.local_path == "/old-model"
-    assert projected.image_name == (image_name or f"example/runner@{digest}")
+    assert projected.image_name == pull_reference
     assert projected.backend_version == "0.33.0"
     assert projected.backend_parameters == ["--tensor-parallel-size", "1"]
     assert projected.env == {"KEEP": "saved"}

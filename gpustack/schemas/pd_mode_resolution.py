@@ -169,7 +169,7 @@ class PDImageArtifact(BaseModel):
 
     @property
     def pull_reference(self) -> str:
-        """Reconstruct the pull reference for artifact-only execution records."""
+        """Use the platform manifest reference when available."""
         if not self.manifest_digest:
             return self.image_name
         name = self.image_name.partition('@')[0]
@@ -203,10 +203,11 @@ class PDResolvedRole(BaseModel):
 
     @property
     def pull_reference(self) -> Optional[str]:
-        """Return the saved role tag or explicit digest verbatim.
-
-        Fall back to the artifact's pull reference when present.
-        """
+        """Use an explicit digest or the manifest verified for the saved role."""
+        if self.image_name and '@' in self.image_name:
+            return self.image_name
+        if self.artifact and self.artifact.manifest_digest:
+            return self.artifact.pull_reference
         if self.image_name:
             return self.image_name
         return self.artifact.pull_reference if self.artifact else None

@@ -249,6 +249,7 @@ def test_motor_recipe_resolves_the_verified_cpu_image_and_management_ports(
         MOTOR_MANIFEST_IMAGE if selection == 'legacy' else MOTOR_IMAGE
     )
     assert router.artifact.manifest_digest == MOTOR_ARM64_MANIFEST
+    assert router.pull_reference == MOTOR_MANIFEST_IMAGE
     assert router.entrypoint == ["python3", "-m", "motor.coordinator.main"]
     assert router.bundle.version == MOTOR_PROGRAM_VERSION
     assert router.backend_version == (version or MOTOR_PROGRAM_VERSION)

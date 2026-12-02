@@ -252,7 +252,7 @@ def public_pd_plan(data: Optional[Dict[str, Any]]) -> Optional[PDPlanSummary]:
             name: PDPlanRoleSummary(
                 backend=role.backend,
                 backend_version=role.backend_version,
-                image_name=role.pull_reference,
+                image_name=role.image_name or role.pull_reference,
                 image_source=role.image_source,
                 manifest_digest=(
                     role.artifact.manifest_digest if role.artifact else None

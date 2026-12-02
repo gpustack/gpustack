@@ -57,7 +57,7 @@ def test_official_conductor_starts_an_isolated_cpu_service():
     workload = build_kv_conductor_workload(
         _instance(), RoleResources(cpu=2, memory=1 << 30), executable
     )
-    assert workload.containers[0].image == executable.image_name
+    assert workload.containers[0].image == MOTOR_MANIFEST_IMAGE
     assert workload.host_network and not workload.host_ipc
     launch = workload.containers[0].execution
     assert launch.command == ['python3', '-m', 'motor.kv_conductor']
