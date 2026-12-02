@@ -33,6 +33,7 @@ from gpustack.validation.pd.parameters import (
     compare_must_match,
     role_parameters,
 )
+from gpustack.schemas.inference_backend import is_built_in_backend_custom_version
 from gpustack.utils.hybrid_attention import is_hybrid_attention
 
 
@@ -101,9 +102,7 @@ def _nixl_mtp_enabled(
     effective = role.speculative_config or inherited
     if effective is None or not effective.enabled:
         return False
-    if effective.algorithm == SpeculativeAlgorithmEnum.MTP:
-        return True
-    return None
+    return effective.algorithm == SpeculativeAlgorithmEnum.MTP
 
 
 def _check_nixl_mtp_pairing(
@@ -133,6 +132,12 @@ def _check_nixl_mtp_pairing(
         if any(
             role_backend_field(role, name, field(name))
             for name in ("image_name", "run_command")
+        ):
+            return
+        if is_built_in_backend_custom_version(
+            role.backend or field("backend"),
+            role_backend_field(role, "backend_version", field("backend_version")),
+            role_backend_field(role, "image_name", field("image_name")),
         ):
             return
         if (
