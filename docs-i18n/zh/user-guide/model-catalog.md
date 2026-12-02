@@ -110,6 +110,8 @@ model_sets:
 
 部署配方是部署表单为一个模型提供的配置，与模型目录自带的规格并列：每个配方写明了它所针对的后端、版本、参数和硬件，来自 vLLM Recipes 和 SGLang Cookbook。配方随模型目录一起提供：内置目录和官方目录各自带有发布在旁边的配方文档（[`model-recipes.yaml`](https://github.com/gpustack/gpustack/blob/main/gpustack/assets/model-recipes.yaml)），官方配方独立于官方目录更新。
 
+图像、视频和文本转语音模型的配方来自同一站点上的 vLLM-Omni 配方。配方渲染的每个任务（例如文生视频）在其声明的每种硬件上各成一个配置，任务名称是配置标题的最后一段。同一条命令能服务的多个任务合为一个配置。没有声明硬件的配方，按不限硬件提供，集群中最大的 Worker 有上游写明的显存即可适配。这些配置需要带有 vLLM-Omni 的 vLLM 版本。需要专为该模型构建的镜像的配置不会导入；`--num-gpus` 写明的 GPU 数多于并行参数相乘结果的配置也不会导入，因为 GPUStack 按并行参数相乘的结果调度 GPU。
+
 你自己的模型目录可以在 `recipes` 下列出配方，每个配方都遵循该文档的结构：
 
 ```yaml
@@ -221,7 +223,7 @@ model_sets:
 | repo_id | string | 模型版本的仓库；只有本地副本的模型版本则为其目录。 |
 | local_path | string | 可选，用于自定义配方。模型在 Server 或 Worker 上的副本所在目录：从这里读取其 `config.json`，不访问模型仓库，供离线集群使用。 |
 | fingerprint | string | *Generated.* 由其 `config.json` 中的架构和尺寸字段计算的哈希，用于把本地副本、微调模型或其他发布者的量化版本识别为该模型。 |
-| quantization_key | string | *Generated.* 权重的存储方式，从其 `config.json` 读取。 |
+| quantization_key | string | *Generated.* 权重的存储方式，从其 `config.json` 读取；ModelSlim 为昇腾量化的模型版本在 `config.json` 中不写量化信息，从其 `quant_model_description.json` 读取，例如 `modelslim:w8a8_dynamic`。 |
 
 配方中的每个配置包含以下字段：
 

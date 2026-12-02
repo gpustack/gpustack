@@ -19,9 +19,13 @@ Filtering, recorded per entry in the report:
 - hardware GPUStack does not run on, or not mapped, is skipped;
 - configurations that need a nightly build or a non-release image are skipped:
   an image tag carries the version a GPUStack backend version stands in for, and
-  ``latest`` the newest release when the upstream was read;
+  ``latest`` the newest release when the upstream was read. A vLLM launch on a
+  non-release image, as a model's first-day image, is taken when its recipe
+  names the vLLM release it runs on (``min_vllm_version``), outside Ascend; it
+  asks for that release, and GPUStack offers it where it ships one;
 - a model not yet in the document is added only when its Hugging Face repository
-  was created within ``--window-days``, or when a ``--catalog`` names one of its
+  was created within ``--window-days`` (``--omni-window-days`` for an image,
+  video or speech model), or when a ``--catalog`` names one of its
   checkpoints: the catalog's models are deployed through their recipes, so
   they take upstream configurations whatever their age. A model already in the
   document keeps updating whatever its age, and one upstream no longer carries
@@ -60,6 +64,8 @@ if str(REPOSITORY_ROOT) not in sys.path:
     sys.path.insert(0, str(REPOSITORY_ROOT))
 
 from gpustack.utils.recipes import (  # noqa: E402
+    MODELSLIM_DESCRIPTION,
+    declares_quantization,
     external_repos,
     model_fingerprint,
     quantization_key,
@@ -89,6 +95,7 @@ MODELSCOPE_ENDPOINT = "https://modelscope.cn"
 SCHEMA_VERSION = 1
 
 SOURCE_VLLM = "vllm-recipes"
+SOURCE_VLLM_OMNI = "vllm-omni"
 SOURCE_SGLANG = "sgl-cookbook"
 
 VERIFIED = "upstream-verified"
@@ -160,7 +167,7 @@ PLATFORM_ENV = {
 # registry) runs code no GPUStack backend version carries.
 RELEASE_IMAGES = (
     re.compile(
-        r"^vllm/vllm-openai(?:-rocm)?:(?:latest|v(?P<version>\d+\.\d+\.\d+\S*))$"
+        r"^vllm/vllm-(?:openai|omni)(?:-rocm)?:(?:latest|v(?P<version>\d+\.\d+\.\d+\S*))$"
     ),
     re.compile(
         r"^quay\.io/ascend/vllm-ascend:v(?P<version>\d+\.\d+\.\d+(?:rc\d+)?)(?:-[A-Za-z0-9]+)?$"
@@ -191,6 +198,100 @@ TASK_CATEGORIES = {
     "multimodal": "llm",
     "embedding": "embedding",
 }
+
+# What a vLLM-Omni task generates, as the GPUStack category serving it. One
+# not listed, speech to speech (a2a), has none.
+OMNI_TASK_CATEGORIES = {
+    "t2i": "image",
+    "i2i": "image",
+    "t2v": "video",
+    "i2v": "video",
+    "ti2v": "video",
+    "t2a": "text_to_speech",
+}
+
+# A task's name where upstream gives none.
+OMNI_TASK_LABELS = {
+    "t2i": "Text to Image",
+    "i2i": "Image to Image",
+    "t2v": "Text to Video",
+    "i2v": "Image to Video",
+    "ti2v": "Text and Image to Video",
+    "t2a": "Text to Audio",
+}
+
+# A path upstream leaves to the operator, e.g. /path/to/MiniMax-H3.
+PLACEHOLDER_PATH = "/path/to/"
+
+# A deploy config named by its place in a vllm-omni checkout. vllm-omni finds
+# one named by its file name alone in the package's own deploy directory,
+# wherever it runs from.
+OMNI_DEPLOY_CONFIG = re.compile(r"^(--deploy-config=)vllm_omni/deploy/([^/]+)$")
+
+
+def is_omni(recipe: Dict[str, Any]) -> bool:
+    return "omni" in ((recipe.get("meta") or {}).get("tasks") or [])
+
+
+def omni_tasks(recipe: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """The tasks of an omni recipe GPUStack serves, each with the ``key``
+    upstream renders it by and its ``label``."""
+    tasks = []
+    for raw in (recipe.get("omni") or {}).get("tasks") or []:
+        task = {"id": raw} if isinstance(raw, str) else dict(raw)
+        if task.get("id") not in OMNI_TASK_CATEGORIES:
+            continue
+        task["key"] = task.get("key") or task["id"]
+        task["label"] = task.get("label") or OMNI_TASK_LABELS[task["id"]]
+        tasks.append(task)
+    return tasks
+
+
+def omni_images(
+    recipe: Dict[str, Any],
+    variant: Dict[str, Any],
+    task: Dict[str, Any],
+    hardware_id: Optional[str],
+    vendor: Optional[str],
+) -> List[str]:
+    """The images an omni configuration may run in: the most specific of the
+    task's, the variant's and the model's, on its hardware. An image named per
+    vendor or per CUDA build is the hardware's vendor's, or, on any hardware,
+    every one named; so is one named by anything else, e.g. a CUDA build."""
+    model = recipe.get("model") or {}
+    levels = (task, variant, model)
+    declared = [
+        ((level.get("hardware_overrides") or {}).get(hardware_id) or {}).get(
+            "docker_image"
+        )
+        for level in levels
+    ] + [level.get("docker_image") for level in levels]
+    image = next((i for i in declared if i), None)
+    if isinstance(image, dict):
+        if vendor and image.get(vendor):
+            return [str(image[vendor])]
+        return [str(i) for i in image.values() if i]
+    return [image] if image else []
+
+
+def omni_floors() -> Dict[str, str]:
+    """The lowest vLLM version GPUStack runs vLLM-Omni with, per vendor: that
+    of the runner images that ship it. A vendor with none serves no omni
+    model."""
+    from gpustack_runner import list_runners
+    from gpustack_runtime.detector import ManufacturerEnum, manufacturer_to_backend
+    from packaging.version import Version
+
+    versions: Dict[str, List[str]] = {}
+    for runner in list_runners(service="vllm"):
+        if any("omni" in name for name in (runner.dependencies or {})):
+            versions.setdefault(runner.backend, []).append(runner.service_version)
+    floors = {}
+    for vendor in ManufacturerEnum:
+        shipped = versions.get(manufacturer_to_backend(vendor)) or []
+        if shipped:
+            floors[vendor.value] = min(shipped, key=Version)
+    return floors
 
 
 # --- fetching ----------------------------------------------------------------
@@ -290,7 +391,13 @@ class HubInfo:
     parameters: Optional[int] = None
 
 
-def fetch_hub_info(fetcher: Fetcher, repo_id: str) -> HubInfo:
+def fetch_hub_info(
+    fetcher: Fetcher, repo_id: str, on_modelscope: bool = False
+) -> HubInfo:
+    """What the hub says of ``repo_id``. A checkpoint deployed from ModelScope
+    has its files read there where Hugging Face does not serve them, its id
+    being a ModelScope one; a config naming no quantization is read with the
+    ModelSlim description beside it, if any."""
     info = HubInfo()
     meta = fetcher.get_json(f"{HF_ENDPOINT}/api/models/{repo_id}")
     if isinstance(meta, dict) and meta.get("createdAt"):
@@ -303,10 +410,19 @@ def fetch_hub_info(fetcher: Fetcher, repo_id: str) -> HubInfo:
             if x
         ]
         info.parameters = (meta.get("safetensors") or {}).get("total")
-    config = fetcher.get_json(f"{HF_ENDPOINT}/{repo_id}/resolve/main/config.json")
+    files = f"{HF_ENDPOINT}/{repo_id}/resolve/main"
+    config = fetcher.get_json(f"{files}/config.json")
+    if not isinstance(config, dict) and on_modelscope:
+        files = f"{MODELSCOPE_ENDPOINT}/models/{repo_id}/resolve/master"
+        config = fetcher.get_json(f"{files}/config.json")
     if isinstance(config, dict):
         info.fingerprint = model_fingerprint(config)
-        info.quantization_key = quantization_key(config)
+        description = (
+            None
+            if declares_quantization(config)
+            else fetcher.get_json(f"{files}/{MODELSLIM_DESCRIPTION}")
+        )
+        info.quantization_key = quantization_key(config, description)
     return info
 
 
@@ -353,6 +469,42 @@ def strip_platform_env(env: Dict[str, Any]) -> Dict[str, str]:
     }
 
 
+# The env a recipe sets to make a backend download its checkpoint from
+# ModelScope; the repository it names is then a ModelScope id.
+MODELSCOPE_ENV = ("VLLM_USE_MODELSCOPE", "SGLANG_USE_MODELSCOPE")
+
+
+def deploys_from_modelscope(variant: Dict[str, Any]) -> bool:
+    """Whether upstream downloads ``variant``'s checkpoint from ModelScope."""
+    envs = [variant.get("env") or {}] + [
+        role.get("env") or {}
+        for role in (variant.get("disaggregation") or {}).get("roles") or []
+    ]
+    return any(
+        str(env.get(key, "")).strip().lower() in ("1", "true", "yes", "on")
+        for env in envs
+        for key in MODELSCOPE_ENV
+    )
+
+
+def mark_modelscope_checkpoints(draft: "RecipeDraft") -> Set[str]:
+    """Mark the variants upstream deploys from ModelScope as such, so they
+    link to and download from there; the repositories they name, lower-cased."""
+    repos = set()
+    for i, variant in enumerate(draft.variants):
+        if not deploys_from_modelscope(variant):
+            continue
+        marked: Dict[str, Any] = {}
+        for key, value in variant.items():
+            if key != "source":
+                marked[key] = value
+            if key == "repo_id":
+                marked["source"] = "model_scope"
+        draft.variants[i] = marked
+        repos.add(variant["repo_id"].lower())
+    return repos
+
+
 def release_image_version(image: Optional[str]) -> Tuple[bool, Optional[str]]:
     """Whether ``image`` is a release image, and the version its tag names
     (None for ``latest``)."""
@@ -363,6 +515,21 @@ def release_image_version(image: Optional[str]) -> Tuple[bool, Optional[str]]:
         if match:
             return True, match.groupdict().get("version")
     return False, None
+
+
+def engine_image(
+    image: Optional[str], min_version: Optional[str], vendor: Optional[str]
+) -> Tuple[bool, Optional[str]]:
+    """Whether a vLLM launch on ``image`` is imported, and the version its tag
+    names. A non-release image, as upstream may keep from a model's first days,
+    is taken when the recipe names the vLLM release it runs on: the variant
+    then asks for that release, and is offered where GPUStack ships a version
+    of it. Not on Ascend, whose versions are vllm-ascend's, a line the core
+    release does not name."""
+    release, version = release_image_version(image)
+    if release:
+        return True, version
+    return bool(min_version) and vendor != "ascend", None
 
 
 def references_external_repo(params: Iterable[str]) -> bool:
@@ -625,12 +792,15 @@ class VLLMImporter:
         hardware: Dict[str, Dict[str, Any]],
         report: Report,
         api: str = VLLM_API,
+        floors: Optional[Dict[str, str]] = None,
     ):
         self._fetcher = fetcher
         self._hardware = hardware
         self._report = report
         self._api = api.rstrip("/")
         self._pd_modes = load_pd_modes()
+        # The lowest vLLM version serving vLLM-Omni, per vendor.
+        self._omni_floors = omni_floors() if floors is None else floors
         self.refs: Dict[str, str] = {}
         # An alternative strategy's rendering carries no spec of its own.
         self._strategies: Dict[str, Any] = self._get("/strategies.json") or {}
@@ -666,11 +836,14 @@ class VLLMImporter:
         }
 
     def skip_reason(self, recipe: Dict[str, Any]) -> Optional[str]:
-        meta, model = recipe.get("meta") or {}, recipe.get("model") or {}
-        if "omni" in (meta.get("tasks") or []):
-            return "omni model"
+        model = recipe.get("model") or {}
         if model.get("nightly_required"):
             return "needs a nightly build"
+        if is_omni(recipe):
+            # Most declare no hardware, and are taken for any (see _build_omni).
+            if not omni_tasks(recipe):
+                return "no omni task GPUStack serves"
+            return None
         if not self._declared_hardware(recipe):
             return "no verified or supported hardware GPUStack runs on"
         return None
@@ -682,24 +855,28 @@ class VLLMImporter:
         if source.get("sha"):
             self.refs[str(source.get("source") or "vllm")] = source["sha"]
 
+        omni = is_omni(recipe)
+        tasks = (
+            [t["id"] for t in omni_tasks(recipe)] if omni else meta.get("tasks") or []
+        )
+        categories = OMNI_TASK_CATEGORIES if omni else TASK_CATEGORIES
         draft = RecipeDraft(
             name=hf_id,
             title=meta.get("title") or hf_id,
             provider=meta.get("provider") or "",
             description=meta.get("description") or "",
-            categories=sorted(
+            categories=sorted({categories[t] for t in tasks if t in categories}),
+            upstream=[
                 {
-                    TASK_CATEGORIES[t]
-                    for t in meta.get("tasks") or []
-                    if t in TASK_CATEGORIES
+                    "source": SOURCE_VLLM_OMNI if omni else SOURCE_VLLM,
+                    "url": f"{self._api}/{hf_id}",
                 }
-            ),
-            upstream=[{"source": SOURCE_VLLM, "url": f"{self._api}/{hf_id}"}],
+            ],
             card={
                 "parameter_count": model.get("parameter_count"),
                 "active_parameters": model.get("active_parameters"),
                 "context_length": model.get("context_length"),
-                "tasks": list(meta.get("tasks") or []),
+                "tasks": list(dict.fromkeys(tasks)),
             },
         )
         draft.add_repo(hf_id)
@@ -714,7 +891,11 @@ class VLLMImporter:
             draft.features.append(frontend)
 
         declared = self._declared_hardware(recipe)
+        if omni:
+            self._build_omni(draft, recipe, declared, model, source)
         for variant_key, variant in (recipe.get("variants") or {}).items():
+            if omni:
+                break
             self._build_variant(
                 draft, recipe, variant_key, variant, declared, model, source
             )
@@ -880,7 +1061,9 @@ class VLLMImporter:
                 f"no GPUStack PD mode for {connector} with the {router} router on {vendor}",
             )
             return None
-        release, image_version = release_image_version(rendering.get("docker_image"))
+        release, image_version = engine_image(
+            rendering.get("docker_image"), model.get("min_vllm_version"), vendor
+        )
         if not release:
             self._report.skip(key, f"non-release image {rendering.get('docker_image')}")
             return None
@@ -976,7 +1159,11 @@ class VLLMImporter:
             self._report.skip(key, "multi-node strategy on one node")
             return None
 
-        release, image_version = release_image_version(rendering.get("docker_image"))
+        release, image_version = engine_image(
+            rendering.get("docker_image"),
+            model.get("min_vllm_version"),
+            (self._hardware.get(hardware_id) or {}).get("vendor"),
+        )
         if not release:
             self._report.skip(key, f"non-release image {rendering.get('docker_image')}")
             return None
@@ -1043,6 +1230,209 @@ class VLLMImporter:
                 "variant": variant_key,
             },
         }
+
+    # --- vLLM-Omni ----------------------------------------------------------------
+
+    def _render_omni(
+        self,
+        hf_id: str,
+        hardware_id: Optional[str],
+        variant_key: str,
+        task_key: str,
+    ) -> Optional[Dict[str, Any]]:
+        """The site's rendering of one configuration, or None where it renders
+        another: a hardware, variant or task it does not offer together falls
+        back to its default."""
+        query = {"variant": variant_key, "task": task_key}
+        if hardware_id:
+            query["hardware"] = hardware_id
+        rendered = self._get(f"/{hf_id}.json?{urllib.parse.urlencode(query)}")
+        if not isinstance(rendered, dict) or not rendered.get("command"):
+            return None
+        selection = rendered.get("selection") or {}
+        if any(selection.get(name) != value for name, value in query.items()):
+            return None
+        return rendered
+
+    def _build_omni(self, draft, recipe, declared, model, source) -> None:
+        """An image, video or speech model's configurations: one per task the
+        site renders for each variant, on each hardware the recipe declares;
+        on any hardware, at the default rendering, where it declares none.
+        Tasks one command serves alike are one configuration, and so are
+        hardware profiles of one card that launch it alike (upstream's 8x
+        profile of a card running the one-card command)."""
+        hf_id = recipe["hf_id"]
+        tasks = omni_tasks(recipe)
+        targets = list(declared.items()) or [(None, PROVIDED)]
+        jobs = [
+            (variant_key, variant, hardware_id, verification, task)
+            for variant_key, variant in (recipe.get("variants") or {}).items()
+            for hardware_id, verification in targets
+            for task in tasks
+        ]
+        with ThreadPoolExecutor(8) as pool:
+            renderings = list(
+                pool.map(
+                    lambda job: self._render_omni(hf_id, job[2], job[0], job[4]["key"]),
+                    jobs,
+                )
+            )
+
+        built: Dict[Tuple[str, Any], List[Dict[str, Any]]] = {}
+        for (variant_key, variant, hardware_id, verification, task), rendered in zip(
+            jobs, renderings
+        ):
+            key = f"{hf_id}:{variant_key}:{hardware_id or 'any'}:{task['key']}"
+            if rendered is None:
+                self._report.skip(key, "not rendered for this hardware")
+                continue
+            entry = self._omni_variant(
+                key, recipe, rendered, variant_key, variant, hardware_id, task, source
+            )
+            if entry is None:
+                continue
+            entry["verification"] = verification
+            alike = built.setdefault((variant_key, _card(entry["hardware"])), [])
+            same = next((e for e in alike if _same_launch(e, entry)), None)
+            if same:
+                if task["key"] not in {t["key"] for t in same["tasks"]}:
+                    same["tasks"].append(task)
+                continue
+            entry["tasks"] = [task]
+            alike.append(entry)
+
+        for entries in built.values():
+            for entry in entries:
+                served = entry.pop("tasks")
+                # A configuration serving every task needs none named.
+                if len(served) < len(tasks):
+                    entry["strategy_short"] = " / ".join(t["label"] for t in served)
+                    entry["strategy_label"] = entry["strategy_short"]
+                else:
+                    entry["strategy"] = entry["strategy_label"] = None
+                entry["vram_gb"] = (
+                    max(
+                        (t.get("vram_minimum_gb") or 0 for t in served),
+                        default=0,
+                    )
+                    or entry["vram_gb"]
+                )
+                draft.variants.append(entry)
+                draft.add_repo(entry["repo_id"])
+
+    def _omni_variant(  # noqa: C901
+        self, key, recipe, rendered, variant_key, variant, hardware_id, task, source
+    ) -> Optional[Dict[str, Any]]:
+        hf_id = recipe["hf_id"]
+        model = recipe.get("model") or {}
+        argv = shlex.split(str(rendered["command"]).replace("\\\n", " "))
+        if argv[:2] != ["vllm", "serve"] or len(argv) < 3:
+            self._report.skip(key, "not a vllm serve command")
+            return None
+        # `vllm serve <model>`: the model is the deployment's own source; a
+        # path left to the operator stands for the recipe's checkpoint.
+        repo_id = argv[2] if PLACEHOLDER_PATH not in argv[2] else hf_id
+        params = [
+            OMNI_DEPLOY_CONFIG.sub(r"\1\2", param)
+            for param in strip_platform_params("vLLM", normalize_params(argv[3:]))
+        ]
+        if any("$" in p or PLACEHOLDER_PATH in p for p in params):
+            self._report.skip(key, "parameter left to the operator")
+            return None
+        env = strip_platform_env(rendered.get("env") or {})
+
+        # vLLM-Omni takes the cards `--num-gpus` names; GPUStack schedules the
+        # ones the parallelism flags multiply to, as for any vLLM model.
+        gpus = required_gpus("vLLM", params)
+        named = next(
+            (
+                int(value)
+                for name, _, value in (p.partition("=") for p in params)
+                if name == "--num-gpus" and value.isdigit()
+            ),
+            gpus,
+        )
+        if named != gpus:
+            self._report.skip(
+                key, f"{named} GPUs that its parallelism flags do not multiply to"
+            )
+            return None
+        hardware = None
+        vendor = (self._hardware.get(hardware_id) or {}).get("vendor")
+        image_version = None
+        for image in omni_images(recipe, variant, task, hardware_id, vendor):
+            release, version = release_image_version(image)
+            if not release:
+                self._report.skip(key, f"non-release image {image}")
+                return None
+            image_version = max_version(image_version, version)
+        if hardware_id:
+            hardware = hardware_entry(self._hardware, hardware_id, gpus)
+            if hardware is None:
+                return None
+            if vendor not in self._omni_floors:
+                self._report.skip(
+                    key, f"no GPUStack vLLM image with vLLM-Omni on {vendor}"
+                )
+                return None
+            floor = self._omni_floors[vendor]
+        else:
+            # Any hardware: as recent as the vendor that ships it latest needs.
+            floor = max_version(*self._omni_floors.values())
+        # An Ascend image carries vllm-ascend's version, which is what GPUStack's
+        # vLLM versions on Ascend are numbered by.
+        if vendor == "ascend":
+            version = max_version(image_version, floor)
+        else:
+            version = max_version(model.get("min_vllm_version"), image_version, floor)
+
+        return {
+            "name": f"vllm:{variant_key}:{hardware_id or 'any'}:{task['key']}",
+            "backend": "vLLM",
+            "backend_version": f">={version}" if version else None,
+            "repo_id": repo_id,
+            "quantization": variant.get("precision"),
+            "label": variant.get("label") or variant_key,
+            "description": task.get("description") or variant.get("description") or "",
+            "vram_gb": variant.get("vram_minimum_gb"),
+            "mode": None,
+            "strategy": task["key"],
+            "strategy_label": task["label"],
+            "hardware": hardware,
+            "backend_parameters": params,
+            "env": env,
+            "features": [],
+            "default_features": [],
+            "default_modes": {},
+            "requires_hf_access": references_external_repo(params),
+            "origin": {
+                "source": SOURCE_VLLM_OMNI,
+                "url": f"{self._api}/{hf_id}",
+                "ref": source.get("sha"),
+                "hardware": hardware_id,
+                "strategy": task["key"],
+                "variant": variant_key,
+            },
+        }
+
+
+def _card(hardware: Optional[Dict[str, Any]]) -> Optional[Tuple[Any, ...]]:
+    """What a hardware entry matches: its card and how many it takes."""
+    if not hardware:
+        return None
+    return (
+        hardware["vendor"],
+        hardware.get("vendor_variant"),
+        tuple(hardware.get("gpu_names") or []),
+        hardware["gpu_count"],
+    )
+
+
+def _same_launch(a: Dict[str, Any], b: Dict[str, Any]) -> bool:
+    return all(
+        a[field] == b[field]
+        for field in ("repo_id", "backend_parameters", "env", "backend_version")
+    )
 
 
 # --- SGLang cookbook ----------------------------------------------------------------------
@@ -1700,6 +2090,13 @@ def card_fields(
     # Tool calling and reasoning are left out: nearly every model has them.
     if "multimodal" in (draft.card.get("tasks") or []):
         capabilities.append("vision")
+    # What an image or video model generates from, as the catalog names it,
+    # e.g. TI2V.
+    capabilities += [
+        task.upper()
+        for task in draft.card.get("tasks") or []
+        if OMNI_TASK_CATEGORIES.get(task) in ("image", "video")
+    ]
     return {
         "icon": icon,
         "home": f"{HF_ENDPOINT}/{draft.name}",
@@ -1729,7 +2126,7 @@ def finish(
     created = hub.get(draft.name.lower(), HubInfo()).created_at
     variants = sorted(
         draft.variants,
-        key=lambda v: (v["backend"], v["hardware"]["id"], v["name"]),
+        key=lambda v: (v["backend"], (v["hardware"] or {}).get("id", ""), v["name"]),
     )
     return {
         "name": draft.name,
@@ -1756,7 +2153,11 @@ def finish(
     }
 
 
-SOURCE_BACKENDS = {SOURCE_VLLM: "vLLM", SOURCE_SGLANG: "SGLang"}
+SOURCE_BACKENDS = {
+    SOURCE_VLLM: "vLLM",
+    SOURCE_VLLM_OMNI: "vLLM",
+    SOURCE_SGLANG: "SGLang",
+}
 
 
 def keep_unsynced_sources(draft: RecipeDraft, previous: Dict[str, Any]) -> None:
@@ -1845,6 +2246,7 @@ def import_recipes(  # noqa: C901
     icons: Optional[ProviderIcons] = None,
     sglang_release: Optional[str] = None,
     modelscope: Optional[ModelScopeIds] = None,
+    omni_window_days: Optional[int] = None,
 ) -> Tuple[Dict[str, Any], Report]:
     report = Report()
     catalog_repos = catalog_repos or set()
@@ -1901,20 +2303,25 @@ def import_recipes(  # noqa: C901
             )
         )
 
-    window_start = today - datetime.timedelta(days=window_days)
     built: Dict[str, RecipeDraft] = {}
     for key in candidates:
         draft = drafts[key]
+        # An image, video or speech model may be given a window of its own.
+        days = window_days
+        if omni_window_days is not None and any(
+            u["source"] == SOURCE_VLLM_OMNI for u in draft.upstream
+        ):
+            days = omni_window_days
         # Why a new model would be left out, unless the catalog names it.
         outside: Optional[Tuple[str, str]] = None
         if key not in existing:
             created = primary[key].created_at
             if created is None:
                 outside = (key, "creation date unknown (gated or unreachable)")
-            elif created < window_start:
+            elif created < today - datetime.timedelta(days=days):
                 outside = (
                     f"{key} ({created})",
-                    f"created before the {window_days}-day window",
+                    f"created before the {days}-day window",
                 )
         if outside and not catalog_repos & {r.lower() for r in [key, *draft.repo_ids]}:
             report.skip(*outside)
@@ -1926,11 +2333,21 @@ def import_recipes(  # noqa: C901
             continue
         built[key] = draft
 
+    on_modelscope: Set[str] = set()
+    for draft in built.values():
+        on_modelscope |= mark_modelscope_checkpoints(draft)
     repos = sorted(
         {r.lower() for d in built.values() for r in d.repo_ids} - set(primary)
     )
     with ThreadPoolExecutor(8) as pool:
-        hub = dict(zip(repos, pool.map(lambda r: fetch_hub_info(fetcher, r), repos)))
+        hub = dict(
+            zip(
+                repos,
+                pool.map(
+                    lambda r: fetch_hub_info(fetcher, r, r in on_modelscope), repos
+                ),
+            )
+        )
     hub.update(primary)
 
     recipes: Dict[str, Dict[str, Any]] = {}
@@ -2012,6 +2429,12 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--vllm-api", default=VLLM_API)
     parser.add_argument("--window-days", type=int, default=90)
     parser.add_argument(
+        "--omni-window-days",
+        type=int,
+        help="the window for new image, video and speech models (vLLM-Omni "
+        "recipes); defaults to --window-days",
+    )
+    parser.add_argument(
         "--catalog",
         type=Path,
         action="append",
@@ -2054,6 +2477,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         ),
         args.sglang_release,
         modelscope,
+        args.omni_window_days,
     )
     write_document(document, args.output)
     print_report(report)
