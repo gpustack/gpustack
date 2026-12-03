@@ -1431,7 +1431,10 @@ class ModelInstanceService:
         if model_instance_legacy_stop(instance) is not None:
             return {}
         source = {"state": ModelInstanceStateEnum.ERROR, "state_message": message}
-        if not getattr(worker.status, "supports_router_cpu_recovery", False):
+        supports_recovery = worker.status is not None and getattr(
+            worker.status, "supports_router_cpu_recovery", False
+        )
+        if not supports_recovery:
             return source
         model = await Model.one_by_id(self.session, instance.model_id, refresh=True)
         if (

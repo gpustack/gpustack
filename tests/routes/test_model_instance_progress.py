@@ -3058,7 +3058,8 @@ def router_report_api(report_api, monkeypatch):
 @pytest.mark.parametrize('subordinate_workers', [None, []], ids=['null', 'empty-list'])
 @pytest.mark.parametrize('state', ['starting', 'running', 'unreachable'])
 @pytest.mark.parametrize(
-    'restart_on_error, supports_recovery', [(True, True), (True, False), (False, True)]
+    'restart_on_error, supports_recovery',
+    [(True, True), (True, False), (True, None), (False, True)],
 )
 async def test_router_cpu_rejection_waits_for_stop_before_requeuing(
     router_report_api, restart_on_error, supports_recovery, subordinate_workers, state
@@ -3076,9 +3077,13 @@ async def test_router_cpu_rejection_waits_for_stop_before_requeuing(
             worker_ids=[2], message='Earlier rejection'
         )
     api.session.get.return_value.status = (
-        WorkerStatus(supports_router_cpu_recovery=True)
-        if supports_recovery
-        else WorkerStatus()
+        None
+        if supports_recovery is None
+        else (
+            WorkerStatus(supports_router_cpu_recovery=True)
+            if supports_recovery
+            else WorkerStatus()
+        )
     )
 
     payload = row.model_dump(mode='json')
