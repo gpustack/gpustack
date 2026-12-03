@@ -3097,6 +3097,14 @@ def _vgpu_model():
 
 def test_sync_vgpu_allocation_patches_main_addresses_and_rekeys_claim():
     manager, clientset = _build_vgpu_manager(worker_id=1, device_index=1)
+    model = _vgpu_model()
+    claim = ComputedResourceClaim(
+        cpu=1.5,
+        ram=2 * 1024**3,
+        vram={0: 42949672960},
+        non_model_workload=False,
+        gpu_type_selector=model.gpu_type_selector,
+    )
 
     model_instance = new_model_instance(
         1,
@@ -3104,7 +3112,7 @@ def test_sync_vgpu_allocation_patches_main_addresses_and_rekeys_claim():
         1,
         worker_id=1,
         state=ModelInstanceStateEnum.RUNNING,
-        computed_resource_claim=ComputedResourceClaim(vram={0: 42949672960}),
+        computed_resource_claim=claim,
     )
     clientset.model_instances.list.return_value = SimpleNamespace(
         items=[model_instance]
@@ -3118,7 +3126,7 @@ def test_sync_vgpu_allocation_patches_main_addresses_and_rekeys_claim():
     with (
         patch("gpustack.worker.serve_manager.get_workload", return_value=workload),
         patch.object(manager, "_is_provisioning", return_value=False),
-        patch.object(manager, "_get_model", return_value=_vgpu_model()),
+        patch.object(manager, "_get_model", return_value=model),
         patch.object(manager, "_update_model_instance") as update_model_instance,
     ):
         manager.sync_model_instances_state()
@@ -3130,18 +3138,66 @@ def test_sync_vgpu_allocation_patches_main_addresses_and_rekeys_claim():
     assert kwargs["gpu_indexes"] == [1]
     # Placeholder key 0 re-keyed to the allocated card index 1.
     assert kwargs["computed_resource_claim"].vram == {1: 42949672960}
+    assert kwargs["computed_resource_claim"].model_dump(
+        exclude={"vram"}
+    ) == claim.model_dump(exclude={"vram"})
+
+
+@pytest.mark.parametrize("non_model", [False, True], ids=["vgpu", "non-model"])
+def test_state_sync_uses_scheduled_gpu_type_selection(non_model):
+    manager, clientset = _build_vgpu_manager()
+    model = _vgpu_model()
+    model.backend = BackendEnum.CUSTOM
+    selector = model.gpu_type_selector
+    model.env = {"GPUSTACK_NON_MODEL_WORKLOAD": str(not non_model).lower()}
+    model.gpu_type_selector = selector if non_model else None
+    instance = new_model_instance(
+        1,
+        "custom-instance",
+        1,
+        worker_id=1,
+        state=ModelInstanceStateEnum.RUNNING,
+        computed_resource_claim=ComputedResourceClaim(
+            vram={} if non_model else {0: 42949672960},
+            non_model_workload=non_model,
+            ram=2 * 1024**3,
+            gpu_type_selector=None if non_model else selector,
+        ),
+    )
+    clientset.model_instances.list.return_value = SimpleNamespace(items=[instance])
+    workload = SimpleNamespace(state=WorkloadStatusStateEnum.RUNNING)
+
+    with (
+        patch("gpustack.worker.serve_manager.get_workload", return_value=workload),
+        patch.object(manager, "_is_provisioning", return_value=False),
+        patch.object(manager, "_get_model", return_value=model),
+        patch.object(manager, "_sync_vgpu_allocation") as sync_allocation,
+    ):
+        manager.sync_model_instances_state()
+
+    if non_model:
+        sync_allocation.assert_not_called()
+    else:
+        sync_allocation.assert_called_once_with(instance, workload, True)
 
 
 @pytest.mark.parametrize('coordinated', [False, True])
 def test_sync_vgpu_allocation_patches_subordinate_worker(coordinated):
     manager, clientset = _build_vgpu_manager(worker_id=2, device_index=3)
 
+    claim = ComputedResourceClaim(
+        ram=2 * 1024**3,
+        cpu=1.5,
+        vram={0: 42949672960},
+        non_model_workload=False,
+        gpu_type_selector=_vgpu_model().gpu_type_selector,
+    )
     sw = ModelInstanceSubordinateWorker(
         worker_id=2,
         worker_name="worker-2",
         worker_ip="10.0.0.2",
         state=ModelInstanceStateEnum.RUNNING,
-        computed_resource_claim=ComputedResourceClaim(vram={0: 42949672960}),
+        computed_resource_claim=claim,
     )
     model_instance = new_model_instance(
         1,
@@ -3183,6 +3239,9 @@ def test_sync_vgpu_allocation_patches_subordinate_worker(coordinated):
         assert report.gpu_addresses == ['GPU-uuid-1']
         assert report.gpu_indexes == [3]
         assert report.computed_resource_claim.vram == {3: 42949672960}
+        assert report.computed_resource_claim.model_dump(
+            exclude={"vram"}
+        ) == claim.model_dump(exclude={"vram"})
         return
     update_model_instance.assert_called_once()
     args, _ = update_model_instance.call_args
@@ -3193,6 +3252,9 @@ def test_sync_vgpu_allocation_patches_subordinate_worker(coordinated):
     assert patched_sw.gpu_addresses == ["GPU-uuid-1"]
     assert patched_sw.gpu_indexes == [3]
     assert patched_sw.computed_resource_claim.vram == {3: 42949672960}
+    assert patched_sw.computed_resource_claim.model_dump(
+        exclude={"vram"}
+    ) == claim.model_dump(exclude={"vram"})
 
 
 def test_sync_vgpu_allocation_noop_without_annotation():

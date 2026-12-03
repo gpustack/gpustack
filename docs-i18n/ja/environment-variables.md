@@ -256,7 +256,9 @@ TLS バージョンの設定は `GPUSTACK_GATEWAY_MIRROR_INGRESS_NAME` で
 |-----------------------------------------------------------|-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|---------|----------------|
 | `GPUSTACK_MODEL_SERVING_COMMAND_SCRIPT_DISABLED`          | サービングコマンドスクリプトの自動実行を無効化。`1` または `true` にすると、パッケージのインストールなどの準備を行うスクリプトを実行しません。 | `0`     | モデル |
 | `PYPI_PACKAGES_INSTALL`                                   | モデルの提供環境に追加でインストールする PyPI パッケージ。複数は空白区切りで指定します。利用可能なら `uv pip install`、なければ `pip install` を使用します。 | （空） | モデル |
-| `GPUSTACK_MODEL_RAM_CLAIM`                                | ユーザーが申告するモデルの RAM 要件（バイト）。スケジューラーの容量計画に使用します。 | （空） | モデル |
+| `GPUSTACK_NON_MODEL_WORKLOAD`                           | モデルの重みをロードしない独立サービスに対して、アクセラレーターを割り当てないスケジューリングを有効にします（`true`、`1`、`yes`、`on`、大文字・小文字を区別しない）。[モデルをロードしないワークロード](#non-model-workloads)を参照してください。 | `false` | モデル |
+| `GPUSTACK_MODEL_CPU_CLAIM`                              | モデルをロードしないワークロードの任意の CPU コア数。有限の正数である必要があります。コンテナのリソースに使用し、GPUStack のスケジューリング容量には使用しません。 | （空） | モデル |
+| `GPUSTACK_MODEL_RAM_CLAIM`                              | スケジューラーの容量計画に使用する、ユーザーが申告した RAM 要件（バイト）。`GPUSTACK_NON_MODEL_WORKLOAD=true` の場合、既定の 2 GiB の予約量とコンテナのメモリ上限を上書きします。64 MiB（67108864 バイト）以上の整数である必要があります。 | （空） | モデル |
 | `GPUSTACK_MODEL_VRAM_CLAIM`                               | ユーザーが申告するモデルの VRAM 要件（バイト）。スケジューラーの容量計画に使用します。 | （空） | モデル |
 | `GPUSTACK_APPLY_QWEN3_RERANKER_TEMPLATES`                 | リクエスト本文に Qwen3 リランカーのテンプレートを適用します。https://huggingface.co/Qwen/Qwen3-Reranker-0.6B の手順を参照。 | （空） | モデル |
 | `GPUSTACK_SKIP_MODEL_EVALUATION`                          | デプロイのトップレベルの `env` に `1` などの空でない値を設定すると、モデルのメタデータ評価でエラーが発生してもプレビューを続行します。カタログのモデル仕様でこの値を既定値として指定できます。プレビューでは引き続き入力を検証し、可能な場合はリソースを見積もります。PD では P/D ペアのチェックとアクセラレータ種別の事前確認も省略します。実際のスケジューリングと起動時のチェックは引き続き行います。 | （空） | モデル |
@@ -290,6 +292,57 @@ GPUSTACK_MODEL_SERVING_COMMAND_SCRIPT_DISABLED=1
 - `PYPI_PACKAGES_INSTALL` に指定した追加の PyPI パッケージのインストール。
 - パッケージインストールでの `uv pip` と `pip` の両方のサポート。
 - `PIP_INDEX_URL` と `PIP_EXTRA_INDEX_URL` によるカスタム PyPI インデックスの処理。
+
+#### モデルをロードしないワークロード { #non-model-workloads }
+
+Dynamo frontend など、モデルの重みをロードしない独立サービスでは、デプロイの
+環境変数に `GPUSTACK_NON_MODEL_WORKLOAD=true` を設定します。
+
+```yaml
+env:
+  GPUSTACK_NON_MODEL_WORKLOAD: "true"
+  GPUSTACK_MODEL_RAM_CLAIM: "4294967296"  # Optional: 4 GiB
+  GPUSTACK_MODEL_CPU_CLAIM: "1.5"  # Optional: 1.5 CPU cores
+```
+
+このモードでは、モデルアーキテクチャと重みに基づくリソース評価をスキップします。
+GPUStack は GPU を割り当てず、VRAM を予約しません。ソースファイルの確認、
+ダウンロード、マウントは引き続き行われるため、tokenizer ファイルを利用できます。
+このフラグはバックエンドバージョンのフレームワークとは独立しており、
+通常の CPU モデル推論の動作は変わりません。
+
+スケジューラーは、Custom 以外のバックエンドも含むすべての独立したデプロイについて、GPU タイプの選択を含むリソース要件を記録します。
+各インスタンスは以後の起動で、記録された割り当てを使用します。
+このフラグ、CPU/RAM の宣言、GPU タイプの選択を変更しても、既存の割り当ては変わりません。
+Custom 以外のバックエンドを Custom に変更し、同じインスタンスをその場で再起動した場合も同様です。
+新しいリソース設定は、インスタンスの再スケジューリング時または新規作成時に適用されます。
+非モデルワークロードのコンテナのメモリ上限には、記録された RAM 割り当てを使用します。
+これはリソース設定の整合性のみを保証し、イメージ、コマンド、その他のバックエンド設定を固定するものではありません。
+記録のない既存インスタンスは互換動作を維持します。GPUStack は現在のデプロイ設定から記録を補完しません。
+同じリソース保証を得るには再スケジューリングが必要です。
+
+非モデルワークロードでは、スケジューラーは既定で 2 GiB の RAM を予約し、コンテナのメモリ上限も 2 GiB です。
+`GPUSTACK_MODEL_RAM_CLAIM` を明示すると、この両方の値が上書きされます。
+CPU リソースは `GPUSTACK_MODEL_CPU_CLAIM` を設定した場合にのみ宣言されます。不正なリソース宣言は
+デプロイの作成時または更新時に拒否されます。
+
+CPU が明示された場合、Docker は CPU shares（相対的な重み）を使用し、Kubernetes は CPU の
+requests と limits を同じ値に設定して上限を適用します。どちらのランタイムもメモリ上限を
+適用します。Docker はさらにメモリ上限とメモリ＋swap 上限を同じ値に設定し、追加の swap 使用を
+無効にします。Kubernetes のメモリ requests と limits は同じ値で、既定では 2 GiB です。
+CPU を宣言しない場合、Pod の QoS クラスは Burstable です。CPU を宣言した場合、Pod の
+QoS クラスは他のコンテナのリソース設定にも依存します。
+[Kubernetes Pod QoS](https://kubernetes.io/docs/concepts/workloads/pods/pod-qos/) を参照してください。
+
+非モデルモードは、カスタムバックエンドバージョン、またはイメージとコマンドを明示した **Custom**
+バックエンドを使用する独立したデプロイのみが対象です。手動の `gpu_selector.gpu_ids`、
+明示的な `gpu_selector.gpus_per_replica`、`gpu_type_selector`、
+`GPUSTACK_MODEL_VRAM_CLAIM`、`distributed_inference_across_workers=true`、
+ネイティブのマルチロール/PD デプロイは拒否されます。これらを
+使用する場合はフラグを無効にしてください。コンテナの権限と環境変数は Custom
+バックエンドの通常の動作に従います。イメージとアプリケーションを CPU 実行用に
+設定してください。コンテナは引き続き GPU デバイスにアクセスできる場合があり、
+Docker のミラーデプロイでは worker のデバイス要求を継承する場合もあります。
 
 ## GPUStack Runtime の環境変数 { #gpustack-runtime-environment-variables }
 

@@ -130,6 +130,20 @@ async def test_resolve_returns_none_without_extended_kv_cache():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("backend", ["Custom", "custom-frontend"])
+async def test_non_model_workload_does_not_resolve_shared_cache(backend):
+    model = shared_cache_model()
+    model.backend = backend
+    model.env = {"GPUSTACK_NON_MODEL_WORKLOAD": "true"}
+    with patch(
+        "gpustack.server.cache_services.CacheService.one_by_id", AsyncMock()
+    ) as lookup:
+        assert await resolve_instance_cache_config(MagicMock(), model) is None
+
+    lookup.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_resolve_returns_none_for_local_mode():
     model = new_model(
         1,

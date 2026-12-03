@@ -86,6 +86,8 @@ from gpustack.schemas.model_files import ModelFileStateEnum
 from gpustack.schemas.model_sets import ModelSpec
 from gpustack.schemas.principals import _platform_principal_id
 from gpustack.utils.unit import byte_to_gib
+from gpustack.utils.model_resources import non_model_workload_enabled
+from gpustack.validation.non_model_workload import validate_non_model_workload
 from gpustack.utils.model_instance_workers import (
     get_model_instance_workloads,
     model_instance_legacy_stop,
@@ -266,6 +268,13 @@ class Scheduler:
                     instance.state = ModelInstanceStateEnum.ANALYZING
                     instance.state_message = "Evaluating resource requirements"
                     await ModelInstanceService(session).update(instance)
+
+                validate_non_model_workload(model)
+                if non_model_workload_enabled(model):
+                    # Services still need their source files, but have no model
+                    # architecture or weights to evaluate before placement.
+                    await self._queue.put(instance)
+                    return
 
                 # Get available workers for potential remote parsing
                 workers = await Worker.all(session)
@@ -1143,6 +1152,38 @@ def _instance_scheduling_model(
     )
 
 
+def _accelerator_free_placement(
+    model: Union[Model, ModelSpec], role: Optional[str]
+) -> Tuple[bool, Optional[int]]:
+    """Resolve service resources before role projection erases role declarations."""
+    cpu_only = role_takes_no_accelerator(model, role)
+    ram_claim = role_container_resources(model, role).memory if cpu_only else None
+    return cpu_only, ram_claim
+
+
+def _snapshot_container_resources(
+    model: Union[Model, ModelSpec],
+    role: Optional[str],
+    candidate: Optional[ModelInstanceScheduleCandidate],
+) -> None:
+    """Keep standalone container requirements with their scheduled allocation."""
+    if candidate is None or role is not None or model.roles:
+        return
+    non_model = role_takes_no_accelerator(model, role)
+    declared = role_container_resources(model, role) if non_model else None
+    candidate.computed_resource_claim = candidate.computed_resource_claim.model_copy(
+        update={
+            "non_model_workload": non_model,
+            "cpu": declared.cpu if declared else None,
+            "gpu_type_selector": (
+                model.gpu_type_selector.model_copy(deep=True)
+                if model.gpu_type_selector is not None
+                else None
+            ),
+        }
+    )
+
+
 async def find_candidate(
     session: AsyncSession,
     config: Config,
@@ -1173,6 +1214,8 @@ async def find_candidate(
                 - The schedule candidate.
                 - A list of messages for the scheduling process.
     """
+
+    cpu_only, ram_claim = _accelerator_free_placement(model, role)
 
     # A retry can retain its previous resource claim. Counting that claim would
     # make the instance compete with its own reservation and reject otherwise
@@ -1205,16 +1248,8 @@ async def find_candidate(
         )
     )
 
-    # Read before projecting: the answer is a property of the ROLE — the router
-    # is a proxy and loads no weights — and the projection flattens the role's
-    # overrides onto the model, after which there is no role left to ask.
-    cpu_only = role_takes_no_accelerator(model, role)
-    # Same reason, same moment: `resources` is role-OWN too, and only the
-    # accelerator-free branch consumes it.
-    ram_claim = role_container_resources(model, role).memory if cpu_only else None
-    # Read here too, and for the third time for the same reason: both of these
-    # are properties of the MODEL and its ROLES, and the projection below
-    # flattens the roles away.
+    # Read before projection: topology and anchors belong to the model's roles,
+    # which the effective scheduling model below flattens away.
     topology = await _group_topology(session, model, group_id, workers)
     anchors = [
         spec.name
@@ -1355,6 +1390,7 @@ async def find_candidate(
 
     # Pick the highest score candidate.
     candidate = pick_highest_score_candidate(candidates)
+    _snapshot_container_resources(model, role, candidate)
 
     # Collect messages.
     if candidate is None and len(workers) > 0:

@@ -115,6 +115,7 @@ from gpustack.schemas.models import (
     validate_workload_manifest,
     ModelInstanceStateEnum,
     get_backend,
+    instance_gpu_type_selector,
     DistributedServerCoordinateModeEnum,
     ModelInstanceSubordinateWorker,
     CategoryEnum,
@@ -2458,7 +2459,7 @@ class ServeManager(ContainerLogPersister):
                 # Otherwise, update model instance state to RUNNING if everything is fine.
                 try:
                     model = self._get_model(model_instance)
-                    if model.gpu_type_selector:
+                    if instance_gpu_type_selector(model_instance, model):
                         # vGPU: read back the real device allocation the operator
                         # device plugin wrote onto the workload's annotations.
                         self._sync_vgpu_allocation(
