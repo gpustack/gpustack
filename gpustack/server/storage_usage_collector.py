@@ -13,7 +13,7 @@ double-counts.
 
 import asyncio
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Dict, Optional
 
@@ -51,6 +51,11 @@ from gpustack.utils.resource_usage import (
 
 logger = logging.getLogger(__name__)
 
+# A closed window whose tail keeps failing to settle is dropped (with an ERROR)
+# after this many attempts, about an hour at the default tick, so a permanent
+# failure is not retried and logged on every tick forever.
+_CLOSE_SETTLE_MAX_ATTEMPTS = 12
+
 
 def _utc_now() -> datetime:
     return datetime.now(timezone.utc).replace(tzinfo=None)
@@ -72,6 +77,8 @@ class _OpenVolume:
     window_start: datetime
     capacity_mib: int
     settled_through: Optional[datetime] = None
+    closed_at: Optional[datetime] = field(default=None)
+    close_settle_failures: int = field(default=0)
     # ``spec.type_`` resolves to this volume-type id; used to look up the
     # provisioner category (nfs / s3) for the sku. Resolved lazily on first
     # settle and cached so the per-bucket hot path stays DB-free.
@@ -249,6 +256,22 @@ class StorageUsageCollector:
     async def _handle_event(self, evt: ResourceEvent) -> None:
         async with self._lock:
             if evt.event_type == EVENT_TYPE_CREATED:
+                # Settle a pending deleted window's tail before a new window for
+                # the same id replaces it (settled_until is a high-water mark).
+                existing = self._open.get(evt.resource_id)
+                if existing is not None and existing.closed_at is not None:
+                    try:
+                        await self._settle_locked(existing, existing.closed_at)
+                        self._open.pop(existing.volume_id, None)
+                    except Exception:
+                        if self._note_close_settle_failure(existing):
+                            self._drop_closed_window(existing.volume_id, existing)
+                        else:
+                            logger.exception(
+                                "storage_usage_collector: failed to settle pending "
+                                "closed window before recreating volume_id=%s",
+                                existing.volume_id,
+                            )
                 vol = _open_volume_from_event(evt)
                 if vol is not None and vol.capacity_mib > 0:
                     self._open[vol.volume_id] = vol
@@ -256,9 +279,20 @@ class StorageUsageCollector:
             if evt.event_type == EVENT_TYPE_DELETED:
                 if evt.resource_id is None:
                     return
-                vol = self._open.pop(evt.resource_id, None)
+                vol = self._open.get(evt.resource_id)
                 if vol is not None:
-                    await self._settle_locked(vol, _naive_utc(evt.occurred_at))
+                    close_ts = _naive_utc(evt.occurred_at)
+                    if vol.closed_at is None or close_ts < vol.closed_at:
+                        vol.closed_at = close_ts
+                    # The periodic tick retries a failed tail settlement; a
+                    # repeated delete also retries it at the original close time.
+                    try:
+                        await self._settle_locked(vol, vol.closed_at)
+                    except Exception:
+                        if self._note_close_settle_failure(vol):
+                            self._drop_closed_window(evt.resource_id, vol)
+                        raise
+                    self._open.pop(evt.resource_id, None)
             # UPDATED / attached / detached — audit-only, no rollup effect.
 
     async def _run_tick(self) -> None:
@@ -275,14 +309,38 @@ class StorageUsageCollector:
             now = _utc_now()
             for volume_id, vol in list(self._open.items()):
                 try:
-                    await self._settle_locked(vol, now)
+                    # A deleted volume is never billed past its delete time.
+                    closed_at = vol.closed_at
+                    end_ts = now if closed_at is None else closed_at
+                    await self._settle_locked(vol, end_ts)
+                    if closed_at is not None:
+                        self._open.pop(volume_id, None)
                 except Exception:
-                    logger.exception(
-                        "storage_usage_collector: tick settle failed volume_id=%s",
-                        volume_id,
-                    )
+                    if closed_at is not None and self._note_close_settle_failure(vol):
+                        self._drop_closed_window(volume_id, vol)
+                    else:
+                        logger.exception(
+                            "storage_usage_collector: tick settle failed "
+                            "volume_id=%s",
+                            volume_id,
+                        )
         # Seal fully-elapsed buckets after settling (see MeteredUsage.seal_due).
         await self._seal_due(now)
+
+    @staticmethod
+    def _note_close_settle_failure(vol: _OpenVolume) -> bool:
+        vol.close_settle_failures += 1
+        return vol.close_settle_failures >= _CLOSE_SETTLE_MAX_ATTEMPTS
+
+    def _drop_closed_window(self, volume_id: int, vol: _OpenVolume) -> None:
+        self._open.pop(volume_id, None)
+        logger.error(
+            "storage_usage_collector: dropping closed window after settlement "
+            "retries volume_id=%s close_time=%s unsettled_range_start=%s",
+            volume_id,
+            vol.closed_at,
+            vol.settled_through or vol.window_start,
+        )
 
     async def _seal_due(self, now: datetime) -> None:
         try:
