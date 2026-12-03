@@ -2,7 +2,12 @@
 
 from typing import Any, Optional
 
-from gpustack.schemas.models import Model, ModelSpecBase
+from gpustack.schemas.models import (
+    Model,
+    ModelSpecBase,
+    role_effective_model,
+)
+from gpustack.schemas.principals import _platform_principal_id
 
 
 def model_field(model: ModelSpecBase, stored: Optional[Model], name: str) -> Any:
@@ -42,4 +47,22 @@ def effective_model_spec(
         update={
             name: model_field(model, stored, name) for name in type(model).model_fields
         }
+    )
+
+
+def pairing_metadata_model(model: ModelSpecBase) -> ModelSpecBase:
+    """Project metadata inputs without requiring a persisted deployment identity."""
+    if not model.disaggregation:
+        return model
+    return role_effective_model(
+        model.model_copy(
+            update={
+                "name": getattr(model, "name", None) or "model-evaluation",
+                "owner_principal_id": (
+                    getattr(model, "owner_principal_id", None)
+                    or _platform_principal_id()
+                ),
+            }
+        ),
+        "prefill",
     )

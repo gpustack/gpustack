@@ -25,8 +25,9 @@ GPUStack 支持三类推理后端：
 | 参数名称 | 描述 | 必填 |
 | --- | --- | --- |
 | Name | 推理后端名称 | 是 |
-| Health Check Path | 用于确认后端已启动且能响应的健康检查路径。默认值：/v1/models（兼容 OpenAI）。 | 否 |
-| Default Execution Command | 容器启动命令/参数。例如（vLLM）：`vllm serve {{model_path}} --port {{port}} --served-model-name {{model_name}} --host {{worker_ip}}`。部署调度到 Worker 时，会自动替换 `{{model_path}}`、`{{model_name}}`、`{{port}}`、`{{worker_ip}}`、`{{gpu_count}}`、`{{gpu_ids}}` 和 `{{VAR_NAME}}`（用于环境变量）占位符；替换后，参数按 POSIX 风格拆分。`{{gpu_count}}` 和 `{{gpu_ids}}` 表示单个已调度 Worker 上分配的 GPU（自定义后端不支持跨 Worker 推理）。包含空格的值请加引号，避免使用 shell 运算符。 | 否 |
+| 兼容引擎 | 自定义和社区后端的可选兼容声明。参见[兼容引擎](#compatible-engine)。 | 否 |
+| Health Check Path | 用于检查后端就绪状态的可选路径。省略时，GPUStack 使用相应的引擎探活规则。 | 否 |
+| Default Execution Command | 容器启动命令/参数。例如（vLLM）：`vllm serve {{model_path}} --port {{port}} --served-model-name {{model_name}} --host {{worker_ip}}`。部署调度到 Worker 时，会自动替换 `{{model_path}}`、`{{model_name}}`、`{{port}}`、`{{worker_ip}}`、`{{gpu_count}}`、`{{gpu_ids}}` 和 `{{VAR_NAME}}`（用于环境变量）占位符；替换后，参数按 POSIX 风格拆分。`{{gpu_count}}` 和 `{{gpu_ids}}` 表示运行该命令的 Worker 上分配的 GPU。包含空格的值请加引号，避免使用 shell 运算符。 | 否 |
 | Default Entrypoint | 容器入口点覆盖值。设置后，会替换此后端的镜像入口点。参数按 POSIX 风格拆分。 | 否 |
 | Default Environment Variables | 为此后端所有版本设置的环境变量，可通过 `{{VAR_NAME}}` 语法在命令中引用。版本级环境变量优先。 | 否 |
 | Default Backend Parameters | 部署时预填 Advanced Backend Parameters 部分；启动前可调整。 | 否 |
@@ -35,6 +36,18 @@ GPUStack 支持三类推理后端：
 | Description | 描述 | 否 |
 | Version Configs | 配置此后端的可用版本 | 是 |
 | Default Version | 部署时预选的版本。如果未选择版本，将使用此版本的镜像。 | 否 |
+
+## 兼容引擎 { #compatible-engine }
+
+为自定义或社区后端设置 **兼容引擎**（YAML 和 JSON 中的 `backend_family`），即可使用对应内置引擎的兼容性检查、调度和启动规则。可选值为区分大小写的 `vLLM`、`SGLang` 或未声明（`null`）。声明适用于后端的所有版本。GPUStack 仍按该后端自己的名称选择后端，并使用其配置的版本、镜像、命令和环境变量。内置后端的兼容引擎固定。
+
+每个配置的镜像都必须支持该引擎的启动参数、分布式运行和探活机制。仅兼容 OpenAI API 不足以声明兼容引擎。仅声明兼容引擎也无法证明镜像包含 Ray、SGLang Model Gateway（SMG）或 KV cache connector。启用此功能时，请使用支持此声明的配套 Server、Worker 和 UI 版本。
+
+自定义和社区后端的版本是选择镜像和命令的配置键，即使看起来像版本号，也不代表上游引擎版本。GPUStack 不使用这些键比较引擎版本，也不会自动添加依赖版本的可选参数。镜像作者可在 `default_backend_param` 中配置支持的参数。显式启用本地或共享 KV cache 时，GPUStack 会跳过引擎版本门槛并尝试所请求的集成，同时保留硬件、provider、framework、role 和放置约束检查。如果镜像缺少 connector 或不支持所需参数，引擎可能启动失败。内置后端的版本规则保持不变，包括 prefill/decode（PD）部署中作为参考信息的引擎版本范围。
+
+社区来源作者可在后端 YAML 中声明 `backend_family`。GPUStack 不会根据已有后端的名称推断兼容引擎。对于同名后端，Org 的非空声明覆盖 Platform 声明，Org 声明为 `null` 时继承 Platform 声明。
+
+参见 [vLLM 示例](../tutorials/using-custom-backends.md#example-independent-vllm-backend)和 [SGLang 示例](../tutorials/using-custom-backends.md#example-independent-sglang-backend)。
 
 ## 环境变量 { #environment-variables }
 
@@ -140,6 +153,8 @@ vllm serve Qwen/Qwen3.5-0.8B --tensor-parallel-size=2 --max-model-len=8192 --lor
 3. 对于内置后端，自定义版本必须以 "-custom" 结尾（表单已预填）。
 4. 单击 "Save" 提交。
 
+已被部署使用的独立后端也可以修改 **兼容引擎**。编辑后端或刷新社区来源会更新 Worker 缓存的配置。后续兼容性检查、调度和启动会解析更新后的配置。更新不会自动重启实例，运行中的容器仍使用启动时的镜像和命令，但运行期检查可能读取更新后的配置。切换兼容引擎后，请重启或重新部署受影响的实例，使其按新配置启动。
+
 ### 示例：为内置 vLLM 推理后端添加自定义版本 { #example-add-a-custom-version-to-the-built-in-vllm-inference-backend }
 
 1. 在 Inference Backend 页面找到 vLLM 推理后端，从卡片右上角的下拉菜单中选择 "Edit"。
@@ -195,4 +210,4 @@ vllm serve Qwen/Qwen3.5-0.8B --tensor-parallel-size=2 --max-model-len=8192 --lor
 
 ## 自定义推理后端的限制 { #limitations-of-custom-inference-backends }
 
-自定义推理后端不支持跨多个 Worker 的分布式推理。
+有效兼容引擎为 `vLLM` 或 `SGLang` 的自定义和社区后端，可在引擎支持的部署中使用跨 Worker 自动调度和手动选卡。部署仍需满足相应的拓扑、硬件、版本和依赖要求。关闭 **允许跨 Worker 分布式推理** 后，实例仅在一个 Worker 上运行。没有有效兼容引擎的后端，每个实例仅能在一个 Worker 上运行。

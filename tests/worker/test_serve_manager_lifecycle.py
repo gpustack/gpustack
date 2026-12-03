@@ -2170,7 +2170,9 @@ def test_instance_failure_does_not_starve_peers_or_prevent_retry(
             'GPUSTACK_MODEL_INFERENCE_HEALTH_CHECK_ENABLED': 'true',
             'GPUSTACK_MODEL_INFERENCE_HEALTH_CHECK_FAILURE_THRESHOLD': '1',
         }
-        monkeypatch.setattr(serve, '_probe_running_instance', lambda *args: False)
+        monkeypatch.setattr(
+            serve, '_probe_running_instance', lambda *args, **kwargs: False
+        )
     if operation == 'restart':
         serve._pending_model_instance_errors = {
             instance.id: {'state': ModelInstanceStateEnum.ERROR}
@@ -3050,29 +3052,17 @@ async def test_launch_callback_keeps_worker_api_event_loop_available(manager):
     assert calls == ["worker API responded"]
 
 
-def test_failed_launch_releases_ports_before_provisioning(manager):
+def test_failed_backend_lookup_reports_error_without_reserving_ports(manager):
     serve, _ = manager
     instance = _instance()
     serve._inference_backend_manager.get_backend_by_name.side_effect = RuntimeError(
         "backend unavailable"
     )
-    with patch("gpustack.worker.serve_manager.delete_workload"):
+    with patch("gpustack.worker.serve_manager.delete_workload") as delete:
         serve._start_model_instance(instance)
+
+    delete.assert_not_called()
     assert instance.id not in serve._assigned_ports
-
-
-def test_failed_launch_reports_error_even_when_cleanup_fails(manager):
-    serve, _ = manager
-    instance = _instance()
-    serve._inference_backend_manager.get_backend_by_name.side_effect = RuntimeError(
-        "backend unavailable"
-    )
-    with patch(
-        "gpustack.worker.serve_manager.delete_workload",
-        side_effect=RuntimeError("runtime unavailable"),
-    ):
-        serve._start_model_instance(instance)
-    assert len(serve._assigned_ports[instance.id]) == 14
     update = serve._update_model_instance.call_args.kwargs
     if serve._worker_id == 1:
         assert update["state"] == ModelInstanceStateEnum.ERROR
@@ -3081,6 +3071,34 @@ def test_failed_launch_reports_error_even_when_cleanup_fails(manager):
         worker = update["distributed_servers.subordinate_workers.0"]
         assert worker.state == ModelInstanceStateEnum.ERROR
         assert "backend unavailable" in worker.state_message
+
+
+def test_failed_launch_reports_error_even_when_cleanup_fails(manager):
+    serve, _ = manager
+    instance = _instance()
+    with (
+        patch("gpustack.worker.serve_manager.multiprocessing.Process") as process,
+        patch(
+            "gpustack.worker.serve_manager.delete_workload",
+            side_effect=RuntimeError("runtime unavailable"),
+        ) as delete,
+    ):
+        process.return_value.start.side_effect = RuntimeError("provisioning failed")
+        serve._start_model_instance(instance)
+
+    process.return_value.start.assert_called_once_with()
+    delete.assert_called_once_with(
+        instance.get_deployment_metadata(serve._worker_id).name
+    )
+    assert len(serve._assigned_ports[instance.id]) == 14
+    update = serve._update_model_instance.call_args.kwargs
+    if serve._worker_id == 1:
+        assert update["state"] == ModelInstanceStateEnum.ERROR
+        assert "provisioning failed" in update["state_message"]
+    else:
+        worker = update["distributed_servers.subordinate_workers.0"]
+        assert worker.state == ModelInstanceStateEnum.ERROR
+        assert "provisioning failed" in worker.state_message
 
 
 def test_cleanup_does_not_release_ports_on_authoritative_read_failure(manager):
@@ -3791,6 +3809,7 @@ def test_group_can_launch_and_recover_between_actual_version_writeback_requests(
 
     serve._update_model_instance.side_effect = persist_manager_update
     backend = SimpleNamespace(
+        _backend_family=BackendEnum.VLLM,
         _clientset=clientset,
         _model_instance=waiting,
         _config=SimpleNamespace(data_dir="/tmp"),
@@ -3812,6 +3831,7 @@ def test_group_can_launch_and_recover_between_actual_version_writeback_requests(
 
     clientset.models.update.side_effect = persist_model
     writer = SimpleNamespace(
+        _backend_family=BackendEnum.VLLM,
         _clientset=clientset,
         _model=model.model_copy(deep=True),
         _model_spec=model.model_copy(deep=True),
@@ -4446,7 +4466,7 @@ def test_managed_sglang_starts_preparer_without_waiting_for_peer_health(
         backend='SGLang',
         backend_parameters=['--dp=4'],
     )
-    state.serve._get_model = lambda current: model
+    state.serve._get_model = lambda current, *, bind_family=True: model
     coordinator = MagicMock()
     coordinator.availability.return_value = [
         SimpleNamespace(

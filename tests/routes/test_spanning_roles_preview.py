@@ -46,6 +46,23 @@ def _create(**kwargs):
 
 
 @pytest.mark.asyncio
+async def test_preview_without_a_cluster_returns_unknown_for_a_custom_role():
+    from gpustack.routes.models import preview_spanning_roles
+    from gpustack.schemas.models import RoleSpec
+
+    draft = _create(
+        roles=[
+            RoleSpec(
+                name="decode", backend="vendor-engine", backend_parameters=["--tp=16"]
+            )
+        ]
+    )
+    answer = await preview_spanning_roles(None, _ctx(), draft)
+    assert answer.roles == []
+    assert answer.widest_worker_gpus == 0
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("env", [None, {"GPUSTACK_SKIP_MODEL_EVALUATION": "1"}])
 async def test_the_route_answers_with_both_numbers(env):
     """Both are needed by the one sentence the form writes, so both cross the

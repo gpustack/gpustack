@@ -1440,6 +1440,23 @@ def test_static_hybrid_router_counts_external_rank_api_as_one_engine():
     ) == {"intra_node_data_parallel_size": 1}
 
 
+def test_static_hybrid_router_uses_last_tp_for_internal_member():
+    from gpustack.schemas.models import PDModeEnum
+    from gpustack.worker.pd_router import static_hybrid_router_variables
+
+    model = _pd_model()
+    model.disaggregation.mode = PDModeEnum.VLLM_MOONCAKE
+    model.roles[1].backend_parameters = ["--tp", "2", "--tensor-parallel-size=4"]
+    decode = _static_hybrid_member("decode", 2)
+    decode.distributed_servers.workloads = None
+    decode.distributed_servers.orchestration_mode = "legacy"
+    decode.gpu_indexes = [0, 1, 2, 3]
+    decode.distributed_servers.subordinate_workers[0].gpu_indexes = [0, 1, 2, 3]
+    assert static_hybrid_router_variables(
+        model, [_static_hybrid_member("prefill", 1), decode], "g"
+    ) == {"intra_node_data_parallel_size": 2}
+
+
 @pytest.mark.parametrize('no_servers', [False, True])
 def test_static_hybrid_router_infers_internal_scope_from_existing_topology(no_servers):
     from gpustack.schemas.models import PDModeEnum

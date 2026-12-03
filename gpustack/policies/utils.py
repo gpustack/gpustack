@@ -20,6 +20,7 @@ from gpustack.schemas.models import (
     is_llm_model,
     get_backend,
     BackendEnum,
+    require_backend_family,
 )
 from gpustack.schemas.workers import Worker, GPUDevicesStatus, GPUDeviceStatus
 from pydantic import BaseModel
@@ -245,16 +246,19 @@ def get_vram_claim_from_model_env(model: Model) -> Optional[int]:
     return None
 
 
-def should_skip_gpu_count_check(model: Model) -> bool:
+def should_skip_gpu_count_check(
+    model: Model, *, backend_family: Optional[str] = None
+) -> bool:
     """
     Whether manual DP or GPUSTACK_SKIP_GPU_COUNT_CHECK bypasses the world-size check.
     Only honored when GPUs are manually selected; auto-scheduling is unaffected.
     """
+    family = require_backend_family(get_backend(model), backend_family)
     if not (model.gpu_selector and model.gpu_selector.gpu_ids):
         return False
     if not model.env:
         return False
-    if get_backend(model) == BackendEnum.VLLM and manual_dp_enabled(model.env):
+    if family == BackendEnum.VLLM and manual_dp_enabled(model.env):
         return True
     value = model.env.get("GPUSTACK_SKIP_GPU_COUNT_CHECK")
     if value is None:

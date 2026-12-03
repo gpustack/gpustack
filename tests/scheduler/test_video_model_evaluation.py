@@ -50,7 +50,9 @@ async def test_remote_local_path_video_index_is_preserved(monkeypatch):
     workers = [object()]
     assert await scheduler.evaluate_diffusion_model(model, workers)
     assert model.categories == [CategoryEnum.IMAGE]
-    read.assert_awaited_once_with(model, "model_index.json", workers, missing_ok=True)
+    read.assert_awaited_once_with(
+        model, "model_index.json", workers, missing_ok=True, backend_family=None
+    )
 
 
 @pytest.mark.asyncio
@@ -115,7 +117,7 @@ async def test_remote_video_metadata_uses_only_model_cluster_workers(monkeypatch
     monkeypatch.setattr(calculator, "read_local_path_file_from_workers", read)
     await calculator.get_diffusers_model_index_with_workers(model, [selected, other])
     read.assert_awaited_once_with(
-        model, "model_index.json", [selected], missing_ok=True
+        model, "model_index.json", [selected], missing_ok=True, backend_family=None
     )
 
 
@@ -190,7 +192,9 @@ async def test_stale_video_metadata_is_reported_without_skipping_model_evaluatio
     monkeypatch.setattr(scheduler, "_pd_layout_config", AsyncMock(return_value=None))
     monkeypatch.setattr(scheduler, "environment_pairing_factors", lambda *a, **k: [])
     monkeypatch.setattr(scheduler, "_record_pd_connector_variant", lambda *a: False)
-    monkeypatch.setattr(scheduler, "set_model_gpus_per_replica", lambda _: False)
+    monkeypatch.setattr(
+        scheduler, "set_model_gpus_per_replica", lambda _, *, backend_family: False
+    )
 
     assert await scheduler.evaluate_pretrained_config(model)
     config.assert_awaited_once()

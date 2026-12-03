@@ -192,9 +192,9 @@ async def test_backend_lookup_only_reads_the_deployment_owner_and_platform(monke
     model = model_for(backend='router-custom')
     model.owner_principal_id = 7
     backend = await router_backend_definition(None, model)
-    assert [call.args[1]['owner_principal_id'] for call in lookup.call_args_list] == [
-        None,
-        7,
+    assert [call.args[1] for call in lookup.call_args_list] == [
+        {'backend_name': 'router-custom', 'owner_principal_id': None},
+        {'backend_name': 'router-custom', 'owner_principal_id': 7},
     ]
     assert backend.default_run_command == platform.default_run_command
     assert resolve_router_launch(model, backend).command == 'org-router'
@@ -226,7 +226,9 @@ async def test_cached_router_backend_reads_reuse_the_catalog_and_observe_invalid
     other = backend_for()
     other.owner_principal_id = 99
     other.version_configs.root['1'].run_command = 'other-org-router'
-    query = AsyncMock(return_value=[platform, own, other])
+    another_backend = backend_for('other-backend')
+    another_backend.owner_principal_id = 7
+    query = AsyncMock(return_value=[platform, own, other, another_backend])
     monkeypatch.setattr(InferenceBackend, '_do_cached_all_query', query)
     direct = AsyncMock(
         side_effect=AssertionError('reconcile must use the catalog cache')

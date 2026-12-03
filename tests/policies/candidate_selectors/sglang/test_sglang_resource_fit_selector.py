@@ -15,6 +15,8 @@ from gpustack.scheduler import scheduler
 from gpustack.schemas.models import (
     CategoryEnum,
     ComputedResourceClaim,
+    DistributedServerCoordinateModeEnum,
+    DistributedServers,
     ExtendedKVCacheConfig,
     GPUSelector,
     LoraListEntry,
@@ -518,6 +520,116 @@ async def test_manual_schedule_to_2_worker_2_gpu(config):
         ]
 
         compare_candidates([candidate], expected_candidates)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('selection', ['auto', 'manual'])
+@pytest.mark.parametrize('distributed', [True, False])
+@pytest.mark.parametrize('managed', [False, True])
+async def test_independent_sglang_cross_worker_allocation(
+    config, monkeypatch, selection, distributed, managed
+):
+    import gpustack.policies.candidate_selectors.sglang_resource_fit_selector as module
+
+    workers = [linux_nvidia_1_4090_24gx1(), linux_nvidia_3_4090_24gx1()]
+    model = new_model(
+        1,
+        'vendor',
+        huggingface_repo_id='org/model',
+        backend='vendor-sglang',
+        distributed_inference_across_workers=distributed,
+        backend_parameters=['--tp=2'] + (['--attn-dp-size=2'] if managed else []),
+        gpu_selector=(
+            GPUSelector(gpu_ids=[f'{w.name}:cuda:0' for w in workers])
+            if selection == 'manual'
+            else None
+        ),
+    )
+    backend_families = {model.backend: BackendEnum.SGLANG}
+    selector = scheduler.build_candidate_selector(
+        config,
+        model,
+        [],
+        resource_view=ResourceView([]),
+        managed_sglang=managed,
+        backend_family=BackendEnum.SGLANG,
+    )
+    assert isinstance(selector, SGLangResourceFitSelector)
+    monkeypatch.setattr(selector, '_init_model_parameters', AsyncMock())
+    monkeypatch.setattr(selector, 'cal_mem_fraction_static', lambda workers: None)
+    monkeypatch.setattr(module, 'estimate_model_vram', AsyncMock(return_value=26 << 30))
+    selector._mem_fraction_static_by_gpu_type = {'cuda': 0.9, '*': 0.9}
+    candidates = await selector.select_candidates(workers)
+    if not distributed and selection != 'manual':
+        assert not candidates
+        return
+
+    assert len(candidates) == 1
+    candidate = candidates[0]
+    assert candidate.gpu_indexes == [0]
+    primary = candidate.worker
+    [follower] = candidate.subordinate_workers
+    assert {primary.id, follower.worker_id} == {worker.id for worker in workers}
+    assert follower.gpu_indexes == [0]
+    assert (candidate.computed_resource_claim.ram or 0) == (
+        module.ROUTER_DEFAULT_MEMORY if managed else 0
+    )
+    instance = new_model_instance(1, 'vendor-mi', model.id)
+    instance.backend = model.backend
+    if managed:
+        instance.distributed_servers = DistributedServers(workloads=[])
+    persist = AsyncMock()
+    monkeypatch.setattr(
+        scheduler, 'ModelInstanceService', lambda _: SimpleNamespace(update=persist)
+    )
+    assert await scheduler.apply_candidate_to_instance(
+        None,
+        model,
+        instance,
+        candidate,
+        admission={instance.id: instance},
+        backend_families=backend_families,
+    )
+    persist.assert_awaited_once_with(instance)
+    assert instance.backend == model.backend
+    assert instance.state == ModelInstanceStateEnum.SCHEDULED
+    assert instance.worker_id == primary.id
+    assert instance.distributed_servers.subordinate_workers == [follower]
+    assert instance.distributed_servers.workloads == ([] if managed else None)
+    assert (
+        instance.distributed_servers.mode
+        == DistributedServerCoordinateModeEnum.INITIALIZE_LATER
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('distributed', [True, False])
+async def test_manual_diffusion_across_workers_reports_single_worker_limit(
+    config, monkeypatch, distributed
+):
+    import gpustack.policies.candidate_selectors.sglang_resource_fit_selector as module
+
+    workers = [linux_nvidia_1_4090_24gx1(), linux_nvidia_3_4090_24gx1()]
+    model = new_model(
+        1,
+        'diffusion',
+        huggingface_repo_id='Qwen/Qwen-Image',
+        backend=BackendEnum.SGLANG,
+        categories=[CategoryEnum.IMAGE],
+        gpu_selector=GPUSelector(gpu_ids=[f'{w.name}:cuda:0' for w in workers]),
+        distributed_inference_across_workers=distributed,
+    )
+    selector = SGLangResourceFitSelector(
+        config, model, [], resource_view=ResourceView([])
+    )
+    monkeypatch.setattr(selector, '_init_model_parameters', AsyncMock())
+    monkeypatch.setattr(
+        module, 'estimate_diffusion_model_vram', AsyncMock(return_value=1)
+    )
+
+    assert await selector.select_candidates(workers) == []
+    assert 'SGLang Diffusion' in '\n'.join(selector.get_messages())
+    assert 'one worker' in '\n'.join(selector.get_messages())
 
 
 @pytest.mark.asyncio

@@ -99,7 +99,7 @@ def _capacity(workers, model):
     cap = GroupCapacity(
         SimpleNamespace(), model, workers, [], resource_view=ResourceView([])
     )
-    cap._selector = lambda m, instances, cpu_only, ram_claim=None: _OneCardPerMember(
+    cap._selector = lambda m, instances, cpu_only, ram_claim=None, *, backend_family=None: _OneCardPerMember(
         instances
     )
     for role in (spec.name for spec in model.roles):

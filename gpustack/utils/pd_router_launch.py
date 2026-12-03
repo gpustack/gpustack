@@ -8,7 +8,7 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 
 from gpustack.schemas.inference_backend import InferenceBackend
 from gpustack.schemas.models import BackendEnum, find_role, role_backend_field
-from gpustack.utils.inference_backend import merge_backend_definitions
+from gpustack.utils.inference_backend import load_backend_definition
 
 
 @dataclass
@@ -77,25 +77,6 @@ async def router_backend_definition(
         or role.backend == BackendEnum.CUSTOM
     ):
         return None
-    owner_id = getattr(model, 'owner_principal_id', None)
-    if cached:
-        scopes = {
-            backend.owner_principal_id: backend
-            for backend in await InferenceBackend.cached_all()
-            if backend.backend_name == role.backend
-            and backend.owner_principal_id in (None, owner_id)
-        }
-        platform = scopes.get(None)
-        owner = scopes.get(owner_id) if owner_id is not None else None
-    else:
-        platform = await InferenceBackend.one_by_fields(
-            session, {'backend_name': role.backend, 'owner_principal_id': None}
-        )
-        owner = (
-            await InferenceBackend.one_by_fields(
-                session, {'backend_name': role.backend, 'owner_principal_id': owner_id}
-            )
-            if owner_id is not None
-            else None
-        )
-    return merge_backend_definitions(platform, owner)
+    return await load_backend_definition(
+        session, role.backend, getattr(model, 'owner_principal_id', None), cached=cached
+    )
