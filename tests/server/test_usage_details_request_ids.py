@@ -247,3 +247,142 @@ async def test_the_daily_rollup_does_not_carry_them(session):
     assert len((await session.exec(select(ModelUsage))).all()) == 1
     rollup_columns = {c.name for c in ModelUsage.__table__.columns}
     assert not rollup_columns & {"ttft_ms", "request_id", "upstream_response_id"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("batch_size", "expected_insert_stmts"),
+    [
+        (10, 1),
+        (2, 2),
+    ],
+)
+async def test_bulk_insert_persists_chunked_rows_with_mixed_optional_fields(
+    session, monkeypatch, batch_size, expected_insert_stmts
+):
+    """Core table bulk inserts must emit one batched INSERT per chunk even
+    when rows carry staggered NULLs across optional fields."""
+    from sqlalchemy import event
+    from gpustack.schemas.model_usage import OperationEnum
+    import gpustack.server.metrics_collector as mc
+
+    monkeypatch.setattr(mc, "_DETAIL_INSERT_BATCH_SIZE", batch_size)
+    metrics = [
+        _metric(
+            request_id="req-1",
+            user_id=7,
+            operation=OperationEnum.CHAT_COMPLETION,
+            ttft_ms=42,
+        ),
+        _metric(request_id="req-2", user_id=None, operation=None, ttft_ms=None),
+        _metric(
+            request_id="req-3",
+            user_id=7,
+            input_token=100,
+            output_token=50,
+            operation=OperationEnum.EMBEDDING,
+            upstream_response_id="embd-1",
+        ),
+        _metric(
+            request_id="req-4",
+            user_id=None,
+            ttft_ms=9,
+            upstream_response_id=None,
+        ),
+    ]
+
+    detail_inserts = []
+    sync_engine = session.get_bind()
+
+    def _on_execute(conn, cursor, statement, parameters, context, executemany):
+        if statement.lstrip().upper().startswith("INSERT INTO MODEL_USAGE_DETAILS"):
+            detail_inserts.append((statement, executemany))
+
+    event.listen(sync_engine, "before_cursor_execute", _on_execute)
+    try:
+        await store_usage_metrics([], metrics)
+    finally:
+        event.remove(sync_engine, "before_cursor_execute", _on_execute)
+
+    assert len(detail_inserts) == expected_insert_stmts
+    assert all(executemany for _, executemany in detail_inserts)
+
+    rows = sorted(await _details(session), key=lambda r: r.request_id)
+    assert [r.request_id for r in rows] == ["req-1", "req-2", "req-3", "req-4"]
+    assert rows[0].consumer_principal_id == 7
+    assert rows[0].operation == OperationEnum.CHAT_COMPLETION
+    assert rows[0].ttft_ms == 42
+    assert rows[1].consumer_principal_id is None
+    assert rows[1].operation is None
+    assert rows[1].ttft_ms is None
+    assert (rows[2].prompt_token_count, rows[2].completion_token_count) == (100, 50)
+    assert rows[2].operation == OperationEnum.EMBEDDING
+    assert rows[2].upstream_response_id == "embd-1"
+    assert rows[3].consumer_principal_id is None
+    assert rows[3].ttft_ms == 9
+
+
+@pytest.mark.asyncio
+async def test_bulk_insert_covers_all_detail_columns_and_snapshot_keys(
+    session, monkeypatch
+):
+    """Every non-PK column on ``ModelUsageDetails`` must be populated in the
+    Core bulk insert payload, and ``_build_metric_snapshot`` must never emit
+    keys outside the table schema."""
+    from gpustack.schemas.model_usage import OperationEnum
+    import gpustack.server.metrics_collector as mc
+
+    table_columns = {c.name for c in ModelUsageDetails.__table__.columns}
+    captured_snapshots = []
+    real_build_snapshot = mc._build_metric_snapshot
+
+    def _spy_snapshot(*args, **kwargs):
+        snap = real_build_snapshot(*args, **kwargs)
+        captured_snapshots.append(snap)
+        return snap
+
+    captured_params = []
+    real_exec = session.exec
+
+    async def _spy_exec(statement, *args, params=None, **kwargs):
+        if getattr(statement, "table", None) is ModelUsageDetails.__table__:
+            captured_params.extend(params or [])
+        return await real_exec(statement, *args, params=params, **kwargs)
+
+    monkeypatch.setattr(mc, "_build_metric_snapshot", _spy_snapshot)
+    monkeypatch.setattr(session, "exec", _spy_exec)
+
+    metric = _metric(
+        cluster_id=17,
+        request_count=2,
+        image_count=3,
+        image_pixel_count=3 * 512 * 512,
+        completed=True,
+        status_code=200,
+        operation=OperationEnum.IMAGE_GENERATION,
+        request_id="req-full",
+        upstream_response_id="img-123",
+        request_path="/v1/images/generations",
+        request_method="post",
+        attributes={"app": "studio", "env": "prod"},
+    )
+    await store_usage_metrics([], [metric])
+
+    assert captured_snapshots
+    for snap in captured_snapshots:
+        assert set(snap) <= table_columns
+
+    assert len(captured_params) == 1
+    assert set(captured_params[0]) == table_columns - {"id"}
+
+    (row,) = await _details(session)
+    assert row.cluster_id == 17
+    assert row.consumer_name == "alice"
+    assert row.consumer_principal_kind == "user"
+    assert row.request_count == 2
+    assert row.image_count == 3
+    assert row.image_pixel_count == 3 * 512 * 512
+    assert row.status_code == 200
+    assert row.request_path == "/v1/images/generations"
+    assert row.request_method == "POST"
+    assert row.tags == {"app": "studio", "env": "prod"}
