@@ -66,6 +66,33 @@ def create_inference_backend(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("version", [None, "3.3.0"])
+async def test_built_in_motor_router_requires_arm64_not_a_cann_runner(version):
+    model = create_model(backend="MindIE-Motor", backend_version=version)
+    arm = linux_ascend_1_910b_64gx8()
+    arm.status.kernel.architecture = "aarch64"
+    x86 = arm.model_copy(deep=True)
+    x86.status.kernel.architecture = "x86_64"
+    x86.name = "ascend-on-x86"
+    with (
+        patch(
+            "gpustack.policies.worker_filters.backend_framework_filter.async_session"
+        ) as session_factory,
+        patch.object(InferenceBackend, "all", AsyncMock(return_value=[])),
+        patch.object(RunnerOverrideEntry, "all", AsyncMock(return_value=[])),
+        patch(
+            "gpustack.policies.worker_filters.backend_framework_filter.merged_service_runners",
+            return_value=[],
+        ),
+    ):
+        session_factory.return_value.__aenter__.return_value = AsyncMock()
+        workers, messages = await BackendFrameworkFilter(model).filter([arm, x86])
+
+    assert workers == [arm]
+    assert any("linux/arm64" in message for message in messages)
+
+
+@pytest.mark.asyncio
 async def test_cuda_gpu_worker_passes():
     """
     Test 1: Worker with CUDA GPU should pass the filter (basic functionality).

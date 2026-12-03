@@ -3,7 +3,35 @@ from types import SimpleNamespace
 
 import pytest
 
-from gpustack.utils.pd_router_membership import router_peer_snapshot
+from gpustack.utils.pd_router_membership import (
+    instance_router_peers,
+    router_peer_snapshot,
+)
+
+
+@pytest.mark.parametrize(
+    "parameters,suppressions,expected",
+    [
+        (["--port=9000"], [], "dynamic"),
+        (["--prefill=http://other:9000"], [], "restart"),
+        ([], ["--decode"], "restart"),
+        ([], ["--enable-igw"], "restart"),
+    ],
+)
+def test_role_peer_edits_take_precedence_over_dynamic_registration(
+    parameters, suppressions, expected
+):
+    from gpustack.schemas.models import RoleDefaultSuppressions, RoleSpec
+    from gpustack.server.pd_mode_catalog import get_pd_mode
+    from gpustack.utils.pd_router_membership import membership_update_policy
+
+    role = RoleSpec(
+        name="router",
+        backend_parameters=parameters,
+        default_suppressions=RoleDefaultSuppressions(backend_parameters=suppressions),
+    )
+    model = SimpleNamespace(roles=[role])
+    assert membership_update_policy(model, get_pd_mode("vllm-nixl")) == expected
 
 
 def peer(**overrides):
@@ -46,6 +74,19 @@ def test_address_reuse_bootstrap_change_and_restart_invalidate_snapshot():
     ]:
         assert router_peer_snapshot([changed], "g", {1: "10.0.0.1"}) != before
     assert before[0]["ports"] == {"bootstrap": 9000}
+
+
+def test_static_snapshot_tracks_encoder_replacement_at_the_same_address():
+    encoder = peer(role="encoder", named_ports={})
+    replacement = peer(id=2, role="encoder", named_ports={})
+    addresses = {1: "10.0.0.1"}
+
+    before = router_peer_snapshot([encoder], "g", addresses)
+    assert [(entry["role"], entry["ip"]) for entry in before] == [
+        ("encoder", "10.0.0.1")
+    ]
+    assert router_peer_snapshot([replacement], "g", addresses) != before
+    assert list(instance_router_peers(encoder, addresses)) == []
 
 
 def test_snapshot_is_order_independent_and_requires_resolved_addresses():

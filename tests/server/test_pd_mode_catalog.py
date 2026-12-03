@@ -1,4 +1,7 @@
+from importlib.resources import files
+
 import pytest
+import yaml
 
 from gpustack.schemas.models import BackendEnum, PDModeEnum
 from gpustack.schemas.pd_modes import (
@@ -25,6 +28,9 @@ from gpustack.server.pd_mode_catalog import (
     load_pd_mode_catalog,
     load_pd_modes,
     parse_pd_mode_catalog,
+    pd_catalog_lock,
+    search_pd_recipes,
+    validate_pd_catalog_lock,
 )
 
 # What the shipped catalog declares, restated here only so a test that is about
@@ -68,6 +74,127 @@ def test_catalog_asset_loads():
     assert modes, "bundled pd-modes.yaml should yield at least one mode"
     # Every shipped entry parses into a typed model, not a raw dict.
     assert all(isinstance(mode, PDMode) for mode in modes)
+
+
+def _ascend_vllm_router_recipe(recipes):
+    return next(
+        recipe
+        for recipe in recipes
+        if recipe.topology == "pd" and recipe.router == "vLLM Router"
+    )
+
+
+def _published_catalog_document():
+    asset = files("gpustack.assets").joinpath("pd-modes.yaml")
+    return yaml.safe_load(asset.read_text(encoding="utf-8"))
+
+
+def test_catalog_reports_recipe_with_missing_revisions():
+    document = _document(
+        [{"name": "custom", "recipes": [{"topology": "pd", "router": "Custom"}]}]
+    )
+    with pytest.raises(
+        PDModeCatalogError, match=r"mode 'custom'.*'pd'.*'Custom'.*'revisions' list"
+    ):
+        parse_pd_mode_catalog(document)
+
+
+@pytest.mark.parametrize("version", ["0.29.0", "vLLM 0.29.0"])
+def test_recipe_version_search_requires_a_declared_engine_constraint(version):
+    assert "custom" in {recipe.mode for recipe in search_pd_recipes().items}
+
+    matches = {recipe.mode for recipe in search_pd_recipes(version=version).items}
+    assert "vllm-nixl" in matches
+    assert "custom" not in matches
+
+
+@pytest.mark.parametrize(
+    ("duplicate_peer", "message"),
+    [
+        (False, "already declared in the router command"),
+        (True, "declared more than once"),
+    ],
+)
+def test_catalog_reports_json_peer_flag_collision(duplicate_peer, message):
+    catalog = load_pd_mode_catalog()
+    epd = next(
+        recipe for recipe in catalog.recipes["vllm-nixl"] if recipe.topology == "epd"
+    )
+    router = epd.revisions[0].mode_spec.router.model_dump()
+    flag = router["peers"]["json_args"][0]["flag"]
+    if duplicate_peer:
+        router["peers"]["json_args"].append(router["peers"]["json_args"][0])
+    else:
+        router["command"] = []
+        router["connection_args"].append(f"{flag}={{}}")
+
+    with pytest.raises(ValueError, match=f"JSON peer flag '{flag}' is {message}"):
+        PDRouter.model_validate(router)
+
+
+def test_ascend_v1_hybrid_recipe_is_explicit_and_manifest_pinned():
+    mode_name = PDModeEnum.VLLM_ASCEND_MOONCAKE.value
+    catalog = load_pd_mode_catalog()
+    original, events, alternate = _ascend_vllm_router_recipe(
+        catalog.recipes[mode_name]
+    ).revisions
+    assert alternate.revision == 3
+    assert not alternate.auto_select
+    manifest = "sha256:10731d1957583e22312f0f18d9d6a6a9192f3d8adc1ccc6be518a510cc2b3811"
+    assert alternate.required_manifests == dict.fromkeys(
+        ["prefill", "decode", "router"], manifest
+    )
+    assert alternate.mode_spec.connector_variants == {
+        "standard": "MooncakeConnectorV1",
+        "hybrid": "MooncakeConnectorV1",
+    }
+    hma = "--no-disable-hybrid-kv-cache-manager"
+    for role in ("prefill", "decode"):
+        assert alternate.mode_spec.roles[role].args.count(hma) == 1
+        assert hma not in original.mode_spec.roles[role].args
+    for revision in (original, events):
+        assert revision.auto_select
+        assert not revision.required_manifests
+        assert (
+            revision.mode_spec.connector_variants["hybrid"] == "MooncakeHybridConnector"
+        )
+    assert (
+        get_pd_mode(mode_name).connector_variants["hybrid"] == "MooncakeHybridConnector"
+    )
+
+
+@pytest.mark.parametrize(
+    ("required_manifests", "message"),
+    [
+        ({"encoder": "sha256:" + "a" * 64}, "manifest requirement names unknown role"),
+        ({"prefill": "repo:latest"}, "invalid SHA-256 manifest digest"),
+    ],
+)
+def test_recipe_rejects_invalid_manifest_requirements(required_manifests, message):
+    document = _published_catalog_document()
+    mode = next(
+        mode
+        for mode in document["modes"]
+        if mode["name"] == PDModeEnum.VLLM_ASCEND_MOONCAKE.value
+    )
+    mode["recipes"][0]["revisions"][0]["required_manifests"] = required_manifests
+    with pytest.raises(PDModeCatalogError, match=message):
+        parse_pd_mode_catalog(document)
+
+
+@pytest.mark.parametrize("change", ["auto_select", "required_manifests"])
+def test_recipe_lock_binds_opt_in_and_manifest_requirements(change):
+    catalog = parse_pd_mode_catalog(_published_catalog_document())
+    alternate = _ascend_vllm_router_recipe(
+        catalog.recipes[PDModeEnum.VLLM_ASCEND_MOONCAKE.value]
+    ).revisions[-1]
+    baseline = pd_catalog_lock(catalog)
+    if change == "auto_select":
+        alternate.auto_select = True
+    else:
+        alternate.required_manifests["router"] = "sha256:" + "f" * 64
+    with pytest.raises(PDModeCatalogError, match="@3"):
+        validate_pd_catalog_lock(catalog, baseline)
 
 
 def test_catalog_names_are_exactly_the_enum():

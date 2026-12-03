@@ -207,6 +207,42 @@ def _build_serve_manager(worker_id: int = 1):
 
 
 @pytest.mark.parametrize(
+    "requires_preview,revision_id,can_launch",
+    [(True, None, False), (False, None, True), (True, 12, True)],
+)
+def test_worker_fences_only_unbound_migrated_pd_launches(
+    requires_preview, revision_id, can_launch
+):
+    manager, clients = _build_serve_manager()
+    instance = new_model_instance(
+        1, "old-prefill", 1, worker_id=1, state=ModelInstanceStateEnum.SCHEDULED
+    )
+    instance.group_id = "1-group"
+    instance.role = "prefill"
+    instance.pd_revision_id = revision_id
+    model = SimpleNamespace(
+        restart_on_error=True,
+        stale=False,
+        pd_legacy_status=None,
+        pd_legacy_recovery_requires_preview=requires_preview,
+    )
+    clients.model_instances.get.return_value = instance
+    clients.models.get.return_value = model
+
+    assert manager._auto_restart_enabled(instance, use_cache=False) is can_launch
+    clients.models.get.assert_called_once_with(instance.model_id, use_cache=False)
+    with (
+        patch.object(manager, "_read_instance_model", return_value=model) as read,
+        patch.object(manager, "_launch_model_instance") as launch,
+        patch.object(manager, "_stop_model_instance") as stop,
+    ):
+        manager._start_model_instance(instance)
+    read.assert_called_once_with(instance, use_cache=False)
+    assert launch.called is can_launch
+    stop.assert_not_called()
+
+
+@pytest.mark.parametrize(
     "mode",
     [
         DistributedServerCoordinateModeEnum.INITIALIZE_LATER,

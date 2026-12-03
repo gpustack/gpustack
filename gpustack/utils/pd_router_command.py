@@ -3,11 +3,14 @@
 import re
 import shlex
 import uuid
-from typing import Dict, List, Literal, Mapping, Optional, Set
+from typing import Dict, List, Literal, Mapping, Optional, Set, Tuple
 
 from jinja2 import Environment, TemplateSyntaxError, nodes
 
-_PEER_NAMES = frozenset({"prefill", "decode", "prefill_urls", "decode_urls"})
+from gpustack.utils.command import extract_flag_arguments, find_last_parameter
+
+_PEER_ROLES = ("prefill", "decode", "encoder")
+_PEER_NAMES = frozenset(name for role in _PEER_ROLES for name in (role, f"{role}_urls"))
 _PEER_REFERENCE = re.compile(
     r"\{\{[^{}]*\b(?:" + "|".join(sorted(_PEER_NAMES)) + r")\b"
 )
@@ -28,14 +31,48 @@ _PEER_SCHEMA = {"ip": None, "port": None, "url": None, "ports": {"*": None}}
 _SCHEMA = {
     **dict.fromkeys(_SCALAR_NAMES),
     "ports": {"*": None},
-    "prefill": [_PEER_SCHEMA],
-    "decode": [_PEER_SCHEMA],
-    "prefill_urls": [None],
-    "decode_urls": [None],
+    **{role: [_PEER_SCHEMA] for role in _PEER_ROLES},
+    **{f"{role}_urls": [None] for role in _PEER_ROLES},
 }
 _MAX_SOURCE = 65536
 _MAX_OUTPUT = 1048576
 _MAX_VALUES = 8192
+
+
+IGW_POLICY_MODES = frozenset({"vllm-nixl", "vllm-ascend-mooncake"})
+IGW_STAGE_POLICIES = ("--prefill-policy", "--decode-policy")
+DEFAULT_IGW_POLICY = "cache_aware"
+
+
+def uses_vllm_igw_policy(mode: str, argv: List[str]) -> bool:
+    """Identify launches that use one policy for both stages."""
+    return mode in IGW_POLICY_MODES and any(
+        token.partition("=")[0] == "--enable-igw" for token in argv
+    )
+
+
+def igw_stage_policy_values(argv: List[str]) -> Dict[str, Optional[str]]:
+    """Compare policy values across equivalent flag spellings."""
+    return {
+        flag: find_last_parameter(argv, [flag.lstrip("-")], tokenized=True)
+        for flag in IGW_STAGE_POLICIES
+        if extract_flag_arguments(argv, flag)[1]
+    }
+
+
+def normalize_vllm_igw_policy(
+    command: List[str], overrides: Optional[List[str]] = None
+) -> Tuple[List[str], List[str]]:
+    """Keep the effective global policy once and discard inactive stage flags."""
+    overrides = overrides or []
+    policy = (
+        find_last_parameter(command + overrides, ["policy"], tokenized=True)
+        or DEFAULT_IGW_POLICY
+    )
+    for flag in (*IGW_STAGE_POLICIES, "--policy"):
+        command, _ = extract_flag_arguments(command, flag)
+        overrides, _ = extract_flag_arguments(overrides, flag)
+    return [*command, "--policy", policy], overrides
 
 
 def is_router_command_template(command: Optional[str]) -> bool:
@@ -43,19 +80,22 @@ def is_router_command_template(command: Optional[str]) -> bool:
     return bool(command and ("{{" in command or "{%" in command))
 
 
-def references_router_peers(command: Optional[str]) -> bool:
-    """Recognize peer names even in expressions that cannot render as argv."""
+def references_router_peers(
+    command: Optional[str], *, role: Optional[str] = None
+) -> bool:
+    """Recognize peer references, optionally restricted to one startup role."""
     if not command:
         return False
+    names = _PEER_NAMES if role is None else {role, f"{role}_urls"}
     if len(command) <= _MAX_SOURCE:
         try:
             syntax = Environment().parse(command)
-            return any(node.name in _PEER_NAMES for node in syntax.find_all(nodes.Name))
+            return any(node.name in names for node in syntax.find_all(nodes.Name))
         except (TemplateSyntaxError, RecursionError):
             pass
     # Invalid or oversized expressions still cannot send peer placeholders to
     # an engine. Scan their text without an unbounded template parse.
-    return bool(_PEER_REFERENCE.search(command))
+    return role is None and bool(_PEER_REFERENCE.search(command))
 
 
 def router_environment(
@@ -104,6 +144,13 @@ def _environment_values(env: Optional[Mapping[str, str]]) -> Dict[str, str]:
     }
 
 
+def router_peer_url_host(ip: str) -> str:
+    """Format an IP for the host component of a peer URL."""
+    if ":" in ip and not ip.startswith("["):
+        return f"[{ip}]"
+    return ip
+
+
 def render_router_command_template(
     command: str,
     variables: Mapping[str, object],
@@ -128,17 +175,13 @@ def render_router_command_template(
         for name, value in variables.items()
         if name.startswith("ports.") and name.count(".") == 1
     }
-    for role in ("prefill", "decode"):
+    for role in _PEER_ROLES:
         entries = []
         addresses = peers.get(role, [])
         if len(addresses) > _MAX_VALUES:
             raise ValueError("Router template has too many peer endpoints.")
         for peer in addresses:
-            host = (
-                f"[{peer.ip}]"
-                if ":" in peer.ip and not peer.ip.startswith("[")
-                else peer.ip
-            )
+            host = router_peer_url_host(peer.ip)
             entries.append(
                 {
                     "ip": peer.ip,
@@ -257,7 +300,8 @@ class _CommandTemplate:
                     or node.iter.name not in _PEER_NAMES
                 ):
                     raise ValueError(
-                        "Router templates support non-nested for loops over prefill/decode lists only."
+                        "Router templates support non-nested for loops over "
+                        "encoder, prefill and decode lists only."
                     )
                 item_schema = self._schema(node.iter, scope)[0]
                 self._validate_body(

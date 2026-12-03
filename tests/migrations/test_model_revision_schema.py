@@ -253,3 +253,144 @@ def test_v231_bundle_applies_snapshot_and_lookup_indexes(lookup_migration, monke
     migration.op.drop_column.assert_called_once_with(
         'model_instances', 'model_config_snapshot'
     )
+
+
+def v24_migration_config(url=None):
+    from alembic.config import Config
+
+    config = Config()
+    config.set_main_option(
+        "script_location",
+        str(Path(__file__).resolve().parents[2] / "gpustack/migrations"),
+    )
+    if url is not None:
+        config.set_main_option("sqlalchemy.url", url)
+    return config
+
+
+def test_v24_uses_one_revision_after_monitoring():
+    from alembic.script import ScriptDirectory
+
+    scripts = ScriptDirectory.from_config(v24_migration_config())
+    assert scripts.get_heads() == ["e3a6148c0b25"]
+    assert scripts.get_revision("e3a6148c0b25").down_revision == "f8c4a291bd65"
+
+
+@pytest.mark.parametrize("dialect", [postgresql.dialect(), mysql.dialect()])
+def test_v24_bundle_adds_only_missing_nullable_columns(monkeypatch, dialect):
+    from alembic.script import ScriptDirectory
+    from sqlalchemy.schema import CreateColumn
+
+    script = ScriptDirectory.from_config(v24_migration_config()).get_revision(
+        "e3a6148c0b25"
+    )
+    migration = script.module
+    existing_columns = {("models", "disaggregation")}
+    columns = existing_columns.copy()
+    op = MagicMock()
+    op.add_column.side_effect = lambda table, column: columns.add((table, column.name))
+    op.drop_column.side_effect = lambda table, name: columns.remove((table, name))
+    op.get_bind.return_value.execute.return_value.mappings.return_value.all.return_value = (
+        []
+    )
+    monkeypatch.setattr(migration, "op", op)
+    monkeypatch.setattr(migration, "table_exists", lambda table: True)
+    monkeypatch.setattr(
+        migration, "column_exists", lambda table, name: (table, name) in columns
+    )
+
+    migration.upgrade()
+    migration.upgrade()
+    expected = {
+        ("models", "pd_revision_state"): "JSON",
+        ("model_instances", "pd_revision_id"): "INTEGER",
+        ("model_revisions", "plan"): "JSON",
+        ("runner_override_entries", "artifact"): "JSON",
+        ("model_instances", "adapter_state"): "JSON",
+        ("benchmarks", "dataset_image"): "JSON",
+    }
+    assert columns == existing_columns | set(expected)
+    assert op.add_column.call_count == len(expected)
+    for call in op.add_column.call_args_list:
+        table, column = call.args
+        assert column.nullable
+        ddl = CreateColumn(column).compile(dialect=dialect)
+        assert str(ddl) == f"{column.name} {expected[table, column.name]}"
+
+    migration.downgrade()
+    migration.downgrade()
+    assert columns == existing_columns
+    assert op.drop_column.call_count == len(expected)
+
+
+def test_v24_upgrade_marks_legacy_pd_and_downgrade_restores_parent(tmp_path):
+    from alembic import command
+
+    engine = sa.create_engine(f'sqlite:///{tmp_path / "v24.db"}')
+    try:
+        config = v24_migration_config(str(engine.url))
+        metadata = sa.MetaData()
+        models = sa.Table(
+            "models",
+            metadata,
+            sa.Column("id", sa.Integer, primary_key=True),
+            sa.Column("disaggregation", sa.JSON(none_as_null=True)),
+        )
+        pd_config = {"mode": "vllm-nixl"}
+        with engine.begin() as connection:
+            metadata.create_all(connection)
+            connection.execute(
+                models.insert(),
+                [
+                    {"id": 1, "disaggregation": pd_config},
+                    {"id": 2, "disaggregation": None},
+                    {"id": 3, "disaggregation": {}},
+                ],
+            )
+        command.stamp(config, "f8c4a291bd65")
+        command.upgrade(config, "head")
+
+        with engine.begin() as connection:
+            models = sa.Table("models", sa.MetaData(), autoload_with=connection)
+            states = sa.select(models.c.pd_revision_state).order_by(models.c.id)
+            assert connection.execute(states).scalars().all() == [
+                {"legacy_review_required": True},
+                None,
+                None,
+            ]
+            current_state = {"running_revision_id": 42}
+            connection.execute(
+                models.update()
+                .where(models.c.id == 1)
+                .values(pd_revision_state=current_state)
+            )
+            assert (
+                connection.execute(
+                    sa.text("SELECT version_num FROM alembic_version")
+                ).scalar_one()
+                == "e3a6148c0b25"
+            )
+
+        command.upgrade(config, "head")
+        with engine.connect() as connection:
+            assert connection.execute(states).scalars().all() == [
+                current_state,
+                None,
+                None,
+            ]
+
+        command.downgrade(config, "f8c4a291bd65")
+        with engine.connect() as connection:
+            models = sa.Table("models", sa.MetaData(), autoload_with=connection)
+            assert list(models.c.keys()) == ["id", "disaggregation"]
+            assert connection.execute(
+                sa.select(models).order_by(models.c.id)
+            ).all() == [(1, pd_config), (2, None), (3, {})]
+            assert (
+                connection.execute(
+                    sa.text("SELECT version_num FROM alembic_version")
+                ).scalar_one()
+                == "f8c4a291bd65"
+            )
+    finally:
+        engine.dispose()

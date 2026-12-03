@@ -196,7 +196,8 @@ def desired_member_snapshot(
         [
             peer
             for instance in instances
-            if getattr(
+            if instance.role in (RoleNameEnum.PREFILL, RoleNameEnum.DECODE)
+            and getattr(
                 getattr(instance, "distributed_servers", None), "workloads", None
             )
             is not None
@@ -404,6 +405,7 @@ async def _read_registry(
     rows = payload.get("workers") if isinstance(payload, dict) else payload
     if not isinstance(rows, list):
         return RegistryRead()
+    encoder_role = (api.role_values or {}).get("encoder", "encoder")
     registry: Dict[str, RegistryEntry] = {}
     for row in rows:
         if not isinstance(row, dict):
@@ -412,6 +414,9 @@ async def _read_registry(
         if not peer:
             continue
         role = row.get(api.role_field) if api.role_field else None
+        if role == encoder_role:
+            # Encoder membership is owned by startup or the Prefill registry.
+            continue
         member_id = row.get("id")
         registry[str(peer)] = RegistryEntry(
             role=str(role or ""),

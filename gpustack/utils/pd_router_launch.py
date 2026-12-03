@@ -6,9 +6,64 @@ from typing import Dict, List, Optional
 
 from sqlmodel.ext.asyncio.session import AsyncSession
 
-from gpustack.schemas.inference_backend import InferenceBackend
-from gpustack.schemas.models import BackendEnum, find_role, role_backend_field
+from gpustack.schemas.inference_backend import InferenceBackend, is_sglang_router_family
+from gpustack.schemas.models import BackendEnum, RoleSpec, find_role, role_backend_field
+from gpustack.schemas.pd_modes import PDRouterProtocolEnum
 from gpustack.utils.inference_backend import merge_backend_definitions
+
+NATIVE_VLLM_ROUTER_REPOSITORY = "vllm/vllm-router"
+LEGACY_NATIVE_VLLM_ROUTER_VERSION = "0.1.17"
+NATIVE_VLLM_ROUTER_VERSION = "0.1.18"
+LEGACY_NATIVE_VLLM_ROUTER_IMAGE = (
+    f"{NATIVE_VLLM_ROUTER_REPOSITORY}:v{LEGACY_NATIVE_VLLM_ROUTER_VERSION}"
+)
+NATIVE_VLLM_ROUTER_IMAGE = (
+    f"{NATIVE_VLLM_ROUTER_REPOSITORY}:v{NATIVE_VLLM_ROUTER_VERSION}"
+)
+NATIVE_VLLM_ROUTER_AMD64_IMAGE = f"{NATIVE_VLLM_ROUTER_IMAGE}-x86_64"
+
+LEGACY_NATIVE_VLLM_ROUTER_INDEX = (
+    "sha256:1128e09f5dc92b201753bc2f306488942d608ec747410f6c207354f0bf377c42"
+)
+LEGACY_NATIVE_VLLM_ROUTER_MANIFESTS = {
+    "linux/amd64": "sha256:cee5be1e3befa8784aa38ad1dfdfce5c121a9d067026d441988e25415404ba2e",
+    "linux/arm64": "sha256:9bb911e0dcd2d86352537bc79873b0845411c73c37118063a636e73c8b6e149b",
+}
+NATIVE_VLLM_ROUTER_AMD64_MANIFEST = (
+    'sha256:725021f8fa5d1db75996d81288f8da39600c0eb56bb8a1c6894ebea02d26e67e'
+)
+
+
+def native_vllm_router_image_version(image: str) -> Optional[str]:
+    """Identify the upstream native Router image versions with a known CLI."""
+    reference = image.removeprefix('docker.io/')
+    if reference in (
+        NATIVE_VLLM_ROUTER_IMAGE,
+        NATIVE_VLLM_ROUTER_AMD64_IMAGE,
+        f'{NATIVE_VLLM_ROUTER_REPOSITORY}@{NATIVE_VLLM_ROUTER_AMD64_MANIFEST}',
+    ):
+        return NATIVE_VLLM_ROUTER_VERSION
+    repository, _, digest = reference.partition('@')
+    if reference == LEGACY_NATIVE_VLLM_ROUTER_IMAGE or (
+        repository == NATIVE_VLLM_ROUTER_REPOSITORY
+        and digest
+        in (
+            LEGACY_NATIVE_VLLM_ROUTER_INDEX,
+            *LEGACY_NATIVE_VLLM_ROUTER_MANIFESTS.values(),
+        )
+    ):
+        return LEGACY_NATIVE_VLLM_ROUTER_VERSION
+    return None
+
+
+def is_native_vllm_router_selection(role: Optional[RoleSpec]) -> bool:
+    return bool(
+        role
+        and role.name == 'router'
+        and role.backend == 'vLLM Router'
+        and role.image_name
+        and native_vllm_router_image_version(role.image_name)
+    )
 
 
 @dataclass
@@ -38,6 +93,25 @@ def resolve_router_launch(
     launch = RouterLaunch()
     if role is None:
         return launch
+    frozen = getattr(model, "_frozen_pd_router", None)
+    if frozen is not None:
+        mode = model._frozen_pd_mode
+        if mode.router.protocol != PDRouterProtocolEnum.USER_PROVIDED:
+            return RouterLaunch(version=frozen.backend_version)
+        if not frozen.run_command:
+            return RouterLaunch(
+                source="role",
+                command=shlex.join(frozen.entrypoint or []),
+                version=frozen.backend_version,
+                env=frozen.env,
+            )
+        return RouterLaunch(
+            source=frozen.command_source,
+            command=frozen.run_command,
+            entrypoint=frozen.entrypoint,
+            version=frozen.backend_version,
+            env=frozen.env,
+        )
     if backend is not None and getattr(role, 'backend', None) == backend.backend_name:
         version = role_backend_field(role, 'backend_version', None)
         launch.version = backend.resolve_target_version(version) or version
@@ -75,6 +149,8 @@ async def router_backend_definition(
         role is None
         or not getattr(role, 'backend', None)
         or role.backend == BackendEnum.CUSTOM
+        or is_sglang_router_family(role.backend)
+        or is_native_vllm_router_selection(role)
     ):
         return None
     owner_id = getattr(model, 'owner_principal_id', None)

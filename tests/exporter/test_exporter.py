@@ -422,6 +422,39 @@ def _cache_groups(targets):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "proxy_mode,address",
+    [
+        (ModelInstanceProxyModeEnum.DIRECT, "10.0.0.5"),
+        (ModelInstanceProxyModeEnum.TUNNEL, "192.168.1.5"),
+    ],
+)
+async def test_worker_scrape_target_survives_management_health_failure(
+    monkeypatch, proxy_mode, address
+):
+    worker = _worker(proxy_mode=proxy_mode)
+    _patch_target_sources(monkeypatch, workers=[worker], services=[])
+    is_proxy = proxy_mode == ModelInstanceProxyModeEnum.TUNNEL
+    expected = [
+        {
+            "labels": {"cluster_id": "1", "cluster_name": "default"},
+            "targets": [f"{address}:10151"],
+        }
+    ]
+
+    assert await _metrics_targets(SimpleNamespace(), is_proxy) == expected
+    worker.state = WorkerStateEnum.UNREACHABLE
+    assert await _metrics_targets(SimpleNamespace(), is_proxy) == expected
+    assert await _metrics_targets(SimpleNamespace(), not is_proxy) == []
+
+    worker.state = WorkerStateEnum.NOT_READY
+    assert await _metrics_targets(SimpleNamespace(), is_proxy) == []
+    worker.state = WorkerStateEnum.UNREACHABLE
+    worker.deleted_at = datetime.now(timezone.utc)
+    assert await _metrics_targets(SimpleNamespace(), is_proxy) == []
+
+
+@pytest.mark.asyncio
 async def test_managed_cache_service_yields_direct_target_per_instance(monkeypatch):
     services_mock = _patch_target_sources(
         monkeypatch,

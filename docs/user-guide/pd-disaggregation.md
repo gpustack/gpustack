@@ -464,10 +464,8 @@ and HMA restrictions.
 - All members of a group must use the same GPU type; a group mixing card types
   cannot be admitted atomically.
 - Roles are limited to prefill, decode and router.
-- **Prefix-aware routing is used to pick prefill, and not to pick decode.**
-  Prefill is where a shared prefix pays off, so the built-in modes route it by
-  approximate prefix match; decode holds a request for its whole generation,
-  so it is balanced round-robin to distribute requests. All built-in modes,
-  including `vllm-ascend-mooncake`, explicitly set `--prefill-policy cache_aware`
-  and `--decode-policy round_robin`. Override these in the router role's
-  parameters when a different routing policy is needed.
+- **Routing policy.** With `--enable-igw`, the `vllm-nixl` and
+  `vllm-ascend-mooncake` modes use one global policy for Prefill and Decode.
+  Set `--policy` on the Router role to change it. The default is `cache_aware`.
+  Use `--prefill-policy` and `--decode-policy` for modes that support separate
+  stage policies, including static `vllm-mooncake` and the SGLang modes.

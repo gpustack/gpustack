@@ -1,3 +1,4 @@
+import json
 import re
 import sys
 import sysconfig
@@ -7,6 +8,8 @@ from typing import Any, Dict, List, Literal, Optional, Sequence, Tuple, Union
 import shlex
 
 from gpustack_runtime.deployer.__utils__ import compare_versions
+
+from gpustack.utils.template import placeholders
 
 _TRUTHY_VALUES = frozenset({"1", "true", "yes", "on", "t", "y"})
 _FALSY_VALUES = frozenset({"0", "false", "no", "off", "f", "n"})
@@ -534,8 +537,12 @@ def _mask_json_segments(text: str):
     json_id = 0
 
     while i < n:
-        # Look for pattern: '=' followed by JSON start ('{' or '[')
-        if text[i] == "=" and i + 1 < n and text[i + 1] in "{[":
+        separator = text[i]
+        if (
+            (separator == "=" or separator.isspace())
+            and i + 1 < n
+            and text[i + 1] in "{["
+        ):
             start = i + 1
             j = start
 
@@ -569,8 +576,19 @@ def _mask_json_segments(text: str):
 
                 j += 1
 
-            # Extract the JSON segment
             json_text = text[start:j]
+            if separator != "=":
+                # The space form also occurs in editable PD defaults. Only
+                # mask JSON-shaped values to preserve ordinary shell syntax.
+                candidate = json_text
+                for name in placeholders(json_text):
+                    candidate = candidate.replace("{{" + name + "}}", "null")
+                try:
+                    json.loads(candidate)
+                except (ValueError, RecursionError):
+                    result.append(separator)
+                    i += 1
+                    continue
 
             # Wrap the id in ASCII Unit Separator (\x1f) so the placeholder
             # cannot collide with any legitimate user input — \x1f is a control
@@ -583,7 +601,7 @@ def _mask_json_segments(text: str):
             mapping[placeholder] = json_text
 
             # Replace JSON with placeholder in result
-            result.append("=" + placeholder)
+            result.append(separator + placeholder)
             i = j
             continue
 

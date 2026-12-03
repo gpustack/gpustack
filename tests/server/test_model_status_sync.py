@@ -28,11 +28,13 @@ from gpustack.schemas.model_routes import TargetStateEnum
 from gpustack.schemas.principals import Principal
 from gpustack.schemas.models import (
     DegradationReasonEnum,
+    DisaggregationSpec,
     DistributedServers,
     Model,
     ModelInstance,
     ModelInstanceStateEnum,
     ModelStateEnum,
+    PDRevisionState,
     RoleSpec,
     RoleStatus,
     SourceEnum,
@@ -1273,7 +1275,8 @@ async def test_the_window_opening_and_closing_both_publish():
 
 
 @pytest.mark.asyncio
-async def test_membership_refresh_reason_is_visible_in_model_status():
+@pytest.mark.parametrize("prefill_ready", [True, False])
+async def test_membership_refresh_reason_waits_for_router_dependencies(prefill_ready):
     from gpustack.server import pd_membership
 
     model = _model(roles=_pd_roles(prefill=1))
@@ -1285,9 +1288,89 @@ async def test_membership_refresh_reason_is_visible_in_model_status():
         with patch(
             "gpustack.server.controllers._reconcile_router_membership", AsyncMock()
         ):
-            await _sync(model, _members({"prefill": 1, "decode": 1, "router": 1}))
+            prefill_state = (
+                ModelInstanceStateEnum.RUNNING
+                if prefill_ready
+                else ModelInstanceStateEnum.ERROR
+            )
+            await _sync(
+                model,
+                [
+                    _instance(1, prefill_state, role="prefill"),
+                    _instance(2, role="decode"),
+                ],
+            )
         assert model.state == ModelStateEnum.PARTIAL
-        assert reason in model.state_message
+        if prefill_ready:
+            assert reason in model.state_message
+        else:
+            assert model.state_message == "roles not ready: prefill, router"
+    finally:
+        pd_membership.forget(model.id)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "binding,live_restart,runtime_restart,replace",
+    [
+        ("v1", True, True, True),
+        ("v1", False, False, False),
+        ("migrated", True, True, False),
+        ("bound", True, False, False),
+        ("bound", False, True, True),
+        ("superseded", True, True, False),
+    ],
+)
+async def test_unreadable_router_recovery_respects_its_execution_binding(
+    binding, live_restart, runtime_restart, replace
+):
+    from gpustack.server import pd_membership
+
+    model = _model(
+        roles=_pd_roles(prefill=1),
+        disaggregation=DisaggregationSpec(mode="vllm-nixl"),
+        restart_on_error=live_restart,
+    )
+    members = _members({"prefill": 1, "decode": 1, "router": 1})
+    for member in members:
+        member.group_id = "1-current"
+    if binding == "migrated":
+        model.pd_revision_state = PDRevisionState(legacy_review_required=True)
+    elif binding in ("bound", "superseded"):
+        model.pd_revision_state = PDRevisionState(
+            running_revision_id=11,
+            target_revision_id=12 if binding == "superseded" else None,
+            execution_id="new" if binding == "superseded" else "current",
+        )
+        for member in members:
+            member.pd_revision_id = 11
+
+    runtime = model.model_copy(update={"restart_on_error": runtime_restart})
+    outcome = pd_membership.MembershipOutcome(
+        ok=False, reason="membership read failed", unreadable=True
+    )
+    for _ in range(pd_membership.RESTART_AFTER_UNREADABLE_PASSES):
+        pd_membership.record(model.id, outcome)
+    try:
+        with (
+            patch.object(controllers, "_reconcile_router_membership", AsyncMock()),
+            patch.object(
+                controllers, "load_pd_execution_model", AsyncMock(return_value=runtime)
+            ),
+            patch.object(
+                controllers, "model_members_stale", AsyncMock(return_value=False)
+            ),
+            patch.object(
+                controllers.ModelInstanceService, "delete", AsyncMock()
+            ) as delete,
+            patch.object(controllers, "reconcile_route_target_states", AsyncMock()),
+        ):
+            await _sync(model, members)
+        if replace:
+            delete.assert_awaited_once_with(members[-1])
+        else:
+            delete.assert_not_awaited()
+        assert pd_membership.should_restart_router(model.id) is not replace
     finally:
         pd_membership.forget(model.id)
 

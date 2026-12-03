@@ -49,6 +49,20 @@ jobs:
         run: |
           make ci
 
+      - name: Generate PD version coverage
+        run: |
+          uv run --no-sync python -m hack.pd_coverage \
+            --verified gpustack/assets/pd-verified.json \
+            --output "$RUNNER_TEMP/pd-coverage.json"
+
+      - name: Upload PD coverage report
+        uses: actions/upload-artifact@v4
+        with:
+          name: pd-coverage-python-${{ matrix.python-version }}
+          path: ${{ runner.temp }}/pd-coverage.json
+          if-no-files-found: error
+          retention-days: 5
+
       - name: Upload wheel as artifact
         if: matrix.python-version == '3.11'
         uses: actions/upload-artifact@v4

@@ -11,6 +11,7 @@ from gpustack.api.tenant import TenantContext
 from gpustack.routes import models as routes
 from gpustack.routes.models import validate_model_in
 from gpustack.schemas.deployment_document import deployment_entry
+from gpustack.schemas.model_revisions import ModelRevision
 from gpustack.schemas.models import (
     Model,
     ModelCreate,
@@ -292,7 +293,7 @@ async def test_pause_and_resume_reuse_put_without_changing_plan_configuration(
     set_time(monkeypatch, 9)
     model = deployment(replicas=4, scaling_schedule=schedule())
     before = deployment_spec(model)
-    latest = object()
+    latest = ModelRevision(id=1, model_id=model.id, revision=1, spec=before)
     monkeypatch.setattr(routes, 'lock_model', AsyncMock(return_value=model))
     monkeypatch.setattr(routes, 'ensure_baseline', AsyncMock(return_value=latest))
     record = AsyncMock()
@@ -499,10 +500,13 @@ async def test_yaml_overwrite_preserves_execution_pause_on_an_enabled_plan(
     boundary, monkeypatch
 ):
     session, _, _ = boundary
-    monkeypatch.setattr(routes, 'ensure_baseline', AsyncMock(return_value=object()))
+    model = deployment(replicas=0, scaling_schedule=schedule(paused=True))
+    latest = ModelRevision(
+        id=1, model_id=model.id, revision=1, spec=deployment_spec(model)
+    )
+    monkeypatch.setattr(routes, 'ensure_baseline', AsyncMock(return_value=latest))
     monkeypatch.setattr(routes, 'record_update', AsyncMock())
     monkeypatch.setattr(routes, '_own_model_routes', AsyncMock(return_value=[]))
-    model = deployment(replicas=0, scaling_schedule=schedule(paused=True))
     entry = ModelCreate.model_validate(
         {
             **model.model_dump(),

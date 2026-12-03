@@ -20,7 +20,9 @@ from gpustack.routes.models import (
     _persist_model_create,
     _persist_model_update,
 )
+from gpustack.schemas.model_revisions import ModelRevision
 from gpustack.schemas.models import Model, ModelCreate, ModelUpdate, SourceEnum
+from gpustack.server.model_revisions import deployment_spec
 
 
 def _decision_model(meta=None):
@@ -115,7 +117,13 @@ async def test_import_overwrite_publishes_the_contract(monkeypatch):
     # publish the contract like the create and PUT paths do.
     model = _decision_model()
     monkeypatch.setattr(
-        models_module, "ensure_baseline", AsyncMock(return_value=object())
+        models_module,
+        "ensure_baseline",
+        AsyncMock(
+            return_value=ModelRevision(
+                id=1, model_id=model.id, revision=1, spec=deployment_spec(model)
+            )
+        ),
     )
     monkeypatch.setattr(models_module, "record_update", AsyncMock())
     monkeypatch.setattr(models_module, "_own_model_routes", AsyncMock([]))

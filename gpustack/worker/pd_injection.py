@@ -35,6 +35,7 @@ from gpustack.schemas.models import (
     Model,
     ModelInstance,
     BackendEnum,
+    find_role,
     get_backend,
     role_effective_model,
 )
@@ -46,10 +47,17 @@ from gpustack.schemas.pd_modes import (
 )
 from gpustack.server.pd_mode_catalog import get_pd_mode
 from gpustack.validation.pd.roles import validate_managed_pd_topology
+from gpustack.validation.pd.effective import (
+    argument_groups,
+    suppressed_environment,
+    suppressed_parameters,
+)
 from gpustack.utils.command import (
     find_int_parameter,
+    find_last_parameter,
     flatten_to_argv,
     resolve_executor_backend,
+    safe_split,
 )
 from gpustack.utils.vllm_topology import (
     ValidatedTopology,
@@ -111,7 +119,7 @@ def band_specs_for(model, role: Optional[str], *, context: str = "") -> List:
         return []
 
     try:
-        mode = get_pd_mode(str(mode_name))
+        mode = getattr(model, "_frozen_pd_mode", None) or get_pd_mode(str(mode_name))
     except Exception as e:
         # A broken catalog fails the server at start-up. Here it must not take
         # down an otherwise startable instance, nor scheduling on its way past.
@@ -135,6 +143,22 @@ def band_specs_for(model, role: Optional[str], *, context: str = "") -> List:
     # is a command line, not an engine.
     holder = mode.router if role == RoleNameEnum.ROUTER.value else mode.role(role)
     specs = list(getattr(holder, "ports", None) or [])
+    if getattr(disaggregation, "topology", None) == "epd" and mode.name != "custom":
+        # NIXL offsets by DP rank. ECMooncake also binds one listener per TP
+        # rank, so the accelerator count covers cases with more than one
+        # pipeline stage too.
+        counts = {
+            "kv_side_channel": "{{data_parallel_size}}",
+            "ec_control": "{{accelerator_count}}",
+        }
+        specs = [
+            (
+                spec.model_copy(update={"count": counts[spec.name]})
+                if spec.count == 1 and spec.name in counts
+                else spec
+            )
+            for spec in specs
+        ]
     if (
         mode.name == "vllm-mooncake"
         and role == "prefill"
@@ -243,15 +267,16 @@ def member_band_width(
     the vLLM command builder; the Ray path defaults to DP1.
     """
     parameters = list(getattr(model, "backend_parameters", None) or [])
+    key = band_count_key(spec)
     if (
-        band_count_key(spec) == "data_parallel_size"
+        key == "data_parallel_size"
         and get_backend(model) == BackendEnum.VLLM
         and vllm_lb_mode(parameters) in ("external", "multi_port_external", "hybrid")
     ):
         return managed_lb_parallelism(parameters, gpu_per_node).dp
     if (
         len(gpu_per_node) > 1
-        and band_count_key(spec) == "data_parallel_size"
+        and key == "data_parallel_size"
         and resolve_executor_backend(
             parameters,
             getattr(model, "backend_version", None),
@@ -272,6 +297,12 @@ def member_band_width(
             )
             return None
         parameters.append(f"--data-parallel-size={topology.dp}")
+    if (
+        key == "data_parallel_size"
+        and getattr(getattr(model, "disaggregation", None), "topology", None) == "epd"
+    ):
+        dp = parse_user_parallelism(parameters, last_wins=True).dp
+        return max(dp or 1, 1)
     return band_width(spec, cards=sum(gpu_per_node), backend_parameters=parameters)
 
 
@@ -311,6 +342,86 @@ class PDInjection(BaseModel):
     """Host directories to bind read-only at the same path inside the container."""
     host_files: List[str] = []
     """Host files to bind read-only without copying or generating their contents."""
+    kv_transfer_override: Optional[str] = None
+    """Rendered explicit descriptor that replaces the draft argv value at launch."""
+    variables: Dict[str, object] = {}
+    """Placement variables shared by injected defaults and editable overrides."""
+
+    def apply_kv_transfer_override(self, argv: List[str]) -> List[str]:
+        if self.kv_transfer_override is None:
+            return argv
+        for index, token in enumerate(argv):
+            flag, equals, _ = token.partition("=")
+            if flag.replace("_", "-") != KV_TRANSFER_CONFIG_FLAG:
+                continue
+            if equals:
+                return (
+                    argv[:index]
+                    + [flag + "=" + self.kv_transfer_override]
+                    + argv[index + 1 :]
+                )
+            return argv[: index + 1] + [self.kv_transfer_override] + argv[index + 2 :]
+        return argv
+
+
+def _injection_role(model, instance):
+    disaggregation = getattr(model, "disaggregation", None)
+    role_name = getattr(instance, "role", None)
+    if disaggregation is None or not role_name:
+        return None, None
+
+    mode_name = _enum_value(getattr(disaggregation, "mode", None))
+    mode = getattr(model, "_frozen_pd_mode", None)
+    if mode is None and mode_name:
+        mode = get_pd_mode(mode_name)
+    if mode is None:
+        # The loader asserts the catalog and PDModeEnum agree at start-up, so
+        # this is only reachable from a caller holding a mode this process
+        # never loaded. Loud, because the symptom is silent aggregation.
+        logger.warning(
+            "PD mode '%s' is not in the catalog; instance %s (role '%s') starts "
+            "with no connector configuration at all.",
+            mode_name,
+            getattr(instance, "name", None),
+            role_name,
+        )
+        return None, None
+
+    if mode.name == "custom" and getattr(model, "_frozen_pd_mode", None) is not None:
+        # A Custom recipe can reserve backend version ports. Its connection
+        # arguments and environment come from the frozen backend and role.
+        return None, None
+    is_epd = getattr(disaggregation, "topology", None) == "epd"
+    if is_epd and mode.role("encoder") is None:
+        raise PDInjectionError(
+            "E/P/D recipe must be bound before rendering engine arguments."
+        )
+
+    role = mode.role(role_name)
+    if role is None:
+        if is_epd and role_name in ("encoder", "prefill", "decode"):
+            raise PDInjectionError(f"E/P/D recipe lacks engine role '{role_name}'.")
+        return None, None
+    return mode, role
+
+
+def _render_bound_kv_override(effective, context, where, *, template_only=False):
+    raw = find_last_parameter(
+        effective.backend_parameters or [],
+        ("kv-transfer-config", "kv_transfer_config"),
+    )
+    if template_only and not _ANY_PLACEHOLDER.search(raw or ""):
+        return None
+    try:
+        override = json.loads(raw)
+    except (TypeError, ValueError) as error:
+        raise PDInjectionError(
+            f"{where}: invalid explicit KV transfer config"
+        ) from error
+    return json.dumps(
+        _render_tree(override, context, f"{where} connector"),
+        separators=(",", ":"),
+    )
 
 
 def render_pd_injection(
@@ -352,29 +463,11 @@ def render_pd_injection(
     never read across roles for an address (they rendezvous through the
     connector), which is why nothing else needs it.
     """
-    disaggregation = getattr(model, "disaggregation", None)
-    role_name = getattr(instance, "role", None)
-    if disaggregation is None or not role_name:
-        return None
-
-    mode_name = _enum_value(getattr(disaggregation, "mode", None))
-    mode = get_pd_mode(mode_name) if mode_name else None
-    if mode is None:
-        # The loader asserts the catalog and PDModeEnum agree at start-up, so
-        # this is only reachable from a caller holding a mode this process
-        # never loaded. Loud, because the symptom is silent aggregation.
-        logger.warning(
-            "PD mode '%s' is not in the catalog; instance %s (role '%s') starts "
-            "with no connector configuration at all.",
-            mode_name,
-            getattr(instance, "name", None),
-            role_name,
-        )
-        return None
-
-    role = mode.role(role_name)
+    mode, role = _injection_role(model, instance)
     if role is None:
         return None
+    role_name = instance.role
+    spec = find_role(model, role_name)
 
     if peers:
         logger.debug(
@@ -403,13 +496,51 @@ def render_pd_injection(
         context["ports.bootstrap"] = band.base + dp_rank
     where = f"PD mode '{mode.name}' role '{role_name}'"
 
-    env = dict(render_values(role.env, context) or {})
+    suppressed_env = suppressed_environment(spec)
+    env = dict(
+        render_values(
+            {
+                key: value
+                for key, value in role.env.items()
+                if key not in suppressed_env
+            },
+            context,
+        )
+        or {}
+    )
     _apply_kv_lease_env(mode, env, where)
+    kv_transfer_override = None
+    if (
+        getattr(model, "_frozen_pd_mode", None) is not None
+        and mode.name in ("vllm-nixl", "vllm-ascend-mooncake")
+        and role_name in ("prefill", "decode")
+        and get_backend(effective) == BackendEnum.VLLM
+        and user_owns_kv_config
+    ):
+        kv_transfer_override = _render_bound_kv_override(
+            effective, context, where, template_only=mode.name == "vllm-ascend-mooncake"
+        )
 
-    args = [render(token, context, context=f"{where} args") for token in role.args]
+    excluded = suppressed_parameters(spec) | {
+        flag for flag, _ in argument_groups(effective.backend_parameters or []) if flag
+    }
+    if effective.run_command:
+        excluded.update(
+            flag
+            for flag, _ in argument_groups(
+                safe_split(effective.run_command), tokenized=True
+            )
+            if flag
+        )
+    args = [
+        render(token, context, context=f"{where} args")
+        for flag, tokens in argument_groups(role.args, tokenized=True)
+        if flag not in excluded
+        for token in tokens
+    ]
     descriptor = (
         None
-        if user_owns_kv_config
+        if user_owns_kv_config or KV_TRANSFER_CONFIG_FLAG in excluded
         else _render_tree(role.connector, context, f"{where} connector")
     )
     if user_owns_kv_config:
@@ -478,8 +609,14 @@ def render_pd_injection(
         files=files,
         host_mounts=host_mounts,
         host_files=host_files,
+        kv_transfer_override=kv_transfer_override,
+        variables=context,
     )
     _refuse_unrendered(injection, where)
+    if getattr(
+        model.disaggregation, "topology", None
+    ) == "epd" and mode.name.startswith("vllm-"):
+        _validate_epd_args(role_name, injection.args, context, excluded)
     logger.info(
         "PD injection for role '%s' of mode '%s': %d env, %d args, %d files.",
         role_name,
@@ -492,6 +629,52 @@ def render_pd_injection(
 
 
 _ANY_PLACEHOLDER = re.compile(r"\{\{[A-Za-z_][A-Za-z0-9_.]*\}\}")
+
+
+def _validate_epd_args(
+    role: str, args: List[str], context: Dict[str, object], excluded: set
+) -> None:
+    ec_flag = "--ec-transfer-config"
+    if ec_flag in excluded:
+        pass  # The deployment has replaced or suppressed this default.
+    elif role == "decode":
+        if ec_flag in args:
+            raise PDInjectionError(
+                "Decode receives KV from Prefill and has no EC control address."
+            )
+    elif args.count(ec_flag) != 1:
+        raise PDInjectionError(
+            f"E/P/D recipe must provide exactly one {ec_flag} for {role}."
+        )
+    else:
+        try:
+            descriptor = json.loads(args[args.index(ec_flag) + 1])
+        except (IndexError, ValueError) as error:
+            raise PDInjectionError(
+                f"Invalid E/P/D EC configuration for {role}."
+            ) from error
+        expected_role = "ec_producer" if role == "encoder" else "ec_consumer"
+        if (
+            not isinstance(descriptor, dict)
+            or descriptor.get("ec_connector") != "ECMooncakeConnector"
+            or descriptor.get("ec_role") != expected_role
+        ):
+            raise PDInjectionError(
+                f"E/P/D recipe needs ECMooncakeConnector with {expected_role} for {role}."
+            )
+        if role == "prefill" and (
+            not context.get("worker_ip")
+            or not context.get("ports.ec_control")
+            or descriptor.get("ec_ip") != context.get("worker_ip")
+            or descriptor.get("ec_port") != context.get("ports.ec_control")
+        ):
+            raise PDInjectionError(
+                "Prefill EC address must match the Worker IP and ec_control port."
+            )
+
+    embeds = "--enable-mm-embeds"
+    if role in ("prefill", "decode") and embeds not in args and embeds not in excluded:
+        raise PDInjectionError(f"E/P/D recipe must enable media embeds for {role}.")
 
 
 def managed_pd_engine_id(instance: ModelInstance, dp_rank: int) -> str:
@@ -568,6 +751,8 @@ def _refuse_unrendered(injection: "PDInjection", where: str) -> None:
         # where the transport expects a file, and neither says why.
         for match in _ANY_PLACEHOLDER.finditer(str(path)):
             unrendered.append(match.group(0))
+    for match in _ANY_PLACEHOLDER.finditer(injection.kv_transfer_override or ""):
+        unrendered.append(match.group(0))
     for path, content in sorted(injection.files.items()):
         # The most invisible of the four. A placeholder here is in no argv echo
         # and no environment -- it is written into a config file the engine
@@ -607,29 +792,15 @@ def _pd_variables(
     resolve. Flat and dotted, because that is the renderer's contract."""
     context: Dict[str, object] = dict(variables or {})
     context.update(_port_variables(instance))
+    if "ports.kv_events_replay" in context:
+        context["kv_event_topic"] = managed_pd_engine_id(
+            instance, context.get("dp_rank", 0)
+        )
     context.update(_disaggregation_variables(getattr(model, "disaggregation", None)))
     context.update(_kv_lease_variables(mode))
     context.update(_cross_role_variables(model, instance, topology=topology))
     if mode.connector_variants:
-        variant = (getattr(model, "meta", None) or {}).get(
-            "pd_connector_variant"
-        ) or mode.default_connector_variant
-        if not isinstance(variant, str) or variant not in mode.connector_variants:
-            if (
-                not isinstance(mode.default_connector_variant, str)
-                or mode.default_connector_variant not in mode.connector_variants
-            ):
-                raise PDInjectionError(
-                    f"PD mode '{mode.name}' declares connector variants but no "
-                    "usable default_connector_variant"
-                )
-            logger.warning(
-                "Unsupported PD connector variant metadata for model %s; using %s",
-                getattr(model, "id", None),
-                mode.default_connector_variant,
-            )
-            variant = mode.default_connector_variant
-        context["pd_connector"] = mode.connector_variants[variant]
+        context["pd_connector"] = _pd_connector(model, mode)
     # The running role's own fields, unprefixed: a declaration referring to
     # its own parallelism writes {{tensor_parallel_size}}, and only the
     # cross-role case needs the prefix.
@@ -639,6 +810,34 @@ def _pd_variables(
         )
     )
     return context
+
+
+def _pd_connector(model, mode: PDMode) -> str:
+    if getattr(model, "_frozen_pd_mode", None) is not None:
+        prefill = mode.role("prefill")
+        connector = prefill.connector.get("kv_connector") if prefill else None
+        # A saved connector also supplies the variable in user-edited recipe JSON.
+        if isinstance(connector, str) and connector in mode.connector_variants.values():
+            return connector
+    variant = (getattr(model, "meta", None) or {}).get(
+        "pd_connector_variant"
+    ) or mode.default_connector_variant
+    if not isinstance(variant, str) or variant not in mode.connector_variants:
+        if (
+            not isinstance(mode.default_connector_variant, str)
+            or mode.default_connector_variant not in mode.connector_variants
+        ):
+            raise PDInjectionError(
+                f"PD mode '{mode.name}' declares connector variants but no "
+                "usable default_connector_variant"
+            )
+        logger.warning(
+            "Unsupported PD connector variant metadata for model %s; using %s",
+            getattr(model, "id", None),
+            mode.default_connector_variant,
+        )
+        variant = mode.default_connector_variant
+    return mode.connector_variants[variant]
 
 
 def _port_variables(instance) -> Dict[str, object]:
@@ -922,8 +1121,11 @@ def _render_tree(value: Any, variables: Dict[str, object], where: str) -> Any:
     measured running, and a quoted "8" is a different document.
     """
     if isinstance(value, str):
-        rendered = render(value, variables, context=where)
-        return _coerce(value, rendered)
+        if _WHOLE_PLACEHOLDER.fullmatch(value):
+            source = variables.get(value[2:-2])
+            if type(source) is int:
+                return source
+        return render(value, variables, context=where)
     if isinstance(value, dict):
         return {
             key: _render_tree(item, variables, f"{where}.{key}")
@@ -932,23 +1134,6 @@ def _render_tree(value: Any, variables: Dict[str, object], where: str) -> Any:
     if isinstance(value, (list, tuple)):
         return [_render_tree(item, variables, where) for item in value]
     return value
-
-
-def _coerce(template: str, rendered: Optional[str]) -> Any:
-    """Give a whole-placeholder value back its source's type.
-
-    Only when something was actually substituted: a placeholder left
-    unresolved stays the literal it is, which is the whole point of leaving it
-    there.
-    """
-    if rendered is None or rendered == template:
-        return rendered
-    if not _WHOLE_PLACEHOLDER.match(template):
-        return rendered
-    try:
-        return int(rendered)
-    except (TypeError, ValueError):
-        return rendered
 
 
 def _user_owns_kv_transfer_config(role: PDModeRole, effective) -> bool:
@@ -975,8 +1160,7 @@ def _user_owns_kv_transfer_config(role: PDModeRole, effective) -> bool:
 
     parameters = flatten_to_argv(getattr(effective, "backend_parameters", None) or [])
     return any(
-        token == KV_TRANSFER_CONFIG_FLAG
-        or token.startswith(KV_TRANSFER_CONFIG_FLAG + "=")
+        token.partition("=")[0].replace("_", "-") == KV_TRANSFER_CONFIG_FLAG
         for token in parameters
     )
 

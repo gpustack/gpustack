@@ -3793,17 +3793,20 @@ def test_ascend_pd_unsupported_device_still_disables_cache(caplog):
 
 
 @pytest.mark.parametrize(
-    "command,inherited",
+    "command,inherited,includes_encoder",
     [
-        (None, False),
-        ("router {% for p in prefill %}--peer {{p.url}} {% endfor %}", False),
-        ("router --peers {{prefill_urls | join(',')}}", False),
-        ("router {% for p in prefill %}--peer {{p.url}} {% endfor %}", True),
-        ("router --peers {{prefill_urls | join(',')}}", True),
+        (None, False, False),
+        ("router {% for p in prefill %}--peer {{p.url}} {% endfor %}", False, False),
+        ("router --peers {{prefill_urls | join(',')}}", False, False),
+        ("router {% for p in prefill %}--peer {{p.url}} {% endfor %}", True, False),
+        ("router --peers {{prefill_urls | join(',')}}", True, False),
+        ("router --encoders {{encoder_urls | join(',')}}", False, True),
+        ("router --encoders {{encoder_urls | join(',')}}", True, True),
     ],
 )
+@pytest.mark.parametrize('catalog_mode', ['vllm-mooncake', 'sglang-nixl'])
 def test_managed_router_records_the_same_peers_it_renders(
-    monkeypatch, command, inherited
+    monkeypatch, command, inherited, includes_encoder, catalog_mode
 ):
     from unittest.mock import MagicMock
     from gpustack.schemas.models import (
@@ -3821,9 +3824,7 @@ def test_managed_router_records_the_same_peers_it_renders(
         name="m",
         source=SourceEnum.HUGGING_FACE,
         huggingface_repo_id="org/repo",
-        disaggregation=DisaggregationSpec(
-            mode="custom" if inherited else "vllm-mooncake"
-        ),
+        disaggregation=DisaggregationSpec(mode="custom" if inherited else catalog_mode),
         run_command="engine --model /model",
         roles=[
             RoleSpec(
@@ -3849,6 +3850,9 @@ def test_managed_router_records_the_same_peers_it_renders(
         last_restart_time=None,
     )
     draining = types.SimpleNamespace(**{**vars(peer), "id": 2, "draining_since": "now"})
+    encoder = types.SimpleNamespace(
+        **{**vars(peer), 'id': 4, 'role': 'encoder', 'port': 8004, 'named_ports': {}}
+    )
     server = _StubServer.__new__(_StubServer)
     if inherited:
         from gpustack.schemas.inference_backend import InferenceBackend
@@ -3866,7 +3870,11 @@ def test_managed_router_records_the_same_peers_it_renders(
         id=3,
     )
     server._clientset = MagicMock()
-    server._clientset.model_instances.list.return_value.items = [peer, draining]
+    server._clientset.model_instances.list.return_value.items = [
+        peer,
+        draining,
+        encoder,
+    ]
     server._clientset.workers.get.return_value = types.SimpleNamespace(ip="10.0.0.1")
     server._template_variables = MagicMock(return_value={})
     server._pd_template_variables = MagicMock(return_value={})
@@ -3877,11 +3885,14 @@ def test_managed_router_records_the_same_peers_it_renders(
     monkeypatch.setattr(renderer, "apply_managed_router", apply)
     server._apply_managed_router(model)
     assert apply.call_args.kwargs["peers"] == {
-        "prefill": [renderer.PeerAddress("10.0.0.1", 8000, {"bootstrap": 9000})]
+        "prefill": [renderer.PeerAddress("10.0.0.1", 8000, {"bootstrap": 9000})],
+        'encoder': [renderer.PeerAddress('10.0.0.1', 8004, {})],
     }
     assert "intra_node_data_parallel_size" not in apply.call_args.kwargs["variables"]
+    startup_peers = [peer, encoder] if includes_encoder else [peer]
     server._update_model_instance.assert_called_once_with(
-        3, router_peer_snapshot=router_peer_snapshot([peer], "g", {7: "10.0.0.1"})
+        3,
+        router_peer_snapshot=router_peer_snapshot(startup_peers, "g", {7: "10.0.0.1"}),
     )
 
 
@@ -4467,22 +4478,42 @@ def _managed_pd_backend_case(mode, env=None, *, hybrid=False):
 
 @pytest.mark.parametrize('hybrid', [False, True])
 @pytest.mark.parametrize(
-    'mode,key,value',
+    'mode,key,configured,rendered,expect_warning',
     [
-        ('vllm-nixl', 'VLLM_NIXL_SIDE_CHANNEL_PORT', '49999'),
-        ('vllm-nixl', 'VLLM_NIXL_SIDE_CHANNEL_HOST', '10.99.0.1'),
-        ('vllm-ascend-mooncake', 'HCCL_IF_IP', '10.99.0.1'),
+        ('vllm-nixl', 'VLLM_NIXL_SIDE_CHANNEL_PORT', '49999', '49999', True),
+        ('vllm-nixl', 'VLLM_NIXL_SIDE_CHANNEL_HOST', '10.99.0.1', '10.99.0.1', True),
+        ('vllm-ascend-mooncake', 'HCCL_IF_IP', '10.99.0.1', '10.99.0.1', True),
+        (
+            'vllm-nixl',
+            'VLLM_NIXL_SIDE_CHANNEL_PORT',
+            '{{ports.kv_side_channel}}',
+            '40100',
+            False,
+        ),
+        ('vllm-ascend-mooncake', 'HCCL_IF_IP', '{{worker_ip}}', '10.0.0.7', False),
     ],
 )
-def test_managed_pd_rejects_reserved_endpoint_env_conflicts(mode, key, value, hybrid):
-    backend, plan = _managed_pd_backend_case(mode, {key: value}, hybrid=hybrid)
+def test_managed_pd_uses_explicit_endpoint_env_values(
+    mode, key, configured, rendered, expect_warning, hybrid, caplog
+):
+    backend, plan = _managed_pd_backend_case(mode, {key: configured}, hybrid=hybrid)
     configure = (
         backend._configure_hybrid_workload
         if hybrid
         else backend._configure_external_workload
     )
-    with pytest.raises(ValueError, match='reserved connector'):
-        configure(plan, ['vllm', 'serve'], ['/models/moe'])
+    configure(plan, ['vllm', 'serve'], ['/models/moe'])
+    assert (key in caplog.text) == expect_warning
+    if hybrid:
+        assert {env.name: env.value for env in plan.containers[0].envs}[key] == rendered
+        return
+    tasks = json.loads(
+        next(
+            f.content for f in plan.containers[0].files if f.path.endswith('tasks.json')
+        )
+    )['tasks']
+    assert tasks
+    assert all(task['env'][key] == rendered for task in tasks)
 
 
 @pytest.mark.parametrize('port', [None, 40200, 49999])
@@ -5873,12 +5904,31 @@ def test_multi_port_nixl_pd_inherits_connector_and_reports_global_rank_apis(
     ]
 
 
-def test_external_mooncake_rank_tasks_have_distinct_bootstrap_ports():
-    backend, plan = _managed_pd_backend_case('vllm-mooncake')
-    backend._model_instance.named_ports['bootstrap'] = PortBand(base=40300, count=2)
-    backend._configure_external_workload(
-        plan, ['vllm', 'serve'], ['/models/moe', *backend._model.backend_parameters]
+@pytest.mark.parametrize(
+    'configured,router_command',
+    [
+        ('{{ports.bootstrap}}', None),
+        ('49999', None),
+        ('4{{dp_rank}}999', 'external-router'),
+    ],
+)
+def test_external_mooncake_launch_keeps_managed_router_bootstrap_in_sync(
+    configured, router_command, caplog
+):
+    from gpustack.schemas.models import RoleSpec
+
+    key = 'VLLM_MOONCAKE_BOOTSTRAP_PORT'
+    backend, plan = _managed_pd_backend_case('vllm-mooncake', env={key: configured})
+    backend._model_spec.roles.append(
+        RoleSpec(name='router', run_command=router_command)
     )
+    backend._model_instance.named_ports['bootstrap'] = PortBand(base=40300, count=2)
+    argv = ['/models/moe', *backend._model.backend_parameters]
+    if configured == '49999' and router_command is None:
+        with pytest.raises(ValueError, match=key):
+            backend._configure_external_workload(plan, ['vllm', 'serve'], argv)
+        return
+    backend._configure_external_workload(plan, ['vllm', 'serve'], argv)
     tasks = json.loads(
         next(
             file.content
@@ -5886,10 +5936,9 @@ def test_external_mooncake_rank_tasks_have_distinct_bootstrap_ports():
             if file.path.endswith('tasks.json')
         )
     )['tasks']
-    assert [task['env']['VLLM_MOONCAKE_BOOTSTRAP_PORT'] for task in tasks] == [
-        '40300',
-        '40301',
-    ]
+    expected = ['40999', '41999'] if router_command else ['40300', '40301']
+    assert [task['env'][key] for task in tasks] == expected
+    assert (key in caplog.text) == bool(router_command)
 
 
 @pytest.mark.parametrize('alias', ['--attn-dp-size', '--attention-data-parallel-size'])

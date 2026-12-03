@@ -4,8 +4,9 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 from pydantic import ValidationError
 from sqlalchemy.dialects import mysql, postgresql
-from sqlalchemy import func
+from sqlalchemy import event, func
 from sqlalchemy.engine.result import IteratorResult, SimpleResultMetaData
+from sqlalchemy.ext.asyncio import create_async_engine
 from sqlalchemy.orm import Session
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
@@ -14,22 +15,27 @@ from gpustack.api.exceptions import NotFoundException
 from gpustack.api.tenant import TenantContext
 from gpustack.schemas.model_revisions import ModelRevision
 from gpustack.schemas.models import (
+    DisaggregationSpec,
     Model,
     ModelUpdate,
+    PDRevisionState,
     RoleSpec,
     ScalingSchedule,
     ScalingScheduleRule,
     LoraListEntry,
 )
+from gpustack.server import model_revisions
 from gpustack.server.model_revisions import (
     REVISION_FIELDS,
     append_revision,
     deployment_spec,
     ensure_baseline,
     latest_revision,
+    pd_revision_status,
     lock_model,
     prepare_history_read,
     prune_revisions,
+    public_pd_plan,
     record_update,
 )
 
@@ -47,6 +53,43 @@ def model(**values):
             **values,
         )
     )
+
+
+@pytest.mark.parametrize(
+    "image_name",
+    [None, "example/router:1", "example/router@sha256:" + "b" * 64],
+)
+def test_public_pd_plan_keeps_enabled_features_and_redacts_runtime_inputs(image_name):
+    digest = "sha256:" + "a" * 64
+    summary = public_pd_plan(
+        {
+            "mode": "vllm-nixl",
+            "topology": "pd",
+            "recipe_revision": 2,
+            "router": "vLLM Router",
+            "features": ["kv_event_routing"],
+            "catalog_digest": "fixture",
+            "mode_spec": {"name": "vllm-nixl"},
+            "roles": {
+                "router": {
+                    "command_source": "backend",
+                    "image_name": image_name,
+                    "artifact": {
+                        "image_name": "example/router:1",
+                        "manifest_digest": digest,
+                    },
+                    "run_command": "--secret fixture-sensitive",
+                    "env": {"TEST_TOKEN": "fixture-sensitive"},
+                }
+            },
+        }
+    )
+    assert summary.features == ["kv_event_routing"]
+    assert summary.roles["router"].image_name == (
+        image_name or f"example/router@{digest}"
+    )
+    assert summary.roles["router"].manifest_digest == digest
+    assert "fixture-sensitive" not in summary.model_dump_json()
 
 
 class HistorySession:
@@ -89,7 +132,9 @@ class HistorySession:
             r
             for r in self.rows
             if not (
-                r.model_id == params['model_id_1'] and r.revision < params['revision_1']
+                r.model_id == params['model_id_1']
+                and r.revision < params['revision_1']
+                and r.id not in params.get('id_1', [])
             )
         ]
 
@@ -106,6 +151,7 @@ def test_revision_fields_explicitly_classify_model_update_fields():
         # Annotations and history policy do not change deployment configuration.
         "description",
         "revision_history_limit",
+        "pd_plan_commit",
         # Runtime observations and derived model capabilities are not user intent.
         "ready_replicas",
         "meta",
@@ -230,6 +276,91 @@ async def test_retention_keeps_latest_and_versions_continue_increasing(limit):
 
 
 @pytest.mark.asyncio
+async def test_pd_revision_status_projects_numbers_without_loading_configuration():
+    current = model()
+    current.pd_revision_state = PDRevisionState(
+        running_revision_id=25, target_revision_id=26, last_successful_revision_id=25
+    )
+    session = SimpleNamespace(
+        exec=AsyncMock(
+            return_value=SimpleNamespace(all=lambda: [(25, 12), (26, 13), (28, 14)])
+        )
+    )
+
+    view = await pd_revision_status(session, current)
+
+    assert view.model_dump() == {
+        "saved_revision": 14,
+        "running_revision": 12,
+        "target_revision": 13,
+        "last_successful_revision": 12,
+    }
+    statement = session.exec.await_args.args[0]
+    assert "model_revisions.spec" not in str(statement)
+    assert "model_revisions.plan" not in str(statement)
+    assert "model_revisions.model_id" in str(statement)
+
+
+@pytest.mark.asyncio
+async def test_running_legacy_status_exposes_newly_saved_plan():
+    engine = create_async_engine("sqlite+aiosqlite://")
+    try:
+        async with engine.begin() as conn:
+            await conn.run_sync(ModelRevision.__table__.create)
+        current = model(
+            replicas=1,
+            disaggregation=DisaggregationSpec(mode="vllm-nixl"),
+            pd_revision_state=PDRevisionState(legacy_review_required=True),
+        )
+        async with AsyncSession(engine, expire_on_commit=False) as session:
+            latest = await ensure_baseline(session, current)
+            before = deployment_spec(current)
+            current.description = "Updated description"
+            latest = await record_update(session, current, before, latest)
+            assert latest.plan is None
+            assert await pd_revision_status(session, current) is None
+            assert await model_revisions.list_pd_revision_status(
+                session, [current]
+            ) == ({}, {})
+
+            saved = await record_update(
+                session, current, before, latest, plan={"recipe_revision": 2}
+            )
+            view = await pd_revision_status(session, current)
+
+            assert view is not None
+            assert view.saved_revision == saved.revision
+            assert view.running_revision is None
+            assert view.target_revision is None
+            assert current.pd_revision_state.legacy_review_required
+            heads, statuses = await model_revisions.list_pd_revision_status(
+                session, [current]
+            )
+            assert heads[current.id].id == saved.id
+            assert statuses == {current.id: view}
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_pruning_keeps_referenced_revisions_beyond_history_limit():
+    session = HistorySession()
+    current = model(revision_history_limit=0)
+    first = await append_revision(session, current, 1)
+    await append_revision(session, current, 2)
+    target = await append_revision(session, current, 3)
+    successful = await append_revision(session, current, 4)
+    await append_revision(session, current, 5)
+    current.pd_revision_state = PDRevisionState(
+        running_revision_id=first.id,
+        target_revision_id=target.id,
+        last_successful_revision_id=successful.id,
+    )
+    await prune_revisions(session, current)
+    assert [row.revision for row in session.rows] == [1, 3, 4, 5]
+
+
+@pytest.mark.asyncio
 async def test_noop_and_status_changes_do_not_add_versions():
     session = HistorySession()
     current = model()
@@ -241,6 +372,42 @@ async def test_noop_and_status_changes_do_not_add_versions():
     current.description = "edited description"
     await record_update(session, current, before, latest, 99)
     assert len(session.rows) == 1
+
+
+@pytest.mark.asyncio
+async def test_explicit_plan_change_creates_a_detached_revision_without_spec_edits():
+    session = HistorySession()
+    current = model()
+    before = deployment_spec(current)
+    plan = {"schema_version": 1, "roles": {"router": {"backend_version": "1.2"}}}
+    latest = await append_revision(session, current, 1, plan=plan)
+    assert latest.plan == plan
+
+    plan["roles"]["router"]["backend_version"] = "1.3"
+    assert latest.plan["roles"]["router"]["backend_version"] == "1.2"
+    await record_update(session, current, before, latest, plan=plan)
+    assert len(session.rows) == 2
+    assert session.rows[-1].plan == plan
+    assert session.rows[-1].spec == latest.spec
+    session.commit.assert_not_awaited()
+
+    await record_update(session, current, before, session.rows[-1], plan=plan)
+    assert len(session.rows) == 2
+
+
+@pytest.mark.asyncio
+async def test_omitted_and_explicit_empty_plans_are_distinct():
+    session = HistorySession()
+    current = model()
+    plan = {"schema_version": 1}
+    latest = await append_revision(session, current, 1, plan=plan)
+    before = deployment_spec(current)
+
+    await record_update(session, current, before, latest)
+    assert len(session.rows) == 1
+    await record_update(session, current, before, latest, plan=None)
+    assert len(session.rows) == 2
+    assert session.rows[-1].plan is None
 
 
 @pytest.mark.asyncio
@@ -275,6 +442,72 @@ async def test_sqlmodel_single_column_queries_return_scalars(
     )
     async with AsyncSession() as session:
         assert (await session.exec(statement)).one() == value
+
+
+@pytest.mark.asyncio
+async def test_list_batches_revision_heads_and_references_without_cross_model_state():
+    engine = create_async_engine("sqlite+aiosqlite://")
+    try:
+        async with engine.begin() as conn:
+            await conn.run_sync(ModelRevision.__table__.create)
+        first = model(
+            id=1,
+            pd_revision_state=PDRevisionState(
+                running_revision_id=11,
+                target_revision_id=12,
+                last_successful_revision_id=10,
+            ),
+        )
+        second = model(
+            id=2,
+            pd_revision_state=PDRevisionState(
+                running_revision_id=21, last_successful_revision_id=11
+            ),
+        )
+        legacy = model(
+            id=3, pd_revision_state=PDRevisionState(legacy_review_required=True)
+        )
+        unbound = model(id=4)
+        page = [first, second, legacy, unbound]
+        async with AsyncSession(engine, expire_on_commit=False) as session:
+            session.add_all(
+                [
+                    ModelRevision(
+                        id=id, model_id=owner, revision=revision, spec={}, plan=plan
+                    )
+                    for id, owner, revision, plan in [
+                        (10, 1, 1, None),
+                        (11, 1, 2, None),
+                        (12, 1, 3, None),
+                        (13, 1, 4, {"recipe_revision": 5}),
+                        (21, 2, 1, {"recipe_revision": 2}),
+                        (30, 3, 1, None),
+                        (40, 4, 1, None),
+                        (50, 5, 1, None),
+                    ]
+                ]
+            )
+            await session.commit()
+            expected = {
+                item.id: await pd_revision_status(session, item) for item in page
+            }
+            queries = []
+
+            @event.listens_for(engine.sync_engine, "before_cursor_execute")
+            def count_queries(_, __, statement, *args):
+                queries.append(statement)
+
+            heads, statuses = await model_revisions.list_pd_revision_status(
+                session, page
+            )
+            assert statuses == {key: value for key, value in expected.items() if value}
+            assert statuses[2].last_successful_revision is None
+            assert {key: item.id for key, item in heads.items()} == {1: 13, 2: 21}
+            assert heads[1].plan == {"recipe_revision": 5}
+            assert len(queries) == 2
+            assert "model_revisions.spec" not in " ".join(queries)
+    finally:
+        await engine.dispose()
 
 
 @pytest.mark.asyncio

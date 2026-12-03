@@ -1412,12 +1412,41 @@ class ModelInstanceService:
             candidate.model_config_snapshot = None
         candidate.distributed_servers = servers
         if servers.group_recovery is None:
+            from gpustack.server.pd_runtime import load_pd_execution_model
+
             model = await Model.one_by_id(self.session, instance.model_id, refresh=True)
             if model is None:
                 raise ConflictException(
                     message='Model is unavailable for launch policy'
                 )
-            servers.group_recovery = requires_group_recovery(candidate, model)
+            revision_id = instance.pd_revision_id
+            try:
+                effective = await load_pd_execution_model(
+                    self.session, model, revision_id
+                )
+            except ConflictException:
+                # An existing member can report its state without a usable
+                # plan. A launch still requires a resolved recovery policy.
+                if not (
+                    instance.id is not None
+                    and revision_id is not None
+                    and candidate.pd_revision_id == revision_id
+                    and candidate.group_id == instance.group_id
+                    and candidate.worker_id == instance.worker_id
+                    and not new_round
+                    and candidate.state
+                    in (
+                        ModelInstanceStateEnum.RUNNING,
+                        ModelInstanceStateEnum.UNREACHABLE,
+                        ModelInstanceStateEnum.ERROR,
+                    )
+                    and (source is None or fields)
+                ):
+                    raise
+                if source is None:
+                    return None
+                return {**fields, 'distributed_servers': servers}
+            servers.group_recovery = requires_group_recovery(candidate, effective)
         if (
             new_round
             and instance.distributed_servers is not None
@@ -1536,8 +1565,12 @@ class ModelInstanceService:
         return due
 
     async def _legacy_recovery(self, instance, allow_restart):
+        from gpustack.server.pd_runtime import legacy_pd_member_requires_preview
+
         model = await Model.one_by_id(self.session, instance.model_id, refresh=True)
-        if model is None or not requires_group_recovery(instance, model):
+        if model is None or legacy_pd_member_requires_preview(model, instance):
+            return {}, None
+        if not requires_group_recovery(instance, model):
             return {}, None
         if instance.draining_since is not None:
             return {}, None
@@ -1896,6 +1929,35 @@ class ModelInstanceService:
                 return False
         return True
 
+    async def _model_for_managed_restart(self, instance: ModelInstance):
+        from gpustack.server.pd_runtime import (
+            bound_member_may_launch,
+            legacy_pd_member_requires_preview,
+            load_pd_execution_model,
+        )
+
+        model = await Model.one_by_id(self.session, instance.model_id, refresh=True)
+        if (
+            model is None
+            or model.deleted_at is not None
+            or model.replicas == 0
+            or model.restarting_since is not None
+        ):
+            return None
+        revision_id = getattr(instance, "pd_revision_id", None)
+        if revision_id is not None:
+            if not bound_member_may_launch(model, instance):
+                return None
+            try:
+                return await load_pd_execution_model(self.session, model, revision_id)
+            except ConflictException:
+                return None
+        if legacy_pd_member_requires_preview(model, instance) or (
+            instance.group_id and model.stale
+        ):
+            return None
+        return model
+
     async def _managed_restart(
         self, instance: ModelInstance, workloads: Optional[List[ModelInstanceWorkload]]
     ) -> Tuple[dict, Optional[float]]:
@@ -1905,15 +1967,8 @@ class ModelInstanceService:
             item.state != ModelInstanceWorkloadStateEnum.STOPPED for item in workloads
         ):
             return {}, None
-        model = await Model.one_by_id(self.session, instance.model_id, refresh=True)
-        if (
-            model is None
-            or model.deleted_at is not None
-            or not model.restart_on_error
-            or model.replicas == 0
-            or model.restarting_since is not None
-            or (instance.group_id and model.stale)
-        ):
+        model = await self._model_for_managed_restart(instance)
+        if model is None or not model.restart_on_error:
             return {}, None
         count = instance.restart_count or 0
         delay = min(10 * 2 ** min(count - 1, 5), 300) if count else 0

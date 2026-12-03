@@ -285,3 +285,20 @@ def test_managed_router_snapshot_uses_materialized_configuration(monkeypatch):
     assert server._model_config_snapshot.env == rendered.env
     rendered.backend_parameters.append("--later")
     assert server._model_config_snapshot.backend_parameters == []
+
+
+def test_bound_manifest_keeps_the_registry_selected_by_the_plan():
+    from types import SimpleNamespace
+
+    from gpustack.worker.backends.base import InferenceServer
+
+    artifact = "gpustack/runner@sha256:" + "a" * 64
+    server = SimpleNamespace(
+        _resolve_image=lambda backend: (artifact, None),
+        _model_instance=SimpleNamespace(pd_revision_id=7),
+        _config=SimpleNamespace(
+            system_default_container_registry="quay.io", container_namespace=None
+        ),
+        _fallback_registry="quay.io",
+    )
+    assert InferenceServer._get_configured_image(server) == artifact

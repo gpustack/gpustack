@@ -35,17 +35,9 @@ from gpustack.policies.utils import (
     group_workers_by_gpu_memory_size,
     worker_largest_gpu_memory,
 )
-from gpustack.policies.worker_filters.backend_framework_filter import (
-    BackendFrameworkFilter,
-)
-from gpustack.policies.worker_filters.cluster_filter import ClusterFilter
-from gpustack.policies.worker_filters.gpu_matching_filter import GPUMatchingFilter
-from gpustack.policies.worker_filters.label_matching_filter import LabelMatchingFilter
-from gpustack.policies.worker_filters.local_path_filter import LocalPathFilter
-from gpustack.policies.worker_filters.pd_mode_filter import PDModeRuntimeFilter
-from gpustack.policies.worker_filters.status_filter import StatusFilter
 from gpustack.schemas.models import (
     Model,
+    RoleNameEnum,
     role_effective_model,
     role_container_resources,
     role_takes_no_accelerator,
@@ -53,6 +45,7 @@ from gpustack.schemas.models import (
 from gpustack.schemas.workers import Worker
 from gpustack.policies.resource_view import ResourceView
 from gpustack.scheduler.offer_slot import _stand_in_for, count_offer_slots
+from gpustack.scheduler.pd_artifact_platform import filter_pd_artifact_workers
 
 logger = logging.getLogger(__name__)
 
@@ -891,16 +884,11 @@ class GroupCapacity:
         model = role_effective_model(self._model, role)
         self._projected[role] = _RoleProjection(model, cpu_only, ram_claim)
 
-        chain = WorkerFilterChain(
-            [
-                ClusterFilter(model),
-                GPUMatchingFilter(model),
-                LabelMatchingFilter(model),
-                StatusFilter(model),
-                BackendFrameworkFilter(model),
-                LocalPathFilter(model),
-                PDModeRuntimeFilter(model),
-            ]
+        from gpustack.scheduler.scheduler import placement_worker_filters
+
+        chain = WorkerFilterChain(placement_worker_filters(model, role))
+        platform_workers, platform_messages = filter_pd_artifact_workers(
+            self._model, role, list(self._workers.values())
         )
         try:
             # The second half of that tuple is why a worker is not here, in
@@ -911,18 +899,18 @@ class GroupCapacity:
             # refusal could count members but never say that the count is zero
             # because a selector matched nothing — the two paths described the
             # same cluster and only one of them named the reason.
-            kept, messages = await chain.filter(list(self._workers.values()))
+            kept, messages = await chain.filter(platform_workers)
         except Exception as e:
             # A broken filter is not an empty cluster. Returning nothing here
             # would make every domain look too small and the refusal would
             # blame capacity.
             logger.warning(
-                "Could not filter workers for role %r; treating every worker "
-                "as eligible and letting the selectors decide: %s",
+                "Could not filter workers for role %r; letting the selectors "
+                "decide among platform-compatible workers: %s",
                 role,
                 e,
             )
-            kept = list(self._workers.values())
+            kept = platform_workers
             # No messages either: the chain stopped part-way, so whatever it
             # had said so far describes a narrowing that was then thrown away.
             # Repeating it beside a fleet we are deliberately treating as
@@ -933,7 +921,7 @@ class GroupCapacity:
         # this runs once per role (the result is cached on `_eligible`) while
         # `notes_for` runs once per refusal read.
         filter_notes = self._filter_notes.setdefault(role, [])
-        for message in messages:
+        for message in platform_messages + messages:
             text = (message or "").strip()
             if text and text not in filter_notes:
                 filter_notes.append(text)
@@ -1067,7 +1055,7 @@ def role_demands(model: Model) -> List[dict]:
 
 
 def attendant_demands(model: Model) -> List[dict]:
-    """The group's members that occupy no accelerator -- the router.
+    """The group's members that occupy no accelerator.
 
     The complement of `role_demands`, and the two must stay complementary: a
     role counted in both would be placed twice, and a role in neither is the
@@ -1082,7 +1070,12 @@ def attendant_demands(model: Model) -> List[dict]:
     in it; they are checked after the gang is placed, against what it left.
     """
     return [
-        {"role": spec.name, "replicas": max(int(spec.replicas or 0), 0), "weight": 0.0}
+        {
+            "role": spec.name,
+            "replicas": max(int(spec.replicas or 0), 0),
+            "weight": 0.0,
+            "cluster_wide": spec.name == RoleNameEnum.KV_CONDUCTOR,
+        }
         for spec in model.roles or []
         if role_takes_no_accelerator(model, spec.name)
         and max(int(spec.replicas or 0), 0) > 0

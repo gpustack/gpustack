@@ -32,7 +32,10 @@ def _instance(role, port, state=ModelInstanceStateEnum.RUNNING, ip="10.0.0.1"):
 
 def _model():
     return SimpleNamespace(
-        id=1, name="pd", cluster_id=1, disaggregation=SimpleNamespace(mode="vllm-nixl")
+        id=1,
+        name="pd",
+        cluster_id=1,
+        disaggregation=SimpleNamespace(mode="vllm-nixl", topology=None),
     )
 
 
@@ -632,12 +635,18 @@ async def test_a_member_is_removed_by_the_id_the_registry_reports():
 
     seen = []
     uuid = "cd144cb9-2026-4854-9478-7b67c10de9ca"
+    encoder = {
+        "id": "encoder-registry-owner",
+        "url": "http://10.0.0.3:40098",
+        "worker_type": "encoder",
+    }
     workers = [
         {
             "id": uuid,
             "url": "http://10.0.0.1:40099",
             "worker_type": "prefill",
-        }
+        },
+        encoder,
     ]
 
     class _Response:
@@ -689,6 +698,7 @@ async def test_a_member_is_removed_by_the_id_the_registry_reports():
     assert not any("40099" in url for url in deletes), deletes
     assert outcome.ok is True
     assert outcome.registered == ["http://10.0.0.1:40010"]
+    assert encoder in workers
 
 
 @pytest.mark.asyncio
@@ -921,7 +931,9 @@ async def test_an_unchanged_group_does_not_reach_the_router_a_second_time(
         id=4244,
         roles=[SimpleNamespace(name="router", run_command=None)],
         name="pd",
-        disaggregation=SimpleNamespace(mode=SimpleNamespace(value="vllm-nixl")),
+        disaggregation=SimpleNamespace(
+            mode=SimpleNamespace(value="vllm-nixl"), topology=None
+        ),
         restart_on_error=False,
     )
     instances = [
@@ -1001,6 +1013,27 @@ def test_dynamic_pd_members_use_current_worker_addresses_consistently(addresses)
     assert {row['ip'] for row in snapshot} == set(addresses.values())
     assert not ports
     assert not any('10.0.0.' in url for url in members)
+
+
+def test_dynamic_member_snapshot_tracks_only_pd_registry_peers():
+    from gpustack.utils.pd_router_membership import router_peer_snapshot
+
+    prefill = _managed_member()
+    encoder = _managed_member()
+    encoder.id = 8
+    encoder.role = "encoder"
+    for workload in encoder.distributed_servers.workloads:
+        workload.dp_rank_placements[0].api_port += 10
+    members = [prefill, encoder]
+
+    assert {peer["role"] for peer in router_peer_snapshot(members, "g1")} == {
+        "prefill",
+        "encoder",
+    }
+    snapshot = pd_membership.desired_member_snapshot(members)
+    assert {f"http://{peer['ip']}:{peer['port']}" for peer in snapshot} == set(
+        desired_members(_model(), members)
+    )
 
 
 def test_managed_pd_peer_resolution_keeps_headless_fragments_off_the_router():

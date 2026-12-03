@@ -2,8 +2,9 @@ import dataclasses
 import json
 import logging
 from datetime import datetime
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Dict, List, Optional, Set, Tuple, Union
 
+from pydantic import BaseModel, Field, model_validator
 from sqlalchemy import JSON, Column, Text
 from sqlmodel import SQLModel, Field as SQLField
 from sqlmodel.ext.asyncio.session import AsyncSession
@@ -26,7 +27,7 @@ from .inference_backend import (
     deployed_backend_versions,
 )
 from .source import SourceContent, SourceMixin, SourceTypeEnum
-from .common import PaginatedList
+from .common import PaginatedList, pydantic_column_type
 
 logger = logging.getLogger(__name__)
 
@@ -56,14 +57,40 @@ _RUNNER_FIELDS: Tuple[str, ...] = (
     "dependencies",
 )
 
+_ARTIFACT_FIELDS = {
+    "image_manifest_digest": "manifest_digest",
+    "image_index_digest": "index_digest",
+    "dependency_probe": "dependency_probe",
+    "bundles": "router_entrypoints",
+}
+_PACKAGE_RUNNER_FIELDS = frozenset(field.name for field in dataclasses.fields(Runner))
+
+
+# Older Runner packages lack the optional artifact fields published by runner sources.
+_OMIT_NONE = {"dataclasses_json": {"exclude": lambda value: value is None}}
+
+
+@dataclasses.dataclass(kw_only=True)
+class _ArtifactRunner(Runner):
+    image_manifest_digest: Optional[str] = dataclasses.field(
+        default=None, metadata=_OMIT_NONE
+    )
+    image_index_digest: Optional[str] = dataclasses.field(
+        default=None, metadata=_OMIT_NONE
+    )
+    dependency_probe: Optional[Dict] = dataclasses.field(
+        default=None, metadata=_OMIT_NONE
+    )
+    bundles: Optional[List[Dict]] = dataclasses.field(default=None, metadata=_OMIT_NONE)
+
+
 # Exact-match filter keys the merge helpers accept (the ``list_runners`` subset
 # the three consumers use); ``*_prefix`` filters are rejected, not ignored.
 _FILTER_KEYS = frozenset(_KEY_FIELDS)
 
 
 class RunnerOverrideEntryBase(SQLModel):
-    """A single per-platform runner override row, aligned field-for-field
-    with the packaged ``gpustack_runner.Runner`` dataclass."""
+    """The fields shared by stored and worker-facing runner overrides."""
 
     backend: str = SQLField(index=True)
     backend_version: str = SQLField(default="")
@@ -82,6 +109,7 @@ class RunnerOverrideEntryBase(SQLModel):
     dependencies: Optional[Dict[str, str]] = SQLField(
         sa_column=Column(JSON), default=None
     )
+
     # Which source produced this row (last writer wins a key), same shape as
     # ``CatalogModelEntry``. Workers merge overrides without a DB session, so the
     # replace-or-layer decision has to travel with the entries themselves.
@@ -91,15 +119,42 @@ class RunnerOverrideEntryBase(SQLModel):
     owner_principal_id: Optional[int] = SQLField(default=None, exclude=True)
 
 
+class RunnerArtifact(BaseModel):
+    manifest_digest: Optional[str] = Field(default=None, max_length=71)
+    index_digest: Optional[str] = Field(default=None, max_length=71)
+    dependency_probe: Optional[Dict] = None
+    router_entrypoints: Optional[List[Dict]] = None
+
+
 class RunnerOverrideEntry(RunnerOverrideEntryBase, BaseModelMixin, table=True):
     __tablename__ = "runner_override_entries"
     id: Optional[int] = SQLField(default=None, primary_key=True)
+    artifact: Optional[RunnerArtifact] = SQLField(
+        sa_column=Column(pydantic_column_type(RunnerArtifact, exclude_none=True)()),
+        default=None,
+    )
 
 
 class RunnerOverrideEntryPublic(RunnerOverrideEntryBase):
+    """Flat runner catalog fields consumed by Workers."""
+
     id: Optional[int]
     created_at: Optional[datetime]
     updated_at: Optional[datetime]
+    image_manifest_digest: Optional[str] = Field(default=None, max_length=71)
+    image_index_digest: Optional[str] = Field(default=None, max_length=71)
+    dependency_probe: Optional[Dict] = None
+    bundles: Optional[List[Dict]] = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def from_stored_entry(cls, value):
+        if isinstance(value, RunnerOverrideEntry):
+            return {
+                **value.model_dump(exclude={"artifact"}),
+                **_flatten_artifact(value),
+            }
+        return value
 
 
 RunnerOverrideEntriesPublic = PaginatedList[RunnerOverrideEntryPublic]
@@ -126,36 +181,17 @@ def _runner_key(obj) -> Tuple:
     return tuple(getattr(obj, field) for field in _KEY_FIELDS)
 
 
-def _to_runner(entry: RunnerOverrideEntry) -> Runner:
-    """Convert an override row into a packaged ``Runner`` (lossless 1:1)."""
-    return Runner(
-        backend=entry.backend,
-        backend_version=entry.backend_version,
-        original_backend_version=entry.original_backend_version,
-        backend_variant=entry.backend_variant,
-        service=entry.service,
-        service_version=entry.service_version,
-        platform=entry.platform,
-        docker_image=entry.docker_image,
-        deprecated=entry.deprecated,
-        dependencies=entry.dependencies,
-    )
+def _to_runner(entry: Union[RunnerOverrideEntry, RunnerOverrideEntryPublic]) -> Runner:
+    """Keep source artifact evidence available to P/D resolution."""
+    data = _entry_to_dict(entry)
+    if _ARTIFACT_FIELDS.keys() & (data.keys() - _PACKAGE_RUNNER_FIELDS):
+        return _ArtifactRunner.from_dict(data)
+    return Runner.from_dict(data)
 
 
 def _entry_from_runner(runner: Runner) -> RunnerOverrideEntry:
-    """Inverse of ``_to_runner``: a packaged ``Runner`` → an override row."""
-    return RunnerOverrideEntry(
-        backend=runner.backend,
-        backend_version=runner.backend_version,
-        original_backend_version=runner.original_backend_version,
-        backend_variant=runner.backend_variant,
-        service=runner.service,
-        service_version=runner.service_version,
-        platform=runner.platform,
-        docker_image=runner.docker_image,
-        deprecated=runner.deprecated,
-        dependencies=getattr(runner, "dependencies", None),
-    )
+    """Convert the flat catalog row to the override storage representation."""
+    return _entry_from_dict(runner.to_dict())
 
 
 def _filter_overrides(runners: Runners, **filters) -> Runners:
@@ -243,7 +279,7 @@ def _parse_runner_json(
     if not isinstance(raw_entries, list):
         raise ValueError("content must be a JSON array of runner entries")
 
-    known_fields = {field.name for field in dataclasses.fields(Runner)}
+    known_fields = set(_RUNNER_FIELDS) | set(_ARTIFACT_FIELDS)
     # One added key lands on every entry, so report the whole set once.
     unknown_fields: Set[str] = set()
     entries: List[RunnerOverrideEntry] = []
@@ -256,21 +292,14 @@ def _parse_runner_json(
             raise ValueError(
                 f"entry #{index} is missing required field(s): {', '.join(missing)}"
             )
-        # Fill the optional fields so the packaged Runner validates, then convert
-        # 1:1 to an override row.
-        runner = Runner(
-            backend=item["backend"],
-            backend_version=item.get("backend_version", ""),
-            original_backend_version=item.get("original_backend_version", ""),
-            backend_variant=item.get("backend_variant", ""),
-            service=item["service"],
-            service_version=item["service_version"],
-            platform=item["platform"],
-            docker_image=item["docker_image"],
-            deprecated=bool(item.get("deprecated", False)),
-            dependencies=item.get("dependencies"),
-        )
-        entries.append(_entry_from_runner(runner))
+        try:
+            entries.append(
+                _entry_from_dict(
+                    {key: value for key, value in item.items() if key in known_fields}
+                )
+            )
+        except ValueError as exc:
+            raise ValueError(f"entry #{index} is invalid: {exc}") from exc
     if unknown_fields:
         listed = ", ".join(sorted(unknown_fields))
         if strict:
@@ -296,9 +325,87 @@ def normalize_runner_json(raw: Optional[str], strict: bool = False) -> str:
     )
 
 
-def _entry_to_dict(entry: RunnerOverrideEntry) -> Dict:
+def _compact_entrypoint(bundle: Dict, dependencies: Dict[str, str]) -> Dict:
+    """Reuse an installed package version for its Python entrypoint."""
+    name = bundle.get("name")
+    if (
+        bundle.get("launch_mode") in ("python_launcher", "python_module")
+        and "dependency" not in bundle
+        and isinstance(name, str)
+        and name in dependencies
+        and dependencies[name] == bundle.get("version")
+    ):
+        compact = dict(bundle, dependency=name)
+        del compact["version"]
+        return compact
+    return bundle
+
+
+def _entry_from_dict(value: Dict) -> RunnerOverrideEntry:
+    entry = RunnerOverrideEntry.model_validate(value)
+    fields = {
+        stored: value[wire]
+        for wire, stored in _ARTIFACT_FIELDS.items()
+        if value.get(wire) is not None
+    }
+    if fields:
+        artifact = RunnerArtifact.model_validate(fields)
+        if artifact.router_entrypoints is not None:
+            artifact.router_entrypoints = [
+                _compact_entrypoint(bundle, entry.dependencies or {})
+                for bundle in artifact.router_entrypoints
+            ]
+        entry.artifact = artifact
+    return entry
+
+
+def _flatten_artifact(entry: RunnerOverrideEntry) -> Dict:
+    """Reconstruct the existing catalog fields from a stored artifact."""
+    if entry.artifact is None:
+        return {}
+    fields = {
+        wire: value
+        for wire, stored in _ARTIFACT_FIELDS.items()
+        if (value := getattr(entry.artifact, stored)) is not None
+    }
+    if entry.artifact.router_entrypoints is not None:
+        bundles = []
+        for bundle in entry.artifact.router_entrypoints:
+            expanded = dict(bundle)
+            dependency = expanded.pop("dependency", None)
+            if dependency is not None:
+                expanded.setdefault("name", dependency)
+                if "version" not in expanded:
+                    version = (entry.dependencies or {}).get(dependency)
+                    if version is None:
+                        logger.warning(
+                            "Skipping a Router entrypoint with an unknown dependency "
+                            "version in Runner override entry %s.",
+                            entry.id,
+                        )
+                        continue
+                    expanded["version"] = version
+            bundles.append(expanded)
+        fields["bundles"] = bundles
+    return fields
+
+
+def _entry_to_dict(
+    entry: Union[RunnerOverrideEntry, RunnerOverrideEntryPublic],
+) -> Dict:
     """Canonical dict form of an override row (the packaged Runner fields)."""
-    return {field: getattr(entry, field) for field in _RUNNER_FIELDS}
+    fields = {field: getattr(entry, field) for field in _RUNNER_FIELDS}
+    if isinstance(entry, RunnerOverrideEntry):
+        fields.update(_flatten_artifact(entry))
+    else:
+        fields.update(
+            {
+                field: getattr(entry, field)
+                for field in _ARTIFACT_FIELDS
+                if getattr(entry, field) is not None
+            }
+        )
+    return fields
 
 
 def _entries_from_sources(sources: List[SourceContent]) -> List[RunnerOverrideEntry]:

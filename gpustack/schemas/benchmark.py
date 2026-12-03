@@ -3,7 +3,15 @@ from dataclasses import dataclass
 from datetime import datetime
 from enum import Enum
 from typing import Any, ClassVar, Dict, List, Literal, Optional
-from pydantic import BaseModel
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field as PydanticField,
+    FiniteFloat,
+    TypeAdapter,
+    field_validator,
+    model_validator,
+)
 from sqlalchemy import JSON, Column
 from sqlmodel import Field, ForeignKey, Integer, SQLModel, Text
 from sqlmodel.sql.sqltypes import AutoString
@@ -25,6 +33,37 @@ from gpustack.schemas.benchmark_monitoring import BenchmarkRunSnapshot
 
 DATASET_RANDOM = "Random"
 DATASET_SHAREGPT = "ShareGPT"
+DATASET_IMAGE_TEXT = "SyntheticImageText"
+SYNTHETIC_DATASETS = frozenset({DATASET_RANDOM, DATASET_IMAGE_TEXT})
+MAX_BENCHMARK_IMAGE_PIXELS_PER_REQUEST = 16_777_216
+
+
+class BenchmarkImageDataset(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    image_request_percent: int = PydanticField(strict=True, ge=1, le=100)
+    images_per_request: int = PydanticField(strict=True, ge=1, le=8)
+    width: int = PydanticField(strict=True, ge=1, le=4096)
+    height: int = PydanticField(strict=True, ge=1, le=4096)
+    format: Literal["jpeg", "png"]
+
+    @field_validator("format", mode="before")
+    @classmethod
+    def _normalize_format(cls, value):
+        return value.lower() if isinstance(value, str) else value
+
+    @model_validator(mode="after")
+    def _limit_request_pixels(self):
+        if (
+            self.images_per_request * self.width * self.height
+            > MAX_BENCHMARK_IMAGE_PIXELS_PER_REQUEST
+        ):
+            raise ValueError(
+                "Images in a request must total at most "
+                f"{MAX_BENCHMARK_IMAGE_PIXELS_PER_REQUEST} pixels"
+            )
+        return self
+
 
 # Random-dataset seed range. The upper bound stays well below numpy's 2**32 seed
 # ceiling because a multi-stage run derives each stage's seed as base + stage
@@ -353,11 +392,12 @@ class BenchmarkBase(SQLModel):
     )
 
     profile: Optional[str] = Field(default="Custom")
-    dataset_name: Optional[str] = Field(
-        default=None
-    )  # type selector / denormalized name: Random / ShareGPT
+    dataset_name: Optional[str] = Field(default=None)
     dataset_input_tokens: Optional[int] = Field(default=None)
     dataset_output_tokens: Optional[int] = Field(default=None)
+    dataset_image: Optional[BenchmarkImageDataset] = Field(
+        sa_type=pydantic_column_type(BenchmarkImageDataset), default=None
+    )
     # The seed actually used by this run — the single source of truth. Normally
     # filled by the client (the UI shows the value before submit); left None it
     # is generated server-side at creation, then frozen (a benchmark runs once).
@@ -728,6 +768,44 @@ class BenchmarkResult(BenchmarkResultBase, BaseModelMixin, table=True):
     __tablename__ = 'benchmark_results'
 
 
+class BenchmarkRequestModalityStats(BaseModel):
+    """A stage's observations of requests sent with a shared time denominator."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    request_total: Optional[int] = PydanticField(default=None, strict=True, ge=0)
+    request_successful: Optional[int] = PydanticField(default=None, strict=True, ge=0)
+    request_errored: Optional[int] = PydanticField(default=None, strict=True, ge=0)
+    request_incomplete: Optional[int] = PydanticField(default=None, strict=True, ge=0)
+    requests_per_second_mean: Optional[FiniteFloat] = PydanticField(default=None, ge=0)
+    time_to_first_token_mean: Optional[FiniteFloat] = PydanticField(default=None, ge=0)
+    time_to_first_token_p50: Optional[FiniteFloat] = PydanticField(default=None, ge=0)
+    time_to_first_token_p95: Optional[FiniteFloat] = PydanticField(default=None, ge=0)
+    time_to_first_token_p99: Optional[FiniteFloat] = PydanticField(default=None, ge=0)
+    request_latency_mean: Optional[FiniteFloat] = PydanticField(default=None, ge=0)
+    request_latency_p50: Optional[FiniteFloat] = PydanticField(default=None, ge=0)
+    request_latency_p95: Optional[FiniteFloat] = PydanticField(default=None, ge=0)
+    request_latency_p99: Optional[FiniteFloat] = PydanticField(default=None, ge=0)
+    image_count: Optional[int] = PydanticField(default=None, strict=True, ge=0)
+    image_pixels: Optional[int] = PydanticField(default=None, strict=True, ge=0)
+    image_bytes: Optional[int] = PydanticField(default=None, strict=True, ge=0)
+
+
+class BenchmarkImageWorkload(BaseModel):
+    """The image generator and seed used for this measured point."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    generator_version: str = PydanticField(min_length=1, max_length=64)
+    seed: int = PydanticField(strict=True, ge=0, le=2**32 - 1)
+
+
+BenchmarkRequestModalities = Dict[
+    Literal["image", "text"], BenchmarkRequestModalityStats
+]
+_MODALITY_STATS = TypeAdapter(BenchmarkRequestModalities)
+
+
 class BenchmarkResultCreate(BenchmarkResultGrid):
     """
     The write contract for one uploaded point.
@@ -740,6 +818,23 @@ class BenchmarkResultCreate(BenchmarkResultGrid):
     """
 
     raw_metrics: Optional[Dict[str, Any]] = None
+
+    @field_validator("raw_metrics")
+    @classmethod
+    def _validate_request_modalities(cls, metrics):
+        if metrics is not None and metrics.get("request_modalities") is not None:
+            classes = _MODALITY_STATS.validate_python(metrics["request_modalities"])
+            metrics = {
+                **metrics,
+                "request_modalities": {
+                    name: stats.model_dump(exclude_unset=True)
+                    for name, stats in classes.items()
+                },
+            }
+        if metrics is not None and metrics.get("image_workload") is not None:
+            workload = BenchmarkImageWorkload.model_validate(metrics["image_workload"])
+            metrics = {**metrics, "image_workload": workload.model_dump()}
+        return metrics
 
 
 class BenchmarkResultPublic(BenchmarkResultBase):

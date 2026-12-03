@@ -1,5 +1,6 @@
 """Canonical startup peers for managed PD routers."""
 
+import json
 import logging
 from typing import (
     TYPE_CHECKING,
@@ -15,9 +16,12 @@ from typing import (
 
 from gpustack.schemas.pd_modes import (
     PDMode,
+    PDPeerStyleEnum,
+    PDRouter,
     PDRouterMembershipUpdateEnum,
 )
 from gpustack.utils.pd_router_command import (
+    references_router_peers,
     router_command_management,
     router_environment,
 )
@@ -28,13 +32,47 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+def router_peer_defaults(router: PDRouter) -> List[str]:
+    """The generated peer arguments with editable placeholders for live members."""
+    peers = router.peers
+    if not peers or peers.style == PDPeerStyleEnum.USER_PROVIDED:
+        return []
+    args = []
+    if peers.style == PDPeerStyleEnum.SGLANG_WORKER_URLS:
+        args.extend(("--worker-urls", "{{worker_urls}}"))
+    else:
+        for role in ("prefill", "decode"):
+            spec = getattr(peers, role) or {}
+            if peers.style == PDPeerStyleEnum.REPEATED_FLAG:
+                if spec.get("flag") and spec.get("value"):
+                    value = spec["value"].replace("{{ip}}", "{{peer.ip}}")
+                    value = value.replace("{{port}}", "{{peer.port}}")
+                    args.extend([spec["flag"], *value.split()])
+            else:
+                for field, suffix in (("host_flag", "hosts"), ("port_flag", "ports")):
+                    if flag := spec.get(field):
+                        args.extend((flag, "{{" + role + "_" + suffix + "}}"))
+    for arg in peers.json_args:
+        fields = ",".join(
+            json.dumps(name) + ":{{" + name + "_json}}" for name in arg.value
+        )
+        args.extend((arg.flag, "{" + fields + "}"))
+    return args
+
+
 def instance_router_peers(
-    instance: object, worker_ip_by_id: Optional[Mapping[int, str]] = None
+    instance: object,
+    worker_ip_by_id: Optional[Mapping[int, str]] = None,
+    *,
+    include_encoder: bool = False,
 ) -> Iterator[Tuple[str, int, Dict[str, int]]]:
     """Resolve a serving PD member without falling back from managed tasks."""
     from gpustack.utils.model_instance_workers import model_instance_endpoints
 
-    if getattr(instance, "role", None) not in ("prefill", "decode"):
+    role = getattr(instance, "role", None)
+    if role not in ("prefill", "decode") and not (
+        include_encoder and role == "encoder"
+    ):
         return
     if (
         getattr(instance, "state", None) != "running"
@@ -98,12 +136,16 @@ def active_router_peers(
     instances: Sequence[object],
     group_id: Optional[str],
     worker_ip_by_id: Optional[Mapping[int, str]] = None,
+    *,
+    include_encoder: bool = True,
 ) -> Iterator[Tuple[object, str, int, Dict[str, int]]]:
     """Yield reachable, non-draining GPU members of one generation."""
     for instance in instances:
         if getattr(instance, "group_id", None) != group_id:
             continue
-        for ip, port, ports in instance_router_peers(instance, worker_ip_by_id):
+        for ip, port, ports in instance_router_peers(
+            instance, worker_ip_by_id, include_encoder=include_encoder
+        ):
             yield instance, ip, port, ports
 
 
@@ -111,15 +153,17 @@ def router_peer_snapshot(
     instances: Sequence[object],
     group_id: Optional[str],
     worker_ip_by_id: Optional[Mapping[int, str]] = None,
+    *,
+    include_encoder: bool = True,
 ) -> List[Dict[str, Any]]:
-    """Record peer identities, addresses and bootstrap ports used at startup.
+    """Record peer identities, addresses and named ports used at startup.
 
     Identity and restart timestamps distinguish a fresh engine at the same
     URL, whose bootstrap metadata must be queried again at router startup.
     """
     result = []
     for instance, ip, port, ports in active_router_peers(
-        instances, group_id, worker_ip_by_id
+        instances, group_id, worker_ip_by_id, include_encoder=include_encoder
     ):
         restarted = getattr(instance, "last_restart_time", None)
         result.append(
@@ -134,6 +178,16 @@ def router_peer_snapshot(
             }
         )
     return sorted(result, key=lambda peer: (peer["role"], peer["ip"], peer["port"]))
+
+
+def startup_router_tracks_encoder(
+    mode: Optional[PDMode], command: Optional[str]
+) -> bool:
+    """Check whether the Router command consumes Encoder startup peers."""
+    if command:
+        return references_router_peers(command, role="encoder")
+    peers = mode.router.peers if mode and mode.router else None
+    return bool(peers and "encoder" in peers.required_roles)
 
 
 def membership_update_policy(
@@ -154,4 +208,14 @@ def membership_update_policy(
         return PDRouterMembershipUpdateEnum.MANUAL
     if policy == "restart":
         return PDRouterMembershipUpdateEnum.RESTART
+    if mode.router.membership_update == PDRouterMembershipUpdateEnum.DYNAMIC:
+        from gpustack.validation.pd.effective import overridden_parameters
+
+        if overridden_parameters(router).intersection(
+            [
+                *mode.router.platform_owned_flags,
+                *mode.router.membership_api.requires_args,
+            ]
+        ):
+            return PDRouterMembershipUpdateEnum.RESTART
     return mode.router.membership_update

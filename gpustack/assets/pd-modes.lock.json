@@ -1,0 +1,32 @@
+{
+  "mode_scope_digests": {
+    "custom": "9ccf487af14f99684bd8645bebacd9cbaf847899fd8226e1a62f5c09c564562c",
+    "sglang-mooncake": "9b1c4c0d2327f230943698f4bec8f446d8025773a1031533776cc99d32ae30be",
+    "sglang-nixl": "d50dc6f0b0de8a5e27ba28e81f56dd58eb7d7ab4cd49831ff550e9d989db0165",
+    "vllm-ascend-mooncake": "b5e7f4503f8c0d41eb87fbedc221f35bc31081da35c065a6167694bb2d6ad4eb",
+    "vllm-mooncake": "4b376cf5d78a750342b902d9e84dbc23df70e0ff828a58141d8e7c2abfdc9705",
+    "vllm-nixl": "6fc0e4cf52c3fad5d7d6615baa79dea49015a94ee9d50c281f260b5e8d1aae14"
+  },
+  "revision_digests": {
+    "custom/epd/Custom@1": "3b73dcd735376705fdb268cf15d285a68331990116f24d882c738d726c468755",
+    "custom/pd/Custom@1": "3b73dcd735376705fdb268cf15d285a68331990116f24d882c738d726c468755",
+    "sglang-mooncake/epd/SGLang Model Gateway@1": "5ccf40788eb993d6018fddef826c2e308db68a6cacea9b532c72930dc44a986f",
+    "sglang-mooncake/pd/SGLang Model Gateway@1": "51f573caae2f1a2420da6504c578389f7cb9a7a4c66269392358ddd33d088848",
+    "sglang-mooncake/pd/sgl-router@1": "dabbb0363a96aee6dcd71273de356e8c086412e6349240f67e0e30a9d631e9ba",
+    "sglang-nixl/epd/SGLang Model Gateway@1": "fd9afabd1cd89e55cde6c3b9c6fad4dc1cc289907175f12cc4d3025bc417c217",
+    "sglang-nixl/pd/SGLang Model Gateway@1": "abeac864f9b6d8093c5e0f62f6a491896f9359485862cb9ce74dfecd57b79f03",
+    "sglang-nixl/pd/sgl-router@1": "0ba9336d1f1d8a2c6f12030fc2ce432bc77d441c52f55727360ce9b42d90ee5b",
+    "sglang-nixl/pd/sgl-router@2": "f0a642c743668d4db5bb9ff259a978fd128480bdb356ec5bb7d508e55f2b23b8",
+    "vllm-ascend-mooncake/epd/vLLM Router@1": "b089eda88a5df4de26fd36ab0ff92f15b091365f59863ee4aba033da052e4271",
+    "vllm-ascend-mooncake/pd/MindIE-Motor@1": "6764900580af2dd66f268f647d82bc60411516f5906c3164effe326d3777746a",
+    "vllm-ascend-mooncake/pd/vLLM Router@1": "7af2566bbf16e0cc77582363dcba09b5dd27508bb6d22ec06068d4676822513d",
+    "vllm-ascend-mooncake/pd/vLLM Router@2": "ffee912b4cc676e26bfdbe5c2f9970e129a8491642099b53a4d7a9e5630fde5c",
+    "vllm-ascend-mooncake/pd/vLLM Router@3": "9477d1f21e02511ca734c6d9b1e4ed9516f22ffdf67c7f7edb8f7831e940295b",
+    "vllm-mooncake/epd/vLLM Router@1": "1a84b3c01765da10dfb27ff7ef733b6eca8cf218d03e23e595f1f3d823b5ee4f",
+    "vllm-mooncake/pd/vLLM Router@1": "d71024110bf6bd81efc539330656f1ca5584c30ed9197d7e45972ba2453b7e1c",
+    "vllm-nixl/epd/vLLM Router@1": "61869433a08cbe12fbbfcc36360a91872ea73c1bd216fbdda151c8ce22201381",
+    "vllm-nixl/pd/vLLM Router@1": "226b7fd07d324c0599f5739abc430d4f7a0342f7666c259224e4acd54e3fbb37",
+    "vllm-nixl/pd/vLLM Router@2": "0c47fad58bc95b9694addf32ea2f27ee077666c8c70e1134ecb22d9726db8d26"
+  },
+  "schema_version": 2
+}

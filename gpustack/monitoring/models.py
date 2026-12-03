@@ -2,6 +2,7 @@
 
 import asyncio
 from collections import defaultdict
+from dataclasses import replace
 import logging
 import math
 import re
@@ -25,6 +26,7 @@ from gpustack.schemas.model_metrics import (
 from gpustack.schemas.models import Model, ModelInstance
 
 from gpustack.utils.model_instance_workers import (
+    is_motor_metrics_router,
     model_instance_metrics_source_inventory,
 )
 from .catalog import model_metric_definitions
@@ -176,7 +178,19 @@ _PD_FIXED_ROLES = {
     'router_health': 'router',
     'router_requests': 'router',
     'router_request_duration': 'router',
+    'router_endpoint_inflight': 'router',
+    'router_endpoint_load': 'router',
+    'kv_conductor_index_blocks': 'kv-conductor',
+    'encoder_requests': 'encoder',
+    'encoder_pending_requests': 'encoder',
+    'encoder_queue_wait': 'encoder',
+    'encoder_preprocess': 'encoder',
+    'encoder_forward': 'encoder',
+    'encoder_transfer': 'encoder',
+    'encoder_e2e': 'encoder',
+    'encoder_cache_hit_rate': 'encoder',
 }
+_MOTOR_ENDPOINT_METRICS = {'router_endpoint_inflight', 'router_endpoint_load'}
 _PD_TRANSFER_KEYS = {
     'pd_kv_transfer',
     'pd_kv_transfer_post',
@@ -247,11 +261,25 @@ def _transfer_selection(definition, model):
     return selected, None, None
 
 
-def _unsupported_pd_metric(definition, backend):
+def _unsupported_pd_metric(definition, backend, motor_present):
     key = definition.key
     if key in _SGLANG_PD_KEYS and backend != 'sglang':
         return True
-    if key == 'router_health' and backend != 'sglang':
+    if key == 'router_health' and backend != 'sglang' and not motor_present:
+        return True
+    if key in _MOTOR_ENDPOINT_METRICS and not motor_present:
+        return True
+    if (
+        key.startswith('encoder_')
+        and backend == 'vllm'
+        and key
+        not in (
+            'encoder_requests',
+            'encoder_pending_requests',
+            'encoder_queue_wait',
+            'encoder_e2e',
+        )
+    ):
         return True
     return backend == 'sglang' and key in (
         'prefill',
@@ -260,7 +288,9 @@ def _unsupported_pd_metric(definition, backend):
     )
 
 
-def _roles(definition, model, backend, role):
+def _roles(
+    definition, model, backend, role, live_roles=frozenset(), motor_present=False
+):
     if definition.measurement_scope == 'service_ingress':
         return (
             ((), None, None)
@@ -272,7 +302,12 @@ def _roles(definition, model, backend, role):
         return (), 'not_applicable', 'role_not_applicable'
     selected = {'prefill', 'decode'} if pd else _engine_roles(model)
     if pd and definition.key in _PD_FIXED_ROLES:
-        selected = {_PD_FIXED_ROLES[definition.key]}
+        fixed = _PD_FIXED_ROLES[definition.key]
+        if fixed in ('encoder', 'kv-conductor') and fixed not in (
+            _engine_roles(model) | live_roles
+        ):
+            return (), 'not_applicable', 'role_not_applicable'
+        selected = {fixed}
     if pd and definition.key == 'ttft' and backend == 'sglang':
         selected = {'decode'}
     if pd and definition.key in _PD_TRANSFER_KEYS:
@@ -283,7 +318,7 @@ def _roles(definition, model, backend, role):
         selected &= {role}
     if not selected:
         return (), 'not_applicable', 'role_not_applicable'
-    if _unsupported_pd_metric(definition, backend):
+    if _unsupported_pd_metric(definition, backend, motor_present):
         return (), 'unsupported', 'metric_not_provided'
     return tuple(sorted(selected)), None, None
 
@@ -296,8 +331,10 @@ def _statistics(definition):
     return ['current' if definition.kind == 'gauge' else 'rate']
 
 
-def _observation_roles(definition, model, backend, role, ingress_context):
-    result = _roles(definition, model, backend, role)
+def _observation_roles(
+    definition, model, backend, role, ingress_context, live_roles, motor_present
+):
+    result = _roles(definition, model, backend, role, live_roles, motor_present)
     if definition.measurement_scope != 'service_ingress':
         return result
     absent = {
@@ -325,6 +362,7 @@ class _Collection:
         allow_trend_lookback=False,
         query_interval=None,
         summary_only=False,
+        motor_upstream_ids=None,
     ):
         self.model = model
         self.instances = {instance.id: instance for instance in instances}
@@ -343,6 +381,7 @@ class _Collection:
         self.allow_trend_lookback = allow_trend_lookback
         self.query_interval = query_interval
         self.summary_only = summary_only
+        self.motor_upstream_ids = motor_upstream_ids or {}
         self.slots = asyncio.Semaphore(8)
         self.completed = set()
         self.reads = {}
@@ -1193,10 +1232,105 @@ class _Collection:
                     (t, v if v in (-1, 0, 1) else None) for t, v in line.points
                 ]
                 metric.series.append(line)
+        if self.motor_upstream_ids:
+            motor_rows, motor_unresolved = await self.motor_members(
+                'gpustack:motor_router_upstream_health', metric, scope, health=True
+            )
+            rows = [*rows, *motor_rows]
+            unresolved |= motor_unresolved
         self.numeric_status(metric)
         if unresolved:
             metric.reason = 'source_identity_unresolved'
         metric.coverage = self.coverage(rows, scope)
+
+    async def motor_members(self, family, metric, scope, *, health=False):
+        # Native instance IDs are assigned by a single Router launch.
+        routers = {key[0] for key in self.motor_upstream_ids}
+        selected = tuple(ident for ident in scope.instance_ids if ident in routers)
+        launches = tuple(
+            (
+                ident,
+                self.instances[ident].worker_id,
+                self.instances[ident].restart_count or 0,
+            )
+            for ident in selected
+            if self.instances[ident].worker_id
+        )
+        if not launches:
+            return [], True
+        scope = replace(
+            scope,
+            instance_ids=tuple(item[0] for item in launches),
+            launches=launches,
+        )
+        query = build_gauge_query(
+            family,
+            scope,
+            aggregate='max',
+            group_by=(
+                'role',
+                'model_instance_id',
+                'source_kind',
+                'instance_id',
+                'endpoint_id',
+                'native_role',
+            ),
+        )
+        if self.summary_only:
+            rows, ranges = await self.read(query), []
+        else:
+            rows, ranges = await asyncio.gather(
+                self.read(query), self.read(query, ranged=True)
+            )
+        matched, unresolved = [], False
+        for result in (*rows, *ranges):
+            labels = result.get('metric') or {}
+            router_id = self.instance_id(labels)
+            if router_id is None or labels.get('source_kind') != 'motor_router':
+                continue
+            key = (
+                router_id,
+                labels.get('instance_id'),
+                labels.get('endpoint_id'),
+                labels.get('native_role'),
+            )
+            upstream_id = self.motor_upstream_ids.get(key)
+            if upstream_id not in self.upstreams:
+                unresolved = True
+                continue
+            if 'value' in result:
+                value = _instant(result)
+                if value is None or value < 0 or (health and value not in (0, 1)):
+                    continue
+                dims = self.dimensions(labels, instances=True)
+                dims.upstream_instance_id = upstream_id
+                dims.endpoint_dp_rank = key[2]
+                metric.summaries.append(
+                    MetricSummary(statistic='current', dimensions=dims, value=value)
+                )
+                matched.append(result)
+            else:
+                for line in self.series([result], 'current'):
+                    line.dimensions.model_instance_id = router_id
+                    line.dimensions.model_instance_name = self.instances[router_id].name
+                    line.dimensions.upstream_instance_id = upstream_id
+                    line.dimensions.endpoint_dp_rank = key[2]
+                    line.name = self.upstreams[upstream_id].name
+                    line.points = [
+                        (
+                            t,
+                            (
+                                v
+                                if v is not None
+                                and v >= 0
+                                and (not health or v in (0, 1))
+                                else None
+                            ),
+                        )
+                        for t, v in line.points
+                    ]
+                    metric.series.append(line)
+        return matched, unresolved
 
     async def fill(self, definition, metric, scope):
         try:
@@ -1214,6 +1348,14 @@ class _Collection:
                     setattr(metric, field, getattr(observed, field))
             elif definition.key == 'router_health':
                 await self.health(definition, metric, scope)
+            elif definition.key in _MOTOR_ENDPOINT_METRICS:
+                rows, unresolved = await self.motor_members(
+                    definition.family, metric, scope
+                )
+                self.numeric_status(metric)
+                metric.coverage = self.coverage(rows, scope)
+                if unresolved:
+                    metric.reason = 'source_identity_unresolved'
             elif definition.kind == 'histogram':
                 await self.histogram(definition, metric, scope)
             else:
@@ -1282,6 +1424,7 @@ async def collect_model_metrics(
     section: str = 'all',
     client: Optional[aiohttp.ClientSession] = None,
     upstream_instances: Optional[List[ModelInstance]] = None,
+    motor_upstream_ids: Optional[dict] = None,
     interval: Optional[MonitoringInterval] = None,
     launches: tuple = (),
     source_identities: tuple = (),
@@ -1346,6 +1489,11 @@ async def collect_model_metrics(
         for definition in model_metric_definitions(backend)
         if section == 'all' or definition.section == section
     ]
+    visible = upstream_instances if upstream_instances is not None else instances
+    live_roles = {getattr(instance, 'role', None) for instance in visible}
+    motor_present = bool(motor_upstream_ids) or any(
+        is_motor_metrics_router(instance) for instance in visible
+    )
     fills, scheduled, fill_tasks = [], set(), []
     collection = None
     if owned and url:
@@ -1366,10 +1514,17 @@ async def collect_model_metrics(
             allow_trend_lookback,
             query_interval,
             summary_only,
+            motor_upstream_ids,
         )
         for definition in definitions:
             roles, status, reason = _observation_roles(
-                definition, model, backend, role, ingress_context
+                definition,
+                model,
+                backend,
+                role,
+                ingress_context,
+                live_roles,
+                motor_present,
             )
             gateway = definition.measurement_scope == 'service_ingress'
             metric = ModelMetric(
