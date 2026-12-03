@@ -465,7 +465,16 @@ async def test_cache_availability_uses_latest_coalesced_worker_snapshot(
         Event(type=EventType.UPDATED, data=worker, changed_fields=changed_fields)
     )
     event = await subscriber.receive()
-    assert event.changed_fields == changed_fields
+    if changed_fields:
+        state_diff = (
+            ([WorkerStateEnum.READY], [final_state])
+            if final_state == WorkerStateEnum.READY
+            else (WorkerStateEnum.READY, final_state)
+        )
+        assert event.changed_fields == {**changed_fields, "state": state_diff}
+    else:
+        assert event.changed_fields == {}
+        assert event.changes_unknown
     assert subscriber.queue.empty()
 
     instance = SimpleNamespace(
@@ -1548,6 +1557,52 @@ async def test_worker_delete_locks_worker_before_instances_and_invalidates_after
     assert len(key_calls) == 1
     assert key_calls[0].args[1:] == (s.main.cluster_id, s.main.name)
     assert key_calls[0].kwargs == {'sync_coordinator': False}
+
+
+@pytest.mark.asyncio
+async def test_worker_state_after_bare_update_notifies_relatives(managed_worker):
+    from gpustack.schemas.clusters import Cluster, WorkerPool
+
+    s = managed_worker
+    s.sub.worker_pool_id = 13
+    model = new_model(s.instance.model_id, "affected", huggingface_repo_id="org/model")
+    subscriber = Subscriber()
+    await subscriber.enqueue(
+        Event(type=EventType.UPDATED, data=s.sub, changes_unknown=True)
+    )
+    await subscriber.enqueue(
+        Event(
+            type=EventType.UPDATED,
+            data=s.sub,
+            changed_fields={
+                "state": (WorkerStateEnum.NOT_READY, WorkerStateEnum.READY)
+            },
+        )
+    )
+    assert subscriber.queue.qsize() == 1
+    with (
+        patch("gpustack.server.controllers.async_session", return_value=s.cm),
+        patch.object(
+            WorkerPool, "one_by_id", AsyncMock(return_value=WorkerPool(id=13))
+        ),
+        patch.object(
+            Cluster, "one_by_id", AsyncMock(return_value=Cluster(id=s.sub.cluster_id))
+        ),
+        patch.object(
+            ModelInstance, "all_by_fields", AsyncMock(return_value=[s.instance])
+        ),
+        patch.object(Model, "all_by_fields", AsyncMock(return_value=[model])),
+        patch("gpustack.server.controllers.event_bus.publish", AsyncMock()) as publish,
+    ):
+        await WorkerController(MagicMock())._notify_relatives(
+            await subscriber.receive()
+        )
+
+    assert [(c.args[0], c.args[1].id) for c in publish.await_args_list] == [
+        ("workerpool", 13),
+        ("cluster", s.sub.cluster_id),
+        ("model", model.id),
+    ]
 
 
 @pytest.mark.asyncio

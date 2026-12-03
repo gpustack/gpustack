@@ -4,10 +4,10 @@ from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 import importlib
 from inspect import isawaitable
-import json
 import logging
 import math
 from typing import (
+    AbstractSet,
     Any,
     AsyncGenerator,
     Awaitable,
@@ -20,7 +20,6 @@ from typing import (
 )
 
 import anyio
-from fastapi.encoders import jsonable_encoder
 from sqlalchemy import func, event as sa_event, inspect
 from sqlmodel import SQLModel, and_, asc, col, desc, or_, select, text, exists
 from sqlmodel.ext.asyncio.session import AsyncSession
@@ -31,7 +30,8 @@ from sqlalchemy.orm.exc import FlushError
 from sqlalchemy.orm.state import InstanceState
 from gpustack.schemas.common import PaginatedList, Pagination
 from gpustack.mixins.immutable import ImmutableFieldsMixin
-from gpustack.server.bus import Event, EventType, event_bus
+from gpustack.server.coordinator.base import encode_watch_event
+from gpustack.server.bus import Event, EventType, event_bus, is_id_only
 from gpustack.server.cache import locked_cached, delete_cache_by_key, class_key
 from gpustack.server.db import async_session
 
@@ -1089,6 +1089,8 @@ class ActiveRecordMixin(ImmutableFieldsMixin):
         filter_func: Optional[Callable[[Any], Union[bool, Awaitable[bool]]]] = None,
         options: Optional[List] = None,
         event_transform: Optional[Callable[[Event], Awaitable[None]]] = None,
+        *,
+        send_delete_for_previously_delivered: bool = False,
     ) -> AsyncGenerator[str, None]:
         """Stream events matching the given criteria as JSON strings.
 
@@ -1103,7 +1105,10 @@ class ActiveRecordMixin(ImmutableFieldsMixin):
                 subscribe payload — used e.g. by /v2/workers to inject
                 allocated computed from current ModelInstance bindings so
                 the watch stream matches the REST response.
+            send_delete_for_previously_delivered: Track delivered IDs and send
+                a removal when a later delete cannot match the filters.
         """
+        delivered_ids = set() if send_delete_for_previously_delivered else None
         events = cls.subscribe(source="streaming", options=options)
         try:
             async for event in events:
@@ -1111,25 +1116,11 @@ class ActiveRecordMixin(ImmutableFieldsMixin):
                     yield "\n\n"
                     continue
 
-                if not cls._match_fields(event, fields):
-                    continue
-
-                if not cls._match_fuzzy_fields(event, fuzzy_fields):
-                    continue
-
-                if filter_func:
-                    matched = filter_func(event.data)
-                    if isawaitable(matched):
-                        matched = await matched
-                    if not matched:
-                        continue
-
-                public_event = Event(
-                    type=event.type,
-                    data=cls._convert_to_public_class(event.data),
-                    changed_fields=event.changed_fields,
-                    id=event.id,
+                public_event = await cls._event_for_stream(
+                    event, fields, fuzzy_fields, filter_func, delivered_ids
                 )
+                if public_event is None:
+                    continue
                 if event_transform is not None:
                     try:
                         await event_transform(public_event)
@@ -1139,8 +1130,14 @@ class ActiveRecordMixin(ImmutableFieldsMixin):
                             f"event {event.id}: {e}"
                         )
                 formatted = cls._format_event(public_event)
-                if formatted is not None:
-                    yield formatted
+                if formatted is None:
+                    continue
+                if delivered_ids is not None:
+                    if public_event.type == EventType.DELETED:
+                        delivered_ids.discard(public_event.id)
+                    elif public_event.id is not None:
+                        delivered_ids.add(public_event.id)
+                yield formatted
         except asyncio.CancelledError:
             # Re-raise to ensure proper structured concurrency cancellation state
             raise
@@ -1148,6 +1145,47 @@ class ActiveRecordMixin(ImmutableFieldsMixin):
             logger.error(f"Error in streaming {cls.__name__}: {e}")
         finally:
             await events.aclose()
+
+    @classmethod
+    async def _event_for_stream(
+        cls,
+        event: Event,
+        fields: Optional[dict],
+        fuzzy_fields: Optional[dict],
+        filter_func: Optional[Callable[[Any], Union[bool, Awaitable[bool]]]],
+        delivered_ids: Optional[AbstractSet[Any]],
+    ) -> Optional[Event]:
+        """Project a matching event, or send an ID-only removal for a previously
+        delivered row whose deletion falls outside this subscription's filters.
+        Return None when the subscriber should receive no event.
+        """
+        known_delete = (
+            delivered_ids is not None
+            and event.type == EventType.DELETED
+            and event.id in delivered_ids
+        )
+        if known_delete and is_id_only(event.data):
+            # Row predicates may require attributes absent from the tombstone.
+            return Event(type=EventType.DELETED, data={"id": event.id})
+        matched = cls._match_fields(event, fields) and cls._match_fuzzy_fields(
+            event, fuzzy_fields
+        )
+        if matched and filter_func:
+            matched = filter_func(event.data)
+            if isawaitable(matched):
+                matched = await matched
+        if matched:
+            return Event(
+                type=event.type,
+                data=cls._convert_to_public_class(event.data),
+                changed_fields=event.changed_fields,
+                id=event.id,
+            )
+        if known_delete:
+            # This stream already disclosed the ID. The final row and its
+            # changed fields may now be outside the subscriber's scope.
+            return Event(type=EventType.DELETED, data={"id": event.id})
+        return None
 
     @classmethod
     def _match_fields(cls, event: Any, fields: Optional[dict]) -> bool:
@@ -1212,10 +1250,6 @@ class ActiveRecordMixin(ImmutableFieldsMixin):
         """Format the event as a JSON string."""
         # Skip ID-only events for CREATED/UPDATED - they can't be properly validated by clients
         # But allow ID-only for DELETED - clients can still remove by ID from their cache
-        if (
-            event.type != EventType.DELETED
-            and isinstance(event.data, dict)
-            and set(event.data.keys()) == {"id"}
-        ):
+        if event.type != EventType.DELETED and is_id_only(event.data):
             return None
-        return json.dumps(jsonable_encoder(event), separators=(",", ":")) + "\n\n"
+        return encode_watch_event(event)

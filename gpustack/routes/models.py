@@ -1697,6 +1697,26 @@ async def _assert_model_name_available(
     await _assert_route_name_available(session, model_in, target_org_id)
 
 
+async def _assert_model_update_name_available(
+    session: AsyncSession, model: Model, model_in: ModelUpdate
+) -> None:
+    """Reject a rename onto a name another model in the same Org holds.
+
+    Answers with the conflict create gives for a taken model name, before the
+    per-Org unique constraint would reject the write at flush.
+    """
+    if "name" not in model_in.model_fields_set or model_in.name == model.name:
+        return
+    existing = await Model.one_by_fields(
+        session,
+        {"name": model_in.name, "owner_principal_id": model.owner_principal_id},
+    )
+    if existing and existing.id != model.id:
+        raise AlreadyExistsException(
+            message=f"Model with name '{model_in.name}' already exists."
+        )
+
+
 async def _validate_model_spec(
     session: AsyncSession, model_in: ModelCreate, target_org_id: int
 ) -> None:
@@ -2687,6 +2707,8 @@ async def _apply_model_update(
     session: AsyncSession, ctx: TenantContext, model: Model, model_in: ModelUpdate
 ) -> Model:
     """Validate and apply configuration, including derived routes, without committing."""
+    await _assert_model_update_name_available(session, model, model_in)
+
     # Block re-pointing a model at another Org's (e.g. the Default org's
     # shared) or a non-visible cluster: its cluster must stay owned by the
     # model's Org.

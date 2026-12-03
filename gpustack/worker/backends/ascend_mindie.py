@@ -1641,7 +1641,7 @@ class AscendMindIEServer(InferenceServer):
 
         command_script = self._get_serving_command_script(env)
 
-        command_args = self.build_versioned_command_args(
+        command_args, _ = self.build_versioned_command_args(
             [
                 str(install_path.joinpath("bin", "mindieservice_daemon")),
             ]

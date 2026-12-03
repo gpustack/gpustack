@@ -19,6 +19,12 @@ from gpustack_runtime.deployer import (
 )
 from gpustack_runtime.deployer.__utils__ import compare_versions
 from gpustack_runtime.detector import ManufacturerEnum, manufacturer_to_backend
+from gpustack.logging import log_export_configured
+from gpustack.observability.tracing import (
+    allows_managed_engine_tracing,
+    set_engine_trace_instance,
+    set_engine_trace_service_name,
+)
 from gpustack.schemas.models import (
     BackendEnum,
     ModelInstance,
@@ -61,6 +67,7 @@ from gpustack.utils.vllm_topology import (
     vllm_lb_mode,
     normalize_vllm_parameters,
 )
+from gpustack.utils.version import version_in_range
 from gpustack.utils.model_config import get_hf_text_config
 from gpustack.utils.template import render_values
 from gpustack.worker.pd_injection import managed_pd_engine_id
@@ -252,6 +259,7 @@ class VLLMServer(InferenceServer):
             ),
             entrypoint=command,
             deployment_metadata=deployment_metadata,
+            env=env,
         )
 
         try:
@@ -1409,43 +1417,7 @@ class VLLMServer(InferenceServer):
             env["RAY_LOG_TO_STDERR"] = env.pop("RAY_LOG_TO_STDERR", "0")
             env["RAY_BACKEND_LOG_LEVEL"] = env.pop("RAY_BACKEND_LOG_LEVEL", "warning")
 
-        if is_ascend(self._get_selected_gpu_devices()):
-            # See https://vllm-ascend.readthedocs.io/en/latest/tutorials/multi-node_dsv3.2.html.
-            if "HCCL_SOCKET_IFNAME" not in env:
-                env["HCCL_IF_IP"] = self._worker.ip
-                env["HCCL_SOCKET_IFNAME"] = f"={self._worker.ifname}"
-                env["GLOO_SOCKET_IFNAME"] = self._worker.ifname
-                env["TP_SOCKET_IFNAME"] = self._worker.ifname
-            return
-
-        if "NCCL_SOCKET_IFNAME" not in env:
-            env["NCCL_SOCKET_IFNAME"] = f"={self._worker.ifname}"
-            env["GLOO_SOCKET_IFNAME"] = self._worker.ifname
-
-    def _set_ascend_env(self, env: Dict[str, str]):
-        """
-        Set up environment variables for Ascend devices.
-        """
-
-        # -- Optimize Pytorch NPU operations delivery performance.
-        env["TASK_QUEUE_ENABLE"] = env.pop("TASK_QUEUE_ENABLE", "1")
-        # -- Enable NUMA coarse-grained binding.
-        env["CPU_AFFINITY_CONF"] = env.pop("CPU_AFFINITY_CONF", "1")
-        # -- Reuse memory in multi-streams.
-        env["PYTORCH_NPU_ALLOC_CONF"] = env.pop(
-            "PYTORCH_NPU_ALLOC_CONF", "expandable_segments:True"
-        )
-        # -- Increase HCCL connection timeout to avoid issues in large clusters.
-        env["HCCL_CONNECT_TIMEOUT"] = env.pop("HCCL_CONNECT_TIMEOUT", "7200")
-        # -- Enable RDMA PCIe direct post with no strict mode for better performance.
-        env["HCCL_RDMA_PCIE_DIRECT_POST_NOSTRICT"] = env.pop(
-            "HCCL_RDMA_PCIE_DIRECT_POST_NOSTRICT", "TRUE"
-        )
-        if not is_ascend_310p(self._get_selected_gpu_devices()):
-            # -- Disable HCCL execution timeout for better stability.
-            env["HCCL_EXEC_TIMEOUT"] = env.pop("HCCL_EXEC_TIMEOUT", "0")
-            # -- Enable the communication is scheduled by AI Vector directly with ROCE, instead of AI CPU.
-            env["HCCL_OP_EXPANSION_MODE"] = env.pop("HCCL_OP_EXPANSION_MODE", "AIV")
+        super()._set_distributed_env(env)
 
     def _get_speculative_arguments(self) -> List[str]:
         """
@@ -1515,6 +1487,8 @@ class VLLMServer(InferenceServer):
         is_distributed: bool,
         entrypoint: Optional[List[str]] = None,
         deployment_metadata: Optional[ModelInstanceDeploymentMetadata] = None,
+        *,
+        env: Optional[Dict[str, str]] = None,
     ) -> Tuple[List[str], List[str]]:
         """
         Build vLLM command arguments for container execution.
@@ -1529,8 +1503,10 @@ class VLLMServer(InferenceServer):
             port, is_distributed, entrypoint, deployment_metadata
         )
 
-        arguments: List[str] = [self._model_path]
-        arguments = self.build_versioned_command_args(arguments)
+        default_arguments: List[str] = [self._model_path]
+        arguments, uses_default_command = self.build_versioned_command_args(
+            default_arguments
+        )
 
         arguments.extend(self._build_omni_arguments(ctx))
         arguments.extend(self._build_max_model_len_arguments(ctx))
@@ -1572,6 +1548,16 @@ class VLLMServer(InferenceServer):
 
         # Inject user-defined backend parameters
         user_backend_parameters = self._flatten_backend_param()
+        if (
+            env is not None
+            and entrypoint == ["vllm", "serve"]
+            and uses_default_command
+            and not self._model.run_command
+            and not ctx.is_omni
+        ):
+            arguments.extend(
+                self._get_observability_arguments(user_backend_parameters, env)
+            )
         arguments.extend(user_backend_parameters)
 
         extend_args_no_exist(
@@ -1596,6 +1582,64 @@ class VLLMServer(InferenceServer):
             arguments, user_backend_parameters, entrypoint
         )
         return arguments, injected
+
+    def _get_observability_arguments(
+        self, user_args: List[str], env: Dict[str, str]
+    ) -> List[str]:
+        config = self._config
+        trace_endpoint = self._engine_trace_endpoint()
+        log_enabled = log_export_configured(config)
+        if not (log_enabled or trace_endpoint) or env.get("PYPI_PACKAGES_INSTALL"):
+            return []
+
+        options = {
+            argument.partition("=")[0]
+            for argument in normalize_vllm_parameters(user_args, tokenized=True)
+        }
+        if "--config" in options:
+            return []
+
+        backend_version = self._model.backend_version
+        arguments: List[str] = []
+        # --enable-log-requests was introduced in vLLM 0.10.1.
+        if (
+            log_enabled
+            and version_in_range(backend_version or "", ">=0.10.1")
+            and not env.get("VLLM_LOGGING_CONFIG_PATH")
+            and options.isdisjoint(
+                (
+                    "--enable-log-requests",
+                    "--no-enable-log-requests",
+                    "--disable-log-requests",
+                    "--no-disable-log-requests",
+                    "--enable-log-outputs",
+                    "--max-log-len",
+                )
+            )
+        ):
+            # Keep prompt text and token IDs empty even at DEBUG.
+            arguments.extend(["--enable-log-requests", "--max-log-len", "0"])
+        # vLLM bundled OpenTelemetry dependencies in default builds starting in 0.17.0.
+        # Restrict auto-injection to managed runner images so custom images without
+        # OTel packages do not fail at startup.
+        if (
+            trace_endpoint
+            and getattr(self, "_resolved_runner_image", False)
+            and version_in_range(backend_version or "", ">=0.17.0")
+            and "--otlp-traces-endpoint" not in options
+            and allows_managed_engine_tracing(env)
+        ):
+            arguments.extend(["--otlp-traces-endpoint", trace_endpoint])
+            self._set_engine_trace_headers(env)
+            set_engine_trace_service_name(env, "vllm", self._model_instance.role)
+            set_engine_trace_instance(
+                env,
+                self._model_instance.id,
+                self._model_instance.name,
+                self._model_instance.model_id,
+                self._model_instance.role,
+            )
+        return arguments
 
     def _make_args_context(
         self,

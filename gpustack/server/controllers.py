@@ -33,6 +33,7 @@ from gpustack.utils.vllm_topology import vllm_lb_mode, manual_dp_enabled
 from gpustack.config.config import (
     Config,
     get_cluster_image_name,
+    worker_trace_endpoint,
 )
 from gpustack.policies.scorers.offload_layer_scorer import OffloadLayerScorer
 from gpustack.policies.scorers.pairing_affinity_scorer import PairingRetentionScorer
@@ -193,7 +194,9 @@ from gpustack.server.sources.core import gather_and_merge, sha256_of
 from gpustack.server.bus import (
     Event,
     EventType,
+    changed_scalar,
     event_bus,
+    event_changed,
     event_field,
     resolve_event_id,
 )
@@ -445,12 +448,12 @@ class ModelController:
             async for event in Model.subscribe(source="model_controller"):
                 if event.type == EventType.HEARTBEAT:
                     continue
-                model = event.data
-                if model is None:
+                model_id = resolve_event_id(event)
+                if model_id is None:
                     continue
                 self._queue.add(
                     WorkEvent(
-                        keys=(model.id,),
+                        keys=(model_id,),
                         type=_WORK_EVENT_TYPE_BY_BUS.get(
                             event.type, WorkEventType.MODIFIED
                         ),
@@ -1065,6 +1068,7 @@ class CacheServiceController:
     """
 
     RESYNC_INTERVAL_SECONDS = 60
+    MIN_RESYNC_INTERVAL_SECONDS = 1
 
     def __init__(self, cfg: Config):
         self._config = cfg
@@ -1073,6 +1077,7 @@ class CacheServiceController:
         # the instance rows before deciding what is missing. Without a
         # turn each, two of them observe the same gap and both fill it.
         self._service_locks: Dict[int, asyncio.Lock] = {}
+        self._resync_requested = asyncio.Event()
 
     def _service_lock(self, cache_service_id: int) -> asyncio.Lock:
         lock = self._service_locks.get(cache_service_id)
@@ -1115,18 +1120,16 @@ class CacheServiceController:
                 EventType.DELETED,
             ):
                 continue
-            # An id-only DELETE payload (see Event) cannot tell us which
-            # cluster to reconcile, which reads the same as a worker with no
-            # cluster: nothing to do here, and the resync loop heals it.
             cluster_id = event_field(event.data, "cluster_id")
             if cluster_id is None:
+                if event.type == EventType.DELETED:
+                    self._resync_requested.set()
                 continue
             # Of the update stream, only (un)soft-deletion and label
             # changes (which move a worker in or out of per_node services'
             # selector scopes) change the desired instance set.
-            changed_fields = event.changed_fields or {}
-            if event.type == EventType.UPDATED and not (
-                "deleted_at" in changed_fields or "labels" in changed_fields
+            if event.type == EventType.UPDATED and not event_changed(
+                event, "deleted_at", "labels"
             ):
                 continue
             await self._reconcile_cluster_services(cluster_id)
@@ -1141,14 +1144,14 @@ class CacheServiceController:
                 EventType.DELETED,
             ):
                 continue
-            instance: CacheServiceInstance = event.data
-            if instance is None or instance.cache_service_id is None:
+            service_id = event_field(event.data, "cache_service_id")
+            if service_id is None:
+                if event.type == EventType.DELETED:
+                    self._resync_requested.set()
                 continue
             try:
                 async with async_session() as session:
-                    service = await CacheService.one_by_id(
-                        session, instance.cache_service_id
-                    )
+                    service = await CacheService.one_by_id(session, service_id)
                     if service is None or service.deleted_at is not None:
                         continue
                     if event.type == EventType.DELETED:
@@ -1166,13 +1169,12 @@ class CacheServiceController:
                             session, service.provider_name
                         )
                         await self._sync_service_aggregate(session, service, provider)
-                        changed = set(event.changed_fields or {})
                         # A component turning RUNNING may unblock a
                         # dependent component's creation (the stores
                         # wait for the master's address), so state flips
                         # re-run the reconcile for multi-component
                         # providers.
-                        if "state" in changed:
+                        if event_changed(event, "state"):
                             if provider and provider.components:
                                 # through the id, which is where the
                                 # per-service turn is taken: reconciling
@@ -1182,14 +1184,14 @@ class CacheServiceController:
                         # Both directions matter: turning RUNNING attaches
                         # waiting engines, leaving RUNNING (or moving
                         # ports) invalidates attached ones.
-                        if event.type == EventType.CREATED or (
-                            {"state", "port"} & changed
+                        if event.type == EventType.CREATED or event_changed(
+                            event, "state", "port"
                         ):
                             await self._refresh_attached_snapshots(session, service)
             except Exception as e:
                 logger.error(
                     f"Failed to reconcile cache service "
-                    f"{instance.cache_service_id} on instance event: {e}"
+                    f"{service_id} on instance event: {e}"
                 )
 
     _PRE_START_STATES = frozenset(
@@ -1319,8 +1321,19 @@ class CacheServiceController:
     async def _resync_loop(self):
         """Periodic full pass over managed services, catching drift the
         event paths missed (e.g. events dropped on a full queue)."""
+        loop = asyncio.get_running_loop()
+        next_allowed = loop.time()
         while True:
-            await asyncio.sleep(self.RESYNC_INTERVAL_SECONDS)
+            try:
+                await asyncio.wait_for(
+                    self._resync_requested.wait(), timeout=self.RESYNC_INTERVAL_SECONDS
+                )
+            except asyncio.TimeoutError:
+                pass
+            # Keep the first wakeup immediate and batch requests between scans.
+            if loop.time() < next_allowed:
+                await asyncio.sleep(next_allowed - loop.time())
+            self._resync_requested.clear()
             try:
                 async with async_session() as session:
                     services = await CacheService.all_by_fields(
@@ -1339,6 +1352,7 @@ class CacheServiceController:
                             await self._refresh_attached_snapshots(session, refreshed)
             except Exception as e:
                 logger.error(f"Failed to resync cache services: {e}")
+            next_allowed = loop.time() + self.MIN_RESYNC_INTERVAL_SECONDS
 
     async def _reconcile_cluster_services(self, cluster_id: int):
         try:
@@ -6973,8 +6987,9 @@ class WorkerProvisioningController:
         ssh_key = await Credential.one_by_id(session, worker.ssh_key_id)
         if ssh_key is None:
             raise ValueError(f"SSH key {worker.ssh_key_id} not found")
+        server_url = worker.cluster.server_url or cfg.server_external_url
         user_data = await client.construct_user_data(
-            server_url=worker.cluster.server_url or cfg.server_external_url,
+            server_url=server_url,
             token=worker.cluster.registration_token,
             image_name=get_cluster_image_name(
                 worker.cluster.worker_config,
@@ -6986,6 +7001,7 @@ class WorkerProvisioningController:
             # Providers with no SSH key API embed this in the cloud-config;
             # the ones that have one attach it by id instead and ignore it.
             ssh_public_key=ssh_key.public_key,
+            trace_otlp_endpoint=worker_trace_endpoint(cfg),
         )
         to_create = construct_cloud_instance(worker, ssh_key, user_data.format())
         logger.info(f"Creating cloud instance for worker {worker.name}")
@@ -7333,21 +7349,6 @@ class ClusterController:
                 f"{event_field(event.data, 'name', cluster_id)}: {e}"
             )
             raise
-
-
-def _changed_scalar(value: Any) -> Any:
-    """Normalize a ``changed_fields`` scalar side to its plain value.
-
-    The two producers of change events store different shapes for a
-    scalar column: the local ``find_history`` path records
-    ``(hist.deleted, hist.added)`` — sequences that are empty on the
-    None side of a None↔value transition — while the cross-instance
-    ``detect_changes`` path records a flat ``(old, new)``. Both
-    collapse to the scalar (None included).
-    """
-    if isinstance(value, (tuple, list)):
-        return value[0] if value else None
-    return value
 
 
 async def notify_model_ai_proxy_change(
@@ -7705,16 +7706,16 @@ class ModelProviderController:
                     return
         else:
             config_change = changed.get("config")
-            # _changed_scalar normalizes both producer shapes: the local
+            # changed_scalar normalizes both producer shapes: the local
             # find_history path stores ([old], [new]) and the cross-instance
             # detect_changes path stores a flat (old, new).
             old_value = (
-                _changed_scalar(config_change[0])
+                changed_scalar(config_change[0])
                 if config_change and len(config_change) > 0
                 else None
             )
             new_value = (
-                _changed_scalar(config_change[1])
+                changed_scalar(config_change[1])
                 if config_change and len(config_change) > 1
                 else None
             )
@@ -7779,15 +7780,19 @@ class ModelProviderController:
         if "config" not in changed_fields:
             return
 
-        # the changed field "config" must have old and new value, otherwise it's not a valid update event for config change.
-        # index 0 of the tuple is the old value, index 1 is the new value.
-        # each value must be a list with only 1 element as it is a norman field instead of relationship field.
-        old_config = changed_fields["config"][0][0]
-        if isinstance(changed_fields["config"][0][0], BaseModel):
-            old_config = changed_fields["config"][0][0].model_dump()
-        new_config = changed_fields["config"][1][0]
-        if isinstance(changed_fields["config"][1][0], BaseModel):
-            new_config = changed_fields["config"][1][0].model_dump()
+        old_config, new_config = (
+            changed_scalar(side) for side in changed_fields["config"]
+        )
+        old_config = (
+            old_config.model_dump()
+            if isinstance(old_config, BaseModel)
+            else old_config or {}
+        )
+        new_config = (
+            new_config.model_dump()
+            if isinstance(new_config, BaseModel)
+            else new_config or {}
+        )
 
         # use hardcoded fields to determine whether to notify.
         # For ProviderConfigType, including:
@@ -8020,8 +8025,8 @@ class ModelRouteTargetController:
                     await notify_model_ai_proxy_change(
                         session,
                         {
-                            _changed_scalar(old_model_id),
-                            _changed_scalar(new_model_id),
+                            changed_scalar(old_model_id),
+                            changed_scalar(new_model_id),
                         },
                     )
         except Exception as e:

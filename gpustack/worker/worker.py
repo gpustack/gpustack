@@ -1,7 +1,8 @@
 import asyncio
 from collections import defaultdict
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager, suppress
 import logging
+from threading import Lock
 from typing import Optional, Tuple
 import json
 import os
@@ -43,7 +44,14 @@ from gpustack.utils.network import (
     get_ifname_by_ip_hostname,
 )
 from gpustack.client import ClientSet
-from gpustack.logging import setup_logging
+from gpustack.logging import set_worker_log_identity, setup_logging, uvicorn_log_config
+from gpustack_runtime.deployer import list_workloads
+from gpustack.observability.trace_proxy import (
+    TRACE_TOKEN_HEADER,
+    LocalOTLPTraceProxy,
+    trace_token,
+)
+from gpustack.observability.tracing import inference_tracing
 from gpustack.utils.process import add_signal_handlers_in_loop
 from gpustack.utils.system_check import check_glibc_version
 from gpustack.utils.task import run_periodically_in_thread
@@ -70,8 +78,11 @@ from gpustack.api.auth import BearerTokenAuthenticator
 
 logger = logging.getLogger(__name__)
 
+_TRACE_PROXY_RETRY_SECONDS = 15
+
 
 class Worker:
+    _trace_proxy_stopping = False
     _default_config: PredefinedConfigNoDefaults
     _clientset: ClientSet
     _register_clientset: ClientSet
@@ -178,6 +189,8 @@ class Worker:
             worker_id_getter=self.worker_id,
             clientset_getter=self.clientset,
         )
+        self._trace_proxy: Optional[LocalOTLPTraceProxy] = None
+        self._trace_proxy_lock = Lock()
 
         migrate_worker_name(cfg)
 
@@ -204,6 +217,55 @@ class Worker:
         self._cluster_id = worker_list.items[0].cluster_id
         self._worker_name = worker_list.items[0].name
         self._worker_uuid = worker_list.items[0].worker_uuid
+        set_worker_log_identity(self._worker_id, self._cluster_id, self._worker_name)
+
+    def _start_trace_proxy_if_needed(self) -> None:
+        with self._trace_proxy_lock:
+            self._start_trace_proxy_locked()
+
+    def _trace_proxy_configured(self) -> bool:
+        return not self._config.disable_tracing and bool(
+            self._worker_manager.trace_proxy_enabled
+            or self._config.trace_otlp_endpoint
+            or self._config.use_builtin_tempo()
+        )
+
+    def _start_trace_proxy_locked(self) -> None:
+        if (
+            self._trace_proxy_stopping
+            or self._trace_proxy is not None
+            or not self._trace_proxy_configured()
+        ):
+            return
+        try:
+            proxy = LocalOTLPTraceProxy(
+                server_url=self._config.get_server_url(),
+                headers=self._clientset.headers,
+                upstream_endpoint=(
+                    self._config.trace_otlp_endpoint
+                    if not self._worker_manager.trace_proxy_enabled
+                    else None
+                ),
+                tls_dir=self._config.get_trace_tls_dir(),
+                can_reallocate=lambda: list_workloads() == [],
+                port=self._config.worker_trace_proxy_port or 0,
+                port_file=Path(self._config.data_dir) / "otlp-trace-proxy-port",
+            )
+            endpoint = proxy.start()
+            self._config._local_trace_proxy_endpoint = endpoint
+            self._trace_proxy = proxy
+        except Exception as e:
+            # A saved port may belong to another process. Publish the endpoint
+            # only after binding succeeds; the proxy retains its port on disk.
+            logger.warning("Local OTLP trace proxy unavailable; will retry: %s", e)
+
+    def _stop_trace_proxy(self) -> None:
+        with self._trace_proxy_lock:
+            self._trace_proxy_stopping = True
+            self._config._local_trace_proxy_endpoint = None
+            proxy, self._trace_proxy = self._trace_proxy, None
+        if proxy is not None:
+            proxy.stop()
 
     def _create_async_task(self, coro):
         self._async_tasks.append(asyncio.create_task(coro))
@@ -268,99 +330,141 @@ class Worker:
 
         await self._register()
         self._config.reload_worker_config(self._default_config)
-        self.log_worker_config()
-        if self._exporter_enabled:
-            # Start the runtime metrics cacher.
-            _runtime_metrics_aggregator = RuntimeMetricsAggregator(
-                cache=self._runtime_metrics_cache,
-                worker_id_getter=self.worker_id,
-                clientset=self._clientset,
+        try:
+            await asyncio.to_thread(self._start_trace_proxy_if_needed)
+            self.log_worker_config()
+            if self._exporter_enabled:
+                # Start the runtime metrics cacher.
+                _runtime_metrics_aggregator = RuntimeMetricsAggregator(
+                    cache=self._runtime_metrics_cache,
+                    worker_id_getter=self.worker_id,
+                    clientset=self._clientset,
+                )
+                run_periodically_in_thread(_runtime_metrics_aggregator.aggregate, 3, 30)
+                run_periodically_in_thread(self._exporter.refresh_worker_identity, 15)
+
+                # Start the metric exporter with retry.
+                run_periodically_in_thread(self._exporter.start, 15)
+
+            # Monitor the ip change, if not fixed.
+            if self._config.worker_ip is None or self._config.worker_ifname is None:
+                # Check worker ip change every 15 seconds.
+                run_periodically_in_thread(self._check_worker_ip_change, 15)
+
+            # Send heartbeat to the server every WORKER_HEARTBEAT_INTERVAL seconds.
+            run_periodically_in_thread(self._heartbeat, envs.WORKER_HEARTBEAT_INTERVAL)
+
+            # Report the worker node status to the server every WORKER_STATUS_SYNC_INTERVAL seconds.
+            run_periodically_in_thread(
+                self._worker_manager.sync_worker_status,
+                envs.WORKER_STATUS_SYNC_INTERVAL,
             )
-            run_periodically_in_thread(_runtime_metrics_aggregator.aggregate, 3, 30)
-            run_periodically_in_thread(self._exporter.refresh_worker_identity, 15)
 
-            # Start the metric exporter with retry.
-            run_periodically_in_thread(self._exporter.start, 15)
+            # Start the worker server to expose APIs.
+            self._create_async_task(self._serve_apis())
 
-        # Monitor the ip change, if not fixed.
-        if self._config.worker_ip is None or self._config.worker_ifname is None:
-            # Check worker ip change every 15 seconds.
-            run_periodically_in_thread(self._check_worker_ip_change, 15)
-
-        # Send heartbeat to the server every WORKER_HEARTBEAT_INTERVAL seconds.
-        run_periodically_in_thread(self._heartbeat, envs.WORKER_HEARTBEAT_INTERVAL)
-
-        # Report the worker node status to the server every WORKER_STATUS_SYNC_INTERVAL seconds.
-        run_periodically_in_thread(
-            self._worker_manager.sync_worker_status, envs.WORKER_STATUS_SYNC_INTERVAL
-        )
-
-        # Start the worker server to expose APIs.
-        self._create_async_task(self._serve_apis())
-
-        inference_backend_manager = InferenceBackendManager(self._clientset)
-        # Start InferenceBackend listener to cache backend data
-        self._create_async_task(inference_backend_manager.start_listener())
-        # Trigger cache refresh
-        registration.determine_default_registry(
-            self._config.system_default_container_registry
-        )
-
-        self._serve_manager._inference_backend_manager = inference_backend_manager
-        run_periodically_in_thread(
-            self._serve_manager.sync_model_instances_state,
-            envs.MODEL_INSTANCE_HEALTH_CHECK_INTERVAL,
-        )
-        # Use a short fixed loop interval so that per-model intervals
-        # shorter than the global default can still be honoured.
-        run_periodically_in_thread(
-            self._serve_manager.sync_model_instances_inference_health,
-            10,
-        )
-        run_periodically_in_thread(
-            self._workload_cleaner.cleanup_orphan_workloads, 120, 15
-        )
-        run_periodically_in_thread(self._benchmark_manager.sync_benchmark_state, 3, 15)
-        run_periodically_in_thread(
-            self._cache_service_manager.sync_cache_service_instances_state, 3, 3
-        )
-        # Ahead of the instance loops above by one pass: the catalog decides
-        # what those loops launch and probe.
-        run_periodically_in_thread(self._cache_provider_manager.sync, 60)
-
-        self._create_async_task(self._serve_manager.watch_models())
-        self._create_async_task(self._serve_manager.watch_model_instances_event())
-        self._create_async_task(self._serve_manager.watch_model_instances())
-        self._create_async_task(self._benchmark_manager.watch_benchmarks_event())
-        self._create_async_task(
-            self._cache_service_manager.watch_cache_service_instances_event()
-        )
-
-        model_file_manager = ModelFileManager(
-            worker_id=self._worker_id, clientset=self._clientset, cfg=self._config
-        )
-        self._create_async_task(model_file_manager.watch_model_files())
-
-        if self._config.proxy_mode == ModelInstanceProxyModeEnum.TUNNEL:
-            docker_sock = Path("/var/run/docker.sock")
-            sockets = [str(docker_sock)] if docker_sock.exists() else []
-            # Start websocket proxy message client to handle CONNECT_REQUEST from server
-            self._message_client = MessageClient(
-                server_endpoint=self._config.get_server_url(),
-                client_id=uuid.UUID(self.worker_uuid()),
-                cidrs=[f"{self.worker_ip()}/32"] if self.worker_ip() else [],
-                unix_sockets=sockets,
-                authenticator=BearerTokenAuthenticator(headers=self._clientset.headers),
+            inference_backend_manager = InferenceBackendManager(self._clientset)
+            # Start InferenceBackend listener to cache backend data
+            self._create_async_task(inference_backend_manager.start_listener())
+            # Trigger cache refresh
+            registration.determine_default_registry(
+                self._config.system_default_container_registry
             )
-            self._create_async_task(self._message_client.run())
-        else:
-            self._message_client = None
 
-        # wait for a while to let other tasks start
-        await asyncio.sleep(0.5)
-        logger.info("GPUStack worker startup completed.")
+            self._serve_manager._inference_backend_manager = inference_backend_manager
+            run_periodically_in_thread(
+                self._serve_manager.sync_model_instances_state,
+                envs.MODEL_INSTANCE_HEALTH_CHECK_INTERVAL,
+            )
+            # Use a short fixed loop interval so that per-model intervals
+            # shorter than the global default can still be honoured.
+            run_periodically_in_thread(
+                self._serve_manager.sync_model_instances_inference_health,
+                10,
+            )
+            run_periodically_in_thread(
+                self._workload_cleaner.cleanup_orphan_workloads, 120, 15
+            )
+            run_periodically_in_thread(
+                self._benchmark_manager.sync_benchmark_state, 3, 15
+            )
+            run_periodically_in_thread(
+                self._cache_service_manager.sync_cache_service_instances_state, 3, 3
+            )
+            # Ahead of the instance loops above by one pass: the catalog decides
+            # what those loops launch and probe.
+            run_periodically_in_thread(self._cache_provider_manager.sync, 60)
 
-        await asyncio.gather(*self._async_tasks)
+            self._create_async_task(self._serve_manager.watch_models())
+            self._create_async_task(self._serve_manager.watch_model_instances_event())
+            self._create_async_task(self._serve_manager.watch_model_instances())
+            self._create_async_task(self._benchmark_manager.watch_benchmarks_event())
+            self._create_async_task(
+                self._cache_service_manager.watch_cache_service_instances_event()
+            )
+
+            model_file_manager = ModelFileManager(
+                worker_id=self._worker_id, clientset=self._clientset, cfg=self._config
+            )
+            self._create_async_task(model_file_manager.watch_model_files())
+
+            if self._config.proxy_mode == ModelInstanceProxyModeEnum.TUNNEL:
+                docker_sock = Path("/var/run/docker.sock")
+                sockets = [str(docker_sock)] if docker_sock.exists() else []
+                # Start websocket proxy message client to handle CONNECT_REQUEST from server
+                self._message_client = MessageClient(
+                    server_endpoint=self._config.get_server_url(),
+                    client_id=uuid.UUID(self.worker_uuid()),
+                    cidrs=[f"{self.worker_ip()}/32"] if self.worker_ip() else [],
+                    unix_sockets=sockets,
+                    authenticator=BearerTokenAuthenticator(
+                        headers=self._clientset.headers
+                    ),
+                )
+                self._create_async_task(self._message_client.run())
+            else:
+                self._message_client = None
+
+            # wait for a while to let other tasks start
+            await asyncio.sleep(0.5)
+            logger.info("GPUStack worker startup completed.")
+
+            await asyncio.gather(*self._async_tasks)
+        finally:
+            await asyncio.to_thread(self._stop_trace_proxy)
+
+    async def _set_api_tracer(self, app: FastAPI, stack: AsyncExitStack) -> None:
+        local_endpoint = self._config._local_trace_proxy_endpoint
+        try:
+            app.state.inference_tracer = await stack.enter_async_context(
+                inference_tracing(
+                    local_endpoint or self._config.effective_trace_otlp_endpoint,
+                    "worker",
+                    headers=(
+                        {TRACE_TOKEN_HEADER: trace_token(self._clientset.headers)}
+                        if local_endpoint
+                        else None
+                    ),
+                    tls_dir=(
+                        None if local_endpoint else self._config.get_trace_tls_dir()
+                    ),
+                )
+            )
+        except OSError:
+            logger.exception("Unable to load Worker trace exporter credentials")
+
+    async def _retry_trace_proxy(
+        self, app: FastAPI, stack: AsyncExitStack, initial_local_endpoint: Optional[str]
+    ) -> None:
+        while self._trace_proxy is None and not self._trace_proxy_stopping:
+            await asyncio.sleep(_TRACE_PROXY_RETRY_SECONDS)
+            await asyncio.to_thread(self._start_trace_proxy_if_needed)
+        if (
+            not self._trace_proxy_stopping
+            and self._config._local_trace_proxy_endpoint != initial_local_endpoint
+        ):
+            # The lifespan keeps the old tracer alive for in-flight requests.
+            await self._set_api_tracer(app, stack)
 
     async def _serve_apis(self):
         """
@@ -377,12 +481,31 @@ class Worker:
                 connector=connector, trust_env=True
             )
             app.state.http_client_no_proxy = aiohttp.ClientSession(connector=connector)
-            yield
-            await app.state.http_client.close()
-            await app.state.http_client_no_proxy.close()
-            kube_session = getattr(app.state, "kube_api_session", None)
-            if kube_session is not None and not kube_session.closed:
-                await kube_session.close()
+            try:
+                async with AsyncExitStack() as stack:
+                    app.state.inference_tracer = None
+                    local_endpoint = self._config._local_trace_proxy_endpoint
+                    await self._set_api_tracer(app, stack)
+                    retry = None
+                    if self._trace_proxy is None and self._trace_proxy_configured():
+                        retry = asyncio.create_task(
+                            self._retry_trace_proxy(app, stack, local_endpoint)
+                        )
+                    try:
+                        yield
+                    finally:
+                        app.state.inference_tracer = None
+                        if retry is not None:
+                            retry.cancel()
+                            with suppress(asyncio.CancelledError):
+                                await retry
+            finally:
+                app.state.inference_tracer = None
+                await app.state.http_client.close()
+                await app.state.http_client_no_proxy.close()
+                kube_session = getattr(app.state, "kube_api_session", None)
+                if kube_session is not None and not kube_session.closed:
+                    await kube_session.close()
 
         app = FastAPI(
             title="GPUStack Worker",
@@ -402,6 +525,9 @@ class Worker:
         app.state.record_successful_inference = (
             self._serve_manager.record_successful_inference
         )
+        app.add_middleware(proxy.WorkerProxyTracingMiddleware)
+        # Starlette executes the last-added middleware first. Resolve the
+        # local workload before tracing so every exported span has its identity.
         app.add_middleware(BaseHTTPMiddleware, dispatch=proxy.set_port_from_model_name)
         app.include_router(
             route_config.router,
@@ -435,6 +561,7 @@ class Worker:
             port=self._config.get_api_port(self._is_embedded),
             access_log=False,
             log_level="error",
+            log_config=uvicorn_log_config(),
         )
 
         setup_logging()

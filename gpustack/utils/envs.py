@@ -106,7 +106,9 @@ def sanitize_env(env: Dict[str, str]) -> Dict[str, str]:
     return {
         k: v
         for k, v in env.items()
-        if not k.startswith(prefixes) and not k.endswith(suffixes)
+        if not k.startswith(prefixes)
+        and not k.endswith(suffixes)
+        and k not in ("OTEL_EXPORTER_OTLP_HEADERS", "OTEL_EXPORTER_OTLP_TRACES_HEADERS")
     }
 
 

@@ -19,6 +19,12 @@ from gpustack_runtime.deployer import (
 )
 from gpustack_runtime.deployer.__utils__ import compare_versions
 
+from gpustack.logging import log_export_configured
+from gpustack.observability.tracing import (
+    allows_managed_engine_tracing,
+    set_engine_trace_instance,
+    set_engine_trace_service_name,
+)
 from gpustack.scheduler.model_registry import is_multimodal_model
 from gpustack.schemas.inference_backend import is_built_in_backend_custom_version
 from gpustack.schemas.models import (
@@ -47,12 +53,12 @@ from gpustack.utils.sglang_port_layout import (
     cp_uses_attention_tcp,
     sglang_port_layout_for_instance,
 )
+from gpustack.utils.version import version_in_range
 from gpustack.utils.model_config import get_hf_text_config
 from gpustack.worker.backends.base import (
     InferenceServer,
     cal_distributed_parallelism_arguments,
     is_ascend,
-    is_ascend_310p,
     read_lora_max_rank,
 )
 
@@ -291,6 +297,7 @@ class SGLangServer(InferenceServer):
                 is_distributed=deployment_metadata.distributed,
                 is_distributed_leader=deployment_metadata.distributed_leader,
                 entrypoint=command,
+                env=env,
             )
 
         try:
@@ -524,55 +531,14 @@ class SGLangServer(InferenceServer):
 
         return env
 
-    def _set_distributed_env(self, env: Dict[str, str]):
-        """
-        Set up environment variables for distributed execution.
-        """
-
-        if is_ascend(self._get_selected_gpu_devices()):
-            # See https://vllm-ascend.readthedocs.io/en/latest/tutorials/multi-node_dsv3.2.html.
-            if "HCCL_SOCKET_IFNAME" not in env:
-                env["HCCL_IF_IP"] = self._worker.ip
-                env["HCCL_SOCKET_IFNAME"] = f"={self._worker.ifname}"
-                env["GLOO_SOCKET_IFNAME"] = self._worker.ifname
-                env["TP_SOCKET_IFNAME"] = self._worker.ifname
-            return
-
-        if "NCCL_SOCKET_IFNAME" not in env:
-            env["NCCL_SOCKET_IFNAME"] = f"={self._worker.ifname}"
-            env["GLOO_SOCKET_IFNAME"] = self._worker.ifname
-
-    def _set_ascend_env(self, env: Dict[str, str]):
-        """
-        Set up environment variables for Ascend devices.
-        """
-
-        # -- Optimize Pytorch NPU operations delivery performance.
-        env["TASK_QUEUE_ENABLE"] = env.pop("TASK_QUEUE_ENABLE", "1")
-        # -- Enable NUMA coarse-grained binding.
-        env["CPU_AFFINITY_CONF"] = env.pop("CPU_AFFINITY_CONF", "1")
-        # -- Reuse memory in multi-streams.
-        env["PYTORCH_NPU_ALLOC_CONF"] = env.pop(
-            "PYTORCH_NPU_ALLOC_CONF", "expandable_segments:True"
-        )
-        # -- Increase HCCL connection timeout to avoid issues in large clusters.
-        env["HCCL_CONNECT_TIMEOUT"] = env.pop("HCCL_CONNECT_TIMEOUT", "7200")
-        # -- Enable RDMA PCIe direct post with no strict mode for better performance.
-        env["HCCL_RDMA_PCIE_DIRECT_POST_NOSTRICT"] = env.pop(
-            "HCCL_RDMA_PCIE_DIRECT_POST_NOSTRICT", "TRUE"
-        )
-        if not is_ascend_310p(self._get_selected_gpu_devices()):
-            # -- Disable HCCL execution timeout for better stability.
-            env["HCCL_EXEC_TIMEOUT"] = env.pop("HCCL_EXEC_TIMEOUT", "0")
-            # -- Enable the communication is scheduled by AI Vector directly with ROCE, instead of AI CPU.
-            env["HCCL_OP_EXPANSION_MODE"] = env.pop("HCCL_OP_EXPANSION_MODE", "AIV")
-
     def _build_command_args(
         self,
         port: int,
         is_distributed: bool,
         is_distributed_leader: bool,
         entrypoint: Optional[List[str]] = None,
+        *,
+        env: Optional[Dict[str, str]] = None,
     ) -> Tuple[List[str], List[str]]:
         """
         Build SGLang command arguments for container execution.
@@ -583,13 +549,15 @@ class SGLangServer(InferenceServer):
             added by GPUStack, excluding the entrypoint and user-specified
             backend parameters.
         """
-        arguments = [
+        default_arguments = [
             "--model-path",
             self._model_path,
         ]
 
         # Allow version-specific command override if configured (before appending extra args)
-        arguments = self.build_versioned_command_args(arguments)
+        arguments, uses_default_command = self.build_versioned_command_args(
+            default_arguments
+        )
 
         specified_max_model_len = find_parameter(
             self._model.backend_parameters,
@@ -685,6 +653,15 @@ class SGLangServer(InferenceServer):
             user_backend_parameters, _ = split_sglang_smg_parameters(
                 user_backend_parameters, self._smg_image_dependencies, tokenized=True
             )
+        if (
+            env is not None
+            and entrypoint == ["sglang", "serve"]
+            and uses_default_command
+            and not self._model.run_command
+        ):
+            arguments.extend(
+                self._get_observability_arguments(user_backend_parameters, env)
+            )
         arguments.extend(user_backend_parameters)
 
         # Match the served model name to the deployment name used in API requests.
@@ -707,6 +684,74 @@ class SGLangServer(InferenceServer):
 
         return arguments, injected
 
+    def _get_observability_arguments(
+        self, user_args: List[str], env: Dict[str, str]
+    ) -> List[str]:
+        """Build engine arguments and enable the request ID header in native logs."""
+        config = self._config
+        trace_endpoint = self._engine_trace_endpoint()
+        log_enabled = log_export_configured(config)
+        if not (log_enabled or trace_endpoint) or env.get("PYPI_PACKAGES_INSTALL"):
+            return []
+
+        options = {argument.partition("=")[0] for argument in user_args}
+        if "--config" in options:
+            return []
+
+        backend_version = self._model.backend_version
+        arguments: List[str] = []
+        # SGLang 0.5.7 added --log-requests-format json and 0.5.9 added
+        # SGLANG_LOG_REQUEST_HEADERS for platform request ID correlation.
+        if (
+            log_enabled
+            and version_in_range(backend_version or "", ">=0.5.9")
+            and not env.get("SGLANG_LOG_REQUEST_HEADERS")
+            and options.isdisjoint(
+                (
+                    "--log-requests",
+                    "--log-requests-level",
+                    "--log-requests-format",
+                    "--log-requests-target",
+                )
+            )
+        ):
+            # SGLang's native rid is independent of the ID propagated by GPUStack.
+            env.setdefault("SGLANG_LOG_REQUEST_HEADERS", "x-request-id")
+            arguments.extend(
+                [
+                    "--log-requests",
+                    "--log-requests-level",
+                    "0",
+                    "--log-requests-format",
+                    "json",
+                ]
+            )
+        # SGLang 0.5.12 added SGLANG_TRACE_LEVEL to avoid per-step decode span storms.
+        # Restrict auto-injection to managed runner images with known OTel packages.
+        if (
+            trace_endpoint
+            and getattr(self, "_resolved_runner_image", False)
+            and version_in_range(backend_version or "", ">=0.5.12")
+            and options.isdisjoint(("--enable-trace", "--otlp-traces-endpoint"))
+            and allows_managed_engine_tracing(env)
+        ):
+            # Keep the major stages while omitting per-step decode spans.
+            env.setdefault("SGLANG_TRACE_LEVEL", "1")
+            self._set_engine_trace_headers(env)
+            if "--otlp-service-name" not in options:
+                set_engine_trace_service_name(env, "sglang", self._model_instance.role)
+            set_engine_trace_instance(
+                env,
+                self._model_instance.id,
+                self._model_instance.name,
+                self._model_instance.model_id,
+                self._model_instance.role,
+            )
+            arguments.extend(
+                ["--enable-trace", "--otlp-traces-endpoint", trace_endpoint]
+            )
+        return arguments
+
     def _build_command_args_for_diffusion(
         self, port: int, entrypoint: Optional[List[str]] = None
     ) -> Tuple[List[str], List[str]]:
@@ -716,7 +761,7 @@ class SGLangServer(InferenceServer):
         ]
 
         # Allow version-specific command override if configured (before appending extra args)
-        arguments = self.build_versioned_command_args(arguments)
+        arguments, _ = self.build_versioned_command_args(arguments)
 
         # Add auto parallelism arguments if needed
         auto_parallelism_arguments = get_auto_parallelism_arguments(
