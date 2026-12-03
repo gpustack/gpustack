@@ -3,6 +3,8 @@
 import asyncio
 import hashlib
 import json
+import logging
+import traceback
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
 from weakref import WeakValueDictionary
@@ -15,9 +17,12 @@ from gpustack.api.exceptions import ConflictException
 from gpustack.schemas.models import Model, ModelInstance, role_effective_model
 from gpustack.server.motor_config import launch_fence, management_key
 from gpustack.utils.command import find_last_int_parameter
+from gpustack.utils.motor_kv_conductor import motor_kv_event_port
 from gpustack.utils.motor_parameters import validate_motor_engine_parameters
 from gpustack.utils.pd_router_membership import active_router_peers
 from gpustack.utils.pd_router_command import router_peer_url_host
+
+logger = logging.getLogger(__name__)
 
 _control_locks: WeakValueDictionary[int, asyncio.Lock] = WeakValueDictionary()
 
@@ -49,7 +54,7 @@ def desired_sources(
     """Build one Motor endpoint per ready P/D engine of this frozen generation."""
     sources = {}
     seen = set()
-    for engine, host, port, ports in active_router_peers(
+    for engine, host, port, _ in active_router_peers(
         instances, router.group_id, worker_ips
     ):
         if (
@@ -75,10 +80,7 @@ def desired_sources(
             raise ValueError("Motor engine allocation has no device")
         endpoint = {"id": 0, "ip": host, "business_port": str(port), "status": "normal"}
         if affinity and engine.role == "prefill":
-            band = (engine.named_ports or {}).get("kv_events")
-            if band is None or band.count != 1:
-                raise ValueError("Motor requires one KV events port per Prefill")
-            endpoint["kv_events_port"] = band.base
+            endpoint["kv_events_port"] = motor_kv_event_port(engine)
         identity = fingerprint(
             [
                 engine.id,
@@ -434,8 +436,8 @@ async def reconcile_motor_router(session, model, instances, dial) -> None:
     ready = bool(router_ids)
     async with lock:
         for router_id in router_ids:
-            async with AsyncSession(bind=bind, expire_on_commit=False) as control:
-                try:
+            try:
+                async with AsyncSession(bind=bind, expire_on_commit=False) as control:
                     reserved = await reserve_membership(
                         control, model_id, router_id, get_global_config().jwt_secret_key
                     )
@@ -476,14 +478,18 @@ async def reconcile_motor_router(session, model, instances, dial) -> None:
                         )
                     if not observed or not await confirm_membership(control, reserved):
                         ready = False
-                except (
-                    ValueError,
-                    ConflictException,
-                    aiohttp.ClientError,
-                    TimeoutError,
-                ):
-                    await control.rollback()
-                    ready = False
+            except (ValueError, ConflictException, aiohttp.ClientError, TimeoutError):
+                ready = False
+            except Exception as exc:
+                # Exception messages can include configuration from bound SQL values.
+                logger.error(
+                    "Motor membership reconciliation failed for model %s Router %s: %s\n%s",
+                    model_id,
+                    router_id,
+                    type(exc).__name__,
+                    "".join(traceback.format_tb(exc.__traceback__)),
+                )
+                ready = False
     pd_membership.record(
         model_id,
         pd_membership.MembershipOutcome(

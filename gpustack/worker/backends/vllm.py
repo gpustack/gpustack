@@ -75,7 +75,10 @@ from gpustack.utils.vllm_topology import (
 from gpustack.utils.version import version_in_range
 from gpustack.utils.model_config import get_hf_text_config
 from gpustack.utils.template import render_values
-from gpustack.validation.pd.effective import suppressed_environment
+from gpustack.validation.pd.effective import (
+    NIXL_SIDE_CHANNEL_ENV,
+    suppressed_environment,
+)
 from gpustack.worker.pd_injection import managed_pd_engine_id
 from gpustack.utils.model_instance_workers import get_model_instance_workloads
 from gpustack.worker.kv_transfer import (
@@ -96,6 +99,7 @@ logger = logging.getLogger(__name__)
 # vLLM only accepts a fixed set of values for --max-lora-rank; a rank in between
 # must be rounded up to the next allowed value.
 _VLLM_LORA_RANK_CHOICES = (8, 16, 32, 64, 128, 256, 320, 512)
+_MOONCAKE_BOOTSTRAP_PORT_ENV = "VLLM_MOONCAKE_BOOTSTRAP_PORT"
 
 _DEVICE_TASK_EXEC = """import json, os, sys
 key, count, indexes = sys.argv[1], int(sys.argv[2]), json.loads(sys.argv[3])
@@ -116,6 +120,22 @@ if cache_root:
     )
 os.execvpe(sys.argv[4], sys.argv[4:], os.environ)
 """
+
+
+def _router_uses_reserved_bootstrap_port(model) -> bool:
+    from gpustack.server.pd_mode_catalog import pd_mode_for_model
+    from gpustack.utils.pd_router_launch import resolve_router_launch
+
+    if (
+        find_role(model, RoleNameEnum.ROUTER) is None
+        or resolve_router_launch(model).command
+    ):
+        return False
+    mode = pd_mode_for_model(model)
+    peers = mode.router.peers if mode and mode.router else None
+    return peers is not None and "{{peer.ports.bootstrap}}" in (
+        peers.prefill or {}
+    ).get("value", "")
 
 
 def _top_level_only_keys(model) -> Tuple[str, ...]:
@@ -1215,6 +1235,30 @@ class VLLMServer(InferenceServer):
         if injection:
             variables.update(injection.variables)
         supplied = render_values(self._model_env_for_launch(injection), variables) or {}
+        endpoint_overrides = [
+            name
+            for name in (
+                *NIXL_SIDE_CHANNEL_ENV,
+                _MOONCAKE_BOOTSTRAP_PORT_ENV,
+                "HCCL_IF_IP",
+            )
+            if name in env and name in supplied and supplied[name] != env[name]
+        ]
+        if _MOONCAKE_BOOTSTRAP_PORT_ENV in endpoint_overrides and (
+            _router_uses_reserved_bootstrap_port(self._model_spec or self._model)
+        ):
+            raise ValueError(
+                f"{_MOONCAKE_BOOTSTRAP_PORT_ENV} must use the reserved Mooncake "
+                "bootstrap port advertised by the managed Router"
+            )
+        if endpoint_overrides:
+            logger.warning(
+                "Instance %s%s overrides GPUStack's PD connector defaults for %s. "
+                "The engine will use the configured values.",
+                self._model_instance.id,
+                f" DP rank {dp_rank}" if dp_rank is not None else "",
+                ", ".join(endpoint_overrides),
+            )
         env.update(supplied)
         for path, content in (injection.files if injection else {}).items():
             rank_path = (

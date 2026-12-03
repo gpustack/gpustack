@@ -18,11 +18,16 @@ def test_epd_checks_the_bound_ec_listener(monkeypatch):
 
 
 def test_epd_waits_for_a_missing_ec_listener(monkeypatch):
-    connect = MagicMock(side_effect=OSError())
+    error = ConnectionRefusedError()
+    connect = MagicMock(side_effect=error)
     monkeypatch.setattr(
         "gpustack.worker.epd_readiness.socket.create_connection", connect
     )
-    with pytest.raises(RouterPeersUnavailable, match="EC control port is not ready"):
+    with pytest.raises(
+        RouterPeersUnavailable,
+        match=r"EC control port is not ready.*10\.1\.0\.11.*32000",
+    ) as exc:
         require_prefill_ec_ready(
             {"prefill": [PeerAddress("10.1.0.11", 31000, {"ec_control": 32000})]}
         )
+    assert exc.value.__cause__ is error

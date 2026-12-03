@@ -19,7 +19,8 @@ def require_prefill_ec_ready(peers: PeerMap) -> None:
         try:
             with socket.create_connection((peer.ip, port), timeout=2):
                 pass
-        except OSError:
+        except OSError as exc:
             raise RouterPeersUnavailable(
-                "Prefill EC control port is not ready for the Router."
-            ) from None
+                "Prefill EC control port is not ready for the Router "
+                f"(peer {peer.ip}, port {port})."
+            ) from exc

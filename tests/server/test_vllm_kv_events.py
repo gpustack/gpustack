@@ -14,7 +14,11 @@ from gpustack.server.pd_mode_resolver import (
     resolution_can_commit,
     resolve_pd_deployment,
 )
-from gpustack.utils.pd_router_launch import LEGACY_NATIVE_VLLM_ROUTER_IMAGE
+from gpustack.utils.pd_router_launch import (
+    LEGACY_NATIVE_VLLM_ROUTER_IMAGE,
+    NATIVE_VLLM_ROUTER_AMD64_MANIFEST,
+    NATIVE_VLLM_ROUTER_REPOSITORY,
+)
 from gpustack.utils.template import deployment_variables
 from gpustack.worker.pd_execution import project_pd_execution_model
 from gpustack.worker.pd_injection import render_pd_injection
@@ -211,7 +215,11 @@ def test_explicit_018_amd64_router_image_enforces_platform(platform):
     router = result.plan.roles['router']
     assert router.bundle.version == '0.1.18'
     assert router.artifact.platform == platform
-    assert router.pull_reference == image
+    assert router.image_name == image
+    assert (
+        router.pull_reference
+        == f'{NATIVE_VLLM_ROUTER_REPOSITORY}@{NATIVE_VLLM_ROUTER_AMD64_MANIFEST}'
+    )
 
 
 @pytest.mark.parametrize(

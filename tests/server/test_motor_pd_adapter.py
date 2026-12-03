@@ -64,6 +64,25 @@ def test_motor_preserves_unchanged_member_ids_and_never_reuses_retired_ids():
     assert ids["prefill"] > max(saved_ids.values())
 
 
+@pytest.mark.parametrize('port', [None, 0, 65536, 40100])
+def test_motor_membership_rejects_invalid_prefill_event_port(port):
+    from gpustack.server.motor_membership import desired_sources
+
+    router = _router()
+    prefill = _router(
+        id=73,
+        role='prefill',
+        state='running',
+        port=40100,
+        named_ports={'kv_events': PortBand.model_construct(base=port)},
+        distributed_servers=None,
+        gpu_indexes=[0],
+    )
+    model = SimpleNamespace(name='test-model', roles=[], backend_parameters=[])
+    with pytest.raises(ValueError, match='reserved Prefill event port'):
+        desired_sources(model, router, [prefill], {8: '10.1.0.4'}, affinity=True)
+
+
 @pytest.mark.asyncio
 async def test_motor_reconcile_updates_only_its_namespace(monkeypatch):
     from unittest.mock import Mock
@@ -111,6 +130,70 @@ async def test_motor_reconcile_updates_only_its_namespace(monkeypatch):
     assert router.adapter_state["motor_v1"]["confirmed_fingerprint"] == (
         next_reservation.desired_fingerprint
     )
+
+
+@pytest.mark.asyncio
+async def test_motor_records_failed_outcome_and_continues_after_router_database_error(
+    monkeypatch, caplog
+):
+    from unittest.mock import MagicMock
+
+    from sqlalchemy.exc import OperationalError
+
+    from gpustack.schemas.models import ModelInstance
+    from gpustack.server import motor_membership, pd_membership
+    from gpustack.server.motor_config import launch_fence
+
+    eligible = dict(
+        role='router', state='running', deleted_at=None, draining_since=None
+    )
+    router, next_router = _router(**eligible), _router(id=74, **eligible)
+    model = SimpleNamespace(id=router.model_id)
+    session = SimpleNamespace(bind=object(), commit=AsyncMock())
+    failed_control, next_control, client = MagicMock(), MagicMock(), MagicMock()
+    controls = iter([failed_control, next_control])
+    monkeypatch.setattr(
+        motor_membership, 'AsyncSession', lambda **kwargs: next(controls)
+    )
+    monkeypatch.setattr(
+        motor_membership.aiohttp, 'ClientSession', lambda **kwargs: client
+    )
+    reserved = motor_membership.Reservation(
+        model.id,
+        next_router.id,
+        launch_fence(next_router),
+        'next-fingerprint',
+        [{'role': 'prefill'}, {'role': 'decode'}],
+    )
+    reserve = AsyncMock(
+        side_effect=[
+            OperationalError(None, None, RuntimeError('lock failed')),
+            reserved,
+        ]
+    )
+    monkeypatch.setattr(motor_membership, 'reserve_membership', reserve)
+    monkeypatch.setattr(ModelInstance, 'one_by_id', AsyncMock(return_value=next_router))
+    monkeypatch.setattr(
+        motor_membership, 'reconcile_membership', AsyncMock(return_value=True)
+    )
+    monkeypatch.setattr(motor_membership, 'control_ready', AsyncMock(return_value=True))
+    confirm = AsyncMock(return_value=True)
+    monkeypatch.setattr(motor_membership, 'confirm_membership', confirm)
+    dial = AsyncMock(return_value=('10.1.0.4', None, None))
+
+    pd_membership.record(model.id, pd_membership.MembershipOutcome(ok=True))
+    try:
+        await motor_membership.reconcile_motor_router(
+            session, model, [router, next_router], dial
+        )
+        assert reserve.await_count == 2
+        failed_control.__aexit__.assert_awaited_once()
+        confirm.assert_awaited_once_with(next_control.__aenter__.return_value, reserved)
+        assert not pd_membership.outcome_for(model.id).ok
+        assert 'OperationalError' in caplog.text
+        assert 'lock failed' not in caplog.text
+    finally:
+        pd_membership.forget(model.id)
 
 
 @pytest.mark.asyncio
