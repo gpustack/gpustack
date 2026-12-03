@@ -506,6 +506,12 @@ def test_failed_placement_clears_worker_and_resource_binding():
     instance.worker_id = 2
     instance.worker_name = 'worker-2'
     instance.worker_ip = '10.0.0.2'
+    instance.pid = 123
+    instance.port = 40000
+    instance.ports = [40000]
+    instance.named_ports = {'router': {'base': 40000}}
+    instance.router_peer_snapshot = {'peer': 'old'}
+    instance.model_config_snapshot = {'model': 'old'}
     instance.gpu_type = 'NVIDIA'
     instance.gpu_indexes = [0]
     instance.gpu_addresses = ['0000:01:00.0']
@@ -515,6 +521,12 @@ def test_failed_placement_clears_worker_and_resource_binding():
     assert instance.worker_id is None
     assert instance.worker_name is None
     assert instance.worker_ip is None
+    assert instance.pid is None
+    assert instance.port is None
+    assert instance.ports is None
+    assert instance.named_ports is None
+    assert instance.router_peer_snapshot is None
+    assert instance.model_config_snapshot is None
     assert instance.gpu_type is None
     assert instance.gpu_indexes is None
     assert instance.gpu_addresses is None

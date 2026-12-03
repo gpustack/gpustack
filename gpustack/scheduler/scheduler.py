@@ -737,6 +737,12 @@ def _clear_placement(instance: ModelInstance) -> None:
     instance.worker_advertise_address = None
     instance.worker_ip = None
     instance.worker_ifname = None
+    instance.pid = None
+    instance.port = None
+    instance.ports = None
+    instance.named_ports = None
+    instance.router_peer_snapshot = None
+    instance.model_config_snapshot = None
     instance.gpu_type = None
     instance.gpu_indexes = None
     instance.gpu_addresses = None
