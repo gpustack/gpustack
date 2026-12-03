@@ -323,7 +323,7 @@ async def test_failed_close_is_retained_and_a_repeated_close_settles_original_cl
 
 
 @pytest.mark.asyncio
-async def test_repeated_close_failures_drop_window_at_bound():
+async def test_repeated_close_failures_do_not_use_the_tick_retry_budget():
     c = ResourceUsageCollector()
     closed_at = datetime(2026, 5, 26, 12, 0, 0)
     settle = AsyncMock(side_effect=RuntimeError("database unavailable"))
@@ -341,7 +341,7 @@ async def test_repeated_close_failures_drop_window_at_bound():
         )
         window = c._open[1]
 
-        for attempt in range(3):
+        for _ in range(3):
             with pytest.raises(RuntimeError, match="database unavailable"):
                 await c._handle_event(
                     make_event(
@@ -349,13 +349,13 @@ async def test_repeated_close_failures_drop_window_at_bound():
                         event_type=EVENT_TYPE_PHASE_LEFT_METERED,
                     )
                 )
-            if attempt < 2:
-                assert c._open[1] is window
 
-    assert 1 not in c._open
-    assert window.close_settle_failures == 3
+    # Only failed ticks count toward the bound, so a burst of repeated close
+    # events cannot drop a tail that a later tick would still settle.
+    assert c._open[1] is window
+    assert window.close_settle_failures == 0
     assert settle.await_count == 3
-    logger.error.assert_called_once()
+    logger.error.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -453,14 +453,15 @@ async def test_tick_drops_closed_window_after_bounded_settlement_failures():
                 make_event(occurred_at=closed_at, event_type=EVENT_TYPE_DELETED)
             )
 
-        await c._tick_once()
-        assert c._open[1] is window
-        assert window.close_settle_failures == 2
+        for expected_failures in (1, 2):
+            await c._tick_once()
+            assert c._open[1] is window
+            assert window.close_settle_failures == expected_failures
 
         await c._tick_once()
 
     assert 1 not in c._open
-    assert settle.await_count == 3
+    assert settle.await_count == 4
     logger.error.assert_called_once()
 
 
@@ -929,35 +930,3 @@ async def test_open_installs_new_window_when_pending_tail_settle_fails():
     assert c._open[1] is not old_window
     assert c._open[1].window_start == reopened_at
     logger.exception.assert_called_once()
-
-
-@pytest.mark.asyncio
-async def test_open_drops_pending_tail_at_bound_and_installs_new_window():
-    c = ResourceUsageCollector()
-    closed_at = datetime(2026, 5, 26, 12, 0, 0)
-    reopened_at = datetime(2026, 5, 26, 12, 10, 0)
-    settle = AsyncMock(side_effect=RuntimeError("database unavailable"))
-
-    with (
-        patch.object(rc, "_CLOSE_SETTLE_MAX_ATTEMPTS", 2),
-        patch.object(c, "_settle_locked", new=settle),
-        patch.object(rc, "logger") as logger,
-    ):
-        await c._handle_event(
-            make_event(
-                occurred_at=datetime(2026, 5, 26, 10, 0, 5),
-                event_type=EVENT_TYPE_PHASE_TO_METERED,
-            )
-        )
-        with pytest.raises(RuntimeError, match="database unavailable"):
-            await c._handle_event(
-                make_event(occurred_at=closed_at, event_type=EVENT_TYPE_DELETED)
-            )
-        await c._handle_event(
-            make_event(occurred_at=reopened_at, event_type=EVENT_TYPE_PHASE_TO_METERED)
-        )
-
-    assert c._open[1].window_start == reopened_at
-    assert c._open[1].closed_at is None
-    logger.error.assert_called_once()
-    logger.exception.assert_not_called()

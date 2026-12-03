@@ -51,10 +51,14 @@ from gpustack.utils.resource_usage import (
 
 logger = logging.getLogger(__name__)
 
-# A closed window whose tail keeps failing to settle is dropped (with an ERROR)
-# after this many attempts, about an hour at the default tick, so a permanent
-# failure is not retried and logged on every tick forever.
-_CLOSE_SETTLE_MAX_ATTEMPTS = 12
+# A closed window whose tail keeps failing to settle on the periodic tick is
+# dropped (with an ERROR) after this many failed ticks, so a permanent failure
+# is not retried and logged forever. That is about a day at the default 300 s
+# tick (less if the interval is lowered), so a tail outlasts a long database
+# outage: while the database is down, sealing fails too, and the hour is still
+# open when the retry succeeds. If only this window's settlement fails while
+# sealing works, the tail is lost once its hour is sealed.
+_CLOSE_SETTLE_MAX_ATTEMPTS = 288
 
 
 def _utc_now() -> datetime:
@@ -264,14 +268,14 @@ class StorageUsageCollector:
                         await self._settle_locked(existing, existing.closed_at)
                         self._open.pop(existing.volume_id, None)
                     except Exception:
-                        if self._note_close_settle_failure(existing):
-                            self._drop_closed_window(existing.volume_id, existing)
-                        else:
-                            logger.exception(
-                                "storage_usage_collector: failed to settle pending "
-                                "closed window before recreating volume_id=%s",
-                                existing.volume_id,
-                            )
+                        logger.exception(
+                            "storage_usage_collector: failed to settle pending "
+                            "closed window before recreating volume_id=%s; its tail "
+                            "from %s to %s is not billed",
+                            existing.volume_id,
+                            existing.settled_through or existing.window_start,
+                            existing.closed_at,
+                        )
                 vol = _open_volume_from_event(evt)
                 if vol is not None and vol.capacity_mib > 0:
                     self._open[vol.volume_id] = vol
@@ -285,13 +289,8 @@ class StorageUsageCollector:
                     if vol.closed_at is None or close_ts < vol.closed_at:
                         vol.closed_at = close_ts
                     # The periodic tick retries a failed tail settlement; a
-                    # repeated delete also retries it at the original close time.
-                    try:
-                        await self._settle_locked(vol, vol.closed_at)
-                    except Exception:
-                        if self._note_close_settle_failure(vol):
-                            self._drop_closed_window(evt.resource_id, vol)
-                        raise
+                    # repeated delete also retries it, at the earliest close time seen.
+                    await self._settle_locked(vol, vol.closed_at)
                     self._open.pop(evt.resource_id, None)
             # UPDATED / attached / detached — audit-only, no rollup effect.
 

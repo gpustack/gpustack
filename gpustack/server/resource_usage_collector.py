@@ -115,10 +115,14 @@ SKU_SOURCE_TYPE_NAME = "type_name"
 # not reported as a fault: 20 ticks is ~100 minutes at the default tick.
 _TYPE_LOOKUP_MAX_ATTEMPTS = 20
 
-# A closed window whose tail keeps failing to settle is dropped (with an ERROR)
-# after this many attempts, about an hour at the default tick, so a permanent
-# failure is not retried and logged on every tick forever.
-_CLOSE_SETTLE_MAX_ATTEMPTS = 12
+# A closed window whose tail keeps failing to settle on the periodic tick is
+# dropped (with an ERROR) after this many failed ticks, so a permanent failure
+# is not retried and logged forever. That is about a day at the default 300 s
+# tick (less if the interval is lowered), so a tail outlasts a long database
+# outage: while the database is down, sealing fails too, and the hour is still
+# open when the retry succeeds. If only this window's settlement fails while
+# sealing works, the tail is lost once its hour is sealed.
+_CLOSE_SETTLE_MAX_ATTEMPTS = 288
 
 
 def _utc_now() -> datetime:
@@ -896,14 +900,14 @@ class ResourceUsageCollector:
                         await self._settle_locked(existing, existing.closed_at)
                         self._open.pop(existing.resource_id, None)
                     except Exception:
-                        if self._note_close_settle_failure(existing):
-                            self._drop_closed_window(existing.resource_id, existing)
-                        else:
-                            logger.exception(
-                                "resource_usage_collector: failed to settle pending "
-                                "closed window before reopening resource_id=%s",
-                                existing.resource_id,
-                            )
+                        logger.exception(
+                            "resource_usage_collector: failed to settle pending "
+                            "closed window before reopening resource_id=%s; its tail "
+                            "from %s to %s is not billed",
+                            existing.resource_id,
+                            existing.settled_through or existing.window_start,
+                            existing.closed_at,
+                        )
                 window = _open_window_from_event(evt)
                 if window is not None:
                     # Resolve the instance type (sku facets + the billed share)
@@ -930,13 +934,8 @@ class ResourceUsageCollector:
                 if window.closed_at is None or close_ts < window.closed_at:
                     window.closed_at = close_ts
                 # The periodic tick retries a failed tail settlement; a repeated
-                # close event also retries it at the original close time.
-                try:
-                    await self._settle_locked(window, window.closed_at)
-                except Exception:
-                    if self._note_close_settle_failure(window):
-                        self._drop_closed_window(evt.resource_id, window)
-                    raise
+                # close event also retries it, at the earliest close time seen.
+                await self._settle_locked(window, window.closed_at)
                 self._open.pop(evt.resource_id, None)
 
     # ------------------------------------------------------------------

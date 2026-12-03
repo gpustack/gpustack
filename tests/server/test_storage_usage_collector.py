@@ -132,7 +132,7 @@ async def test_failed_delete_is_retained_and_a_repeated_delete_uses_original_clo
 
 
 @pytest.mark.asyncio
-async def test_repeated_delete_failures_drop_volume_at_bound():
+async def test_repeated_delete_failures_do_not_use_the_tick_retry_budget():
     c = StorageUsageCollector()
     closed_at = datetime(2026, 5, 27, 17, 0, 0)
     settle = AsyncMock(side_effect=RuntimeError("database unavailable"))
@@ -150,7 +150,7 @@ async def test_repeated_delete_failures_drop_volume_at_bound():
         )
         vol = c._open[88]
 
-        for attempt in range(3):
+        for _ in range(3):
             with pytest.raises(RuntimeError, match="database unavailable"):
                 await c._handle_event(
                     make_pv_event(
@@ -158,13 +158,13 @@ async def test_repeated_delete_failures_drop_volume_at_bound():
                         event_type=EVENT_TYPE_DELETED,
                     )
                 )
-            if attempt < 2:
-                assert c._open[88] is vol
 
-    assert 88 not in c._open
-    assert vol.close_settle_failures == 3
+    # Only failed ticks count toward the bound, so a burst of repeated delete
+    # events cannot drop a tail that a later tick would still settle.
+    assert c._open[88] is vol
+    assert vol.close_settle_failures == 0
     assert settle.await_count == 3
-    logger.error.assert_called_once()
+    logger.error.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -259,14 +259,15 @@ async def test_tick_drops_closed_volume_after_bounded_settlement_failures():
                 make_pv_event(occurred_at=closed_at, event_type=EVENT_TYPE_DELETED)
             )
 
-        await c._tick_once()
-        assert c._open[88] is vol
-        assert vol.close_settle_failures == 2
+        for expected_failures in (1, 2):
+            await c._tick_once()
+            assert c._open[88] is vol
+            assert vol.close_settle_failures == expected_failures
 
         await c._tick_once()
 
     assert 88 not in c._open
-    assert settle.await_count == 3
+    assert settle.await_count == 4
     logger.error.assert_called_once()
 
 
@@ -391,35 +392,3 @@ async def test_create_installs_new_volume_when_pending_tail_settle_fails():
     assert c._open[88] is not old_vol
     assert c._open[88].window_start == recreated_at
     logger.exception.assert_called_once()
-
-
-@pytest.mark.asyncio
-async def test_create_drops_pending_tail_at_bound_and_installs_new_volume():
-    c = StorageUsageCollector()
-    closed_at = datetime(2026, 5, 27, 17, 0, 0)
-    recreated_at = datetime(2026, 5, 27, 17, 10, 0)
-    settle = AsyncMock(side_effect=RuntimeError("database unavailable"))
-
-    with (
-        patch.object(sc, "_CLOSE_SETTLE_MAX_ATTEMPTS", 2),
-        patch.object(c, "_settle_locked", new=settle),
-        patch.object(sc, "logger") as logger,
-    ):
-        await c._handle_event(
-            make_pv_event(
-                occurred_at=datetime(2026, 5, 26, 17, 0, 0),
-                event_type=EVENT_TYPE_CREATED,
-            )
-        )
-        with pytest.raises(RuntimeError, match="database unavailable"):
-            await c._handle_event(
-                make_pv_event(occurred_at=closed_at, event_type=EVENT_TYPE_DELETED)
-            )
-        await c._handle_event(
-            make_pv_event(occurred_at=recreated_at, event_type=EVENT_TYPE_CREATED)
-        )
-
-    assert c._open[88].window_start == recreated_at
-    assert c._open[88].closed_at is None
-    logger.error.assert_called_once()
-    logger.exception.assert_not_called()
