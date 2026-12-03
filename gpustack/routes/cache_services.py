@@ -493,7 +493,11 @@ async def _proxy_instance_logs(
         params.update(offset=log_options.offset, limit=log_options.limit)
     timeout = build_log_stream_timeout(
         follow=log_options.follow,
-        timeout_seconds=request.app.state.server_config.log_stream_timeout_seconds,
+        timeout_seconds=(
+            request.app.state.server_config.log_stream_timeout_seconds
+            if log_options.follow
+            else None
+        ),
     )
 
     return StreamingResponseWithStatusCode(

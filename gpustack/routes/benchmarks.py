@@ -1880,7 +1880,11 @@ async def get_benchmark_logs(  # noqa: C901
 
     timeout = build_log_stream_timeout(
         follow=log_options.follow,
-        timeout_seconds=request.app.state.server_config.log_stream_timeout_seconds,
+        timeout_seconds=(
+            request.app.state.server_config.log_stream_timeout_seconds
+            if log_options.follow
+            else None
+        ),
     )
     if log_options.follow:
         return StreamingResponseWithStatusCode(

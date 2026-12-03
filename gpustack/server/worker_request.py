@@ -41,7 +41,7 @@ def log_stream_idle_timeout_seconds() -> int:
 
 
 def build_log_stream_timeout(
-    follow: bool, timeout_seconds: int
+    follow: bool, timeout_seconds: Optional[int] = None
 ) -> aiohttp.ClientTimeout:
     """Build the worker-request timeout for a log endpoint.
 
@@ -50,9 +50,9 @@ def build_log_stream_timeout(
     stalls.
 
     Follow reads with a positive ``timeout_seconds`` enforce that total
-    deadline. When ``timeout_seconds == 0`` disables the total deadline, a
-    ``sock_read`` idle bound still reaps hung or silently partitioned workers
-    instead of holding the upstream connection indefinitely.
+    deadline. When ``timeout_seconds`` is ``0`` or omitted, a ``sock_read``
+    idle bound still reaps hung or silently partitioned workers instead of
+    holding the upstream connection indefinitely.
     """
     if not follow:
         return aiohttp.ClientTimeout(
@@ -60,7 +60,7 @@ def build_log_stream_timeout(
             sock_connect=5,
             sock_read=_LOG_READ_IDLE_TIMEOUT,
         )
-    if timeout_seconds > 0:
+    if timeout_seconds and timeout_seconds > 0:
         return aiohttp.ClientTimeout(total=timeout_seconds, sock_connect=5)
     return aiohttp.ClientTimeout(
         total=None,

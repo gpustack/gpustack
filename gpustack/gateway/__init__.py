@@ -772,16 +772,25 @@ async def ensure_tls_secret(cfg: Config, api_client: k8s_client.ApiClient):
             )
 
 
+_DEFAULT_DOWNSTREAM_IDLE_TIMEOUT = 1800
+
+
 def desired_downstream_idle_timeout(cfg: Config) -> int:
     """Compute Higress ``downstream.idleTimeout`` in seconds.
 
-    Keep the larger of ``PROXY_TIMEOUT`` and ``log_stream_timeout_seconds`` so
-    a live log stream configured above ``PROXY_TIMEOUT`` is not closed early by
-    the gateway while idle. When ``log_stream_timeout_seconds == 0``, preserve
-    ``PROXY_TIMEOUT`` so the gateway matches the server's idle read bound
-    without disabling idle connection reaping globally.
+    Keep the larger of ``PROXY_TIMEOUT`` (falling back to 1800 seconds if
+    non-positive) and ``log_stream_timeout_seconds`` so a live log stream
+    configured above ``PROXY_TIMEOUT`` is not closed early by the gateway
+    while idle. When ``log_stream_timeout_seconds == 0``, this matches the
+    server's idle read bound without disabling idle connection reaping
+    globally.
     """
-    return max(envs.PROXY_TIMEOUT, cfg.log_stream_timeout_seconds)
+    base = (
+        envs.PROXY_TIMEOUT
+        if envs.PROXY_TIMEOUT > 0
+        else _DEFAULT_DOWNSTREAM_IDLE_TIMEOUT
+    )
+    return max(base, cfg.log_stream_timeout_seconds)
 
 
 async def ensure_gateway_timeout(cfg: Config, api_client: k8s_client.ApiClient):

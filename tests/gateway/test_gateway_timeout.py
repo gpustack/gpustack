@@ -16,6 +16,9 @@ from gpustack.config.config import Config
         (1800, 300, 1800),
         (1800, 0, 1800),
         (3600, 1800, 3600),
+        (0, 0, 1800),
+        (-1, 0, 1800),
+        (0, 3600, 3600),
     ],
 )
 def test_desired_downstream_idle_timeout(
