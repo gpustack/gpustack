@@ -15,7 +15,6 @@ import setproctitle
 import tenacity
 import uvicorn
 from urllib.parse import urlparse
-from starlette.middleware.base import BaseHTTPMiddleware
 
 from gpustack.api import exceptions
 from gpustack.config.config import (
@@ -528,7 +527,7 @@ class Worker:
         app.add_middleware(proxy.WorkerProxyTracingMiddleware)
         # Starlette executes the last-added middleware first. Resolve the
         # local workload before tracing so every exported span has its identity.
-        app.add_middleware(BaseHTTPMiddleware, dispatch=proxy.set_port_from_model_name)
+        app.add_middleware(proxy.WorkerProxyRoutingMiddleware)
         app.include_router(
             route_config.router,
             prefix=default_versioned_prefix,
