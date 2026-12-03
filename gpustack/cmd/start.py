@@ -14,6 +14,7 @@ from gpustack import envs
 from gpustack.extension import Plugin, iter_plugin_classes, resolve_version_info
 from gpustack.logging import setup_application_logging
 from gpustack.utils.envs import get_gpustack_env, get_gpustack_env_bool
+from gpustack.utils.task import run_asyncio
 from gpustack.worker.worker import Worker
 from gpustack.config import Config
 from gpustack.server.server import Server
@@ -904,7 +905,7 @@ def run_server(cfg: Config):
     )
 
     try:
-        asyncio.run(server.start())
+        run_asyncio(server.start())
     except (KeyboardInterrupt, asyncio.CancelledError):
         pass
     except Exception:
