@@ -1333,6 +1333,82 @@ async def test_named_nonpd_roles_keep_their_local_source_and_do_not_become_decod
 
 
 @pytest.mark.asyncio
+async def test_vllm_pd_encoder_queries_normalized_request_metrics_for_encoder_only(
+    monkeypatch,
+):
+    module = _collector()
+    model = _model(pd=True)
+    model.roles.append(SimpleNamespace(name='encoder'))
+    instances = [_instance(12, 'prefill'), _instance(13, 'encoder')]
+    observations = {
+        'gpustack:request_success_total': 2,
+        'gpustack:num_requests_waiting': 0,
+        'gpustack:e2e_request_latency_seconds': 0.25,
+        'gpustack:request_queue_time_seconds': 0.01,
+    }
+    encoder = {'id': 13, 'role': 'encoder'}
+
+    def instant(query):
+        for family, value in observations.items():
+            if family + '{' in query:
+                return [_entry(value, **encoder)]
+            if family + '_count{' in query:
+                return [_entry(10, **encoder)]
+            if family + '_sum{' in query:
+                return [_entry(value * 10, **encoder)]
+        return []
+
+    def ranges(query):
+        for family, value in observations.items():
+            if family in query:
+                return [
+                    {
+                        'metric': _entry(value, **encoder)['metric'],
+                        'values': [[4910, str(value)], [5000, str(value)]],
+                    }
+                ]
+        return []
+
+    requests = _prometheus(monkeypatch, module, instant, ranges)
+    result = await module.collect_model_metrics(
+        model,
+        instances,
+        window_seconds=3600,
+        statistics=('avg',),
+        section='pd',
+        client=object(),
+    )
+
+    for key, family in {
+        'encoder_requests': 'gpustack:request_success_total',
+        'encoder_pending_requests': 'gpustack:num_requests_waiting',
+        'encoder_e2e': 'gpustack:e2e_request_latency_seconds',
+        'encoder_queue_wait': 'gpustack:request_queue_time_seconds',
+    }.items():
+        metric = result.metrics[key]
+        assert metric.status == 'available'
+        assert any(
+            point == observations[family]
+            for series in metric.series
+            for _, point in series.points
+        )
+        queries = [query for _, query in requests if family in query]
+        assert queries
+        assert all(
+            'model_instance_id=~"13"' in query and 'role=~"encoder"' in query
+            for query in queries
+        )
+
+    for key in (
+        'encoder_preprocess',
+        'encoder_forward',
+        'encoder_transfer',
+        'encoder_cache_hit_rate',
+    ):
+        assert result.metrics[key].status == 'unsupported'
+
+
+@pytest.mark.asyncio
 async def test_unrecognized_backend_without_instances_returns_readable_missing_state(
     monkeypatch,
 ):

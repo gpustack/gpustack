@@ -397,6 +397,10 @@ metrics:
     measurement_scope: encoder_processed_requests
     query_profile: counter
     section: pd
+    backend_overrides:
+      vllm:
+        # The native counter includes every finished reason.
+        family: gpustack:request_success_total
   encoder_pending_requests:
     family: gpustack:encoder_dp_pending_requests
     kind: gauge
@@ -404,6 +408,9 @@ metrics:
     measurement_scope: encoder_pending_requests
     query_profile: gauge
     section: pd
+    backend_overrides:
+      vllm:
+        family: gpustack:num_requests_waiting
   encoder_queue_wait:
     family: gpustack:encoder_queue_wait_seconds
     kind: histogram
@@ -442,6 +449,9 @@ metrics:
     measurement_scope: encoder_request_e2e
     query_profile: histogram
     section: pd
+    backend_overrides:
+      vllm:
+        family: gpustack:e2e_request_latency_seconds
   encoder_cache_hit_rate:
     family: gpustack:encoder_cache_hit_files_total
     kind: counter

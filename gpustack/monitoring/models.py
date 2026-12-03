@@ -269,7 +269,17 @@ def _unsupported_pd_metric(definition, backend, motor_present):
         return True
     if key in _MOTOR_ENDPOINT_METRICS and not motor_present:
         return True
-    if key.startswith('encoder_') and backend == 'vllm' and key != 'encoder_queue_wait':
+    if (
+        key.startswith('encoder_')
+        and backend == 'vllm'
+        and key
+        not in (
+            'encoder_requests',
+            'encoder_pending_requests',
+            'encoder_queue_wait',
+            'encoder_e2e',
+        )
+    ):
         return True
     return backend == 'sglang' and key in (
         'prefill',
