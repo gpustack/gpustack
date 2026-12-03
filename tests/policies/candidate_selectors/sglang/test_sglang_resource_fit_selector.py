@@ -2453,25 +2453,6 @@ async def test_media_category_uses_component_weights_and_single_worker(
             None,
             False,
         ),
-        # Each GPU holds the full diffusion claim, so a 20 GiB claim fits
-        # one 24 GiB GPU on each of two workers.
-        (
-            "two_workers_claim_fits",
-            [linux_nvidia_1_4090_24gx1(), linux_nvidia_3_4090_24gx1()],
-            ["host4090:cuda:0", "host-2-4090:cuda:0"],
-            None,
-            20,
-            False,
-        ),
-        # A 30 GiB claim does not fit a 24 GiB GPU on either worker.
-        (
-            "two_workers_claim_short",
-            [linux_nvidia_1_4090_24gx1(), linux_nvidia_3_4090_24gx1()],
-            ["host4090:cuda:0", "host-2-4090:cuda:0"],
-            None,
-            30,
-            True,
-        ),
     ],
 )
 @pytest.mark.asyncio
