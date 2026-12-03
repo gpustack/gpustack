@@ -36,6 +36,7 @@ from gpustack.utils.lora_model_source import (
     normalized_lora_list,
 )
 from gpustack.utils.math import largest_power_of_2_leq
+from gpustack.utils.model_env import get_ram_claim_from_model_env
 from gpustack.utils.vllm_topology import manual_dp_enabled
 
 logger = logging.getLogger(__name__)
@@ -961,21 +962,6 @@ def ram_not_enough(ram_claim: int, allocatable: Allocatable) -> bool:
     if ram_claim <= 0:
         return False
     return allocatable.ram < ram_claim
-
-
-def get_ram_claim_from_model_env(model: Model) -> Optional[int]:
-    """Read a nonnegative, user-declared RAM requirement in bytes."""
-    value = (getattr(model, "env", None) or {}).get("GPUSTACK_MODEL_RAM_CLAIM")
-    if value is None:
-        return None
-    try:
-        claim = int(value)
-        if claim >= 0:
-            return claim
-    except (ValueError, TypeError):
-        pass
-    logger.warning("Invalid GPUSTACK_MODEL_RAM_CLAIM; using automatic RAM estimation")
-    return None
 
 
 def get_model_ram_claim(model: Model, offloaded_ram: int = 0) -> int:

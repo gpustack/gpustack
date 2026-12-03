@@ -1,30 +1,35 @@
 """Deployment resource declarations shared by scheduling and container creation."""
 
 from gpustack.utils.model_env import (
+    NON_MODEL_MIN_RAM_BYTES,
+    NON_MODEL_WORKLOAD_ENV,
     get_non_model_cpu_claim,
-    get_non_model_ram_claim,
+    get_ram_claim_from_model_env,
+    non_model_workload_enabled,
 )
 from gpustack.schemas.models import (
     ModelSpecBase,
     RoleResources,
+    ROUTER_DEFAULT_MEMORY,
 )
 
-NON_MODEL_WORKLOAD_ENV = "GPUSTACK_NON_MODEL_WORKLOAD"
-
-
-def non_model_workload_enabled(model: ModelSpecBase) -> bool:
-    """Read the deployment's opt-in for a service that loads no model weights."""
-    value = (getattr(model, "env", None) or {}).get(NON_MODEL_WORKLOAD_ENV, "")
-    return str(value).strip().lower() in {"true", "1", "yes", "on"}
+__all__ = [
+    "NON_MODEL_WORKLOAD_ENV",
+    "non_model_workload_enabled",
+    "non_model_workload_resources",
+]
 
 
 def non_model_workload_resources(model: ModelSpecBase) -> RoleResources:
-    """Read user-configured CPU and memory for a non-model workload.
+    """Read CPU and memory requirements for a non-model workload.
 
-    Values come from the deployment's environment variables. Unset resources
-    remain None; no default resource values are added.
+    RAM defaults to 2 GiB for both scheduling and the container memory limit.
+    Environment declarations override it; CPU remains unset unless declared.
     """
+    memory = get_ram_claim_from_model_env(
+        model, strict=True, minimum=NON_MODEL_MIN_RAM_BYTES
+    )
     return RoleResources(
         cpu=get_non_model_cpu_claim(model),
-        memory=get_non_model_ram_claim(model),
+        memory=memory if memory is not None else ROUTER_DEFAULT_MEMORY,
     )

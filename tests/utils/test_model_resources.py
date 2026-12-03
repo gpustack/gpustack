@@ -28,7 +28,7 @@ def test_disabled_non_model_workload_does_not_follow_worker_environment(
     "cpu,ram",
     [(None, None), ("0.25", None), (None, 64 * 1024**2), ("1.5", 4 * 1024**3)],
 )
-def test_non_model_container_resources_require_explicit_declarations(cpu, ram):
+def test_non_model_resources_default_ram_and_keep_cpu_optional(cpu, ram):
     env = {}
     if cpu is not None:
         env["GPUSTACK_MODEL_CPU_CLAIM"] = cpu
@@ -36,4 +36,4 @@ def test_non_model_container_resources_require_explicit_declarations(cpu, ram):
         env["GPUSTACK_MODEL_RAM_CLAIM"] = str(ram)
     resources = non_model_workload_resources(SimpleNamespace(env=env))
     assert resources.cpu == (float(cpu) if cpu is not None else None)
-    assert resources.memory == ram
+    assert resources.memory == (ram if ram is not None else 2 * 1024**3)

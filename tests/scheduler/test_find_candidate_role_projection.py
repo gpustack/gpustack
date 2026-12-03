@@ -526,7 +526,9 @@ async def test_pending_instance_keeps_its_port_mode_after_manual_dp_edit(
     if managed:
         pending.distributed_servers = DistributedServers(workloads=[])
     worker = _admission_worker()
-    candidate = ModelInstanceScheduleCandidate(worker, [0, 1, 2, 3], None)
+    candidate = ModelInstanceScheduleCandidate(
+        worker, [0, 1, 2, 3], ComputedResourceClaim()
+    )
     monkeypatch.setattr(
         harness.selectors['VLLMResourceFitSelector'],
         'select_candidates',

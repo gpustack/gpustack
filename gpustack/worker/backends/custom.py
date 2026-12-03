@@ -154,7 +154,10 @@ class CustomServer(InferenceServer):
         role_name = getattr(self._model_instance, "role", None)
         source_model = self._model_spec or self._model
         role = find_role(source_model, role_name)
-        accelerator_free = role_takes_no_accelerator(source_model, role_name)
+        # Only accelerator-free roles use the restricted role launch settings.
+        accelerator_free = role_name is not None and role_takes_no_accelerator(
+            source_model, role_name
+        )
         isolate_router = is_isolated_catalog_router(source_model, role_name)
         tokenizer_directory = self._standalone_tokenizer_directory
         mounts = [] if isolate_router else self._get_configured_mounts()
