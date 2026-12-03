@@ -74,6 +74,27 @@ def _provider(topology="replicas") -> CacheProvider:
     )
 
 
+@pytest.mark.asyncio
+async def test_gpu_cache_component_uses_available_non_slice_worker():
+    controller = CacheServiceController(MagicMock())
+    service = _service(worker_id=None)
+    provider = _provider("per_node")
+    sliced = _worker(5)
+    sliced.status = SimpleNamespace(docker_slice_cache_pool=True)
+    ordinary = _worker(6)
+    desired, error, reconcile = await controller._desired_component_workers(
+        MagicMock(), service, [], [sliced, ordinary], provider
+    )
+    assert desired == {"": {ordinary.id: 1}}
+    assert error is None and reconcile
+
+    desired, error, reconcile = await controller._desired_component_workers(
+        MagicMock(), service, [], [sliced], provider
+    )
+    assert desired == {} and reconcile
+    assert "requires GPU access" in error
+
+
 def _service(**overrides):
     fields = dict(
         id=9,

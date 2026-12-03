@@ -37,8 +37,9 @@ from uuid import uuid4
 from sqlmodel import select, or_
 
 from gpustack.policies.base import Allocated
-from gpustack.policies.resource_view import compute_worker_allocated
+from gpustack.policies.resource_view import compute_worker_allocated, cuda_uuid_indexes
 from gpustack.schemas.models import ModelInstance
+from gpustack.schemas.workers import Worker
 from gpustack.server.cache import delete_cache_by_key, locked_cached
 from gpustack.server.db import async_session
 
@@ -92,7 +93,16 @@ async def _get_model_worker_allocated(worker_id: int) -> Allocated:
                 )
             )
         ).all()
-    return compute_worker_allocated(rows, worker_id)
+        worker = await Worker.one_by_id(session, worker_id) if rows else None
+    return compute_worker_allocated(
+        rows,
+        worker_id,
+        uuid_indexes=cuda_uuid_indexes(worker.status if worker else None),
+    )
+
+
+async def invalidate_worker_inventory(worker_id: int):
+    await delete_cache_by_key(_key=_cache_key_for(worker_id))
 
 
 @locked_cached(key=CACHE_RAM_KEY)

@@ -69,6 +69,7 @@ from gpustack.schemas.models import (
     BackendSourceEnum,
     DECISION_IMAGE_INPUT_META_KEY,
     DegradationReasonEnum,
+    DockerGPUSlice,
     LoraListEntry,
     ModelSource,
     Model,
@@ -102,6 +103,8 @@ from gpustack.utils.model_instance_workers import (
     sglang_smg_mode,
     has_model_instance_stop_barrier,
     requires_model_instance_stop_barrier,
+    model_instance_has_docker_slice,
+    model_instance_requires_docker_gpu_stop,
     model_instance_legacy_stop,
     model_instance_workloads_stopped,
     requires_group_recovery,
@@ -123,6 +126,11 @@ from gpustack.schemas.config import (
     SensitivePredefinedConfig,
 )
 from gpustack.schemas.cache_service_resources import cache_service_resource_claim
+from gpustack.utils.docker_cache import (
+    cache_component_needs_gpu,
+    supports_docker_cache_host_transfer,
+    worker_has_docker_cache_pool,
+)
 from gpustack.schemas.cache_services import (
     cache_service_spec_digest,
     CacheService,
@@ -1011,6 +1019,17 @@ class ModelInstanceController:
             )
 
 
+def _cache_component_worker_ids(service, provider, component, workers) -> Set[int]:
+    gpu_required = cache_component_needs_gpu(provider, component) and not (
+        supports_docker_cache_host_transfer(service, provider, component)
+    )
+    return {
+        worker.id
+        for worker in workers
+        if not gpu_required or not worker_has_docker_cache_pool(worker)
+    }
+
+
 def _is_cache_worker_unreachable(worker: Worker) -> bool:
     return not worker.state.is_provisioning and (
         worker.unreachable
@@ -1634,7 +1653,7 @@ class CacheServiceController:
             for worker in workers
             if not selector or label_matching(selector, worker.labels or {})
         ]
-        matching_ids = {worker.id for worker in matching}
+        selector_ids = {worker.id for worker in matching}
 
         config_fields = service.config.fields if service.config else None
         desired: Dict[str, Dict[int, int]] = {}
@@ -1645,6 +1664,19 @@ class CacheServiceController:
             if provider and not provider.component_enabled(component, config_fields):
                 desired[component] = {}
                 continue
+            matching_ids = _cache_component_worker_ids(
+                service, provider, component, matching
+            )
+            if (matching and not matching_ids) or (
+                not multi_component and service.worker_id in selector_ids - matching_ids
+            ):
+                label = component or "cache"
+                return (
+                    {},
+                    f"Cache component '{label}' requires GPU access and cannot "
+                    "run on a Docker GPU slicing Worker.",
+                    True,
+                )
             if topology == "per_node":
                 if not workers:
                     return (
@@ -1930,6 +1962,15 @@ async def _lock_replica_sync_intent(
     return current is not None and _replica_sync_intent(current) == expected
 
 
+_DOCKER_SLICE_STOP_RECHECK_SECONDS = 5
+_DOCKER_SLICE_SPEC_DIGEST_PREFIX = 'sha1:docker-slice:'
+
+
+def _model_docker_gpu_slice(model: Model) -> Optional[DockerGPUSlice]:
+    selector = model.gpu_selector
+    return selector.docker_slice if selector is not None else None
+
+
 async def sync_replicas(session: AsyncSession, model: Model) -> Optional[float]:
     """
     Synchronize the replicas.
@@ -1961,18 +2002,10 @@ async def sync_replicas(session: AsyncSession, model: Model) -> Optional[float]:
     model = fresh_model
     intent = _replica_sync_intent(model)
 
-    if model.deleted_at is not None:
-        await ModelService(session).delete(model)
-        return None
+    if model.deleted_at is not None or model.replicas == 0:
+        return await _sync_inactive_model_replicas(session, model)
 
     instances = await ModelInstance.all_by_field(session, "model_id", model.id)
-    if model.replicas == 0:
-        # Stopping a deployment retires disconnected ownership; live Workers
-        # still confirm teardown before their instance records are released.
-        await ModelInstanceService(session).batch_delete(
-            instances, retire_unreachable=True
-        )
-        return None
     managed_draining = [
         instance
         for instance in instances
@@ -2021,6 +2054,15 @@ async def sync_replicas(session: AsyncSession, model: Model) -> Optional[float]:
         if not await _lock_replica_sync_intent(session, model, intent):
             return 0
 
+    if await _docker_slice_rebuild_needed(session, model, instances):
+        await ModelService(session).stop_instances(
+            model,
+            instances,
+            {'restarting_since': datetime.now(timezone.utc)},
+            require_confirmation=True,
+        )
+        return _DOCKER_SLICE_STOP_RECHECK_SECONDS
+
     if model.roles:
         return await _sync_replicas_per_role(session, model)
 
@@ -2052,6 +2094,41 @@ async def sync_replicas(session: AsyncSession, model: Model) -> Optional[float]:
     return await _sync_replicas_legacy(session, model)
 
 
+async def _sync_inactive_model_replicas(
+    session: AsyncSession, model: Model
+) -> Optional[float]:
+    if model.deleted_at is not None:
+        if await ModelService(session).delete(model):
+            return None
+        instances = await ModelInstance.all_by_field(session, 'model_id', model.id)
+    else:
+        instances = await ModelInstance.all_by_field(session, 'model_id', model.id)
+        deleted = await ModelInstanceService(session).batch_delete(
+            instances, retire_unreachable=True
+        )
+        if len(deleted) == len(instances):
+            return None
+    if any(model_instance_requires_docker_gpu_stop(instance) for instance in instances):
+        return _DOCKER_SLICE_STOP_RECHECK_SECONDS
+    return None
+
+
+async def _docker_slice_rebuild_needed(
+    session: AsyncSession, model: Model, instances: List[ModelInstance]
+) -> bool:
+    if not instances:
+        return False
+    if _model_docker_gpu_slice(model) is not None:
+        return any(not instance.spec_digest for instance in instances) or bool(
+            await model_members_stale(session, model, instances)
+        )
+    return any(
+        model_instance_has_docker_slice(instance)
+        or (instance.spec_digest or '').startswith(_DOCKER_SLICE_SPEC_DIGEST_PREFIX)
+        for instance in instances
+    )
+
+
 async def _reap_managed_instances(
     session: AsyncSession, draining: List[ModelInstance]
 ) -> bool:
@@ -2065,6 +2142,11 @@ async def _reap_managed_instances(
             due.append(instance)
             continue
         if instance.distributed_servers.stop_requested:
+            continue
+        if (
+            model_instance_requires_docker_gpu_stop(instance)
+            and model_instance_legacy_stop(instance) is not None
+        ):
             continue
         since = instance.draining_since
         if since is None:
@@ -2115,6 +2197,10 @@ async def _sync_replicas_legacy(session: AsyncSession, model: Model) -> Optional
                 in ("external", "multi_port_external", "hybrid")
             ) or sglang_smg_mode(model):
                 instance.distributed_servers = DistributedServers(workloads=[])
+            if (
+                instance.distributed_servers is not None
+                or _model_docker_gpu_slice(model) is not None
+            ):
                 instance.spec_digest = await model_spec_digest(session, model)
 
             await ModelInstanceService(session).create(instance)
@@ -2312,8 +2398,28 @@ async def model_spec_digest(
     the key so a model rewritten mid-pass recomputes; it can only cost an
     extra computation, never return a stale one.
     """
+    docker_slice = _model_docker_gpu_slice(model)
+    slice_placement = (
+        (
+            docker_slice.memory_percent,
+            docker_slice.compute_percent,
+            model.cluster_id,
+            tuple(
+                sorted(
+                    (
+                        (entry.rsplit(":", 1)[0], docker_slice.gpu_uuid)
+                        if docker_slice.gpu_uuid
+                        else entry
+                    )
+                    for entry in model.gpu_selector.gpu_ids or []
+                )
+            ),
+        )
+        if docker_slice is not None
+        else None
+    )
     memo: Dict[Any, str] = session.info.setdefault("model_spec_digests", {})
-    memo_key = (model.id, model.updated_at, backend_version)
+    memo_key = (model.id, model.updated_at, backend_version, slice_placement)
     cached = memo.get(memo_key)
     if cached is not None:
         return cached
@@ -2346,9 +2452,13 @@ async def model_spec_digest(
         payload[field] = value
 
     payload["_instance_types"] = await _instance_type_snapshots(session, model)
+    prefix = "sha1:"
+    if slice_placement is not None:
+        payload["_docker_gpu_slice"] = slice_placement
+        prefix = _DOCKER_SLICE_SPEC_DIGEST_PREFIX
 
     blob = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str)
-    digest = f"sha1:{hashlib.sha1(blob.encode('utf-8')).hexdigest()}"
+    digest = f"{prefix}{hashlib.sha1(blob.encode('utf-8')).hexdigest()}"
     memo[memo_key] = digest
     return digest
 
@@ -2426,7 +2536,9 @@ async def model_members_stale(
         # attempt. The unpinned digest proves that every other configuration
         # field matches, so these members can start or retry the pinned build.
         return bool(
-            instance.group_id or get_model_instance_workloads(instance) is not None
+            instance.group_id
+            or get_model_instance_workloads(instance) is not None
+            or _model_docker_gpu_slice(model) is not None
         ) and instance.state in (
             ModelInstanceStateEnum.PENDING,
             ModelInstanceStateEnum.ANALYZING,
@@ -2862,6 +2974,8 @@ def _next_drain_due(instances: List[ModelInstance]) -> Optional[float]:
             instance.distributed_servers.stop_requested
             or instance.distributed_servers.legacy_stop is not None
         ):
+            if model_instance_requires_docker_gpu_stop(instance):
+                deadlines.append(_DOCKER_SLICE_STOP_RECHECK_SECONDS)
             continue
         remaining = window - (now - since).total_seconds()
         deadlines.append(max(0.0, remaining))
@@ -4797,6 +4911,7 @@ async def sync_model_status(session: AsyncSession, model: Model) -> bool:  # noq
     error_count: int = 0
     cache_not_injected: bool = False
     cache_reason: Optional[str] = None
+    uses_docker_slice = _model_docker_gpu_slice(model) is not None
     for instance in instances:
         draining = instance.draining_since is not None
         if instance.role and draining:
@@ -4806,7 +4921,14 @@ async def sync_model_status(session: AsyncSession, model: Model) -> bool:  # noq
             # RUNNING instances, router and draining members included — because
             # `model_running_instances` publishes it and `derive_model_state`
             # reads it for role-less models.
-            ready_replicas += 1
+            if not (
+                draining
+                and (
+                    uses_docker_slice
+                    or model_instance_requires_docker_gpu_stop(instance)
+                )
+            ):
+                ready_replicas += 1
             # The per-role one does not: a draining member left the router's
             # member list when its window opened, so it is running without
             # being reachable. Counting it as ready is what made a role scaled

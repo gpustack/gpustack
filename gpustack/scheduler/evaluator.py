@@ -317,7 +317,15 @@ async def evaluate_model_with_cache(
                 "reservations": resource_view.reservation_key(),
             },
         )
-        if cache_key in evaluate_cache:
+        from gpustack.policies.docker_slice import slice_claim
+        from gpustack.validation.docker_slice import slice_policy
+
+        # Docker slicing shares one card between deployments and retirement
+        # changes its availability without changing the device's status.
+        cacheable = not slice_policy(model) and not any(
+            slice_claim(i) for i in model_instances
+        )
+        if cacheable and cache_key in evaluate_cache:
             logger.trace(
                 f"Evaluation cache hit for model: {model.name or model.readable_source}"
             )
@@ -335,7 +343,8 @@ async def evaluate_model_with_cache(
                 resource_view=resource_view,
                 cache_instances=cache_instances,
             )
-            evaluate_cache[cache_key] = result
+            if cacheable:
+                evaluate_cache[cache_key] = result
     except Exception as e:
         logger.exception(
             f"Error evaluating model {model.name or model.readable_source}: {e}"
@@ -885,12 +894,18 @@ def candidate_gpus(model: ModelSpec, workers: List[Worker]) -> List[GPUDeviceSta
     """
     selector = model.gpu_selector
     selected = set(selector.gpu_ids or []) if selector else set()
+    from gpustack.policies.docker_slice import matches_slice_device
+    from gpustack.validation.docker_slice import slice_policy
 
     gpus: List[GPUDeviceStatus] = []
     for worker in workers:
         if not worker.status or not worker.status.gpu_devices:
             continue
         for gpu in worker.status.gpu_devices:
+            if slice_policy(model):
+                if matches_slice_device(model, worker, gpu):
+                    gpus.append(gpu)
+                continue
             if (
                 selected
                 and make_gpu_id(worker.name, gpu.type, gpu.index) not in selected

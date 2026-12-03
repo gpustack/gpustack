@@ -350,6 +350,14 @@ Auto：系统自动计算每个副本的 GPU 数量，默认使用 2 的幂，�
 
 Manual：从下拉菜单中选择每个副本使用的 GPU 数量。
 
+##### Docker GPU 软件切分 { #docker-gpu-slicing }
+
+Docker Worker 支持多个内置 vLLM 副本共享一张物理 NVIDIA GPU。首次启用前，先清空目标卡上已有的工作负载和外部 CUDA 进程。在 Worker 上设置 `GPUSTACK_DOCKER_SLICE_GPU_UUIDS`，填写 `nvidia-smi -L` 返回的物理 UUID，多个 UUID 用逗号分隔。重启 Worker，等待设备状态刷新。
+
+在 **手动** 调度中选择 **软件切分** 和目标卡，分别设置每个副本的显存及 SM 算力百分比（1–100）。Runner 需要 PyTorch 和 CUDA 12 或 13。显存向下取整到 MiB，SM 比例用于软件限流，实际吞吐取决于负载。
+
+副本数降至零后仍保留配置。重启或替换副本时，旧容器停止后重新申请额度。原 Docker Engine 失联时，服务端保留占用；最后一个切片释放后，整卡可再次分配。
+
 ## 高级配置 { #advanced-configuration }
 
 GPUStack 支持针对模型部署进行定制配置。

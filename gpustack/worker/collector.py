@@ -16,6 +16,12 @@ from gpustack.schemas.workers import (
     SystemInfo,
 )
 from gpustack.utils.profiling import time_decorator
+from gpustack.worker.docker_daemon import read_docker_daemon_id
+from gpustack.worker.docker_slice import verified_docker_slice_gpu_uuids
+from gpustack.worker.docker_devices import (
+    docker_slice_opted_in,
+    read_docker_cache_inventory,
+)
 from gpustack.worker.topology_facts import facts_from_devices
 
 logger = logging.getLogger(__name__)
@@ -103,8 +109,38 @@ class WorkerStatusCollector:
             )
 
         if not initial:
+            status.docker_daemon_id = read_docker_daemon_id()
+            cache_inventory = (
+                read_docker_cache_inventory(status.docker_daemon_id)
+                if status.docker_daemon_id
+                else None
+            )
+            status.docker_slice_cache_pool = bool(
+                status.docker_daemon_id
+                and (
+                    docker_slice_opted_in()
+                    or (cache_inventory and cache_inventory.protected)
+                )
+            )
+            if cache_inventory:
+                status.docker_host_transfer_cache_ids = (
+                    cache_inventory.host_transfer_ids
+                )
+                if cache_inventory.protected and cache_inventory.unisolated_cache:
+                    messages.append(
+                        "Docker GPU slicing requires the existing GPU-enabled cache "
+                        "containers on this Worker to be stopped and removed."
+                    )
             try:
                 gpu_devices = self._detector_factory.detect_gpus()
+                approved_slices = (
+                    verified_docker_slice_gpu_uuids(gpu_devices)
+                    if cache_inventory is not None
+                    and not cache_inventory.unisolated_cache
+                    else set()
+                )
+                for device in gpu_devices:
+                    device.docker_slice_supported = device.uuid in approved_slices
                 status.gpu_devices = gpu_devices
             except GPUDetectExepction as e:
                 messages.append(str(e))

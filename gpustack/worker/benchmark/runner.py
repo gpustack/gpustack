@@ -31,6 +31,7 @@ from gpustack.utils.config import apply_registry_override_to_image
 from gpustack.utils.envs import filter_env_vars, sanitize_env
 from gpustack_runtime.logging import setup_logging as setup_runtime_logging
 from gpustack_runtime import envs as runtime_envs
+from gpustack.worker.docker_devices import create_workload
 from gpustack_runtime.deployer import ContainerFile, ContainerMount
 
 from gpustack_runtime.deployer import (
@@ -39,7 +40,6 @@ from gpustack_runtime.deployer import (
     ContainerExecution,
     ContainerProfileEnum,
     WorkloadPlan,
-    create_workload,
     ContainerRestartPolicyEnum,
 )
 

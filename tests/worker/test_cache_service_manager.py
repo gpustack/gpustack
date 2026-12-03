@@ -218,6 +218,50 @@ def _run_start(
     return create, update
 
 
+@pytest.mark.parametrize("protected", [False, True])
+def test_lmcache_launch_uses_matching_docker_transfer(monkeypatch, protected):
+    from gpustack.schemas.cache_service_resources import cache_service_resource_claim
+    from gpustack.server.cache_provider_catalog import asset_providers
+    from gpustack.worker.docker_devices import DockerCacheInventory
+
+    manager, clientset = _build_manager()
+    provider = next(item for item in asset_providers() if item.name == "LMCache")
+    version = CacheProviderVersionConfig(image="runner:lmcache")
+    service = _new_cache_service(provider_name="LMCache", provider_version="v0.5.2")
+    instance = _new_instance(
+        component="server",
+        computed_resource_claim=cache_service_resource_claim(
+            service, provider, "server"
+        ),
+    )
+    monkeypatch.setattr(
+        manager,
+        "_resolve_version_config",
+        lambda *_: (version, "v0.5.2", version.image),
+    )
+    monkeypatch.setattr(
+        "gpustack.worker.cache_service_manager.read_docker_cache_inventory",
+        lambda: DockerCacheInventory(protected, False, []),
+    )
+    monkeypatch.setattr(manager, "_gpu_resources", lambda: {"nvidia.com/gpu": "all"})
+    create, _ = _run_start(manager, clientset, service, provider, instance)
+    plan = create.call_args.args[0]
+    (container,) = plan.containers
+    command = container.execution.command
+    if protected:
+        assert not container.resources
+        assert not plan.host_ipc
+        assert "--shm-name=" in command
+        assert command[command.index("--host") + 1] == "127.0.0.1"
+        assert (
+            command[command.index("--supported-transfer-mode") + 1] == "engine_driven"
+        )
+        assert plan.labels["gpustack.ai/lmcache-host-transfer"] == "engine_driven"
+    else:
+        assert container.resources == {"nvidia.com/gpu": "all"}
+        assert command[command.index("--supported-transfer-mode") + 1] == "auto"
+
+
 # ---------------------------------------------------------------------------
 # Event routing
 # ---------------------------------------------------------------------------

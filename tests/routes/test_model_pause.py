@@ -6,7 +6,11 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from gpustack.api.exceptions import BadRequestException, NotFoundException
+from gpustack.api.exceptions import (
+    BadRequestException,
+    ConflictException,
+    NotFoundException,
+)
 from gpustack.api.tenant import TenantContext
 from gpustack.routes import models as routes
 from gpustack.routes.models import validate_model_in
@@ -478,6 +482,30 @@ async def test_put_pause_update_authorizes_owner_and_locks_latest_row(
         await routes.update_model(
             session, ctx, model.id, edit(model, scaling_schedule=schedule(paused=False))
         )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('fields', [{'description': 'edited'}, {'replicas': 1}])
+async def test_put_rejects_edits_and_start_while_model_is_being_deleted(
+    boundary, fields
+):
+    session, ctx, updates = boundary
+    model = deployment(replicas=0, deleted_at=datetime.now(timezone.utc))
+    result = MagicMock()
+    result.one_or_none.return_value = model
+    session.exec = AsyncMock(return_value=result)
+    routes.ensure_baseline.side_effect = None
+    routes.ensure_baseline.return_value = None
+
+    with pytest.raises(ConflictException) as error:
+        await routes.update_model(session, ctx, model.id, edit(model, **fields))
+
+    assert error.value.status_code == 409
+    assert 'model is being deleted' in error.value.message
+    assert not updates
+    assert model.replicas == 0
+    routes.ensure_baseline.assert_not_awaited()
+    session.commit.assert_not_awaited()
 
 
 def test_pause_only_exists_under_scaling_schedule():

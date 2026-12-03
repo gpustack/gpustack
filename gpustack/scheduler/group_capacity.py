@@ -31,6 +31,7 @@ from gpustack.schemas.models import ModelInstance
 from gpustack.config.config import Config
 from gpustack.scheduler import port_budget
 from gpustack.policies.base import MemberResourceClaim, WorkerFilterChain
+from gpustack.policies.docker_slice import available_for_whole_models
 from gpustack.policies.utils import (
     group_workers_by_gpu_memory_size,
     worker_largest_gpu_memory,
@@ -107,7 +108,10 @@ class GroupCapacity:
     ):
         self._config = config
         self._model = model
-        self._workers = {w.id: w for w in workers}
+        self._workers = list(workers)
+        self._accelerator_workers = available_for_whole_models(
+            self._workers, model_instances
+        )
         # Cache bindings contribute ports; RAM/VRAM come from resource_view.
         self._cache_instances = list(cache_instances)
         self._model_instances = list(model_instances)
@@ -891,6 +895,9 @@ class GroupCapacity:
         model = role_effective_model(self._model, role)
         self._projected[role] = _RoleProjection(model, cpu_only, ram_claim)
 
+        # Router filters still need the device inventory to identify the
+        # Worker runtime. Only accelerator-bearing roles need unleased GPUs.
+        workers = self._workers if cpu_only else self._accelerator_workers
         chain = WorkerFilterChain(
             [
                 ClusterFilter(model),
@@ -911,7 +918,7 @@ class GroupCapacity:
             # refusal could count members but never say that the count is zero
             # because a selector matched nothing — the two paths described the
             # same cluster and only one of them named the reason.
-            kept, messages = await chain.filter(list(self._workers.values()))
+            kept, messages = await chain.filter(list(workers))
         except Exception as e:
             # A broken filter is not an empty cluster. Returning nothing here
             # would make every domain look too small and the refusal would
@@ -922,7 +929,7 @@ class GroupCapacity:
                 role,
                 e,
             )
-            kept = list(self._workers.values())
+            kept = list(workers)
             # No messages either: the chain stopped part-way, so whatever it
             # had said so far describes a narrowing that was then thrown away.
             # Repeating it beside a fleet we are deliberately treating as

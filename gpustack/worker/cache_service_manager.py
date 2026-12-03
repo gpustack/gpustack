@@ -70,7 +70,15 @@ from gpustack.utils.command import (
     merge_flag_arguments,
 )
 from gpustack.utils.config import apply_registry_override_to_image
+from gpustack.utils.docker_cache import (
+    DOCKER_CACHE_HOST_TRANSFER,
+    DOCKER_CACHE_LOOPBACK,
+    DOCKER_CACHE_TRANSFER_LABEL,
+    cache_component_needs_gpu,
+    supports_docker_cache_host_transfer,
+)
 from gpustack.utils.runtime import transform_workload_plan
+from gpustack.worker.docker_devices import read_docker_cache_inventory
 
 logger = logging.getLogger(__name__)
 
@@ -285,6 +293,10 @@ class CacheServiceManager:
             cache_service, provider, version_config, resolved_version, source_image = (
                 self._resolve_launch(instance)
             )
+            component = instance.component or ""
+            host_transfer = self._uses_docker_host_transfer(
+                cache_service, provider, component
+            )
             if not self._reservation_ready(instance, cache_service, provider):
                 return
 
@@ -318,7 +330,6 @@ class CacheServiceManager:
             config_fields = (
                 cache_service.config.fields if cache_service.config else None
             )
-            component = instance.component or ""
             ports = self._allocate_ports(
                 instance, provider.enabled_port_names(component, config_fields)
             )
@@ -364,6 +375,9 @@ class CacheServiceManager:
             argv, l2_env = self._apply_l2_storage(
                 cache_service, provider, component_spec, argv
             )
+            argv = self._configure_docker_host_transfer(
+                argv, deployment_metadata.labels, host_transfer
+            )
 
             env = self._build_env(
                 cache_service, version_config, component_spec, params, l2_env
@@ -398,14 +412,16 @@ class CacheServiceManager:
                 ],
                 resources=(
                     self._gpu_resources()
-                    if component_spec is None or component_spec.gpu_access
+                    if not host_transfer
+                    and (component_spec is None or component_spec.gpu_access)
                     else None
                 ),
             )
             workload_plan = WorkloadPlan(
                 name=deployment_metadata.name,
                 host_network=True,
-                host_ipc=self._host_ipc_enabled(cache_service, component_spec),
+                host_ipc=not host_transfer
+                and self._host_ipc_enabled(cache_service, component_spec),
                 containers=[run_container],
                 labels=deployment_metadata.labels,
             )
@@ -545,6 +561,36 @@ class CacheServiceManager:
             provider = reread
             version = self._resolve_version_config(cache_service, provider)
         return cache_service, provider, *version
+
+    @staticmethod
+    def _configure_docker_host_transfer(argv, labels, enabled):
+        if not enabled:
+            return argv
+        labels[DOCKER_CACHE_TRANSFER_LABEL] = DOCKER_CACHE_HOST_TRANSFER
+        return merge_flag_arguments(
+            argv,
+            [
+                "--host",
+                DOCKER_CACHE_LOOPBACK,
+                "--supported-transfer-mode",
+                DOCKER_CACHE_HOST_TRANSFER,
+                "--shm-name=",
+            ],
+        )
+
+    @staticmethod
+    def _uses_docker_host_transfer(service, provider, component) -> bool:
+        if not cache_component_needs_gpu(provider, component):
+            return False
+        inventory = read_docker_cache_inventory()
+        if inventory is None or not inventory.protected:
+            return False
+        if not supports_docker_cache_host_transfer(service, provider, component):
+            raise ValueError(
+                f"Cache component '{component or 'cache'}' requires GPU access "
+                "and cannot run on a Docker GPU slicing Worker."
+            )
+        return True
 
     def _gpu_resources(self) -> ContainerResources:
         """

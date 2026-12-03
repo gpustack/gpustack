@@ -80,6 +80,8 @@ from gpustack.utils.model_instance_workers import (
     inference_proxy_unavailable,
     maintenance_inference_path_unavailable,
     managed_worker_observed_ready,
+    model_instance_docker_daemon_ids,
+    model_instance_requires_docker_gpu_stop,
     workload_topology,
     model_instance_legacy_stop,
     model_instance_metrics_source_inventory,
@@ -1479,6 +1481,7 @@ def _merge_workload_report(
         raise ConflictException(
             message="Workload report does not match the current restart_count"
         )
+    _validate_docker_daemon_report(instance, worker.id, report.docker_daemon_id)
     local = get_model_instance_workloads(instance, worker.id)
     if report.workloads is not None:
         workloads = [
@@ -1718,6 +1721,16 @@ def _validate_external_rank_layout(instance, model, workloads) -> None:
         )
 
 
+def _validate_docker_daemon_report(instance, worker_id, reported):
+    if not model_instance_requires_docker_gpu_stop(instance):
+        return
+    assigned = model_instance_docker_daemon_ids(instance).get(worker_id)
+    if not assigned or assigned != reported:
+        raise ConflictException(
+            message="Workload report requires the original Docker daemon"
+        )
+
+
 def _merge_legacy_stop_report(instance, ctx, report, current_worker):
     guard = model_instance_legacy_stop(instance)
     worker = ctx.user.worker
@@ -1750,6 +1763,7 @@ def _merge_legacy_stop_report(instance, ctx, report, current_worker):
         raise ConflictException(
             message="Stop confirmation does not match the current stop barrier"
         )
+    _validate_docker_daemon_report(instance, worker.id, report.docker_daemon_id)
     servers = instance.distributed_servers.model_copy(deep=True)
     servers.legacy_stop.confirmed_worker_ids = sorted(
         set(guard.confirmed_worker_ids) | {worker.id}
@@ -1828,6 +1842,36 @@ def _preserve_managed_fields(
             raise ConflictException(
                 message=f"Managed instance field {field} cannot be changed by a snapshot"
             )
+
+
+def _preserve_docker_gpu_placement(instance, update):
+    """Keep GPU placement and stop intent owned by the scheduler and controller."""
+    if not (
+        model_instance_requires_docker_gpu_stop(instance)
+        or model_instance_requires_docker_gpu_stop(update)
+    ):
+        return
+    fields = {
+        'worker_id',
+        'gpu_type',
+        'gpu_indexes',
+        'gpu_addresses',
+        'computed_resource_claim',
+        'distributed_servers',
+        'draining_since',
+        'spec_digest',
+    }
+    if any(
+        getattr(update, field) != getattr(instance, field)
+        for field in fields & update.model_fields_set
+    ):
+        raise ConflictException(
+            message='Docker GPU placement and stop intent are server-owned'
+        )
+    if 'restart_count' in update.model_fields_set and (update.restart_count or 0) < (
+        instance.restart_count or 0
+    ):
+        raise ConflictException(message='Docker GPU snapshot is from an older round')
 
 
 def _preserve_download_state(
@@ -2045,6 +2089,7 @@ async def _update_model_instance(session, ctx, id, model_instance_in):
                 session, model_instance, ctx, model_instance_in, current_worker
             )
     else:
+        _preserve_docker_gpu_placement(model_instance, model_instance_in)
         _preserve_download_state(model_instance, model_instance_in)
         legacy = False
         if requires_group_recovery(model_instance):
@@ -2091,6 +2136,7 @@ async def _legacy_runtime_fields(session, instance, ctx, report, current_worker)
     model = await Model.one_by_id(session, instance.model_id, refresh=True)
     if model is None or not requires_group_recovery(instance, model):
         raise ConflictException(message='Instance does not use legacy group recovery')
+    _validate_docker_daemon_report(instance, worker.id, report.docker_daemon_id)
     if (
         report.restart_count != (instance.restart_count or 0)
         or instance.draining_since is not None
@@ -2106,6 +2152,7 @@ async def _legacy_runtime_fields(session, instance, ctx, report, current_worker)
         exclude_unset=True,
         exclude={
             'restart_count',
+            'docker_daemon_id',
             'model_config_snapshot',
             'workloads',
             'observations',

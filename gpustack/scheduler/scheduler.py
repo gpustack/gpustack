@@ -7,7 +7,9 @@ import queue
 from typing import Dict, List, Sequence, Tuple, Optional, Union
 from weakref import WeakValueDictionary
 from sqlmodel.ext.asyncio.session import AsyncSession
-from sqlalchemy.orm import selectinload
+from sqlmodel import select
+from sqlalchemy import JSON, Text, and_, cast, or_, type_coerce
+from sqlalchemy.orm import load_only, selectinload
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.interval import IntervalTrigger
 
@@ -17,6 +19,18 @@ from gpustack.policies.candidate_selectors.base_candidate_selector import (
 from gpustack.policies.scorers.pairing_affinity_scorer import PairingAffinityScorer
 from gpustack.policies.scorers.placement_scorer import PlacementScorer
 from gpustack.server.cache_service_resources import load_resource_view
+from gpustack.server.docker_gpu_claims import (
+    physical_gpu_claim_matches,
+    possible_worker_gpu_bindings,
+)
+from gpustack.policies.docker_slice import (
+    DockerGPUFilter,
+    WholeGPUClaims,
+    devices,
+    slice_candidate,
+    slice_claim,
+)
+from gpustack.validation.docker_slice import slice_policy
 from gpustack.policies.resource_view import ResourceView
 from gpustack.policies.scorers.topology_proximity_scorer import (
     TopologyProximityScorer,
@@ -64,6 +78,7 @@ from gpustack.schemas.inference_backend import is_built_in_backend
 from gpustack.schemas.clusters import Cluster, GatherStrategyEnum
 from gpustack.schemas.workers import Worker, WorkerStateEnum
 from gpustack.schemas.models import (
+    ComputedResourceClaim,
     ROUTER_DEFAULT_MEMORY,
     BackendEnum,
     CategoryEnum,
@@ -89,6 +104,7 @@ from gpustack.utils.unit import byte_to_gib
 from gpustack.utils.model_instance_workers import (
     get_model_instance_workloads,
     model_instance_legacy_stop,
+    model_instance_requires_docker_gpu_stop,
     model_requires_managed_worker_binding,
     sglang_smg_mode,
     worker_supports_model_instance_workloads,
@@ -345,6 +361,7 @@ class Scheduler:
         """
         if (
             getattr(instance, "draining_since", None) is not None
+            or model_instance_requires_docker_gpu_stop(instance)
             or model_instance_legacy_stop(instance) is not None
             or get_model_instance_workloads(instance)
         ):
@@ -536,7 +553,9 @@ class Scheduler:
                 state_message = "Model not found"
 
             model_instance = await ModelInstance.one_by_id(session, instance.id)
-            if model_instance is None:
+            if model_instance is None or model_instance_requires_docker_gpu_stop(
+                model_instance
+            ):
                 logger.debug(
                     f"Model instance(ID: {instance.id}) was deleted before scheduling due"
                 )
@@ -688,6 +707,224 @@ def _incompatible_cohort_message(model, workers, instances, required):
     return None
 
 
+def _candidate_cuda_devices(candidates, workers):
+    placements = []
+    unresolved = set()
+    for candidate in candidates.values():
+        bindings = [(candidate.worker.id, candidate)]
+        bindings.extend((s.worker_id, s) for s in candidate.subordinate_workers or [])
+        for wid, binding in bindings:
+            worker = workers.get(wid)
+            if worker is None:
+                return None, None
+            if (binding.gpu_type or candidate.gpu_type) not in (None, "cuda"):
+                continue
+            inventory = devices(worker)
+            indexes = set(binding.gpu_indexes or [])
+            assigned = [
+                g
+                for g in inventory
+                if g.index in indexes and g.type == "cuda" and g.uuid
+            ]
+            if indexes - {gpu.index for gpu in assigned}:
+                if any(g.docker_slice_supported for g in inventory):
+                    return None, None
+                unresolved.add(wid)
+            placements.extend((candidate, binding, worker, g) for g in assigned)
+    return placements, unresolved
+
+
+def _docker_daemon_bindings(workers, worker_ids):
+    bindings = {}
+    for worker_id in worker_ids:
+        worker = workers[worker_id]
+        daemon_id = getattr(worker.status, 'docker_daemon_id', None)
+        if not worker.system_principal_id or not daemon_id:
+            return None
+        bindings[worker_id] = daemon_id
+    return bindings
+
+
+async def _docker_gpu_admitted(session, model, candidates, workers):
+    """Recheck the device and all models' claims while the target Worker is locked."""
+    placements, unresolved = _candidate_cuda_devices(candidates, workers)
+    if placements is None:
+        return False
+    sliced = [c for c in candidates.values() if slice_claim(c)]
+    if not placements and not sliced and not unresolved:
+        return True
+    protected = [gpu.uuid for _, _, _, gpu in placements if gpu.docker_slice_supported]
+    if protected:
+        # Independent worker locks cannot serialize two live registrations
+        # advertising the same GPU. A retired registration has no ownership
+        # of its own; its outstanding instance bindings are still checked below.
+        reported = await Worker.all_by_fields(session, {"deleted_at": None})
+        if len(protected) != len(set(protected)) or any(
+            sum(any(g.uuid == uuid for g in devices(w)) for w in reported) > 1
+            for uuid in protected
+        ):
+            return False
+    # Read only deployment intent so the caller's ORM snapshot remains intact.
+    current = (
+        await session.exec(
+            select(
+                Model.gpu_selector, Model.deleted_at, Model.replicas, Model.cluster_id
+            )
+            .where(Model.id == model.id)
+            .with_for_update()
+        )
+    ).one_or_none()
+    if current is None or current.deleted_at is not None or current.replicas == 0:
+        return False
+    current_policy = getattr(current.gpu_selector, "docker_slice", None)
+    claim_uuid = type_coerce(ModelInstance.computed_resource_claim, JSON)[
+        "docker_slice"
+    ]["gpu_uuid"].as_string()
+    if current_policy or sliced:
+        if (
+            len(sliced) != 1
+            or len(candidates) != 1
+            or len(placements) != 1
+            or current.gpu_selector != model.gpu_selector
+            or not current_policy
+            or current.cluster_id != model.cluster_id
+        ):
+            return False
+        candidate, _, worker, gpu = placements[0]
+        bindings = _docker_daemon_bindings(workers, [worker.id])
+        if bindings is None:
+            return False
+        bound = list(
+            (
+                await session.exec(
+                    select(ModelInstance)
+                    .where(
+                        or_(
+                            possible_worker_gpu_bindings(
+                                [worker.id], [worker.cluster_id]
+                            ),
+                            physical_gpu_claim_matches([gpu.uuid]),
+                        )
+                    )
+                    .order_by(ModelInstance.id)
+                    .with_for_update()
+                    .execution_options(populate_existing=True)
+                )
+            ).all()
+        )
+        view = await load_resource_view(session, bound, cluster_id=model.cluster_id)
+        fresh, _ = slice_candidate(
+            model, [worker], bound, view, 0, candidate.computed_resource_claim.ram or 0
+        )
+        if not (
+            fresh
+            and fresh.gpu_indexes == candidate.gpu_indexes
+            and fresh.computed_resource_claim == candidate.computed_resource_claim
+        ):
+            return False
+        candidate.computed_resource_claim.docker_daemon_ids = bindings
+        return True
+    return await _admit_whole_docker_candidates(
+        session, candidates, workers, placements, unresolved, claim_uuid
+    )
+
+
+async def _admit_whole_docker_candidates(
+    session, candidates, workers, placements, unresolved, claim_uuid
+):
+    # A card can stop advertising its capability while a previous lease still
+    # owns it. Find active leases by immutable UUID even across re-registration.
+    uuids = {gpu.uuid for _, _, _, gpu in placements}
+    unresolved_daemons = {
+        daemon_id
+        for worker_id in unresolved
+        if (daemon_id := getattr(workers[worker_id].status, 'docker_daemon_id', None))
+    }
+    daemon_ids = type_coerce(ModelInstance.computed_resource_claim, JSON)[
+        'docker_daemon_ids'
+    ]
+    conditions = [
+        and_(claim_uuid.is_not(None), ModelInstance.worker_id.in_(list(workers))),
+        *(
+            cast(daemon_ids, Text).contains(json.dumps(d), autoescape=True)
+            for d in unresolved_daemons
+        ),
+    ]
+    if uuids:
+        # Whole-card UUIDs can live on either a primary or a subordinate,
+        # and may belong to an earlier Worker registration.
+        conditions.append(physical_gpu_claim_matches(uuids))
+    protected_workers = {w.id for _, _, w, g in placements if g.docker_slice_supported}
+    if protected_workers or unresolved:
+        # Include historical index-only bindings on these Workers.
+        relevant = protected_workers | unresolved
+        conditions.append(
+            possible_worker_gpu_bindings(
+                relevant, {workers[wid].cluster_id for wid in relevant}
+            )
+        )
+    rows = (
+        await session.exec(
+            select(ModelInstance)
+            .options(
+                load_only(
+                    ModelInstance.worker_id,
+                    ModelInstance.gpu_type,
+                    ModelInstance.gpu_indexes,
+                    ModelInstance.computed_resource_claim,
+                    ModelInstance.distributed_servers,
+                )
+            )
+            .where(or_(*conditions))
+            .order_by(ModelInstance.id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+    ).all()
+    if _whole_docker_conflicts(rows, placements, unresolved, unresolved_daemons):
+        return False
+    workers_with_leases = {row.worker_id for row in rows if slice_claim(row)}
+    for candidate in candidates.values():
+        assigned = [
+            (binding, gpu) for c, binding, _, gpu in placements if c is candidate
+        ]
+        worker_ids = _candidate_worker_ids([candidate])
+        if not (worker_ids & workers_with_leases) and not any(
+            g.docker_slice_supported
+            for wid in worker_ids
+            for g in devices(workers[wid])
+        ):
+            continue
+        exclusive = any(gpu.docker_slice_supported for _, gpu in assigned)
+        if exclusive:
+            bindings = _docker_daemon_bindings(workers, worker_ids)
+            if not bindings:
+                return False
+            if candidate.computed_resource_claim is None:
+                candidate.computed_resource_claim = ComputedResourceClaim()
+            candidate.computed_resource_claim.docker_slice_exclusive = True
+            candidate.computed_resource_claim.docker_daemon_ids = bindings
+        for binding, gpu in assigned:
+            if binding.computed_resource_claim is None:
+                binding.computed_resource_claim = ComputedResourceClaim()
+            claim = binding.computed_resource_claim
+            claim.docker_gpu_uuids = {
+                **(claim.docker_gpu_uuids or {}),
+                gpu.index: gpu.uuid,
+            }
+    return True
+
+
+def _whole_docker_conflicts(rows, placements, unresolved, unresolved_daemons):
+    claims = WholeGPUClaims(
+        rows,
+        include_ordinary=any(gpu.docker_slice_supported for _, _, _, gpu in placements),
+    )
+    return claims.unresolved_conflicts(unresolved, unresolved_daemons) or any(
+        not claims.available(worker, gpu) for _, _, worker, gpu in placements
+    )
+
+
 async def _lock_scheduling_admission(
     session, model, expected, candidates, instances=None
 ):
@@ -716,6 +953,9 @@ async def _lock_scheduling_admission(
     ):
         await session.rollback()
         return None
+    if not await _docker_gpu_admitted(session, model, candidates, indexed):
+        await session.rollback()
+        return None
     current = await ModelInstance.all_by_field(
         session, 'model_id', model.id, for_update=True, refresh=True
     )
@@ -733,6 +973,7 @@ async def _lock_scheduling_admission(
             identity not in rows
             or rows[identity].deleted_at is not None
             or rows[identity].draining_since is not None
+            or model_instance_requires_docker_gpu_stop(rows[identity])
             or model_instance_legacy_stop(rows[identity]) is not None
             or get_model_instance_workloads(rows[identity])
             or _scheduling_identity(rows[identity]) != snapshot
@@ -763,6 +1004,7 @@ async def _lock_scheduling_instances(session, expected):
             current is None
             or current.deleted_at is not None
             or current.draining_since is not None
+            or model_instance_requires_docker_gpu_stop(current)
             or model_instance_legacy_stop(current) is not None
             or get_model_instance_workloads(current)
             or _scheduling_identity(current) != identities[identity]
@@ -806,6 +1048,7 @@ async def apply_candidate_to_instance(
     # Recovery retires a registered manifest before its allocation can change.
     if (
         model_instance.draining_since is not None
+        or model_instance_requires_docker_gpu_stop(model_instance)
         or model_instance_legacy_stop(model_instance) is not None
         or get_model_instance_workloads(model_instance)
     ):
@@ -1239,11 +1482,11 @@ async def find_candidate(
     # none of them knows about roles. A role-less model comes back unchanged.
     model = role_effective_model(model, role)
     model = _instance_scheduling_model(model, instance)
-
     managed_sglang = managed_sglang and role is None and sglang_smg_mode(model)
 
     # Filter workers.
     filters = [
+        DockerGPUFilter(model, model_instances, cpu_only),
         ClusterFilter(model),
         GPUMatchingFilter(model),
         LabelMatchingFilter(model),
@@ -1862,6 +2105,8 @@ def set_model_gpus_per_replica(model: Model) -> bool:
     """
 
     def calculate_gpus_per_replica(model: Model) -> int:
+        if slice_policy(model):
+            return 1
         if model.backend == BackendEnum.VOX_BOX.value:
             return 1
 

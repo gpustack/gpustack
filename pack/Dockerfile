@@ -47,6 +47,23 @@ FROM gpustack/mirrored-higress-gateway:${HIGRESS_VERSION} AS gateway
 FROM grafana/alloy:${ALLOY_VERSION} AS alloy
 FROM grafana/tempo:${TEMPO_VERSION} AS tempo
 
+# Build Docker-only HAMi libraries against each CUDA major. Kubernetes keeps the
+# library supplied by its Operator image.
+FROM alpine:3.22@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f AS docker-slice-broker
+RUN apk add --no-cache gcc musl-dev
+RUN --mount=type=bind,source=pack,target=/src \
+    cc -static -Os -Wall -Wextra -Werror /src/docker-slice-hostpid.c -o /hostpid-broker
+
+FROM nvidia/cuda:12.9.2-cudnn-devel-ubi8@sha256:6817b0a3c6d74e782e2407e4a8f2a174e5b17ba7c04c97a752b4ca96fed6401e AS docker-slice-cuda-12
+RUN dnf install -y cmake gcc git && dnf clean all
+RUN --mount=type=bind,source=pack,target=/gpustack-slice-assets \
+    bash /gpustack-slice-assets/build-docker-slice-hami.sh
+
+FROM nvidia/cuda:13.0.3-cudnn-devel-ubi8@sha256:b543289247a3219e63dfb0d3e3e8889978d8767540ff9472bc3ef50992a80405 AS docker-slice-cuda-13
+RUN dnf install -y cmake gcc git && dnf clean all
+RUN --mount=type=bind,source=pack,target=/gpustack-slice-assets \
+    bash /gpustack-slice-assets/build-docker-slice-hami.sh
+
 FROM ubuntu:24.04@sha256:d1e2e92c075e5ca139d51a140fff46f84315c0fdce203eab2807c7e495eff4f9 AS base
 SHELL ["/bin/bash", "-eo", "pipefail", "-c"]
 
@@ -822,6 +839,10 @@ ENV GPUSTACK_RUNTIME_LOG_EXCEPTION="false" \
     GPUSTACK_RUNTIME_DOCKER_MIRRORED_NAME_FILTER_LABELS="${GPUSTACK_RUNTIME_DOCKER_MIRRORED_NAME_FILTER_LABELS}"
 
 COPY --from=gpustack-operator /usr/bin/gpustack-operator /usr/bin/gpustack-operator
+COPY --from=docker-slice-cuda-12 /out/libvgpu.so /usr/local/share/gpustack/docker-slice/libvgpu-cuda-12.so
+COPY --from=docker-slice-cuda-13 /out/libvgpu.so /usr/local/share/gpustack/docker-slice/libvgpu-cuda-13.so
+COPY --from=docker-slice-cuda-12 /out/HAMi-core-LICENSE /usr/local/share/gpustack/docker-slice/
+COPY --from=docker-slice-broker /hostpid-broker /usr/local/share/gpustack/docker-slice/
 COPY --chmod=755 pack/entrypoint.sh /usr/bin/entrypoint.sh
 
 ## Install the user documentation
