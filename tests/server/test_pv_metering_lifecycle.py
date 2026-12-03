@@ -117,3 +117,53 @@ async def test_created_is_recorded_once_across_repeated_updates():
         ],
     )
     assert written == [EVENT_TYPE_CREATED]
+
+
+@pytest.mark.asyncio
+async def test_id_only_delete_closes_volume_meter():
+    """An id-only cross-instance DELETED payload still closes the volume window."""
+    logger = ResourceEventLogger()
+    with patch.object(logger, "_write_event", new=AsyncMock()) as write_event:
+        await logger._handle_volume(_volume_bus_event(EventType.CREATED, rid=88))
+        await logger._handle_volume(
+            SimpleNamespace(
+                type=EventType.DELETED,
+                data={"id": 88},
+                id=88,
+                changed_fields={},
+            )
+        )
+
+    calls = [call.kwargs for call in write_event.await_args_list]
+    assert [c["event_type"] for c in calls] == [
+        EVENT_TYPE_CREATED,
+        EVENT_TYPE_DELETED,
+    ]
+    assert calls[-1]["resource_id"] == 88
+    assert calls[-1]["resource_name"] == "pv-models"
+    assert calls[-1]["consumer_principal_id"] == 1
+    assert calls[-1]["creator_id"] == 7
+    assert calls[-1]["spec_snapshot"] is None
+    assert 88 not in logger._volume_created
+    assert 88 not in logger._volume_metadata
+
+
+@pytest.mark.asyncio
+async def test_unseen_id_only_delete_is_skipped():
+    logger = ResourceEventLogger()
+    with (
+        patch.object(
+            logger, "_recover_volume_metadata", new=AsyncMock(return_value=None)
+        ),
+        patch.object(logger, "_write_event", new=AsyncMock()) as write_event,
+    ):
+        await logger._handle_volume(
+            SimpleNamespace(
+                type=EventType.DELETED,
+                data={"id": 999},
+                id=999,
+                changed_fields={},
+            )
+        )
+
+    write_event.assert_not_awaited()
