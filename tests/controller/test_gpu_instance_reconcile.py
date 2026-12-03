@@ -1373,6 +1373,144 @@ async def test_spec_change_resyncs_ssh_public_key(engine, controller):
 
 
 @pytest.mark.asyncio
+async def test_unknown_remote_update_resyncs_ssh_public_key(engine, controller):
+    await _seed(engine, phase=GPUInstancePhase.READY)
+    ops = _with_ops(controller, FakeOps(read_return=_read(GPUInstancePhase.READY)))
+
+    event = Event(
+        type=EventType.UPDATED,
+        data=GPUInstance(id=1),
+        changed_fields={},
+        changes_unknown=True,
+    )
+    await controller._reconcile(event)
+
+    ops.upsert_ssh_public_key.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_known_empty_update_skips_ssh_public_key_resync(engine, controller):
+    await _seed(engine, phase=GPUInstancePhase.READY)
+    ops = _with_ops(controller, FakeOps(read_return=_read(GPUInstancePhase.READY)))
+
+    event = Event(
+        type=EventType.UPDATED,
+        data=GPUInstance(id=1),
+        changed_fields={},
+        changes_unknown=False,
+    )
+    await controller._reconcile(event)
+
+    ops.upsert_ssh_public_key.assert_not_awaited()
+
+
+def test_coalesce_preserves_spec_change_across_later_empty_update():
+    spec_event = WorkEvent(
+        keys=(1,),
+        type=WorkEventType.MODIFIED,
+        object=Event(
+            type=EventType.UPDATED,
+            data=GPUInstance(id=1),
+            changed_fields={"spec": ("old", "new")},
+        ),
+    )
+    empty_event = WorkEvent(
+        keys=(1,),
+        type=WorkEventType.MODIFIED,
+        object=Event(
+            type=EventType.UPDATED,
+            data=GPUInstance(id=1),
+            changed_fields={},
+        ),
+    )
+
+    merged = GPUInstanceController._coalesce_events(spec_event, empty_event)
+    assert merged.object.changed_fields == {"spec": ("old", "new")}
+    assert merged.object.changes_unknown is False
+
+
+def test_coalesce_preserves_changes_unknown_across_later_empty_update():
+    unknown_event = WorkEvent(
+        keys=(1,),
+        type=WorkEventType.MODIFIED,
+        object=Event(
+            type=EventType.UPDATED,
+            data=GPUInstance(id=1),
+            changed_fields={},
+            changes_unknown=True,
+        ),
+    )
+    empty_event = WorkEvent(
+        keys=(1,),
+        type=WorkEventType.MODIFIED,
+        object=Event(
+            type=EventType.UPDATED,
+            data=GPUInstance(id=1),
+            changed_fields={},
+        ),
+    )
+
+    merged = GPUInstanceController._coalesce_events(unknown_event, empty_event)
+    assert merged.object.changes_unknown is True
+
+
+def test_coalesce_preserves_spec_change_when_existing_is_deleted():
+    deleted_event = WorkEvent(
+        keys=(1,),
+        type=WorkEventType.DELETED,
+        object=Event(type=EventType.DELETED, data=GPUInstance(id=1)),
+    )
+    spec_event = WorkEvent(
+        keys=(1,),
+        type=WorkEventType.MODIFIED,
+        object=Event(
+            type=EventType.UPDATED,
+            data=GPUInstance(id=1),
+            changed_fields={"spec": ("old", "new")},
+        ),
+    )
+
+    merged = GPUInstanceController._coalesce_events(deleted_event, spec_event)
+    assert merged.type == WorkEventType.DELETED
+    assert merged.object.changed_fields == {"spec": ("old", "new")}
+
+
+@pytest.mark.asyncio
+async def test_deleting_skips_ssh_key_upsert_on_unknown_update(engine, controller):
+    await _seed(engine, phase=GPUInstancePhase.DELETING)
+    ops = _with_ops(controller, FakeOps(read_return=_read(GPUInstancePhase.READY)))
+
+    event = Event(
+        type=EventType.UPDATED,
+        data=GPUInstance(id=1),
+        changed_fields={},
+        changes_unknown=True,
+    )
+    await controller._reconcile(event)
+
+    ops.upsert_ssh_public_key.assert_not_awaited()
+    ops.delete_ssh_public_key.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_creating_does_not_double_upsert_ssh_key_on_unknown_update(
+    engine, controller
+):
+    await _seed(engine, phase=None)
+    ops = _with_ops(controller, FakeOps(read_return=None))
+
+    event = Event(
+        type=EventType.UPDATED,
+        data=GPUInstance(id=1),
+        changed_fields={},
+        changes_unknown=True,
+    )
+    await controller._reconcile(event)
+
+    ops.upsert_ssh_public_key.assert_awaited_once()
+
+
+@pytest.mark.asyncio
 async def test_creating_provisions_the_key_even_with_no_keys_referenced(
     engine, controller
 ):

@@ -2,7 +2,7 @@
 
 import json
 
-from typing import Any, List, Optional, Union
+from typing import Any, List, Optional, Union, Mapping
 
 from gpustack.api.exceptions import BadRequestException
 from gpustack.schemas.models import (
@@ -12,10 +12,11 @@ from gpustack.schemas.models import (
     ModelSpecBase,
     ModelUpdate,
     RoleNameEnum,
+    get_backend_family,
 )
 from gpustack.schemas.pd_modes import iter_placeholders
 from gpustack.utils.command import find_last_parameter, flatten_to_argv
-from gpustack.validation.pd.common import model_field
+from gpustack.validation.pd.common import effective_model_spec, model_field
 from gpustack.validation.pd.environment import (
     environment_pairing_factors,
     modern_nixl_hma,
@@ -66,7 +67,7 @@ def _toggle_enabled(toggle, parameters: List[str]) -> bool:
 
 
 def _check_pairing_toggles(
-    field, prefill_params, decode_params, *, resolve_hma: bool = False
+    backend, prefill_params, decode_params, *, resolve_hma: bool = False
 ) -> None:
     """Refuse a pair whose two roles land a declared boolean switch differently.
 
@@ -78,9 +79,6 @@ def _check_pairing_toggles(
     """
     from gpustack.server.pd_mode_catalog import get_pairing_toggles
 
-    # A deployment that names no backend runs vLLM, the same default
-    # `get_backend` applies once the row exists.
-    backend = field("backend") or BackendEnum.VLLM
     for toggle in get_pairing_toggles(backend):
         if resolve_hma and toggle.key == "hybrid_kv_cache_manager":
             # HMA-capable NIXL runtimes resolve this from flags, env and model shape.
@@ -105,6 +103,7 @@ def validate_role_pairing(  # noqa: C901
     model_in: Union[ModelCreate, ModelUpdate, ModelSpecBase],
     stored: Optional[Model] = None,
     *,
+    backend_families: Optional[Mapping[str, str]] = None,
     pretrained_config: Optional[Any] = None,
     skip_compatibility: bool = False,
 ) -> None:
@@ -139,10 +138,13 @@ def validate_role_pairing(  # noqa: C901
     prefill_params = role_parameters(prefill, model_parameters)
     decode_params = role_parameters(decode, model_parameters)
 
-    backend = field("backend") or BackendEnum.VLLM.value
-    for role, parameters in ((prefill, prefill_params), (decode, decode_params)):
-        if (role.backend or backend) == BackendEnum.VLLM.value:
-            _validate_connector_json(parameters, role.name)
+    effective = effective_model_spec(model_in, stored)
+    prefill_family = get_backend_family(effective, backend_families, prefill)
+    decode_family = get_backend_family(effective, backend_families, decode)
+    if prefill_family == BackendEnum.VLLM:
+        _validate_connector_json(prefill_params, prefill.name)
+    if decode_family == BackendEnum.VLLM:
+        _validate_connector_json(decode_params, decode.name)
 
     if skip_compatibility:
         return
@@ -163,12 +165,15 @@ def validate_role_pairing(  # noqa: C901
             )
         )
 
-    _check_pairing_toggles(
-        field,
-        prefill_params,
-        decode_params,
-        resolve_hma=modern_nixl_hma(model_in, stored=stored),
-    )
+    if prefill_family == decode_family:
+        _check_pairing_toggles(
+            prefill_family,
+            prefill_params,
+            decode_params,
+            resolve_hma=modern_nixl_hma(
+                model_in, stored=stored, backend_families=backend_families
+            ),
+        )
 
     for label, names in PAIRING_MUST_MATCH.items():
         if compare_must_match(label, names, prefill_params, decode_params) != DIFFER:
@@ -185,14 +190,22 @@ def validate_role_pairing(  # noqa: C901
         )
 
     for factor in environment_pairing_factors(
-        model_in, stored=stored, pretrained_config=pretrained_config
+        model_in,
+        stored=stored,
+        pretrained_config=pretrained_config,
+        backend_families=backend_families,
     ):
         if factor.verdict == DIFFER:
             raise BadRequestException(message=factor.message)
 
 
 def undecidable_factors(
-    prefill, decode, model_parameters, *, model: Optional[Any] = None
+    prefill,
+    decode,
+    model_parameters,
+    *,
+    backend_families: Optional[Mapping[str, str]] = None,
+    model: Optional[Any] = None,
 ) -> List[str]:
     """The pairing factors where one side declared and the other went silent.
 
@@ -220,7 +233,9 @@ def undecidable_factors(
             factors.append(label)
 
     if model is not None:
-        for factor in environment_pairing_factors(model):
+        for factor in environment_pairing_factors(
+            model, backend_families=backend_families
+        ):
             if factor.verdict == UNDECIDABLE and factor.label not in factors:
                 factors.append(factor.label)
 

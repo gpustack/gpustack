@@ -11,7 +11,7 @@ from httpx import ASGITransport, AsyncClient
 from gpustack.api.exceptions import register_handlers
 from gpustack.routes import models
 from gpustack.schemas.inference_backend import InferenceBackend
-from gpustack.schemas.models import Model, RoleSpec, DisaggregationSpec
+from gpustack.schemas.models import BackendEnum, Model, RoleSpec, DisaggregationSpec
 from gpustack.schemas.principals import PrincipalType
 from gpustack.server.deps import get_session, get_tenant_context
 
@@ -46,6 +46,15 @@ async def test_pd_model_routes_validate_router_configuration(
         'disaggregation': {'mode': 'custom'},
         'enable_model_route': False,
     }
+    engines = {}
+    if independent_engines:
+        payload.update(
+            backend='org-prefill',
+            image_name=None,
+            run_command=None,
+        )
+        payload['roles'][1]['backend'] = 'org-decode'
+        engines = {'org-prefill': BackendEnum.VLLM, 'org-decode': BackendEnum.SGLANG}
     stored = Model(
         id=7,
         owner_principal_id=42,
@@ -73,11 +82,18 @@ async def test_pd_model_routes_validate_router_configuration(
             else 'router {{ORG_UNDECLARED}}'
         ),
     )
-    lookup = AsyncMock(
-        side_effect=lambda session, fields: (
-            owner if fields['owner_principal_id'] == 42 else platform
+
+    def lookup_definition(session, fields):
+        name, owner_id = fields['backend_name'], fields['owner_principal_id']
+        if name == 'router-custom':
+            return owner if owner_id == 42 else platform
+        return InferenceBackend(
+            backend_name=name,
+            owner_principal_id=owner_id,
+            backend_family=engines[name] if owner_id == 42 else None,
         )
-    )
+
+    lookup = AsyncMock(side_effect=lookup_definition)
     monkeypatch.setattr(InferenceBackend, 'one_by_fields', lookup)
     session = MagicMock(commit=AsyncMock(), rollback=AsyncMock())
     ctx = SimpleNamespace(
@@ -127,6 +143,7 @@ async def test_pd_model_routes_validate_router_configuration(
     ]
     if error is None:
         assert response.json()['owner_principal_id'] == 42
+        assert response.json()['backend'] == payload['backend']
         (persist if operation == 'create' else save).assert_awaited_once()
         session.commit.assert_awaited_once()
     else:

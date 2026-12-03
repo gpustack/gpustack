@@ -27,8 +27,10 @@ from gpustack.schemas.links import (
     ModelInstanceModelFileLink,
     ModelInstanceDraftModelFileLink,
 )
+from gpustack.schemas.inference_backend import is_built_in_backend, is_custom_backend
 from gpustack.schemas.model_files import ModelFile
 from gpustack.schemas.models import (
+    find_role,
     BackendEnum,
     get_backend,
     ROUTER_DEFAULT_MEMORY,
@@ -77,7 +79,9 @@ from gpustack.server.worker_allocated_cache import (
     invalidate_workers_allocated,
 )
 from gpustack.utils.usage_snapshots import propagate_user_rename
+from gpustack.utils.inference_backend import resolve_backend_family_name
 from gpustack.utils.model_instance_workers import (
+    requires_group_recovery,
     get_model_instance_workloads,
     has_model_instance_stop_barrier,
     requires_model_instance_stop_barrier,
@@ -91,6 +95,9 @@ from gpustack.utils.model_instance_workers import (
     maintenance_inference_path_unavailable,
     managed_workload_serving_apis,
     model_instance_endpoints,
+    requires_group_recovery_for_model,
+    has_group_recovery_layout,
+    independent_recovery_backend,
 )
 
 logger = logging.getLogger(__name__)
@@ -1387,7 +1394,7 @@ class ModelInstanceService:
     async def ensure_recovery_policy(self, instance: ModelInstance) -> None:
         """Backfill a bound legacy round before exposing it to a Worker."""
         if (
-            calculate_group_recovery_policy(instance, None) is not None
+            has_group_recovery_layout(instance)
             and instance.distributed_servers.group_recovery is None
         ):
             await self.update(instance, {})
@@ -1466,15 +1473,17 @@ class ModelInstanceService:
         # Policy calculation must not mark incoming values as already persisted.
         values = {key: getattr(instance, key) for key in type(instance).model_fields}
         candidate = ModelInstance(**{**values, **fields})
-        if calculate_group_recovery_policy(candidate, None) is None:
+        if not has_group_recovery_layout(candidate):
             return source
         servers = candidate.distributed_servers.model_copy(deep=True)
         new_round = (candidate.restart_count or 0) != (instance.restart_count or 0)
         if not new_round and instance.distributed_servers is not None:
             servers.group_recovery = instance.distributed_servers.group_recovery
+            servers.recovery_backend = instance.distributed_servers.recovery_backend
         if new_round:
             # An old launch snapshot must not select the next launch's policy.
             servers.group_recovery = None
+            servers.recovery_backend = None
             servers.legacy_stop = None
             servers.maintenance_pending_worker_ids = []
             fields['model_config_snapshot'] = None
@@ -1486,7 +1495,25 @@ class ModelInstanceService:
                 raise ConflictException(
                     message='Model is unavailable for launch policy'
                 )
-            servers.group_recovery = requires_group_recovery(candidate, model)
+            role = find_role(model, candidate.role)
+            backend = get_backend(model, role)
+            family = (
+                await resolve_backend_family_name(
+                    self.session, backend, model.owner_principal_id, cached=False
+                )
+                if candidate.role != 'router' and backend == candidate.backend
+                else backend
+            )
+            servers.group_recovery = requires_group_recovery(
+                candidate, model, backend_family=family
+            )
+            if (
+                not is_built_in_backend(candidate.backend)
+                and servers.legacy_stop is None
+            ):
+                servers.recovery_backend = independent_recovery_backend(
+                    candidate, model, backend_family=family
+                )
         if (
             new_round
             and instance.distributed_servers is not None
@@ -1613,7 +1640,9 @@ class ModelInstanceService:
                 return await self._managed_restart(instance, None)
             return {}, None
         model = await Model.one_by_id(self.session, instance.model_id, refresh=True)
-        if model is None or not requires_group_recovery(instance, model):
+        if model is None or not await requires_group_recovery_for_model(
+            self.session, instance, model, cached=False
+        ):
             return {}, None
         if instance.draining_since is not None:
             return {}, None
@@ -2045,6 +2074,11 @@ class ModelInstanceService:
                     computed_resource_claim=None,
                 )
             return source, None
+        family = get_backend(model)
+        if instance.role is None:
+            family = await resolve_backend_family_name(
+                self.session, family, model.owner_principal_id, cached=False
+            )
         configuration_changed = False
         if not instance.group_id and instance.spec_digest:
             from gpustack.server.controllers import model_spec_digest
@@ -2055,7 +2089,9 @@ class ModelInstanceService:
             if configuration_changed:
                 # Every old task has stopped; preparation can reserve a new layout.
                 source.update(
-                    await self._managed_restart_configuration(instance, model)
+                    await self._managed_restart_configuration(
+                        instance, model, backend_family=family
+                    )
                 )
                 source.update(
                     port=None,
@@ -2072,20 +2108,26 @@ class ModelInstanceService:
             item.component is not None and item.component.kind == "sglang_engine"
             for item in workloads
         )
+        # An Engine manifest also identifies layouts whose independent
+        # backend declaration changed without changing the model spec.
+        sglang_layout = sglang_engines and (
+            family == BackendEnum.SGLANG
+            or (
+                instance.backend == get_backend(model)
+                and is_custom_backend(instance.backend)
+            )
+        )
         single_entry = (
             vllm_lb_mode(model.backend_parameters) == 'internal'
-            if get_backend(model) == BackendEnum.VLLM
-            else not sglang_smg_mode(model)
+            if family == BackendEnum.VLLM
+            else not sglang_smg_mode(model, backend_family=family)
         )
         if (
             instance.role is None
             and not instance.group_id
             and model.disaggregation is None
             and single_entry
-            and (
-                configuration_changed
-                or (sglang_engines and get_backend(model) == BackendEnum.SGLANG)
-            )
+            and (configuration_changed or sglang_layout)
         ):
             # All old tasks have stopped before the next launch changes its layout.
             servers.workloads = None
@@ -2099,7 +2141,11 @@ class ModelInstanceService:
         return source, None
 
     async def _managed_restart_configuration(
-        self, instance: ModelInstance, model: Model
+        self,
+        instance: ModelInstance,
+        model: Model,
+        *,
+        backend_family: Optional[str] = None,
     ) -> dict:
         """Rebind launch inputs and file associations after every old task stops."""
         from gpustack.utils.model_source import get_draft_model_source
@@ -2107,7 +2153,11 @@ class ModelInstanceService:
         draft_source = await get_draft_model_source(self.session, model)
         worker = await Worker.one_by_id(self.session, instance.worker_id)
         cache_config = await resolve_instance_cache_config_safe(
-            self.session, model, worker=worker, spans_workers=instance.spans_workers
+            self.session,
+            model,
+            worker=worker,
+            spans_workers=instance.spans_workers,
+            backend_family=backend_family,
         )
         # Cached files remain reusable; only this instance's old associations go.
         for link in (ModelInstanceModelFileLink, ModelInstanceDraftModelFileLink):

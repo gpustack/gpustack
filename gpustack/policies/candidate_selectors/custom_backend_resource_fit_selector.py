@@ -2,6 +2,7 @@ import logging
 import shlex
 from typing import Dict, List, Optional
 
+from gpustack.utils.inference_backend import ScopedBackendFamilies
 from gpustack.policies.resource_view import ResourceView
 from gpustack.policies.base import (
     ModelInstanceScheduleCandidate,
@@ -83,10 +84,19 @@ class CustomBackendResourceFitSelector(ScheduleCandidatesSelector):
         cpu_only: bool = False,
         ram_claim: Optional[int] = None,
         *,
+        backend_family: Optional[str] = None,
+        families_by_owner: Optional[ScopedBackendFamilies] = None,
         resource_view: ResourceView,
         cpu_millicores: Optional[int] = None,
     ):
-        super().__init__(cfg, model, model_instances, resource_view=resource_view)
+        super().__init__(
+            cfg,
+            model,
+            model_instances,
+            resource_view=resource_view,
+            backend_family=backend_family,
+            families_by_owner=families_by_owner,
+        )
         self._event_collector = EventCollector(model, logger)
         self._messages = []
 

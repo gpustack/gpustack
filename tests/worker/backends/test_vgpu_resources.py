@@ -16,7 +16,7 @@ import pytest
 from gpustack_runtime.deployer import WorkloadPlan
 
 import gpustack.worker.backends.base as base_module
-from gpustack.schemas.models import GPUTypeSelector
+from gpustack.schemas.models import GPUTypeSelector, ModelInstance, SourceEnum
 from gpustack.worker.backends.custom import CustomServer
 
 # An operator-style InstanceType name (see docs/user-guide/gpuservice-instance-types.md).
@@ -40,11 +40,15 @@ def _backend(
 ):
     backend = CustomServer.__new__(CustomServer)
     backend._model = types.SimpleNamespace(gpu_type_selector=gpu_type_selector)
-    backend._model_instance = types.SimpleNamespace(
+    backend._model_instance = ModelInstance(
+        name="instance",
+        model_id=1,
+        model_name="model",
+        source=SourceEnum.HUGGING_FACE,
+        huggingface_repo_id="org/repo",
         worker_id=1,
         gpu_indexes=gpu_indexes if gpu_indexes is not None else [0],
         gpu_type=gpu_type,
-        distributed_servers=None,
     )
     if gpu_devices is None:
         gpu_devices = [_gpu_device(device_type=gpu_type or "cuda")]

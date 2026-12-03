@@ -87,7 +87,9 @@ LLAMA_31_8B = SimpleNamespace(
 )
 
 
-async def _pretrained_config(model, workers=None, trust_remote_code=False):
+async def _pretrained_config(
+    model, workers=None, trust_remote_code=False, *, backend_family=None
+):
     return LLAMA_31_8B
 
 

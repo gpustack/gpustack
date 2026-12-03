@@ -266,31 +266,55 @@ async def test_a_distributed_placement_keeps_its_other_halves_visible():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("mode", ["internal", "external", "hybrid"])
-async def test_distributed_capacity_keeps_backend_and_managed_identity(mode):
+@pytest.mark.parametrize(
+    "mode", ["internal", "external", "multi-port-external", "hybrid"]
+)
+@pytest.mark.parametrize("backend", ["builtin", "community", "role", "generic"])
+async def test_distributed_capacity_keeps_backend_and_managed_identity(mode, backend):
     from gpustack.policies.candidate_selectors import VLLMResourceFitSelector
     from gpustack.policies.resource_view import ResourceView
-    from gpustack.schemas.models import BackendEnum, Model
+    from gpustack.schemas.models import (
+        BackendEnum,
+        Model,
+        RoleSpec,
+        role_effective_model,
+    )
 
+    name = BackendEnum.VLLM if backend == "builtin" else "vendor-vllm"
+    parameters = [f"--data-parallel-{mode}-lb"] if mode != "internal" else []
     model = Model(
         name="pd",
         source="local_path",
         local_path="/models/moe",
-        backend=BackendEnum.VLLM,
-        backend_parameters=[f"--data-parallel-{mode}-lb"] if mode != "internal" else [],
+        backend=BackendEnum.SGLANG if backend == "role" else name,
+        backend_parameters=None if backend == "role" else parameters,
+        roles=(
+            [RoleSpec(name="decode", backend=name, backend_parameters=parameters)]
+            if backend == "role"
+            else None
+        ),
     )
+    families = {name: BackendEnum.VLLM} if backend in ("community", "role") else {}
+    families_by_owner = {model.owner_principal_id: families}
+    family = BackendEnum.VLLM if families else name
+    model = role_effective_model(model, "decode" if backend == "role" else None)
+    seen = []
 
     class Distributed(FakeSelector):
         def __init__(self, instances):
             super().__init__(instances, free_gpus=[0, 1])
             self._model = model
+            self._backend_family = family
 
         async def select_candidates(self, workers):
+            seen.extend(self._instances)
             guard = VLLMResourceFitSelector(
                 SimpleNamespace(),
                 model,
                 self._instances,
                 resource_view=ResourceView(self._instances),
+                backend_family=family,
+                families_by_owner=families_by_owner,
             )
             if not all(
                 guard._validate_distributed_limit_per_worker(w) for w in workers
@@ -309,8 +333,12 @@ async def test_distributed_capacity_keeps_backend_and_managed_identity(mode):
 
     result = await count_offer_slots(Distributed, [worker(), worker(2)], [], limit=2)
 
+    managed = backend != "generic" and mode != "internal"
+    [stand_in] = seen
+    assert stand_in.model.backend == name
+    assert stand_in.distributed_servers.workloads == ([] if managed else None)
     assert result.unavailable is None
-    assert result.slots == (1 if mode == "internal" else 2)
+    assert result.slots == (2 if managed else 1)
 
 
 @pytest.mark.asyncio

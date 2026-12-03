@@ -2,6 +2,9 @@ from dataclasses import dataclass, field
 import re
 from typing import Dict, Iterable, List, Optional, Set, Union
 
+from sqlmodel.ext.asyncio.session import AsyncSession
+
+from gpustack.schemas.inference_backend import is_built_in_backend
 from gpustack.schemas.models import (
     BackendEnum,
     DPRankPlacement,
@@ -23,12 +26,19 @@ from gpustack.schemas.models import (
     RouterCPURejection,
     member_worker_ids,
     role_effective_model,
+    require_backend_family,
+    RoleNameEnum,
 )
 from gpustack.utils.command import (
     find_bool_parameter,
     find_parameter,
 )
 
+from gpustack.utils.inference_backend import resolve_backend_family_name
+from gpustack.utils.vllm_topology import (
+    normalize_vllm_parameters,
+    vllm_executor_parameter,
+)
 from gpustack.schemas.config import ModelInstanceProxyModeEnum
 from gpustack.schemas.workers import Worker, WorkerStateEnum
 
@@ -190,11 +200,100 @@ def workload_topology(workloads: List[ModelInstanceWorkload]) -> Dict:
     }
 
 
+def has_group_recovery_layout(instance: ModelInstanceBase) -> bool:
+    """Whether the allocation can carry a legacy recovery policy."""
+    servers = instance.distributed_servers
+    if (
+        instance.role == 'router'
+        or get_model_instance_workloads(instance) is not None
+        or servers is None
+        or servers.mode != DistributedServerCoordinateModeEnum.INITIALIZE_LATER
+        or not servers.subordinate_workers
+    ):
+        return False
+    backend = instance.backend
+    return backend in (
+        BackendEnum.VLLM,
+        BackendEnum.SGLANG,
+        BackendEnum.ASCEND_MINDIE,
+    ) or (bool(backend) and not is_built_in_backend(backend))
+
+
+def independent_recovery_backend(
+    instance: ModelInstanceBase, model: Model, *, backend_family: Optional[str] = None
+) -> BackendEnum:
+    """Select the recovery rules for the independent backend assigned to this member."""
+    role = find_role(model, instance.role)
+    backend = get_backend(model, role)
+    if backend != instance.backend or instance.role == RoleNameEnum.ROUTER.value:
+        return BackendEnum.CUSTOM
+    family = require_backend_family(backend, backend_family)
+    if family in (BackendEnum.VLLM, BackendEnum.SGLANG):
+        return BackendEnum(family)
+    return BackendEnum.CUSTOM
+
+
+def needs_recovery_launch_check(
+    instance: ModelInstanceBase,
+    model: Optional[Model] = None,
+    *,
+    backend_family: Optional[str] = None,
+) -> bool:
+    """Keep launch fences for supported engines and unclassified legacy rounds."""
+    if not has_group_recovery_layout(instance):
+        return False
+    servers = instance.distributed_servers
+    if (
+        servers.recovery_backend == BackendEnum.CUSTOM
+        and servers.group_recovery is False
+        and servers.legacy_stop is None
+    ):
+        # A family edit on an existing allocation must still reach the launch check.
+        return (
+            model is not None
+            and independent_recovery_backend(
+                instance, model, backend_family=backend_family
+            )
+            != BackendEnum.CUSTOM
+        )
+    return True
+
+
+async def requires_group_recovery_for_model(
+    session: AsyncSession,
+    instance: ModelInstanceBase,
+    model: Model,
+    *,
+    cached: bool = True,
+) -> bool:
+    """Resolve the scoped engine for legacy rounds without a stored policy."""
+    family = None
+    if (
+        has_group_recovery_layout(instance)
+        and instance.distributed_servers.group_recovery is None
+        and model_instance_legacy_stop(instance) is None
+        and not is_built_in_backend(instance.backend)
+    ):
+        role = find_role(model, instance.role)
+        backend = get_backend(model, role)
+        if instance.role != "router" and backend == instance.backend:
+            family = await resolve_backend_family_name(
+                session,
+                backend,
+                getattr(model, "owner_principal_id", None),
+                cached=cached,
+            )
+    return requires_group_recovery(instance, model, backend_family=family)
+
+
 def requires_group_recovery(
-    instance: ModelInstanceBase, model: Optional[Model] = None
+    instance: ModelInstanceBase,
+    model: Optional[Model] = None,
+    *,
+    backend_family: Optional[str] = None,
 ) -> bool:
     """Identify fixed-topology groups whose members must initialize together."""
-    if calculate_group_recovery_policy(instance, None) is None:
+    if not has_group_recovery_layout(instance):
         return False
     if model_instance_legacy_stop(instance) is not None:
         return True
@@ -208,35 +307,46 @@ def requires_group_recovery(
         identity.restart_count,
     ) != (instance.id, instance.worker_id, instance.restart_count or 0):
         config = None
-    if config is None and model is not None:
-        config = role_effective_model(model, instance.role)
-    return bool(calculate_group_recovery_policy(instance, config))
+    effective = (
+        role_effective_model(model, instance.role) if model is not None else None
+    )
+    if config is None:
+        config = effective
+    if effective is not None and get_backend(effective) != instance.backend:
+        backend_family = instance.backend
+    if (
+        model is None
+        and backend_family is None
+        and not is_built_in_backend(instance.backend)
+    ):
+        # Without a model or a recorded policy this caller cannot classify the engine.
+        return False
+    return calculate_group_recovery_policy(
+        instance, config, backend_family=backend_family
+    )
 
 
 def calculate_group_recovery_policy(
     instance: ModelInstanceBase,
     config: Optional[Union[ModelBase, ModelConfigSnapshot]],
-) -> Optional[bool]:
-    """Calculate a launch policy without consulting a round's stored decision."""
-    servers = instance.distributed_servers
-    if (
-        get_model_instance_workloads(instance) is not None
-        or servers is None
-        or servers.mode != DistributedServerCoordinateModeEnum.INITIALIZE_LATER
-        or not servers.subordinate_workers
-    ):
-        return None
+    *,
+    backend_family: Optional[str] = None,
+) -> bool:
+    """Calculate the engine's policy for an eligible layout and launch config."""
     backend = instance.backend
     if backend not in (BackendEnum.VLLM, BackendEnum.SGLANG, BackendEnum.ASCEND_MINDIE):
-        return None
+        backend = require_backend_family(backend, backend_family)
+        if backend not in (BackendEnum.VLLM, BackendEnum.SGLANG):
+            return False
     parameters = config.backend_parameters if config is not None else []
     if backend == BackendEnum.VLLM:
+        parameters = normalize_vllm_parameters(parameters)
         if any(
-            find_bool_parameter(parameters, [flag], last_wins=True)
+            find_bool_parameter(parameters, [flag], last_wins=True, tokenized=True)
             for flag in ('enable-fault-tolerance', 'enable-elastic-ep')
         ):
             return False
-        return find_parameter(parameters, ['distributed-executor-backend']) in (
+        return vllm_executor_parameter(parameters, tokenized=True) in (
             None,
             'mp',
             'ray',
@@ -903,16 +1013,19 @@ def sglang_parallelism(parameters: Optional[List[str]]) -> tuple[int, int, bool]
     )
 
 
-def validate_sglang_dpa_version(model: Model) -> None:
-    """Check new DPA syntax against a known Runner-selected Engine version."""
+def validate_sglang_dpa_version(
+    model: Model, *, backend_family: Optional[str] = None
+) -> None:
+    """Check new DPA syntax against a known Engine version."""
     from packaging.version import InvalidVersion, Version
-    from gpustack.schemas.models import BackendEnum, get_backend
     from gpustack.utils.command import find_last_parameter
 
+    family = require_backend_family(get_backend(model), backend_family)
+    engine_version = get_engine_version(model)
     if (
-        get_backend(model) != BackendEnum.SGLANG
+        family != BackendEnum.SGLANG
         or model.image_name
-        or not model.backend_version
+        or not engine_version
         or find_last_parameter(
             model.backend_parameters, ['attn-dp-size', 'attention-data-parallel-size']
         )
@@ -920,7 +1033,7 @@ def validate_sglang_dpa_version(model: Model) -> None:
     ):
         return
     try:
-        version = Version(model.backend_version)
+        version = Version(engine_version)
     except InvalidVersion:
         return
     if version < Version('0.5.22'):
@@ -930,16 +1043,11 @@ def validate_sglang_dpa_version(model: Model) -> None:
         )
 
 
-def sglang_smg_mode(model) -> bool:
+def sglang_smg_mode(model, *, backend_family: Optional[str] = None) -> bool:
     """Use a DP-aware SMG only when the Engine has multiple routing ranks."""
-    from gpustack.schemas.models import (
-        BackendEnum,
-        get_backend,
-        is_image_or_video_model,
-    )
-
+    family = require_backend_family(get_backend(model), backend_family)
     if (
-        get_backend(model) != BackendEnum.SGLANG
+        family != BackendEnum.SGLANG
         or model.disaggregation is not None
         or is_image_or_video_model(model)
     ):
@@ -982,14 +1090,13 @@ def sglang_policy_parameters(
     return engine, policy, found
 
 
-def validate_sglang_smg_policy(model) -> None:
+def validate_sglang_smg_policy(model, *, backend_family: Optional[str] = None) -> None:
     """Reject a policy without an ordinary paired SMG; PD retains its own argv."""
-    from gpustack.schemas.models import BackendEnum, get_backend
-
-    if get_backend(model) != BackendEnum.SGLANG or model.disaggregation is not None:
+    family = require_backend_family(get_backend(model), backend_family)
+    if family != BackendEnum.SGLANG or model.disaggregation is not None:
         return
     _, _, found = sglang_policy_parameters(model.backend_parameters)
-    if found and not sglang_smg_mode(model):
+    if found and not sglang_smg_mode(model, backend_family=family):
         raise ValueError(
             '--policy requires an ordinary multi-rank SGLang DP/DPA SMG component'
         )

@@ -12,8 +12,13 @@ from tests.utils.model import new_model_instance
 
 def _server(worker_id):
     server = VLLMServer.__new__(VLLMServer)
-    server._model_instance = SimpleNamespace(
-        name="instance", worker_id=1, distributed_servers=None
+    server._model_instance = ModelInstance(
+        name="instance",
+        model_id=1,
+        model_name="model",
+        source=SourceEnum.HUGGING_FACE,
+        huggingface_repo_id="org/repo",
+        worker_id=1,
     )
     server._worker = SimpleNamespace(id=worker_id)
     return server

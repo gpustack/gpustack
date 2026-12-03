@@ -47,6 +47,37 @@ def _request(roles):
     )
 
 
+def test_evaluation_cache_key_tracks_independent_engine_family():
+    model = _request(
+        [{"name": "prefill"}, {"name": "decode", "backend": "vendor-decode"}]
+    ).model_specs[0]
+    first = make_hashable_key(model, [], backend_families={})
+    backend_families = {"vendor-decode": BackendEnum.VLLM}
+    assert make_hashable_key(model, [], backend_families=backend_families) != first
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("role", ["decode", "router"])
+async def test_evaluation_checks_hardware_for_each_engine_role(role):
+    from gpustack_runtime.detector import ManufacturerEnum
+
+    roles = [{"name": name} for name in ("prefill", "decode", "router")]
+    next(spec for spec in roles if spec["name"] == role)["backend"] = "vendor-sglang"
+    model = _request(roles).model_specs[0]
+    model.disaggregation.mode = PDModeEnum.CUSTOM
+    backend_families = {"vendor-sglang": BackendEnum.SGLANG}
+    gpu = SimpleNamespace(
+        vendor=ManufacturerEnum.NVIDIA.value, name="T4", compute_capability="7.5"
+    )
+    workers = [SimpleNamespace(status=SimpleNamespace(gpu_devices=[gpu]))]
+    compatible, messages = await evaluate_environment(
+        model, workers, backend_families=backend_families
+    )
+    assert compatible is (role == "router")
+    if role == "decode":
+        assert "compute capability 8.0 or higher" in messages[0]
+
+
 def test_an_inheriting_role_parses_with_its_nulls():
     """`null` is the wire's word for inherit, and the transform writes one into
     every field of a group left on "same as model". They have to survive
