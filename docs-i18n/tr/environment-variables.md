@@ -73,7 +73,7 @@ Bu ortam değişkenleri genellikle üçüncü taraf hizmet entegrasyonları içi
 | `GPUSTACK_PROXY_STREAM_IDLE_TIMEOUT_SECONDS`   | Bir akış yanıtı başladıktan sonra parçalar arasındaki saniye cinsinden maksimum boşluk. Gövdesi yalnızca sona ulaşan akışsız bir yanıta hiçbir zaman uygulanmaz. | `60`    | Sunucu ve Çalışan |
 | `GPUSTACK_PROXY_UPSTREAM_IDLE_TIMEOUT_SECONDS` | Higress'in upstream bağlantı havuzundaki boşta kalma zaman aşımı, saniye cinsinden. İstek süresiyle ilgili değildir: boşta kalan bağlantıları kapatır, isteğin süresini sınırlamaz. | `3`     | Sunucu |
 | `GPUSTACK_TCP_CONNECTOR_LIMIT`                 | HTTP istemcisi TCP bağlayıcı sınırı. | `1000`  | Sunucu ve Çalışan |
-| `GPUSTACK_SKIP_RESERVE_EPHEMERAL_PORTS` | Başlangıçta GPUStack'in yapılandırılmış port aralıklarını `/proc/sys/net/ipv4/ip_local_reserved_ports` dosyasına yazmayı atlar. Ana makine rezervasyonu zaten yönetiyorsa veya aralıkların ayrılması geçici port havuzunu tüketecekse kullanın. | `false` | Sunucu ve Çalışan |
+| `GPUSTACK_SKIP_RESERVE_EPHEMERAL_PORTS` | Başlangıçta GPUStack'in yapılandırılmış port aralıklarını `/proc/sys/net/ipv4/ip_local_reserved_ports` dosyasına yazmayı atlar. Ana makine rezervasyonu zaten yönetiyorsa veya aralıkların ayrılması geçici port havuzunu tüketecekse kullanın. | `false` | İşçi |
 
 ### Sunucu Önbellek Yapılandırması { #server-cache-configuration }
 
@@ -148,8 +148,8 @@ Bir ağ geçidi eklentisinin **inside** yapılandırmasıyla sonuçlanan ayarlar
 | `GPUSTACK_USAGE_EVENTS_ARCHIVE_CRON`               | Kaynak olayları arşivleyicisinin yinelenen taraması için Cron ifadesi (UTC). Arşivleyici ayrıca bu programdan bağımsız olarak sunucu başlatıldığında bir kez çalışır. | `30 3 * * *` | Sunucu |
 | `GPUSTACK_USAGE_EVENTS_ARCHIVE_BATCH_SIZE`         | Kaynak olayları arşiv hareketleri için toplu satır sayısı. | `5000`       | Sunucu |
 | `GPUSTACK_USAGE_BREAKDOWN_MAX_NO_PAGINATION_ROWS`  | Maksimum paket sayfalandırılmamış (`page=-1`) bir döküm geri dönebilir; trend grafikleri ve ihracatlar tüm seriyi aynı anda getirir. Bunu aşan bir istek reddedilir (HTTP 400), sessizce kesilmez. Geniş gösterge panelleri için yükseltin, belleğin üst sınırına kadar indirin. | `50000`      | Sunucu |
-| `GPUSTACK_USAGE_EXPORT_MAX_ROWS` | Kullanım dışa aktarımının döndürebileceği en fazla satır sayısı. Dışa aktarım akış olarak yapılır, ancak veritabanı yine de önce sonucun tamamını hesaplar; artırırken dikkatli olun. | `100000` | Sunucu |
-| `GPUSTACK_USAGE_EXPORT_SOFT_ROWS` | Bu satır sayısının üzerinde UI, kullanım dışa aktarımının uzun sürebileceği konusunda uyarır. Dışa aktarım yine de çalışır. | `10000` | Sunucu |
+| `GPUSTACK_USAGE_EXPORT_MAX_ROWS` | Kullanım dışa aktarımında tek bir sayfanın en fazla satır sayısı; sayfalar ayrı ayrı sayılır. Aşıldığında dışa aktarım reddedilir; istek `split: auto` ayarlarsa satırlar birden fazla dosyaya bölünüp tek bir arşivde döndürülür ve toplam satır bu değeri aşabilir. Veritabanı yine de önce her sonucun tamamını hesaplar; artırırken dikkatli olun. | `100000` | Sunucu |
+| `GPUSTACK_USAGE_EXPORT_SOFT_ROWS` | En büyük sayfadaki satır sayısı bu değeri aştığında UI, kullanım dışa aktarımının uzun sürebileceği konusunda uyarır. Dışa aktarım yine de çalışır. | `10000` | Sunucu |
 
 !!! note "`GPUSTACK_TIMEZONE` kapsam ve DST"
 

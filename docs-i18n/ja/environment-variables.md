@@ -73,7 +73,7 @@ GPUStack は、設定用のさまざまな環境変数をサポートします�
 | `GPUSTACK_PROXY_STREAM_IDLE_TIMEOUT_SECONDS`   | ストリーミング応答開始後のチャンク間の最大間隔（秒）。本文が最後にまとめて届く非ストリーミング応答には適用しません。 | `60`    | サーバーとワーカー |
 | `GPUSTACK_PROXY_UPSTREAM_IDLE_TIMEOUT_SECONDS` | Higress のアップストリーム接続プールのアイドルタイムアウト（秒）。アイドル接続を回収する設定で、リクエストの継続時間を制限するものではありません。 | `3`     | サーバー |
 | `GPUSTACK_TCP_CONNECTOR_LIMIT`                 | HTTP クライアントの TCP コネクター上限。 | `1000`  | サーバーとワーカー |
-| `GPUSTACK_SKIP_RESERVE_EPHEMERAL_PORTS` | 起動時に GPUStack の設定済みポート範囲を `/proc/sys/net/ipv4/ip_local_reserved_ports` に書き込む処理をスキップします。ホスト側で予約を管理している場合や、予約によりエフェメラルポートが不足する場合に使用します。 | `false` | サーバーとワーカー |
+| `GPUSTACK_SKIP_RESERVE_EPHEMERAL_PORTS` | 起動時に GPUStack の設定済みポート範囲を `/proc/sys/net/ipv4/ip_local_reserved_ports` に書き込む処理をスキップします。ホスト側で予約を管理している場合や、予約によりエフェメラルポートが不足する場合に使用します。 | `false` | ワーカー |
 
 ### サーバーキャッシュ設定 { #server-cache-configuration }
 
@@ -161,8 +161,8 @@ TLS バージョンの設定は `GPUSTACK_GATEWAY_MIRROR_INGRESS_NAME` で
 | `GPUSTACK_USAGE_EVENTS_ARCHIVE_CRON`               | リソースイベントの定期アーカイブの Cron 式（UTC）。このスケジュールに関係なく、サーバー起動時にも 1 回実行します。 | `30 3 * * *` | サーバー |
 | `GPUSTACK_USAGE_EVENTS_ARCHIVE_BATCH_SIZE`         | リソースイベントのアーカイブ移動のバッチあたりの行数。 | `5000`       | サーバー |
 | `GPUSTACK_USAGE_BREAKDOWN_MAX_NO_PAGINATION_ROWS`  | ページ分割しない（`page=-1`）内訳が返せる最大バケット数。傾向グラフとエクスポートは全系列を一度に取得します。超過リクエストは黙って切り詰めず、HTTP 400 で拒否します。大規模なダッシュボードでは増やし、メモリーを制限するには減らします。 | `50000`      | サーバー |
-| `GPUSTACK_USAGE_EXPORT_MAX_ROWS` | 使用量エクスポートで返せる最大行数。エクスポートはストリーミングされますが、データベースは先に結果全体を計算するため、引き上げる際は注意してください。 | `100000` | サーバー |
-| `GPUSTACK_USAGE_EXPORT_SOFT_ROWS` | この行数を超えると、UI は使用量エクスポートに時間がかかる可能性を警告します。エクスポート自体は実行されます。 | `10000` | サーバー |
+| `GPUSTACK_USAGE_EXPORT_MAX_ROWS` | 使用量エクスポートの 1 シートあたりの最大行数。シートごとに個別に数えます。超過するとエクスポートは拒否されますが、リクエストで `split: auto` を指定した場合は複数ファイルに分割して 1 つのアーカイブで返し、合計行数はこの値を超えることがあります。データベースは各結果全体を先に計算するため、引き上げる際は注意してください。 | `100000` | サーバー |
+| `GPUSTACK_USAGE_EXPORT_SOFT_ROWS` | 最大シートの行数がこの値を超えると、UI は使用量エクスポートに時間がかかる可能性を警告します。エクスポート自体は実行されます。 | `10000` | サーバー |
 
 !!! note "`GPUSTACK_TIMEZONE` の範囲と夏時間"
 
