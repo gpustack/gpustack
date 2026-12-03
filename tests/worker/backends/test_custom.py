@@ -6,9 +6,8 @@ from types import ModuleType, SimpleNamespace
 import pytest
 
 from gpustack.schemas.models import DisaggregationSpec, RoleSpec
-from gpustack.server.pd_mode_catalog import load_pd_modes
-from gpustack.utils.model_instance_workers import WORKLOAD_RESTART_COUNT_LABEL
 from gpustack.server.pd_mode_catalog import get_pd_mode, load_pd_modes
+from gpustack.utils.model_instance_workers import WORKLOAD_RESTART_COUNT_LABEL
 from gpustack.utils.pd_router_launch import resolve_router_launch
 from gpustack.worker.backends.custom import CustomServer
 from gpustack.worker.pd_router import PeerAddress, render_router
@@ -64,14 +63,7 @@ def create_custom_workload(monkeypatch):
         )
         backend._model.backend_version = None
         backend.inference_backend = definition
-        if definition:
-            from gpustack.utils.pd_router_launch import resolve_router_launch
-
-            backend._router_launch = resolve_router_launch(
-                backend._model_spec, definition
-            )
-        else:
-            backend._router_launch = resolve_router_launch(backend._model_spec, definition)
+        backend._router_launch = resolve_router_launch(backend._model_spec, definition)
         backend._config = SimpleNamespace(
             log_otlp_ca_file=None,
             log_otlp_authorization=None,
