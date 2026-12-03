@@ -7,13 +7,13 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Optional, List, Dict, Any, Tuple
 
+from gpustack.worker.docker_devices import create_workload
 from gpustack_runtime.deployer import (
     Container,
     ContainerProfileEnum,
     ContainerExecution,
     ContainerEnv,
     WorkloadPlan,
-    create_workload,
     ContainerFile,
     ContainerRestartPolicyEnum,
 )

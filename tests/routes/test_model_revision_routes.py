@@ -103,6 +103,26 @@ async def test_display_omits_nulls_but_rollback_clears_from_stored_snapshot(
 
 
 @pytest.mark.asyncio
+async def test_rollback_to_whole_card_roundtrips_an_explicit_slice_clear(
+    setup, monkeypatch
+):
+    from gpustack.schemas.models import GPUSelector
+
+    setup.model.gpu_selector = GPUSelector(
+        gpu_ids=["w:cuda:0"], docker_slice={"memory_percent": 25, "compute_percent": 50}
+    )
+    setup.target.spec["gpu_selector"] = {"gpu_ids": ["w:cuda:0"]}
+    save = AsyncMock(return_value=setup.model)
+    monkeypatch.setattr(model_routes, "save_model_update", save)
+    await routes.rollback_model(
+        setup.session, setup.ctx, 1, ModelRollbackRequest(target_revision=1)
+    )
+    selector = save.await_args.args[3].gpu_selector
+    assert selector.docker_slice is None and "docker_slice" in selector.model_fields_set
+    assert "docker_slice" not in setup.target.spec["gpu_selector"]
+
+
+@pytest.mark.asyncio
 async def test_rollback_uses_stored_spec_preserving_live_identity(setup, monkeypatch):
     save = AsyncMock(return_value=setup.model)
     monkeypatch.setattr(model_routes, "save_model_update", save)

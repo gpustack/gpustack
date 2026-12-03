@@ -19,8 +19,10 @@ from gpustack.api.exceptions import (
 )
 from gpustack.schemas.models import (
     BackendEnum,
+    ComputedResourceClaim,
     DistributedServerCoordinateModeEnum,
     DistributedServers,
+    ModelInstanceLegacyStop,
     ModelInstanceStateEnum,
     ModelInstanceSubordinateWorker,
     ModelInstanceMemberReport,
@@ -2074,6 +2076,184 @@ def _instance(instance_id=1):
         subordinate_workers=[ModelInstanceSubordinateWorker(worker_id=2)],
     )
     return instance
+
+
+def _docker_slice_instance(worker_id):
+    instance = _instance()
+    instance.worker_id = worker_id
+    instance.distributed_servers = None
+    instance.computed_resource_claim = ComputedResourceClaim.model_validate(
+        {
+            'vram': {0: 4 * 1024**3},
+            'docker_slice': {
+                'gpu_uuid': 'GPU-01010101-0101-0101-0101-010101010101',
+                'memory_bytes': 4 * 1024**3,
+                'compute_percent': 50,
+            },
+        }
+    )
+    return instance
+
+
+@pytest.mark.parametrize("has_engine", [True, False])
+def test_docker_slice_requires_its_serving_container(manager, monkeypatch, has_engine):
+    from gpustack_runtime.deployer.docker import (
+        DockerWorkloadStatus,
+        _LABEL_COMPONENT,
+        _LABEL_COMPONENT_NAME,
+    )
+
+    serve, client = manager
+    instance = _docker_slice_instance(serve._worker_id)
+    client.model_instances.list.return_value = SimpleNamespace(items=[instance])
+
+    def container(name, profile):
+        return SimpleNamespace(
+            name=name,
+            labels={_LABEL_COMPONENT: profile, _LABEL_COMPONENT_NAME: name},
+            status="running",
+            attrs={"Created": "2026-12-03T00:00:00Z", "State": {}},
+        )
+
+    containers = [container("pause", "pause"), container("gpu-slice-hostpid", "run")]
+    if has_engine:
+        containers.append(container("default", "run"))
+    workload = DockerWorkloadStatus(instance.name, containers)
+    assert workload.state == WorkloadStatusStateEnum.RUNNING
+    monkeypatch.setattr(
+        "gpustack.worker.serve_manager.get_workload", lambda name: workload
+    )
+    monkeypatch.setattr(serve, "_ensure_container_log_persistence", MagicMock())
+    monkeypatch.setattr(serve, "_append_log_diagnosis", lambda _, message: message)
+
+    serve.sync_model_instances_state()
+
+    if has_engine:
+        serve._update_model_instance.assert_not_called()
+    else:
+        assert serve._update_model_instance.call_args.kwargs["state"] == (
+            ModelInstanceStateEnum.ERROR
+        )
+        assert "serving container is missing" in (
+            serve._update_model_instance.call_args.kwargs["state_message"]
+        )
+
+
+@pytest.mark.parametrize(
+    'stale_change', ['worker_id', 'restart_count', 'draining_since']
+)
+def test_docker_slice_rechecks_server_before_restarting(manager, stale_change):
+    serve, client = manager
+    queued = _docker_slice_instance(serve._worker_id)
+    queued.state = ModelInstanceStateEnum.SCHEDULED
+    current = queued.model_copy(deep=True)
+    setattr(
+        current,
+        stale_change,
+        {
+            'worker_id': 100,
+            'restart_count': 1,
+            'draining_since': datetime.now(timezone.utc),
+        }[stale_change],
+    )
+    client.model_instances.get.return_value = current
+    with (
+        patch.object(serve, '_stop_model_instance') as stop,
+        patch.object(serve, '_launch_model_instance') as launch,
+    ):
+        serve._start_assigned_model_instance(queued)
+        serve._restart_model_instance(queued)
+    stop.assert_not_called()
+    launch.assert_not_called()
+
+
+def test_docker_slice_does_not_repeat_persisted_stop_confirmation(manager, monkeypatch):
+    serve, client = manager
+    mi = _docker_slice_instance(serve._worker_id)
+    mi.draining_since = datetime.now(timezone.utc)
+    mi.distributed_servers = DistributedServers(
+        legacy_stop=ModelInstanceLegacyStop(
+            token=uuid4(),
+            restart_count=mi.restart_count or 0,
+            worker_ids=[serve._worker_id],
+            worker_principal_ids={serve._worker_id: 10},
+            confirmed_worker_ids=[serve._worker_id],
+        )
+    )
+    client.model_instances.get.return_value = mi
+    proof = MagicMock(side_effect=AssertionError('Stop has already been confirmed'))
+    monkeypatch.setattr(serve, '_legacy_stop_runtime_absent', proof)
+    assert serve._stop_legacy_guarded_model_instance(mi, False)
+    proof.assert_not_called()
+    client.model_instances.confirm_stop.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    'observed,checks',
+    [
+        (['rebound-engine'], 0),
+        (['original-engine', 'rebound-engine'], 1),
+        (['original-engine', 'original-engine'], 1),
+    ],
+)
+def test_docker_slice_ack_uses_the_daemon_that_proved_absence(
+    manager, observed, checks
+):
+    serve, client = manager
+    mi = _docker_slice_instance(serve._worker_id)
+    mi.computed_resource_claim.docker_daemon_ids = {serve._worker_id: 'original-engine'}
+    mi.draining_since = datetime.now(timezone.utc)
+    guard = ModelInstanceLegacyStop(
+        token=uuid4(),
+        restart_count=mi.restart_count or 0,
+        worker_ids=[serve._worker_id],
+        worker_principal_ids={serve._worker_id: 10},
+    )
+    mi.distributed_servers = DistributedServers(legacy_stop=guard)
+    client.model_instances.get.return_value = mi
+    client.workers.get.return_value = SimpleNamespace(
+        state=WorkerStateEnum.READY, unreachable=False
+    )
+
+    def acknowledge(**kwargs):
+        assert kwargs['report'].docker_daemon_id == 'original-engine'
+        mi.distributed_servers.legacy_stop.confirmed_worker_ids = [serve._worker_id]
+
+    client.model_instances.confirm_stop.side_effect = acknowledge
+    with (
+        patch(
+            'gpustack.worker.serve_manager.read_docker_daemon_id', side_effect=observed
+        ),
+        patch.object(serve, '_legacy_stop_runtime_absent', return_value=True) as proof,
+    ):
+        assert serve._stop_legacy_guarded_model_instance(mi, False) == (
+            observed[-1] == 'original-engine'
+        )
+    assert proof.call_count == checks
+    assert client.model_instances.confirm_stop.call_count == int(
+        observed[-1] == 'original-engine'
+    )
+
+
+def test_docker_slice_stop_does_not_delete_a_later_container_generation(manager):
+    serve, _ = manager
+    mi = _docker_slice_instance(serve._worker_id)
+    mi.restart_count = 4
+    later = SimpleNamespace(
+        name=mi.name,
+        labels={
+            'gpustack.ai/model-instance-id': str(mi.id),
+            'gpustack.ai/restart-count': '5',
+        },
+    )
+    with (
+        patch.object(serve, '_legacy_preparers_absent', return_value=True),
+        patch('gpustack.worker.serve_manager.list_workloads', return_value=[later]),
+        patch('gpustack.worker.serve_manager.get_workload', return_value=later),
+        patch('gpustack.worker.serve_manager.delete_workload') as delete,
+    ):
+        assert not serve._legacy_stop_runtime_absent(mi, {mi.name})
+    delete.assert_not_called()
 
 
 @pytest.mark.parametrize('group_recovery', [False, True])

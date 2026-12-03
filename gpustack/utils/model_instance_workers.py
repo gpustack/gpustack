@@ -104,7 +104,11 @@ def get_model_instance_worker_match(
 ) -> ModelInstanceWorkerMatch:
     workloads = get_model_instance_workloads(instance)
     # Managed ownership is fenced by persistent Worker IDs, not reusable names.
-    if workloads is not None or model_instance_legacy_stop(instance) is not None:
+    if (
+        workloads is not None
+        or model_instance_legacy_stop(instance) is not None
+        or model_instance_requires_docker_gpu_stop(instance)
+    ):
         worker_name = None
     is_main_worker = False
     if worker_name is not None and instance.worker_name == worker_name:
@@ -320,8 +324,32 @@ def has_model_instance_stop_barrier(instance: ModelInstanceBase) -> bool:
     )
 
 
+def model_instance_has_docker_slice(instance: ModelInstanceBase) -> bool:
+    return (
+        getattr(
+            getattr(instance, 'computed_resource_claim', None), 'docker_slice', None
+        )
+        is not None
+    )
+
+
+def model_instance_requires_docker_gpu_stop(instance: ModelInstanceBase) -> bool:
+    """Whether this allocation reserves a card enabled for Docker slicing."""
+    claim = getattr(instance, 'computed_resource_claim', None)
+    return model_instance_has_docker_slice(instance) or bool(
+        getattr(claim, 'docker_slice_exclusive', False)
+    )
+
+
+def model_instance_docker_daemon_ids(instance: ModelInstanceBase) -> Dict[int, str]:
+    claim = getattr(instance, 'computed_resource_claim', None)
+    return getattr(claim, 'docker_daemon_ids', None) or {}
+
+
 def requires_model_instance_stop_barrier(instance: ModelInstanceBase) -> bool:
-    """Retain physical stop confirmation for PD groups and guarded legacy peers."""
+    """Retain physical stop confirmation for GPU slices and guarded groups."""
+    if model_instance_requires_docker_gpu_stop(instance):
+        return True
     return bool(
         instance.group_id or instance.role or model_instance_legacy_stop(instance)
     ) and (has_model_instance_stop_barrier(instance))
@@ -350,7 +378,11 @@ def assigned_managed_workload_worker_ids(
     models = {
         instance.model_id
         for instance in instances
-        if has_model_instance_stop_barrier(instance) and member_worker_ids(instance)
+        if (
+            has_model_instance_stop_barrier(instance)
+            or model_instance_requires_docker_gpu_stop(instance)
+        )
+        and member_worker_ids(instance)
     }
     return {
         worker_id
@@ -367,6 +399,13 @@ def model_instance_workloads_stopped(
 ) -> bool:
     """Check stop reports, allowing explicitly retired Worker ownership."""
     retired_worker_ids = retired_worker_ids or set()
+    slice_claim = model_instance_has_docker_slice(instance)
+    if model_instance_requires_docker_gpu_stop(instance):
+        members = set(member_worker_ids(instance))
+        bound = model_instance_docker_daemon_ids(instance)
+        if not members or any(not bound.get(worker_id) for worker_id in members):
+            return False
+        retired_worker_ids = set()
     guard = model_instance_legacy_stop(instance)
     if guard is not None:
         confirmed = set(guard.confirmed_worker_ids) | (
@@ -378,10 +417,14 @@ def model_instance_workloads_stopped(
             and confirmed == set(guard.worker_ids)
         )
     workloads = get_model_instance_workloads(instance)
-    return workloads is not None and all(
-        item.state == ModelInstanceWorkloadStateEnum.STOPPED
-        or item.worker_id in retired_worker_ids
-        for item in workloads
+    return (
+        workloads is not None
+        and (bool(workloads) or not slice_claim)
+        and all(
+            item.state == ModelInstanceWorkloadStateEnum.STOPPED
+            or item.worker_id in retired_worker_ids
+            for item in workloads
+        )
     )
 
 

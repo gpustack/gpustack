@@ -6,7 +6,8 @@ import threading
 from pathlib import Path
 from typing import Optional
 
-from gpustack_runtime.deployer import WorkloadPlan, create_workload
+from gpustack.worker.docker_devices import create_workload
+from gpustack_runtime.deployer import WorkloadPlan
 from gpustack_runtime.logging import setup_logging as setup_runtime_logging
 
 from gpustack.logging import RedirectStdoutStderr, setup_logging

@@ -346,6 +346,14 @@ Auto: The system automatically calculates the GPU count per replica, using power
 
 Manual: Select the number of GPUs each replica should use from the dropdown.
 
+##### Docker GPU slicing { #docker-gpu-slicing }
+
+A Docker worker can share one physical NVIDIA GPU between built-in vLLM replicas. Before enabling a card, drain existing workloads and external CUDA processes from it. Set `GPUSTACK_DOCKER_SLICE_GPU_UUIDS` on the worker to one or more comma-separated physical UUIDs from `nvidia-smi -L`, restart the worker, and wait for its device status to refresh.
+
+Select **Manual** and **Software Slicing**, choose the card, and set the memory and SM percentages for each replica (1–100). The runner needs PyTorch and CUDA 12 or 13. Memory is rounded down to MiB. The SM limit is a software target and throughput depends on the workload.
+
+Scaling to zero keeps the policy. Restarting or replacing a replica acquires a new allocation after its previous container stops. The server holds the allocation while the original Docker Engine is unreachable. A card becomes available for whole-GPU deployments when its last slice is released.
+
 ## Advanced Configuration
 
 GPUStack supports tailored configurations for model deployment.

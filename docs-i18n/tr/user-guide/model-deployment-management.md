@@ -350,6 +350,14 @@ Otomatik: Sistem, varsayılan olarak ikinin katlarını kullanarak ve seçilen G
 
 Manuel: Açılır menüden her kopyanın kullanması gereken GPU sayısını seçin.
 
+##### Docker GPU yazılım dilimleme { #docker-gpu-slicing }
+
+Bir Docker worker üzerinde birden fazla yerleşik vLLM replikası aynı fiziksel NVIDIA GPU'yu paylaşabilir. Kartı etkinleştirmeden önce karttaki mevcut iş yüklerini ve harici CUDA süreçlerini durdurun. Worker üzerinde `GPUSTACK_DOCKER_SLICE_GPU_UUIDS` değişkenine `nvidia-smi -L` çıktısındaki fiziksel UUID'leri virgülle ayırarak girin. Worker'ı yeniden başlatıp aygıt durumunun güncellenmesini bekleyin.
+
+Manuel zamanlamada yazılım dilimlemeyi ve kartı seçin. Her replika için bellek ve SM yüzdelerini (1–100) ayarlayın. Runner için PyTorch ile CUDA 12 veya 13 gerekir. Bellek aşağı doğru tam MiB değerine yuvarlanır. SM oranı yazılımsal bir hedeftir ve gerçek işlem hacmi iş yüküne bağlıdır.
+
+Replika sayısı sıfıra indirildiğinde ayarlar korunur. Bir replika yeniden başlatıldığında veya değiştirildiğinde, önceki konteyner durduktan sonra yeniden kaynak ayrılır. İlk Docker Engine erişilemez durumdayken sunucu tahsisi korur. Son dilim serbest bırakıldıktan sonra kartın tamamı tekrar tahsis edilebilir.
+
 ## Gelişmiş Yapılandırma { #advanced-configuration }
 
 GPUStack, model dağıtımı için özel yapılandırmaları destekler.

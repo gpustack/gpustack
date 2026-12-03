@@ -2,6 +2,9 @@ from typing import Dict
 
 from fastapi import APIRouter, Depends
 from fastapi.responses import StreamingResponse
+from sqlalchemy import distinct, func, or_
+from sqlmodel import select
+from sqlalchemy.orm import load_only
 from gpustack.api.streaming import tenant_streaming
 from gpustack.api.tenant import (
     assert_resource_visible,
@@ -9,17 +12,23 @@ from gpustack.api.tenant import (
 )
 from gpustack.server.bus import Event, EventType
 from gpustack.server.db import async_session
+from gpustack.server.docker_gpu_claims import physical_gpu_claim_matches
 from gpustack.server.deps import SessionDep, TenantContextDep
 from gpustack.server.worker_allocated_cache import (
     get_worker_vram_allocated,
     vram_allocated_for_index,
 )
 from gpustack.schemas.gpu_devices import (
+    DockerSliceCapacity,
     GPUDevice,
     GPUDeviceListParams,
     GPUDevicesPublic,
     GPUDevicePublic,
 )
+from gpustack.schemas.models import ModelInstance
+from gpustack.schemas.workers import Worker
+from gpustack.policies.docker_slice import allocations_on_gpu, devices, supports_slice
+from gpustack.policies.resource_view import ResourceView
 
 router = APIRouter()
 
@@ -61,6 +70,7 @@ async def get_gpus(
     params: GPUDeviceListParams = Depends(),
     search: str = None,
     cluster_id: int = None,
+    include_docker_slice_capacity: bool = False,
 ):
     fuzzy_fields = {}
     if search:
@@ -101,7 +111,82 @@ async def get_gpus(
             to_gpu_device_public(device, vram_by_worker[device.worker_id])
             for device in paginated.items
         ]
+        if include_docker_slice_capacity and items:
+            await _add_docker_slice_capacity(session, items)
         return GPUDevicesPublic(items=items, pagination=paginated.pagination)
+
+
+async def _add_docker_slice_capacity(session, items):
+    # Only enrich devices already selected by the tenant-scoped page query.
+    reported = await Worker.all_by_ids(session, {item.worker_id for item in items})
+    supported = {
+        (w.id, gpu.uuid): (w, gpu)
+        for w in reported
+        for gpu in devices(w)
+        if supports_slice(w, gpu)
+    }
+    visible = {(item.worker_id, item.uuid) for item in items} & supported.keys()
+    if not visible:
+        return
+    cluster_ids = {supported[key][0].cluster_id for key in visible}
+    uuids = sorted({uuid for _, uuid in visible})
+    # Only read allocation columns. Other clusters can contribute a binding
+    # to an authorized UUID, but no instance or tenant details leave this API.
+    columns = load_only(
+        ModelInstance.id,
+        ModelInstance.worker_id,
+        ModelInstance.gpu_type,
+        ModelInstance.gpu_indexes,
+        ModelInstance.computed_resource_claim,
+        ModelInstance.distributed_servers,
+    )
+    found = {}
+    duplicates = set()
+    for start in range(0, len(uuids), 64):
+        batch = uuids[start : start + 64]
+        duplicates.update(await _duplicate_device_registrations(session, batch))
+        condition = physical_gpu_claim_matches(batch)
+        if start == 0:
+            condition = or_(ModelInstance.cluster_id.in_(cluster_ids), condition)
+        matches = await ModelInstance.all_by_fields(
+            session, extra_conditions=[condition], options=[columns]
+        )
+        found.update((row.id, row) for row in matches)
+    rows = list(found.values())
+    view = ResourceView(rows)
+    for item in items:
+        pair = supported.get((item.worker_id, item.uuid))
+        if pair is None:
+            continue
+        worker, gpu = pair
+        whole, used, sm = allocations_on_gpu(rows, worker, gpu)
+        allocatable = view.allocatable(worker, "cuda").vram.get(gpu.index, 0)
+        item.docker_slice_capacity = DockerSliceCapacity(
+            whole_card_busy=whole,
+            duplicate_registration=gpu.uuid in duplicates,
+            compute_percent=0 if whole or gpu.uuid in duplicates else max(0, 100 - sm),
+            memory_bytes=(
+                0
+                if whole or gpu.uuid in duplicates
+                else max(
+                    0,
+                    min(
+                        allocatable,
+                        gpu.memory.total - worker.system_reserved.vram - used,
+                    ),
+                )
+            ),
+        )
+
+
+async def _duplicate_device_registrations(session, uuids):
+    matches = await session.exec(
+        select(GPUDevice.uuid)
+        .where(GPUDevice.uuid.in_(uuids))
+        .group_by(GPUDevice.uuid)
+        .having(func.count(distinct(GPUDevice.worker_id)) > 1)
+    )
+    return matches.all()
 
 
 @router.get("/{id}", response_model=GPUDevicePublic)

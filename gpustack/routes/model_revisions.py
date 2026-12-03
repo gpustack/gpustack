@@ -178,6 +178,11 @@ async def rollback_model(
     # Identity, access settings and retention always come from the live resource.
     data = model.model_dump(include=set(ModelUpdate.model_fields))
     data.update(_rollback_spec(model, target.spec))
+    selector = data.get("gpu_selector")
+    if isinstance(selector, dict) and "gpu_selector" in target.spec:
+        # A stored manual whole-card selector is a complete historical value.
+        # Mark that intent for the PUT's older-client merge without mutating history.
+        data["gpu_selector"] = {"docker_slice": None, **selector}
     try:
         model_in = ModelUpdate.model_validate(data)
     except ValidationError:

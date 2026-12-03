@@ -7,13 +7,13 @@ from gpustack.utils.command import extend_args_no_exist, format_backend_paramete
 from gpustack.utils.envs import sanitize_env
 from gpustack.worker.backends.base import InferenceServer
 
+from gpustack.worker.docker_devices import create_workload
 from gpustack_runtime.deployer import (
     Container,
     ContainerEnv,
     ContainerExecution,
     ContainerProfileEnum,
     WorkloadPlan,
-    create_workload,
     ContainerRestartPolicyEnum,
 )
 

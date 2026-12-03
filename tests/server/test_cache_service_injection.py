@@ -172,6 +172,46 @@ async def test_resolve_injects_for_running_managed_instance():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("verified", [False, True])
+async def test_opted_docker_worker_resolves_only_confirmed_host_transfer(verified):
+    model = shared_cache_model()
+    worker = SimpleNamespace(
+        id=2,
+        ip="10.0.0.5",
+        deleted_at=None,
+        status=SimpleNamespace(
+            docker_slice_cache_pool=True,
+            docker_host_transfer_cache_ids=[11] if verified else [],
+        ),
+    )
+    with patch_lookups(managed_cache_service(), worker):
+        snapshot = await resolve_instance_cache_config(MagicMock(), model, worker)
+    assert snapshot.injected is verified
+    if verified:
+        extra = json.loads(snapshot.args[1])["kv_connector_extra_config"]
+        assert extra["lmcache.mp.host"] == "tcp://127.0.0.1"
+        assert extra["lmcache.mp.mp_transfer_mode"] == "engine_driven"
+    else:
+        assert "host transfer" in snapshot.reason
+
+
+@pytest.mark.asyncio
+async def test_sglang_does_not_attach_to_docker_cpu_lmcache():
+    model = shared_cache_model()
+    model.backend = "sglang"
+    worker = SimpleNamespace(
+        id=2,
+        ip="10.0.0.5",
+        deleted_at=None,
+        status=SimpleNamespace(docker_host_transfer_cache_ids=[11]),
+    )
+    with patch_lookups(managed_cache_service(), worker):
+        snapshot = await resolve_instance_cache_config(MagicMock(), model, worker)
+    assert snapshot.injected is False
+    assert "cannot use LMCache CPU host transfer" in snapshot.reason
+
+
+@pytest.mark.asyncio
 async def test_resolve_per_node_pending_before_scheduling():
     """per_node attaches node-local only, so a pre-scheduling resolve
     (no worker yet) yields an explicit pending snapshot; the scheduler

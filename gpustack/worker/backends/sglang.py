@@ -6,6 +6,7 @@ from gpustack_runtime.detector import ManufacturerEnum
 from packaging.version import InvalidVersion, Version
 from packaging.specifiers import SpecifierSet
 
+from gpustack.worker.docker_devices import create_workload
 from gpustack_runtime.deployer import (
     Container,
     ContainerPort,
@@ -14,7 +15,6 @@ from gpustack_runtime.deployer import (
     ContainerExecution,
     ContainerProfileEnum,
     WorkloadPlan,
-    create_workload,
     ContainerRestartPolicyEnum,
 )
 from gpustack_runtime.deployer.__utils__ import compare_versions

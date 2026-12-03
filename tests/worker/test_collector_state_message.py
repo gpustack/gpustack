@@ -99,6 +99,38 @@ def test_a_healthy_worker_says_nothing():
     assert _collector().collect().state_message is None
 
 
+@pytest.mark.parametrize("unisolated", [False, True])
+def test_cache_isolation_gates_docker_slice_gpu_reporting(monkeypatch, unisolated):
+    from gpustack.schemas.workers import GPUDeviceStatus, MemoryInfo
+    from gpustack.worker.docker_devices import DockerCacheInventory
+
+    collector = _collector()
+    device = GPUDeviceStatus(
+        name="test CUDA",
+        type="cuda",
+        index=0,
+        uuid="GPU-fixture",
+        memory=MemoryInfo(total=24 * 1024**3),
+    )
+    collector._detector_factory.detect_gpus = lambda: [device]
+    monkeypatch.setattr(
+        "gpustack.worker.collector.read_docker_daemon_id", lambda: "test-engine"
+    )
+    monkeypatch.setattr(
+        "gpustack.worker.collector.read_docker_cache_inventory",
+        lambda _: DockerCacheInventory(True, unisolated, [11]),
+    )
+    monkeypatch.setattr(
+        "gpustack.worker.collector.verified_docker_slice_gpu_uuids",
+        lambda _: {device.uuid},
+    )
+
+    report = collector.collect()
+    assert report.status.docker_slice_cache_pool
+    assert report.status.docker_host_transfer_cache_ids == [11]
+    assert report.status.gpu_devices[0].docker_slice_supported is not unisolated
+
+
 @pytest.mark.parametrize("initial", [True, False])
 def test_the_initial_pass_still_skips_gpu_detection(initial):
     """`initial=True` reports before the GPU detectors are ready; that is

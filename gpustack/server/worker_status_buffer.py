@@ -8,6 +8,8 @@ from sqlalchemy import update
 from gpustack.schemas.workers import Worker
 from gpustack.server.db import async_session
 from gpustack.server.services import WorkerService
+from gpustack.policies.resource_view import cuda_uuid_indexes
+from gpustack.server.worker_allocated_cache import invalidate_worker_inventory
 
 logger = logging.getLogger(__name__)
 
@@ -76,12 +78,18 @@ async def flush_worker_status():
             )
 
             workers = [worker for worker in workers if worker.deleted_at is None]
+            remapped = []
             for worker in workers:
+                inventory = cuda_uuid_indexes(worker.status)
                 for key, value in to_update_worker_status.get(worker.id, {}).items():
                     setattr(worker, key, value)
                 worker.compute_state()
+                if inventory != cuda_uuid_indexes(worker.status):
+                    remapped.append(worker.id)
 
             await WorkerService(session).batch_update(workers)
+            for worker_id in remapped:
+                await invalidate_worker_inventory(worker_id)
     except Exception as e:
         logger.error(f"Error flushing worker status to DB: {e}")
 

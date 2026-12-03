@@ -3,9 +3,20 @@ import logging
 import math
 import traceback
 from datetime import datetime, timezone
-from typing import Annotated, Any, Dict, List, NamedTuple, Optional, Set, Tuple, Union
+from typing import (
+    Annotated,
+    Any,
+    Dict,
+    List,
+    Literal,
+    NamedTuple,
+    Optional,
+    Set,
+    Tuple,
+    Union,
+)
 from fastapi import APIRouter, Depends, Query, Request, Response
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from fastapi.responses import RedirectResponse, StreamingResponse
 from gpustack_runtime.detector import ManufacturerEnum
 from sqlalchemy.orm import selectinload
@@ -78,9 +89,9 @@ from gpustack.schemas.deployment_document import (
     entry_label,
     load_deployments,
 )
-from gpustack.schemas.clusters import Cluster
+from gpustack.schemas.clusters import Cluster, ClusterProvider
 from gpustack.schemas.gpu_instance_types import GPUInstanceType
-from gpustack.schemas.workers import GPUDeviceStatus, Worker
+from gpustack.schemas.workers import GPUDeviceStatus, Worker, WorkerStateEnum
 from gpustack.utils.version import version_in_range
 from gpustack.api.tenant import (
     TenantContext,
@@ -142,6 +153,8 @@ from gpustack.server.lora_model_routes import (
     is_lora_list_stale,
 )
 from gpustack.validation.pd import validate_pd_config
+from gpustack.validation.docker_slice import slice_policy, validate_docker_slice_spec
+from gpustack.policies.docker_slice import supports_slice
 from gpustack.validation.pd.placement import roles_that_must_span
 from gpustack.validation.pd.roles import validate_pd_cache_provider
 from gpustack.utils.command import find_parameter
@@ -164,6 +177,7 @@ from gpustack.utils.grafana import (
 from gpustack.utils.lora_model_source import lora_route_name_for
 from gpustack.utils.model_instance_workers import (
     get_model_instance_workloads,
+    model_instance_requires_docker_gpu_stop,
     requires_model_instance_stop_barrier,
 )
 
@@ -765,6 +779,9 @@ async def validate_model_in(
     # send. Absent on create, where there is nothing to merge.
     effective = effective_model_spec(model_in, stored)
     manual_dp = _validate_manual_dp_config(effective)
+    placement_spec = await _validate_docker_placement(
+        session, model_in, stored, effective, cluster_id
+    )
     await validate_pd_config(
         session,
         model_in,
@@ -784,10 +801,10 @@ async def validate_model_in(
 
     if (
         not pause_only
-        and model_in.gpu_selector is not None
-        and _max_intended_replicas(model_in) > 0
+        and placement_spec.gpu_selector is not None
+        and _max_intended_replicas(placement_spec) > 0
     ):
-        await validate_gpu_ids(session, model_in, cluster_id=cluster_id)
+        await validate_gpu_ids(session, placement_spec, cluster_id=cluster_id)
 
     if is_custom_backend(model_in.backend):
         logger.info("Skip model validation for custom backend")
@@ -865,6 +882,98 @@ async def validate_model_in(
         for param_names, error_message in unsupported_params:
             if find_parameter(model_in.backend_parameters, param_names):
                 raise BadRequestException(message=error_message)
+
+
+def _inherit_docker_gpu_target(model, stored, *, pausing=False):
+    requested = slice_policy(model)
+    previous = slice_policy(stored)
+    if (
+        not requested
+        or requested.gpu_uuid
+        or not previous
+        or model.cluster_id != stored.cluster_id
+        or model.gpu_selector.gpu_ids != stored.gpu_selector.gpu_ids
+    ):
+        return
+    if previous.gpu_uuid:
+        requested.gpu_uuid = previous.gpu_uuid
+    elif stored.replicas == 0 and _max_intended_replicas(model) > 0 and not pausing:
+        raise BadRequestException(
+            message="This stopped Docker GPU slice has no recorded physical GPU. "
+            "Select the GPU again or supply its GPU UUID before starting."
+        )
+
+
+async def _validate_docker_placement(session, model_in, stored, effective, cluster_id):
+    slice_spec = effective
+    if stored is not None and (slice_policy(effective) or slice_policy(stored)):
+        # PUT defaults (e.g. replicas=1) cannot replace omitted persisted fields.
+        slice_spec = model_in.model_copy(
+            update={
+                name: getattr(stored, name)
+                for name in type(model_in).model_fields
+                if name not in model_in.model_fields_set and hasattr(stored, name)
+            }
+        )
+    try:
+        validate_docker_slice_spec(slice_spec)
+    except ValueError as exc:
+        raise BadRequestException(message=str(exc)) from exc
+    if not slice_policy(slice_spec):
+        return model_in
+    previous = slice_policy(stored)
+    if stored is not None:
+        # Detach nested JSON from the ORM row, so learning a UUID is a real
+        # persisted update even on an index-only client's sparse start PUT.
+        selector = slice_spec.gpu_selector.model_copy(deep=True)
+        slice_spec.gpu_selector = selector
+        _inherit_docker_gpu_target(
+            slice_spec, stored, pausing=_is_schedule_pause_only_update(model_in, stored)
+        )
+        if "gpu_selector" in model_in.model_fields_set or not (
+            previous and previous.gpu_uuid
+        ):
+            model_in.gpu_selector = selector
+    cluster = await Cluster.one_by_id(session, cluster_id or slice_spec.cluster_id)
+    if not cluster or cluster.provider != ClusterProvider.Docker:
+        raise BadRequestException(message="Docker GPU slices require a Docker cluster")
+    if (
+        not slice_policy(slice_spec).gpu_uuid
+        and _max_intended_replicas(slice_spec) == 0
+        and (
+            stored is None
+            or stored.cluster_id != slice_spec.cluster_id
+            or stored.gpu_selector != slice_spec.gpu_selector
+        )
+    ):
+        await _pin_stopped_docker_gpu(
+            session, slice_spec, cluster_id or slice_spec.cluster_id
+        )
+    return slice_spec
+
+
+async def _pin_stopped_docker_gpu(session, model, cluster_id):
+    """Pin an index-only draft when its Worker has a live physical inventory."""
+    _, target = parse_gpu_id(model.gpu_selector.gpu_ids[0])
+    worker = await WorkerService(session).get_by_cluster_id_name(
+        cluster_id, target["worker_name"]
+    )
+    if (
+        not worker
+        or worker.state != WorkerStateEnum.READY
+        or worker.unreachable
+        or not worker.status
+    ):
+        return
+    gpu_index = int(target["gpu_index"])
+    for gpu in worker.status.gpu_devices or []:
+        if (
+            gpu.type == "cuda"
+            and gpu.index == gpu_index
+            and (gpu.uuid or "").startswith("GPU-")
+        ):
+            model.gpu_selector.docker_slice.gpu_uuid = gpu.uuid
+            break
 
 
 def validate_and_normalize_lora_list(
@@ -1126,16 +1235,34 @@ async def validate_gpu_ids(  # noqa: C901
         if not worker:
             raise BadRequestException(message=f"Worker {worker_name} not found")
 
+        policy = slice_policy(model_in)
         gpu = (
             next(
-                (gpu for gpu in worker.status.gpu_devices if gpu.index == gpu_index),
+                (
+                    gpu
+                    for gpu in worker.status.gpu_devices
+                    if (
+                        gpu.uuid == policy.gpu_uuid
+                        if policy and policy.gpu_uuid
+                        else gpu.index == gpu_index
+                    )
+                    and (not policy or gpu.type == "cuda")
+                ),
                 None,
             )
             if worker.status and worker.status.gpu_devices
             else None
         )
+        if policy and (not gpu or not supports_slice(worker, gpu)):
+            raise BadRequestException(
+                message=f"Worker {worker_name} has not enabled Docker slicing "
+                f"for GPU {gpu_index}"
+            )
         if gpu:
             validate_gpu(gpu, model_backend=model_backend)
+            if policy:
+                # A saved model follows its physical card if driver enumeration changes.
+                policy.gpu_uuid = gpu.uuid
 
         if model_backend == BackendEnum.VLLM and len(worker_name_set) > 1:
             await validate_distributed_vllm_limit_per_worker(session, model_in, worker)
@@ -2354,6 +2481,12 @@ async def _plan_import(
             _apply_replica_override(
                 model_in, import_in.replica_overrides[model_in.name]
             )
+        # Compare and persist the same physical target for a re-import of an
+        # index-only document, even if the driver has since reordered the cards.
+        try:
+            _inherit_docker_gpu_target(model_in, existing)
+        except BadRequestException as exc:
+            plan.errors.append(exc.message)
         # Snapshot before the checks below normalize LoRA names and the
         # replica count in place: the diff is against what the user wrote.
         desired = entry_document_form(
@@ -2655,16 +2788,161 @@ async def update_model(
     return await save_model_update(session, ctx, model, model_in)
 
 
+class _ModelLifecycleRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+class ModelLifecycleSwitch(_ModelLifecycleRequest):
+    action: Literal["start", "stop"]
+
+
+class ModelLifecycleScale(_ModelLifecycleRequest):
+    action: Literal["scale"]
+    replicas: int = Field(ge=0, strict=True)
+    disable_schedule: bool = Field(default=False, strict=True)
+
+
+class ModelLifecycleRoleScale(_ModelLifecycleRequest):
+    action: Literal["scale_roles"]
+    replicas_by_role: Dict[str, Annotated[int, Field(ge=1, strict=True)]] = Field(
+        min_length=1
+    )
+
+
+ModelLifecycleAction = Annotated[
+    Union[ModelLifecycleSwitch, ModelLifecycleScale, ModelLifecycleRoleScale],
+    Field(discriminator="action"),
+]
+
+
+def _model_lifecycle_patch(
+    model: Model, operation: ModelLifecycleAction
+) -> Dict[str, Any]:
+    if isinstance(operation, ModelLifecycleRoleScale):
+        counts = operation.replicas_by_role
+        roles = model.roles or []
+        missing = counts.keys() - {role.name for role in roles}
+        if missing:
+            raise ConflictException(
+                message="The model no longer defines these roles: "
+                f"{', '.join(sorted(missing))}"
+            )
+        updated = [
+            (
+                role.model_copy(update={"replicas": counts[role.name]})
+                if role.name in counts
+                else role
+            )
+            for role in roles
+        ]
+        return {"roles": updated} if updated != roles else {}
+
+    schedule = model.scaling_schedule
+    if isinstance(operation, ModelLifecycleScale):
+        if schedule and schedule.enabled:
+            if not operation.disable_schedule:
+                raise ConflictException(
+                    message="Confirm disabling scheduled scaling before manually "
+                    "changing replicas."
+                )
+            return {
+                "replicas": operation.replicas,
+                "scaling_schedule": schedule.model_copy(
+                    update={"enabled": False, "paused": False}
+                ),
+            }
+        return (
+            {"replicas": operation.replicas}
+            if model.replicas != operation.replicas
+            else {}
+        )
+
+    stop = operation.action == "stop"
+    if schedule and schedule.enabled:
+        return (
+            {"scaling_schedule": schedule.model_copy(update={"paused": stop})}
+            if schedule.paused != stop
+            else {}
+        )
+    if stop == (model.replicas == 0):
+        return {}
+    return {"replicas": 0 if stop else 1}
+
+
+@router.patch("/{id}/lifecycle", response_model=Optional[ModelPublic])
+async def update_model_lifecycle(
+    session: SessionDep, ctx: TenantContextDep, id: int, operation: ModelLifecycleAction
+) -> Optional[Model]:
+    """Apply lifecycle intent to the current deployment, returning null for a no-op."""
+    model = await lock_model(session, ctx, id)
+    _assert_model_not_deleting(model)
+    patch = _model_lifecycle_patch(model, operation)
+    if not patch:
+        return None
+    try:
+        model_in = ModelUpdate.model_validate(
+            {**model.model_dump(include=set(ModelUpdate.model_fields)), **patch}
+        )
+    except ValidationError:
+        raise BadRequestException(
+            message="Invalid deployment lifecycle operation"
+        ) from None
+    # The locked row supplies all input needed to validate sources and roles.
+    # Only the operation's fields count as submitted configuration.
+    object.__setattr__(model_in, "__pydantic_fields_set__", set(patch))
+    return await save_model_update(
+        session, ctx, model, model_in, lifecycle_fields=set(patch)
+    )
+
+
+def _assert_model_not_deleting(model: Model) -> None:
+    if model.deleted_at is not None:
+        raise ConflictException(
+            message="The model is being deleted; wait for its workloads to stop."
+        )
+
+
+def _validated_lifecycle_fields(
+    model: Model, model_in: ModelUpdate, fields: Set[str]
+) -> Dict[str, Any]:
+    patch = {field: getattr(model_in, field) for field in fields}
+    if "scaling_schedule" in patch and model_in.scaling_schedule.enabled:
+        patch["replicas"] = model_in.replicas
+    old_slice = slice_policy(model)
+    validated_slice = slice_policy(model_in)
+    if (
+        old_slice
+        and not old_slice.gpu_uuid
+        and validated_slice
+        and validated_slice.gpu_uuid
+    ):
+        # Persist the physical card learned from the current Worker before it
+        # can be renumbered between validation and scheduling.
+        patch["gpu_selector"] = model_in.gpu_selector
+    return patch
+
+
 async def save_model_update(
-    session: AsyncSession, ctx: TenantContext, model: Model, model_in: ModelUpdate
+    session: AsyncSession,
+    ctx: TenantContext,
+    model: Model,
+    model_in: ModelUpdate,
+    *,
+    lifecycle_fields: Optional[Set[str]] = None,
 ) -> Model:
     """Apply a validated edit and its history atomically; the parent is locked."""
     try:
+        _assert_model_not_deleting(model)
         user = getattr(ctx, "user", None)
         is_system = getattr(user, "kind", None) == PrincipalType.SYSTEM
         latest = None if is_system else await ensure_baseline(session, model)
         before = deployment_spec(model) if latest is not None else None
-        await _apply_model_update(session, ctx, model, model_in)
+        if lifecycle_fields is None:
+            await _apply_model_update(session, ctx, model, model_in)
+        else:
+            await _apply_model_update(
+                session, ctx, model, model_in, lifecycle_fields=lifecycle_fields
+            )
         if latest is not None:
             await record_update(
                 session, model, before, latest, getattr(user, "id", None)
@@ -2704,9 +2982,21 @@ def _validate_categories_update(model_in: ModelUpdate, stored: Model) -> None:
 
 
 async def _apply_model_update(
-    session: AsyncSession, ctx: TenantContext, model: Model, model_in: ModelUpdate
+    session: AsyncSession,
+    ctx: TenantContext,
+    model: Model,
+    model_in: ModelUpdate,
+    *,
+    lifecycle_fields: Optional[Set[str]] = None,
 ) -> Model:
     """Validate and apply configuration, including derived routes, without committing."""
+    user_kind = getattr(getattr(ctx, "user", None), "kind", None)
+    if user_kind == PrincipalType.SYSTEM and (
+        slice_policy(model) or slice_policy(model_in)
+    ):
+        # Older Workers report a discovered runtime version using a complete
+        # launch-time deployment. It can predate a stop, rebuild or policy edit.
+        return model
     await _assert_model_update_name_available(session, model, model_in)
 
     # Block re-pointing a model at another Org's (e.g. the Default org's
@@ -2761,7 +3051,15 @@ async def _apply_model_update(
 
     # Workers report runtime versions through whole-object PUTs; their stale
     # schedule snapshot must not change an operator's execution state.
-    user_kind = getattr(getattr(ctx, "user", None), "kind", None)
+    if (
+        slice_policy(model)
+        and "gpu_selector" in fields_set
+        and model_in.gpu_selector
+        and "docker_slice" not in model_in.gpu_selector.model_fields_set
+    ):
+        model_in.gpu_selector = model_in.gpu_selector.model_copy(
+            update={"docker_slice": model.gpu_selector.docker_slice}
+        )
     _merge_scaling_schedule_update(
         model_in, model, allow_pause_override=user_kind != PrincipalType.SYSTEM
     )
@@ -2776,6 +3074,11 @@ async def _apply_model_update(
         model_in.cluster_id or model.cluster_id,
         stored=model,
     )
+
+    if lifecycle_fields is not None:
+        patch = _validated_lifecycle_fields(model, model_in, lifecycle_fields)
+        await ModelService(session).update(model, patch, auto_commit=False)
+        return model
 
     await ModelService(session).update(model, model_in, auto_commit=False)
     # Same contract as the create path: an update is the one write that can
@@ -2955,7 +3258,10 @@ def _restart_in_flight(
     if since is None:
         return False
     if any(
-        get_model_instance_workloads(instance) is not None
+        (
+            get_model_instance_workloads(instance) is not None
+            or model_instance_requires_docker_gpu_stop(instance)
+        )
         and instance.draining_since is not None
         for instance in instances or []
     ):
