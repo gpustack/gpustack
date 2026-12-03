@@ -816,6 +816,20 @@ def test_version_navigation_refuses_unsupported_material_bundle(tmp_path):
     assert not list(assets.glob("bundle.docs-*.min.js"))
 
 
+def _search_site(node: str, site: Path, language: str, queries):
+    worker_dir = site / "assets/javascripts/workers"
+    pattern = "search.ja.*.min.js" if language == "ja" else "search.*.min.js"
+    worker = next(worker_dir.glob(pattern))
+    script = (ROOT / "tests/fixtures/docs_search_worker.cjs").read_text()
+    result = subprocess.run(
+        [node, "-e", script, str(site), str(worker), json.dumps(queries)],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    return json.loads(result.stdout)
+
+
 @pytest.mark.parametrize(
     "language,queries",
     [
@@ -832,18 +846,10 @@ def test_new_language_workers_find_native_queries(
     output = multilingual_source / "site"
     builder.build_language(multilingual_source / "mkdocs.yml", output)
     site = output / language
-    worker = next((site / "assets/javascripts/workers").glob("search.*.min.js"))
     index = json.loads((site / "search/search_index.json").read_text())
     assert index["config"]["lang"] == [language]
     assert (site / f"assets/javascripts/lunr/min/lunr.{language}.min.js").is_file()
-    script = (ROOT / "tests/fixtures/docs_search_worker.cjs").read_text()
-    result = subprocess.run(
-        [node, "-e", script, str(site), str(worker), json.dumps(queries)],
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-    for query, matches in json.loads(result.stdout).items():
+    for query, matches in _search_site(node, site, language, queries).items():
         assert any(
             location.startswith("user-guide/guide/") for location in matches
         ), query
@@ -858,16 +864,12 @@ def test_language_workers_find_technical_identifiers(
         pytest.skip("Node.js is required to exercise the bundled browser worker")
     monkeypatch.setenv("DOCS_COMMIT", "1234567890abcdef")
     configuration = multilingual_source / "mkdocs.yml"
-    settings = yaml.safe_load(configuration.read_text())
-    overrides = builder.config_field((ROOT / "mkdocs.yml").read_text(), "theme")[
-        "custom_dir"
-    ]
-    settings["theme"]["custom_dir"] = overrides
-    template = Path(overrides) / "partials/language.html"
-    (multilingual_source / template).parent.mkdir(parents=True)
-    shutil.copy2(ROOT / template, multilingual_source / template)
-    configuration.write_text(yaml.safe_dump(settings))
     for language in i18n.LANGUAGES:
+        if language != "en":
+            shutil.copy2(
+                ROOT / f"docs-i18n/mkdocs/{language}.yml",
+                multilingual_source / f"docs-i18n/mkdocs/{language}.yml",
+            )
         source = multilingual_source / (
             "docs" if language == "en" else f"docs-i18n/{language}"
         )
@@ -903,13 +905,9 @@ def test_language_workers_find_technical_identifiers(
         "ru": "управление",
         "tr": "küme",
     }
-    script = (ROOT / "tests/fixtures/docs_search_worker.cjs").read_text()
     missing = []
     for language, native_query in native_queries.items():
         site = output / i18n.language_prefix(language)
-        worker_dir = site / "assets/javascripts/workers"
-        pattern = "search.ja.*.min.js" if language == "ja" else "search.*.min.js"
-        worker = next(worker_dir.glob(pattern))
         queries = [
             "GPUSTACK_KV_TRANSFER_IFNAME",
             "gpustack_kv_transfer_ifname",
@@ -922,13 +920,7 @@ def test_language_workers_find_technical_identifiers(
         ]
         if language == "ja":
             queries.append("これ")
-        result = subprocess.run(
-            [node, "-e", script, str(site), str(worker), json.dumps(queries)],
-            check=True,
-            capture_output=True,
-            text=True,
-        )
-        for query, matches in json.loads(result.stdout).items():
+        for query, matches in _search_site(node, site, language, queries).items():
             if not any(
                 location.startswith("user-guide/guide/") for location in matches
             ):
