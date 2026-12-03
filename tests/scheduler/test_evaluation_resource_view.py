@@ -214,6 +214,7 @@ async def test_cached_evaluation_uses_the_same_reservations_as_its_cache_key(
         ),
     )
     monkeypatch.setattr(evaluator, "evaluate_model", evaluate)
+    monkeypatch.setattr(evaluator, "set_default_spec", AsyncMock(return_value=False))
 
     workers = [SimpleNamespace(id=1, model_dump=lambda **kwargs: {"id": 1})]
     for _ in range(3):

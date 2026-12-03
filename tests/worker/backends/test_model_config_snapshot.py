@@ -285,3 +285,28 @@ def test_managed_router_snapshot_uses_materialized_configuration(monkeypatch):
     assert server._model_config_snapshot.env == rendered.env
     rendered.backend_parameters.append("--later")
     assert server._model_config_snapshot.backend_parameters == []
+
+
+def test_child_rebinds_family_before_capturing_launch_inputs(monkeypatch, config):
+
+    instance, client, events = _startup(monkeypatch, config)
+    model = client.models.get.return_value
+    model.backend = "vendor-vllm"
+    model.backend_version = "nightly"
+    server = VLLMServer(
+        client,
+        instance,
+        config,
+        1,
+        InferenceBackend(backend_name=model.backend, backend_family=BackendEnum.VLLM),
+    )
+
+    assert server._backend_family == BackendEnum.VLLM
+    assert events == ["starting", "write"]
+    snapshot = client.model_instances.update.call_args.kwargs[
+        "model_update"
+    ].model_config_snapshot
+    assert server._model.backend == "vendor-vllm"
+    assert server._model.backend_version == "nightly"
+    assert snapshot.backend_parameters == ["--A"]
+    assert "backend_family" not in snapshot.model_dump()

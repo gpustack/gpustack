@@ -333,12 +333,14 @@ class Worker:
         try:
             await asyncio.to_thread(self._start_trace_proxy_if_needed)
             self.log_worker_config()
+            inference_backend_manager = InferenceBackendManager(self._clientset)
             if self._exporter_enabled:
                 # Start the runtime metrics cacher.
                 _runtime_metrics_aggregator = RuntimeMetricsAggregator(
                     cache=self._runtime_metrics_cache,
                     worker_id_getter=self.worker_id,
                     clientset=self._clientset,
+                    inference_backend_manager=inference_backend_manager,
                 )
                 run_periodically_in_thread(_runtime_metrics_aggregator.aggregate, 3, 30)
                 run_periodically_in_thread(self._exporter.refresh_worker_identity, 15)
@@ -363,7 +365,6 @@ class Worker:
             # Start the worker server to expose APIs.
             self._create_async_task(self._serve_apis())
 
-            inference_backend_manager = InferenceBackendManager(self._clientset)
             # Start InferenceBackend listener to cache backend data
             self._create_async_task(inference_backend_manager.start_listener())
             # Trigger cache refresh

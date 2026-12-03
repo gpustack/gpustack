@@ -20,12 +20,14 @@ from gpustack.scheduler import scheduler
 from gpustack.schemas.models import (
     CategoryEnum,
     ComputedResourceClaim,
+    DistributedServers,
     ExtendedKVCacheConfig,
     KVCacheModeEnum,
     LoraListEntry,
     ModelInstanceStateEnum,
     ModelInstanceSubordinateWorker,
     BackendEnum,
+    RoleSpec,
     SourceEnum,
 )
 from tests.fixtures.workers.fixtures import (
@@ -1395,6 +1397,146 @@ async def test_tp_divisibility_skips_vision_heads_in_language_only_mode_for_vllm
 
     assert resource_fit_selector._is_tp_size_divisible(6)
     assert resource_fit_selector._check_tp_size_divisibility(6) is None
+
+
+@pytest.mark.parametrize("manual_dp", [False, True])
+def test_independent_vllm_manual_dp_preserves_selected_gpu_count(config, manual_dp):
+    model = make_model(
+        gpu_ids=["worker:cuda:0", "worker:cuda:1"],
+        backend="vendor-vllm",
+        backend_parameters=["--tensor-parallel-size=2", "--data-parallel-size=4"],
+        env={"GPUSTACK_MANUAL_DP": "1"} if manual_dp else {},
+    )
+
+    def build_selector():
+        return VLLMResourceFitSelector(
+            config,
+            model,
+            [],
+            resource_view=ResourceView([]),
+            backend_family=BackendEnum.VLLM,
+        )
+
+    if manual_dp:
+        assert build_selector()._gpu_count == 2
+    else:
+        with pytest.raises(ValueError, match="does not match the world size"):
+            build_selector()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('manual', [False, True])
+@pytest.mark.parametrize('distributed', [False, True])
+@pytest.mark.parametrize('mode', ['internal', 'external'])
+async def test_vllm_family_selects_cross_worker_topology(
+    config, monkeypatch, manual, distributed, mode
+):
+    if mode == 'external':
+        workers = [linux_nvidia_2_4080_16gx2(), linux_nvidia_2_4080_16gx2()]
+        workers[1].id += 1
+        workers[1].name += '-1'
+        indexes = [0, 1]
+        # External-LB may place a fragment of each local rank on both Workers.
+        parameters = ['--data-parallel-external-lb', '--tp=2', '--dp=2', '--dpl=2']
+    else:
+        workers = [linux_nvidia_1_4090_24gx1(), linux_nvidia_3_4090_24gx1()]
+        indexes = [0]
+        parameters = ['--tp=2']
+    model = make_model(
+        gpus_per_replica=2 * len(indexes),
+        gpu_ids=(
+            [f'{worker.name}:cuda:{index}' for worker in workers for index in indexes]
+            if manual
+            else None
+        ),
+        backend='vendor-vllm',
+        backend_version='nightly',
+        backend_parameters=parameters,
+        distributed_inference_across_workers=distributed,
+    )
+    selector = VLLMResourceFitSelector(
+        config,
+        model,
+        [],
+        resource_view=ResourceView([]),
+        backend_family=BackendEnum.VLLM,
+    )
+    monkeypatch.setattr(selector, '_init_model_parameters', AsyncMock())
+    selector._set_gpu_memory_utilization()
+    monkeypatch.setattr(
+        'gpustack.policies.candidate_selectors.vllm_resource_fit_selector.estimate_model_vram',
+        AsyncMock(return_value=1),
+    )
+    candidates = await selector.select_candidates(workers)
+    if distributed or manual:
+        [candidate] = candidates
+        [follower] = candidate.subordinate_workers
+        assert candidate.gpu_indexes == follower.gpu_indexes == indexes
+        assert {candidate.worker.id, follower.worker_id} == {w.id for w in workers}
+    else:
+        assert candidates == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'existing_backend,role_backend,family,managed,allowed',
+    [
+        (BackendEnum.VLLM, None, None, False, False),
+        ('vendor-vllm', None, BackendEnum.VLLM, False, False),
+        ('other-vllm', None, BackendEnum.VLLM, False, False),
+        ('vendor-vllm', None, BackendEnum.VLLM, True, True),
+        ('vendor-vllm', None, None, False, True),
+        ('vendor-vllm', None, BackendEnum.SGLANG, False, True),
+        (BackendEnum.SGLANG, 'other-vllm', BackendEnum.VLLM, False, False),
+        (BackendEnum.VLLM, 'other-sglang', BackendEnum.SGLANG, False, True),
+    ],
+)
+async def test_manual_vllm_placement_checks_the_existing_distributed_engine(
+    config, monkeypatch, existing_backend, role_backend, family, managed, allowed
+):
+    workers = [linux_nvidia_1_4090_24gx1(), linux_nvidia_3_4090_24gx1()]
+    model = make_model(
+        2,
+        [f'{worker.name}:cuda:0' for worker in workers],
+        backend='vendor-vllm',
+        backend_parameters=['--tp=2'],
+    )
+    existing = make_model(
+        backend=existing_backend,
+        roles=[RoleSpec(name='decode', backend=role_backend)] if role_backend else None,
+    )
+    families_by_owner = {
+        existing.owner_principal_id: (
+            {role_backend or existing_backend: family} if family is not None else {}
+        )
+    }
+    instance = new_model_instance(2, 'existing', existing.id, worker_id=workers[0].id)
+    instance.model = existing
+    instance.role = 'decode' if role_backend else None
+    instance.distributed_servers = DistributedServers(
+        subordinate_workers=[ModelInstanceSubordinateWorker(worker_id=workers[1].id)],
+        workloads=[] if managed else None,
+    )
+    selector = VLLMResourceFitSelector(
+        config,
+        model,
+        [instance],
+        resource_view=ResourceView([instance]),
+        backend_family=BackendEnum.VLLM,
+        families_by_owner=families_by_owner,
+    )
+    monkeypatch.setattr(selector, '_init_model_parameters', AsyncMock())
+    selector._set_gpu_memory_utilization()
+    monkeypatch.setattr(
+        'gpustack.policies.candidate_selectors.vllm_resource_fit_selector.estimate_model_vram',
+        AsyncMock(return_value=1),
+    )
+
+    candidates = await selector.select_candidates(workers)
+
+    assert bool(candidates) is allowed
+    if allowed:
+        assert len(candidates[0].subordinate_workers) == 1
 
 
 @pytest.mark.asyncio

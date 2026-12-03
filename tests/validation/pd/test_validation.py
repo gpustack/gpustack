@@ -20,6 +20,54 @@ from gpustack.schemas.clusters import Cluster, GatherStrategyEnum
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("sparse_update", [False, True])
+async def test_pairing_metadata_uses_prefill_backend_and_overrides(
+    monkeypatch, sparse_update
+):
+    from gpustack.scheduler import calculator
+    from gpustack.validation.pd import runtime
+
+    model = ModelCreate(
+        name="pairing",
+        source=SourceEnum.LOCAL_PATH,
+        local_path="/models/pd",
+        backend="Custom",
+        worker_selector={"zone": "deployment"},
+        roles=[
+            RoleSpec(
+                name="prefill",
+                backend="vendor-vllm",
+                worker_selector={"zone": "prefill"},
+            ),
+            RoleSpec(name="decode", backend=BackendEnum.VLLM),
+        ],
+        disaggregation=DisaggregationSpec(mode=PDModeEnum.VLLM_NIXL),
+    )
+    spec, stored = model, None
+    if sparse_update:
+        stored = Model.model_validate(model.model_dump())
+        spec = ModelUpdate(
+            name=model.name, source=model.source, local_path=model.local_path
+        )
+    monkeypatch.setattr(
+        runtime, "environment_pairing_needs_config", lambda *a, **kw: True
+    )
+    fetch = AsyncMock(return_value={"architectures": ["LlamaForCausalLM"]})
+    monkeypatch.setattr(calculator, "get_pretrained_config_with_workers", fetch)
+
+    result = await runtime.resolve_pairing_model_config(
+        spec, stored=stored, backend_families={"vendor-vllm": BackendEnum.VLLM}
+    )
+
+    assert result == fetch.return_value
+    fetch.assert_awaited_once()
+    (projected,) = fetch.await_args.args
+    assert projected.backend == "vendor-vllm"
+    assert projected.worker_selector == {"zone": "prefill"}
+    assert fetch.await_args.kwargs["backend_family"] == BackendEnum.VLLM
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "roles,mode,policy,message",
     [
@@ -255,13 +303,14 @@ async def test_runtime_backend_reset_uses_default_instead_of_stored_backend(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("engine_backend", ["vLLM", "Custom"])
+@pytest.mark.parametrize("engine_backend", ["vLLM", "Custom", "vendor-vllm"])
+@pytest.mark.parametrize("vendor", ["nvidia", "amd"])
 async def test_runtime_mode_uses_effective_engine_roles_not_unused_parent(
-    monkeypatch, engine_backend
+    monkeypatch, engine_backend, vendor
 ):
     from gpustack.validation.pd import runtime
 
-    monkeypatch.setattr(runtime, "cluster_vendors", AsyncMock(return_value={"nvidia"}))
+    monkeypatch.setattr(runtime, "cluster_vendors", AsyncMock(return_value={vendor}))
     model = ModelCreate(
         name="pd",
         source=SourceEnum.HUGGING_FACE,
@@ -278,7 +327,17 @@ async def test_runtime_mode_uses_effective_engine_roles_not_unused_parent(
         ],
         disaggregation=DisaggregationSpec(mode=PDModeEnum.VLLM_NIXL),
     )
-    await runtime.validate_pd_mode_runtime(None, model, cluster_id=1)
+    backend_families = {"vendor-vllm": BackendEnum.VLLM}
+    if vendor == "nvidia":
+        await runtime.validate_pd_mode_runtime(
+            None, model, cluster_id=1, backend_families=backend_families
+        )
+    else:
+        with pytest.raises(BadRequestException) as error:
+            await runtime.validate_pd_mode_runtime(
+                None, model, cluster_id=1, backend_families=backend_families
+            )
+        assert "Requires nvidia" in error.value.message
 
 
 @pytest.mark.asyncio

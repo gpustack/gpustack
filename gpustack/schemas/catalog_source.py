@@ -10,6 +10,7 @@ from sqlmodel import SQLModel, Field as SQLField
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from gpustack.mixins import BaseModelMixin
+from gpustack.server.cache import delete_cache_by_key, evaluation_defaults_revision
 from .models import Model
 from .model_sets import Catalog, DraftModel, ModelSet, ModelSpec
 from .source import (
@@ -378,3 +379,4 @@ async def reconcile_catalog(
         await existing[key].delete(session, auto_commit=False)
 
     await session.commit()
+    await delete_cache_by_key(evaluation_defaults_revision)

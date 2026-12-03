@@ -11,6 +11,7 @@ from gpustack.routes import models as model_routes
 from gpustack.validation.pd import validate_pd_config, placement, runtime
 from gpustack.scheduler import calculator
 from gpustack.schemas.models import (
+    BackendEnum,
     DisaggregationSpec,
     Model,
     ModelCreate,
@@ -539,3 +540,18 @@ def test_connector_json_may_contain_templated_numeric_values():
     ]
     validate_role_pairing(model, pretrained_config=_PLAIN_CONFIG)
     assert _pairing_unverified(model)
+
+
+@pytest.mark.parametrize("version", ["0.20.0", "0.29.0", "nightly", "26.0.0"])
+def test_pairing_version_reads_effective_sparse_update_identity(version):
+    from gpustack.validation.pd.environment import _version
+
+    stored = model_input(backend="vendor-vllm", backend_version=version)
+    patch = ModelUpdate(
+        name="renamed", source=SourceEnum.HUGGING_FACE, huggingface_repo_id="org/model"
+    )
+    role = RoleSpec(name="prefill")
+    assert _version(role, patch, stored) is None
+    role.backend = BackendEnum.VLLM
+    role.backend_version = "0.29.0"
+    assert str(_version(role, patch, stored)) == "0.29.0"

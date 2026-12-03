@@ -17,7 +17,6 @@ from gpustack import envs
 from gpustack.server.services import ModelInstanceService
 from gpustack.server.controllers import model_members_stale
 from gpustack.server.worker_request import request_to_worker, stream_to_worker
-from gpustack.utils.command import resolve_executor_backend
 from gpustack.worker.logs import LogOptionsDep
 from gpustack.api.exceptions import (
     HTTPException as APIHTTPException,
@@ -30,6 +29,7 @@ from gpustack.api.exceptions import (
 )
 from gpustack.schemas.workers import Worker
 from gpustack.schemas.clusters import Cluster
+from gpustack.schemas.inference_backend import is_built_in_backend
 from gpustack.api.tenant import (
     TenantContext,
     assert_resource_visible,
@@ -58,6 +58,7 @@ from gpustack.schemas.models import (
     ServeLogOptionsResponse,
     get_backend,
     role_effective_model,
+    require_backend_family,
 )
 from gpustack.schemas.model_files import ModelFileStateEnum
 from gpustack.schemas.principals import PrincipalType
@@ -68,8 +69,12 @@ from gpustack.utils.grafana import (
     resolve_server_base_url,
 )
 from gpustack.utils.export_limits import attachment_headers, sanitize_filename
+from gpustack.utils.inference_backend import (
+    resolve_backend_family_name,
+)
 from gpustack.utils.tabular_export import stream_zip
 from gpustack.utils.vllm_topology import (
+    model_executor_backend,
     vllm_lb_mode,
     managed_lb_parallelism,
     external_lb_fragments,
@@ -84,7 +89,9 @@ from gpustack.utils.model_instance_workers import (
     model_instance_legacy_stop,
     model_instance_metrics_source_inventory,
     requires_group_recovery,
+    requires_group_recovery_for_model,
     calculate_group_recovery_policy,
+    has_group_recovery_layout,
 )
 
 router = APIRouter()
@@ -98,53 +105,40 @@ async def _strip_private_snapshot_changes(event: Event) -> None:
     }
 
 
-def _is_vllm_ray_subordinate(model_instance: ModelInstance) -> bool:
-    """Whether a vLLM subordinate node is part of the Ray sidecar path.
-
-    Native multi-node (mp) subordinates — regardless of dp_only/mp_only/nested
-    shape — fall through to ``sub-vllm`` because the log viewer doesn't need
-    that level of granularity.
-    """
-    if model_instance.backend != BackendEnum.VLLM:
+async def _is_vllm_ray_subordinate(session, model_instance: ModelInstance) -> bool:
+    """Resolve the legacy subordinate's executor in the stored model's scope."""
+    role = getattr(model_instance, 'role', None)
+    backend = model_instance.backend
+    if (
+        not backend
+        or role == 'router'
+        or get_model_instance_workloads(model_instance) is not None
+    ):
         return False
     model = model_instance.model
-    backend_parameters = model.backend_parameters if model else None
-    backend_version = model.backend_version if model else None
-    image_name = model.image_name if model else None
-    return (
-        resolve_executor_backend(backend_parameters, backend_version, image_name)
-        == "ray"
+    if model is None:
+        return backend == BackendEnum.VLLM
+    effective = role_effective_model(model, role)
+    if get_backend(effective) != backend:
+        return False
+    family = await resolve_backend_family_name(
+        session, backend, model.owner_principal_id, cached=False
     )
+    return family == BackendEnum.VLLM and model_executor_backend(effective) == 'ray'
 
 
-def _default_display_name(model_instance: ModelInstance, is_main_worker: bool) -> str:
+def _default_display_name(
+    model_instance: ModelInstance, is_main_worker: bool, *, ray_subordinate: bool
+) -> str:
     """Resolve the UI display name for the internal 'default' container."""
     backend = model_instance.backend
     backend_name = backend.value if hasattr(backend, "value") else backend
     if is_main_worker:
         return backend_name or "default"
-    if _is_vllm_ray_subordinate(model_instance):
+    if ray_subordinate:
         return "ray-worker"
     # Generic subordinate: "sub-<backend>" or just "subordinate".
     return f"sub-{backend_name}" if backend_name else "subordinate"
-
-
-def _map_container_display_name(
-    internal_name: str, model_instance: ModelInstance, is_main_worker: bool
-) -> str:
-    """Forward-map an internal container name to its UI display name."""
-    if internal_name != "default":
-        return internal_name
-    return _default_display_name(model_instance, is_main_worker)
-
-
-def _unmap_container_display_name(
-    display_name: str, model_instance: ModelInstance, is_main_worker: bool
-) -> str:
-    """Reverse-map a UI display name back to the internal container name."""
-    if display_name == _default_display_name(model_instance, is_main_worker):
-        return "default"
-    return display_name
 
 
 @router.get("", response_model=ModelInstancesPublic)
@@ -214,7 +208,7 @@ async def get_model_instance(
         not_found_message="Model instance not found",
     )
     if (
-        calculate_group_recovery_policy(model_instance, None) is not None
+        has_group_recovery_layout(model_instance)
         and model_instance.distributed_servers.group_recovery is None
     ):
         model_instance = await ModelInstance.one_by_id(
@@ -430,15 +424,6 @@ async def get_serving_logs(  # noqa: C901
                 raise BadRequestException(
                     message="A source requires worker_id and cannot be combined with container or previous"
                 )
-        # Reverse-map: convert UI display name back to internal container name.
-        if container_name:
-            is_main = (
-                worker_id or model_instance.worker_id
-            ) == model_instance.worker_id
-            container_name = _unmap_container_display_name(
-                container_name, model_instance, is_main
-            )
-
         valid_worker_ids = set(member_worker_ids(model_instance))
         # Determine target worker ID
         target_worker_id = worker_id or model_instance.worker_id
@@ -448,6 +433,15 @@ async def get_serving_logs(  # noqa: C901
             )
 
         worker = await fetch_worker(session, target_worker_id)
+        if container_name and container_name != 'default':
+            is_main = target_worker_id == model_instance.worker_id
+            ray_subordinate = not is_main and await _is_vllm_ray_subordinate(
+                session, model_instance
+            )
+            if container_name == _default_display_name(
+                model_instance, is_main, ray_subordinate=ray_subordinate
+            ):
+                container_name = 'default'
 
         params = _build_serve_log_params(
             model_instance,
@@ -531,6 +525,10 @@ async def download_serving_logs(
             worker = await fetch_worker(session, worker_id)
         else:
             targets = await resolve_instance_log_worker_targets(session, model_instance)
+            ray_subordinate = any(
+                wid != model_instance.worker_id and worker is not None
+                for wid, _, worker in targets
+            ) and await _is_vllm_ray_subordinate(session, model_instance)
 
     if source is not None:
         _, descriptor = await _resolve_visible_log_source(
@@ -551,7 +549,9 @@ async def download_serving_logs(
         )
 
     # Discover every (worker, container) log stream once (one options call/worker).
-    streams = await _plan_log_streams(request, model_instance, targets)
+    streams = await _plan_log_streams(
+        request, model_instance, targets, ray_subordinate=ray_subordinate
+    )
 
     # A dead end has to fail before streaming fixes the status. Only structural
     # ones qualify: a failed discovery still falls back to the main workload.
@@ -921,6 +921,8 @@ async def _plan_log_streams(
     request: Request,
     model_instance: ModelInstance,
     targets: List[Tuple[int, str, Optional[Worker]]],
+    *,
+    ray_subordinate: bool = False,
 ) -> List[dict]:
     """Discover every (worker, container) log stream, one options call per worker.
 
@@ -1013,14 +1015,19 @@ async def _plan_log_streams(
                         error=str(exc),
                     )
                 ]
+        default_display = _default_display_name(
+            model_instance, is_main, ray_subordinate=ray_subordinate
+        )
         return [
             {
                 "worker_label": label,
                 "worker": worker,
                 "container_internal": container_internal,
                 "kind": "workload",
-                "container_display": _map_container_display_name(
-                    container_internal, model_instance, is_main
+                "container_display": (
+                    default_display
+                    if container_internal == 'default'
+                    else container_internal
                 ),
                 "error": error,
             }
@@ -1162,6 +1169,10 @@ async def get_model_instance_log_options(
     async with async_session() as session:
         model_instance = await fetch_model_instance(session, ctx, id)
         targets = await resolve_instance_log_worker_targets(session, model_instance)
+        ray_subordinate = any(
+            wid != model_instance.worker_id and worker is not None
+            for wid, _, worker in targets
+        ) and await _is_vllm_ray_subordinate(session, model_instance)
 
     async def fetch_one(
         target: Tuple[int, str, Optional[Worker]],
@@ -1211,6 +1222,9 @@ async def get_model_instance_log_options(
 
     for wo in worker_options:
         is_main = wo.worker_id == model_instance.worker_id
+        default_display = _default_display_name(
+            model_instance, is_main, ray_subordinate=ray_subordinate
+        )
         for entry in wo.restarts:
             entry.sources = [
                 source
@@ -1218,8 +1232,7 @@ async def get_model_instance_log_options(
                 if _log_source_visible(model_instance, wo.worker_id, source)
             ]
             entry.containers = [
-                _map_container_display_name(c, model_instance, is_main)
-                for c in entry.containers
+                default_display if c == 'default' else c for c in entry.containers
             ]
 
     if worker_options and all(o.error for o in worker_options):
@@ -1265,6 +1278,7 @@ async def create_model_instance(
             and (
                 model_instance_in.distributed_servers.stop_requested
                 or model_instance_in.distributed_servers.group_recovery is not None
+                or model_instance_in.distributed_servers.recovery_backend is not None
             )
         )
     ):
@@ -1592,7 +1606,9 @@ def _managed_preparation_fields(instance, worker_id, preparation) -> dict:
     return source
 
 
-def _validate_sglang_component_layout(instance, model, workloads) -> None:
+def _validate_sglang_component_layout(
+    instance, model, workloads, *, backend_family: Optional[str] = None
+) -> None:
     """Match component APIs and logical DP to the selected ordinary Engine."""
     from gpustack.utils.model_instance_workers import (
         sglang_smg_mode,
@@ -1600,7 +1616,9 @@ def _validate_sglang_component_layout(instance, model, workloads) -> None:
     )
 
     try:
-        if instance.role is not None or not sglang_smg_mode(model):
+        if instance.role is not None or not sglang_smg_mode(
+            model, backend_family=backend_family
+        ):
             raise ValueError("Components require ordinary multi-rank SGLang DP/DPA")
         expected_dp, _, _ = sglang_parallelism(model.backend_parameters)
     except ValueError as exc:
@@ -1621,11 +1639,16 @@ def _validate_sglang_component_layout(instance, model, workloads) -> None:
             raise BadRequestException(message="Component port was not reserved")
 
 
-def _validate_hybrid_component_layout(instance, model, workloads) -> None:
+def _validate_hybrid_component_layout(
+    instance, model, workloads, *, backend_family: Optional[str] = None
+) -> None:
     """Match each shared API to its allocated rank owner and local DP count."""
+    family = require_backend_family(
+        get_backend(model), backend_family, role=instance.role
+    )
     try:
         if (
-            get_backend(model) != BackendEnum.VLLM
+            family != BackendEnum.VLLM
             or vllm_lb_mode(model.backend_parameters) != "hybrid"
         ):
             raise ValueError("Hybrid components require vLLM Hybrid-LB")
@@ -1668,26 +1691,52 @@ async def _validate_workload_layout(session, instance, workloads) -> None:
             message="The deployment configuration changed before registration"
         )
     model = role_effective_model(model, instance.role)
+    backend = get_backend(model)
+    family = (
+        backend
+        if instance.role == 'router'
+        else await resolve_backend_family_name(
+            session, backend, model.owner_principal_id, cached=False
+        )
+    )
     if (
-        get_backend(model) == BackendEnum.VLLM
+        family == BackendEnum.VLLM
         and vllm_lb_mode(model.backend_parameters) == "hybrid"
     ):
-        _validate_hybrid_component_layout(instance, model, workloads)
+        _validate_hybrid_component_layout(
+            instance, model, workloads, backend_family=family
+        )
         return
     if any(w.component is not None for w in workloads):
         if workloads[0].component.kind == "vllm_hybrid":
-            _validate_hybrid_component_layout(instance, model, workloads)
+            _validate_hybrid_component_layout(
+                instance, model, workloads, backend_family=family
+            )
         else:
-            _validate_sglang_component_layout(instance, model, workloads)
+            _validate_sglang_component_layout(
+                instance, model, workloads, backend_family=family
+            )
         return
-    _validate_external_rank_layout(instance, model, workloads)
+    _validate_external_rank_layout(instance, model, workloads, backend_family=family)
 
 
-def _validate_external_rank_layout(instance, model, workloads) -> None:
+def _validate_external_rank_layout(
+    instance, model, workloads, *, backend_family: Optional[str] = None
+) -> None:
     """Match rank devices and APIs to the allocated External-LB layout."""
-    if get_backend(model) != BackendEnum.VLLM or vllm_lb_mode(
-        model.backend_parameters
-    ) not in ("external", "multi_port_external"):
+    family = require_backend_family(
+        get_backend(model), backend_family, role=instance.role
+    )
+    if family != BackendEnum.VLLM or vllm_lb_mode(model.backend_parameters) not in (
+        "external",
+        "multi_port_external",
+    ):
+        if instance.role != 'router' and "_vllm_external_api" in (
+            instance.named_ports or {}
+        ):
+            raise ConflictException(
+                message="The vLLM configuration changed before rank registration"
+            )
         return
     members = [instance] + list(instance.distributed_servers.subordinate_workers or [])
     counts = [len(w.gpu_indexes or []) for w in members]
@@ -1780,6 +1829,15 @@ def _preserve_managed_fields(
         if policy is not None and policy != stored_policy:
             raise ConflictException(message='Recovery policy is server-owned')
         update.distributed_servers.group_recovery = stored_policy
+        stored_backend = (
+            instance.distributed_servers.recovery_backend
+            if instance.distributed_servers
+            else None
+        )
+        reported_backend = update.distributed_servers.recovery_backend
+        if reported_backend is not None and reported_backend != stored_backend:
+            raise ConflictException(message='Recovery backend is server-owned')
+        update.distributed_servers.recovery_backend = stored_backend
     if (
         update.distributed_servers is not None
         and update.distributed_servers.stop_requested
@@ -1868,7 +1926,7 @@ def _preserve_download_state(
         worker.download_progress = stored_progress.get(worker.worker_id)
 
 
-def _preserve_model_config_snapshot(instance, update, source, ctx):
+async def _preserve_model_config_snapshot(session, instance, update, source, ctx):
     """Keep absent startup inputs and fence managed snapshots to the main Worker."""
     snapshot = getattr(update, "model_config_snapshot", None)
     if snapshot is None:
@@ -1888,15 +1946,30 @@ def _preserve_model_config_snapshot(instance, update, source, ctx):
                 else "Only system principals can update model configuration snapshots"
             )
         )
-    if (
-        instance.distributed_servers is not None
-        and instance.distributed_servers.group_recovery is not None
-        and calculate_group_recovery_policy(instance, snapshot)
-        != instance.distributed_servers.group_recovery
-    ):
-        raise ConflictException(
-            message='Launch configuration differs from recovery policy'
-        )
+    servers = instance.distributed_servers
+    if has_group_recovery_layout(instance) and servers.group_recovery is not None:
+        family = servers.recovery_backend
+        if (
+            family is None
+            and instance.role != 'router'
+            and instance.backend
+            and not is_built_in_backend(instance.backend)
+        ):
+            model = await Model.one_by_id(session, instance.model_id, refresh=True)
+            if model is None:
+                raise ConflictException(
+                    message='Model is unavailable for launch policy'
+                )
+            family = await resolve_backend_family_name(
+                session, instance.backend, model.owner_principal_id, cached=False
+            )
+        if (
+            calculate_group_recovery_policy(instance, snapshot, backend_family=family)
+            != servers.group_recovery
+        ):
+            raise ConflictException(
+                message='Launch configuration differs from recovery policy'
+            )
     if isinstance(source, dict):
         source["model_config_snapshot"] = snapshot
 
@@ -2046,14 +2119,7 @@ async def _update_model_instance(session, ctx, id, model_instance_in):
             )
     else:
         _preserve_download_state(model_instance, model_instance_in)
-        legacy = False
-        if requires_group_recovery(model_instance):
-            model = await Model.one_by_id(
-                session, model_instance.model_id, refresh=True
-            )
-            legacy = model is not None and requires_group_recovery(
-                model_instance, model
-            )
+        legacy = await _report_uses_group_recovery(session, model_instance)
         _preserve_managed_fields(model_instance, model_instance_in, legacy=legacy)
         if (
             readiness_snapshot
@@ -2065,7 +2131,9 @@ async def _update_model_instance(session, ctx, id, model_instance_in):
                 model_instance, model_instance_in, current_worker
             )
         source = model_instance_in
-    _preserve_model_config_snapshot(model_instance, model_instance_in, source, ctx)
+    await _preserve_model_config_snapshot(
+        session, model_instance, model_instance_in, source, ctx
+    )
     try:
         await _persist_instance_update(session, model_instance, source)
     except APIHTTPException:
@@ -2075,6 +2143,19 @@ async def _update_model_instance(session, ctx, id, model_instance_in):
             message=f"Failed to update model instance: {e}"
         )
     return model_instance
+
+
+async def _report_uses_group_recovery(session, instance) -> bool:
+    if (
+        has_group_recovery_layout(instance)
+        and instance.distributed_servers.group_recovery is None
+        and model_instance_legacy_stop(instance) is None
+    ):
+        model = await Model.one_by_id(session, instance.model_id, refresh=True)
+        return model is not None and await requires_group_recovery_for_model(
+            session, instance, model, cached=False
+        )
+    return requires_group_recovery(instance)
 
 
 async def _legacy_runtime_fields(session, instance, ctx, report, current_worker):
@@ -2088,8 +2169,7 @@ async def _legacy_runtime_fields(session, instance, ctx, report, current_worker)
         raise ForbiddenException(
             message='Runtime reports require an assigned bound Worker'
         )
-    model = await Model.one_by_id(session, instance.model_id, refresh=True)
-    if model is None or not requires_group_recovery(instance, model):
+    if not await _report_uses_group_recovery(session, instance):
         raise ConflictException(message='Instance does not use legacy group recovery')
     if (
         report.restart_count != (instance.restart_count or 0)

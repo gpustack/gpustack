@@ -20,9 +20,11 @@ from gpustack.schemas.models import (
     BackendEnum,
     Model,
     SourceEnum,
+    get_backend,
     get_mmproj_filename,
     CategoryEnum,
     is_audio_model,
+    require_backend_family,
 )
 from gpustack.schemas.workers import Worker
 from gpustack.utils.compat_importlib import pkg_resources
@@ -722,6 +724,8 @@ async def get_pretrained_config_with_workers(
     model: Model,
     workers: Optional[List[Worker]] = None,
     trust_remote_code: bool = False,
+    *,
+    backend_family: Optional[str] = None,
 ) -> Optional[Any]:
     """
     Unified async entry point for getting pretrained config.
@@ -754,6 +758,7 @@ async def get_pretrained_config_with_workers(
             pretrained_config = await get_pretrained_config_from_workers(
                 model,
                 workers,
+                backend_family=backend_family,
             )
         else:
             logger.info(f"Trying to get pretrained config from {model.source}")
@@ -762,7 +767,7 @@ async def get_pretrained_config_with_workers(
                 timeout=timeout_in_seconds,
             )
     except Exception as e:
-        if should_fallback_load_config_json(e, model):
+        if should_fallback_load_config_json(e, model, backend_family=backend_family):
             config_dict = await asyncio.wait_for(
                 asyncio.to_thread(
                     read_repo_file_content,
@@ -798,7 +803,9 @@ async def get_pretrained_config_with_workers(
     return pretrained_config
 
 
-def should_fallback_load_config_json(e: Exception, model: Model) -> bool:
+def should_fallback_load_config_json(
+    e: Exception, model: Model, *, backend_family: Optional[str] = None
+) -> bool:
     """
     Determine whether to fallback to loading config.json based on the exception and model.
 
@@ -815,7 +822,9 @@ def should_fallback_load_config_json(e: Exception, model: Model) -> bool:
     ):
         return False
 
-    if model.backend == BackendEnum.VLLM and is_audio_model(model):
+    if (
+        require_backend_family(get_backend(model), backend_family)
+    ) == BackendEnum.VLLM and is_audio_model(model):
         # TODO(michelia): Qwen3-ASR is currently supported by vLLM but not yet by Hugging Face Transformers.
         # Track upstream progress: https://github.com/huggingface/transformers/issues/43837
         return True
@@ -840,7 +849,10 @@ def should_fallback_load_config_json(e: Exception, model: Model) -> bool:
 
 
 async def get_diffusers_model_index_with_workers(
-    model: Model, workers: Optional[List[Worker]] = None
+    model: Model,
+    workers: Optional[List[Worker]] = None,
+    *,
+    backend_family: Optional[str] = None,
 ) -> Optional[Dict[str, Any]]:
     """Return confirmed metadata or absence; raise when inspection is unavailable."""
     if model.source not in (
@@ -867,7 +879,11 @@ async def get_diffusers_model_index_with_workers(
             ]
             data = await asyncio.wait_for(
                 read_local_path_file_from_workers(
-                    model, "model_index.json", workers, missing_ok=True
+                    model,
+                    "model_index.json",
+                    workers,
+                    missing_ok=True,
+                    backend_family=backend_family,
                 ),
                 timeout=_DIFFUSERS_INDEX_TIMEOUT_SECONDS,
             )
@@ -895,6 +911,7 @@ async def read_local_path_file_from_workers(  # noqa: C901
     file_path: str,
     workers: List[Worker],
     *,
+    backend_family: Optional[str] = None,
     missing_ok: bool = False,
 ) -> Optional[Dict[str, Any]]:
     """
@@ -964,7 +981,7 @@ async def read_local_path_file_from_workers(  # noqa: C901
 
     # Apply LabelMatchingFilter
     if model.worker_selector:
-        label_filter = LabelMatchingFilter(model)
+        label_filter = LabelMatchingFilter(model, backend_family=backend_family)
         filtered_workers, label_messages = await label_filter.filter(filtered_workers)
         filter_messages.extend(label_messages)
 
@@ -1032,6 +1049,8 @@ async def read_local_path_file_from_workers(  # noqa: C901
 async def get_pretrained_config_from_workers(
     model: Model,
     workers: List[Worker],
+    *,
+    backend_family: Optional[str] = None,
 ) -> Optional[Any]:
     """
     Get pretrained config from remote workers for LOCAL_PATH models.
@@ -1046,7 +1065,9 @@ async def get_pretrained_config_from_workers(
     Raises:
         ValueError: If config.json cannot be read from any worker.
     """
-    config_dict = await read_local_path_file_from_workers(model, "config.json", workers)
+    config_dict = await read_local_path_file_from_workers(
+        model, "config.json", workers, backend_family=backend_family
+    )
 
     return safe_pretrained_config_from_dict(config_dict)
 
@@ -1055,6 +1076,8 @@ async def _calculate_from_workers(  # noqa: C901
     model: Model,
     workers: List[Worker],
     offload: GPUOffloadEnum,
+    *,
+    backend_family: Optional[str] = None,
     **kwargs,
 ) -> ModelResourceClaim:
     """
@@ -1092,7 +1115,7 @@ async def _calculate_from_workers(  # noqa: C901
             LabelMatchingFilter,
         )
 
-        label_filter = LabelMatchingFilter(model)
+        label_filter = LabelMatchingFilter(model, backend_family=backend_family)
         filtered_workers, label_messages = await label_filter.filter(filtered_workers)
         filter_messages.extend(label_messages)
 
@@ -1135,6 +1158,8 @@ async def calculate_gguf_model_resource_claim(
     model: Model,
     offload: GPUOffloadEnum = GPUOffloadEnum.Full,
     workers: Optional[List[Worker]] = None,
+    *,
+    backend_family: Optional[str] = None,
     **kwargs,
 ) -> ModelResourceClaim:
     """
@@ -1153,7 +1178,9 @@ async def calculate_gguf_model_resource_claim(
                 f"Model path '{model.local_path}' does not exist on the server node. "
                 f"Running gguf-parser on workers for model {model.name}..."
             )
-            return await _calculate_from_workers(model, workers, offload, **kwargs)
+            return await _calculate_from_workers(
+                model, workers, offload, backend_family=backend_family, **kwargs
+            )
 
         # Skip the calculation if the model is not available, policies like spread strategy still apply.
         # TODO Support user provided resource claim for better scheduling.

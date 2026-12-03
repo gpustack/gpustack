@@ -3,7 +3,7 @@ after it has already returned a result to its caller."""
 
 import asyncio
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import aiohttp
 import pytest
@@ -11,6 +11,8 @@ import pytest
 from gpustack.policies.worker_filters.local_path_filter import LocalPathFilter
 from gpustack.schemas.filesystem import FileExistsResponse
 from gpustack.schemas.models import (
+    BackendEnum,
+    CategoryEnum,
     DisaggregationSpec,
     GPUSelector,
     Model,
@@ -31,6 +33,98 @@ def make_local_path_model() -> Model:
         replicas=1,
         source=SourceEnum.LOCAL_PATH,
         local_path="/mnt/models/foo",
+    )
+
+
+@pytest.mark.asyncio
+async def test_remote_gguf_claim_uses_family_for_worker_filter(monkeypatch, tmp_path):
+    from gpustack.policies.worker_filters import label_matching_filter
+
+    model = make_local_path_model()
+    model.backend = "vendor-vllm"
+    model.local_path = str(tmp_path / "remote.gguf")
+    model.worker_selector = {"zone": "gpu"}
+    workers = [SimpleNamespace(labels={"zone": "gpu"}), SimpleNamespace(labels={})]
+    monkeypatch.setattr(
+        LocalPathFilter, "filter", AsyncMock(return_value=(workers[:1], []))
+    )
+    parse = AsyncMock()
+    monkeypatch.setattr(calculator, "_try_parse_on_workers", parse)
+    label_filter = Mock(wraps=label_matching_filter.LabelMatchingFilter)
+    monkeypatch.setattr(label_matching_filter, "LabelMatchingFilter", label_filter)
+
+    claim = await calculator.calculate_gguf_model_resource_claim(
+        model, workers=workers, backend_family=BackendEnum.VLLM
+    )
+
+    assert claim is parse.return_value
+    label_filter.assert_called_once_with(model, backend_family=BackendEnum.VLLM)
+    parse.assert_awaited_once_with(model, workers[:1], calculator.GPUOffloadEnum.Full)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "backend, family, fallback",
+    [
+        ("community-asr", BackendEnum.VLLM, True),
+        ("community-asr", "community-asr", False),
+        (BackendEnum.VLLM, None, True),
+    ],
+)
+async def test_auto_audio_metadata_fallback_uses_bound_family(
+    monkeypatch, config, backend, family, fallback
+):
+    model = Model(
+        name="audio",
+        source=SourceEnum.HUGGING_FACE,
+        huggingface_repo_id="test/audio",
+        backend=backend,
+        categories=[CategoryEnum.SPEECH_TO_TEXT],
+    )
+    failure = ValueError("configuration could not be loaded")
+    monkeypatch.setattr(calculator, "get_pretrained_config", Mock(side_effect=failure))
+    read_json = Mock(return_value={"architectures": ["AudioForConditionalGeneration"]})
+    monkeypatch.setattr(calculator, "read_repo_file_content", read_json)
+
+    if fallback:
+        metadata = await calculator.get_pretrained_config_with_workers(
+            model, backend_family=family
+        )
+        assert metadata.architectures == ["AudioForConditionalGeneration"]
+        read_json.assert_called_once_with(
+            model, "config.json", token=config.huggingface_token
+        )
+    else:
+        with pytest.raises(ValueError, match="configuration could not be loaded"):
+            await calculator.get_pretrained_config_with_workers(
+                model, backend_family=family
+            )
+        read_json.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "error, runtime",
+    [
+        (ValueError("unreadable config"), {"backend_version": "custom"}),
+        (ValueError("unreadable config"), {"image_name": "custom:latest"}),
+        (ImportError("config class unavailable"), {}),
+        (ValueError("Transformers does not recognize this architecture"), {}),
+    ],
+)
+def test_config_json_fallbacks_require_valid_local_directory(tmp_path, error, runtime):
+    model = make_local_path_model()
+    model.backend = "undeclared-engine"
+    for name, value in runtime.items():
+        setattr(model, name, value)
+    directory = tmp_path / "model"
+    model.local_path = str(directory)
+
+    assert not calculator.should_fallback_load_config_json(
+        error, model, backend_family=model.backend
+    )
+    directory.mkdir()
+    assert calculator.should_fallback_load_config_json(
+        error, model, backend_family=model.backend
     )
 
 
@@ -438,6 +532,7 @@ async def test_worker_path_check_failure_is_not_cached_as_model_incompatibility(
     )
     monkeypatch.setattr(evaluator, "cache_instances_in", AsyncMock(return_value=[]))
     monkeypatch.setattr(evaluator, "evaluate_model", evaluate)
+    monkeypatch.setattr(evaluator, "set_default_spec", AsyncMock(return_value=False))
     monkeypatch.setattr(evaluator.os.path, "exists", lambda path: False)
     monkeypatch.setattr(evaluator.scheduler, "evaluate_pretrained_config", AsyncMock())
     with patch(

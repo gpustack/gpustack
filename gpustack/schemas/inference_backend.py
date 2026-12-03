@@ -4,11 +4,20 @@ from enum import Enum
 from typing import Dict, List, Optional, Tuple
 
 from gpustack_runtime.deployer.__utils__ import compare_versions
-from pydantic import BaseModel, Field, RootModel
-from sqlalchemy import JSON, Column, ForeignKey, Integer, Text, UniqueConstraint
+from pydantic import BaseModel, Field, RootModel, ValidationInfo, field_validator
+from sqlalchemy import (
+    JSON,
+    Column,
+    Enum as SAEnum,
+    ForeignKey,
+    Integer,
+    Text,
+    UniqueConstraint,
+)
 from sqlmodel import SQLModel, Field as SQLField
 from sqlmodel.ext.asyncio.session import AsyncSession
 
+from gpustack.server.cache import delete_cache_by_key, evaluation_defaults_revision
 from gpustack.mixins import BaseModelMixin
 from gpustack.schemas.source import SourceTypeEnum
 from gpustack.utils.template import deployment_variables, render
@@ -72,6 +81,7 @@ class InferenceBackendBase(SQLModel):
 
     Attributes:
         backend_name: Name of the backend (e.g., 'SGLang')
+        backend_family: Optional engine compatibility declaration for an independent backend
         version_configs: Dictionary mapping version strings to their configurations
         default_version: Default version to use if not specified
         default_backend_param: Default parameters to pass to the backend
@@ -88,6 +98,19 @@ class InferenceBackendBase(SQLModel):
     # plus optional one row per Org with the same backend_name (Hybrid
     # model). Composite unique is declared on the table class below.
     backend_name: str = SQLField(index=True)
+    backend_family: Optional[BackendEnum] = SQLField(
+        default=None,
+        sa_column=Column(
+            SAEnum(
+                BackendEnum,
+                native_enum=False,
+                values_callable=lambda members: [member.value for member in members],
+                length=255,
+                validate_strings=True,
+            ),
+            nullable=True,
+        ),
+    )
     # Tenant scope. NULL = global (admin-managed). Non-NULL = an Org's
     # extension/override of a built-in or its own custom backend.
     owner_principal_id: Optional[int] = SQLField(
@@ -130,6 +153,19 @@ class InferenceBackendBase(SQLModel):
     common_parameters: Optional[List[str]] = SQLField(
         sa_column=Column(JSON), default=None
     )
+
+    @field_validator("backend_family")
+    @classmethod
+    def validate_backend_family(
+        cls, family: Optional[BackendEnum], info: ValidationInfo
+    ) -> Optional[BackendEnum]:
+        if family is None:
+            return None
+        if family not in (BackendEnum.VLLM, BackendEnum.SGLANG):
+            raise ValueError("backend_family must be vLLM, SGLang or null")
+        if is_built_in_backend(info.data.get("backend_name")):
+            raise ValueError("backend_family cannot be set on a built-in backend")
+        return family
 
     def resolve_target_version(self, version: Optional[str] = None) -> Optional[str]:
         """
@@ -313,6 +349,11 @@ class InferenceBackend(InferenceBackendBase, BaseModelMixin, table=True):
     )
     id: Optional[int] = SQLField(default=None, primary_key=True)
 
+    @classmethod
+    async def _invalidate_cached_all(cls):
+        await super()._invalidate_cached_all()
+        await delete_cache_by_key(evaluation_defaults_revision)
+
 
 class VersionListItem(BaseModel):
     run_command: Optional[str] = Field(None)
@@ -332,6 +373,7 @@ class InferenceBackendListItem(BaseModel):
     default_run_command: Optional[str] = Field(None)
 
     backend_name: str = Field(...)
+    backend_family: Optional[BackendEnum] = Field(None)
     is_built_in: Optional[bool] = Field(None)
     default_version: Optional[str] = Field(None)
     default_backend_param: Optional[List[str]] = Field(None)

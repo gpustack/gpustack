@@ -39,7 +39,7 @@ Aşağıda, çıkarım arka ucunun nasıl ekleneceği ve kullanılacağını gö
 > Bu örnekler performans açısından optimize edilmiş yapılandırmalar değil, işlevsel gösterimlerdir. Daha iyi performans için her bir arka ucun ayarlamaya ilişkin resmi belgelerine bakın.
 
 1. TensorRT-LLM belgelerinde bağlantısı verilen [sürüm sayfasında](https://catalog.ngc.nvidia.com/orgs/nvidia/teams/tensorrt-llm/containers/release) gerekli imajyü bulun.
-2. TensorRT-LLM imajları çıkarım hizmetini `trtllm-serve` kullanarak başlatmalıdır; aksi takdirde etkileşimli bir kabuk oturumu başlatırlar. `run_command`, dağıtım bir çalışan için planlandığında otomatik olarak gerçek değerlerle değiştirilen `{{model_path}}` ve `{{port}}` (ve isteğe bağlı olarak `{{model_name}}`, `{{worker_ip}}`, `{{gpu_count}}`, `{{gpu_ids}}`) gibi yer tutucuları destekler. `{{gpu_count}}` ve `{{gpu_ids}}`, zamanlanan çalışana atanan GPU'ları yansıtır (özel arka uçlar tek bir çalışan üzerinde çalışır).
+2. TensorRT-LLM imajları çıkarım hizmetini `trtllm-serve` kullanarak başlatmalıdır; aksi takdirde etkileşimli bir kabuk oturumu başlatırlar. `run_command`, dağıtım bir çalışan için planlandığında otomatik olarak gerçek değerlerle değiştirilen `{{model_path}}` ve `{{port}}` (ve isteğe bağlı olarak `{{model_name}}`, `{{worker_ip}}`, `{{gpu_count}}`, `{{gpu_ids}}`) gibi yer tutucuları destekler. `{{gpu_count}}` ve `{{gpu_ids}}`, zamanlanan çalışana atanan GPU'ları yansıtır.
 3. Çıkarım Arka Uç sayfasına yapılandırma ekleyin; YAML içe aktarımı desteklenmektedir. Örnek:
 ```yaml
 backend_name: TensorRT-LLM-custom
@@ -60,6 +60,44 @@ version_configs:
 ![image.png](../assets/tutorials/using-custom-backend/custom-backend-running.png)
 Oyun Alanında sohbetlere katılabilirsiniz.
 ![image.png](../assets/tutorials/using-custom-backend/use-custom-backend-in-playground.png)
+
+### Uyumlu Motor Kullanan Özel Arka Uçlar { #custom-backends-with-a-compatible-engine }
+
+Her YAML örneğini ayrı bir özel arka uç olarak içe aktarın. Örnekteki imajı, katılan tüm Worker'ların çekebileceği uyumlu bir imajla değiştirin. `version_configs` anahtarları imaj yapılandırmalarını tanımlar; `default_version` bu anahtarlardan birini seçer ve üst kaynak motor sürümünü belirtmez. Dağıtım sırasında arka ucu yapılandırmada verilen adıyla seçin. Birden fazla Worker kullanmak için **Allow Distributed Inference Across Workers** seçeneğini etkinleştirin ve otomatik zamanlamayı kullanın ya da farklı Worker'lardaki GPU'ları elle seçin. GPUStack seçilen motor için sunum ve topoloji argümanlarını ekler.
+
+[Uyumlu motor gereksinimlerine](../user-guide/inference-backend-management.md#compatible-engine) bakın.
+
+#### Örnek: Bağımsız vLLM Arka Ucu { #example-independent-vllm-backend }
+
+```yaml
+backend_name: vendor-vllm-custom
+backend_family: vLLM
+default_version: 0.19.0-custom
+version_configs:
+  0.19.0-custom:
+    image_name: registry.example.com/team/vendor-vllm:0.19.0
+    custom_framework: cuda
+    entrypoint: vllm serve
+    run_command: '"{{model_path}}"'
+```
+
+Birden fazla Worker kullanan vLLM dağıtımında, imaj birden fazla düğümde çok işlemli çalışmayı destekliyorsa **Backend Parameters** alanında `--distributed-executor-backend=mp` ayarını kullanın. `--distributed-executor-backend=ray` için uyumlu bir Ray kurulumu içeren bir imaj kullanın.
+
+#### Örnek: Bağımsız SGLang Arka Ucu { #example-independent-sglang-backend }
+
+```yaml
+backend_name: vendor-sglang-custom
+backend_family: SGLang
+default_version: 0.5.10-custom
+version_configs:
+  0.5.10-custom:
+    image_name: registry.example.com/team/vendor-sglang:0.5.10
+    custom_framework: cuda
+    entrypoint: sglang serve
+    run_command: '--model-path "{{model_path}}"'
+```
+
+`--nnodes`, `--node-rank` ve `--dist-init-addr` dahil SGLang'ın yerel çok düğümlü başlatma argümanlarını destekleyen bir imaj kullanın. Yönetilen yönlendirme için seçilen imajın güvenilir `sglang-router` bağımlılık meta verileri de gerekir.
 
 ## Gelişmiş Yapılandırma { #advanced-configuration }
 
