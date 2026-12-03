@@ -22,12 +22,15 @@ from gpustack.schemas.models import (
     ModelInstanceWorkloadObservation,
     ModelInstancePreparation,
     ModelInstanceStateEnum,
+    find_role,
+    get_backend,
+    get_engine_version,
+    is_image_or_video_model,
     RoleNameEnum,
     RouterCPURejection,
     member_worker_ids,
     role_effective_model,
     require_backend_family,
-    RoleNameEnum,
 )
 from gpustack.utils.command import (
     find_bool_parameter,

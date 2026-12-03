@@ -90,8 +90,6 @@ from gpustack.utils.model_instance_workers import (
     model_instance_workloads_stopped,
     model_instance_legacy_stop,
     router_cpu_rejection,
-    requires_group_recovery,
-    calculate_group_recovery_policy,
     maintenance_inference_path_unavailable,
     managed_workload_serving_apis,
     model_instance_endpoints,

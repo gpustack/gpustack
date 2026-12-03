@@ -96,6 +96,7 @@ async def test_evaluation_cache_tracks_resolved_family_changes(
     from types import SimpleNamespace
     from unittest.mock import AsyncMock
 
+    from gpustack.api.tenant import TenantContext
     from gpustack.schemas.catalog_source import CatalogModelEntry, reconcile_catalog
     from gpustack.routes.model_evaluations import create_model_evaluation
     from gpustack.scheduler import evaluator
@@ -146,7 +147,12 @@ async def test_evaluation_cache_tracks_resolved_family_changes(
                 app=SimpleNamespace(state=SimpleNamespace(server_config=None))
             ),
             None,
-            SimpleNamespace(current_principal_id=42),
+            TenantContext(
+                user=None,
+                is_platform_admin=False,
+                current_principal_id=42,
+                org_role=None,
+            ),
             ModelEvaluationRequest(model_specs=[model]),
         )
         assert model.owner_principal_id == 42
@@ -187,9 +193,12 @@ async def test_evaluation_binds_existing_distributed_allocation_in_its_own_org(
     existing.backend = "vendor"
     instance = SimpleNamespace(
         id=23,
+        worker_id=None,
         role=None,
         model=existing,
-        distributed_servers=SimpleNamespace(subordinate_workers=[object()]),
+        distributed_servers=SimpleNamespace(
+            subordinate_workers=[SimpleNamespace(worker_id=2)]
+        ),
     )
     definition = InferenceBackend(
         backend_name="vendor", owner_principal_id=7, backend_family=BackendEnum.VLLM

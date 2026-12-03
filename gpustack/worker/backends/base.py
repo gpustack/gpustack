@@ -346,7 +346,7 @@ class InferenceServer(ABC):
         data = event.data
         launch = self._model_instance
         router = getattr(launch, 'role', None) == RoleNameEnum.ROUTER.value
-        group = calculate_group_recovery_policy(launch, None) is not None
+        group = needs_recovery_launch_check(launch)
         if router or group:
             current = ModelInstance.model_validate(data)
             if (

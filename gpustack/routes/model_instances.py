@@ -17,7 +17,6 @@ from gpustack import envs
 from gpustack.server.services import ModelInstanceService
 from gpustack.server.controllers import model_members_stale
 from gpustack.server.worker_request import request_to_worker, stream_to_worker
-from gpustack.utils.command import resolve_executor_backend
 from gpustack.utils.name import is_router_recovery_workload_name
 from gpustack.worker.logs import LogOptionsDep
 from gpustack.api.exceptions import (
@@ -95,6 +94,7 @@ from gpustack.utils.model_instance_workers import (
     requires_group_recovery,
     requires_group_recovery_for_model,
     calculate_group_recovery_policy,
+    has_group_recovery_layout,
     router_cpu_rejection,
     router_cpu_rejection_message,
 )
@@ -2269,7 +2269,9 @@ async def _update_model_instance(session, ctx, id, model_instance_in):
         )
         source = model_instance_in
     if not router_failure:
-        _preserve_model_config_snapshot(model_instance, model_instance_in, source, ctx)
+        await _preserve_model_config_snapshot(
+            session, model_instance, model_instance_in, source, ctx
+        )
     try:
         await _persist_instance_update(service, model_instance, source)
     except APIHTTPException:

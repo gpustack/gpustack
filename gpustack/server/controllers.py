@@ -106,8 +106,12 @@ from gpustack.utils.model_instance_workers import (
     requires_model_instance_stop_barrier,
     model_instance_legacy_stop,
     model_instance_workloads_stopped,
-    requires_group_recovery,
     router_cpu_rejection,
+    requires_group_recovery_for_model,
+)
+from gpustack.utils.inference_backend import (
+    load_model_backend_families,
+    resolve_backend_family_name,
 )
 from gpustack.utils.network import is_offline
 from gpustack.server.workqueue import WorkEvent, WorkEventType, WorkQueue
@@ -658,7 +662,8 @@ class ModelController:
                     and model_instance_legacy_stop(instance) is not None
                 )
                 if not (
-                    recovering_router or requires_group_recovery(instance, model)
+                    recovering_router
+                    or await requires_group_recovery_for_model(session, instance, model)
                 ) or not (
                     instance.state == ModelInstanceStateEnum.ERROR
                     or any(

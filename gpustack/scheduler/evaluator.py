@@ -183,7 +183,13 @@ async def evaluate_models(
     )
 
     model_instances = await ModelInstance.all_by_fields(
-        session, fields=fields, extra_conditions=instance_conditions
+        session,
+        fields=fields,
+        extra_conditions=instance_conditions,
+        options=[selectinload(ModelInstance.model)],
+    )
+    families_by_owner = await scheduler.resolve_scheduling_backend_families(
+        session, model_instances, targets=model_specs
     )
 
     if len(model_specs) == 1:
@@ -423,6 +429,23 @@ async def evaluate_model_with_cache(
                     for service_id, service in cache_services.items()
                 },
                 "reservations": resource_view.reservation_key(),
+                "defaults_revision": await evaluation_defaults_revision(),
+                "distributed_inference_defaulted": (
+                    "distributed_inference_across_workers" not in model.model_fields_set
+                ),
+                "distributed_engines": {
+                    instance.id: get_backend_family(
+                        instance.model,
+                        families_by_owner.get(
+                            getattr(instance.model, "owner_principal_id", None)
+                        ),
+                        find_role(instance.model, instance.role),
+                    )
+                    for instance in model_instances
+                    if instance.distributed_servers
+                    and instance.distributed_servers.subordinate_workers
+                    and instance.model is not None
+                },
                 "model_allocations": _model_allocations_key(
                     workers, model_instances, include_cpu=_has_router(model)
                 ),

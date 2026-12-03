@@ -362,6 +362,9 @@ async def test_router_preflight_cache_tracks_claims_and_capacity_not_utilization
         evaluator, 'visible_cache_service', AsyncMock(return_value=None)
     )
     monkeypatch.setattr(evaluator, 'cache_instances_in', AsyncMock(return_value=[]))
+    monkeypatch.setattr(
+        evaluator, 'get_catalog_spec_by_source_key', AsyncMock(return_value=None)
+    )
     monkeypatch.setattr(evaluator, 'evaluate_model', evaluate)
     monkeypatch.setattr(evaluator, 'evaluate_model_limiter', evaluator.AsyncLimiter(10))
     args = (None, None, model, [worker])
@@ -403,8 +406,17 @@ async def test_router_preflight_rechecks_ram_reserved_by_another_model(
     else:
         other.computed_resource_claim = claim
 
-    async def evaluate(config, session, spec, workers, instances, **kwargs):
-        kwargs.pop('cache_service')
+    async def evaluate(
+        config,
+        session,
+        spec,
+        workers,
+        instances,
+        *,
+        cache_services,
+        defaults_applied,
+        **kwargs,
+    ):
         group = await evaluator.evaluate_group(
             config, session, spec, workers, instances, **kwargs
         )
@@ -417,6 +429,9 @@ async def test_router_preflight_rechecks_ram_reserved_by_another_model(
         evaluator, 'visible_cache_service', AsyncMock(return_value=None)
     )
     monkeypatch.setattr(evaluator, 'cache_instances_in', AsyncMock(return_value=[]))
+    monkeypatch.setattr(
+        evaluator, 'get_catalog_spec_by_source_key', AsyncMock(return_value=None)
+    )
     monkeypatch.setattr(evaluator.Cluster, 'one_by_id', AsyncMock(return_value=None))
     args = (scheduling, None, model, [worker])
 

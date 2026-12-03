@@ -78,6 +78,7 @@ class _RoleProjection(NamedTuple):
     model: Model
     cpu_only: bool
     ram_claim: Optional[int] = None
+    backend_family: Optional[str] = None
     cpu_millicores: Optional[int] = None
 
 
@@ -278,6 +279,7 @@ class GroupCapacity:
                         p.cpu_only,
                         p.ram_claim,
                         p.cpu_millicores,
+                        backend_family=p.backend_family,
                     )
                 ),
                 workers=[worker],
@@ -526,7 +528,12 @@ class GroupCapacity:
         offer = await count_offer_slots(
             make_selector=lambda instances_now, p=self._projected[role]: (
                 self._selector(
-                    p.model, instances_now, p.cpu_only, p.ram_claim, p.cpu_millicores
+                    p.model,
+                    instances_now,
+                    p.cpu_only,
+                    p.ram_claim,
+                    p.cpu_millicores,
+                    backend_family=p.backend_family,
                 )
             ),
             workers=usable,
@@ -885,7 +892,14 @@ class GroupCapacity:
         return out
 
     def _selector(
-        self, model, instances, cpu_only, ram_claim=None, cpu_millicores=None
+        self,
+        model,
+        instances,
+        cpu_only,
+        ram_claim=None,
+        cpu_millicores=None,
+        *,
+        backend_family: Optional[str] = None,
     ):
         # Imported here rather than at module scope: `scheduler` imports a wide
         # slice of the policy stack, and this module is imported by a route.
@@ -925,11 +939,17 @@ class GroupCapacity:
         # branch consumes it — same read-before-projection reason.
         resources = role_container_resources(self._model, role) if cpu_only else None
         model = role_effective_model(self._model, role)
+        family = get_backend_family(
+            self._model, self._families, find_role(self._model, role)
+        )
         self._projected[role] = _RoleProjection(
             model,
             cpu_only,
             resources.memory if resources is not None else None,
-            cores_to_millicores(resources.cpu) if resources is not None else None,
+            backend_family=family,
+            cpu_millicores=(
+                cores_to_millicores(resources.cpu) if resources is not None else None
+            ),
         )
 
         chain = WorkerFilterChain(
@@ -1041,6 +1061,7 @@ class GroupCapacity:
                         p.cpu_only,
                         p.ram_claim,
                         p.cpu_millicores,
+                        backend_family=p.backend_family,
                     )
                 ),
                 workers=span,

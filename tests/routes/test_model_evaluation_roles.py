@@ -24,9 +24,10 @@ from gpustack.schemas.model_evaluations import (
     ModelEvaluationRequest,
     ModelEvaluationResult,
 )
-from gpustack.schemas.models import ModelInstance
+from gpustack.schemas.models import BackendEnum, ModelInstance, PDModeEnum
 from gpustack.schemas.principals import PrincipalType
 from gpustack.server.deps import get_session, get_tenant_context
+from gpustack.scheduler.evaluator import evaluate_environment, make_hashable_key
 
 
 def _request(roles):

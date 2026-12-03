@@ -18,6 +18,7 @@ from gpustack.server.deps import get_session, get_tenant_context
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('operation', ['create', 'update'])
+@pytest.mark.parametrize('independent_engines', [False, True])
 @pytest.mark.parametrize(
     'valid_org_command, cpu, error',
     [
@@ -28,7 +29,7 @@ from gpustack.server.deps import get_session, get_tenant_context
     ],
 )
 async def test_pd_model_routes_validate_router_configuration(
-    monkeypatch, operation, valid_org_command, cpu, error
+    monkeypatch, operation, independent_engines, valid_org_command, cpu, error
 ):
     payload = {
         'name': 'pd',
@@ -137,9 +138,10 @@ async def test_pd_model_routes_validate_router_configuration(
                 update['roles'] = payload['roles']
             response = await client.put('/v2/models/7', json=update)
     assert response.status_code == (400 if error else 200), response.text
-    assert [call.args[1]['owner_principal_id'] for call in lookup.call_args_list] == [
-        None,
-        42,
+    assert [call.args[1] for call in lookup.call_args_list] == [
+        {'backend_name': backend, 'owner_principal_id': scope}
+        for backend in [*engines, 'router-custom']
+        for scope in (None, 42)
     ]
     if error is None:
         assert response.json()['owner_principal_id'] == 42

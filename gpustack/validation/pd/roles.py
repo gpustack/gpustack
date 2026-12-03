@@ -1,7 +1,7 @@
 """Validate PD role graphs and mode-specific deployment constraints."""
 
 from math import isfinite
-from typing import List, Optional, Union
+from typing import List, Mapping, Optional, Union
 
 from gpustack.api.exceptions import BadRequestException
 from gpustack.schemas.models import (

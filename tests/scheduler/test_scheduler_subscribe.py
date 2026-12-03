@@ -21,7 +21,7 @@ from gpustack.schemas.models import (
     RouterCPURejection,
 )
 from gpustack.server.bus import Event, EventBus, EventType
-from tests.utils.model import new_model_instance
+from tests.utils.model import new_model, new_model_instance
 
 
 @pytest.mark.parametrize('state', ['pending', 'scheduled'])
@@ -370,7 +370,13 @@ async def test_recovery_claim_rechecks_the_row_under_lock(
         get.side_effect = [row, refreshed]
     monkeypatch.setattr(ModelInstance, 'one_by_id', get)
     monkeypatch.setattr(
-        scheduling.Model, 'one_by_id', AsyncMock(return_value=SimpleNamespace())
+        scheduling.Model,
+        'one_by_id',
+        AsyncMock(
+            return_value=new_model(
+                1, 'router-model', huggingface_repo_id='a/b', backend='vLLM'
+            )
+        ),
     )
     workers = AsyncMock(
         side_effect=[failure, []] if failed_read == 'workers' else None, return_value=[]

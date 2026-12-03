@@ -3,7 +3,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from gpustack.schemas.models import ModelInstanceStateEnum, SourceEnum
+from gpustack.schemas.models import ModelInstance, ModelInstanceStateEnum, SourceEnum
 from gpustack.server.bus import Event, EventType
 from gpustack.worker.backends.base import ModelInstanceStateError
 from gpustack.worker.backends.vllm import VLLMServer
