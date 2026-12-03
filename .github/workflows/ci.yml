@@ -58,7 +58,7 @@ jobs:
       - name: Upload PD coverage report
         uses: actions/upload-artifact@v4
         with:
-          name: pd-coverage
+          name: pd-coverage-python-${{ matrix.python-version }}
           path: ${{ runner.temp }}/pd-coverage.json
           if-no-files-found: error
           retention-days: 5

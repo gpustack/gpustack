@@ -29,6 +29,7 @@ from gpustack.server.pd_mode_catalog import (
     load_pd_modes,
     parse_pd_mode_catalog,
     pd_catalog_lock,
+    search_pd_recipes,
     validate_pd_catalog_lock,
 )
 
@@ -86,6 +87,49 @@ def _ascend_vllm_router_recipe(recipes):
 def _published_catalog_document():
     asset = files("gpustack.assets").joinpath("pd-modes.yaml")
     return yaml.safe_load(asset.read_text(encoding="utf-8"))
+
+
+def test_catalog_reports_recipe_with_missing_revisions():
+    document = _document(
+        [{"name": "custom", "recipes": [{"topology": "pd", "router": "Custom"}]}]
+    )
+    with pytest.raises(
+        PDModeCatalogError, match=r"mode 'custom'.*'pd'.*'Custom'.*'revisions' list"
+    ):
+        parse_pd_mode_catalog(document)
+
+
+@pytest.mark.parametrize("version", ["0.29.0", "vLLM 0.29.0"])
+def test_recipe_version_search_requires_a_declared_engine_constraint(version):
+    assert "custom" in {recipe.mode for recipe in search_pd_recipes().items}
+
+    matches = {recipe.mode for recipe in search_pd_recipes(version=version).items}
+    assert "vllm-nixl" in matches
+    assert "custom" not in matches
+
+
+@pytest.mark.parametrize(
+    ("duplicate_peer", "message"),
+    [
+        (False, "already declared in the router command"),
+        (True, "declared more than once"),
+    ],
+)
+def test_catalog_reports_json_peer_flag_collision(duplicate_peer, message):
+    catalog = load_pd_mode_catalog()
+    epd = next(
+        recipe for recipe in catalog.recipes["vllm-nixl"] if recipe.topology == "epd"
+    )
+    router = epd.revisions[0].mode_spec.router.model_dump()
+    flag = router["peers"]["json_args"][0]["flag"]
+    if duplicate_peer:
+        router["peers"]["json_args"].append(router["peers"]["json_args"][0])
+    else:
+        router["command"] = []
+        router["connection_args"].append(f"{flag}={{}}")
+
+    with pytest.raises(ValueError, match=f"JSON peer flag '{flag}' is {message}"):
+        PDRouter.model_validate(router)
 
 
 def test_ascend_v1_hybrid_recipe_is_explicit_and_manifest_pinned():

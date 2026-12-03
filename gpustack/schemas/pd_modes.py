@@ -898,9 +898,14 @@ class PDRouter(BaseModel):
         owned_flags = self.platform_owned_flags
         command_flags = {token.partition("=")[0] for token in self.command}
         for arg in self.peers.json_args:
-            if owned_flags.count(arg.flag) > 1 or arg.flag in command_flags:
+            if owned_flags.count(arg.flag) > 1:
                 raise ValueError(
                     f"JSON peer flag '{arg.flag}' is declared more than once"
+                )
+            if arg.flag in command_flags:
+                raise ValueError(
+                    f"JSON peer flag '{arg.flag}' is already declared in the "
+                    "router command"
                 )
         return self
 

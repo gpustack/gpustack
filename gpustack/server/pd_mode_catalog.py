@@ -187,18 +187,27 @@ def parse_pd_mode_catalog(raw: Any) -> PDModeCatalog:
 
 
 def _parse_recipes(raw: List[dict], mode: PDMode) -> List[PDRecipe]:
-    recipes = [
-        PDRecipe.model_validate(
-            {
-                **entry,
-                'revisions': [
-                    _parse_recipe_revision(mode, entry, revision)
-                    for revision in entry['revisions']
-                ],
-            }
+    recipes = []
+    for entry in raw:
+        if not isinstance(entry, dict):
+            raise ValueError(f"recipe entries must be mappings, got {entry!r}")
+        revisions = entry.get('revisions')
+        if not isinstance(revisions, list) or not revisions:
+            raise ValueError(
+                f"recipe {entry.get('topology')!r} / {entry.get('router')!r} "
+                "requires a non-empty 'revisions' list"
+            )
+        recipes.append(
+            PDRecipe.model_validate(
+                {
+                    **entry,
+                    'revisions': [
+                        _parse_recipe_revision(mode, entry, revision)
+                        for revision in revisions
+                    ],
+                }
+            )
         )
-        for entry in raw
-    ]
 
     keys = {(recipe.topology, recipe.router) for recipe in recipes}
     defaults = [recipe.topology for recipe in recipes if recipe.default]
@@ -478,7 +487,7 @@ def _hits(facets, filters):
     )
 
 
-def _matches_engine_version(revision, value):
+def _matches_engine_version(revision: PDRecipeRevision, value: Optional[str]) -> bool:
     if not value:
         return True
     name, separator, version = value.rpartition(' ')
@@ -487,11 +496,14 @@ def _matches_engine_version(revision, value):
         backend.casefold() for backend in mode.backends
     }:
         return False
-    return all(
-        version_in_range(version, condition) is True
+    conditions = [
+        condition
         for role in ('prefill', 'decode')
         if (condition := revision.requires.get(role) or mode.backend_versions)
-    ) and (bool(mode.backends) or not separator)
+    ]
+    return bool(conditions) and all(
+        version_in_range(version, condition) is True for condition in conditions
+    )
 
 
 def search_pd_recipes(**filters: Optional[str]) -> PDRecipeList:

@@ -31,6 +31,10 @@ async def validate_pd_config(
         model_in: The submitted deployment specification.
         cluster_id: The cluster selected by the caller.
         stored: The stored deployment supplying omitted update fields.
+        owner_principal_id: The deployment owner when there is no stored row.
+        plan_verified: Set only after the server has verified the execution plan
+            for the effective deployment. This skips the legacy PD option and
+            runtime compatibility checks.
         for_evaluation: The read-only resource check can run before a plan is confirmed.
     """
     from gpustack.validation.pd.pairing import validate_role_pairing

@@ -3,6 +3,11 @@
 Revision ID: e3a6148c0b25
 Revises: f8c4a291bd65
 Create Date: 2026-12-01 01:00:00.000000
+
+Downgrade removes the v2.4-only deployment, adapter, runner artifact and
+benchmark image state. The Motor and runner columns accepted by the upgrade
+were inputs from interim v2.4 builds and are absent from the v2.3 schema.
+Their data is consolidated on upgrade and is discarded on downgrade.
 """
 
 from alembic import op
