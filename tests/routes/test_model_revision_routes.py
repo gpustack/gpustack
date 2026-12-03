@@ -641,11 +641,20 @@ async def test_import_update_records_before_route_side_effects(setup, monkeypatc
 async def test_worker_report_on_bound_plan_only_updates_metadata(
     setup, monkeypatch, member_revision
 ):
-    from gpustack.schemas.models import ModelInstance, PDRevisionState
+    from gpustack.schemas.models import (
+        DECISION_IMAGE_INPUT_META_KEY,
+        ModelInstance,
+        PDRevisionState,
+    )
 
     setup.model.pd_revision_state = PDRevisionState(
         running_revision_id=2, target_revision_id=3, execution_id="qa"
     )
+    setup.model.meta = {
+        'user_note': 'saved after the worker read the model',
+        DECISION_IMAGE_INPUT_META_KEY: 'images',
+        'max_model_len': 1024,
+    }
     setup.ctx.user.kind = PrincipalType.SYSTEM
     setup.ctx.user.worker = SimpleNamespace(id=5, cluster_id=setup.model.cluster_id)
     member = SimpleNamespace(pd_revision_id=member_revision)
@@ -657,7 +666,7 @@ async def test_worker_report_on_bound_plan_only_updates_metadata(
         {
             **setup.model.model_dump(),
             "backend_version": "reported",
-            "meta": {"max_model_len": 2048},
+            "meta": {"max_model_len": 2048, DECISION_IMAGE_INPUT_META_KEY: "assets"},
         }
     )
 
@@ -666,7 +675,9 @@ async def test_worker_report_on_bound_plan_only_updates_metadata(
             setup.session, setup.ctx, setup.model, payload
         )
         service.update.assert_awaited_once_with(
-            setup.model, {"meta": {"max_model_len": 2048}}, auto_commit=False
+            setup.model,
+            {"meta": {**setup.model.meta, "max_model_len": 2048}},
+            auto_commit=False,
         )
         setup.session.commit.assert_awaited_once()
     else:

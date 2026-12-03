@@ -1419,9 +1419,33 @@ class ModelInstanceService:
                 raise ConflictException(
                     message='Model is unavailable for launch policy'
                 )
-            effective = await load_pd_execution_model(
-                self.session, model, getattr(instance, "pd_revision_id", None)
-            )
+            revision_id = instance.pd_revision_id
+            try:
+                effective = await load_pd_execution_model(
+                    self.session, model, revision_id
+                )
+            except ConflictException:
+                # An existing member can report its state without a usable
+                # plan. A launch still requires a resolved recovery policy.
+                if not (
+                    instance.id is not None
+                    and revision_id is not None
+                    and candidate.pd_revision_id == revision_id
+                    and candidate.group_id == instance.group_id
+                    and candidate.worker_id == instance.worker_id
+                    and not new_round
+                    and candidate.state
+                    in (
+                        ModelInstanceStateEnum.RUNNING,
+                        ModelInstanceStateEnum.UNREACHABLE,
+                        ModelInstanceStateEnum.ERROR,
+                    )
+                    and (source is None or fields)
+                ):
+                    raise
+                if source is None:
+                    return None
+                return {**fields, 'distributed_servers': servers}
             servers.group_recovery = requires_group_recovery(candidate, effective)
         if (
             new_round
@@ -1905,21 +1929,13 @@ class ModelInstanceService:
                 return False
         return True
 
-    async def _managed_restart(
-        self, instance: ModelInstance, workloads: Optional[List[ModelInstanceWorkload]]
-    ) -> Tuple[dict, Optional[float]]:
+    async def _model_for_managed_restart(self, instance: ModelInstance):
         from gpustack.server.pd_runtime import (
             bound_member_may_launch,
             legacy_pd_member_requires_preview,
             load_pd_execution_model,
         )
 
-        if workloads is None and not model_instance_workloads_stopped(instance):
-            return {}, None
-        if workloads is not None and any(
-            item.state != ModelInstanceWorkloadStateEnum.STOPPED for item in workloads
-        ):
-            return {}, None
         model = await Model.one_by_id(self.session, instance.model_id, refresh=True)
         if (
             model is None
@@ -1927,17 +1943,32 @@ class ModelInstanceService:
             or model.replicas == 0
             or model.restarting_since is not None
         ):
-            return {}, None
+            return None
         revision_id = getattr(instance, "pd_revision_id", None)
         if revision_id is not None:
             if not bound_member_may_launch(model, instance):
-                return {}, None
-            model = await load_pd_execution_model(self.session, model, revision_id)
-        elif legacy_pd_member_requires_preview(model, instance) or (
+                return None
+            try:
+                return await load_pd_execution_model(self.session, model, revision_id)
+            except ConflictException:
+                return None
+        if legacy_pd_member_requires_preview(model, instance) or (
             instance.group_id and model.stale
         ):
+            return None
+        return model
+
+    async def _managed_restart(
+        self, instance: ModelInstance, workloads: Optional[List[ModelInstanceWorkload]]
+    ) -> Tuple[dict, Optional[float]]:
+        if workloads is None and not model_instance_workloads_stopped(instance):
             return {}, None
-        if not model.restart_on_error:
+        if workloads is not None and any(
+            item.state != ModelInstanceWorkloadStateEnum.STOPPED for item in workloads
+        ):
+            return {}, None
+        model = await self._model_for_managed_restart(instance)
+        if model is None or not model.restart_on_error:
             return {}, None
         count = instance.restart_count or 0
         delay = min(10 * 2 ** min(count - 1, 5), 300) if count else 0

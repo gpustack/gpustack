@@ -2605,11 +2605,18 @@ class ServeManager(ContainerLogPersister):
                                 model_instance, backend, model
                             )
                             if meta:
-                                # Some meta is set in server evaluation and should be preserved, so we update meta instead of overwrite.
                                 merged_meta = dict(model.meta or {})
                                 merged_meta.update(meta)
                                 if merged_meta != model.meta:
-                                    self._update_model(model.id, meta=merged_meta)
+                                    # Bound deployments merge observations on the server.
+                                    self._update_model(
+                                        model.id,
+                                        meta=(
+                                            meta
+                                            if model_instance.pd_revision_id is not None
+                                            else merged_meta
+                                        ),
+                                    )
                         elif subordinate_state["should_update"]:
                             patch_dict = {
                                 "state": subordinate_state["state"],

@@ -959,6 +959,71 @@ async def test_server_initializes_policy_without_a_launch_snapshot(
 
 
 @pytest.mark.asyncio
+async def test_bound_report_preserves_state_when_plan_is_unavailable(
+    legacy_recovery, monkeypatch
+):
+    from gpustack.api.exceptions import ConflictException
+    from gpustack.server import pd_runtime
+
+    ctx = legacy_recovery
+    ctx.instance.pd_revision_id = 23
+    monkeypatch.setattr(
+        pd_runtime,
+        'load_pd_execution_model',
+        AsyncMock(
+            side_effect=ConflictException(message='The bound PD plan is unavailable')
+        ),
+    )
+    prepared = await ctx.service._prepare_recovery_policy(
+        ctx.instance, {'state': ModelInstanceStateEnum.ERROR}
+    )
+    assert prepared['state'] == ModelInstanceStateEnum.ERROR
+    assert prepared['distributed_servers'].group_recovery is None
+
+    with pytest.raises(ConflictException):
+        await ctx.service._prepare_recovery_policy(ctx.instance, {})
+    with pytest.raises(ConflictException):
+        await ctx.service._prepare_recovery_policy(
+            ctx.instance,
+            {'state': ModelInstanceStateEnum.SCHEDULED, 'restart_count': 1},
+        )
+    with pytest.raises(ConflictException):
+        await ctx.service._prepare_recovery_policy(
+            ctx.instance, {'state': ModelInstanceStateEnum.ERROR, 'worker_id': 3}
+        )
+
+
+@pytest.mark.asyncio
+async def test_managed_restart_fences_an_unavailable_bound_plan(
+    managed_recovery, monkeypatch
+):
+    from gpustack.api.exceptions import ConflictException
+    from gpustack.schemas.models import PDRevisionState
+    from gpustack.server import pd_runtime
+
+    ctx = managed_recovery
+    ctx.instance.state = ModelInstanceStateEnum.ERROR
+    ctx.instance.pd_revision_id = 23
+    ctx.instance.group_id = f'{ctx.model.id}-execution'
+    ctx.model.pd_revision_state = PDRevisionState(
+        target_revision_id=23, execution_id='execution'
+    )
+    for item in ctx.instance.distributed_servers.workloads:
+        item.state = ModelInstanceWorkloadStateEnum.STOPPED
+    load = AsyncMock(
+        side_effect=ConflictException(message='The bound PD plan is unavailable')
+    )
+    monkeypatch.setattr(pd_runtime, 'load_pd_execution_model', load)
+
+    await ctx.service.reconcile_managed_instance(ctx.instance.id, 0)
+
+    load.assert_awaited_once()
+    ctx.write.assert_not_awaited()
+    assert ctx.instance.state == ModelInstanceStateEnum.ERROR
+    assert ctx.instance.restart_count == 0
+
+
+@pytest.mark.asyncio
 async def test_old_round_snapshot_does_not_select_recovery_policy(legacy_recovery):
     from gpustack.schemas.models import ModelConfigSnapshot, ModelInstanceLaunchIdentity
 

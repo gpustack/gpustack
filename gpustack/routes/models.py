@@ -99,6 +99,7 @@ from gpustack.server.deps import (
     TenantContextDep,
 )
 from gpustack.schemas.models import (
+    DECISION_IMAGE_INPUT_META_KEY,
     ExtendedKVCacheConfig,
     LoraListEntry,
     apply_decision_image_input_meta,
@@ -2981,10 +2982,15 @@ async def _save_pd_worker_metadata(
         raise ForbiddenException(
             message="The Worker has no member of this PD execution."
         )
-    if "meta" in update.model_fields_set and update.meta != model.meta:
-        await ModelService(session).update(
-            model, {"meta": update.meta}, auto_commit=False
-        )
+    if "meta" in update.model_fields_set:
+        current_meta = model.meta or {}
+        observations = dict(update.meta or {})
+        observations.pop(DECISION_IMAGE_INPUT_META_KEY, None)
+        metadata = {**current_meta, **observations}
+        if metadata != current_meta:
+            await ModelService(session).update(
+                model, {"meta": metadata}, auto_commit=False
+            )
     await session.commit()
     return model
 
