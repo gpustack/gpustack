@@ -1,6 +1,8 @@
+import ast
 import asyncio
 import logging
 from dataclasses import replace
+from pathlib import Path
 from typing import Optional
 from unittest.mock import patch
 
@@ -18,6 +20,32 @@ from gpustack.schemas.cache_services import (
     CacheService,
     CacheServiceInstance,
     CacheServiceStateEnum,
+)
+from gpustack.schemas.gpu_instance_persistent_volume_types import (
+    GPUInstancePersistentVolumeType,
+    GPUInstancePersistentVolumeTypeSpec,
+)
+from gpustack.schemas.gpu_instance_persistent_volumes import (
+    GPUInstancePersistentVolume,
+    GPUInstancePersistentVolumePhase,
+    GPUInstancePersistentVolumeSpec,
+    GPUInstancePersistentVolumeStatus,
+)
+from gpustack.schemas.gpu_instance_ssh_public_keys import (
+    GPUInstanceSSHPublicKey,
+    GPUInstanceSSHPublicKeySpec,
+)
+from gpustack.schemas.gpu_instance_templates import (
+    GPUInstanceSpecTemplate,
+    GPUInstanceTemplate,
+)
+from gpustack.schemas.gpu_instance_types import (
+    GPUInstanceType,
+    GPUInstanceTypeSpec,
+)
+from gpustack.schemas.gpu_instances import (
+    GPUInstance,
+    GPUInstanceSpec,
 )
 from gpustack.server.bus import (
     Event,
@@ -490,6 +518,399 @@ def test_every_configurable_content_source_is_registered():
     ):
         topic = model.__name__.lower()
         assert get_model_for_topic(topic) is model, topic
+
+
+def test_every_gpu_service_model_is_registered():
+    """Every GPU service resource has leader controllers, metering subscribers,
+    or watch streams, while writes can land on any server replica."""
+    from gpustack.server.coordinator.models import get_model_for_topic
+
+    for model in (
+        GPUInstance,
+        GPUInstancePersistentVolume,
+        GPUInstancePersistentVolumeType,
+        GPUInstanceSSHPublicKey,
+        GPUInstanceTemplate,
+        GPUInstanceType,
+    ):
+        topic = model.__name__.lower()
+        assert get_model_for_topic(topic) is model, topic
+
+
+def _is_model_name(name: str) -> bool:
+    return bool(name) and name[0].isupper() and not name.isupper()
+
+
+def _direct_subscribed_model(call: ast.Call) -> Optional[str]:
+    if (
+        isinstance(call.func, ast.Attribute)
+        and call.func.attr in ("subscribe", "streaming")
+        and isinstance(call.func.value, ast.Name)
+    ):
+        return call.func.value.id
+    if isinstance(call.func, ast.Name) and call.func.id == "tenant_streaming":
+        model_arg = call.args[0] if call.args else None
+        if model_arg is None:
+            model_arg = next(
+                (kw.value for kw in call.keywords if kw.arg == "model"), None
+            )
+        if isinstance(model_arg, ast.Name):
+            return model_arg.id
+    return None
+
+
+def _indirect_subscribed_attrs(class_node: ast.ClassDef) -> set:
+    attrs = set()
+    for node in ast.walk(class_node):
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr in ("subscribe", "streaming")
+            and isinstance(node.func.value, ast.Attribute)
+            and isinstance(node.func.value.value, ast.Name)
+            and node.func.value.value.id in ("self", "cls")
+        ):
+            attrs.add(node.func.value.attr)
+    return attrs
+
+
+def _class_attr_model(class_node: ast.ClassDef, attr: str) -> Optional[str]:
+    for stmt in class_node.body:
+        if isinstance(stmt, ast.Assign):
+            targets = [t.id for t in stmt.targets if isinstance(t, ast.Name)]
+            value = stmt.value
+        elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
+            targets = [stmt.target.id]
+            value = stmt.value
+        else:
+            continue
+        if attr in targets and isinstance(value, ast.Name) and _is_model_name(value.id):
+            return value.id
+    return None
+
+
+def _inherits_from(classes_by_name: dict, class_name: str, ancestor: str) -> bool:
+    seen = set()
+    stack = [class_name]
+    while stack:
+        current = stack.pop()
+        if current == ancestor:
+            return True
+        if current in seen:
+            continue
+        seen.add(current)
+        for cls_node in classes_by_name.get(current, ()):
+            for base in cls_node.bases:
+                if isinstance(base, ast.Name):
+                    stack.append(base.id)
+                elif isinstance(base, ast.Attribute):
+                    stack.append(base.attr)
+    return False
+
+
+def _collect_subscribed_topics(root: Path) -> set:
+    topics = set()
+    classes_by_name: dict = {}
+    indirect_bases = set()
+
+    for path in root.rglob("*.py"):
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ClassDef):
+                classes_by_name.setdefault(node.name, []).append(node)
+                for attr in _indirect_subscribed_attrs(node):
+                    indirect_bases.add((node.name, attr))
+            elif isinstance(node, ast.Call):
+                model_name = _direct_subscribed_model(node)
+                if model_name and _is_model_name(model_name):
+                    topics.add(model_name.lower())
+
+    for base_name, attr in indirect_bases:
+        for class_name, class_nodes in classes_by_name.items():
+            if not _inherits_from(classes_by_name, class_name, base_name):
+                continue
+            for class_node in class_nodes:
+                model_name = _class_attr_model(class_node, attr)
+                if model_name:
+                    topics.add(model_name.lower())
+
+    return topics
+
+
+def test_every_subscribed_model_is_registered():
+    """Guard against adding a .subscribe() / .streaming() / tenant_streaming()
+    caller (direct or via self.MODEL class attributes) without registering the
+    model's topic in _ModelRegistry."""
+    from gpustack.server.coordinator.models import get_model_for_topic
+
+    # Models that intentionally do not cross server instances via _ModelRegistry:
+    # - GPUDevice: read-only SQL view over workers, not published on 'gpudevice'.
+    # - ResourceEvent: produced and consumed exclusively on the leader process.
+    exempt = {"gpudevice", "resourceevent"}
+
+    root = Path(__file__).resolve().parents[2] / "gpustack"
+    subscribed_topics = _collect_subscribed_topics(root)
+
+    missing = sorted(
+        topic
+        for topic in subscribed_topics - exempt
+        if get_model_for_topic(topic) is None
+    )
+    assert missing == [], f"Subscribed topics missing from _ModelRegistry: {missing}"
+
+
+def test_subscribed_topic_collector_resolves_subclass_model_attr(tmp_path):
+    """Ensure base-class ``self.MODEL.subscribe(...)`` and keyword-arg
+    ``tenant_streaming(model=...)`` both resolve their model topics."""
+    (tmp_path / "controllers.py").write_text(
+        "class BaseController:\n"
+        "    MODEL = None\n"
+        "    async def start(self):\n"
+        "        async for _ in self.MODEL.subscribe(source='test'):\n"
+        "            pass\n\n"
+        "class WidgetController(BaseController):\n"
+        "    MODEL = UnregisteredWidget\n\n"
+        "def route(ctx):\n"
+        "    return tenant_streaming(model=KeywordWidget, ctx=ctx)\n",
+        encoding="utf-8",
+    )
+
+    assert _collect_subscribed_topics(tmp_path) == {
+        "unregisteredwidget",
+        "keywordwidget",
+    }
+
+
+@pytest.fixture(
+    params=[
+        (
+            GPUInstance,
+            {
+                "id": 101,
+                "name": "gi-1",
+                "owner_principal_id": 1,
+                "spec": GPUInstanceSpec(type_="gpu", image="busybox"),
+            },
+        ),
+        (
+            GPUInstancePersistentVolume,
+            {
+                "id": 102,
+                "name": "pv-1",
+                "owner_principal_id": 1,
+                "spec": GPUInstancePersistentVolumeSpec(type_="pvt-1", capacity="10Gi"),
+            },
+        ),
+        (
+            GPUInstancePersistentVolumeType,
+            {
+                "id": 103,
+                "name": "pvt-1",
+                "owner_principal_id": 1,
+                "spec": GPUInstancePersistentVolumeTypeSpec(),
+            },
+        ),
+        (
+            GPUInstanceSSHPublicKey,
+            {
+                "id": 104,
+                "name": "key-1",
+                "owner_principal_id": 1,
+                "spec": GPUInstanceSSHPublicKeySpec(data="ssh-ed25519 AAAA"),
+            },
+        ),
+        (
+            GPUInstanceTemplate,
+            {
+                "id": 105,
+                "name": "tpl-1",
+                "owner_principal_id": 1,
+                "spec": GPUInstanceSpecTemplate(image="busybox"),
+            },
+        ),
+        (
+            GPUInstanceType,
+            {
+                "id": 106,
+                "cluster_id": 1,
+                "name": "type-1",
+                "spec": GPUInstanceTypeSpec(),
+            },
+        ),
+    ],
+    ids=[
+        "gpuinstance",
+        "gpuinstancepersistentvolume",
+        "gpuinstancepersistentvolumetype",
+        "gpuinstancesshpublickey",
+        "gpuinstancetemplate",
+        "gpuinstancetype",
+    ],
+)
+def gpu_service_row(request):
+    model, fields = request.param
+    return model(**fields)
+
+
+@pytest.mark.asyncio
+async def test_cross_instance_gpu_service_creation_reaches_subscriber(gpu_service_row):
+    row = gpu_service_row
+    model = type(row)
+    topic = model.__name__.lower()
+    bus = EventBus()
+    subscriber = bus.subscribe(topic, source="test")
+
+    with (
+        patch("gpustack.server.coordinator.cache._cache_manager", EventCacheManager()),
+        patch("gpustack.server.db.async_session", _FakeSession),
+        patch.object(model, "one_by_id", return_value=row),
+    ):
+        await bus._process_coordinator_event(
+            Event(type=EventType.CREATED, data={"id": row.id}), topic
+        )
+        delivered = await asyncio.wait_for(subscriber.receive(), timeout=1)
+
+    assert delivered.type == EventType.CREATED
+    assert delivered.data is row
+
+
+@pytest.mark.parametrize(
+    "model, fields",
+    [
+        (
+            GPUInstance,
+            {
+                "id": 101,
+                "name": "gi-1",
+                "owner_principal_id": 1,
+                "spec": GPUInstanceSpec(type_="gpu", image="busybox"),
+            },
+        ),
+        (
+            GPUInstancePersistentVolume,
+            {
+                "id": 102,
+                "name": "pv-1",
+                "owner_principal_id": 1,
+                "spec": GPUInstancePersistentVolumeSpec(type_="pvt-1", capacity="10Gi"),
+            },
+        ),
+    ],
+    ids=["gpuinstance", "gpuinstancepersistentvolume"],
+)
+@pytest.mark.asyncio
+async def test_remote_gpu_service_delete_after_preload_delivers_cached_row(
+    model, fields
+):
+    from gpustack.server.server import Server
+
+    row = model(**fields)
+    topic = model.__name__.lower()
+    server = Server(config=None, worker_process=None)
+    server._coordinator = _FakeDistributedCoordinator()
+    bus = EventBus()
+    subscriber = bus.subscribe(topic, source="test")
+
+    with (
+        patch("gpustack.server.coordinator.cache._cache_manager", EventCacheManager()),
+        patch("gpustack.server.server.async_session", _FakeSession),
+        patch.object(ActiveRecordMixin, "all", return_value=[]),
+        patch.object(model, "all", return_value=[row]),
+        patch("gpustack.server.db.async_session", _FakeSession),
+        patch.object(model, "one_by_id", return_value=None),
+    ):
+        await server._preload_change_detector_cache()
+        await bus._process_coordinator_event(
+            Event(type=EventType.DELETED, data={"id": row.id}), topic
+        )
+        delivered = await asyncio.wait_for(subscriber.receive(), timeout=1)
+
+    assert delivered.type == EventType.DELETED
+    assert delivered.data is row
+
+
+@pytest.mark.parametrize(
+    "model, before_fields, after_fields, expected_field",
+    [
+        (
+            GPUInstance,
+            {
+                "id": 201,
+                "name": "gi-1",
+                "owner_principal_id": 1,
+                "spec": GPUInstanceSpec(type_="gpu", image="busybox"),
+            },
+            {
+                "id": 201,
+                "name": "gi-1",
+                "owner_principal_id": 1,
+                "spec": GPUInstanceSpec(
+                    type_="gpu",
+                    image="busybox",
+                    ssh_public_keys=[{"name": "k1"}],
+                ),
+            },
+            "spec",
+        ),
+        (
+            GPUInstancePersistentVolume,
+            {
+                "id": 202,
+                "name": "pv-1",
+                "owner_principal_id": 1,
+                "spec": GPUInstancePersistentVolumeSpec(type_="pvt-1", capacity="10Gi"),
+                "status": GPUInstancePersistentVolumeStatus(
+                    phase=GPUInstancePersistentVolumePhase.READY
+                ),
+            },
+            {
+                "id": 202,
+                "name": "pv-1",
+                "owner_principal_id": 1,
+                "spec": GPUInstancePersistentVolumeSpec(type_="pvt-1", capacity="10Gi"),
+                "status": GPUInstancePersistentVolumeStatus(
+                    phase=GPUInstancePersistentVolumePhase.DELETING
+                ),
+            },
+            "status",
+        ),
+    ],
+    ids=["gpuinstance-spec", "pv-deleting"],
+)
+@pytest.mark.asyncio
+async def test_first_remote_gpu_service_update_after_preload_reports_changes(
+    model, before_fields, after_fields, expected_field
+):
+    from gpustack.server.server import Server
+
+    before = model(**before_fields)
+    after = model(**after_fields)
+    topic = model.__name__.lower()
+    server = Server(config=None, worker_process=None)
+    server._coordinator = _FakeDistributedCoordinator()
+    bus = EventBus()
+    subscriber = bus.subscribe(topic, source="test")
+
+    with (
+        patch("gpustack.server.coordinator.cache._cache_manager", EventCacheManager()),
+        patch("gpustack.server.server.async_session", _FakeSession),
+        patch.object(ActiveRecordMixin, "all", return_value=[]),
+        patch.object(model, "all", return_value=[before]),
+        patch("gpustack.server.db.async_session", _FakeSession),
+        patch.object(model, "one_by_id", return_value=after),
+    ):
+        await server._preload_change_detector_cache()
+        await bus._process_coordinator_event(
+            Event(type=EventType.UPDATED, data={"id": before.id}), topic
+        )
+        delivered = await asyncio.wait_for(subscriber.receive(), timeout=1)
+
+    assert delivered.type == EventType.UPDATED
+    assert delivered.data is after
+    assert delivered.changed_fields[expected_field] == (
+        getattr(before, expected_field),
+        getattr(after, expected_field),
+    )
 
 
 @pytest.fixture(

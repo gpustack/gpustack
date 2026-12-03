@@ -20,6 +20,7 @@ from types import SimpleNamespace
 import pytest
 
 from gpustack.schemas.models import (
+    BackendEnum,
     DegradationReasonEnum,
     DisaggregationSpec,
     PDModeEnum,
@@ -35,6 +36,11 @@ def _model(mode, backend_version=None, roles=None):
     # working.
     return SimpleNamespace(
         disaggregation=(DisaggregationSpec(mode=mode) if mode is not None else None),
+        backend=(
+            BackendEnum.SGLANG
+            if mode == PDModeEnum.SGLANG_MOONCAKE
+            else BackendEnum.VLLM
+        ),
         backend_version=backend_version,
         roles=roles,
     )
@@ -259,4 +265,11 @@ def test_independent_engine_roles_ignore_an_unused_parent_version(version):
             RoleSpec(name="router"),
         ],
     )
+    assert _engine_version_below_recipe_floor(model) is False
+
+
+@pytest.mark.parametrize("version", ["0.5.5", "0.5.5-custom", "nightly", "26.0.0"])
+def test_independent_version_keys_do_not_mark_recipe_floor(version):
+    model = _model(SGLANG, version)
+    model.backend = "vendor-sglang"
     assert _engine_version_below_recipe_floor(model) is False

@@ -80,7 +80,7 @@ def _capacity(workers, model=None):
     cap = GroupCapacity(
         SimpleNamespace(), model, workers, [], resource_view=ResourceView([])
     )
-    cap._selector = lambda m, instances, cpu_only, ram_claim=None: _OneCardEach(
+    cap._selector = lambda m, instances, cpu_only, ram_claim=None, *, backend_family=None: _OneCardEach(
         instances
     )
     for role in ("prefill", "decode", "router"):
@@ -282,7 +282,7 @@ async def test_a_spanning_member_stays_inside_the_band_that_was_kept():
     # for the engines that support it, and this stub does not go through one.
     model.distributed_inference_across_workers = True
     cap = _capacity(workers, model)
-    cap._selector = lambda m, instances, cpu_only, ram_claim=None: _OnlySpanning(
+    cap._selector = lambda m, instances, cpu_only, ram_claim=None, *, backend_family=None: _OnlySpanning(
         instances
     )
 

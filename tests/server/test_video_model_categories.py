@@ -96,7 +96,7 @@ async def test_explicit_image_categories_are_not_inspected_or_reclassified(
     )
     monkeypatch.setattr(module.Model, "one_by_id", AsyncMock(return_value=video))
     read = AsyncMock(
-        side_effect=lambda model, workers: {
+        side_effect=lambda model, workers, *, backend_family: {
             "_diffusers_version": "1",
             "_class_name": "WanPipeline" if model.id == 1 else "FluxPipeline",
         }
@@ -105,30 +105,56 @@ async def test_explicit_image_categories_are_not_inspected_or_reclassified(
     await reconciler.reconcile()
     update.assert_not_awaited()
     assert video.categories == ["image"]
-    read.assert_awaited_once_with(declared, [])
+    read.assert_awaited_once_with(
+        declared, [], backend_family=module.BackendEnum.SGLANG
+    )
     await reconciler.reconcile()
     assert read.await_count == 1
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "backend,family,profile",
+    [
+        ("SGLang", None, "sglang_h3"),
+        ("vendor", module.BackendEnum.VLLM, "vllm_omni_h3"),
+    ],
+)
 async def test_running_h3_receives_metadata_without_category_change(
-    monkeypatch, setup_reconciler
+    monkeypatch, setup_reconciler, backend, family, profile
 ):
     reconciler, update = setup_reconciler
     model = new_model(
         1,
         "renamed",
         huggingface_repo_id="MiniMaxAI/MiniMax-H3",
-        backend="SGLang",
+        backend=backend,
         categories=["video"],
     )
+    from gpustack.schemas.inference_backend import InferenceBackend
+
+    fresh = model.model_copy(deep=True)
+    monkeypatch.setattr(
+        InferenceBackend,
+        "cached_all",
+        AsyncMock(
+            return_value=[
+                InferenceBackend(
+                    backend_name=backend,
+                    backend_family=family,
+                    owner_principal_id=model.owner_principal_id,
+                )
+            ]
+        ),
+    )
     monkeypatch.setattr(module.Model, "all_by_fields", AsyncMock(return_value=[model]))
-    monkeypatch.setattr(module.Model, "one_by_id", AsyncMock(return_value=model))
+    monkeypatch.setattr(module.Model, "one_by_id", AsyncMock(return_value=fresh))
     read = AsyncMock(side_effect=AssertionError("Known source needs no Hub request"))
     monkeypatch.setattr(module, "get_diffusers_model_index_with_workers", read)
     await reconciler.reconcile()
-    update.assert_awaited_once_with(model, source={"meta": model.meta})
-    assert model.meta["video"]["default_task"] == "t2va"
+    update.assert_awaited_once_with(fresh, source={"meta": fresh.meta})
+    assert fresh.meta["video"]["request_profile"] == profile
+    assert fresh.meta["video"]["default_task"] == "t2va"
     read.assert_not_awaited()
 
 
@@ -213,7 +239,9 @@ async def test_worker_inspection_excludes_deleted_and_non_ready_workers(
     assert workers.call_args.kwargs["fields"] == {"deleted_at": None}
     condition = workers.call_args.kwargs["extra_conditions"][0]
     assert condition.right.value == module.WorkerStateEnum.READY
-    inspect.assert_awaited_once_with(model, [worker])
+    inspect.assert_awaited_once_with(
+        model, [worker], backend_family=module.BackendEnum.SGLANG
+    )
 
 
 @pytest.mark.asyncio

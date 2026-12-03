@@ -19,11 +19,58 @@ from gpustack.scheduler import scheduler
 from gpustack.schemas.model_sets import ModelSpec
 from gpustack.schemas.models import (
     BackendEnum,
+    ComputedResourceClaim,
     DisaggregationSpec,
+    DistributedServerCoordinateModeEnum,
+    DistributedServers,
     Model,
+    ModelInstanceSubordinateWorker,
     PDModeEnum,
     RoleSpec,
 )
+from tests.utils.model import new_model_instance
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('managed', [False, True])
+async def test_apply_candidate_preserves_family_backend_identity_and_coordination(
+    managed,
+):
+    model = _model(backend='vendor-vllm')
+    backend_families = {'vendor-vllm': BackendEnum.VLLM}
+    instance = new_model_instance(1, 'mi', model.id)
+    instance.backend = model.backend
+    if managed:
+        instance.distributed_servers = DistributedServers(workloads=[])
+    follower = ModelInstanceSubordinateWorker(worker_id=8, gpu_indexes=[0])
+    candidate = SimpleNamespace(
+        worker=SimpleNamespace(
+            id=7, name='node-a', ip='10.0.0.7', ifname='eth0', advertise_address=None
+        ),
+        computed_resource_claim=ComputedResourceClaim(vram={0: 1}),
+        gpu_indexes=[0],
+        gpu_type='cuda',
+        gpu_addresses=None,
+        subordinate_workers=[follower],
+    )
+
+    assert await scheduler.apply_candidate_to_instance(
+        AsyncMock(),
+        model,
+        instance,
+        candidate,
+        commit=False,
+        admission={1: instance},
+        backend_families=backend_families,
+    )
+    assert instance.backend == 'vendor-vllm'
+    assert instance.worker_id == 7
+    assert instance.distributed_servers.subordinate_workers == [follower]
+    assert instance.distributed_servers.workloads == ([] if managed else None)
+    assert (
+        instance.distributed_servers.mode
+        == DistributedServerCoordinateModeEnum.INITIALIZE_LATER
+    )
 
 
 def _model(**kwargs):
@@ -160,7 +207,9 @@ async def test_managed_smg_ram_refusal_uses_the_reservation_constant(
         scheduler, 'build_candidate_selector', lambda *a, **kw: selector
     )
     monkeypatch.setattr(scheduler, '_incompatible_cohort_message', lambda *a: None)
-    monkeypatch.setattr(scheduler, 'sglang_smg_mode', lambda model: True)
+    monkeypatch.setattr(
+        scheduler, 'sglang_smg_mode', lambda model, *, backend_family: True
+    )
     monkeypatch.setattr(
         scheduler, 'ROUTER_DEFAULT_MEMORY', reserve_gib * 1024**3, raising=False
     )
@@ -270,22 +319,27 @@ async def test_find_candidate_does_not_mutate_the_model(harness):
 @pytest.mark.parametrize('managed', [False, True])
 @pytest.mark.parametrize('mode', ['external', 'hybrid', 'multi-port-external'])
 @pytest.mark.parametrize('port_range', ['40000-40003', '40000-40063'])
+@pytest.mark.parametrize('backend', [BackendEnum.VLLM, 'vendor-vllm'])
 async def test_pending_instance_keeps_its_port_mode_after_manual_dp_edit(
-    harness, monkeypatch, managed, mode, port_range
+    harness, monkeypatch, managed, mode, port_range, backend
 ):
     from uuid import uuid4
     from gpustack.policies.base import ModelInstanceScheduleCandidate
     from gpustack.scheduler import port_budget
-    from gpustack.schemas.models import DistributedServers
     from gpustack.schemas.port_reservations import WorkerPortAvailability
     from tests.utils.model import new_model_instance
 
     env = {'GPUSTACK_MANUAL_DP': '1' if managed else '0', 'OTHER': 'preserved'}
     model = _model(
+        backend=backend,
         backend_parameters=[f'--data-parallel-{mode}-lb', '--tp=2', '--dp=2'],
         env=env.copy(),
     )
+    backend_families = (
+        {backend: BackendEnum.VLLM} if backend != BackendEnum.VLLM else {}
+    )
     pending = new_model_instance(10, 'pending', model.id)
+    pending.backend = backend
     if managed:
         pending.distributed_servers = DistributedServers(workloads=[])
     worker = _admission_worker()
@@ -314,6 +368,7 @@ async def test_pending_instance_keeps_its_port_mode_after_manual_dp_edit(
         [worker],
         [pending],
         exclude_instance_id=pending.id,
+        backend_families=backend_families,
     )
 
     if managed and mode != 'hybrid' and port_range == '40000-40003':
@@ -376,7 +431,9 @@ async def test_pending_instance_keeps_gpu_count_validation_after_manual_dp_edit(
         vllm_resource_fit_selector, 'estimate_model_vram', AsyncMock(return_value=0)
     )
     monkeypatch.setattr(
-        vllm_resource_fit_selector, 'estimate_offloaded_lookup_bytes', lambda *_: 0
+        vllm_resource_fit_selector,
+        'estimate_offloaded_lookup_bytes',
+        lambda *_, **__: 0,
     )
     monkeypatch.setattr(
         scheduler, 'pick_highest_score_candidate', lambda found: next(iter(found), None)
@@ -663,7 +720,15 @@ async def test_port_admission_filters_candidates_before_the_score_chain(
     order = []
 
     async def admit(
-        session, effective, requested_role, found, workers, instances, excluded
+        session,
+        effective,
+        requested_role,
+        found,
+        workers,
+        instances,
+        excluded,
+        *,
+        backend_family,
     ):
         assert found == candidates and requested_role == role
         order.append('ports')
