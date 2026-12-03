@@ -269,19 +269,21 @@ class InferenceBackendBase(SQLModel):
 
         # 2) For non-built-in backends, auto-select the latest available version
         if version_configs_dict and not self.is_built_in:
-            try:
-                version_list = list(version_configs_dict.keys())
-                latest_version = version_list[0]
-                for ver in version_list[1:]:
-                    if compare_versions(ver, latest_version) > 0:
-                        latest_version = ver
-                return latest_version
-            except Exception:
-                sorted_versions = sorted(version_configs_dict.keys())
-                return sorted_versions[-1] if sorted_versions else None
+            return self._latest_configured_version()
 
         # 3) No suitable version found
         return None
+
+    def _latest_configured_version(self) -> str:
+        versions = iter(self.version_configs.root)
+        latest = next(versions)
+        try:
+            for version in versions:
+                if compare_versions(version, latest) > 0:
+                    latest = version
+        except Exception:
+            return max(self.version_configs.root)
+        return latest
 
     def get_version_config(
         self, version: Optional[str] = None
@@ -305,8 +307,33 @@ class InferenceBackendBase(SQLModel):
             )
         return self.version_configs.root[target_version], target_version
 
+    def _get_runtime_version_config(
+        self, version: Optional[str]
+    ) -> Tuple[VersionConfig, str]:
+        """Resolve live engine configuration for deployments without a bound plan."""
+        try:
+            return self.get_version_config(version or None)
+        except KeyError:
+            configs = self.version_configs.root
+            # Legacy custom and community engines keep launching when a catalog
+            # refresh removes a version. PD role artifacts keep explicit pins.
+            if (
+                not version
+                or not configs
+                or self.is_built_in
+                or is_built_in_pd_router(self.backend_name)
+                or is_built_in_kv_conductor(self.backend_name)
+                or any(
+                    config.pd_router or config.kv_conductor
+                    for config in configs.values()
+                )
+            ):
+                raise
+            resolved = self._latest_configured_version()
+            return configs[resolved], resolved
+
     def get_run_command(self, version: Optional[str] = None) -> str:
-        version_config, _ = self.get_version_config(version)
+        version_config, _ = self._get_runtime_version_config(version)
         return version_config.run_command or self.default_run_command
 
     def get_backend_env(self, version: Optional[str] = None):
@@ -319,7 +346,7 @@ class InferenceBackendBase(SQLModel):
                 env_dict[k] = v
         if version:
             try:
-                version_config, _ = self.get_version_config(version)
+                version_config, _ = self._get_runtime_version_config(version)
                 if version_config.env:
                     for k, v in version_config.env.items():
                         env_dict[k] = v
@@ -377,7 +404,7 @@ class InferenceBackendBase(SQLModel):
             return None
         try:
             # Resolve concrete version and fetch its configuration
-            version_config, _ = self.get_version_config(version)
+            version_config, _ = self._get_runtime_version_config(version)
         except KeyError:
             # Version not found or cannot be resolved
             return None
@@ -402,7 +429,7 @@ class InferenceBackendBase(SQLModel):
             return "", ""
         try:
             # Resolve concrete version and fetch its configuration
-            version_config, version = self.get_version_config(version)
+            version_config, version = self._get_runtime_version_config(version)
         except KeyError:
             # Version not found or cannot be resolved
             return "", ""
