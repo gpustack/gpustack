@@ -225,6 +225,43 @@ def test_memory_limit_and_worker_capability():
     assert not GPUDeviceStatus.model_construct().docker_slice_supported
 
 
+@pytest.mark.parametrize("known_uuid", [True, False])
+def test_whole_filter_reads_claims_independently_of_gpu_count(known_uuid):
+    class CountedBinding:
+        worker_id = 99
+        gpu_type = "cuda"
+        gpu_indexes = [0]
+        distributed_servers = None
+        reads = 0
+        claim = ComputedResourceClaim(
+            docker_slice_exclusive=True, docker_daemon_ids={99: "other-engine"}
+        )
+
+        @property
+        def computed_resource_claim(self):
+            self.reads += 1
+            return self.claim
+
+    def filter_cards(count):
+        current = host()
+        template = current.status.gpu_devices[0]
+        current.status.gpu_devices = [
+            template.model_copy(
+                update={
+                    "index": i,
+                    "uuid": f"GPU-{i}" if known_uuid else None,
+                    "docker_slice_supported": known_uuid,
+                }
+            )
+            for i in range(count)
+        ]
+        other = CountedBinding()
+        assert available_for_whole_models([current], [other])[0] is current
+        return other.reads
+
+    assert filter_cards(64) == filter_cards(1)
+
+
 @pytest.mark.parametrize("bad", [0, 101, 1.5, True, "50"])
 def test_strict_slice_schema(bad):
     with pytest.raises(ValidationError):

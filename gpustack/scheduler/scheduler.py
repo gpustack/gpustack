@@ -25,11 +25,10 @@ from gpustack.server.docker_gpu_claims import (
 )
 from gpustack.policies.docker_slice import (
     DockerGPUFilter,
+    WholeGPUClaims,
     devices,
     slice_candidate,
     slice_claim,
-    unresolved_gpu_conflicts,
-    whole_gpu_available,
 )
 from gpustack.validation.docker_slice import slice_policy
 from gpustack.policies.resource_view import ResourceView
@@ -917,10 +916,12 @@ async def _admit_whole_docker_candidates(
 
 
 def _whole_docker_conflicts(rows, placements, unresolved, unresolved_daemons):
-    guarded = [row for row in rows if model_instance_requires_docker_gpu_stop(row)]
-    return unresolved_gpu_conflicts(guarded, unresolved, unresolved_daemons) or any(
-        not whole_gpu_available(rows, guarded, worker, gpu)
-        for _, _, worker, gpu in placements
+    claims = WholeGPUClaims(
+        rows,
+        include_ordinary=any(gpu.docker_slice_supported for _, _, _, gpu in placements),
+    )
+    return claims.unresolved_conflicts(unresolved, unresolved_daemons) or any(
+        not claims.available(worker, gpu) for _, _, worker, gpu in placements
     )
 
 
