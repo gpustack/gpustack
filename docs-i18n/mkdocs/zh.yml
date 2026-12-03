@@ -1,6 +1,11 @@
 # Chinese labels for the shared documentation navigation and theme.
 site_name: GPUStack
 site_description: GPUStack 是一个开源 GPU 集群管理平台，用于高效部署和运行 AI 模型。
+# Material's Chinese theme defaults to the English stemmer without setting a
+# search language, so wildcard queries miss full English identifiers.
+search:
+  pipeline:
+    - stopWordFilter
 theme_translations:
   Switch to light mode: 切换到浅色模式
   Switch to dark mode: 切换到深色模式
