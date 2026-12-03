@@ -8,6 +8,7 @@ tests in ``tests/utils/test_resource_usage.py``.
 
 from contextlib import asynccontextmanager
 from datetime import datetime
+from typing import Optional
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -426,7 +427,47 @@ async def test_tick_retries_failed_close_only_through_close_time():
 
     assert 1 not in c._open
     assert [args.args[1] for args in settle.await_args_list] == [closed_at, closed_at]
-    seal_due.assert_awaited_once_with(now)
+    seal_due.assert_awaited_once_with(now, [])
+
+
+@pytest.mark.asyncio
+async def test_tick_excludes_failed_close_from_sealing():
+    c = ResourceUsageCollector()
+    closed_at = datetime(2026, 5, 26, 12, 0, 0)
+    now = datetime(2026, 5, 26, 13, 0, 0)
+    settle = AsyncMock(side_effect=RuntimeError("database unavailable"))
+    lock_held = []
+
+    async def record_lock(*args):
+        lock_held.append(c._lock.locked())
+
+    with (
+        patch.object(c, "_settle_locked", new=settle),
+        patch.object(
+            c, "_seal_due", new=AsyncMock(side_effect=record_lock)
+        ) as seal_due,
+        patch.object(rc, "_utc_now", return_value=now),
+    ):
+        await c._handle_event(
+            make_event(
+                occurred_at=datetime(2026, 5, 26, 10, 0, 5),
+                event_type=EVENT_TYPE_PHASE_TO_METERED,
+            )
+        )
+        with pytest.raises(RuntimeError, match="database unavailable"):
+            await c._handle_event(
+                make_event(
+                    occurred_at=closed_at,
+                    event_type=EVENT_TYPE_PHASE_LEFT_METERED,
+                )
+            )
+
+        await c._tick_once()
+
+    assert c._open[1].closed_at == closed_at
+    seal_due.assert_awaited_once_with(now, [1])
+    # Sealing runs under the collector lock, after the pending ids are taken.
+    assert lock_held == [True]
 
 
 @pytest.mark.asyncio
@@ -437,7 +478,7 @@ async def test_tick_drops_closed_window_after_bounded_settlement_failures():
 
     with (
         patch.object(c, "_settle_locked", new=settle),
-        patch.object(c, "_seal_due", new=AsyncMock()),
+        patch.object(c, "_seal_due", new=AsyncMock()) as seal_due,
         patch.object(rc, "_CLOSE_SETTLE_MAX_ATTEMPTS", 3),
         patch.object(rc, "logger") as logger,
     ):
@@ -463,6 +504,8 @@ async def test_tick_drops_closed_window_after_bounded_settlement_failures():
     assert 1 not in c._open
     assert settle.await_count == 4
     logger.error.assert_called_once()
+    # The dropped window is sealable in the same tick.
+    assert seal_due.await_args_list[-1].args[1] == []
 
 
 @pytest.mark.asyncio
@@ -764,7 +807,7 @@ async def metered_session():
     await engine.dispose()
 
 
-def _mu_row(bucket_hour: int):
+def _mu_row(bucket_hour: int, resource_id: Optional[int] = 1):
     from gpustack.schemas.metered_usage import (
         METER_INSTANCE_UPTIME,
         MeteredUsage,
@@ -773,8 +816,8 @@ def _mu_row(bucket_hour: int):
     return MeteredUsage(
         meter_key=METER_INSTANCE_UPTIME,
         resource_type=RESOURCE_TYPE_GPU_INSTANCE,
-        resource_id=1,
-        resource_name="g1",
+        resource_id=resource_id,
+        resource_name=f"g{resource_id}",
         bucket_start=datetime(2026, 6, 1, bucket_hour, 0, 0),
         quantity=3600,
         unit="seconds",
@@ -804,6 +847,38 @@ async def test_seal_due_seals_elapsed_only(metered_session):
     ).all()
     sealed = {r.bucket_start.hour: r.sealed_at is not None for r in rows}
     assert sealed == {10: True, 12: False}
+
+
+@pytest.mark.asyncio
+async def test_seal_due_excludes_resource_with_pending_close(metered_session):
+    from sqlmodel import select
+
+    from gpustack.schemas.metered_usage import (
+        METER_INSTANCE_UPTIME,
+        MeteredUsage,
+    )
+
+    now = datetime(2026, 6, 1, 12, 30, 0)
+    metered_session.add(_mu_row(10, resource_id=1))
+    metered_session.add(_mu_row(10, resource_id=2))
+    metered_session.add(_mu_row(10, resource_id=None))
+    await metered_session.commit()
+
+    await MeteredUsage.seal_due(
+        metered_session,
+        METER_INSTANCE_UPTIME,
+        now,
+        600,
+        exclude_resource_ids=[1],
+    )
+
+    rows = (
+        await metered_session.exec(
+            select(MeteredUsage).order_by(MeteredUsage.resource_id)
+        )
+    ).all()
+    sealed = {r.resource_id: r.sealed_at is not None for r in rows}
+    assert sealed == {1: False, 2: True, None: True}
 
 
 @pytest.mark.asyncio
@@ -854,7 +929,7 @@ async def test_close_tail_is_billed_once_after_failed_settlement(close_event_typ
     async def upsert_failing_on_close(*args, **kwargs):
         calls["n"] += 1
         await real_upsert(*args, **kwargs)
-        if calls["n"] == 2:  # the close settlement, before its commit
+        if calls["n"] in (2, 3):
             raise RuntimeError("database unavailable")
 
     opened = datetime(2026, 5, 26, 10, 0, 0)
@@ -863,7 +938,7 @@ async def test_close_tail_is_billed_once_after_failed_settlement(close_event_typ
         with (
             patch.object(rc, "async_session", lambda: _session_from(engine)),
             patch.object(c, "_upsert_bucket", new=upsert_failing_on_close),
-            patch.object(c, "_seal_due", new=AsyncMock()),
+            patch.object(rc.envs, "METERED_USAGE_SEAL_GRACE_SECONDS", 900),
         ):
             await c._handle_event(
                 make_event(occurred_at=opened, event_type=EVENT_TYPE_PHASE_TO_METERED)
@@ -876,12 +951,17 @@ async def test_close_tail_is_billed_once_after_failed_settlement(close_event_typ
                 await c._handle_event(
                     make_event(occurred_at=closed, event_type=close_event_type)
                 )
-            # A tick an hour later bills only up to the close time.
+            # The first retry is past the bucket's seal cutoff and still fails.
             with patch.object(
-                rc, "_utc_now", return_value=datetime(2026, 5, 26, 11, 15, 0)
+                rc, "_utc_now", return_value=datetime(2026, 5, 26, 11, 16, 0)
             ):
                 await c._tick_once()
-            # A redelivered close after recovery adds nothing.
+            # A later retry bills only up to the close time, then seals the bucket.
+            with patch.object(
+                rc, "_utc_now", return_value=datetime(2026, 5, 26, 11, 20, 0)
+            ):
+                await c._tick_once()
+            # A repeated close after recovery adds nothing.
             await c._handle_event(
                 make_event(occurred_at=closed, event_type=close_event_type)
             )
@@ -890,6 +970,7 @@ async def test_close_tail_is_billed_once_after_failed_settlement(close_event_typ
             rows = (await s.exec(select(MeteredUsage))).all()
         assert sum(r.quantity for r in rows) == 900
         assert max(rc._naive_utc(r.settled_until) for r in rows) == closed
+        assert all(r.sealed_at is not None for r in rows)
         assert 1 not in c._open
     finally:
         await engine.dispose()

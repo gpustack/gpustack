@@ -54,7 +54,7 @@ Query-side conversions
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from decimal import Decimal
-from typing import Any, ClassVar, Dict, Optional, Tuple
+from typing import Any, ClassVar, Collection, Dict, Optional, Tuple
 
 from pydantic import ConfigDict
 from sqlalchemy import (
@@ -64,6 +64,7 @@ from sqlalchemy import (
     Numeric,
     String,
     UniqueConstraint,
+    or_,
     update,
 )
 from sqlmodel import Field, SQLModel
@@ -264,6 +265,8 @@ class MeteredUsage(SQLModel, BaseModelMixin, table=True):
         meter_key: str,
         now: datetime,
         grace_seconds: int,
+        *,
+        exclude_resource_ids: Optional[Collection[int]] = None,
     ) -> None:
         """Seal every still-open bucket whose hour has fully elapsed.
 
@@ -272,18 +275,25 @@ class MeteredUsage(SQLModel, BaseModelMixin, table=True):
         so nothing more can land in it. Run on the collector tick *after*
         settling, so a still-running resource's current hour is written before
         it becomes eligible. Idempotent — only NULL ``sealed_at`` rows of this
-        meter are touched.
+        meter are touched. A resource whose closed window has not settled is
+        excluded so its retry can still land; it is sealed on the first
+        sealing pass after that window settles or is dropped.
         """
         cutoff = now - timedelta(hours=1, seconds=grace_seconds)
-        await session.exec(
-            update(cls)
-            .where(
-                cls.meter_key == meter_key,
-                cls.sealed_at.is_(None),
-                cls.bucket_start <= cutoff,
+        conditions = [
+            cls.meter_key == meter_key,
+            cls.sealed_at.is_(None),
+            cls.bucket_start <= cutoff,
+        ]
+        if exclude_resource_ids:
+            # resource_id is nullable; NOT IN alone would also skip NULL rows.
+            conditions.append(
+                or_(
+                    cls.resource_id.is_(None),
+                    cls.resource_id.not_in(list(exclude_resource_ids)),
+                )
             )
-            .values(sealed_at=now)
-        )
+        await session.exec(update(cls).where(*conditions).values(sealed_at=now))
         await session.commit()
 
 

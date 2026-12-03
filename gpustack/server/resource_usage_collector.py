@@ -48,7 +48,7 @@ import logging
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from decimal import Decimal
-from typing import Any, Dict, Optional
+from typing import Any, Collection, Dict, Optional
 from sqlalchemy import func
 from sqlmodel import select
 
@@ -119,9 +119,9 @@ _TYPE_LOOKUP_MAX_ATTEMPTS = 20
 # dropped (with an ERROR) after this many failed ticks, so a permanent failure
 # is not retried and logged forever. That is about a day at the default 300 s
 # tick (less if the interval is lowered), so a tail outlasts a long database
-# outage: while the database is down, sealing fails too, and the hour is still
-# open when the retry succeeds. If only this window's settlement fails while
-# sealing works, the tail is lost once its hour is sealed.
+# outage. The resource's buckets are left out of sealing while the window is
+# pending, so the hour is still open when the retry succeeds; they are sealed
+# on the first sealing pass after the window settles or is dropped.
 _CLOSE_SETTLE_MAX_ATTEMPTS = 288
 
 
@@ -973,9 +973,17 @@ class ResourceUsageCollector:
                             "resource_usage_collector: tick settle failed id=%s",
                             resource_id,
                         )
-        # Seal fully-elapsed buckets *after* settling, so a still-running
-        # instance's current hour is written before it becomes eligible.
-        await self._seal_due(now)
+            pending_ids = [
+                resource_id
+                for resource_id, window in self._open.items()
+                if window.closed_at is not None
+            ]
+            # Seal fully-elapsed buckets *after* settling, so a still-running
+            # instance's current hour is written before it becomes eligible.
+            # Instances with a pending closed window stay open for their retry;
+            # sealing under the lock keeps a close that fails meanwhile from
+            # being sealed before it is excluded.
+            await self._seal_due(now, pending_ids)
 
     @staticmethod
     def _note_close_settle_failure(window: _OpenWindow) -> bool:
@@ -990,6 +998,7 @@ class ResourceUsageCollector:
             resource_id,
             window.closed_at,
             window.settled_through or window.window_start,
+            exc_info=True,
         )
 
     async def _retry_type_lookups(self) -> None:
@@ -1018,7 +1027,9 @@ class ResourceUsageCollector:
         except Exception:
             logger.exception("resource_usage_collector: type lookup retry failed")
 
-    async def _seal_due(self, now: datetime) -> None:
+    async def _seal_due(
+        self, now: datetime, exclude_resource_ids: Collection[int] = ()
+    ) -> None:
         try:
             async with async_session() as session:
                 await MeteredUsage.seal_due(
@@ -1026,6 +1037,7 @@ class ResourceUsageCollector:
                     METER_INSTANCE_UPTIME,
                     now,
                     envs.METERED_USAGE_SEAL_GRACE_SECONDS,
+                    exclude_resource_ids=exclude_resource_ids,
                 )
         except Exception:
             logger.exception("resource_usage_collector: seal failed")

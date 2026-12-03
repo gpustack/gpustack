@@ -15,7 +15,7 @@ import asyncio
 import logging
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Dict, Optional
+from typing import Collection, Dict, Optional
 
 from sqlalchemy import func
 from sqlmodel import select
@@ -55,9 +55,9 @@ logger = logging.getLogger(__name__)
 # dropped (with an ERROR) after this many failed ticks, so a permanent failure
 # is not retried and logged forever. That is about a day at the default 300 s
 # tick (less if the interval is lowered), so a tail outlasts a long database
-# outage: while the database is down, sealing fails too, and the hour is still
-# open when the retry succeeds. If only this window's settlement fails while
-# sealing works, the tail is lost once its hour is sealed.
+# outage. The resource's buckets are left out of sealing while the window is
+# pending, so the hour is still open when the retry succeeds; they are sealed
+# on the first sealing pass after the window settles or is dropped.
 _CLOSE_SETTLE_MAX_ATTEMPTS = 288
 
 
@@ -323,8 +323,16 @@ class StorageUsageCollector:
                             "volume_id=%s",
                             volume_id,
                         )
-        # Seal fully-elapsed buckets after settling (see MeteredUsage.seal_due).
-        await self._seal_due(now)
+            pending_ids = [
+                volume_id
+                for volume_id, vol in self._open.items()
+                if vol.closed_at is not None
+            ]
+            # Seal fully-elapsed buckets after settling (see
+            # MeteredUsage.seal_due). Volumes with a pending closed window stay
+            # open for their retry; sealing under the lock keeps a close that
+            # fails meanwhile from being sealed before it is excluded.
+            await self._seal_due(now, pending_ids)
 
     @staticmethod
     def _note_close_settle_failure(vol: _OpenVolume) -> bool:
@@ -339,9 +347,12 @@ class StorageUsageCollector:
             volume_id,
             vol.closed_at,
             vol.settled_through or vol.window_start,
+            exc_info=True,
         )
 
-    async def _seal_due(self, now: datetime) -> None:
+    async def _seal_due(
+        self, now: datetime, exclude_resource_ids: Collection[int] = ()
+    ) -> None:
         try:
             async with async_session() as session:
                 await MeteredUsage.seal_due(
@@ -349,6 +360,7 @@ class StorageUsageCollector:
                     METER_STORAGE_CAPACITY,
                     now,
                     envs.METERED_USAGE_SEAL_GRACE_SECONDS,
+                    exclude_resource_ids=exclude_resource_ids,
                 )
         except Exception:
             logger.exception("storage_usage_collector: seal failed")

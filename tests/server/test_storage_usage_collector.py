@@ -232,7 +232,44 @@ async def test_tick_retries_failed_delete_only_through_close_time():
 
     assert 88 not in c._open
     assert [args.args[1] for args in settle.await_args_list] == [closed_at, closed_at]
-    seal_due.assert_awaited_once_with(now)
+    seal_due.assert_awaited_once_with(now, [])
+
+
+@pytest.mark.asyncio
+async def test_tick_excludes_failed_delete_from_sealing():
+    c = StorageUsageCollector()
+    closed_at = datetime(2026, 5, 27, 17, 0, 0)
+    now = datetime(2026, 5, 27, 18, 0, 0)
+    settle = AsyncMock(side_effect=RuntimeError("database unavailable"))
+    lock_held = []
+
+    async def record_lock(*args):
+        lock_held.append(c._lock.locked())
+
+    with (
+        patch.object(c, "_settle_locked", new=settle),
+        patch.object(
+            c, "_seal_due", new=AsyncMock(side_effect=record_lock)
+        ) as seal_due,
+        patch.object(sc, "_utc_now", return_value=now),
+    ):
+        await c._handle_event(
+            make_pv_event(
+                occurred_at=datetime(2026, 5, 26, 17, 0, 0),
+                event_type=EVENT_TYPE_CREATED,
+            )
+        )
+        with pytest.raises(RuntimeError, match="database unavailable"):
+            await c._handle_event(
+                make_pv_event(occurred_at=closed_at, event_type=EVENT_TYPE_DELETED)
+            )
+
+        await c._tick_once()
+
+    assert c._open[88].closed_at == closed_at
+    seal_due.assert_awaited_once_with(now, [88])
+    # Sealing runs under the collector lock, after the pending ids are taken.
+    assert lock_held == [True]
 
 
 @pytest.mark.asyncio
@@ -243,7 +280,7 @@ async def test_tick_drops_closed_volume_after_bounded_settlement_failures():
 
     with (
         patch.object(c, "_settle_locked", new=settle),
-        patch.object(c, "_seal_due", new=AsyncMock()),
+        patch.object(c, "_seal_due", new=AsyncMock()) as seal_due,
         patch.object(sc, "_CLOSE_SETTLE_MAX_ATTEMPTS", 3),
         patch.object(sc, "logger") as logger,
     ):
@@ -269,6 +306,8 @@ async def test_tick_drops_closed_volume_after_bounded_settlement_failures():
     assert 88 not in c._open
     assert settle.await_count == 4
     logger.error.assert_called_once()
+    # The dropped window is sealable in the same tick.
+    assert seal_due.await_args_list[-1].args[1] == []
 
 
 @pytest.mark.asyncio
