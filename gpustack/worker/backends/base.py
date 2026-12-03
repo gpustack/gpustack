@@ -92,6 +92,7 @@ from gpustack.utils import platform
 from gpustack.observability.trace_proxy import configure_engine_trace_proxy_env
 from gpustack.utils.version import pick_runtime_version
 from gpustack.utils.runtime import transform_workload_plan
+from gpustack.worker.docker_daemon import docker_daemon_report_fields
 from gpustack.worker.log_export import pod_log_labels
 from gpustack.worker.pd_injection import (
     PDInjection,
@@ -449,7 +450,10 @@ class InferenceServer(ABC):
             return self._clientset.model_instances.report_workloads(
                 id=id,
                 report=build_member_state_report(
-                    self._model_instance, self._worker.id, **kwargs
+                    self._model_instance,
+                    self._worker.id,
+                    **docker_daemon_report_fields(self._model_instance),
+                    **kwargs,
                 ),
             )
         mi_public = self._clientset.model_instances.get(id=id)
@@ -461,7 +465,9 @@ class InferenceServer(ABC):
                 raise RuntimeError("Instance generation changed during preparation")
             return self._clientset.model_instances.report_workloads(
                 id=id,
-                report=managed_instance_update(current, **kwargs),
+                report=managed_instance_update(
+                    current, **docker_daemon_report_fields(current), **kwargs
+                ),
             )
 
         mi = ModelInstanceUpdate(**mi_public.model_dump())

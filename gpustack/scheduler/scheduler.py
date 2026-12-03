@@ -9,7 +9,7 @@ from weakref import WeakValueDictionary
 from sqlmodel.ext.asyncio.session import AsyncSession
 from sqlmodel import select
 from sqlalchemy import JSON, Text, and_, cast, or_, type_coerce
-from sqlalchemy.orm import selectinload
+from sqlalchemy.orm import load_only, selectinload
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.interval import IntervalTrigger
 
@@ -19,9 +19,13 @@ from gpustack.policies.candidate_selectors.base_candidate_selector import (
 from gpustack.policies.scorers.pairing_affinity_scorer import PairingAffinityScorer
 from gpustack.policies.scorers.placement_scorer import PlacementScorer
 from gpustack.server.cache_service_resources import load_resource_view
-from gpustack.server.docker_gpu_claims import physical_gpu_claim_matches
+from gpustack.server.docker_gpu_claims import (
+    physical_gpu_claim_matches,
+    possible_worker_gpu_bindings,
+)
 from gpustack.policies.docker_slice import (
     DockerGPUFilter,
+    allocations_on_gpu,
     devices,
     slice_candidate,
     slice_claim,
@@ -710,9 +714,12 @@ def _candidate_cuda_devices(candidates, workers):
         bindings = [(candidate.worker.id, candidate)]
         bindings.extend((s.worker_id, s) for s in candidate.subordinate_workers or [])
         for wid, binding in bindings:
+            worker = workers.get(wid)
+            if worker is None:
+                return None, None
             if (binding.gpu_type or candidate.gpu_type) not in (None, "cuda"):
                 continue
-            inventory = devices(workers[wid])
+            inventory = devices(worker)
             indexes = set(binding.gpu_indexes or [])
             assigned = [
                 g
@@ -723,7 +730,7 @@ def _candidate_cuda_devices(candidates, workers):
                 if any(g.docker_slice_supported for g in inventory):
                     return None, None
                 unresolved.add(wid)
-            placements.extend((candidate, binding, workers[wid], g) for g in assigned)
+            placements.extend((candidate, binding, worker, g) for g in assigned)
     return placements, unresolved
 
 
@@ -746,6 +753,17 @@ async def _docker_gpu_admitted(session, model, candidates, workers):
     sliced = [c for c in candidates.values() if slice_claim(c)]
     if not placements and not sliced and not unresolved:
         return True
+    protected = [gpu.uuid for _, _, _, gpu in placements if gpu.docker_slice_supported]
+    if protected:
+        # Independent worker locks cannot serialize two live registrations
+        # advertising the same GPU. A retired registration has no ownership
+        # of its own; its outstanding instance bindings are still checked below.
+        reported = await Worker.all_by_fields(session, {"deleted_at": None})
+        if len(protected) != len(set(protected)) or any(
+            sum(any(g.uuid == uuid for g in devices(w)) for w in reported) > 1
+            for uuid in protected
+        ):
+            return False
     # Read only deployment intent so the caller's ORM snapshot remains intact.
     current = (
         await session.exec(
@@ -776,29 +794,16 @@ async def _docker_gpu_admitted(session, model, candidates, workers):
         bindings = _docker_daemon_bindings(workers, [worker.id])
         if bindings is None:
             return False
-        # Two Worker registrations advertising the same physical card cannot
-        # provide independent ownership or ordinary-workload accounting.
-        reported = await Worker.all(session)
-        if any(
-            w.id != worker.id and any(g.uuid == gpu.uuid for g in devices(w))
-            for w in reported
-        ):
-            return False
-        subordinate = type_coerce(ModelInstance.distributed_servers, JSON)[
-            "subordinate_workers"
-        ][0]["worker_id"].as_integer()
         bound = list(
             (
                 await session.exec(
                     select(ModelInstance)
                     .where(
                         or_(
-                            ModelInstance.worker_id == worker.id,
-                            physical_gpu_claim_matches([gpu.uuid]),
-                            and_(
-                                ModelInstance.cluster_id == worker.cluster_id,
-                                subordinate.is_not(None),
+                            possible_worker_gpu_bindings(
+                                [worker.id], [worker.cluster_id]
                             ),
+                            physical_gpu_claim_matches([gpu.uuid]),
                         )
                     )
                     .order_by(ModelInstance.id)
@@ -838,38 +843,47 @@ async def _admit_whole_docker_candidates(
     daemon_ids = type_coerce(ModelInstance.computed_resource_claim, JSON)[
         'docker_daemon_ids'
     ]
-    leases = (
+    conditions = [
+        and_(claim_uuid.is_not(None), ModelInstance.worker_id.in_(list(workers))),
+        *(
+            cast(daemon_ids, Text).contains(json.dumps(d), autoescape=True)
+            for d in unresolved_daemons
+        ),
+    ]
+    if uuids:
+        # Whole-card UUIDs can live on either a primary or a subordinate,
+        # and may belong to an earlier Worker registration.
+        conditions.append(physical_gpu_claim_matches(uuids))
+    protected_workers = {w.id for _, _, w, g in placements if g.docker_slice_supported}
+    if protected_workers or unresolved:
+        # Include historical index-only bindings on these Workers.
+        relevant = protected_workers | unresolved
+        conditions.append(
+            possible_worker_gpu_bindings(
+                relevant, {workers[wid].cluster_id for wid in relevant}
+            )
+        )
+    rows = (
         await session.exec(
-            select(
-                ModelInstance.worker_id,
-                claim_uuid,
-                ModelInstance.computed_resource_claim,
+            select(ModelInstance)
+            .options(
+                load_only(
+                    ModelInstance.worker_id,
+                    ModelInstance.gpu_type,
+                    ModelInstance.gpu_indexes,
+                    ModelInstance.computed_resource_claim,
+                    ModelInstance.distributed_servers,
+                )
             )
-            .where(
-                claim_uuid.is_not(None),
-                or_(
-                    claim_uuid.in_(uuids),
-                    ModelInstance.worker_id.in_(list(workers)),
-                    *(
-                        cast(daemon_ids, Text).contains(
-                            json.dumps(daemon_id), autoescape=True
-                        )
-                        for daemon_id in unresolved_daemons
-                    ),
-                ),
-            )
+            .where(or_(*conditions))
             .order_by(ModelInstance.id)
             .with_for_update()
+            .execution_options(populate_existing=True)
         )
     ).all()
-    if any(
-        uuid in uuids
-        or worker_id in unresolved
-        or unresolved_daemons.intersection((claim.docker_daemon_ids or {}).values())
-        for worker_id, uuid, claim in leases
-    ):
+    if _whole_docker_conflicts(rows, placements, unresolved, unresolved_daemons):
         return False
-    workers_with_leases = {wid for wid, _, _ in leases}
+    workers_with_leases = {row.worker_id for row in rows if slice_claim(row)}
     for candidate in candidates.values():
         assigned = [
             (binding, gpu) for c, binding, _, gpu in placements if c is candidate
@@ -899,6 +913,25 @@ async def _admit_whole_docker_candidates(
                 gpu.index: gpu.uuid,
             }
     return True
+
+
+def _whole_docker_conflicts(rows, placements, unresolved, unresolved_daemons):
+    exclusive_rows = []
+    for row in rows:
+        claim = row.computed_resource_claim
+        if not claim or not (claim.docker_slice or claim.docker_slice_exclusive):
+            continue
+        if unresolved.intersection(
+            member_worker_ids(row)
+        ) or unresolved_daemons.intersection((claim.docker_daemon_ids or {}).values()):
+            return True
+        exclusive_rows.append(row)
+    for _, _, worker, gpu in placements:
+        holders = rows if gpu.docker_slice_supported else exclusive_rows
+        whole, memory, _ = allocations_on_gpu(holders, worker, gpu)
+        if whole or memory:
+            return True
+    return False
 
 
 async def _lock_scheduling_admission(

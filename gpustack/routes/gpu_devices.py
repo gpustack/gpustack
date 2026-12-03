@@ -12,7 +12,10 @@ from gpustack.api.tenant import (
 )
 from gpustack.server.bus import Event, EventType
 from gpustack.server.db import async_session
-from gpustack.server.docker_gpu_claims import physical_gpu_claim_matches
+from gpustack.server.docker_gpu_claims import (
+    physical_gpu_claim_matches,
+    possible_worker_gpu_bindings,
+)
 from gpustack.server.deps import SessionDep, TenantContextDep
 from gpustack.server.worker_allocated_cache import (
     get_worker_vram_allocated,
@@ -130,8 +133,9 @@ async def _add_docker_slice_capacity(session, items):
         return
     cluster_ids = {supported[key][0].cluster_id for key in visible}
     uuids = sorted({uuid for _, uuid in visible})
-    # Only read allocation columns. Other clusters can contribute a binding
-    # to an authorized UUID, but no instance or tenant details leave this API.
+    # Remaining capacity is a property of a visible physical card: count all
+    # holders, including other tenants. Only the aggregate is returned.
+    worker_ids = {wid for wid, _ in visible}
     columns = load_only(
         ModelInstance.id,
         ModelInstance.worker_id,
@@ -147,7 +151,9 @@ async def _add_docker_slice_capacity(session, items):
         duplicates.update(await _duplicate_device_registrations(session, batch))
         condition = physical_gpu_claim_matches(batch)
         if start == 0:
-            condition = or_(ModelInstance.cluster_id.in_(cluster_ids), condition)
+            condition = or_(
+                possible_worker_gpu_bindings(worker_ids, cluster_ids), condition
+            )
         matches = await ModelInstance.all_by_fields(
             session, extra_conditions=[condition], options=[columns]
         )
@@ -182,7 +188,7 @@ async def _add_docker_slice_capacity(session, items):
 async def _duplicate_device_registrations(session, uuids):
     matches = await session.exec(
         select(GPUDevice.uuid)
-        .where(GPUDevice.uuid.in_(uuids))
+        .where(GPUDevice.uuid.in_(uuids), GPUDevice.deleted_at.is_(None))
         .group_by(GPUDevice.uuid)
         .having(func.count(distinct(GPUDevice.worker_id)) > 1)
     )

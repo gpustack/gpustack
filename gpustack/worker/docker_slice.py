@@ -43,6 +43,7 @@ _HOSTPID_BROKER = _LIBRARY_DIRECTORY / "hostpid-broker"
 _RUNNER_DIRECTORY = PurePosixPath("/opt/gpustack-docker-slice")
 _BROKER_DIRECTORY = DOCKER_SLICE_BROKER_DIRECTORY
 _BROKER_CONTAINER_NAME = DOCKER_SLICE_BROKER_NAME
+_BROKER_UID_GID = 65535
 _BROKER_ENTRYPOINT = str(_RUNNER_DIRECTORY / "hostpid-broker")
 SLICE_ENTRYPOINT = str(_RUNNER_DIRECTORY / "start")
 _GPU_UUID_PATTERN = re.compile(
@@ -172,9 +173,6 @@ def _docker_slice_runtime_available() -> bool:
 
 
 def _slice_mount_allowed(mount: dict[str, Any]) -> bool:
-    target = PurePosixPath(mount["Target"])
-    if target == PurePosixPath("/tmp"):
-        return False
     protected = (
         PurePosixPath("/dev"),
         PurePosixPath("/proc"),
@@ -184,20 +182,40 @@ def _slice_mount_allowed(mount: dict[str, Any]) -> bool:
         PurePosixPath("/etc/ld.so.preload"),
         _RUNNER_DIRECTORY,
     )
-    return not any(
-        target.is_relative_to(path) or path.is_relative_to(target) for path in protected
-    )
+    paths = [mount["Target"]]
+    source = mount.get("Source") or ""
+    if mount.get("Type") == "bind" or source.startswith("/"):
+        paths.append(source)
+    for raw in paths:
+        path = PurePosixPath("/" + raw.lstrip("/"))
+        if (
+            not raw.startswith("/")
+            or ".." in path.parts
+            or path == PurePosixPath("/tmp")
+        ):
+            return False
+        if any(path.is_relative_to(p) or p.is_relative_to(path) for p in protected):
+            return False
+    return True
 
 
 def _slice_mounts(mounts, model_paths):
     kept = [mount for mount in mounts if _slice_mount_allowed(mount)]
     tmp = PurePosixPath("/tmp")
-    parent = next((m for m in mounts if PurePosixPath(m["Target"]) == tmp), None)
-    if parent is None:
-        return kept
     for path in sorted({PurePosixPath(p) for p in model_paths if p}):
-        if not path.is_relative_to(tmp):
+        # Docker resolves nested mounts using the most specific container target.
+        parent = max(
+            (m for m in mounts if path.is_relative_to(m["Target"])),
+            key=lambda m: len(PurePosixPath(m["Target"]).parts),
+            default=None,
+        )
+        if parent is None or parent in kept:
             continue
+        if PurePosixPath(parent["Target"]) != tmp:
+            raise OperationError(
+                f"Docker GPU slice model path {path} uses a protected mount; "
+                "bind the model separately from an allowed host directory"
+            )
         if path == tmp or ".." in path.parts:
             raise OperationError(
                 "Docker GPU slice requires a model path inside a dedicated /tmp subdirectory"
@@ -208,14 +226,17 @@ def _slice_mounts(mounts, model_paths):
             raise OperationError(
                 f"Bind the model path {path} separately for the Docker GPU slice"
             )
-        kept.append(
-            docker.types.Mount(
-                type="bind",
-                source=str(PurePosixPath(parent["Source"]) / path.relative_to(tmp)),
-                target=str(path),
-                read_only=bool(parent.get("ReadOnly")),
-            )
+        model_mount = docker.types.Mount(
+            type="bind",
+            source=str(PurePosixPath(parent["Source"]) / path.relative_to(tmp)),
+            target=str(path),
+            read_only=bool(parent.get("ReadOnly")),
         )
+        if not _slice_mount_allowed(model_mount):
+            raise OperationError(
+                f"Docker GPU slice model path {path} uses a protected mount"
+            )
+        kept.append(model_mount)
     return kept
 
 
@@ -282,7 +303,8 @@ def _slice_archive(broker: bool = False) -> bytes:
             # Other containers mount the same volume read-only.
             socket_dir = tarfile.TarInfo(_BROKER_DIRECTORY.lstrip("/") + "/ipc")
             socket_dir.type = tarfile.DIRTYPE
-            socket_dir.mode = 0o1777
+            socket_dir.uid = socket_dir.gid = _BROKER_UID_GID
+            socket_dir.mode = 0o755
             archive.addfile(socket_dir)
         for name, (mode, content) in files.items():
             entry = tarfile.TarInfo(f"{folder}/{name}")
@@ -350,7 +372,7 @@ class DockerSliceDeployer(DockerDeployer):
         mirror = self._mutate_create_options
 
         def configure(options):
-            component = options.get("labels", {}).get(_LABEL_COMPONENT_NAME)
+            component = (options.get("labels") or {}).get(_LABEL_COMPONENT_NAME)
             broker_mounts = [
                 mount
                 for mount in (options.get("mounts") or [])
@@ -366,7 +388,7 @@ class DockerSliceDeployer(DockerDeployer):
                     network_mode="none",
                     ipc_mode="private",
                     privileged=False,
-                    user="65535:65535",
+                    user=f"{_BROKER_UID_GID}:{_BROKER_UID_GID}",
                     cap_drop=["ALL"],
                     security_opt=["no-new-privileges:true"],
                     healthcheck={"test": ["NONE"]},

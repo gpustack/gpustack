@@ -69,9 +69,9 @@ def docker_cache_inventory_on(client):
     if client is None:
         return None
     try:
-        records = client.api.containers(
-            all=True, filters={"label": [f"{_LABEL_COMPONENT}=run"]}
-        )
+        # Include older cache workloads without a component label in the same
+        # Engine snapshot as new RUN containers, including those awaiting start.
+        records = client.api.containers(all=True)
     except (docker.errors.DockerException, RequestException):
         return None
     return docker_cache_inventory(records, docker_slice_opted_in())
@@ -83,6 +83,9 @@ def docker_cache_inventory(records, opted_in: bool) -> DockerCacheInventory:
     transfer_ids = set()
     for record in records:
         labels = record.get("Labels") or {}
+        if labels.get(_LABEL_COMPONENT) not in (None, "", "run"):
+            # Pause and restart helpers inherit the workload's cache labels.
+            continue
         if (
             labels.get(DOCKER_GPU_SLICE_LABEL) == "true"
             or labels.get(_LABEL_COMPONENT_NAME) == DOCKER_SLICE_BROKER_NAME
@@ -246,9 +249,10 @@ class AllocatedDockerDeployer(DockerDeployer):
                 NVIDIA_VISIBLE_DEVICES=visible or "void",
                 CUDA_VISIBLE_DEVICES=",".join(str(i) for i in range(len(uuids))),
             )
-            result.setdefault("labels", {})[_DEVICE_POLICY] = _allocation_label(
-                assignment
-            )
+            result["labels"] = {
+                **(result.get("labels") or {}),
+                _DEVICE_POLICY: _allocation_label(assignment),
+            }
             return result
 
         self._mutate_create_options = configure
@@ -294,8 +298,8 @@ class GPUCacheDockerDeployer(AllocatedDockerDeployer):
             # The Runtime may have returned a named container that already
             # existed. Its labels still have to make it visible to the slice gate.
             if any(
-                item.labels.get("type") != CACHE_SERVICE_WORKLOAD_TYPE
-                or item.labels.get(_LABEL_COMPONENT) != "run"
+                (item.labels or {}).get("type") != CACHE_SERVICE_WORKLOAD_TYPE
+                or (item.labels or {}).get(_LABEL_COMPONENT) != "run"
                 for item in container
             ):
                 raise OperationError("Could not verify GPU cache RUN container labels")

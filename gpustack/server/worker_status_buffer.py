@@ -22,6 +22,7 @@ heartbeat_flush_buffer_lock = asyncio.Lock()
 # Buffer to store worker status updates: {worker_id: input_dict}
 worker_status_flush_buffer: Dict[int, dict] = {}
 worker_status_flush_buffer_lock = asyncio.Lock()
+_pending_inventory_invalidations: Set[int] = set()
 
 
 async def flush_heartbeats():
@@ -57,7 +58,7 @@ async def flush_heartbeats():
         logger.error(f"Error flushing heartbeats to DB: {e}")
 
 
-async def flush_worker_status():
+async def _persist_worker_status():
     """
     Flush worker status updates to the database periodically.
     Uses batch_update to update multiple workers with different status data.
@@ -88,10 +89,24 @@ async def flush_worker_status():
                     remapped.append(worker.id)
 
             await WorkerService(session).batch_update(workers)
-            for worker_id in remapped:
-                await invalidate_worker_inventory(worker_id)
+            _pending_inventory_invalidations.update(remapped)
     except Exception as e:
         logger.error(f"Error flushing worker status to DB: {e}")
+
+
+async def flush_worker_status():
+    await _persist_worker_status()
+    # Keep retrying cache failures independently of subsequent status packets.
+    pending = _pending_inventory_invalidations.copy()
+    _pending_inventory_invalidations.clear()
+    for worker_id in pending:
+        try:
+            await invalidate_worker_inventory(worker_id)
+        except Exception:
+            _pending_inventory_invalidations.add(worker_id)
+            logger.exception(
+                "Failed to invalidate GPU inventory for worker %s", worker_id
+            )
 
 
 async def flush_worker_status_to_db():

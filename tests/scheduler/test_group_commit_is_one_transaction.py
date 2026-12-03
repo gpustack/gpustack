@@ -31,6 +31,16 @@ def server_version(monkeypatch):
     )
 
 
+@pytest.fixture(autouse=True)
+def docker_admission(monkeypatch):
+    # The session doubles in this suite model the group transaction and cohort
+    # locks. Physical-device admission uses a database in test_docker_gpu_admission.
+    monkeypatch.setattr(
+        'gpustack.scheduler.scheduler._docker_gpu_admitted',
+        AsyncMock(return_value=True),
+    )
+
+
 def _model():
     model = Model(
         name="llm", source=SourceEnum.HUGGING_FACE, huggingface_repo_id="org/repo"

@@ -2095,7 +2095,28 @@ def _docker_slice_instance(worker_id):
     return instance
 
 
-@pytest.mark.parametrize("has_engine", [True, False])
+@pytest.mark.parametrize("writer", ["manager", "backend"])
+def test_managed_diagnostic_reports_observed_engine(manager, monkeypatch, writer):
+    serve, client = manager
+    mi = _docker_slice_instance(serve._worker_id)
+    mi.computed_resource_claim.docker_daemon_ids = {serve._worker_id: "assigned-engine"}
+    mi.distributed_servers = DistributedServers(workloads=[])
+    client.model_instances.get.return_value = mi
+    monkeypatch.setattr(
+        "gpustack.worker.docker_daemon.read_docker_daemon_id", lambda: "observed-engine"
+    )
+
+    if writer == "manager":
+        ServeManager._update_model_instance(serve, mi.id, backend_version="1.2.3")
+    else:
+        backend = SimpleNamespace(_model_instance=mi, _clientset=client)
+        InferenceServer._update_model_instance(backend, mi.id, backend_version="1.2.3")
+    report = client.model_instances.report_workloads.call_args.kwargs["report"]
+    assert report.docker_daemon_id == "observed-engine"
+    assert report.backend_version == "1.2.3"
+
+
+@pytest.mark.parametrize("has_engine", [True, False, None])
 def test_docker_slice_requires_its_serving_container(manager, monkeypatch, has_engine):
     from gpustack_runtime.deployer.docker import (
         DockerWorkloadStatus,
@@ -2119,6 +2140,8 @@ def test_docker_slice_requires_its_serving_container(manager, monkeypatch, has_e
     if has_engine:
         containers.append(container("default", "run"))
     workload = DockerWorkloadStatus(instance.name, containers)
+    if has_engine is None:
+        workload.loggable = None
     assert workload.state == WorkloadStatusStateEnum.RUNNING
     monkeypatch.setattr(
         "gpustack.worker.serve_manager.get_workload", lambda name: workload
@@ -2140,22 +2163,28 @@ def test_docker_slice_requires_its_serving_container(manager, monkeypatch, has_e
 
 
 @pytest.mark.parametrize(
-    'stale_change', ['worker_id', 'restart_count', 'draining_since']
+    'stale_change',
+    ['worker_id', 'restart_count', 'draining_since', 'docker_daemon_ids'],
 )
 def test_docker_slice_rechecks_server_before_restarting(manager, stale_change):
     serve, client = manager
     queued = _docker_slice_instance(serve._worker_id)
     queued.state = ModelInstanceStateEnum.SCHEDULED
     current = queued.model_copy(deep=True)
-    setattr(
-        current,
-        stale_change,
-        {
-            'worker_id': 100,
-            'restart_count': 1,
-            'draining_since': datetime.now(timezone.utc),
-        }[stale_change],
-    )
+    if stale_change == 'docker_daemon_ids':
+        current.computed_resource_claim.docker_daemon_ids = {
+            serve._worker_id: 'other-engine'
+        }
+    else:
+        setattr(
+            current,
+            stale_change,
+            {
+                'worker_id': 100,
+                'restart_count': 1,
+                'draining_since': datetime.now(timezone.utc),
+            }[stale_change],
+        )
     client.model_instances.get.return_value = current
     with (
         patch.object(serve, '_stop_model_instance') as stop,

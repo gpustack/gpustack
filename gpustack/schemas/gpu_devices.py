@@ -41,6 +41,8 @@ class GPUDeviceListParams(ListParams):
 
 
 class DockerSliceCapacity(BaseModel):
+    """Remaining capacity on a visible physical GPU after allocations by all tenants."""
+
     memory_bytes: int
     compute_percent: int
     whole_card_busy: bool

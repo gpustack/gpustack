@@ -147,7 +147,10 @@ from gpustack.utils.model_ports import model_port_requests
 from gpustack.worker.pd_injection import band_specs_for
 from gpustack.server.bus import Event, EventType
 from gpustack.worker.inference_backend_manager import InferenceBackendManager
-from gpustack.worker.docker_daemon import read_docker_daemon_id
+from gpustack.worker.docker_daemon import (
+    docker_daemon_report_fields,
+    read_docker_daemon_id,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -726,6 +729,8 @@ class ServeManager(ContainerLogPersister):
         return ModelInstance.model_validate(result)
 
     def _verify_docker_daemon(self, mi: ModelInstance) -> Optional[str]:
+        # A workload observation may release a physical allocation. Never reuse
+        # an identity from a previous observation or before an absence check.
         if not model_instance_requires_docker_gpu_stop(mi):
             return None
         assigned = model_instance_docker_daemon_ids(mi).get(self._worker_id)
@@ -2053,6 +2058,7 @@ class ServeManager(ContainerLogPersister):
                     return False
                 if current is None:
                     return self._finish_legacy_stop(mi, delete_logs)
+                # The Engine may have changed while runtime absence was being checked.
                 daemon_id = self._verify_docker_daemon(mi)
                 worker = self._clientset.workers.get(self._worker_id, use_cache=False)
                 if worker.state not in (
@@ -2406,7 +2412,7 @@ class ServeManager(ContainerLogPersister):
                 missing_slice_engine = (
                     model_instance_has_docker_slice(model_instance)
                     and isinstance(workload, DockerWorkloadStatus)
-                    and not any(op.name == "default" for op in workload.loggable)
+                    and not any(op.name == "default" for op in workload.loggable or [])
                 )
                 if (
                     not missing_slice_engine
@@ -5237,8 +5243,8 @@ class ServeManager(ContainerLogPersister):
         ):
             return
         self._verify_docker_daemon(current)
-        self._stop_model_instance(mi, clear_restart_backoff=False)
-        self._start_model_instance(mi)
+        self._stop_model_instance(current, clear_restart_backoff=False)
+        self._start_model_instance(current)
 
     def _update_model(self, id: int, **kwargs):
         """
@@ -5265,7 +5271,9 @@ class ServeManager(ContainerLogPersister):
         if self._uses_group_recovery(mi):
             return self._clientset.model_instances.report_workloads(
                 id=mi.id,
-                report=build_member_state_report(mi, self._worker_id, **fields),
+                report=build_member_state_report(
+                    mi, self._worker_id, **docker_daemon_report_fields(mi), **fields
+                ),
             )
         readiness = fields.get(
             "state", mi.state
@@ -5332,7 +5340,9 @@ class ServeManager(ContainerLogPersister):
                     raise RuntimeError("Instance generation changed during preparation")
                 return self._clientset.model_instances.report_workloads(
                     id=id,
-                    report=managed_instance_update(current, **kwargs),
+                    report=managed_instance_update(
+                        current, **docker_daemon_report_fields(current), **kwargs
+                    ),
                 )
 
             mi = ModelInstanceUpdate(**mi_public.model_dump())

@@ -124,10 +124,20 @@ async def _resolve_managed_endpoint(
             "docker_host_transfer_cache_ids",
             (),
         )
-        if target.id in host_transfer_ids and node_local:
+        if target.id in host_transfer_ids:
+            if not node_local:
+                return None, (
+                    "LMCache CPU host transfer listens on loopback on the cache worker; "
+                    "remote instances start without shared KV cache"
+                )
             params["mp_transfer_mode"] = DOCKER_CACHE_HOST_TRANSFER
             host = DOCKER_CACHE_LOOPBACK
         elif worker_has_docker_cache_pool(service_worker):
+            if not node_local:
+                return None, (
+                    "The Docker cache worker has not reported a remotely reachable "
+                    "LMCache endpoint; instance starts without shared KV cache"
+                )
             return None, (
                 "The local LMCache instance has not reported CPU host transfer; "
                 "instance starts without shared KV cache"

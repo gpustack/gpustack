@@ -21,6 +21,7 @@ from gpustack.client.model_instance_client import ModelInstanceClient
 from gpustack.schemas.model_files import ModelFileStateEnum
 from gpustack.schemas.models import (
     BackendEnum,
+    ComputedResourceClaim,
     DistributedServerCoordinateModeEnum,
     DistributedServers,
     ModelInstance,
@@ -48,6 +49,36 @@ from tests.utils.model import (
     new_model_instance_workload,
     new_hybrid_workload,
 )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("legacy", [False, True])
+@pytest.mark.parametrize(
+    "engine,expected", [(None, 409), ("other", 409), ("local", 200)]
+)
+async def test_member_diagnostic_requires_bound_docker_engine(
+    report_api, legacy, engine, expected
+):
+    api = report_api
+    if legacy:
+        _legacy_report_instance(api)
+        api.instance.distributed_servers.group_recovery = True
+    api.instance.computed_resource_claim = ComputedResourceClaim(
+        docker_slice_exclusive=True, docker_daemon_ids={1: "local"}
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=api.app), base_url="http://test"
+    ) as client:
+        response = await client.put(
+            f"/model-instances/{api.instance.id}/workload-report",
+            json={
+                "restart_count": api.instance.restart_count or 0,
+                "docker_daemon_id": engine,
+                "backend_version": "1.2.3",
+            },
+        )
+    assert response.status_code == expected, response.text
+    assert api.instance.backend_version == ("1.2.3" if expected == 200 else None)
 
 
 @pytest.mark.asyncio

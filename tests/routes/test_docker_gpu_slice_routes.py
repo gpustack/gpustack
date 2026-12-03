@@ -1,3 +1,4 @@
+from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -192,6 +193,12 @@ async def test_capacity_marks_duplicate_registration_across_clusters(
         == 0
     )
     assert item.docker_slice_capacity.duplicate_registration
+    retired = await Worker.one_by_id(capacity_session, 2)
+    retired.deleted_at = datetime.now(timezone.utc)
+    await capacity_session.commit()
+    await gpu_devices._add_docker_slice_capacity(capacity_session, [item])
+    assert not item.docker_slice_capacity.duplicate_registration
+    assert item.docker_slice_capacity.compute_percent == 100
 
 
 @pytest_asyncio.fixture

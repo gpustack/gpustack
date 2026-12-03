@@ -36,10 +36,13 @@ def slice_claim(instance):
 
 
 def matches_slice_device(model, worker, gpu):
+    policy = slice_policy(model)
+    if not policy:
+        return False
     ids = model.gpu_selector.gpu_ids or []
     if len(ids) != 1 or gpu.type != "cuda":
         return False
-    uuid = slice_policy(model).gpu_uuid
+    uuid = policy.gpu_uuid
     if uuid:
         return ids[0].rsplit(":", 2)[:2] == [worker.name, "cuda"] and gpu.uuid == uuid
     return make_gpu_id(worker.name, gpu.type, gpu.index) == ids[0]
@@ -111,6 +114,7 @@ class DockerGPUFilter:
             return workers, []
         if not slice_policy(self.model):
             return available_for_whole_models(workers, self.instances), []
+        workers = [worker for worker in workers if worker.deleted_at is None]
         selected = {
             gpu.uuid
             for worker in workers

@@ -1481,6 +1481,7 @@ def _merge_workload_report(
         raise ConflictException(
             message="Workload report does not match the current restart_count"
         )
+    _validate_docker_daemon_report(instance, worker.id, report.docker_daemon_id)
     local = get_model_instance_workloads(instance, worker.id)
     if report.workloads is not None:
         workloads = [
@@ -2135,6 +2136,7 @@ async def _legacy_runtime_fields(session, instance, ctx, report, current_worker)
     model = await Model.one_by_id(session, instance.model_id, refresh=True)
     if model is None or not requires_group_recovery(instance, model):
         raise ConflictException(message='Instance does not use legacy group recovery')
+    _validate_docker_daemon_report(instance, worker.id, report.docker_daemon_id)
     if (
         report.restart_count != (instance.restart_count or 0)
         or instance.draining_since is not None
@@ -2241,13 +2243,6 @@ async def _managed_report_fields(
             message='Managed members report workload observations'
         )
     worker = ctx.user.worker
-    if (
-        model_instance_in.workloads is not None
-        or model_instance_in.observations is not None
-    ):
-        _validate_docker_daemon_report(
-            model_instance, worker.id, model_instance_in.docker_daemon_id
-        )
     source = {
         "distributed_servers": _merge_workload_report(
             model_instance, ctx, model_instance_in, current_worker

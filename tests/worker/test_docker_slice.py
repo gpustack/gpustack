@@ -153,6 +153,52 @@ def test_slice_translates_weights_under_a_mirrored_tmp_into_a_narrow_bind():
     ]
 
 
+@pytest.mark.parametrize(
+    "source",
+    ["/dev", "/proc", "/sys", "/run", "/var/run", "/etc", "/opt/gpustack-docker-slice"],
+)
+def test_slice_discards_protected_mount_sources(source):
+    from docker.types import Mount
+
+    weights = Mount(target="/models", source="/srv/weights", type="bind")
+    volume = Mount(target="/cache", source="model-cache", type="volume")
+    mirrored = Mount(target="/mirrored", source=source, type="bind")
+    options = docker_slice.configure_slice_create_options(
+        {"mounts": [weights, mirrored, volume]}, GPU_UUID, MEMORY_BYTES, 25
+    )
+    assert options["mounts"] == [weights, volume]
+
+
+def test_slice_rejects_a_protected_source_for_a_model_under_tmp():
+    from docker.types import Mount
+
+    parent = Mount(target="/tmp", source="/run", type="bind")
+    with pytest.raises(docker_slice.OperationError, match="protected"):
+        docker_slice.configure_slice_create_options(
+            {"mounts": [parent]},
+            GPU_UUID,
+            MEMORY_BYTES,
+            50,
+            model_paths=["/tmp/weights"],
+        )
+
+
+@pytest.mark.parametrize("target", ["/models/weights", "/tmp/weights"])
+def test_slice_rejects_a_required_mount_hidden_below_a_safe_parent(target):
+    parent = Mount(target=target.rsplit("/", 1)[0], source="/data/shared", type="bind")
+    required = Mount(target=target, source="/run/media/worker/weights", type="bind")
+    path = f"{target}/model"
+    with pytest.raises(docker_slice.OperationError, match=path):
+        docker_slice._slice_mounts([parent, required], [path])
+
+
+def test_slice_keeps_a_specific_model_mount_and_allows_an_image_provided_model():
+    parent = Mount(target="/models", source="/run/media/worker", type="bind")
+    weights = Mount(target="/models/weights", source="/ssd/weights", type="bind")
+    paths = ["/models/weights/main", "/baked-in/draft"]
+    assert docker_slice._slice_mounts([parent, weights], paths) == [weights]
+
+
 def test_slice_archive_preserves_the_packaged_library_bytes(tmp_path, monkeypatch):
     libraries = {version: tmp_path / version for version in ("12", "13")}
     for version, library in libraries.items():
@@ -165,6 +211,18 @@ def test_slice_archive_preserves_the_packaged_library_bytes(tmp_path, monkeypatc
             assert archive.extractfile(filename).read() == library.read_bytes()
             assert archive.getmember(filename).mode == 0o444
         assert archive.getmember("opt/gpustack-docker-slice/start").mode == 0o555
+
+
+def test_only_the_broker_can_write_its_socket_directory(tmp_path, monkeypatch):
+    broker = tmp_path / "hostpid-broker"
+    broker.write_bytes(b"broker")
+    monkeypatch.setattr(docker_slice, "_HOSTPID_BROKER", broker)
+    with tarfile.open(
+        fileobj=io.BytesIO(docker_slice._slice_archive(broker=True))
+    ) as archive:
+        directory = archive.getmember("run/gpustack-slice-hostpid/ipc")
+        assert directory.isdir()
+        assert (directory.uid, directory.gid, directory.mode) == (65535, 65535, 0o755)
 
 
 def test_slice_launcher_vetoes_start_when_the_allocation_has_changed():

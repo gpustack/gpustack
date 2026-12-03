@@ -196,6 +196,45 @@ async def test_opted_docker_worker_resolves_only_confirmed_host_transfer(verifie
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "pool, verified, expected",
+    [
+        (True, True, "loopback"),
+        (False, True, "loopback"),
+        (True, False, "remote"),
+        (False, False, None),
+    ],
+)
+async def test_remote_lmcache_endpoint_respects_docker_transfer_mode(
+    pool, verified, expected
+):
+    from gpustack.server.cache_services import _resolve_managed_endpoint
+
+    provider = next(p for p in asset_providers() if p.name == "LMCache")
+    # Stock LMCache is node-local. Exercise a catalog that allows remote attach.
+    provider = provider.model_copy(update={"attach_locality": "cluster"})
+    service = managed_cache_service()
+    cache_worker = SimpleNamespace(
+        id=2,
+        ip="10.0.0.5",
+        deleted_at=None,
+        status=SimpleNamespace(
+            docker_slice_cache_pool=pool,
+            docker_host_transfer_cache_ids=[11] if verified else [],
+        ),
+    )
+    with patch_lookups(service, cache_worker):
+        endpoint, reason = await _resolve_managed_endpoint(
+            MagicMock(), service, provider, SimpleNamespace(id=3)
+        )
+    if expected:
+        assert endpoint is None and expected in reason.lower()
+    else:
+        assert reason is None and endpoint.host == cache_worker.ip
+        assert endpoint.params == {"locality": "remote"}
+
+
+@pytest.mark.asyncio
 async def test_sglang_does_not_attach_to_docker_cpu_lmcache():
     model = shared_cache_model()
     model.backend = "sglang"

@@ -89,6 +89,41 @@ def test_cache_inventory_blocks_old_gpu_cache_and_preserves_a_live_slice_fence()
     assert not docker_cache_inventory([cpu], opted_in=False).protected
 
 
+def test_engine_inventory_includes_legacy_caches_without_counting_runtime_helpers():
+    from gpustack_runtime.deployer.docker import _LABEL_COMPONENT
+    from gpustack.worker.docker_devices import docker_cache_inventory_on
+
+    records = [{"Labels": {"type": "cache-service"}, "State": "running"}]
+    client = Mock()
+
+    def containers(**kwargs):
+        assert kwargs["all"]
+        filters = kwargs.get("filters", {}).get("label", [])
+        selectors = [label.split("=", 1) for label in filters]
+        return [
+            record
+            for record in records
+            if all((record.get("Labels") or {}).get(k) == v for k, v in selectors)
+        ]
+
+    client.api.containers.side_effect = containers
+    assert docker_cache_inventory_on(client).unisolated_cache
+    records[:] = [
+        {"Labels": {"type": "cache-service", _LABEL_COMPONENT: role}}
+        for role in ("pause", "unhealthy-restart")
+    ] + [{"Labels": None}]
+    assert not docker_cache_inventory_on(client).unisolated_cache
+
+
+def test_existing_gpu_cache_without_labels_is_rejected_as_unverified():
+    from gpustack_runtime.deployer import OperationError
+    from gpustack.worker.docker_devices import GPUCacheDockerDeployer
+
+    deployer = object.__new__(GPUCacheDockerDeployer)
+    with pytest.raises(OperationError, match="verify GPU cache RUN container labels"):
+        deployer._start_containers([SimpleNamespace(labels=None)])
+
+
 @pytest.mark.parametrize("slice_kind", ["none", "old-runner", "new-runner"])
 def test_gpu_cache_rechecks_for_a_slice_after_its_run_container_is_created(
     monkeypatch, slice_kind
@@ -204,6 +239,7 @@ def test_cpu_runner_never_inherits_workers_nvidia_devices(monkeypatch, slice_ena
                     "privileged": c.execution.privileged,
                     "environment": {},
                     "mounts": [],
+                    "labels": None,
                 }
             )
         )

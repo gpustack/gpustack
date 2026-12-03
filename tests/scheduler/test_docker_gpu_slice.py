@@ -5,6 +5,7 @@ from pydantic import ValidationError
 
 from gpustack.policies.docker_slice import (
     available_for_whole_models,
+    matches_slice_device,
     slice_candidate,
 )
 from gpustack.policies.resource_view import ResourceView
@@ -99,6 +100,14 @@ def test_whole_or_subordinate_binding_blocks_slicing():
     distributed.worker_id = 3
     distributed.distributed_servers = SimpleNamespace(subordinate_workers=[whole])
     assert choose(model, worker, [distributed]) is None
+
+
+@pytest.mark.parametrize("selector", [None, {"gpu_ids": ["test:cuda:0"]}])
+def test_model_without_slice_policy_cannot_match_a_slice_device(selector):
+    worker = host()
+    assert not matches_slice_device(
+        deployment(gpu_selector=selector), worker, worker.status.gpu_devices[0]
+    )
 
 
 @pytest.mark.parametrize("on_subordinate", [False, True])
