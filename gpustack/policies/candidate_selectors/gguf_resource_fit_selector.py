@@ -35,6 +35,7 @@ from gpustack.schemas.workers import Worker
 from gpustack.utils.command import find_parameter
 from gpustack.utils.convert import safe_int
 from gpustack.utils.gpu import parse_gpu_id, group_gpu_ids_by_worker
+from gpustack.utils.inference_backend import ScopedBackendFamilies
 from gpustack.utils.unit import byte_to_gib
 
 logger = logging.getLogger(__name__)
@@ -82,6 +83,7 @@ class GGUFResourceFitSelector(ScheduleCandidatesSelector):
         *,
         resource_view: ResourceView,
         backend_family: Optional[str] = None,
+        families_by_owner: Optional[ScopedBackendFamilies] = None,
     ):
         self._initialize_basic_data(
             model, model_instances, cache_dir, resource_view=resource_view
@@ -89,6 +91,7 @@ class GGUFResourceFitSelector(ScheduleCandidatesSelector):
         self._backend_family = require_backend_family(
             get_backend(model), backend_family
         )
+        self._families_by_owner = families_by_owner or {}
         self._initialize_cached_claim_data()
         self._initialize_model_parameters(model)
         self._initialize_selected_gpu_ids()

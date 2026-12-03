@@ -1195,10 +1195,11 @@ class ScheduleCandidatesSelector(ABC):
             name = getattr(instance, "name", None) or (
                 f"planned member of {getattr(model, 'name', 'deployment')}"
             )
+            family_name = getattr(family, "value", family)
             self._messages = [
                 str(
                     ListMessageBuilder(
-                        f"Each worker can run only one distributed vLLM instance. Worker '{worker.name}' already has '{name}'."
+                        f"Each worker can run only one distributed {family_name} instance. Worker '{worker.name}' already has '{name}'."
                     )
                 ),
             ]

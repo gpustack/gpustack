@@ -2421,3 +2421,54 @@ async def test_media_category_uses_component_weights_and_single_worker(
     assert selector.should_skip_candidate_func(
         selector.find_multi_worker_multi_gpu_candidates
     )
+
+
+def test_sglang_distributed_limit_message_uses_family_name(config):
+    from gpustack.schemas.models import (
+        DistributedServers,
+        ModelInstance,
+        ModelInstanceStateEnum,
+        ModelInstanceSubordinateWorker,
+    )
+
+    worker = linux_nvidia_5_a100_80gx2()
+    existing_model = new_model(
+        2,
+        "existing-sglang",
+        huggingface_repo_id="org/model",
+        backend="vendor-sglang",
+    )
+    existing_model.owner_principal_id = 7
+    existing_instance = ModelInstance(
+        id=20,
+        name="existing-sglang-inst",
+        model_id=2,
+        model_name="existing-sglang",
+        worker_id=worker.id,
+        state=ModelInstanceStateEnum.RUNNING,
+        backend="vendor-sglang",
+        distributed_servers=DistributedServers(
+            subordinate_workers=[ModelInstanceSubordinateWorker(worker_id=99)]
+        ),
+    )
+    existing_instance.model = existing_model
+    model = new_model(
+        1,
+        "target-sglang",
+        huggingface_repo_id="org/model",
+        backend="vendor-sglang",
+    )
+    selector = SGLangResourceFitSelector(
+        config,
+        model,
+        [existing_instance],
+        resource_view=ResourceView([existing_instance]),
+        backend_family=BackendEnum.SGLANG,
+        families_by_owner={7: {"vendor-sglang": BackendEnum.SGLANG}},
+    )
+
+    assert selector._validate_distributed_limit_per_worker(worker) is False
+    assert (
+        f"Each worker can run only one distributed SGLang instance. Worker '{worker.name}' already has 'existing-sglang-inst'."
+        in selector.get_messages()[0]
+    )
