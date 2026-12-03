@@ -344,6 +344,7 @@ def migrated_token_key_pair(token: str) -> Tuple[str, str]:
 
 
 AUTH_CACHE_HEADER = "x-gpustack-auth-cache"
+DEFAULT_JWT_TOKEN_EXPIRE_MINUTES = 120
 
 
 class JWTManager:
@@ -354,7 +355,7 @@ class JWTManager:
         expires_delta: Optional[timedelta] = None,
     ):
         if expires_delta is None:
-            expires_delta = timedelta(minutes=envs.JWT_TOKEN_EXPIRE_MINUTES)
+            expires_delta = timedelta(minutes=DEFAULT_JWT_TOKEN_EXPIRE_MINUTES)
         self.secret_key = secret_key
         self.algorithm = algorithm
         self.expires_delta = expires_delta

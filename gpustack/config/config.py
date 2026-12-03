@@ -28,6 +28,7 @@ from pydantic import (
     model_validator,
 )
 from pydantic_settings import BaseSettings, SettingsConfigDict
+from gpustack.security import DEFAULT_JWT_TOKEN_EXPIRE_MINUTES
 from gpustack.utils import validators
 from gpustack.schemas.workers import (
     CPUInfo,
@@ -250,10 +251,14 @@ class Config(WorkerConfig, BaseSettings):
     bootstrap_password: Optional[str] = None
     jwt_secret_key: Optional[str] = None
     jwt_token_expire_minutes: int = Field(
-        default=envs.DEFAULT_JWT_TOKEN_EXPIRE_MINUTES, gt=0
+        default=DEFAULT_JWT_TOKEN_EXPIRE_MINUTES,
+        gt=0,
+        le=365 * 24 * 60,
     )
     log_stream_timeout_seconds: int = Field(
-        default_factory=lambda: max(0, envs.PROXY_TIMEOUT), ge=0
+        default_factory=lambda: min(max(0, envs.PROXY_TIMEOUT), 365 * 24 * 3600),
+        ge=0,
+        le=365 * 24 * 3600,
     )
     resources: Optional[dict] = None
     ssl_keyfile: Optional[str] = None

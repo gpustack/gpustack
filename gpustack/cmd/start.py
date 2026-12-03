@@ -254,8 +254,9 @@ def start_cmd_options(parser_server: argparse.ArgumentParser):
     server_group.add_argument(
         "--log-stream-timeout-seconds",
         type=int,
-        help="Total timeout for live log requests. Defaults to the proxy timeout "
-        "(1800 seconds by default). Use 0 for no total timeout.",
+        help="Total timeout for live log requests in seconds. Defaults to the proxy "
+        "timeout (1800 seconds by default). Use 0 to disable the total timeout; "
+        "idle streams still time out after the proxy timeout.",
         default=get_gpustack_env("LOG_STREAM_TIMEOUT_SECONDS"),
     )
     server_group.add_argument(

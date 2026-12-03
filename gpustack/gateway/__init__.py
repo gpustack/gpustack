@@ -772,6 +772,18 @@ async def ensure_tls_secret(cfg: Config, api_client: k8s_client.ApiClient):
             )
 
 
+def desired_downstream_idle_timeout(cfg: Config) -> int:
+    """Compute Higress ``downstream.idleTimeout`` in seconds.
+
+    Keep the larger of ``PROXY_TIMEOUT`` and ``log_stream_timeout_seconds`` so
+    a live log stream configured above ``PROXY_TIMEOUT`` is not closed early by
+    the gateway while idle. When ``log_stream_timeout_seconds == 0``, preserve
+    ``PROXY_TIMEOUT`` so the gateway matches the server's idle read bound
+    without disabling idle connection reaping globally.
+    """
+    return max(envs.PROXY_TIMEOUT, cfg.log_stream_timeout_seconds)
+
+
 async def ensure_gateway_timeout(cfg: Config, api_client: k8s_client.ApiClient):
     namespace = cfg.gateway_namespace
     higress_config_name = "higress-config"
@@ -785,20 +797,15 @@ async def ensure_gateway_timeout(cfg: Config, api_client: k8s_client.ApiClient):
         should_update = False
         config_data: str = higress_config.data["higress"]
         config = yaml.safe_load(config_data)
-        idle_timeout = (
-            config.get("downstream", {}).get("idleTimeout")
-            if isinstance(config, dict)
-            else None
-        )
-        if idle_timeout is None or str(idle_timeout) != f"{envs.PROXY_TIMEOUT}":
-            config.setdefault("downstream", {})["idleTimeout"] = envs.PROXY_TIMEOUT
+        if not isinstance(config, dict):
+            config = {}
+        desired_idle_timeout = desired_downstream_idle_timeout(cfg)
+        idle_timeout = config.get("downstream", {}).get("idleTimeout")
+        if idle_timeout is None or str(idle_timeout) != f"{desired_idle_timeout}":
+            config.setdefault("downstream", {})["idleTimeout"] = desired_idle_timeout
             higress_config.data["higress"] = yaml.safe_dump(config)
             should_update = True
-        upstream_idle_timeout = (
-            config.get("upstream", {}).get("idleTimeout")
-            if isinstance(config, dict)
-            else None
-        )
+        upstream_idle_timeout = config.get("upstream", {}).get("idleTimeout")
         if (
             upstream_idle_timeout is None
             or str(upstream_idle_timeout) != f"{envs.PROXY_UPSTREAM_IDLE_TIMEOUT}"

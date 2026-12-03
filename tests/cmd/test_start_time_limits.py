@@ -2,9 +2,11 @@ import argparse
 
 import pytest
 import yaml
+from pydantic import ValidationError
 
 from gpustack import envs
 from gpustack.cmd import start
+from gpustack.config.config import Config
 
 
 @pytest.fixture
@@ -58,9 +60,27 @@ def test_time_limit_configuration_sources(parse_config, monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "setting, value",
-    [("jwt_token_expire_minutes", 0), ("log_stream_timeout_seconds", -1)],
+    "setting, value, error_type",
+    [
+        ("jwt_token_expire_minutes", 0, "greater_than"),
+        ("jwt_token_expire_minutes", 365 * 24 * 60 + 1, "less_than_equal"),
+        ("jwt_token_expire_minutes", 99999999999999, "less_than_equal"),
+        ("log_stream_timeout_seconds", -1, "greater_than_equal"),
+        ("log_stream_timeout_seconds", 365 * 24 * 3600 + 1, "less_than_equal"),
+    ],
 )
-def test_invalid_time_limit_is_rejected(parse_config, setting, value):
-    with pytest.raises(Exception, match=setting):
+def test_invalid_time_limit_is_rejected(
+    parse_config, tmp_path, setting, value, error_type
+):
+    with pytest.raises(ValidationError) as config_exc:
+        Config(data_dir=str(tmp_path), **{setting: value})
+    errors = config_exc.value.errors()
+    assert any(err["loc"] == (setting,) and err["type"] == error_type for err in errors)
+
+    with pytest.raises(Exception, match=rf"(?s)Config error:.*{setting}") as parse_exc:
         parse_config(**{setting: value})
+    assert isinstance(parse_exc.value.__context__, ValidationError)
+    assert any(
+        err["loc"] == (setting,) and err["type"] == error_type
+        for err in parse_exc.value.__context__.errors()
+    )
