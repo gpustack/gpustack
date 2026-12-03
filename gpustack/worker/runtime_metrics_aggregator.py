@@ -366,7 +366,17 @@ class RuntimeMetricsAggregator:
         ):
             return backend
         if model is None:
-            model = self._clientset.models.get(model_id)
+            try:
+                model = self._clientset.models.get(model_id)
+            except Exception as e:
+                logger.warning(
+                    "Cannot resolve backend family owner for model %s: %s",
+                    model_id,
+                    e,
+                )
+                return backend
+        if model is None:
+            return backend
         definition = self._inference_backend_manager.get_backend_by_name(
             backend, model.owner_principal_id
         )

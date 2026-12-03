@@ -1063,6 +1063,7 @@ def build_candidate_selector(
             config.cache_dir,
             resource_view=resource_view,
             backend_family=family,
+            families_by_owner=families_by_owner,
         )
     if model.backend == BackendEnum.ASCEND_MINDIE:
         return AscendMindIEResourceFitSelector(

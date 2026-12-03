@@ -112,3 +112,34 @@ def test_independent_engine_probes_using_its_owner_family(family):
         else []
     )
     assert mi.backend_version == 'custom-key'
+
+
+@pytest.mark.parametrize(
+    "get_model",
+    [
+        Mock(side_effect=RuntimeError("Model deleted")),
+        Mock(return_value=None),
+    ],
+)
+def test_independent_engine_probe_falls_back_when_model_lookup_unavailable(get_model):
+    client, updated = _Client(), []
+    manager = _mgr(client, updated)
+    mi = _router()
+    mi.role = 'decode'
+    mi.model_id = 21
+    mi.backend = 'decode-nightly'
+    mi.backend_version = 'custom-key'
+    manager._clientset = SimpleNamespace(models=SimpleNamespace(get=get_model))
+    manager._inference_backend_manager = SimpleNamespace(
+        get_backend_by_name=Mock(return_value=None)
+    )
+    client.fetch_runtime_version_from_endpoint = Mock(return_value=None)
+
+    result = manager.fetch_and_update_api_backend_version(mi, '192.168.13.3:40000')
+
+    assert result == 'custom-key'
+    manager._inference_backend_manager.get_backend_by_name.assert_not_called()
+    client.fetch_runtime_version_from_endpoint.assert_called_once_with(
+        '192.168.13.3:40020', 'decode-nightly'
+    )
+    assert updated == []
