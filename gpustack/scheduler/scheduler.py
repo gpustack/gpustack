@@ -546,6 +546,7 @@ class Scheduler:
             # `compute_worker_allocated`, and the next attempt is then weighed
             # against memory only this instance's last attempt is holding.
             model_instance.computed_resource_claim = None
+            _clear_placement(model_instance)
             await ModelInstanceService(session).update(model_instance)
             logger.debug("Group %s not placeable: %s", model.name, "".join(messages))
             return True
@@ -673,6 +674,7 @@ class Scheduler:
                     # placed; a sibling that came back here keeps its own, and
                     # every later attempt is measured against it.
                     model_instance.computed_resource_claim = None
+                    _clear_placement(model_instance)
                 if messages and model_requires_managed_worker_binding(
                     _model_cohort(model_instances, model.id), model.id
                 ):
@@ -726,6 +728,18 @@ def _router_cpu_retry_pending(instance: Optional[ModelInstance]) -> bool:
 
 def _is_unassigned_recovering_router(instance: ModelInstance) -> bool:
     return router_cpu_rejection(instance) is not None and instance.worker_id is None
+
+
+def _clear_placement(instance: ModelInstance) -> None:
+    """Return an unschedulable instance to the unassigned pending state."""
+    instance.worker_id = None
+    instance.worker_name = None
+    instance.worker_advertise_address = None
+    instance.worker_ip = None
+    instance.worker_ifname = None
+    instance.gpu_type = None
+    instance.gpu_indexes = None
+    instance.gpu_addresses = None
 
 
 def _is_transient_evaluation_error(exc: Exception) -> bool:

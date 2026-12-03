@@ -14,6 +14,7 @@ from sqlalchemy.exc import TimeoutError as SQLAlchemyTimeoutError
 
 from gpustack.scheduler import scheduler as scheduling
 from gpustack.scheduler.scheduler import Scheduler
+from gpustack.scheduler.scheduler import _clear_placement
 from gpustack.schemas.models import (
     DistributedServers,
     ModelInstance,
@@ -498,3 +499,22 @@ async def test_periodic_retry_observes_current_worker_admission_without_generati
     assert evaluate_mock.await_count == 2
     assert instance.restart_count == initial_epoch
     assert instance.state == ModelInstanceStateEnum.PENDING
+
+
+def test_failed_placement_clears_worker_and_resource_binding():
+    instance = new_model_instance(7, 'router', 1, state='pending')
+    instance.worker_id = 2
+    instance.worker_name = 'worker-2'
+    instance.worker_ip = '10.0.0.2'
+    instance.gpu_type = 'NVIDIA'
+    instance.gpu_indexes = [0]
+    instance.gpu_addresses = ['0000:01:00.0']
+
+    _clear_placement(instance)
+
+    assert instance.worker_id is None
+    assert instance.worker_name is None
+    assert instance.worker_ip is None
+    assert instance.gpu_type is None
+    assert instance.gpu_indexes is None
+    assert instance.gpu_addresses is None
