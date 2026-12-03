@@ -194,7 +194,9 @@ async def test_managed_restart_keeps_stopped_roles_until_the_whole_group_stops(s
     assert 0 < result.due <= 30
 
 
-async def _run(model, instances, instance_type_snapshot=None, worker_ips=None):
+async def _run(
+    model, instances, instance_type_snapshot=None, worker_ips=None, *, saved_plan=False
+):
     recorder = _Recorder()
     if worker_ips is None:
         worker_ips = {1: "10.0.0.1"}
@@ -258,7 +260,11 @@ async def _run(model, instances, instance_type_snapshot=None, worker_ips=None):
         for stamped in instances:
             if stamped.spec_digest == CURRENT:
                 stamped.spec_digest = current
-        recorder.due = await sync_replicas(_pass(), model)
+        session = _pass()
+        session.exec = AsyncMock(
+            return_value=SimpleNamespace(all=lambda: [(2, 2)] if saved_plan else [])
+        )
+        recorder.due = await sync_replicas(session, model)
     return recorder
 
 
@@ -442,6 +448,44 @@ async def test_unbound_legacy_group_does_not_form_or_replace(
 
     assert not recorder.created
     assert not recorder.deleted
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "saved_plan,replicas,expected_drains,expected_deletes",
+    [
+        (True, 1, 0, 0),
+        (False, 1, 1, 0),
+        (True, 0, 0, 4),
+    ],
+)
+async def test_legacy_group_keeps_members_while_saved_plan_is_pending(
+    saved_plan, replicas, expected_drains, expected_deletes
+):
+    model = _model(
+        replicas=replicas,
+        roles=_pd_roles(prefill=1),
+        disaggregation=DisaggregationSpec(mode="vllm-nixl"),
+        pd_revision_state=PDRevisionState(legacy_review_required=True),
+    )
+    group = "1-before-upgrade"
+    prefills = [_instance(i, "prefill", group, "old-spec") for i in (1, 2)]
+    members = [
+        *prefills,
+        _instance(3, "decode", group, "old-spec"),
+        _instance(4, "router", group, "old-spec"),
+    ]
+    with patch(
+        "gpustack.server.controllers.find_scale_down_candidates",
+        AsyncMock(return_value=[SimpleNamespace(model_instance=p) for p in prefills]),
+    ):
+        recorder = await _run(model, members, saved_plan=saved_plan)
+
+    assert (
+        len([member for member in members if member.draining_since]) == expected_drains
+    )
+    assert len(recorder.deleted) == expected_deletes
+    assert not recorder.created
 
 
 @pytest.mark.asyncio

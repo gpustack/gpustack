@@ -15,6 +15,7 @@ from gpustack.api.exceptions import NotFoundException
 from gpustack.api.tenant import TenantContext
 from gpustack.schemas.model_revisions import ModelRevision
 from gpustack.schemas.models import (
+    DisaggregationSpec,
     Model,
     ModelUpdate,
     PDRevisionState,
@@ -298,6 +299,47 @@ async def test_pd_revision_status_projects_numbers_without_loading_configuration
     assert "model_revisions.spec" not in str(statement)
     assert "model_revisions.plan" not in str(statement)
     assert "model_revisions.model_id" in str(statement)
+
+
+@pytest.mark.asyncio
+async def test_running_legacy_status_exposes_newly_saved_plan():
+    engine = create_async_engine("sqlite+aiosqlite://")
+    try:
+        async with engine.begin() as conn:
+            await conn.run_sync(ModelRevision.__table__.create)
+        current = model(
+            replicas=1,
+            disaggregation=DisaggregationSpec(mode="vllm-nixl"),
+            pd_revision_state=PDRevisionState(legacy_review_required=True),
+        )
+        async with AsyncSession(engine, expire_on_commit=False) as session:
+            latest = await ensure_baseline(session, current)
+            before = deployment_spec(current)
+            current.description = "Updated description"
+            latest = await record_update(session, current, before, latest)
+            assert latest.plan is None
+            assert await pd_revision_status(session, current) is None
+            assert await model_revisions.list_pd_revision_status(
+                session, [current]
+            ) == ({}, {})
+
+            saved = await record_update(
+                session, current, before, latest, plan={"recipe_revision": 2}
+            )
+            view = await pd_revision_status(session, current)
+
+            assert view is not None
+            assert view.saved_revision == saved.revision
+            assert view.running_revision is None
+            assert view.target_revision is None
+            assert current.pd_revision_state.legacy_review_required
+            heads, statuses = await model_revisions.list_pd_revision_status(
+                session, [current]
+            )
+            assert heads[current.id].id == saved.id
+            assert statuses == {current.id: view}
+    finally:
+        await engine.dispose()
 
 
 @pytest.mark.asyncio

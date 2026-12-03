@@ -206,6 +206,7 @@ from gpustack.server.cache import delete_cache_by_key
 from gpustack.utils.model_source import get_draft_model_source
 from gpustack import envs
 from gpustack.server.db import async_session
+from gpustack.server.model_revisions import pd_revision_status
 from gpustack.server.pd_runtime import (
     bound_member_may_launch,
     bound_members_stale,
@@ -2858,6 +2859,13 @@ async def _sync_replicas_per_role(
     spec_moved = revision_id is None and bool(
         await model_members_stale(session, model, generation)
     )
+    # The saved counts belong to the pending generation. Keep the old members
+    # in rotation until an explicit stop or restart applies the new plan.
+    preserve_legacy_members = (
+        legacy_unbound
+        and bool(generation)
+        and await pd_revision_status(session, model) is not None
+    )
 
     for role in runtime_model.roles:
         if not await _lock_replica_sync_intent(session, model, intent):
@@ -2892,7 +2900,7 @@ async def _sync_replicas_per_role(
                 f"Created {len(pending)} {role.name} instance(s) for "
                 f"model {model.name} in group {group_id}"
             )
-        elif len(have) > role.replicas:
+        elif len(have) > role.replicas and not preserve_legacy_members:
             draining = {"expected_intent": intent} if revision_id is not None else {}
             await _scale_down_role(
                 session, runtime_model, role, have, generation, **draining

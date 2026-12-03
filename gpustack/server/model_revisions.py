@@ -269,8 +269,11 @@ async def pd_revision_status(
 ) -> Optional[PDRevisionStatus]:
     """Use only history metadata in the deployment's own model scope."""
     state = model.pd_revision_state
-    if not include_legacy and not _has_pd_revision_status(model):
+    if state is None and not include_legacy:
         return None
+    # A running legacy group keeps its recovery fence until the first new
+    # generation is ready, even after a new plan has been saved for it.
+    require_saved_plan = not include_legacy and not _has_pd_revision_status(model)
 
     head = aliased(ModelRevision)
     latest = (
@@ -280,16 +283,19 @@ async def pd_revision_status(
         .limit(1)
         .scalar_subquery()
     )
-    found = await session.exec(
-        select(ModelRevision.id, ModelRevision.revision).where(
-            ModelRevision.model_id == model.id,
-            or_(
-                ModelRevision.id == latest,
-                ModelRevision.id.in_(list(protected_pd_revisions(model))),
-            ),
-        )
+    statement = select(ModelRevision.id, ModelRevision.revision).where(
+        ModelRevision.model_id == model.id,
+        or_(
+            ModelRevision.id == latest,
+            ModelRevision.id.in_(list(protected_pd_revisions(model))),
+        ),
     )
-    return _pd_revision_status(state, dict(found.all()))
+    if require_saved_plan:
+        statement = statement.where(ModelRevision.plan.is_not(None))
+    revisions = dict((await session.exec(statement)).all())
+    if require_saved_plan and not revisions:
+        return None
+    return _pd_revision_status(state, revisions)
 
 
 def _has_pd_revision_status(model: Model) -> bool:
@@ -321,7 +327,9 @@ async def list_pd_revision_status(
     session: AsyncSession, models: Sequence[Model]
 ) -> tuple[Dict[int, ModelRevision], Dict[int, PDRevisionStatus]]:
     """Load revision status for the already-authorized page in two queries."""
-    by_model = {model.id: model for model in models if _has_pd_revision_status(model)}
+    by_model = {
+        model.id: model for model in models if model.pd_revision_state is not None
+    }
     if not by_model:
         return {}, {}
     model_ids = list(by_model)
@@ -347,6 +355,13 @@ async def list_pd_revision_status(
         )
     )
     heads = {row.model_id: row for row in (await session.exec(statement)).all()}
+    by_model = {
+        model_id: model
+        for model_id, model in by_model.items()
+        if _has_pd_revision_status(model)
+        or (model_id in heads and heads[model_id].plan is not None)
+    }
+    heads = {model_id: head for model_id, head in heads.items() if model_id in by_model}
     versions = {model_id: {} for model_id in model_ids}
     for model_id, head in heads.items():
         versions[model_id][head.id] = head.revision
