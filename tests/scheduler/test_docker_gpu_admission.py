@@ -421,6 +421,56 @@ async def test_group_admission_rejects_all_members_if_one_card_is_claimed(sessio
 
 
 @pytest.mark.asyncio
+async def test_binpack_selects_the_free_card_when_partial_vram_is_exclusive(sessions):
+    from gpustack.policies.candidate_selectors.vllm_resource_fit_selector import (
+        VLLMResourceFitSelector,
+    )
+    from gpustack.policies.docker_slice import DockerGPUFilter
+    from gpustack.policies.scorers.placement_scorer import PlacementScorer
+    from gpustack.schemas.models import PlacementStrategyEnum
+    from gpustack.scheduler.scheduler import pick_highest_score_candidate
+
+    worker, (first, second), (running, waiting) = await _seed_competing_models(
+        sessions, (None, None)
+    )
+    async with sessions() as session:
+        current = await Worker.one_by_id(session, worker.id)
+        card = current.status.gpu_devices[0]
+        spare = card.model_copy(
+            update={
+                "index": 1,
+                "uuid": f"GPU-{uuid4()}",
+                "docker_slice_supported": False,
+            }
+        )
+        current.status = current.status.model_copy(
+            update={"gpu_devices": [card, spare]}
+        )
+        second = await Model.one_by_id(session, second.id)
+        second.gpu_selector = None
+        second.placement_strategy = PlacementStrategyEnum.BINPACK
+        second.backend_parameters = ["--gpu-memory-utilization=0.4"]
+        await session.commit()
+        await _assign(session, current, first, running)
+        await session.commit()
+
+        rows = await ModelInstance.all(session)
+        resources = ResourceView(rows)
+        workers, _ = await DockerGPUFilter(second, rows, False).filter([current])
+        selector = VLLMResourceFitSelector(None, second, rows, resource_view=resources)
+        selector._set_gpu_memory_utilization()
+        candidates = selector.find_single_worker_single_gpu_full_offloading_candidates(
+            workers
+        )
+        ranked = await PlacementScorer(second, rows, resource_view=resources).score(
+            candidates
+        )
+        chosen = pick_highest_score_candidate(ranked)
+        assert chosen.gpu_indexes == [1]
+        assert await _admit(session, second, waiting, chosen) is not None
+
+
+@pytest.mark.asyncio
 async def test_unprotected_whole_gpu_keeps_ordinary_resource_packing(sessions):
     worker, (first, second), (existing, waiting) = await _seed_competing_models(
         sessions, (None, None)

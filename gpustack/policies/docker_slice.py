@@ -1,8 +1,15 @@
 """Physical card ownership and capacity for Docker model runners."""
 
 from gpustack.policies.base import ModelInstanceScheduleCandidate
-from gpustack.schemas.models import ComputedResourceClaim, DockerGPUSliceClaim
+from gpustack.schemas.models import (
+    ComputedResourceClaim,
+    DockerGPUSliceClaim,
+    member_worker_ids,
+)
 from gpustack.utils.gpu import make_gpu_id
+from gpustack.utils.model_instance_workers import (
+    model_instance_requires_docker_gpu_stop,
+)
 from gpustack.validation.docker_slice import slice_policy
 
 
@@ -86,16 +93,50 @@ def allocations_on_gpu(instances, worker, gpu):
     return whole, memory, compute
 
 
+def whole_gpu_available(instances, guarded, worker, gpu):
+    # On opted-in cards even an ordinary binding requires the whole card.
+    # Elsewhere ordinary deployments can pack together, until a previous
+    # protected allocation on this physical GPU has actually stopped.
+    holders = instances if getattr(gpu, "docker_slice_supported", False) else guarded
+    whole, memory, _ = allocations_on_gpu(holders, worker, gpu)
+    return not (whole or memory)
+
+
+def unresolved_gpu_conflicts(guarded, worker_ids, daemon_ids):
+    return any(
+        worker_ids.intersection(member_worker_ids(row))
+        or daemon_ids.intersection(
+            (row.computed_resource_claim.docker_daemon_ids or {}).values()
+        )
+        for row in guarded
+    )
+
+
 def available_for_whole_models(workers, instances):
-    held = {
-        claim.gpu_uuid for instance in instances if (claim := slice_claim(instance))
-    }
-    if not held:
-        return workers
+    guarded = [row for row in instances if model_instance_requires_docker_gpu_stop(row)]
     result = []
     for worker in workers:
-        allowed = [gpu for gpu in devices(worker) if gpu.uuid not in held]
-        if len(allowed) == len(devices(worker)):
+        inventory = devices(worker)
+        opted_in = any(
+            getattr(gpu, "docker_slice_supported", False) for gpu in inventory
+        )
+        if not guarded and not opted_in:
+            result.append(worker)
+            continue
+        allowed = []
+        for gpu in inventory:
+            if getattr(gpu, "type", None) == "cuda":
+                if getattr(gpu, "uuid", None):
+                    if not whole_gpu_available(instances, guarded, worker, gpu):
+                        continue
+                elif opted_in or unresolved_gpu_conflicts(
+                    guarded,
+                    {worker.id},
+                    {getattr(worker.status, "docker_daemon_id", None)},
+                ):
+                    continue
+            allowed.append(gpu)
+        if len(allowed) == len(inventory):
             result.append(worker)
         else:
             status = worker.status.model_copy(update={"gpu_devices": allowed})

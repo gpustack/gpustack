@@ -4,6 +4,7 @@ import pytest
 from pydantic import ValidationError
 
 from gpustack.policies.docker_slice import (
+    DockerGPUFilter,
     available_for_whole_models,
     matches_slice_device,
     slice_candidate,
@@ -134,6 +135,54 @@ def test_renumbered_whole_gpu_blocks_its_physical_card(on_subordinate):
     assert choose(model, worker, rows) is None
     model.gpu_selector.gpu_ids = ["test:cuda:0"]
     assert choose(model, worker, rows) is not None
+
+
+@pytest.mark.parametrize("on_subordinate", [False, True])
+def test_whole_filter_keeps_ordinary_gpu_sharing_but_retains_old_exclusive_claim(
+    on_subordinate,
+):
+    worker = host()
+    card = worker.status.gpu_devices[0]
+    card.docker_slice_supported = False
+    ordinary = card.model_copy(update={"uuid": "GPU-ordinary", "index": 1})
+    worker.status.gpu_devices = [card, ordinary]
+    binding_with_uuid = binding(ComputedResourceClaim(docker_gpu_uuids={0: card.uuid}))
+    binding_with_uuid.worker_id = 99  # The card moved to the current Worker.
+    if on_subordinate:
+        protected = binding(ComputedResourceClaim(docker_slice_exclusive=True))
+        protected.worker_id = 98
+        protected.distributed_servers = SimpleNamespace(
+            subordinate_workers=[binding_with_uuid]
+        )
+    else:
+        protected = binding_with_uuid
+        protected.computed_resource_claim.docker_slice_exclusive = True
+    shared = binding(ComputedResourceClaim(vram={1: MIB}))
+    shared.gpu_indexes = [1]
+    [filtered] = available_for_whole_models([worker], [shared, protected])
+    assert [g.index for g in filtered.status.gpu_devices] == [1]
+    assert available_for_whole_models([worker], [shared])[0] is worker
+
+
+@pytest.mark.asyncio
+async def test_missing_gpu_uuid_is_fenced_per_worker_and_engine_but_cpu_is_unaffected():
+    worker = host()
+    card = worker.status.gpu_devices[0]
+    card.docker_slice_supported = False
+    card.uuid = None
+    old = binding(
+        ComputedResourceClaim(
+            docker_slice_exclusive=True, docker_daemon_ids={99: "old-engine"}
+        )
+    )
+    old.worker_id = 99
+    assert available_for_whole_models([worker], [old])[0] is worker
+    worker.status.docker_daemon_id = "old-engine"
+    assert available_for_whole_models([worker], [old])[0].status.gpu_devices == []
+    original, _ = await DockerGPUFilter(
+        deployment(gpu_selector=None), [old], True
+    ).filter([worker])
+    assert original[0] is worker and original[0].status.gpu_devices == [card]
 
 
 def test_slice_policy_follows_uuid_when_the_host_renumbers_devices():

@@ -25,10 +25,11 @@ from gpustack.server.docker_gpu_claims import (
 )
 from gpustack.policies.docker_slice import (
     DockerGPUFilter,
-    allocations_on_gpu,
     devices,
     slice_candidate,
     slice_claim,
+    unresolved_gpu_conflicts,
+    whole_gpu_available,
 )
 from gpustack.validation.docker_slice import slice_policy
 from gpustack.policies.resource_view import ResourceView
@@ -916,22 +917,11 @@ async def _admit_whole_docker_candidates(
 
 
 def _whole_docker_conflicts(rows, placements, unresolved, unresolved_daemons):
-    exclusive_rows = []
-    for row in rows:
-        claim = row.computed_resource_claim
-        if not claim or not (claim.docker_slice or claim.docker_slice_exclusive):
-            continue
-        if unresolved.intersection(
-            member_worker_ids(row)
-        ) or unresolved_daemons.intersection((claim.docker_daemon_ids or {}).values()):
-            return True
-        exclusive_rows.append(row)
-    for _, _, worker, gpu in placements:
-        holders = rows if gpu.docker_slice_supported else exclusive_rows
-        whole, memory, _ = allocations_on_gpu(holders, worker, gpu)
-        if whole or memory:
-            return True
-    return False
+    guarded = [row for row in rows if model_instance_requires_docker_gpu_stop(row)]
+    return unresolved_gpu_conflicts(guarded, unresolved, unresolved_daemons) or any(
+        not whole_gpu_available(rows, guarded, worker, gpu)
+        for _, _, worker, gpu in placements
+    )
 
 
 async def _lock_scheduling_admission(
