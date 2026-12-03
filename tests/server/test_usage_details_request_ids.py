@@ -235,3 +235,76 @@ async def test_the_daily_rollup_does_not_carry_them(session):
     assert len((await session.exec(select(ModelUsage))).all()) == 1
     rollup_columns = {c.name for c in ModelUsage.__table__.columns}
     assert not rollup_columns & {"ttft_ms", "request_id", "upstream_response_id"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("batch_size", "expected_insert_stmts"),
+    [
+        (10, 1),
+        (2, 2),
+    ],
+)
+async def test_bulk_insert_persists_chunked_rows_with_mixed_optional_fields(
+    session, monkeypatch, batch_size, expected_insert_stmts
+):
+    """Core table bulk inserts must emit one batched INSERT per chunk even
+    when rows carry staggered NULLs across optional fields."""
+    from sqlalchemy import event
+    from gpustack.schemas.model_usage import OperationEnum
+    import gpustack.server.metrics_collector as mc
+
+    monkeypatch.setattr(mc, "_DETAIL_INSERT_BATCH_SIZE", batch_size)
+    metrics = [
+        _metric(
+            request_id="req-1",
+            user_id=7,
+            operation=OperationEnum.CHAT_COMPLETION,
+            ttft_ms=42,
+        ),
+        _metric(request_id="req-2", user_id=None, operation=None, ttft_ms=None),
+        _metric(
+            request_id="req-3",
+            user_id=7,
+            input_token=100,
+            output_token=50,
+            operation=OperationEnum.EMBEDDING,
+            upstream_response_id="embd-1",
+        ),
+        _metric(
+            request_id="req-4",
+            user_id=None,
+            ttft_ms=9,
+            upstream_response_id=None,
+        ),
+    ]
+
+    detail_inserts = []
+    sync_engine = session.get_bind()
+
+    def _on_execute(conn, cursor, statement, parameters, context, executemany):
+        if statement.lstrip().upper().startswith("INSERT INTO MODEL_USAGE_DETAILS"):
+            detail_inserts.append((statement, executemany))
+
+    event.listen(sync_engine, "before_cursor_execute", _on_execute)
+    try:
+        await store_usage_metrics([], metrics)
+    finally:
+        event.remove(sync_engine, "before_cursor_execute", _on_execute)
+
+    assert len(detail_inserts) == expected_insert_stmts
+    assert all(executemany for _, executemany in detail_inserts)
+
+    rows = sorted(await _details(session), key=lambda r: r.request_id)
+    assert [r.request_id for r in rows] == ["req-1", "req-2", "req-3", "req-4"]
+    assert rows[0].consumer_principal_id == 7
+    assert rows[0].operation == OperationEnum.CHAT_COMPLETION
+    assert rows[0].ttft_ms == 42
+    assert rows[1].consumer_principal_id is None
+    assert rows[1].operation is None
+    assert rows[1].ttft_ms is None
+    assert (rows[2].prompt_token_count, rows[2].completion_token_count) == (100, 50)
+    assert rows[2].operation == OperationEnum.EMBEDDING
+    assert rows[2].upstream_response_id == "embd-1"
+    assert rows[3].consumer_principal_id is None
+    assert rows[3].ttft_ms == 9
