@@ -73,7 +73,7 @@ GPUStack 支持通过多种环境变量进行配置。
 | `GPUSTACK_PROXY_STREAM_IDLE_TIMEOUT_SECONDS`   | 流式响应开始后，数据块之间允许的最长间隔，单位为秒。不适用于非流式响应，因为其响应体仅在结束时返回。 | `60`    | Server & Worker |
 | `GPUSTACK_PROXY_UPSTREAM_IDLE_TIMEOUT_SECONDS` | Higress 上游连接池的空闲超时时间，单位为秒。与请求持续时间无关：它回收空闲连接，不限制单个请求的时长。        | `3`     | Server          |
 | `GPUSTACK_TCP_CONNECTOR_LIMIT`                 | HTTP 客户端 TCP 连接器的连接数限制。                                                                                                                             | `1000`  | Server & Worker |
-| `GPUSTACK_SKIP_RESERVE_EPHEMERAL_PORTS` | 启动时不再将 GPUStack 配置的端口范围写入 `/proc/sys/net/ipv4/ip_local_reserved_ports`。适用于主机已自行管理端口保留，或保留这些范围会耗尽临时端口池的情况。 | `false` | Server & Worker |
+| `GPUSTACK_SKIP_RESERVE_EPHEMERAL_PORTS` | 启动时不再将 GPUStack 配置的端口范围写入 `/proc/sys/net/ipv4/ip_local_reserved_ports`。适用于主机已自行管理端口保留，或保留这些范围会耗尽临时端口池的情况。 | `false` | Worker |
 
 ### Server 缓存配置 { #server-cache-configuration }
 
@@ -151,8 +151,8 @@ TLS 协议版本配置会写入 `GPUSTACK_GATEWAY_MIRROR_INGRESS_NAME` 指定的
 | `GPUSTACK_USAGE_EVENTS_ARCHIVE_CRON`               | 资源事件归档器定期扫描使用的 Cron 表达式（UTC）。无论此计划如何设置，归档器也会在 Server 启动时执行一次。                                                                                               | `30 3 * * *` | Server     |
 | `GPUSTACK_USAGE_EVENTS_ARCHIVE_BATCH_SIZE`         | 资源事件每批归档迁移的行数。                                                                                                                                                                                            | `5000`       | Server     |
 | `GPUSTACK_USAGE_BREAKDOWN_MAX_NO_PAGINATION_ROWS`  | 不分页（`page=-1`）的明细分组查询最多可返回的桶数；趋势图和导出会一次获取完整序列。超出限制的请求会被拒绝（HTTP 400），不会静默截断。调高可支持更宽范围的仪表盘，调低可限制内存使用。       | `50000`      | Server     |
-| `GPUSTACK_USAGE_EXPORT_MAX_ROWS` | 用量导出可返回的最大行数。导出以流式方式读取，但数据库仍需先计算完整结果，调大时请谨慎。 | `100000` | Server |
-| `GPUSTACK_USAGE_EXPORT_SOFT_ROWS` | 超过此行数时，UI 提示用量导出可能耗时较长，导出仍会执行。 | `10000` | Server |
+| `GPUSTACK_USAGE_EXPORT_MAX_ROWS` | 用量导出中单个工作表的最大行数，各工作表分别计算。超出时导出会被拒绝；若请求设置了 `split: auto`，则拆分为多个文件打包为一个归档返回，归档总行数可以超过此值。数据库仍需先计算每个完整结果，调大时请谨慎。 | `100000` | Server |
+| `GPUSTACK_USAGE_EXPORT_SOFT_ROWS` | 最大工作表的行数超过此值时，UI 提示用量导出可能耗时较长，导出仍会执行。 | `10000` | Server |
 
 !!! note "`GPUSTACK_TIMEZONE` 的适用范围与夏令时"
 

@@ -69,7 +69,7 @@ The **Applies to** column indicates where the environment variable should be set
 | `GPUSTACK_PROXY_STREAM_IDLE_TIMEOUT_SECONDS`   | Maximum gap between chunks once a streaming response has started, in seconds. Never applied to a non-streaming response, whose body only arrives at the end. | `60`    | Server & Worker |
 | `GPUSTACK_PROXY_UPSTREAM_IDLE_TIMEOUT_SECONDS` | Upstream connection-pool idle timeout for higress, in seconds. Unrelated to request duration: it reaps idle connections, it does not bound a request.        | `3`     | Server          |
 | `GPUSTACK_TCP_CONNECTOR_LIMIT`                 | HTTP client TCP connector limit.                                                                                                                             | `1000`  | Server & Worker |
-| `GPUSTACK_SKIP_RESERVE_EPHEMERAL_PORTS` | Skip writing GPUStack's configured port ranges to `/proc/sys/net/ipv4/ip_local_reserved_ports` on startup. Use it when the host already manages the reservation, or when reserving the ranges would starve the ephemeral port pool. | `false` | Server & Worker |
+| `GPUSTACK_SKIP_RESERVE_EPHEMERAL_PORTS` | Skip writing GPUStack's configured port ranges to `/proc/sys/net/ipv4/ip_local_reserved_ports` on startup. Use it when the host already manages the reservation, or when reserving the ranges would starve the ephemeral port pool. | `false` | Worker |
 
 ### Server Cache Configuration
 
@@ -157,8 +157,8 @@ warning.
 | `GPUSTACK_USAGE_EVENTS_ARCHIVE_CRON`               | Cron expression (UTC) for the resource-events archiver's recurring sweep. The archiver also runs once on server startup regardless of this schedule.                                                                                               | `30 3 * * *` | Server     |
 | `GPUSTACK_USAGE_EVENTS_ARCHIVE_BATCH_SIZE`         | Per-batch row count for resource-events archival moves.                                                                                                                                                                                            | `5000`       | Server     |
 | `GPUSTACK_USAGE_BREAKDOWN_MAX_NO_PAGINATION_ROWS`  | Max buckets an unpaginated (`page=-1`) breakdown may return; trend charts and exports fetch the whole series at once. A request exceeding it is rejected (HTTP 400), not silently truncated. Raise for wide dashboards, lower to cap memory.       | `50000`      | Server     |
-| `GPUSTACK_USAGE_EXPORT_MAX_ROWS` | Maximum number of rows a usage export may return. Exports stream from the database, but the database still computes the whole result first, so raise this with care. | `100000` | Server |
-| `GPUSTACK_USAGE_EXPORT_SOFT_ROWS` | Row count above which the UI warns that a usage export may take a while. The export still runs. | `10000` | Server |
+| `GPUSTACK_USAGE_EXPORT_MAX_ROWS` | Maximum number of rows in one sheet of a usage export. Sheets are counted separately. When a sheet exceeds it, the export is rejected, unless the request sets `split: auto`, in which case the rows are split into multiple files returned as one archive whose total can exceed this value. The database still computes each full result first, so raise this with care. | `100000` | Server |
+| `GPUSTACK_USAGE_EXPORT_SOFT_ROWS` | Rows in the largest sheet above which the UI warns that a usage export may take a while. The export still runs. | `10000` | Server |
 
 !!! note "`GPUSTACK_TIMEZONE` scope & DST"
 
