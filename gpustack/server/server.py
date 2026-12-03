@@ -1584,6 +1584,8 @@ class Server:
             "modelinstance",
             "cacheservice",
             "cacheserviceinstance",
+            "gpuinstance",
+            "gpuinstancepersistentvolume",
             "modelroute",
             "modelroutetarget",
             "workerpool",
