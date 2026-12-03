@@ -276,7 +276,7 @@ async def test_pending_instance_keeps_its_port_mode_after_manual_dp_edit(
     from uuid import uuid4
     from gpustack.policies.base import ModelInstanceScheduleCandidate
     from gpustack.scheduler import port_budget
-    from gpustack.schemas.models import DistributedServers
+    from gpustack.schemas.models import ComputedResourceClaim, DistributedServers
     from gpustack.schemas.port_reservations import WorkerPortAvailability
     from tests.utils.model import new_model_instance
 
@@ -289,7 +289,9 @@ async def test_pending_instance_keeps_its_port_mode_after_manual_dp_edit(
     if managed:
         pending.distributed_servers = DistributedServers(workloads=[])
     worker = _admission_worker()
-    candidate = ModelInstanceScheduleCandidate(worker, [0, 1, 2, 3], None)
+    candidate = ModelInstanceScheduleCandidate(
+        worker, [0, 1, 2, 3], ComputedResourceClaim()
+    )
     monkeypatch.setattr(
         harness.selectors['VLLMResourceFitSelector'],
         'select_candidates',

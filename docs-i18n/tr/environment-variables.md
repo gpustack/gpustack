@@ -240,7 +240,7 @@ Bu ağırlıklar ve pencereler, önceden doldurma-kod çözme ayrıştırılmı�
 | `PYPI_PACKAGES_INSTALL`                                   | Model hizmet ortamına kurulacak ek PyPI paketleri. Birden fazla paket boşluklarla ayrılmalıdır. Komut dosyası, varsa `uv pip install`'i, aksi takdirde `pip install`'yi kullanacaktır. | (boş) | Modeli |
 | `GPUSTACK_NON_MODEL_WORKLOAD`                           | Model ağırlıklarını yüklemeyen bağımsız servisler için hızlandırıcı atamadan zamanlamayı etkinleştirir (`true`, `1`, `yes` veya `on`, büyük/küçük harf ayrımı yoktur). [Model Yüklemeyen İş Yükleri](#non-model-workloads) bölümüne bakın. | `false` | Modeli |
 | `GPUSTACK_MODEL_CPU_CLAIM`                              | Model yüklemeyen iş yükleri için isteğe bağlı CPU çekirdek sayısı; sonlu ve pozitif bir sayı olmalıdır. GPUStack zamanlama kapasitesinde değil, konteyner kaynaklarında kullanılır. | (boş) | Modeli |
-| `GPUSTACK_MODEL_RAM_CLAIM`                              | Zamanlayıcının kapasite planlaması için kullanıcı tarafından belirtilen RAM gereksinimi (bayt). `GPUSTACK_NON_MODEL_WORKLOAD=true` olduğunda konteyner bellek sınırını da belirler ve en az 64 MiB (67108864 bayt) olan bir tam sayı olmalıdır. | (boş) | Modeli |
+| `GPUSTACK_MODEL_RAM_CLAIM`                              | Zamanlayıcının kapasite planlaması için kullanıcı tarafından belirtilen RAM gereksinimi (bayt). `GPUSTACK_NON_MODEL_WORKLOAD=true` olduğunda, varsayılan 2 GiB zamanlayıcı ayırmasını ve konteyner bellek sınırını geçersiz kılar; en az 64 MiB (67108864 bayt) olan bir tam sayı olmalıdır. | (boş) | Modeli |
 | `GPUSTACK_MODEL_VRAM_CLAIM`                               | Kapasite planlama için zamanlayıcı tarafından kullanılan, model için kullanıcı tarafından beyan edilen VRAM gereksinimi (Bayt cinsinden). | (boş) | Modeli |
 | `GPUSTACK_APPLY_QWEN3_RERANKER_TEMPLATES`                 | Qwen3 yeniden sıralama şablonlarını istek gövdesine uygulayın. https://huggingface.co/Qwen/Qwen3-Reranker-0.6B.'deki talimatlara bakın | (boş) | Modeli |
 | `GPUSTACK_SKIP_MODEL_EVALUATION`                          | Model meta verileri değerlendirilirken hata oluşsa da önizlemenin devam etmesi için dağıtımın en üst düzey `env` alanına `1` gibi boş olmayan bir değer girin. Katalogdaki model tanımı bu değeri varsayılan olarak belirleyebilir. Önizleme girdileri doğrular ve mümkün olduğunda kaynak gereksinimlerini hesaplar. PD için P/D eşleşme kontrolleri ve hızlandırıcı türü ön kontrolü de atlanır. Dağıtım planlanırken ve başlatılırken yapılan kontroller geçerliliğini korur. | (boş) | Modeli |
@@ -292,20 +292,39 @@ GPUStack GPU atamaz ve VRAM ayırmaz. Kaynak dosyası kontrolleri, indirmeler ve
 uygulanmaya devam eder; böylece servis tokenizer dosyalarını kullanabilir. Bayrak,
 arka uç sürümünün çerçevesinden bağımsızdır ve normal CPU model çıkarımını değiştirmez.
 
-Varsayılan olarak zamanlayıcı 2 GiB RAM ayırır; konteyner için CPU veya bellek
-kaynağı bildirilmez. Açıkça belirtilen `GPUSTACK_MODEL_RAM_CLAIM`, hem zamanlayıcı
-ayırmasını hem de konteynerin kesin bellek sınırını belirler. Geçersiz kaynak
+Zamanlayıcı, Custom dışındaki arka uçlar dahil tüm bağımsız dağıtımlar için GPU türü
+seçimi dahil kaynak gereksinimlerini kaydeder. Örneğin sonraki her başlatılması,
+kaydedilen kaynak tahsisini kullanır.
+Bayrağı, CPU/RAM bildirimlerini veya GPU türü seçimini değiştirmek mevcut tahsisi değiştirmez.
+Custom dışındaki bir arka uç Custom olarak değiştirildikten sonra aynı örnek yerinde
+yeniden başlatıldığında da bu geçerlidir. Yeni kaynak ayarları, örnek yeniden
+zamanlandığında veya yeni bir örnek oluşturulduğunda uygulanır.
+Model dışı iş yüklerinde konteyner bellek sınırı, kaydedilen RAM tahsisini kullanır.
+Bu yalnızca kaynak yapılandırmasının tutarlılığını sağlar; görüntü, komut ve diğer
+arka uç ayarları sabitlenmez. Kaydı olmayan eski örnekler uyumluluk davranışını korur.
+GPUStack, bunların güncel dağıtım ayarlarından kayıt oluşturmaz; aynı kaynak
+güvencelerini sağlamak için yeniden zamanlanmaları gerekir.
+
+Model dışı iş yükleri için zamanlayıcı varsayılan olarak 2 GiB RAM ayırır ve
+konteynerin kesin bellek sınırı da 2 GiB'dir. Açıkça belirtilen
+`GPUSTACK_MODEL_RAM_CLAIM` her iki değerin yerini alır.
+CPU kaynakları yalnızca `GPUSTACK_MODEL_CPU_CLAIM` ayarlandığında bildirilir. Geçersiz kaynak
 bildirimleri dağıtım oluşturulurken veya güncellenirken reddedilir.
 
-Docker CPU shares (göreli ağırlık) kullanırken Kubernetes, CPU requests ve limits
-değerlerini eşit ayarlar (kesin üst sınır). Her iki çalışma zamanı da bildirilen
-belleği kesin üst sınır olarak uygular. Docker ayrıca bellek sınırı ile bellek ve
-swap toplamı sınırını aynı değere ayarlayarak ek swap kullanımını devre dışı bırakır.
-İki kaynak da bildirilmediğinde Kubernetes pod'ları BestEffort QoS sınıfındadır.
+Açıkça belirtilen CPU için Docker CPU shares (göreli ağırlık) kullanırken Kubernetes,
+CPU requests ve limits değerlerini eşit ayarlar (kesin üst sınır). Her iki çalışma zamanı
+da bellek sınırını uygular. Docker ayrıca bellek sınırı ile bellek ve swap toplamı sınırını
+aynı değere ayarlayarak ek swap kullanımını devre dışı bırakır. Kubernetes, bellek requests
+ve limits değerlerini eşit ayarlar; varsayılan değer 2 GiB'dir. CPU bildirilmediğinde Pod,
+Burstable QoS sınıfındadır. CPU bildirildiğinde Pod'un QoS sınıfı diğer konteynerlerin
+kaynak ayarlarına da bağlıdır; bkz. [Kubernetes Pod QoS](https://kubernetes.io/docs/concepts/workloads/pods/pod-qos/).
 
-Özel arka uç sürümü kullanan dağıtımlar veya görüntü ve komutun açıkça belirtildiği
-**Custom** arka ucu desteklenir. Manuel `gpu_selector.gpu_ids`, `gpu_type_selector`
-ve yerel çok rollü/PD dağıtımları reddedilir. Bu ayarları kullanmak için bayrağı
+Model dışı mod, yalnızca özel arka uç sürümü veya görüntü ve komutun açıkça belirtildiği
+**Custom** arka ucunu kullanan bağımsız dağıtımları destekler. Manuel
+`gpu_selector.gpu_ids`, açıkça belirtilen
+`gpu_selector.gpus_per_replica`, `gpu_type_selector`, `GPUSTACK_MODEL_VRAM_CLAIM`,
+`distributed_inference_across_workers=true` ve yerel çok rollü/PD dağıtımları
+reddedilir. Bu ayarları kullanmak için bayrağı
 kapatın. Konteyner ayrıcalıkları ve ortam değişkenleri Custom arka ucunun normal
 davranışını izler. Görüntü ve uygulamayı CPU çalışması için yapılandırın: konteynerler
 GPU aygıtlarına erişmeye devam edebilir ve Docker yansıtılmış dağıtımları worker'ın

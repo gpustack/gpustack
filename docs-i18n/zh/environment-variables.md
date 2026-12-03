@@ -243,7 +243,7 @@ TLS 协议版本配置会写入 `GPUSTACK_GATEWAY_MIRROR_INGRESS_NAME` 指定的
 | `PYPI_PACKAGES_INSTALL`                                   | 在模型推理环境中安装的额外 PyPI 包。多个包以空格分隔。可用时脚本使用 `uv pip install`，否则使用 `pip install`。                                                                                                                              | (empty) | 模型          |
 | `GPUSTACK_NON_MODEL_WORKLOAD`                           | 为不加载模型权重的独立服务启用无加速器调度（接受 `true`、`1`、`yes` 或 `on`，不区分大小写）。参见[非模型工作负载](#non-model-workloads)。 | `false` | 模型 |
 | `GPUSTACK_MODEL_CPU_CLAIM`                              | 非模型工作负载的可选 CPU 核数，必须为有限的正数。用于容器资源配置，不参与 GPUStack 的调度容量计算。 | (empty) | 模型 |
-| `GPUSTACK_MODEL_RAM_CLAIM`                              | 用户声明的 RAM 需求（单位为字节），供调度器进行容量规划。设置 `GPUSTACK_NON_MODEL_WORKLOAD=true` 时，还会作为容器内存限制，必须为不小于 64 MiB（67108864 字节）的整数。 | (empty) | 模型 |
+| `GPUSTACK_MODEL_RAM_CLAIM`                              | 用户声明的 RAM 需求（单位为字节），供调度器进行容量规划。设置 `GPUSTACK_NON_MODEL_WORKLOAD=true` 时，覆盖默认的 2 GiB 调度预留和容器内存限制；必须为不小于 64 MiB（67108864 字节）的整数。 | (empty) | 模型 |
 | `GPUSTACK_MODEL_VRAM_CLAIM`                               | 用户声明的模型 VRAM 需求（单位为 Byte），供调度器进行容量规划。                                                                                                                                                                                                                        | (empty) | 模型          |
 | `GPUSTACK_APPLY_QWEN3_RERANKER_TEMPLATES`                 | 向请求体应用 Qwen3 reranker 模板。使用方法请参阅 https://huggingface.co/Qwen/Qwen3-Reranker-0.6B。                                                                                                                                                                                                    | (empty) | 模型          |
 | `GPUSTACK_SKIP_MODEL_EVALUATION`                          | 在部署顶层 `env` 中设置非空值（例如 `1`），模型元数据评估出错时仍可继续预检。模型目录的规格可以提供该变量的默认值。预检照常校验输入，并在条件允许时估算资源需求。对于 PD，此设置还会跳过 P/D 配对检查和早期卡型检查。实际调度和启动时的检查照常执行。 | (empty) | 模型          |
@@ -294,17 +294,32 @@ env:
 文件来源检查、下载和挂载仍然生效，服务可以继续使用 tokenizer 文件。该开关独立于
 后端版本的推理框架，不改变普通 CPU 模型推理行为。
 
-默认情况下，调度器预留 2 GiB RAM，容器不声明 CPU 或内存资源。显式设置
-`GPUSTACK_MODEL_RAM_CLAIM` 会同时指定调度预留和容器内存硬上限。
+调度器为所有独立部署（包括非 Custom 后端）记录资源要求（包括 GPU 类型选择），
+实例此后每次启动都使用记录的分配结果。修改该开关、CPU/RAM 声明或 GPU 类型选择不会改变现有分配。
+将非 Custom 后端切换为 Custom 后，同一实例原地重启时也沿用记录的资源配置。
+新的资源配置在实例重新调度或新建实例时生效。
+非模型工作负载的容器内存上限使用调度时记录的 RAM 分配值。
+这只保证资源配置一致性，不会冻结镜像、命令及其他后端配置。
+没有记录的旧实例继续沿用兼容行为，GPUStack 不会根据当前部署配置补造资源记录；
+需要重新调度后才能获得同样的资源保证。
+
+对于非模型工作负载，调度器默认预留 2 GiB RAM，容器的内存硬上限也是 2 GiB。显式设置
+`GPUSTACK_MODEL_RAM_CLAIM` 会覆盖这两个值。仅在设置 `GPUSTACK_MODEL_CPU_CLAIM`
+时声明 CPU 资源。
 创建或更新部署时会拒绝非法的资源声明。
 
-Docker 将 CPU 声明转换为 CPU shares（相对权重），Kubernetes 则设置相同的 CPU
-requests 和 limits（硬上限）。两种运行时都会将声明的内存作为硬上限；Docker
+对于显式声明的 CPU，Docker 使用 CPU shares（相对权重），Kubernetes 则设置相同的 CPU
+requests 和 limits（硬上限）。两种运行时都会执行内存限制；Docker
 还会将内存上限与内存加 swap 上限设为相同的值，从而禁止额外使用 swap。
-未声明这两种资源时，Kubernetes Pod 的 QoS 等级为 BestEffort。
+Kubernetes 的内存 requests 和 limits 相等，默认均为 2 GiB。未声明 CPU 时，Pod 的
+QoS 等级为 Burstable。声明 CPU 后，Pod 的 QoS 等级还取决于其他容器的资源设置，
+参见 [Kubernetes Pod QoS](https://kubernetes.io/docs/concepts/workloads/pods/pod-qos/)。
 
-支持自定义后端版本，以及直接指定镜像和命令的 **Custom** 后端。启用时拒绝手动指定
-`gpu_selector.gpu_ids`、`gpu_type_selector`，以及原生多角色/PD 部署；使用这些配置时
+非模型模式仅支持使用自定义后端版本，或直接指定镜像和命令的 **Custom** 后端的独立部署。
+启用时拒绝手动指定
+`gpu_selector.gpu_ids`、显式设置 `gpu_selector.gpus_per_replica`、`gpu_type_selector`、
+`GPUSTACK_MODEL_VRAM_CLAIM`、`distributed_inference_across_workers=true`，
+以及原生多角色/PD 部署；使用这些配置时
 需关闭该开关。容器权限和环境变量沿用 Custom 后端的常规处理方式。请自行配置镜像和
 应用以 CPU 方式运行：容器仍可能访问 GPU 设备，Docker 镜像继承部署模式也可能继承
 worker 的设备请求。

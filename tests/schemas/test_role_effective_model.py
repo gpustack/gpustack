@@ -14,6 +14,7 @@ from datetime import datetime
 import pytest
 
 from gpustack.schemas.models import (
+    DisaggregationSpec,
     role_takes_no_accelerator,
     ExtendedKVCacheConfig,
     GPUSelector,
@@ -22,7 +23,11 @@ from gpustack.schemas.models import (
     ModelPublic,
     RoleEffectiveModel,
     RoleSpec,
+    RoleResources,
+    ROUTER_DEFAULT_CPU,
+    ROUTER_DEFAULT_MEMORY,
     find_role,
+    role_container_resources,
     role_effective_model,
 )
 
@@ -429,3 +434,70 @@ def test_a_role_less_model_takes_accelerators():
     model = _model()
     assert role_takes_no_accelerator(model, None) is False
     assert role_takes_no_accelerator(model, "router") is False
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_standalone_non_model_placement_requires_opt_in(enabled):
+    model = _model(
+        backend="Custom",
+        env={"GPUSTACK_NON_MODEL_WORKLOAD": str(enabled).lower()},
+    )
+
+    assert role_takes_no_accelerator(model, None) is enabled
+    assert role_takes_no_accelerator(model, "router") is False
+
+
+@pytest.mark.parametrize("role", [None, "prefill", "decode", "router"])
+def test_non_model_flag_does_not_change_role_classification(role):
+    model = _model(
+        env={"GPUSTACK_NON_MODEL_WORKLOAD": "true"},
+        roles=_pd_roles(),
+    )
+
+    assert role_takes_no_accelerator(model, role) is (role == "router")
+
+
+def test_non_model_flag_does_not_make_native_pd_accelerator_free():
+    model = _model(
+        env={"GPUSTACK_NON_MODEL_WORKLOAD": "true"},
+        disaggregation=DisaggregationSpec(mode="vllm-nixl"),
+    )
+
+    assert role_takes_no_accelerator(model, None) is False
+
+
+@pytest.mark.parametrize(
+    "cpu,memory", [(None, None), (1.5, None), (None, 64 * 1024**2), (2, 4 * 1024**3)]
+)
+def test_non_model_shared_resources_apply_ram_default_and_explicit_overrides(
+    cpu, memory
+):
+    env = {"GPUSTACK_NON_MODEL_WORKLOAD": "true"}
+    if cpu is not None:
+        env["GPUSTACK_MODEL_CPU_CLAIM"] = str(cpu)
+    if memory is not None:
+        env["GPUSTACK_MODEL_RAM_CLAIM"] = str(memory)
+    model = _model(backend="Custom", env=env)
+
+    resources = role_container_resources(model, None)
+
+    assert resources.cpu == cpu
+    assert resources.memory == (memory if memory is not None else 2 * 1024**3)
+
+
+@pytest.mark.parametrize(
+    "declared", [None, RoleResources(cpu=1.5), RoleResources(memory=4 * 1024**3)]
+)
+def test_router_resources_keep_declared_values_and_default_floor(declared):
+    model = _model(roles=[RoleSpec(name="router", resources=declared)])
+
+    resources = role_container_resources(model, "router")
+
+    assert resources.cpu == (
+        declared.cpu if declared and declared.cpu is not None else ROUTER_DEFAULT_CPU
+    )
+    assert resources.memory == (
+        declared.memory
+        if declared and declared.memory is not None
+        else ROUTER_DEFAULT_MEMORY
+    )

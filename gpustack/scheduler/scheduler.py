@@ -86,10 +86,7 @@ from gpustack.schemas.model_files import ModelFileStateEnum
 from gpustack.schemas.model_sets import ModelSpec
 from gpustack.schemas.principals import _platform_principal_id
 from gpustack.utils.unit import byte_to_gib
-from gpustack.utils.model_resources import (
-    non_model_workload_enabled,
-    non_model_workload_resources,
-)
+from gpustack.utils.model_resources import non_model_workload_enabled
 from gpustack.validation.non_model_workload import validate_non_model_workload
 from gpustack.utils.model_instance_workers import (
     get_model_instance_workloads,
@@ -1157,21 +1154,34 @@ def _instance_scheduling_model(
 
 def _accelerator_free_placement(
     model: Union[Model, ModelSpec], role: Optional[str]
-) -> Tuple[bool, Optional[int], Optional[str]]:
+) -> Tuple[bool, Optional[int]]:
     """Resolve service resources before role projection erases role declarations."""
-    try:
-        validate_non_model_workload(model)
-    except ValueError as exc:
-        return False, None, str(exc)
-    if non_model_workload_enabled(model):
-        declared_ram = non_model_workload_resources(model).memory
-        # The 2 GiB default is only a scheduling reservation, not a container
-        # memory limit. Container limits require an explicit user declaration.
-        ram = declared_ram if declared_ram is not None else ROUTER_DEFAULT_MEMORY
-        return True, ram, None
     cpu_only = role_takes_no_accelerator(model, role)
     ram_claim = role_container_resources(model, role).memory if cpu_only else None
-    return cpu_only, ram_claim, None
+    return cpu_only, ram_claim
+
+
+def _snapshot_container_resources(
+    model: Union[Model, ModelSpec],
+    role: Optional[str],
+    candidate: Optional[ModelInstanceScheduleCandidate],
+) -> None:
+    """Keep standalone container requirements with their scheduled allocation."""
+    if candidate is None or role is not None or model.roles:
+        return
+    non_model = role_takes_no_accelerator(model, role)
+    declared = role_container_resources(model, role) if non_model else None
+    candidate.computed_resource_claim = candidate.computed_resource_claim.model_copy(
+        update={
+            "non_model_workload": non_model,
+            "cpu": declared.cpu if declared else None,
+            "gpu_type_selector": (
+                model.gpu_type_selector.model_copy(deep=True)
+                if model.gpu_type_selector is not None
+                else None
+            ),
+        }
+    )
 
 
 async def find_candidate(
@@ -1205,7 +1215,7 @@ async def find_candidate(
                 - A list of messages for the scheduling process.
     """
 
-    cpu_only, ram_claim, resource_error = _accelerator_free_placement(model, role)
+    cpu_only, ram_claim = _accelerator_free_placement(model, role)
 
     # A retry can retain its previous resource claim. Counting that claim would
     # make the instance compete with its own reservation and reject otherwise
@@ -1219,7 +1229,7 @@ async def find_candidate(
             _model_cohort(model_instances, model_id), model_id
         )
     )
-    admission_message = resource_error or _incompatible_cohort_message(
+    admission_message = _incompatible_cohort_message(
         model, workers, model_instances, require_managed
     )
     if admission_message:
@@ -1380,6 +1390,7 @@ async def find_candidate(
 
     # Pick the highest score candidate.
     candidate = pick_highest_score_candidate(candidates)
+    _snapshot_container_resources(model, role, candidate)
 
     # Collect messages.
     if candidate is None and len(workers) > 0:

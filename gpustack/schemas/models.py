@@ -1346,7 +1346,13 @@ class ModelCreate(ModelWriteBase):
 
 
 class ModelUpdate(ModelWriteBase):
-    pass
+    @model_validator(mode="after")
+    def set_defaults(self):
+        # Omitted update fields inherit the stored deployment. Inferring this
+        # flag from an absent backend would overwrite its saved value.
+        if "distributed_inference_across_workers" not in self.model_fields_set:
+            return self
+        return super().set_defaults()
 
 
 class ModelRestartResult(BaseModel):
@@ -1590,17 +1596,20 @@ def member_worker_ids(entry) -> List[int]:
 
 
 def role_takes_no_accelerator(model, role_name: Optional[str]) -> bool:
-    """Whether this role should be placed without claiming any GPU.
+    """Whether this service should be placed without claiming any GPU.
 
-    The router, and only the router. It is a proxy — it forwards requests to
-    the members that hold the weights and loads none itself — so this is a
-    property of what the role *is*, and the answer cannot depend on anyone
-    remembering to tick anything. That holds for a router the user brings
-    themselves (image *and* command) too: the only sizing available is
-    `estimate_model_vram`, which returns the model's weights, so giving any
-    router a card would book a proxy at the whole model — leaving it
-    unschedulable beside the prefill and decode it serves.
+    Routers forward requests without loading weights. Standalone non-model
+    workloads explicitly opt into the same accelerator-free placement.
     """
+    from gpustack.utils.model_env import non_model_workload_enabled
+
+    if (
+        role_name is None
+        and not getattr(model, "roles", None)
+        and getattr(model, "disaggregation", None) is None
+        and non_model_workload_enabled(model)
+    ):
+        return True
     role = find_role(model, role_name)
     if role is None:
         return False
@@ -1608,14 +1617,17 @@ def role_takes_no_accelerator(model, role_name: Optional[str]) -> bool:
 
 
 def role_container_resources(model, role_name: Optional[str]) -> RoleResources:
-    """CPU and memory for a role that claims no accelerator.
+    """Container CPU and memory for a service that claims no accelerator.
 
-    Returns the declared values where given and the router floor otherwise, so
-    a caller never has to know whether the deployment said anything. Callers
-    that also handle accelerator-bearing roles must gate on
-    `role_takes_no_accelerator` first: this returns the floor for any role
-    name, and applying it to prefill would override what sizing computed.
+    Non-model workloads default RAM to 2 GiB and declare CPU only when configured.
+    Routers use their resource declarations or the router floor. Callers that also
+    handle accelerator-bearing roles must gate on `role_takes_no_accelerator`
+    first to avoid overriding their computed resources.
     """
+    if role_name is None and role_takes_no_accelerator(model, role_name):
+        from gpustack.utils.model_resources import non_model_workload_resources
+
+        return non_model_workload_resources(model)
     role = find_role(model, role_name)
     declared = role.resources if role else None
     return RoleResources(
@@ -1766,6 +1778,27 @@ class ComputedResourceClaim(BaseModel):
     vram: Optional[Dict[int, int]] = Field(default=None)  # in bytes
     tensor_split: Optional[List[int]] = Field(default=None)
     vram_utilization: Optional[float] = Field(default=None)
+    cpu: Optional[float] = None
+    non_model_workload: Optional[bool] = None
+    """True declares container CPU and uses ram as its memory limit;
+    False records ordinary deployment resources without adding container limits;
+    None keeps compatibility for placements without a recorded mode.
+    """
+    gpu_type_selector: Optional[GPUTypeSelector] = None
+
+
+def instance_gpu_type_selector(
+    instance: "ModelInstance", model: ModelSpecBase
+) -> Optional[GPUTypeSelector]:
+    """Read the GPU resource shape from placement, with a legacy model fallback."""
+    claim = getattr(instance, "computed_resource_claim", None)
+    if (
+        getattr(instance, "role", None) is None
+        and claim is not None
+        and claim.non_model_workload is not None
+    ):
+        return None if claim.non_model_workload else claim.gpu_type_selector
+    return getattr(model, "gpu_type_selector", None)
 
 
 class ModelInstanceSubordinateWorker(BaseModel):

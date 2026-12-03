@@ -53,6 +53,7 @@ from gpustack.schemas.models import (
     role_container_resources,
     role_takes_no_accelerator,
     BackendEnum,
+    instance_gpu_type_selector,
     Model,
     ModelConfigSnapshot,
     ModelInstance,
@@ -90,11 +91,6 @@ from gpustack.utils import platform
 from gpustack.observability.trace_proxy import configure_engine_trace_proxy_env
 from gpustack.utils.version import pick_runtime_version
 from gpustack.utils.runtime import transform_workload_plan
-from gpustack.utils.model_resources import (
-    non_model_workload_enabled,
-    non_model_workload_resources,
-)
-from gpustack.validation.non_model_workload import validate_non_model_workload
 from gpustack.worker.log_export import pod_log_labels
 from gpustack.worker.pd_injection import (
     PDInjection,
@@ -401,7 +397,6 @@ class InferenceServer(ABC):
             id=self._model_instance.model_id,
             use_cache=not bool(self._model_instance.group_id or managed),
         )
-        validate_non_model_workload(model)
         # The subprocess reads configuration independently of the manager;
         # an edit after its launch decision must not reach the container.
         if self._model_instance.group_id and getattr(model, "stale", None) is True:
@@ -1339,13 +1334,12 @@ class InferenceServer(ABC):
             If the GPUs assigned to the model instance are of different types.
         """
         resources = ContainerResources()
-        if non_model_workload_enabled(self._model):
-            declared = non_model_workload_resources(self._model)
-            if declared.cpu is not None:
-                resources["cpu"] = declared.cpu
-            if declared.memory is not None:
-                resources["memory"] = declared.memory
-            return resources
+        instance = self._model_instance
+        role = getattr(instance, "role", None)
+        claim = getattr(instance, "computed_resource_claim", None)
+        recorded_non_model_workload = (
+            claim.non_model_workload if claim is not None else None
+        )
         # Ahead of both device paths, because this role declares CPU and memory
         # *instead of* any device key and that is true on either one: with
         # `gpu_type_selector` it must not claim a slice, without one it has no
@@ -1359,12 +1353,24 @@ class InferenceServer(ABC):
         # a managed router with no VRAM claim, the container asked for one
         # anyway, and the device plugin handed it 40% of a card that its own
         # prefill and decode were sharing. Nothing failed — the group ran.
-        if role_takes_no_accelerator(
+        if role is None and recorded_non_model_workload is not None:
+            # The placement owns its mode and limits across in-place restarts.
+            # An explicit false keeps ordinary CPU/GPU resources even when
+            # the desired backend or non-model workload flag changes.
+            if recorded_non_model_workload:
+                return ContainerResources(
+                    **{
+                        key: value
+                        for key, value in (("cpu", claim.cpu), ("memory", claim.ram))
+                        if value is not None
+                    }
+                )
+        elif role_takes_no_accelerator(
             self._model_spec or self._model,
-            getattr(self._model_instance, "role", None),
-        ):
+            role,
+        ) and (role is not None or not self._has_allocated_accelerators()):
             return self._get_accelerator_free_resources(resources)
-        if getattr(self._model, "gpu_type_selector", None) is not None:
+        if instance_gpu_type_selector(self._model_instance, self._model) is not None:
             return self._get_vgpu_configured_resources(resources)
         gpu_devices = self._get_selected_gpu_devices()
         if gpu_devices:
@@ -1385,28 +1391,39 @@ class InferenceServer(ABC):
                 )
         return resources
 
+    def _has_allocated_accelerators(self) -> bool:
+        """Keep legacy GPU placements distinct from accelerator-free services."""
+        instance = self._model_instance
+        members = [instance]
+        if instance.distributed_servers is not None:
+            members.extend(instance.distributed_servers.subordinate_workers or [])
+        return any(
+            member.gpu_indexes
+            or member.gpu_addresses
+            or member.gpu_type
+            or (
+                member.computed_resource_claim is not None
+                and member.computed_resource_claim.vram
+            )
+            for member in members
+        )
+
     def _get_accelerator_free_resources(
         self, resources: ContainerResources
     ) -> ContainerResources:
-        """CPU and memory for a role that holds no weights — the router.
+        """Declare CPU and memory without requesting accelerator devices.
 
-        The only role whose footprint the platform knows outright: it forwards
-        requests and loads nothing, so a fixed floor is a better answer than an
-        estimate. Without this it declared *nothing*, which on Kubernetes is a
-        Pod with no requests — invisible to kubelet admission and, once the
-        ledger grows a CPU dimension, to placement as well.
-
-        Both numbers land in the container's requests and limits alike
-        (Guaranteed QoS on Kubernetes; a share rather than a cap on Docker).
-        Only `memory` also reaches the scheduler, as the role's RAM claim —
-        CPU is not a dimension the allocatable view has.
+        Routers use a CPU and memory floor. Non-model workloads default memory
+        to 2 GiB, allow an explicit override, and declare CPU only when configured.
         """
         declared = role_container_resources(
             self._model_spec or self._model,
             getattr(self._model_instance, "role", None),
         )
-        resources["cpu"] = declared.cpu
-        resources["memory"] = declared.memory
+        if declared.cpu is not None:
+            resources["cpu"] = declared.cpu
+        if declared.memory is not None:
+            resources["memory"] = declared.memory
         return resources
 
     def _get_vgpu_configured_resources(
@@ -1437,7 +1454,7 @@ class InferenceServer(ABC):
             RuntimeError: if the operator resource base cannot be resolved —
                 fail closed rather than deploy without isolation.
         """
-        selector = self._model.gpu_type_selector
+        selector = instance_gpu_type_selector(self._model_instance, self._model)
         base = self._get_vgpu_resource_base()
 
         profile = selector.accelerator_partitioned_profile
@@ -2313,7 +2330,7 @@ exec "$@"
                 != self._model_instance.distributed_servers.group_recovery
             ):
                 raise ModelInstanceStateError()
-        selector = getattr(self._model, "gpu_type_selector", None)
+        selector = instance_gpu_type_selector(self._model_instance, self._model)
         if selector is not None and not accelerator_free:
             # Hand the operator InstanceType name to the runtime; the
             # runtime's Kubernetes deployer owns queue admission from here.
