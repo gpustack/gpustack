@@ -25,9 +25,10 @@ reactions from an operator.
 from __future__ import annotations
 
 import logging
-from typing import Dict, List, NamedTuple, Optional, Sequence, Set, Tuple
+from typing import Dict, List, NamedTuple, Optional, Sequence, Set, Tuple, Mapping
 
-from gpustack.schemas.models import ModelInstance
+from gpustack.utils.inference_backend import ScopedBackendFamilies
+from gpustack.schemas.models import ModelInstance, get_backend_family, find_role
 from gpustack.config.config import Config
 from gpustack.scheduler import port_budget
 from gpustack.policies.base import MemberResourceClaim, WorkerFilterChain
@@ -84,6 +85,7 @@ class _RoleProjection(NamedTuple):
     model: Model
     cpu_only: bool
     ram_claim: Optional[int] = None
+    backend_family: Optional[str] = None
 
 
 class GroupCapacity:
@@ -103,10 +105,14 @@ class GroupCapacity:
         model_instances: Sequence[ModelInstance],
         cache_instances: Sequence[object] = (),
         *,
+        backend_families: Optional[Mapping[str, str]] = None,
+        families_by_owner: Optional[ScopedBackendFamilies] = None,
         resource_view: ResourceView,
     ):
         self._config = config
         self._model = model
+        self._families = backend_families
+        self._families_by_owner = families_by_owner or {}
         self._workers = {w.id: w for w in workers}
         # Cache bindings contribute ports; RAM/VRAM come from resource_view.
         self._cache_instances = list(cache_instances)
@@ -265,7 +271,13 @@ class GroupCapacity:
                 continue
             offer = await count_offer_slots(
                 make_selector=lambda instances_now, p=projected: (
-                    self._selector(p.model, instances_now, p.cpu_only, p.ram_claim)
+                    self._selector(
+                        p.model,
+                        instances_now,
+                        p.cpu_only,
+                        p.ram_claim,
+                        backend_family=p.backend_family,
+                    )
                 ),
                 workers=[worker],
                 model_instances=instances,
@@ -512,7 +524,13 @@ class GroupCapacity:
 
         offer = await count_offer_slots(
             make_selector=lambda instances_now, p=self._projected[role]: (
-                self._selector(p.model, instances_now, p.cpu_only, p.ram_claim)
+                self._selector(
+                    p.model,
+                    instances_now,
+                    p.cpu_only,
+                    p.ram_claim,
+                    backend_family=p.backend_family,
+                )
             ),
             workers=usable,
             model_instances=instances,
@@ -544,7 +562,11 @@ class GroupCapacity:
                 for worker in (getattr(candidate, "subordinate_workers", None) or [])
             ]
             demand = port_budget.member_port_demand(
-                self._projected[role].model, role, cards, gpu_per_node=gpu_per_node
+                self._projected[role].model,
+                role,
+                cards,
+                gpu_per_node=gpu_per_node,
+                backend_family=self._projected[role].backend_family,
             )
             widest, hosts = self._spanning_port_demands.get((role, primary), (0, set()))
             self._spanning_port_demands[(role, primary)] = (
@@ -717,7 +739,11 @@ class GroupCapacity:
                 )
             ]
             demand = port_budget.member_port_demand(
-                self._projected[role].model, role, cards, gpu_per_node=gpu_per_node
+                self._projected[role].model,
+                role,
+                cards,
+                gpu_per_node=gpu_per_node,
+                backend_family=self._projected[role].backend_family,
             )
             for machine in self._spans.get((role, worker_id), [worker_id]):
                 out[machine] = out.get(machine, 0) + demand
@@ -755,7 +781,11 @@ class GroupCapacity:
         # receives: `backend_parameters` there are the role's effective ones.
         projected = self._projected[role].model
         demand = port_budget.member_port_demand(
-            projected, role, cards, gpu_per_node=gpu_per_node
+            projected,
+            role,
+            cards,
+            gpu_per_node=gpu_per_node,
+            backend_family=self._projected[role].backend_family,
         )
 
         if worker_id not in self._ports_taken:
@@ -848,10 +878,24 @@ class GroupCapacity:
             # The candidate carries its own primary worker and, when it spans
             # machines, its subordinates -- which `compute_worker_allocated`
             # bills to the right one. Nothing here has to know which.
-            out.append(_stand_in_for(offers[index], self._projected[role].model))
+            out.append(
+                _stand_in_for(
+                    offers[index],
+                    self._projected[role].model,
+                    backend_family=self._projected[role].backend_family,
+                )
+            )
         return out
 
-    def _selector(self, model, instances, cpu_only, ram_claim=None):
+    def _selector(
+        self,
+        model,
+        instances,
+        cpu_only,
+        ram_claim=None,
+        *,
+        backend_family: Optional[str] = None,
+    ):
         # Imported here rather than at module scope: `scheduler` imports a wide
         # slice of the policy stack, and this module is imported by a route.
         from gpustack.scheduler.scheduler import build_candidate_selector
@@ -863,6 +907,8 @@ class GroupCapacity:
             cpu_only=cpu_only,
             ram_claim=ram_claim,
             resource_view=self._resource_view.with_model_instances(instances),
+            backend_family=backend_family,
+            families_by_owner=self._families_by_owner,
         )
 
     def _limit_for(self, role: str) -> int:
@@ -889,13 +935,16 @@ class GroupCapacity:
             role_container_resources(self._model, role).memory if cpu_only else None
         )
         model = role_effective_model(self._model, role)
-        self._projected[role] = _RoleProjection(model, cpu_only, ram_claim)
+        family = get_backend_family(
+            self._model, self._families, find_role(self._model, role)
+        )
+        self._projected[role] = _RoleProjection(model, cpu_only, ram_claim, family)
 
         chain = WorkerFilterChain(
             [
                 ClusterFilter(model),
                 GPUMatchingFilter(model),
-                LabelMatchingFilter(model),
+                LabelMatchingFilter(model, backend_family=family),
                 StatusFilter(model),
                 BackendFrameworkFilter(model),
                 LocalPathFilter(model),
@@ -994,7 +1043,13 @@ class GroupCapacity:
                 return []
             offer = await count_offer_slots(
                 make_selector=lambda instances_now, p=projected: (
-                    self._selector(p.model, instances_now, p.cpu_only, p.ram_claim)
+                    self._selector(
+                        p.model,
+                        instances_now,
+                        p.cpu_only,
+                        p.ram_claim,
+                        backend_family=p.backend_family,
+                    )
                 ),
                 workers=span,
                 model_instances=instances,

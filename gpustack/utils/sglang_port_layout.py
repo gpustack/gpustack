@@ -353,6 +353,7 @@ def sglang_port_layout(
     role: Optional[str],
     gpu_per_node: List[int],
     *,
+    backend_family: Optional[str] = None,
     managed: bool = True,
     is_mla: Optional[bool] = None,
 ) -> SGLangPortLayout:
@@ -371,7 +372,10 @@ def sglang_port_layout(
         rust=str(env.get('SGLANG_RUST_SERVER', '')).lower()
         in ('1', 'true', 'yes', 'y'),
         managed=managed,
-        components=engine and managed and role is None and sglang_smg_mode(model),
+        components=engine
+        and managed
+        and role is None
+        and sglang_smg_mode(model, backend_family=backend_family),
         engine=engine,
         engine_version=model.backend_version,
         rendezvous_override=env.get('SGLANG_DISTRIBUTED_INIT_METHOD_OVERRIDE'),
@@ -380,7 +384,11 @@ def sglang_port_layout(
 
 
 def sglang_port_layout_for_instance(
-    model: Model, instance: ModelInstance, *, is_mla: Optional[bool] = None
+    model: Model,
+    instance: ModelInstance,
+    *,
+    backend_family: Optional[str] = None,
+    is_mla: Optional[bool] = None,
 ) -> SGLangPortLayout:
     """Build the same contract from a persisted instance allocation."""
     servers = instance.distributed_servers
@@ -396,4 +404,5 @@ def sglang_port_layout_for_instance(
         allocation,
         managed=get_model_instance_workloads(instance) is not None,
         is_mla=is_mla,
+        backend_family=backend_family,
     )

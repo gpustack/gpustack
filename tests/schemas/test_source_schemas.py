@@ -472,6 +472,22 @@ def test_normalize_backend_yaml_validates():
             )
 
 
+@pytest.mark.parametrize("family", ["vLLM", "SGLang", None])
+def test_normalize_backend_yaml_keeps_family(family):
+    card = _backend("foo", {"nightly": "img:nightly"}, backend_family=family)
+    normalized = normalize_backend_yaml(yaml.safe_dump([card]), strict=True)
+    assert yaml.safe_load(normalized) == [card]
+
+
+@pytest.mark.parametrize(
+    "family", ["Custom", "MindIE", "VoxBox", "sglang", "TensorRT-LLM"]
+)
+def test_normalize_backend_yaml_rejects_invalid_family_in_strict_mode(family):
+    card = _backend("foo", {"nightly": "img:nightly"}, backend_family=family)
+    with pytest.raises(ValueError, match="backend_family"):
+        normalize_backend_yaml(yaml.safe_dump([card]), strict=True)
+
+
 def test_normalize_backend_yaml_wires_in_icon_validation():
     """normalize runs backend icons through validate_icon (full matrix in
     test_sources); here just that it is wired in and passes a valid one."""
@@ -573,7 +589,9 @@ async def test_reconcile_backend_smart_merge_and_cleanup():
                     # ``is_built_in`` is a field we recognize but never write: a
                     # community card claiming it would shortcut version resolution
                     # and read as an engine GPUStack ships.
-                    _backend("foo", {"v1": "img:v1"}, is_built_in=True),
+                    _backend(
+                        "foo", {"v1": "img:v1"}, is_built_in=True, backend_family="vLLM"
+                    ),
                     _backend("bar", {"v1": "bar:v1"}),
                     _backend("baz", {"v1": "baz:v1"}),
                     _backend("qux", {"v1": "qux:v1"}),
@@ -590,6 +608,7 @@ async def test_reconcile_backend_smart_merge_and_cleanup():
         assert foo.backend_source == BackendSourceEnum.COMMUNITY
         assert foo.enabled is False
         assert foo.is_built_in is False
+        assert foo.backend_family is BackendEnum.VLLM
         assert foo.source_name == "a" and foo.source_type == SourceTypeEnum.FILE
 
         # The user enables foo, adds a custom version, sets default_env; enables bar.
@@ -623,7 +642,9 @@ async def test_reconcile_backend_smart_merge_and_cleanup():
             session,
             [
                 _backend_source("a", _backend("foo", {"v1": "img:v1"})),
-                _backend_source("b", _backend("foo", {"v2": "img:v2"})),
+                _backend_source(
+                    "b", _backend("foo", {"v2": "img:v2"}, backend_family="SGLang")
+                ),
             ],
         )
 
@@ -635,6 +656,7 @@ async def test_reconcile_backend_smart_merge_and_cleanup():
         assert set(foo.version_configs.root.keys()) == {"v1", "v2", "x-custom"}
         # Card source = the last writer that produced this backend.
         assert foo.source_name == "b"
+        assert foo.backend_family is BackendEnum.SGLANG
         # Per-version source: v1 came from "a", v2 from "b", and the user's
         # custom version carries no source.
         assert foo.version_configs.root["v1"].source_name == "a"
@@ -683,6 +705,7 @@ async def test_reconcile_backend_smart_merge_and_cleanup():
             session, {"backend_name": "foo", "owner_principal_id": 1}
         )
         assert org_foo is not None and org_foo.owner_principal_id == 1
+        assert org_foo.backend_family is None
 
     await engine.dispose()
 

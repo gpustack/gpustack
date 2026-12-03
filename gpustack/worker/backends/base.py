@@ -53,6 +53,7 @@ from gpustack.schemas.models import (
     role_container_resources,
     role_takes_no_accelerator,
     BackendEnum,
+    BackendSourceEnum,
     Model,
     ModelConfigSnapshot,
     ModelInstance,
@@ -73,6 +74,8 @@ from gpustack.utils.model_instance_workers import (
     managed_instance_update,
     requires_group_recovery,
     calculate_group_recovery_policy,
+    needs_recovery_launch_check,
+    independent_recovery_backend,
     build_member_state_report,
     model_instance_legacy_stop,
 )
@@ -87,8 +90,11 @@ from gpustack.utils.model_config import (
 )
 from gpustack.utils.profiling import time_decorator
 from gpustack.utils import platform
+from gpustack.observability.trace_proxy import configure_engine_trace_proxy_env
 from gpustack.utils.version import pick_runtime_version
+from gpustack.utils.inference_backend import backend_family_from_definition
 from gpustack.utils.runtime import transform_workload_plan
+from gpustack.worker.log_export import pod_log_labels
 from gpustack.worker.pd_injection import (
     PDInjection,
     PDInjectionError,
@@ -204,6 +210,7 @@ def _normalize_param_format(
 
 
 class InferenceServer(ABC):
+    _backend_family: Optional[str] = None
     _model_path: Optional[str] = None
     _draft_model_path: Optional[str] = None
     """
@@ -257,8 +264,8 @@ class InferenceServer(ABC):
             if not self._worker:
                 raise KeyError(f"Worker {worker_id} not found")
 
-            self.get_model()
             self.inference_backend = inference_backend
+            self.get_model()
 
             # A managed router's image and command come from the catalog and
             # its peers' live addresses, so they are materialised rather than
@@ -336,7 +343,7 @@ class InferenceServer(ABC):
 
     def _stop_when_starting(self, event: Event) -> bool:
         data = event.data
-        if calculate_group_recovery_policy(self._model_instance, None) is not None:
+        if needs_recovery_launch_check(self._model_instance):
             current = ModelInstance.model_validate(data)
             if (
                 (current.restart_count or 0)
@@ -402,6 +409,7 @@ class InferenceServer(ABC):
         # back: a projection must never be persisted, and a PUT built from one
         # would push a role's overrides up to the Model-level spec.
         self._model_spec = model
+        definition = getattr(self, "inference_backend", None)
         # Apply the role's overrides before anything reads the model. This is
         # the only place the worker does it: everything below reads
         # `self._model.<field>` and knows nothing about roles. Projecting
@@ -409,8 +417,16 @@ class InferenceServer(ABC):
         # `{data_dir}` substitution, which they would miss the other way
         # round.
         model = role_effective_model(model, self._model_instance.role)
-        policy = calculate_group_recovery_policy(self._model_instance, model)
-        if policy is not None:
+        backend = get_backend(model)
+        self._backend_family = backend_family_from_definition(
+            backend, definition, role=self._model_instance.role
+        )
+        if needs_recovery_launch_check(
+            self._model_instance, self._model_spec, backend_family=self._backend_family
+        ):
+            policy = calculate_group_recovery_policy(
+                self._model_instance, model, backend_family=self._backend_family
+            )
             current = self._clientset.model_instances.get(
                 id=self._model_instance.id, use_cache=False
             )
@@ -419,6 +435,13 @@ class InferenceServer(ABC):
             ):
                 raise ModelInstanceStateError()
             self._model_instance = ModelInstance.model_validate(current.model_dump())
+            recorded = current.distributed_servers.recovery_backend
+            if recorded is not None and recorded != independent_recovery_backend(
+                current, self._model_spec, backend_family=self._backend_family
+            ):
+                raise RuntimeError(
+                    "The backend family changed after placement. Restart the deployment to apply it."
+                )
             if current.distributed_servers.group_recovery != policy:
                 raise RuntimeError('Launch configuration differs from recovery policy')
         # Freeze user inputs before substitutions and command builders mutate
@@ -440,7 +463,11 @@ class InferenceServer(ABC):
         )
 
     def _update_model_instance(self, id: int, **kwargs):
-        if requires_group_recovery(self._model_instance, getattr(self, '_model', None)):
+        if requires_group_recovery(
+            self._model_instance,
+            getattr(self, '_model', None),
+            backend_family=self._backend_family,
+        ):
             return self._clientset.model_instances.report_workloads(
                 id=id,
                 report=build_member_state_report(
@@ -500,7 +527,9 @@ class InferenceServer(ABC):
         if get_model_instance_workloads(
             self._model_instance
         ) is not None or requires_group_recovery(
-            self._model_instance, getattr(self, '_model', None)
+            self._model_instance,
+            getattr(self, '_model', None),
+            backend_family=self._backend_family,
         ):
             return self._update_model_instance(
                 self._model_instance.id,
@@ -725,7 +754,13 @@ class InferenceServer(ABC):
         # Marked resolved only once it is: a refused injection raises, and
         # caching "nothing to inject" for the seams that come after would turn
         # that hard failure into the silent aggregated start it exists to stop.
-        injection = render_pd_injection(model, instance, variables, dp_rank=dp_rank)
+        injection = render_pd_injection(
+            model,
+            instance,
+            variables,
+            dp_rank=dp_rank,
+            backend_family=self._backend_family,
+        )
         if cacheable:
             self._pd_injection_cache = injection
             self._pd_injection_resolved = True
@@ -942,8 +977,8 @@ class InferenceServer(ABC):
             # an inherited role continues to use the deployment's selection.
             spec = self._model_spec or self._model
             instance = getattr(self, "_model_instance", None)
-            if getattr(instance, "role", None) == "router":
-                spec = role_effective_model(spec, "router")
+            if role := getattr(instance, "role", None):
+                spec = role_effective_model(spec, role)
             runner_image, _ = self._resolve_image(
                 backend=get_backend(spec),
                 spec=spec,
@@ -994,8 +1029,8 @@ class InferenceServer(ABC):
         return getattr(self.inference_backend, "parameter_format", None)
 
     def _model_env_for_launch(self, injection: Optional[PDInjection]) -> Dict[str, str]:
-        """Keep the built-in NIXL device already resolved through the PD recipe."""
-        env = self._model.env or {}
+        """Apply deployment environment overrides and preserve the resolved device."""
+        env = {**self._family_backend_env(), **(self._model.env or {})}
         if (
             injection
             and "UCX_NET_DEVICES" in env
@@ -1007,6 +1042,55 @@ class InferenceServer(ABC):
             env = env.copy()
             del env["UCX_NET_DEVICES"]
         return env
+
+    def _set_engine_trace_headers(self, env: Dict[str, str]) -> None:
+        if self._config._local_trace_proxy_endpoint:
+            configure_engine_trace_proxy_env(
+                env,
+                self._clientset.headers,
+                self._model_instance.model_id,
+                self._model_instance.id,
+            )
+
+    def _engine_trace_endpoint(self) -> Optional[str]:
+        # A PD role may replace its environment. Read the deployment's intent
+        # before role projection so every managed engine and Router honors it.
+        deployment = self._model_spec or self._model
+        disabled = (deployment.env or {}).get("GPUSTACK_DISABLE_ENGINE_TRACING", "")
+        if disabled.strip().lower() in {"1", "true"}:
+            return None
+
+        config = self._config
+        endpoint = config.effective_trace_otlp_endpoint
+        if (
+            endpoint
+            and not config._local_trace_proxy_endpoint
+            and config.get_trace_tls_dir()
+        ):
+            logger.warning(
+                "Skipping automatic engine tracing for instance %s because the "
+                "collector requires TLS and no local OTLP trace proxy endpoint is "
+                "available. Restart the instance after the proxy recovers to enable "
+                "automatic engine tracing.",
+                self._model_instance.name,
+            )
+            return None
+        return endpoint
+
+    def _uses_backend_family(self) -> bool:
+        """Check whether this engine is using an independent backend definition."""
+        definition = getattr(self, "inference_backend", None)
+        return bool(
+            getattr(definition, "backend_family", None)
+            and definition.backend_name == getattr(self._model, "backend", None)
+        )
+
+    def _family_backend_env(self) -> Dict[str, str]:
+        if not self._uses_backend_family():
+            return {}
+        definition = self.inference_backend
+        version = definition.resolve_target_version(self._model.backend_version)
+        return definition.get_backend_env(version)
 
     def _get_configured_env(self, **kwargs) -> Dict[str, str]:
         """
@@ -1078,6 +1162,47 @@ class InferenceServer(ABC):
             )
             return
         env[variable] = cache_dir
+
+    def _set_distributed_env(self, env: Dict[str, str]):
+        """
+        Set up common network interface environment variables for distributed execution.
+        """
+        if is_ascend(self._get_selected_gpu_devices()):
+            # See https://vllm-ascend.readthedocs.io/en/latest/tutorials/multi-node_dsv3.2.html.
+            if "HCCL_SOCKET_IFNAME" not in env:
+                if self._worker.ip:
+                    env.setdefault("HCCL_IF_IP", self._worker.ip)
+                if self._worker.ifname:
+                    env["HCCL_SOCKET_IFNAME"] = f"={self._worker.ifname}"
+                    env.setdefault("GLOO_SOCKET_IFNAME", self._worker.ifname)
+                    env.setdefault("TP_SOCKET_IFNAME", self._worker.ifname)
+            return
+
+        if "NCCL_SOCKET_IFNAME" not in env and self._worker.ifname:
+            env["NCCL_SOCKET_IFNAME"] = f"={self._worker.ifname}"
+            env.setdefault("GLOO_SOCKET_IFNAME", self._worker.ifname)
+
+    def _set_ascend_env(self, env: Dict[str, str]):
+        """
+        Set up environment variables for Ascend devices.
+        """
+
+        # -- Optimize Pytorch NPU operations delivery performance.
+        env.setdefault("TASK_QUEUE_ENABLE", "1")
+        # -- Enable NUMA coarse-grained binding.
+        env.setdefault("CPU_AFFINITY_CONF", "1")
+        # -- Reuse memory in multi-streams.
+        env.setdefault("PYTORCH_NPU_ALLOC_CONF", "expandable_segments:True")
+        # -- Increase HCCL connection timeout to avoid issues in large clusters.
+        env.setdefault("HCCL_CONNECT_TIMEOUT", "7200")
+        # -- Enable RDMA PCIe direct post with no strict mode for better performance.
+        env.setdefault("HCCL_RDMA_PCIE_DIRECT_POST_NOSTRICT", "TRUE")
+        if not is_ascend_310p(self._get_selected_gpu_devices()):
+            # -- Disable HCCL execution timeout for better stability.
+            env.setdefault("HCCL_EXEC_TIMEOUT", "0")
+            # -- Schedule communication by AI Vector directly with ROCE
+            # instead of AI CPU.
+            env.setdefault("HCCL_OP_EXPANSION_MODE", "AIV")
 
     @lru_cache
     def _get_selected_gpu_devices(self) -> GPUDevicesStatus:
@@ -1697,7 +1822,7 @@ exec "$@"
         default_args: List[str],
         model_path: Optional[str] = None,
         port: Optional[int] = None,
-    ) -> List[str]:
+    ) -> Tuple[List[str], bool]:
         """
         Seed startup arguments from a run_command on the model or a
         non-built-in version configuration. Callers append managed arguments.
@@ -1708,19 +1833,21 @@ exec "$@"
         - port: Port used to replace {{port}}; if None, fall back to self._model_instance.port.
 
         Returns:
-            The initial command arguments before managed arguments are appended.
+            A tuple of initial command arguments and whether the default command
+            was selected. Callers may then append managed arguments.
         """
 
         if not self.inference_backend:
-            return default_args
+            return default_args, True
 
         version = self._model.backend_version
+        family_backend = self._uses_backend_family()
         # A run_command on the model wins: it belongs to this deployment, while
         # a version config is shared by every deployment using that version.
         run_command = self._model.run_command
         if not run_command:
-            if not version:
-                return default_args
+            if not version and not family_backend:
+                return default_args, True
 
             version_config = None
             try:
@@ -1732,14 +1859,16 @@ exec "$@"
                     version
                 )
 
-            # Built-in versions keep the backend's own startup arguments.
-            if (
-                not version_config
-                or version_config.built_in_frameworks is not None
-                or not version_config.run_command
+            if version_config and (
+                version_config.built_in_frameworks is None
+                or family_backend
+                or self.inference_backend.backend_source == BackendSourceEnum.COMMUNITY
             ):
-                return default_args
-            run_command = version_config.run_command
+                run_command = version_config.run_command
+            if not run_command and family_backend:
+                run_command = self.inference_backend.default_run_command
+            if not run_command:
+                return default_args, True
 
         resolved_model_path = model_path if model_path is not None else self._model_path
         resolved_port = port if port is not None else self._model_instance.port
@@ -1755,13 +1884,13 @@ exec "$@"
             gpu_count=len(selected_gpu_indexes),
             gpu_ids=selected_gpu_indexes,
             command=run_command,
-            env=self._model.env,
+            env={**self._family_backend_env(), **(self._model.env or {})},
         )
         if command:
-            return shlex.split(command)
+            return shlex.split(command), False
 
         # Return original default_args by default
-        return default_args
+        return default_args, True
 
     @staticmethod
     def _override_entrypoint(
@@ -1946,6 +2075,8 @@ exec "$@"
             image_name, backend_version
 
         """
+        if spec is None:
+            self._resolved_runner_image = False
         self._resolved_image_dependencies = None
         model = spec if spec is not None else self._model
         if inference_backend is _INHERIT:
@@ -1962,6 +2093,8 @@ exec "$@"
             )
             if image_name and target_version:
                 return image_name, target_version
+            if getattr(inference_backend, "backend_family", None):
+                return None, None
 
         """
         Prepare queries for retrieving runners.
@@ -1973,6 +2106,8 @@ exec "$@"
             self._resolved_image_dependencies = (
                 dict(dependencies) if dependencies is not None else None
             )
+            if spec is None:
+                self._resolved_runner_image = True
             return bvr.variants[0].services[0].versions[0].platforms[0].docker_image
 
         backend, runtime_version, arch_family = self._get_device_info()
@@ -2115,7 +2250,9 @@ exec "$@"
                 # it onto the deployment would change the defaults its
                 # siblings inherit, and would freeze this role's Auto choice.
                 self._model.backend_version = service_version
-                if not independent_backend:
+                if not independent_backend and not (
+                    role is not None and role.name == "router"
+                ):
                     spec.backend_version = service_version
                     self._clientset.models.update(
                         spec.id, ModelUpdate(**spec.model_dump())
@@ -2203,7 +2340,7 @@ exec "$@"
         If the deployer is docker, transform the generic WorkloadPlan to DockerWorkloadPlan,
         and fill the pause image and restart image with registry override.
         """
-        if calculate_group_recovery_policy(self._model_instance, None) is not None:
+        if needs_recovery_launch_check(self._model_instance):
             current = self._clientset.model_instances.get(
                 id=self._model_instance.id, use_cache=False
             )
@@ -2223,6 +2360,10 @@ exec "$@"
             # Hand the operator InstanceType name to the runtime; the
             # runtime's Kubernetes deployer owns queue admission from here.
             workload.instance_type = selector.type
+        if get_model_instance_workloads(self._model_instance) is None:
+            labels = pod_log_labels(self._config, self._model_instance, self._worker.id)
+            if labels:
+                workload.labels = {**(workload.labels or {}), **labels}
         return transform_workload_plan(self._config, workload, self._fallback_registry)
 
 

@@ -4,6 +4,7 @@ from dataclasses import replace
 from typing import Dict, List, Optional, Tuple
 from transformers.utils import strtobool
 
+from gpustack.utils.inference_backend import ScopedBackendFamilies
 from gpustack.policies.base import ModelInstanceScheduleCandidate
 from gpustack.policies.resource_view import ResourceView
 from gpustack.policies.lookup_table import estimate_offloaded_lookup_bytes_from_weights
@@ -83,10 +84,19 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
         model: Model,
         model_instances: List[ModelInstance],
         *,
+        backend_family: Optional[str] = None,
+        families_by_owner: Optional[ScopedBackendFamilies] = None,
         resource_view: ResourceView,
         managed_sglang: bool = False,
     ):
-        super().__init__(cfg, model, model_instances, resource_view=resource_view)
+        super().__init__(
+            cfg,
+            model,
+            model_instances,
+            resource_view=resource_view,
+            backend_family=backend_family,
+            families_by_owner=families_by_owner,
+        )
         self._managed_sglang = managed_sglang
 
         self._vram_claim = 0
@@ -329,7 +339,10 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
         else:
             self.cal_mem_fraction_static(workers)
             self._offloaded_ram = await estimate_offloaded_lookup_bytes_from_weights(
-                self._model, self._pretrained_config, self._config.huggingface_token
+                self._model,
+                self._pretrained_config,
+                self._config.huggingface_token,
+                backend_family=self._backend_family,
             )
             estimate_kwargs = (
                 {"offloaded_weights": self._offloaded_ram}
@@ -492,13 +505,16 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
             ram=self._ram_claim,
             vram=self._vram_claim,
         )
+        multi_worker_block_reason = None
         if self._is_diffusion:
             request.vram = request.vram * self._gpu_count
+            multi_worker_block_reason = "SGLang Diffusion requires GPUs on one worker."
         return self._find_manual_gpu_selection_candidates(
             workers,
             self._mem_fraction_static_by_gpu_type,
             request,
             self._event_collector,
+            multi_worker_block_reason=multi_worker_block_reason,
         )
 
     def find_single_worker_single_gpu_full_offloading_candidates(

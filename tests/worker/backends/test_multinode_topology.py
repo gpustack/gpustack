@@ -11,6 +11,8 @@ Covers:
   #6019).
 """
 
+from gpustack.schemas.models import BackendEnum
+
 from unittest.mock import MagicMock
 import shlex
 
@@ -237,6 +239,95 @@ def _dp_only_mp_arguments(backend_parameters, is_follower=True):
         deployment_metadata=None,
     )
     return server._build_mp_multinode_arguments(ctx)
+
+
+@pytest.mark.parametrize('executor', [None, 'mp', 'ray'])
+@pytest.mark.parametrize('worker_id', [1, 2])
+def test_independent_vllm_family_builds_recoverable_argv(executor, worker_id):
+    from gpustack.schemas.inference_backend import InferenceBackend
+    from gpustack.schemas.models import (
+        BackendEnum,
+        DistributedServerCoordinateModeEnum,
+        DistributedServers,
+        ModelInstanceSubordinateWorker,
+    )
+    from gpustack.utils.command import find_last_parameter
+    from tests.utils.model import new_model, new_model_instance
+
+    backend = 'vendor-vllm'
+    parameters = [f'--distributed_executor_backend={executor}'] if executor else []
+    if executor == 'ray':
+        parameters.append('--data_parallel_size=2')
+    server = object.__new__(VLLMServer)
+    server._model = new_model(
+        1,
+        'vendor',
+        huggingface_repo_id='org/vendor',
+        backend=backend,
+        backend_version='nightly',
+        backend_parameters=parameters,
+    )
+    server.inference_backend = InferenceBackend.model_validate(
+        {
+            'backend_name': backend,
+            'backend_family': BackendEnum.VLLM,
+            'version_configs': {
+                'nightly': {
+                    'entrypoint': 'vendor-vllm',
+                    'image_name': 'vendor/vllm:nightly',
+                    'run_command': 'serve {{model_path}}',
+                },
+            },
+        }
+    )
+    server._backend_family = BackendEnum.VLLM
+    mi = new_model_instance(1, 'vendor', 1, worker_id=1, gpu_indexes=[0])
+    mi.backend = backend
+    mi.worker_ip = '10.0.0.1'
+    mi.port = 40000
+    mi.ports = list(range(40000, 40005)) if executor != 'ray' else [40000, 40001, 40004]
+    mi.distributed_servers = DistributedServers(
+        mode=DistributedServerCoordinateModeEnum.INITIALIZE_LATER,
+        subordinate_workers=[
+            ModelInstanceSubordinateWorker(worker_id=2, gpu_indexes=[0])
+        ],
+    )
+    server._model_instance = mi
+    server._worker = MagicMock(ip=f'10.0.0.{worker_id}', ifname='eth0')
+    server._model_path = '/weights'
+    server._get_selected_gpu_devices = MagicMock(return_value=[])
+    server._derive_max_model_len = MagicMock(return_value=None)
+    server._get_speculative_arguments = MagicMock(return_value=[])
+    server._build_ascend_310p_arguments = MagicMock(return_value=[])
+    metadata = mi.get_deployment_metadata(worker_id)
+    entrypoint = server.inference_backend.get_container_entrypoint('nightly')
+    arguments, _ = server._build_command_args(
+        mi.port,
+        is_distributed=True,
+        deployment_metadata=metadata,
+        entrypoint=entrypoint,
+    )
+    from gpustack.utils.vllm_topology import normalize_vllm_parameters
+
+    argv, _ = server._override_entrypoint(entrypoint, arguments, None)
+    argv = normalize_vllm_parameters(argv, tokenized=True)
+    assert argv[:3] == ['vendor-vllm', 'serve', '/weights']
+    assert find_last_parameter(
+        argv, ['distributed-executor-backend'], tokenized=True
+    ) == (executor or 'mp')
+    assert (
+        sum(arg.split('=')[0] == '--distributed-executor-backend' for arg in argv) == 1
+    )
+    assert ('--headless' in argv) is (worker_id == 2 and executor != 'ray')
+    assert _argument_value(argv, '--data-parallel-rpc-port') == '40001'
+    if executor != 'ray':
+        assert _argument_value(argv, '--data-parallel-start-rank') == (
+            '1' if worker_id == 2 else None
+        )
+    env = {}
+    server._set_distributed_env(env, metadata)
+    assert env['VLLM_PORT'] == ('40004' if executor == 'ray' else '40003')
+    assert env.get('VLLM_DP_MASTER_PORT') == (None if executor == 'ray' else '40004')
 
 
 def test_follower_gets_headless_by_default():
@@ -1281,6 +1372,7 @@ async def test_manual_dp_candidate_preserves_partial_global_world(
     )
     selector = VLLMResourceFitSelector.__new__(VLLMResourceFitSelector)
     selector._model = model
+    selector._backend_family = BackendEnum.VLLM
     selector._reserved_vram = 0
     selector._init_model_parameters = AsyncMock()
     selector._pretrained_config = SimpleNamespace()

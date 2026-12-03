@@ -53,6 +53,7 @@ from gpustack.schemas.models import (
     ModelInstanceStateEnum,
     ModelStateEnum,
     ModelUpdate,
+    RoleSpec,
     ScalingSchedule,
     ScalingScheduleRule,
     SourceEnum,
@@ -242,9 +243,99 @@ async def test_create_model_admin_all_mode_rejects_missing_cluster(monkeypatch):
         )
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "ctx, parameters, expected_owner, expected_roles, widest",
+    [
+        (
+            _ctx(CUSTOM_ORG_ID, accessible_cluster_ids=[CLUSTER_ID]),
+            ["--tp=16"],
+            CUSTOM_ORG_ID,
+            [("decode", 16)],
+            8,
+        ),
+        (
+            _ctx(CUSTOM_ORG_ID, accessible_cluster_ids=[CLUSTER_ID]),
+            ["--tp-size=16"],
+            CUSTOM_ORG_ID,
+            [],
+            0,
+        ),
+        (
+            _ctx(None, is_admin=True),
+            ["--tp-size=16"],
+            OTHER_ORG_ID,
+            [("decode", 16)],
+            8,
+        ),
+        (_ctx(None, is_admin=True), [], OTHER_ORG_ID, [], 0),
+        (_ctx(CUSTOM_ORG_ID), ["--tp-size=16"], None, [], 0),
+    ],
+    ids=["org", "shared-cluster", "admin-all", "incomplete", "hidden-cluster"],
+)
+async def test_spanning_preview_resolves_scoped_role_backend(
+    monkeypatch, ctx, parameters, expected_owner, expected_roles, widest
+):
+    from gpustack.schemas.inference_backend import InferenceBackend
+
+    families = {CUSTOM_ORG_ID: BackendEnum.VLLM, OTHER_ORG_ID: BackendEnum.SGLANG}
+    definitions = {
+        owner: InferenceBackend(
+            backend_name="vendor-engine",
+            backend_family=family,
+            owner_principal_id=owner,
+        )
+        for owner, family in families.items()
+    }
+    lookup = AsyncMock(
+        side_effect=lambda _session, fields: definitions.get(
+            fields["owner_principal_id"]
+        )
+    )
+    monkeypatch.setattr(InferenceBackend, "one_by_fields", lookup)
+    cluster_lookup = AsyncMock(return_value=_cluster(OTHER_ORG_ID))
+    monkeypatch.setattr(Cluster, "one_by_id", cluster_lookup)
+    worker_lookup = AsyncMock(
+        return_value=[
+            SimpleNamespace(
+                status=SimpleNamespace(
+                    gpu_devices=[SimpleNamespace(vendor="nvidia") for _ in range(8)]
+                )
+            )
+        ]
+    )
+    monkeypatch.setattr(models_route.Worker, "all_by_field", worker_lookup)
+    model = _model_create(cluster_id=CLUSTER_ID)
+    model.owner_principal_id = (
+        OTHER_ORG_ID if expected_owner == CUSTOM_ORG_ID else CUSTOM_ORG_ID
+    )
+    model.roles = [
+        RoleSpec(name="decode", backend="vendor-engine", backend_parameters=parameters)
+    ]
+    session = AsyncMock()
+
+    if expected_owner is None:
+        with pytest.raises(NotFoundException):
+            await models_route.preview_spanning_roles(session, ctx, model)
+        lookup.assert_not_awaited()
+        worker_lookup.assert_not_awaited()
+        return
+
+    result = await models_route.preview_spanning_roles(session, ctx, model)
+
+    assert [(role.name, role.gpus) for role in result.roles] == expected_roles
+    assert result.widest_worker_gpus == widest
+    assert [call.args[1] for call in lookup.await_args_list] == [
+        {"backend_name": "vendor-engine", "owner_principal_id": owner}
+        for owner in (None, expected_owner)
+    ]
+    cluster_lookup.assert_awaited_once_with(session, CLUSTER_ID)
+
+
 async def _run_update(monkeypatch, ctx, cluster_return):
     """Drive update_model for an owned model pointed at ``cluster_return``."""
     model = MagicMock()
+    model.name = "m1"
     model.owner_principal_id = CUSTOM_ORG_ID
     monkeypatch.setattr(
         "gpustack.routes.models.Model.one_by_id",
@@ -297,6 +388,8 @@ async def test_update_model_rejects_missing_cluster(monkeypatch):
 
 def _stored_model(backend, image_name=None, run_command=None, backend_version=None):
     model = MagicMock()
+    # The updates below keep this name, so no rename check runs.
+    model.name = "m1"
     model.owner_principal_id = CUSTOM_ORG_ID
     model.cluster_id = CLUSTER_ID
     model.backend = backend
@@ -356,6 +449,7 @@ async def _capture_update_patch(monkeypatch, model, model_in, *, apply_schedule=
     session = MagicMock()
     session.commit = AsyncMock()
     session.rollback = AsyncMock()
+    session.exec = AsyncMock(return_value=MagicMock(first=lambda: None))
 
     await _apply_model_update(session, _ctx(CUSTOM_ORG_ID), model, model_in)
     return captured["source"]
@@ -856,7 +950,9 @@ async def test_update_model_rejects_gpu_selector_on_vgpu_model(monkeypatch):
 
     stored = MagicMock()
     stored.owner_principal_id = CUSTOM_ORG_ID
+    stored.name = "m1"
     stored.cluster_id = CLUSTER_ID
+    stored.backend = BackendEnum.VLLM
     stored.gpu_type_selector = GPUTypeSelector(
         type="pool-a100",
         accelerator_sliced_memory_percentage=50,
@@ -2169,3 +2265,307 @@ async def test_import_stamps_the_callers_org_and_refuses_foreign_clusters(
             )
         )
         assert list(granted.all()) == [CUSTOM_ORG_ID]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("family", [BackendEnum.VLLM, BackendEnum.SGLANG])
+async def test_sparse_update_validates_family_in_stored_owner_scope(
+    monkeypatch, family
+):
+    from gpustack.schemas.inference_backend import InferenceBackend
+
+    model = _stored_model("vendor-engine")
+
+    async def lookup(_session, fields):
+        assert fields["backend_name"] == model.backend
+        if fields["owner_principal_id"] == model.owner_principal_id:
+            return InferenceBackend(
+                backend_name=model.backend,
+                backend_family=family,
+                owner_principal_id=model.owner_principal_id,
+            )
+        assert fields["owner_principal_id"] is None
+
+    backend_lookup = AsyncMock(side_effect=lookup)
+    monkeypatch.setattr(InferenceBackend, "one_by_fields", backend_lookup)
+    with pytest.raises(BadRequestException) as exc_info:
+        await _capture_update_patch(
+            monkeypatch, model, _model_update(backend_parameters=["--port=8000"])
+        )
+    assert "automatically allocated" in exc_info.value.message
+    backend_lookup.reset_mock()
+
+    source = await _capture_update_patch(
+        monkeypatch,
+        model,
+        _model_update(image_name="vendor/engine:nightly", backend_version="nightly"),
+    )
+    assert source.backend == "vendor-engine"
+    assert source.backend_version == "nightly"
+    assert "backend" not in source.model_fields_set
+    assert "backend_family" not in source.model_dump()
+    assert [
+        call.args[1]["owner_principal_id"] for call in backend_lookup.await_args_list
+    ] == [
+        None,
+        model.owner_principal_id,
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "old_backend, patch, persisted_default",
+    [
+        ("Custom", {"backend": "vLLM"}, True),
+        ("Custom", {"backend": "vendor-vllm"}, True),
+        (None, {"backend": "vLLM"}, True),
+        ("Custom", {"replicas": 2}, None),
+    ],
+)
+async def test_sparse_backend_switch_recomputes_distributed_default(
+    monkeypatch, old_backend, patch, persisted_default
+):
+    from gpustack.schemas.inference_backend import InferenceBackend
+
+    model = Model(
+        id=1,
+        name="m1",
+        source=SourceEnum.HUGGING_FACE,
+        huggingface_repo_id="org/repo",
+        owner_principal_id=CUSTOM_ORG_ID,
+        backend=old_backend,
+        distributed_inference_across_workers=False,
+    )
+    definition = InferenceBackend(
+        backend_name="vendor-vllm",
+        owner_principal_id=CUSTOM_ORG_ID,
+        backend_family=BackendEnum.VLLM,
+    )
+    monkeypatch.setattr(
+        InferenceBackend,
+        "one_by_fields",
+        AsyncMock(
+            side_effect=lambda _, fields: (
+                definition if fields["owner_principal_id"] == CUSTOM_ORG_ID else None
+            )
+        ),
+    )
+
+    source = await _capture_update_patch(monkeypatch, model, _model_update(**patch))
+    changes = source.model_dump(exclude_unset=True)
+    assert changes.get("distributed_inference_across_workers") is persisted_default
+    if persisted_default is None:
+        assert model.distributed_inference_across_workers is False
+        assert "distributed_inference_across_workers" not in changes
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "fields, expected",
+    [
+        (
+            {
+                "backend": "vendor-engine",
+                "distributed_inference_across_workers": None,
+            },
+            True,
+        ),
+        ({"distributed_inference_across_workers": None}, True),
+        ({"distributed_inference_across_workers": False}, False),
+        ({}, False),
+    ],
+    ids=[
+        "explicit-backend-null",
+        "inherited-backend-null",
+        "explicit-false",
+        "omitted",
+    ],
+)
+async def test_sparse_update_uses_same_distributed_default_for_validation_and_write(
+    monkeypatch, fields, expected
+):
+    from gpustack.schemas.inference_backend import InferenceBackend
+
+    model = Model(
+        id=1,
+        name="m1",
+        source=SourceEnum.HUGGING_FACE,
+        huggingface_repo_id="org/repo",
+        backend="vendor-engine",
+        owner_principal_id=CUSTOM_ORG_ID,
+        distributed_inference_across_workers=False,
+    )
+    monkeypatch.setattr(
+        InferenceBackend,
+        "one_by_fields",
+        AsyncMock(
+            side_effect=lambda _session, filters: (
+                InferenceBackend(
+                    backend_name=model.backend,
+                    backend_family=BackendEnum.SGLANG,
+                    owner_principal_id=model.owner_principal_id,
+                )
+                if filters["owner_principal_id"] == model.owner_principal_id
+                else None
+            )
+        ),
+    )
+    policy = MagicMock(wraps=models_route._validate_sglang_smg_policy)
+    monkeypatch.setattr(models_route, "_validate_sglang_smg_policy", policy)
+    update = _model_update(**fields)
+    original_fields = set(update.model_fields_set)
+
+    source = await _capture_update_patch(monkeypatch, model, update)
+
+    policy.assert_called_once()
+    effective = policy.call_args.args[0]
+    assert effective.distributed_inference_across_workers is expected
+    assert source.model_fields_set == original_fields
+    patch = source.model_dump(exclude_unset=True)
+    field = "distributed_inference_across_workers"
+    if field in fields:
+        assert patch[field] is expected
+    else:
+        assert field not in patch
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('family', [None, BackendEnum.SGLANG, BackendEnum.VLLM])
+async def test_manual_cross_worker_selection_uses_the_scoped_family(
+    monkeypatch, family
+):
+    from gpustack.schemas.inference_backend import InferenceBackend
+
+    model = Model(
+        id=1,
+        name='m1',
+        source=SourceEnum.HUGGING_FACE,
+        huggingface_repo_id='org/repo',
+        backend='vendor-engine',
+        owner_principal_id=CUSTOM_ORG_ID,
+    )
+    lookup = AsyncMock(
+        side_effect=lambda _session, fields: (
+            InferenceBackend(
+                backend_name=model.backend,
+                backend_family=family,
+                owner_principal_id=model.owner_principal_id,
+            )
+            if fields['owner_principal_id'] == model.owner_principal_id
+            else None
+        )
+    )
+    monkeypatch.setattr(InferenceBackend, 'one_by_fields', lookup)
+    worker_lookup = AsyncMock(
+        side_effect=lambda _cluster_id, name: SimpleNamespace(name=name, status=None)
+    )
+    monkeypatch.setattr(
+        models_route.WorkerService, 'get_by_cluster_id_name', worker_lookup
+    )
+    limit = AsyncMock()
+    monkeypatch.setattr(
+        models_route, 'validate_distributed_vllm_limit_per_worker', limit
+    )
+    update = _model_update(
+        gpu_selector=GPUSelector(gpu_ids=['worker-a:cuda:0', 'worker-b:cuda:0'])
+    )
+    if family is not None:
+        await validate_model_in(AsyncMock(), update, stored=model, cluster_id=1)
+        assert bool(limit.await_count) is (family == BackendEnum.VLLM)
+        assert model.backend == 'vendor-engine'
+    else:
+        with pytest.raises(BadRequestException) as error:
+            await validate_model_in(AsyncMock(), update, stored=model, cluster_id=1)
+        assert 'not supported for custom' in error.value.message
+        limit.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'version, parameters, message',
+    [
+        ('nightly', ['--tp=2', '--policy=manual'], 'multi-rank'),
+        ('nightly', ['--dp=2', '--policy=unknown'], 'Unsupported SGLang SMG'),
+        ('0.5.21', ['--attn-dp-size=2'], None),
+        ('nightly', ['--attn-dp-size=2', '--policy=manual'], None),
+    ],
+)
+async def test_independent_sglang_validates_native_routing_parameters(
+    monkeypatch, version, parameters, message
+):
+    from gpustack.schemas.inference_backend import InferenceBackend
+
+    model = Model(
+        id=1,
+        name='m1',
+        source=SourceEnum.HUGGING_FACE,
+        huggingface_repo_id='org/repo',
+        backend='vendor-sglang',
+        backend_version=version,
+        owner_principal_id=CUSTOM_ORG_ID,
+    )
+    monkeypatch.setattr(
+        InferenceBackend,
+        'one_by_fields',
+        AsyncMock(
+            side_effect=lambda _session, fields: (
+                InferenceBackend(
+                    backend_name=model.backend,
+                    backend_family=BackendEnum.SGLANG,
+                    owner_principal_id=model.owner_principal_id,
+                )
+                if fields["owner_principal_id"] == model.owner_principal_id
+                else None
+            )
+        ),
+    )
+    update = _model_update(backend_parameters=parameters)
+    if message:
+        with pytest.raises(BadRequestException) as error:
+            await validate_model_in(AsyncMock(), update, stored=model)
+        assert message in error.value.message
+    else:
+        await validate_model_in(AsyncMock(), update, stored=model)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("distributed", [None, False])
+@pytest.mark.parametrize("family", [BackendEnum.VLLM, BackendEnum.SGLANG])
+async def test_import_resolves_family_before_preview_and_insert(
+    engine, no_gpu_lookup, monkeypatch, distributed, family
+):
+    from gpustack.schemas.inference_backend import InferenceBackend
+
+    lookup = AsyncMock(
+        side_effect=lambda _session, fields: (
+            InferenceBackend(backend_name=fields["backend_name"], backend_family=family)
+            if fields["owner_principal_id"] == CUSTOM_ORG_ID
+            else None
+        )
+    )
+    monkeypatch.setattr(InferenceBackend, "one_by_fields", lookup)
+    ctx = _ctx(CUSTOM_ORG_ID)
+    document = """
+- name: family-model
+  source: huggingface
+  huggingface_repo_id: org/model
+  cluster_name: c1
+  backend: vendor-engine
+"""
+    if distributed is False:
+        document += "  distributed_inference_across_workers: false\n"
+    async with AsyncSession(engine, expire_on_commit=False) as session:
+        await _seed(session, Cluster(id=1, name="c1", owner_principal_id=CUSTOM_ORG_ID))
+        result = await _import(session, ctx, document, dry_run=False)
+        assert result.valid
+        desired = result.entries[0].desired
+        assert desired["backend"] == "vendor-engine"
+        assert desired["distributed_inference_across_workers"] is (distributed is None)
+        stored = await Model.one_by_field(session, "name", "family-model")
+        assert stored.owner_principal_id == CUSTOM_ORG_ID
+        assert stored.backend == "vendor-engine"
+        assert stored.distributed_inference_across_workers is (distributed is None)
+    assert [call.args[1]["owner_principal_id"] for call in lookup.await_args_list] == [
+        None,
+        CUSTOM_ORG_ID,
+    ]

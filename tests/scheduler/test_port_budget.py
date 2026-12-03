@@ -59,6 +59,27 @@ def _cache_instance(worker_id, ports=None, port=None):
 
 
 class TestMemberDemand:
+    @pytest.mark.parametrize(
+        'parameters, expected',
+        [
+            ([], 14),
+            (['--distributed-executor-backend=mp'], 14),
+            (['--distributed-executor-backend=ray', '--dp=2'], 3),
+            (['--data-parallel-external-lb', '--tp=1', '--dp=2'], 13),
+            (['--data-parallel-hybrid-lb', '--tp=1', '--dp=2'], 2),
+        ],
+    )
+    def test_independent_vllm_family_port_demand(self, parameters, expected):
+        model = _model(backend_parameters=parameters)
+        model.backend = 'vendor-vllm'
+        model.backend_version = 'nightly'
+        assert (
+            port_budget.member_port_demand(
+                model, None, 1, gpu_per_node=[1, 1], backend_family=BackendEnum.VLLM
+            )
+            == expected
+        )
+
     @pytest.mark.parametrize('mode', ['external', 'hybrid'])
     def test_disabled_native_lb_flags_keep_internal_port_budget(self, mode):
         parameters = ['-tp=2', '-dp=2']
@@ -371,7 +392,9 @@ class TestPortsCommittedDuringOneSolve:
             SimpleNamespace(), model, [], [], resource_view=ResourceView([])
         )
         for role in (RoleNameEnum.PREFILL.value, RoleNameEnum.DECODE.value):
-            cap._projected[role] = SimpleNamespace(model=model)
+            cap._projected[role] = SimpleNamespace(
+                model=model, backend_family=model.backend
+            )
         return cap
 
     def test_an_earlier_roles_members_are_charged_to_the_worker(self):
@@ -398,7 +421,9 @@ class TestPortsCommittedDuringOneSolve:
         other's rate is how a budget stops being one."""
         model = _model(MOONCAKE)
         cap = self._capacity(model)
-        cap._projected[RoleNameEnum.ROUTER.value] = SimpleNamespace(model=model)
+        cap._projected[RoleNameEnum.ROUTER.value] = SimpleNamespace(
+            model=model, backend_family=model.backend
+        )
         cap._offers[(RoleNameEnum.PREFILL.value, 1)] = [
             SimpleNamespace(gpu_indexes=list(range(8)))
         ]
@@ -865,6 +890,7 @@ async def test_spanning_hybrid_candidate_requires_common_contiguous_bands(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('backend', [BackendEnum.SGLANG, 'vendor-sglang'])
 @pytest.mark.parametrize(
     'parameters,demand',
     [
@@ -874,13 +900,13 @@ async def test_spanning_hybrid_candidate_requires_common_contiguous_bands(
     ],
 )
 async def test_sglang_admission_selects_worker_with_complete_component_ports(
-    monkeypatch, parameters, demand
+    monkeypatch, parameters, demand, backend
 ):
     from unittest.mock import AsyncMock
     from gpustack.policies.base import ModelInstanceScheduleCandidate
 
     model = _model(backend_parameters=parameters)
-    model.backend = BackendEnum.SGLANG
+    model.backend = backend
     workers = [SimpleNamespace(id=1), SimpleNamespace(id=2)]
     candidates = [
         ModelInstanceScheduleCandidate(w, list(range(4)), None) for w in workers
@@ -898,7 +924,7 @@ async def test_sglang_admission_selects_worker_with_complete_component_ports(
     )
 
     accepted, messages = await port_budget.filter_candidates(
-        None, model, None, candidates, workers, []
+        None, model, None, candidates, workers, [], backend_family=BackendEnum.SGLANG
     )
 
     assert accepted == [candidates[1]]

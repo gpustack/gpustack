@@ -684,6 +684,7 @@ def _legacy_report_instance(api):
         (BackendEnum.VLLM, '--enable-fault-tolerance'),
         (BackendEnum.VLLM, '--distributed-executor-backend=custom.Executor'),
         (BackendEnum.SGLANG, '--elastic-ep-backend=mooncake'),
+        ('vendor-sglang', '--elastic-ep-backend=mooncake'),
     ],
 )
 @pytest.mark.parametrize('group_recovery', [False, True])
@@ -691,6 +692,7 @@ async def test_running_member_uses_launch_policy_after_model_edit(
     report_api, monkeypatch, worker_id, backend, flag, group_recovery
 ):
     from gpustack.schemas.models import ModelConfigSnapshot
+    from gpustack.schemas.inference_backend import InferenceBackend
     from gpustack.utils.model_instance_workers import (
         requires_group_recovery,
         build_member_state_report,
@@ -708,9 +710,24 @@ async def test_running_member_uses_launch_policy_after_model_edit(
         huggingface_repo_id='org/repo',
         cluster_id=1,
         backend=backend,
+        owner_principal_id=api.instance.owner_principal_id,
         backend_parameters=[flag] if group_recovery else [],
     )
     monkeypatch.setattr(routes.Model, 'one_by_id', AsyncMock(return_value=model))
+    if backend == 'vendor-sglang':
+        monkeypatch.setattr(
+            InferenceBackend,
+            'one_by_fields',
+            AsyncMock(
+                side_effect=lambda _, fields: (
+                    InferenceBackend(
+                        backend_name=backend, backend_family=BackendEnum.SGLANG
+                    )
+                    if fields['owner_principal_id'] == model.owner_principal_id
+                    else None
+                )
+            ),
+        )
     api.ctx.user.worker.id = worker_id
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=api.app), base_url='http://test'
@@ -771,6 +788,121 @@ async def test_snapshot_cannot_change_server_recovery_policy(report_api, policy)
 
 
 @pytest.mark.asyncio
+async def test_running_vllm_reports_snapshot_after_family_removal(
+    report_api, monkeypatch
+):
+    api = report_api
+    _legacy_report_instance(api)
+    api.instance.backend = "vendor"
+    api.instance.distributed_servers.recovery_backend = BackendEnum.VLLM
+    api.instance.distributed_servers.group_recovery = True
+    lookup = AsyncMock(return_value=None)
+    monkeypatch.setattr(routes, "resolve_backend_family_name", lookup)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=api.app), base_url="http://test"
+    ) as client:
+        response = await client.put(
+            "/model-instances/7/workload-report",
+            json={
+                "restart_count": 0,
+                "model_config_snapshot": {"backend_parameters": ["--tp=2"]},
+            },
+        )
+    assert response.status_code == 200, response.text
+    assert api.instance.model_config_snapshot.backend_parameters == ["--tp=2"]
+    routes.Model.one_by_id.assert_not_awaited()
+    lookup.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_worker_cannot_replace_the_recovery_engine(report_api):
+    api = report_api
+    _legacy_report_instance(api)
+    api.instance.backend = "vendor"
+    api.instance.distributed_servers.group_recovery = False
+    api.instance.distributed_servers.recovery_backend = BackendEnum.SGLANG
+    payload = api.instance.model_dump(mode="json")
+    payload["distributed_servers"]["recovery_backend"] = "vLLM"
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=api.app), base_url="http://test"
+    ) as client:
+        response = await client.put("/model-instances/7", json=payload)
+    assert response.status_code == 409
+    assert api.instance.distributed_servers.recovery_backend == BackendEnum.SGLANG
+    api.service.update.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('elastic_launch, expected', [(True, 200), (False, 409)])
+@pytest.mark.parametrize('role', [None, 'decode'])
+@pytest.mark.parametrize("recorded_engine", [None, BackendEnum.SGLANG])
+async def test_independent_sglang_snapshot_uses_scoped_family_and_launch_parameters(
+    report_api, monkeypatch, elastic_launch, expected, role, recorded_engine
+):
+    from gpustack.schemas.inference_backend import InferenceBackend
+    from gpustack.schemas.models import RoleSpec
+
+    api = report_api
+    _legacy_report_instance(api)
+    api.instance.backend = 'vendor-sglang'
+    api.instance.role = role
+    api.instance.distributed_servers.group_recovery = False
+    api.instance.distributed_servers.recovery_backend = recorded_engine
+    elastic = ['--elastic-ep-backend=mooncake']
+    model = new_model(
+        api.instance.model_id,
+        'sg',
+        huggingface_repo_id='org/sg',
+        backend='vLLM' if role else api.instance.backend,
+        owner_principal_id=api.instance.owner_principal_id,
+        backend_parameters=[] if elastic_launch else elastic,
+    )
+    if role:
+        model.roles = [
+            RoleSpec(
+                name=role,
+                backend=api.instance.backend,
+                backend_parameters=model.backend_parameters,
+            )
+        ]
+    monkeypatch.setattr(routes.Model, 'one_by_id', AsyncMock(return_value=model))
+    lookup = AsyncMock(
+        side_effect=lambda _, fields: (
+            InferenceBackend(
+                backend_name=api.instance.backend,
+                backend_family=BackendEnum.SGLANG,
+                owner_principal_id=model.owner_principal_id,
+            )
+            if fields['owner_principal_id'] == model.owner_principal_id
+            else None
+        )
+    )
+    monkeypatch.setattr(InferenceBackend, 'one_by_fields', lookup)
+    payload = ModelInstanceUpdate(**api.instance.model_dump()).model_dump(mode='json')
+    payload['model_config_snapshot'] = {
+        'backend_parameters': elastic if elastic_launch else []
+    }
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=api.app), base_url='http://test'
+    ) as client:
+        response = await client.put('/model-instances/7', json=payload)
+    assert response.status_code == expected, response.text
+    if recorded_engine is None:
+        assert lookup.await_args.args[1] == {
+            'backend_name': api.instance.backend,
+            'owner_principal_id': model.owner_principal_id,
+        }
+    else:
+        lookup.assert_not_awaited()
+    if elastic_launch:
+        assert api.instance.model_config_snapshot.backend_parameters == elastic
+        assert api.instance.distributed_servers.group_recovery is False
+    else:
+        assert 'Launch configuration differs from recovery policy' in response.text
+        api.service.update.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('policy', [False, True])
 @pytest.mark.parametrize('missing', ['field', 'null', 'servers'])
 async def test_old_snapshot_cannot_erase_server_recovery_policy(
@@ -792,6 +924,106 @@ async def test_old_snapshot_cannot_erase_server_recovery_policy(
         response = await client.put('/model-instances/7', json=payload)
     assert response.status_code == 200, response.text
     assert response.json()['distributed_servers']['group_recovery'] is policy
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('role', [None, 'decode'])
+@pytest.mark.parametrize(
+    'family,parameters,snapshot_round,stored,expected',
+    [
+        (None, [], None, None, False),
+        (BackendEnum.VLLM, [], None, None, True),
+        (BackendEnum.VLLM, ['--enable_elastic_ep'], None, None, False),
+        (BackendEnum.SGLANG, [], None, None, True),
+        (BackendEnum.SGLANG, ['--elastic-ep-backend=mooncake'], None, None, False),
+        (BackendEnum.SGLANG, [], 3, None, False),
+        (BackendEnum.SGLANG, [], 2, None, True),
+        (None, [], None, True, True),
+        (BackendEnum.SGLANG, [], None, False, False),
+    ],
+)
+async def test_legacy_recovery_backfill_uses_scoped_family_and_snapshot_round(
+    report_api, monkeypatch, role, family, parameters, snapshot_round, stored, expected
+):
+    from gpustack.schemas.inference_backend import InferenceBackend
+    from gpustack.schemas.models import (
+        ModelConfigSnapshot,
+        ModelInstanceLaunchIdentity,
+        RoleSpec,
+    )
+
+    api = report_api
+    _legacy_report_instance(api)
+    instance = api.instance
+    instance.backend = 'vendor-engine'
+    instance.role = role
+    instance.restart_count = 3
+    instance.distributed_servers.group_recovery = stored
+    model = new_model(
+        instance.model_id,
+        'engine',
+        huggingface_repo_id='org/engine',
+        backend=BackendEnum.VLLM if role else instance.backend,
+        owner_principal_id=41,
+        backend_parameters=[] if role else parameters,
+    )
+    if role:
+        model.roles = [
+            RoleSpec(name=role, backend=instance.backend, backend_parameters=parameters)
+        ]
+    if snapshot_round is not None:
+        instance.model_config_snapshot = ModelConfigSnapshot(
+            backend_parameters=['--elastic-ep-backend=mooncake'],
+            launch_identity=ModelInstanceLaunchIdentity(
+                instance_id=instance.id,
+                worker_id=instance.worker_id,
+                pid=15,
+                restart_count=snapshot_round,
+            ),
+        )
+    parent = AsyncMock(return_value=model)
+    monkeypatch.setattr(routes.Model, 'one_by_id', parent)
+    lookup = AsyncMock(
+        side_effect=lambda _, fields: (
+            InferenceBackend(backend_name=instance.backend, backend_family=family)
+            if family and fields['owner_principal_id'] == 41
+            else None
+        )
+    )
+    monkeypatch.setattr(InferenceBackend, 'one_by_fields', lookup)
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=api.app), base_url='http://test'
+    ) as client:
+        result = await client.get('/model-instances/7')
+
+    assert result.status_code == 200, result.text
+    assert result.json()['distributed_servers']['group_recovery'] is expected
+    assert instance.distributed_servers.group_recovery is expected
+    if stored is None:
+        assert [call.args[1] for call in lookup.await_args_list] == [
+            {'backend_name': instance.backend, 'owner_principal_id': owner}
+            for owner in (None, 41)
+        ]
+    else:
+        parent.assert_not_awaited()
+        lookup.assert_not_awaited()
+
+
+@pytest.mark.parametrize('role', [None, 'decode'])
+@pytest.mark.parametrize('stored', [None, False, True])
+def test_unhydrated_independent_legacy_round_does_not_guess_vllm(
+    report_api, role, stored
+):
+    from gpustack.utils.model_instance_workers import requires_group_recovery
+
+    _legacy_report_instance(report_api)
+    instance = report_api.instance
+    instance.backend = 'vendor-engine'
+    instance.role = role
+    instance.distributed_servers.group_recovery = stored
+
+    assert requires_group_recovery(instance) is (stored is True)
 
 
 @pytest.mark.asyncio
@@ -1744,10 +1976,25 @@ async def test_managed_preparation_failure_before_manifest_is_reportable(report_
 
 
 @pytest.mark.asyncio
-async def test_external_rank_registration_matches_allocation(report_api, monkeypatch):
+@pytest.mark.parametrize('backend', ['vLLM', 'vendor-vllm'])
+async def test_external_rank_registration_matches_allocation(
+    report_api, monkeypatch, backend
+):
+    from gpustack.schemas.inference_backend import InferenceBackend
     from gpustack.schemas.models import BackendEnum, PortBand
 
+    if backend == 'vendor-vllm':
+        monkeypatch.setattr(
+            InferenceBackend,
+            'one_by_fields',
+            AsyncMock(
+                return_value=InferenceBackend(
+                    backend_name=backend, backend_family=BackendEnum.VLLM
+                )
+            ),
+        )
     api = report_api
+    api.instance.backend = backend
     api.instance.gpu_indexes = [0, 1, 2, 3]
     api.instance.distributed_servers.subordinate_workers[0].gpu_indexes = [0, 1, 2, 3]
     api.instance.named_ports = {'_vllm_external_api': PortBand(base=41000, count=2)}
@@ -1759,7 +2006,7 @@ async def test_external_rank_registration_matches_allocation(report_api, monkeyp
                 1,
                 'moe',
                 huggingface_repo_id='org/moe',
-                backend=BackendEnum.VLLM,
+                backend=backend,
                 backend_parameters=[
                     '--data-parallel-external-lb',
                     '--dp=2',
@@ -1785,13 +2032,50 @@ async def test_external_rank_registration_matches_allocation(report_api, monkeyp
             name=f'worker-{worker_id}',
             dp_rank_placements=placements,
         )
-        if worker_id == 2:
-            bad = dict(
-                item, dp_rank_placements=[dict(p, node_rank=2) for p in placements]
-            )
+        invalid = (
+            [{'api_port': 41999}, {'gpu_indexes': [0, 4]}]
+            if worker_id == 1
+            else [{'node_rank': 2}]
+        )
+        for change in invalid:
+            bad_placements = [{**placements[0], **change}, placements[1]]
+            bad = dict(item, dp_rank_placements=bad_placements)
             assert (await put(api, [bad])).status_code == 400
         assert (await put(api, [item])).status_code == 200
     assert len(api.instance.distributed_servers.workloads) == 2
+
+
+@pytest.mark.asyncio
+async def test_external_registration_rejects_a_removed_backend_family(
+    report_api, monkeypatch
+):
+    from gpustack.schemas.inference_backend import InferenceBackend
+    from gpustack.schemas.models import PortBand
+
+    api = report_api
+    backend = 'vendor-vllm'
+    api.instance.backend = backend
+    api.instance.gpu_indexes = [0]
+    api.instance.port = 40000
+    api.instance.ports = [40000, 40001]
+    api.instance.named_ports = {'_vllm_external_api': PortBand(base=40000, count=2)}
+    monkeypatch.setattr(InferenceBackend, 'one_by_fields', AsyncMock(return_value=None))
+    monkeypatch.setattr(
+        routes.Model,
+        'one_by_id',
+        AsyncMock(
+            return_value=new_model(
+                1,
+                'moe',
+                huggingface_repo_id='org/moe',
+                backend=backend,
+                backend_parameters=['--data-parallel-external-lb', '--dp=2', '--tp=1'],
+            )
+        ),
+    )
+    response = await put(api, [new_model_instance_workload()])
+    assert response.status_code == 409, response.text
+    assert api.instance.distributed_servers.workloads == []
 
 
 @pytest.mark.asyncio
@@ -1835,6 +2119,7 @@ async def test_manager_and_backend_preparation_use_real_report_api(report_api):
     assert api.instance.state == ModelInstanceStateEnum.INITIALIZING
     assert api.instance.port == 41000
     backend = SimpleNamespace(
+        _backend_family=BackendEnum.VLLM,
         _clientset=client,
         _model_instance=api.instance.model_copy(deep=True),
         _worker=SimpleNamespace(id=1),
@@ -2210,6 +2495,8 @@ def test_first_component_report_rejects_invalid_local_contract(report_api, chang
     'backend,parameters,expected',
     [
         ('SGLang', ['--dp=4'], 200),
+        ('vendor-sglang', ['--dp=4'], 200),
+        ('unbound-sglang', ['--dp=4'], 400),
         ('vLLM', ['--dp=4'], 400),
         ('SGLang', ['--tp=4'], 400),
         ('SGLang', ['--dp=2'], 400),
@@ -2219,14 +2506,31 @@ def test_first_component_report_rejects_invalid_local_contract(report_api, chang
 async def test_first_component_registration_checks_model_and_reserved_ports(
     report_api, monkeypatch, backend, parameters, expected
 ):
+    from gpustack.schemas.inference_backend import InferenceBackend
+
     model = new_model(
         1,
         'sg',
         huggingface_repo_id='org/sg',
         backend=backend,
+        owner_principal_id=report_api.instance.owner_principal_id,
         backend_parameters=parameters,
     )
     monkeypatch.setattr(routes.Model, 'one_by_id', AsyncMock(return_value=model))
+    monkeypatch.setattr(
+        InferenceBackend,
+        'one_by_fields',
+        AsyncMock(
+            side_effect=lambda _, fields: (
+                InferenceBackend(
+                    backend_name=backend, backend_family=BackendEnum.SGLANG
+                )
+                if backend == 'vendor-sglang'
+                and fields['owner_principal_id'] == model.owner_principal_id
+                else None
+            )
+        ),
+    )
     report_api.instance.port = 40000
     report_api.instance.ports = [40000, 40001, 40002]
     items = [
@@ -3021,16 +3325,29 @@ def test_hybrid_manifest_cannot_mix_families_or_duplicate_worker(other):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('headless', [False, True])
+@pytest.mark.parametrize('backend', ['vLLM', 'vendor-vllm'])
 async def test_hybrid_reports_merge_out_of_order_and_preserve_actual_apis(
-    report_api, monkeypatch, headless
+    report_api, monkeypatch, headless, backend
 ):
+    from gpustack.schemas.inference_backend import InferenceBackend
+    from gpustack.schemas.models import BackendEnum
     from gpustack.utils.model_instance_workers import model_instance_endpoints
 
+    if backend == 'vendor-vllm':
+        monkeypatch.setattr(
+            InferenceBackend,
+            'one_by_fields',
+            AsyncMock(
+                return_value=InferenceBackend(
+                    backend_name=backend, backend_family=BackendEnum.VLLM
+                )
+            ),
+        )
     model = new_model(
         1,
         'hybrid',
         huggingface_repo_id='org/model',
-        backend='vLLM',
+        backend=backend,
         backend_parameters=[
             '--data-parallel-hybrid-lb',
             '--dp=1' if headless else '--dp=4',
@@ -3040,6 +3357,7 @@ async def test_hybrid_reports_merge_out_of_order_and_preserve_actual_apis(
     )
     monkeypatch.setattr(routes.Model, 'one_by_id', AsyncMock(return_value=model))
     api = report_api
+    api.instance.backend = backend
     api.instance.gpu_indexes = [0, 1]
     api.instance.distributed_servers.subordinate_workers[0].gpu_indexes = [0, 1]
     api.instance.port = 40000
@@ -3398,6 +3716,73 @@ async def test_hybrid_first_registration_rejects_workload_report_format(
     assert response.status_code == 400, response.text
     assert api.instance.distributed_servers.workloads == []
     api.service.update.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('mode', ['external', 'hybrid'])
+@pytest.mark.parametrize('valid', [True, False])
+async def test_independent_pd_role_checks_first_workload_layout(
+    report_api, monkeypatch, mode, valid
+):
+    from gpustack.schemas.inference_backend import InferenceBackend
+    from gpustack.schemas.models import PortBand, RoleSpec
+
+    api = report_api
+    api.instance.backend = 'vendor-decode'
+    api.instance.role = 'decode'
+    api.instance.gpu_indexes = [0, 1]
+    api.instance.distributed_servers = DistributedServers(workloads=[])
+    api.instance.port = 40000
+    api.instance.ports = [40000, 40001]
+    api.instance.named_ports = {'_vllm_external_api': PortBand(base=40000)}
+    model = new_model(
+        1,
+        'pd',
+        huggingface_repo_id='org/moe',
+        backend='SGLang',
+        owner_principal_id=api.instance.owner_principal_id,
+    )
+    model.roles = [
+        RoleSpec(
+            name='decode',
+            backend='vendor-decode',
+            backend_parameters=[f'--data-parallel-{mode}-lb', '--dp=1', '--tp=2'],
+        )
+    ]
+    monkeypatch.setattr(routes.Model, 'one_by_id', AsyncMock(return_value=model))
+    monkeypatch.setattr(
+        InferenceBackend,
+        'one_by_fields',
+        AsyncMock(
+            side_effect=lambda _, fields: (
+                InferenceBackend(
+                    backend_name=fields['backend_name'],
+                    backend_family=BackendEnum.VLLM,
+                    owner_principal_id=model.owner_principal_id,
+                )
+                if fields['owner_principal_id'] == model.owner_principal_id
+                else None
+            )
+        ),
+    )
+    port = 40000 if valid else 40001
+    if mode == 'hybrid':
+        workload = new_hybrid_workload()
+        workload['component'].update(api_port=port, dp_size=1)
+    else:
+        workload = new_model_instance_workload(
+            worker_id=1,
+            state='running',
+            dp_rank_placements=[
+                dict(dp_rank=0, node_rank=0, gpu_indexes=[0, 1], api_port=port)
+            ],
+        )
+    response = await put(api, [workload])
+    assert response.status_code == (200 if valid else 400), response.text
+    if valid:
+        api.service.update.assert_awaited_once()
+    else:
+        api.service.update.assert_not_awaited()
 
 
 @pytest.mark.asyncio

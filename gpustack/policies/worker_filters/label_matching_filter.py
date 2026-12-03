@@ -1,15 +1,23 @@
 import logging
-from typing import Dict, List, Tuple
+from typing import Dict, List, Tuple, Optional
 from gpustack.policies.base import WorkerFilter
-from gpustack.schemas.models import BackendEnum, Model, get_backend
+from gpustack.schemas.models import (
+    BackendEnum,
+    Model,
+    get_backend,
+    require_backend_family,
+)
 from gpustack.schemas.workers import Worker
 
 logger = logging.getLogger(__name__)
 
 
 class LabelMatchingFilter(WorkerFilter):
-    def __init__(self, model: Model):
+    def __init__(self, model: Model, *, backend_family: Optional[str] = None):
         self._model = model
+        self._backend_family = require_backend_family(
+            get_backend(model), backend_family
+        )
 
     async def filter(self, workers: List[Worker]) -> Tuple[List[Worker], List[str]]:
         """
@@ -29,9 +37,9 @@ class LabelMatchingFilter(WorkerFilter):
             messages = [
                 f"Matched {len(candidates)}/{len(workers)} workers by label selector: {self._model.worker_selector}."
             ]
-            if get_backend(self._model) == BackendEnum.VLLM:
+            if self._backend_family == BackendEnum.VLLM:
                 messages[0] += " (Note: The vLLM backend supports Linux only.)"
-            elif get_backend(self._model) == BackendEnum.ASCEND_MINDIE:
+            elif self._backend_family == BackendEnum.ASCEND_MINDIE:
                 messages[0] += " (Note: The Ascend MindIE backend supports Linux only.)"
 
         return candidates, messages

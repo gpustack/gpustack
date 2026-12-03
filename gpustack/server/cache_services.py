@@ -18,12 +18,14 @@ from gpustack.schemas.cache_services import (
 from gpustack.schemas.models import (
     Model,
     get_backend,
+    get_engine_version,
     role_effective_model,
     role_takes_no_accelerator,
 )
 from gpustack.schemas.pd_modes import PDCacheServiceRole
 from gpustack.schemas.workers import Worker
 from gpustack.utils.command import flatten_to_argv
+from gpustack.utils.inference_backend import resolve_backend_family_name
 from gpustack.utils.version import version_in_range
 from gpustack.server.cache_provider_catalog import (
     get_cache_provider,
@@ -175,12 +177,26 @@ def _pd_cache_configuration(
     return provider, settings, None
 
 
+async def _cache_backend(
+    session: AsyncSession, model: Model, *, backend_family: Optional[str] = None
+) -> Tuple[str, Optional[str]]:
+    """Resolve the integration family and comparable engine version."""
+    identity = get_backend(model)
+    version = get_engine_version(model)
+    family = backend_family or await resolve_backend_family_name(
+        session, identity, model.owner_principal_id
+    )
+    return family, version
+
+
 async def resolve_instance_cache_config(
     session: AsyncSession,
     model: Model,
     worker: Optional[Worker] = None,
     spans_workers: bool = False,
     role: Optional[str] = None,
+    *,
+    backend_family: Optional[str] = None,
 ) -> Optional[CacheConfigSnapshot]:
     """
     Resolve the shared-cache connection snapshot for an instance of the
@@ -294,7 +310,9 @@ async def resolve_instance_cache_config(
         )
     snapshot_endpoint = endpoint
 
-    backend = get_backend(effective)
+    backend, version = await _cache_backend(
+        session, effective, backend_family=backend_family
+    )
     resolved_fields = resolved_field_values(
         provider.fields if provider else [],
         (service.config.fields if service.config else None) or {},
@@ -359,25 +377,21 @@ async def resolve_instance_cache_config(
     # PD engine ranges are advisory: inject the requested cache and let the
     # engine report unsupported configuration. Standalone cache users retain
     # the provider integration's version contract.
-    # Version floor for existing/unvalidated models: an engine below the
-    # integration's declared range would crash on injected args it does
-    # not know (e.g. --shutdown-timeout), so degrade instead of
-    # injecting. Unknown or unparseable versions fail open.
-    if (
-        integration is not None
-        and integration.versions
-        and effective.backend_version
-        and not effective.disaggregation
-        and version_in_range(effective.backend_version, integration.versions) is False
-    ):
+    version_range = (
+        integration.versions if integration and not effective.disaggregation else None
+    )
+    version_supported = (
+        version_in_range(version, version_range) if version and version_range else None
+    )
+    if version_supported is False:
         return CacheConfigSnapshot(
             **snapshot_base,
             endpoint=snapshot_endpoint,
             injected=False,
             reason=(
-                f"Backend version {effective.backend_version} is outside the "
+                f"Backend version {version} is outside the "
                 f"cache provider's supported '{backend}' range "
-                f"({integration.versions}); "
+                f"({version_range}); "
                 "instance starts without shared KV cache"
             ),
         )
@@ -441,6 +455,8 @@ async def resolve_instance_cache_config_safe(
     worker: Optional[Worker] = None,
     spans_workers: bool = False,
     role: Optional[str] = None,
+    *,
+    backend_family: Optional[str] = None,
 ) -> Optional[CacheConfigSnapshot]:
     """
     resolve_instance_cache_config that degrades instead of raising: an
@@ -449,7 +465,12 @@ async def resolve_instance_cache_config_safe(
     """
     try:
         return await resolve_instance_cache_config(
-            session, model, worker=worker, spans_workers=spans_workers, role=role
+            session,
+            model,
+            worker=worker,
+            spans_workers=spans_workers,
+            role=role,
+            backend_family=backend_family,
         )
     except Exception as e:
         logger.error(

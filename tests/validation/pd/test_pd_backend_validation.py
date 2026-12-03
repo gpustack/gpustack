@@ -112,6 +112,28 @@ def test_a_role_overriding_the_engine_is_judged_on_its_own_backend():
         )
 
 
+@pytest.mark.parametrize(
+    "family, mode, rejected",
+    [
+        (BackendEnum.VLLM, PDModeEnum.VLLM_NIXL, False),
+        (BackendEnum.SGLANG, PDModeEnum.VLLM_NIXL, True),
+        (BackendEnum.SGLANG, PDModeEnum.CUSTOM, False),
+    ],
+)
+def test_recipe_matches_each_engine_family(family, mode, rejected):
+    model = _model_in(
+        "vendor-prefill",
+        mode=mode,
+        role_backends={"decode": "vendor-decode", "router": "vendor-router"},
+    )
+    backend_families = {"vendor-prefill": BackendEnum.VLLM, "vendor-decode": family}
+    if rejected:
+        with rejects("cannot configure"):
+            validate_roles(model, backend_families=backend_families)
+    else:
+        validate_roles(model, backend_families=backend_families)
+
+
 @pytest.mark.parametrize("backend", ["SGLang", "vox-box", "my-router"])
 def test_router_backend_selection_is_independent_of_engine_compatibility(backend):
     validate_roles(_model_in("vLLM", role_backends={"router": backend}))

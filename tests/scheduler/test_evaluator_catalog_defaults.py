@@ -280,3 +280,44 @@ async def test_explicit_backend_does_not_receive_another_backend_recipe(
     model.backend = "SGLang"
     assert not await evaluator.set_default_spec(None, model, [make_worker()])
     assert model.backend_parameters is None
+
+
+@pytest.mark.asyncio
+async def test_catalog_backend_resolves_family_before_gpu_count_defaults(monkeypatch):
+    from gpustack.schemas.inference_backend import InferenceBackend
+    from gpustack.schemas.models import BackendEnum, get_backend_family
+
+    model = ModelSpec(
+        source="local_path",
+        local_path="/models/llm",
+        owner_principal_id=42,
+        gpu_selector={"gpu_ids": ["a:cuda:0", "a:cuda:1", "a:cuda:2"]},
+    )
+    recipe = model.model_copy(
+        update={"backend": "vendor-vllm", "backend_parameters": ["--tp=3"]}
+    )
+    monkeypatch.setattr(
+        evaluator, "get_catalog_spec_by_source_key", AsyncMock(return_value=recipe)
+    )
+    monkeypatch.setattr(
+        InferenceBackend,
+        "cached_all",
+        AsyncMock(
+            return_value=[
+                InferenceBackend(
+                    backend_name="vendor-vllm", backend_family=BackendEnum.SGLANG
+                ),
+                InferenceBackend(
+                    backend_name="vendor-vllm",
+                    owner_principal_id=42,
+                    backend_family=BackendEnum.VLLM,
+                ),
+            ]
+        ),
+    )
+
+    families = {}
+    assert await evaluator.set_default_spec(None, model, [], backend_families=families)
+    assert model.backend == "vendor-vllm"
+    assert get_backend_family(model, families) == BackendEnum.VLLM
+    assert model.gpu_selector.gpus_per_replica == 3

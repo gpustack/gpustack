@@ -228,14 +228,14 @@ def _worker_label_watch(label_filter_groups, fields, fuzzy_fields):
 
     async def transform(event):
         worker_id = event.id
-        if event.type == EventType.DELETED:
-            matched_ids.discard(worker_id)
-            return
         if not matches(event.data):
             matched_ids.discard(worker_id)
             event.type = EventType.DELETED
             event.data = {"id": worker_id}
             event.changed_fields = {}
+            return
+        if event.type == EventType.DELETED:
+            matched_ids.discard(worker_id)
             return
         if worker_id not in matched_ids:
             event.type = EventType.CREATED
@@ -1022,6 +1022,10 @@ async def create_worker(user: CurrentUserDep, worker_in: WorkerCreate):
                 worker_dump["token"] = worker.token
                 worker_dump["worker_config"] = (
                     PredefinedConfigNoDefaults.model_validate(worker_config)
+                )
+                global_config = get_global_config()
+                worker_dump["trace_proxy_enabled"] = bool(
+                    global_config and global_config.get_trace_ingest_url()
                 )
                 return WorkerRegistrationPublic.model_validate(worker_dump)
             except Exception as e:

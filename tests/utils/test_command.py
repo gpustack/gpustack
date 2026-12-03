@@ -3,6 +3,7 @@ import pytest
 
 from gpustack.utils.command import (
     REDACTED,
+    backend_version_in_range,
     is_command_available,
     drop_empty_flag_values,
     extract_flag_arguments,
@@ -600,6 +601,9 @@ class TestSanitizeArgs:
         # present below the release that dropped it and absent from there on.
         ("custom version below the cut", None, "0.17.0-custom", None, "ray"),
         ("custom version at the cut", None, "0.18.0-custom", None, "mp"),
+        ("custom prerelease below the cut", None, "0.17.0rc1-custom", None, "ray"),
+        ("custom prerelease at the cut", None, "0.18.0rc1-custom", None, "mp"),
+        ("custom prerelease above the cut", None, "0.19.0rc1-custom", None, "mp"),
         # A pinned image may not bundle Ray, regardless of any version label.
         ("pinned image", None, None, "vllm/vllm-openai:nightly", "mp"),
         (
@@ -837,4 +841,33 @@ def test_find_bool_parameter_resolves_explicit_negative_aliases(
             tokenized=tokenized,
         )
         is expected
+    )
+
+
+@pytest.mark.parametrize(
+    'version,expected',
+    [
+        ('0.18.0', True),
+        ('0.18.0-CUSTOM', True),
+        ('0.18.0+cu128-custom', True),
+        ('0.18.0+vendor-cu128-custom', True),
+        ('0.18.0rc1-custom', False),
+        ('0.18.0-vendor-custom', False),
+        ('nightly-custom', False),
+        (None, False),
+    ],
+)
+def test_backend_version_in_range_checks_suffix_normalized_engine_version(
+    version, expected
+):
+    assert backend_version_in_range(version, '>=0.18.0') is expected
+
+
+def test_independent_image_with_unknown_version_defaults_to_mp():
+    version = "0.1-nightly-custom"
+    image = "vendor/vllm:nightly"
+    assert resolve_executor_backend(None, version, image) == "mp"
+    assert (
+        resolve_executor_backend(["--distributed-executor-backend=ray"], version, image)
+        == "ray"
     )

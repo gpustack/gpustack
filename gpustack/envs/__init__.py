@@ -286,6 +286,14 @@ SERVE_LOG_MAX_BYTES = int(os.getenv("GPUSTACK_SERVE_LOG_MAX_BYTES", 64 * 1024 * 
 # the first line.
 SERVE_LOG_HEAD_BYTES = int(os.getenv("GPUSTACK_SERVE_LOG_HEAD_BYTES", 8 * 1024 * 1024))
 
+# Keep component-specific validation at preparation so invalid optional settings
+# do not prevent importing the application configuration.
+BUILTIN_TEMPO_RETENTION_DEFAULT = "168h"
+BUILTIN_TEMPO_RETENTION = (
+    os.getenv("GPUSTACK_BUILTIN_TEMPO_RETENTION") or BUILTIN_TEMPO_RETENTION_DEFAULT
+)
+LOG_REDACT_PATTERNS = os.getenv("GPUSTACK_LOG_REDACT_PATTERNS") or "[]"
+
 # Opt-in (default off): drop a runner image's bundled cuda-compat and use the host
 # driver so consumer GPUs can run images built for a newer CUDA minor (same major).
 # Overridable per-model via the same env name in the model's env.

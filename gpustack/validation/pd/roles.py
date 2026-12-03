@@ -1,6 +1,6 @@
 """Validate PD role graphs and mode-specific deployment constraints."""
 
-from typing import List, Optional, Union
+from typing import List, Optional, Union, Mapping
 
 from gpustack.api.exceptions import BadRequestException
 from gpustack.schemas.models import (
@@ -13,6 +13,8 @@ from gpustack.schemas.models import (
     ModelUpdate,
     PDModeEnum,
     RoleNameEnum,
+    get_backend,
+    get_backend_family,
     role_backend_field,
 )
 from gpustack.server.pd_mode_catalog import get_pd_mode
@@ -40,6 +42,8 @@ def validate_roles(  # noqa: C901
     model_in: Union[ModelCreate, ModelUpdate, ModelSpecBase],
     stored: Optional[Model] = None,
     router_backend=None,
+    *,
+    backend_families: Optional[Mapping[str, str]] = None,
 ) -> None:
     """Validate role structure and mode-specific constraints on the merged spec.
 
@@ -247,7 +251,9 @@ def validate_roles(  # noqa: C901
         )
 
     _reject_lora_under_disaggregation(field)
-    _reject_an_engine_that_cannot_be_disaggregated(field, roles)
+    _reject_an_engine_that_cannot_be_disaggregated(
+        effective, roles, backend_families=backend_families
+    )
     _reject_cache_under_a_hand_written_mode(field, roles, disaggregation)
     _reject_a_policy_the_mode_cannot_apply(disaggregation)
     if not launch.command:
@@ -266,7 +272,7 @@ def validate_roles(  # noqa: C901
         if role.name in ("prefill", "decode") and (changed or role_changed):
             validate_external_pd_membership(
                 disaggregation.mode.value,
-                role.backend or field("backend") or BackendEnum.VLLM,
+                get_backend_family(effective, backend_families, role),
                 (
                     role.backend_parameters
                     if role.backend_parameters is not None
@@ -274,7 +280,9 @@ def validate_roles(  # noqa: C901
                 ),
             )
     if not launch.command:
-        _reject_static_hybrid_local_dp(field, roles, disaggregation)
+        _reject_static_hybrid_local_dp(
+            effective, roles, disaggregation, backend_families=backend_families
+        )
 
     # A recipe injects one engine's connector configuration into every role,
     # so a role on a different engine would receive settings it cannot read.
@@ -291,8 +299,8 @@ def validate_roles(  # noqa: C901
                 or role.backend == BackendEnum.CUSTOM
             ):
                 continue
-            role_backend = role.backend or field("backend")
-            if role_backend and role_backend not in permitted:
+            if get_backend_family(effective, backend_families, role) not in permitted:
+                role_backend = get_backend(effective, role)
                 raise BadRequestException(
                     message=(
                         f"Role '{role.name}' runs backend '{role_backend}', which "
@@ -304,7 +312,13 @@ def validate_roles(  # noqa: C901
                 )
 
 
-def _reject_static_hybrid_local_dp(field, roles, disaggregation) -> None:
+def _reject_static_hybrid_local_dp(
+    model,
+    roles,
+    disaggregation,
+    *,
+    backend_families: Optional[Mapping[str, str]] = None,
+) -> None:
     """Reject known API scopes that one static Mooncake DP setting cannot express."""
     if disaggregation.mode != PDModeEnum.VLLM_MOONCAKE:
         return
@@ -315,12 +329,12 @@ def _reject_static_hybrid_local_dp(field, roles, disaggregation) -> None:
     for role in roles:
         if role.name not in ("prefill", "decode"):
             continue
-        if (role.backend or field("backend") or BackendEnum.VLLM) != BackendEnum.VLLM:
+        if get_backend_family(model, backend_families, role) != BackendEnum.VLLM:
             continue
         parameters = (
             role.backend_parameters
             if role.backend_parameters is not None
-            else field("backend_parameters")
+            else model.backend_parameters
         )
         try:
             mode = vllm_lb_mode(parameters)
@@ -547,7 +561,9 @@ def _reject_lora_under_disaggregation(field) -> None:
     )
 
 
-def _reject_an_engine_that_cannot_be_disaggregated(field, roles) -> None:
+def _reject_an_engine_that_cannot_be_disaggregated(
+    model, roles, *, backend_families: Optional[Mapping[str, str]] = None
+) -> None:
     """An engine PD does not apply to, whatever the mode.
 
     Distinct from the per-mode engine check further up, which asks whether a
@@ -562,12 +578,11 @@ def _reject_an_engine_that_cannot_be_disaggregated(field, roles) -> None:
     because a group is only as disaggregable as the engine each member runs.
     """
     offenders = {
-        role.backend or field("backend")
+        get_backend(model, role)
         for role in roles
         if role.name != RoleNameEnum.ROUTER.value
-        if (role.backend or field("backend")) not in PD_BACKENDS
+        if get_backend_family(model, backend_families, role) not in PD_BACKENDS
     }
-    offenders.discard(None)
     if not offenders:
         return
 

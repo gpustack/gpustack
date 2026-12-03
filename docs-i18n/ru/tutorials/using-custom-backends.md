@@ -39,7 +39,7 @@ GPUStack поддерживает три типа бэкендов вывода:
 > Эти примеры представляют собой функциональные демонстрации, а не конфигурации, оптимизированные для производительности. Для повышения производительности обратитесь к официальной документации каждого бэкэнда для настройки.
 
 1. Найдите необходимое образ на [странице выпуска](https://catalog.ngc.nvidia.com/orgs/nvidia/teams/tensorrt-llm/containers/release), связанной с документацией TensorRT-LLM.
-2. Образы TensorRT-LLM должны запускать службу вывода с помощью `trtllm-serve`; в противном случае они запускают интерактивный сеанс оболочки. `run_command` поддерживает такие заполнители, как `{{model_path}}` и `{{port}}` (и дополнительно `{{model_name}}`, `{{worker_ip}}`, `{{gpu_count}}`, `{{gpu_ids}}`), которые автоматически заменяются фактическими значениями, когда развертывание запланировано для работника. `{{gpu_count}}` и `{{gpu_ids}}` отражают графические процессоры, назначенные запланированному рабочему процессу (настраиваемые серверные части выполняются на одном рабочем процессе).
+2. Образы TensorRT-LLM должны запускать службу вывода с помощью `trtllm-serve`; в противном случае они запускают интерактивный сеанс оболочки. `run_command` поддерживает такие заполнители, как `{{model_path}}` и `{{port}}` (и дополнительно `{{model_name}}`, `{{worker_ip}}`, `{{gpu_count}}`, `{{gpu_ids}}`), которые автоматически заменяются фактическими значениями, когда развертывание запланировано для работника. `{{gpu_count}}` и `{{gpu_ids}}` отражают графические процессоры, назначенные запланированному рабочему процессу.
 3. Добавьте конфигурацию на странице Inference Backend; Поддерживается импорт YAML. Пример:
 ```yaml
 backend_name: TensorRT-LLM-custom
@@ -60,6 +60,44 @@ version_configs:
 ![image.png](../assets/tutorials/using-custom-backend/custom-backend-running.png)
 Вы можете участвовать в разговорах в Песочнице.
 ![image.png](../assets/tutorials/using-custom-backend/use-custom-backend-in-playground.png)
+
+### Пользовательские бэкенды с совместимым движком { #custom-backends-with-a-compatible-engine }
+
+Импортируйте каждый пример YAML как отдельный пользовательский бэкенд. Замените образ из примера совместимым образом, доступным всем участвующим воркерам. Ключи `version_configs` обозначают конфигурации образов; `default_version` выбирает один из этих ключей и не объявляет версию исходного движка. При развёртывании выберите бэкенд по имени, заданному в конфигурации. Для работы на нескольких воркерах включите **Allow Distributed Inference Across Workers** и используйте автоматическое планирование или выберите GPU на разных воркерах вручную. GPUStack добавит аргументы запуска сервиса и топологии для выбранного движка.
+
+См. [требования к совместимому движку](../user-guide/inference-backend-management.md#compatible-engine).
+
+#### Пример: независимый бэкенд vLLM { #example-independent-vllm-backend }
+
+```yaml
+backend_name: vendor-vllm-custom
+backend_family: vLLM
+default_version: 0.19.0-custom
+version_configs:
+  0.19.0-custom:
+    image_name: registry.example.com/team/vendor-vllm:0.19.0
+    custom_framework: cuda
+    entrypoint: vllm serve
+    run_command: '"{{model_path}}"'
+```
+
+При развёртывании vLLM на нескольких воркерах задайте `--distributed-executor-backend=mp` в **Backend Parameters**, если образ поддерживает многопроцессный запуск на нескольких узлах. Для `--distributed-executor-backend=ray` используйте образ с совместимой версией Ray.
+
+#### Пример: независимый бэкенд SGLang { #example-independent-sglang-backend }
+
+```yaml
+backend_name: vendor-sglang-custom
+backend_family: SGLang
+default_version: 0.5.10-custom
+version_configs:
+  0.5.10-custom:
+    image_name: registry.example.com/team/vendor-sglang:0.5.10
+    custom_framework: cuda
+    entrypoint: sglang serve
+    run_command: '--model-path "{{model_path}}"'
+```
+
+Используйте образ, поддерживающий параметры запуска SGLang на нескольких узлах, включая `--nnodes`, `--node-rank` и `--dist-init-addr`. Для управляемой маршрутизации также необходимы доверенные метаданные о зависимости `sglang-router` для выбранного образа.
 
 ## Расширенная конфигурация { #advanced-configuration }
 
