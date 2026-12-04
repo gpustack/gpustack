@@ -13,6 +13,7 @@ import logging
 from types import SimpleNamespace
 
 import pytest
+from anyio import BrokenResourceError, ClosedResourceError
 
 from gpustack.api.middlewares import (
     ModelUsageMiddleware,
@@ -20,6 +21,7 @@ from gpustack.api.middlewares import (
     RequestTimeMiddleware,
 )
 from gpustack.api.responses import StreamingResponseWithStatusCode
+from starlette.requests import ClientDisconnect
 
 _PATH = "/v2/model-instances/1/logs"
 
@@ -174,6 +176,34 @@ async def test_an_empty_iterator_still_returns_503_once():
     await asyncio.wait_for(app(_scope(), _receiver(disconnect=False), send), 5)
 
     assert _starts(messages) == [503]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error",
+    [
+        OSError(32, "Broken pipe"),
+        ClientDisconnect(),
+        ClosedResourceError(),
+        BrokenResourceError(),
+    ],
+)
+async def test_a_transport_that_closed_does_not_raise_again(caplog, error):
+    """A peer that is gone cannot be told about the 499, and that is fine."""
+
+    async def body():
+        await asyncio.sleep(3600)
+        yield (b"first", {}, 200)
+
+    async def send(message):
+        raise error
+
+    with caplog.at_level(logging.DEBUG):
+        await asyncio.wait_for(
+            StreamingResponseWithStatusCode(body())(_scope(), _receiver(True), send), 5
+        )
+
+    assert [r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR] == []
 
 
 @pytest.mark.asyncio
