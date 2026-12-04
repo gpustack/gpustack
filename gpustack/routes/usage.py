@@ -706,11 +706,21 @@ def _date_scoped_statement(
 
 
 def _exclude_incomplete_api_key_identity(statement: Select) -> Select:
+    # An empty-string comparison becomes UNKNOWN in openGauss A mode. Fall
+    # back to length there without changing other databases' collation rules.
     return (
         statement.where(ModelUsage.api_key_name.is_not(None))
-        .where(ModelUsage.api_key_name != "")
+        .where(
+            func.coalesce(
+                ModelUsage.api_key_name != "", func.length(ModelUsage.api_key_name) > 0
+            )
+        )
         .where(ModelUsage.access_key.is_not(None))
-        .where(ModelUsage.access_key != "")
+        .where(
+            func.coalesce(
+                ModelUsage.access_key != "", func.length(ModelUsage.access_key) > 0
+            )
+        )
     )
 
 
