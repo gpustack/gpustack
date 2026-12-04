@@ -39,8 +39,11 @@ from gpustack.schemas.api_keys import ApiKey
 from gpustack.schemas.models import Model
 from gpustack.schemas.users import User
 from gpustack.security import JWTManager
-from gpustack import envs
-from gpustack.api.auth import SESSION_COOKIE_NAME
+from gpustack.api.auth import (
+    OIDC_ID_TOKEN_COOKIE_NAME,
+    SESSION_COOKIE_NAME,
+    SSO_LOGIN_COOKIE_NAME,
+)
 
 from gpustack.server.metrics_collector import (
     ModelUsageMetrics,
@@ -546,22 +549,51 @@ class RefreshTokenMiddleware(BaseHTTPMiddleware):
         jwt_manager: JWTManager = request.app.state.jwt_manager
         token = request.cookies.get(SESSION_COOKIE_NAME)
 
-        if token:
+        set_cookies = response.headers.getlist("set-cookie")
+
+        # The endpoint owns the session when it sets or clears its cookie.
+        if token and not any(
+            cookie.startswith(f"{SESSION_COOKIE_NAME}=") for cookie in set_cookies
+        ):
             try:
                 payload = jwt_manager.decode_jwt_token(token)
                 if payload:
-                    # Check if the token is about to expire (less than 15 minutes left)
-                    if payload['exp'] - time.time() < 15 * 60:
+                    # Renew once remaining lifetime falls below 15 minutes, or
+                    # half the configured lifetime for shorter sessions so fresh
+                    # tokens are not re-signed on every request.
+                    renewal_window = min(15 * 60, jwt_manager.expires_in_seconds / 2)
+                    if payload['exp'] - time.time() < renewal_window:
                         new_token = jwt_manager.create_jwt_token(
                             username=payload['sub']
+                        )
+                        cookie_kwargs = dict(
+                            httponly=True,
+                            max_age=jwt_manager.expires_in_seconds,
+                            expires=jwt_manager.expires_in_seconds,
+                            samesite="lax",
+                            secure=request.url.scheme == "https",
                         )
                         response.set_cookie(
                             key=SESSION_COOKIE_NAME,
                             value=new_token,
-                            httponly=True,
-                            max_age=envs.JWT_TOKEN_EXPIRE_MINUTES * 60,
-                            expires=envs.JWT_TOKEN_EXPIRE_MINUTES * 60,
+                            **cookie_kwargs,
                         )
+                        # Slide companion SSO cookies alongside the session so
+                        # logout can still reach the IdP for active users.
+                        for cookie_name in (
+                            SSO_LOGIN_COOKIE_NAME,
+                            OIDC_ID_TOKEN_COOKIE_NAME,
+                        ):
+                            cookie_value = request.cookies.get(cookie_name)
+                            if cookie_value and not any(
+                                cookie.startswith(f"{cookie_name}=")
+                                for cookie in set_cookies
+                            ):
+                                response.set_cookie(
+                                    key=cookie_name,
+                                    value=cookie_value,
+                                    **cookie_kwargs,
+                                )
             except (ExpiredSignatureError, DecodeError):
                 pass
 

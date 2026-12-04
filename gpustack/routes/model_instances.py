@@ -4,7 +4,7 @@ import sys
 from contextlib import aclosing, suppress
 from typing import AsyncIterator, List, Optional, Tuple
 import aiohttp
-from fastapi import APIRouter, Request, Response, status, HTTPException
+from fastapi import APIRouter, Request, Response, HTTPException
 from fastapi.responses import (
     StreamingResponse,
     RedirectResponse,
@@ -16,7 +16,12 @@ from gpustack.api.responses import StreamingResponseWithStatusCode
 from gpustack import envs
 from gpustack.server.services import ModelInstanceService
 from gpustack.server.controllers import model_members_stale
-from gpustack.server.worker_request import request_to_worker, stream_to_worker
+from gpustack.server.worker_request import (
+    build_log_stream_timeout,
+    format_log_stream_exception,
+    request_to_worker,
+    stream_to_worker,
+)
 from gpustack.worker.logs import LogOptionsDep
 from gpustack.api.exceptions import (
     HTTPException as APIHTTPException,
@@ -457,15 +462,14 @@ async def get_serving_logs(  # noqa: C901
     if source is not None:
         await _resolve_visible_log_source(request, model_instance, worker, source)
 
-    timeout = aiohttp.ClientTimeout(total=envs.PROXY_TIMEOUT, sock_connect=5)
-
-    def on_exception(e: Exception, t: aiohttp.ClientTimeout) -> tuple[str, int]:
-        msg = (
-            f"Unable to read logs: {type(e).__name__}"
-            if not isinstance(e, TimeoutError)
-            else f"Log stream timed out ({t.total} seconds). Please reopen the log page."
-        )
-        return f"\x1b[999;1H{msg}\n", status.HTTP_500_INTERNAL_SERVER_ERROR
+    timeout = build_log_stream_timeout(
+        follow=log_options.follow,
+        timeout_seconds=(
+            request.app.state.server_config.log_stream_timeout_seconds
+            if log_options.follow
+            else None
+        ),
+    )
 
     # Both modes stream. Reading the whole body first would hold an entire
     # serving log in the server process, and these run to gigabytes.
@@ -478,7 +482,7 @@ async def get_serving_logs(  # noqa: C901
             no_proxy_client=request.app.state.http_client_no_proxy,
             params=params,
             timeout=timeout,
-            on_exception=on_exception,
+            on_exception=format_log_stream_exception,
             raw=True,
         ),
         media_type="application/octet-stream",
