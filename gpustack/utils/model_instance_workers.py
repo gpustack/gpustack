@@ -1057,6 +1057,13 @@ SGLANG_SPECULATIVE_ALGORITHM_MAPPING = {
 }
 
 
+def sglang_algorithm_name(algorithm: Optional[str]) -> Optional[str]:
+    """Use the same algorithm name for SGLang memory estimates and launch."""
+    if not algorithm:
+        return None
+    return SGLANG_SPECULATIVE_ALGORITHM_MAPPING.get(algorithm, algorithm.upper())
+
+
 def sglang_speculative_algorithm(model: ModelBase) -> Optional[str]:
     """Resolve the effective SGLang speculative algorithm name.
 
@@ -1073,7 +1080,7 @@ def sglang_speculative_algorithm(model: ModelBase) -> Optional[str]:
     speculative_config = getattr(model, "speculative_config", None)
     if not speculative_config or not speculative_config.enabled:
         return None
-    return SGLANG_SPECULATIVE_ALGORITHM_MAPPING.get(speculative_config.algorithm)
+    return sglang_algorithm_name(speculative_config.algorithm)
 
 
 def validate_sglang_dpa_version(

@@ -19,6 +19,7 @@ from gpustack.schemas.catalog_source import (
     KIND_DRAFT,
     KIND_MODEL_SET,
 )
+from gpustack.schemas.models import SourceEnum
 from gpustack.schemas.workers import GPUDeviceStatus
 from gpustack.utils import file
 from gpustack.utils.compat_importlib import pkg_resources
@@ -72,6 +73,20 @@ def _entry_to_public(entry: CatalogModelEntry) -> ModelSetPublic:
 
 async def _model_set_entries(session: AsyncSession) -> List[CatalogModelEntry]:
     return await CatalogModelEntry.all_by_fields(session, {"kind": KIND_MODEL_SET})
+
+
+def only_modelscope(model_sets: List[ModelSet]) -> bool:
+    """Whether every spec of ``model_sets`` deploys from ModelScope, as the
+    catalog GPUStack serves where Hugging Face is out of reach does."""
+    specs = [spec for model_set in model_sets for spec in model_set.specs]
+    return bool(specs) and all(spec.source == SourceEnum.MODEL_SCOPE for spec in specs)
+
+
+async def catalog_on_modelscope(session: AsyncSession) -> bool:
+    """Whether the catalog in service deploys from ModelScope: the hub a model
+    without one of its own, such as a local path, takes its draft model from."""
+    entries = await _model_set_entries(session)
+    return only_modelscope([_entry_to_model_set(entry) for entry in entries])
 
 
 async def get_model_sets(session: AsyncSession) -> List[ModelSetPublic]:
