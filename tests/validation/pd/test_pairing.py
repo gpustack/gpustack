@@ -80,6 +80,9 @@ def test_managed_pd_rejects_single_role_mtp(index, mode):
         ['--speculative-config={"method":"mtp"}'],
         ["--speculative-config.method=mtp"],
         ["--speculative-config.method", "mtp"],
+        ['--speculative-config={"method":"deepseek_mtp"}'],
+        ["--speculative-config.method=qwen3_5_mtp"],
+        ["--speculative-config.method", "qwen3_next_mtp"],
     ],
 )
 def test_nixl_matches_effective_raw_mtp(parameters):

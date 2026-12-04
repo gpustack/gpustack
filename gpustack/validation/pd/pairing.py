@@ -113,7 +113,12 @@ def _mtp_enabled(
 
 
 def _known_mtp_method(method: Any, compare_methods: bool) -> Optional[bool]:
-    if method == SpeculativeAlgorithmEnum.MTP:
+    if method in (
+        SpeculativeAlgorithmEnum.MTP,
+        "deepseek_mtp",
+        "qwen3_next_mtp",
+        "qwen3_5_mtp",
+    ):
         return True
     if compare_methods and method in (
         SpeculativeAlgorithmEnum.EAGLE3,
