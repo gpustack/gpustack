@@ -692,4 +692,8 @@ async def test_get_by_name_scopes_raw_name_to_platform(monkeypatch):
     svc = services_module.ModelRouteService(MagicMock())
     await svc.get_by_name("raw-name-getbyname-f6")
 
-    assert seen == {"name": "raw-name-getbyname-f6", "owner_principal_id": 1}
+    assert seen == {
+        "name": "raw-name-getbyname-f6",
+        "owner_principal_id": 1,
+        "deleted_at": None,
+    }

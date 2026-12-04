@@ -958,7 +958,11 @@ class ModelRouteService:
                 if owner is not None:
                     route = await ModelRoute.one_by_fields(
                         self.session,
-                        {"name": rest, "owner_principal_id": owner.id},
+                        {
+                            "name": rest,
+                            "owner_principal_id": owner.id,
+                            "deleted_at": None,
+                        },
                     )
                     if route is not None:
                         return route
@@ -967,7 +971,11 @@ class ModelRouteService:
         # the request was actually routed to.
         return await ModelRoute.one_by_fields(
             self.session,
-            {"name": name, "owner_principal_id": platform_principal_id()},
+            {
+                "name": name,
+                "owner_principal_id": platform_principal_id(),
+                "deleted_at": None,
+            },
         )
 
     async def update(

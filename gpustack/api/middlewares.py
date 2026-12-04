@@ -3,7 +3,7 @@ import functools
 import json
 import logging
 import time
-from typing import Type, Union
+from typing import Optional, Type, Union
 from fastapi import Request, Response, status
 from fastapi.responses import FileResponse, StreamingResponse, JSONResponse
 from jwt import DecodeError, ExpiredSignatureError
@@ -244,7 +244,7 @@ async def record_model_usage(
         else:
             input_cached_tokens = getattr(prompt_token_details, "cached_tokens", 0) or 0
 
-    user: User = request.state.user
+    user: Optional[User] = getattr(request.state, "user", None)
     model: Model = request.state.model
     api_key: ApiKey | None = getattr(request.state, "api_key", None)
 
@@ -260,7 +260,7 @@ async def record_model_usage(
     # unvalidated id straight from the header would let a spoofed / stale value
     # violate that FK and roll back the whole usage flush batch.
     organization_id = None
-    if api_key is None:
+    if api_key is None and user is not None:
         raw_organization_id = request.headers.get("x-organization-id")
         if raw_organization_id:
             organization_id = await _resolve_direct_consumer_org(

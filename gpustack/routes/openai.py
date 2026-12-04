@@ -13,6 +13,11 @@ from sqlmodel import or_, select
 from sqlmodel.ext.asyncio.session import AsyncSession
 from starlette.datastructures import UploadFile
 
+from gpustack.api.auth import (
+    OptionalCaller,
+    credentials_exception,
+    inference_scope,
+)
 from gpustack.api.exceptions import (
     BadRequestException,
     NotFoundException,
@@ -24,7 +29,9 @@ from gpustack.api.exceptions import (
     GatewayTimeoutException,
 )
 from gpustack.api.responses import StreamingResponseWithStatusCode
+from gpustack.api.tenant import resolve_tenant_context
 from gpustack import envs
+from gpustack.config.config import get_global_config
 from gpustack.http_proxy.load_balancer import LoadBalancer
 from gpustack.routes.model_common import build_category_conditions
 from gpustack.schemas.models import Model, servable_instances
@@ -33,6 +40,7 @@ from gpustack.utils.model_instance_workers import (
     model_instance_endpoints,
 )
 from gpustack.schemas.model_routes import (
+    AccessPolicyEnum,
     ModelRoute,
     MyModel,
     effective_route_name,
@@ -44,7 +52,7 @@ from gpustack.routes.model_routes import (
     _my_model_visibility_sql,
 )
 from gpustack.server.db import async_session
-from gpustack.server.deps import SessionDep, CurrentUserDep, TenantContextDep
+from gpustack.server.deps import OptionalCallerDep, SessionDep
 from gpustack.server.services import (
     ModelInstanceService,
     ModelRouteService,
@@ -70,6 +78,10 @@ load_balancer = LoadBalancer()
 _server_managed_elsewhere = {"/rerank"}
 
 
+# NOTE: inference_router has no router-level authentication dependency. Any new
+# endpoint registered on get_api_router() or get_legacy_api_router() MUST call
+# authorize_inference_request (or reuse proxy_request_by_model / list_models);
+# otherwise it will be exposed without authentication.
 def get_api_router() -> APIRouter:
     """Full OpenAI-compatible endpoint set, mounted at /v1."""
     router = APIRouter()
@@ -82,6 +94,8 @@ def get_api_router() -> APIRouter:
     return router
 
 
+# NOTE: Frozen legacy surface. Any endpoint here MUST also go through
+# authorize_inference_request or reuse proxy_request_by_model / list_models.
 def get_legacy_api_router() -> APIRouter:
     """Legacy subset, mounted at /v1-openai. Frozen — new endpoints go to /v1 only."""
     router = APIRouter()
@@ -96,20 +110,105 @@ def get_legacy_api_router() -> APIRouter:
     return router
 
 
-async def list_models(
+def _is_openai_public_access_enabled(request: Request) -> bool:
+    app = getattr(request, "app", None)
+    state = getattr(app, "state", None) if app is not None else None
+    cfg = getattr(state, "server_config", None) if state is not None else None
+    if cfg is None:
+        cfg = get_global_config()
+    if cfg is None:
+        return False
+    return bool(getattr(cfg, "openai_public_access", False))
+
+
+async def authorize_inference_request(
     request: Request,
-    user: CurrentUserDep,
-    session: SessionDep,
-    ctx: TenantContextDep,
-    categories: List[str] = Query(
-        [],
-        description="Model categories to filter by.",
-    ),
-    with_meta: Optional[bool] = Query(
-        None,
-        description="Include model meta information.",
-    ),
-):
+    session: AsyncSession,
+    caller: OptionalCaller,
+    model_name: str,
+    route: Optional[ModelRoute],
+    public_access_enabled: bool,
+    internal_inference: bool = False,
+) -> None:
+    """Authorize a model-inference call against route policy and caller identity."""
+    if route is None:
+        if caller.user is None:
+            raise caller.error or credentials_exception()
+        inference_scope(request, caller.user)
+        raise NotFoundException(
+            message="Model not found",
+            is_openai_exception=True,
+        )
+
+    public_bypass = (
+        public_access_enabled
+        and getattr(route, "access_policy", None) == AccessPolicyEnum.PUBLIC
+    )
+    if public_bypass:
+        if caller.user is None and caller.has_credentials:
+            logger.debug(
+                "Ignoring invalid credentials for public model route %r: %s",
+                model_name,
+                getattr(caller.error, "message", "unauthorized"),
+            )
+        return
+
+    if caller.user is None:
+        raise caller.error or credentials_exception()
+
+    inference_scope(request, caller.user)
+    if not internal_inference and not (
+        await UserService(session).model_allowed_for_user(
+            model_name=model_name,
+            user_id=caller.user.id,
+            api_key=caller.api_key,
+        )
+    ):
+        raise NotFoundException(
+            message="Model not found",
+            is_openai_exception=True,
+        )
+
+
+async def _list_public_models(
+    session: AsyncSession,
+    categories: List[str],
+    with_meta: Optional[bool],
+) -> SyncPage[OAIModel]:
+    statement = select(ModelRoute).where(
+        ModelRoute.ready_targets > 0,
+        ModelRoute.access_policy == AccessPolicyEnum.PUBLIC,
+        ModelRoute.deleted_at.is_(None),
+    )
+    if categories:
+        conditions = build_category_conditions(session, ModelRoute, categories)
+        statement = statement.where(or_(*conditions))
+
+    routes = (await session.exec(statement)).all()
+    principal_by_id = await _prefetch_owner_principals(session, routes)
+    models = [
+        _route_to_oai_model(route, principal_by_id, with_meta) for route in routes
+    ]
+    return SyncPage[OAIModel](data=models, object="list")
+
+
+async def _list_authenticated_models(
+    request: Request,
+    session: AsyncSession,
+    caller: OptionalCaller,
+    categories: List[str],
+    with_meta: Optional[bool],
+) -> SyncPage[OAIModel]:
+    user = caller.user
+    inference_scope(request, user)
+    headers = getattr(request, "headers", None)
+    org_header = headers.get("x-organization-id") if headers is not None else None
+    ctx = await resolve_tenant_context(
+        request,
+        user,
+        x_organization_id=org_header,
+        session=session,
+    )
     target_class = ModelRoute if user.is_admin else MyModel
     statement = select(target_class).where(target_class.ready_targets > 0)
     if target_class == MyModel:
@@ -141,11 +240,34 @@ async def list_models(
     models = [
         _route_to_oai_model(route, principal_by_id, with_meta) for route in routes
     ]
-    api_key = getattr(request.state, "api_key", None)
+    api_key = caller.api_key or getattr(request.state, "api_key", None)
     if api_key is not None and api_key.allowed_model_names:
         allowed_names = set(api_key.allowed_model_names)
         models = [model for model in models if model.id in allowed_names]
     return SyncPage[OAIModel](data=models, object="list")
+
+
+async def list_models(
+    request: Request,
+    caller: OptionalCallerDep,
+    session: SessionDep,
+    categories: List[str] = Query(
+        [],
+        description="Model categories to filter by.",
+    ),
+    with_meta: Optional[bool] = Query(
+        None,
+        description="Include model meta information.",
+    ),
+):
+    public_access_enabled = _is_openai_public_access_enabled(request)
+    if caller.user is None:
+        if not public_access_enabled or caller.has_credentials:
+            raise caller.error or credentials_exception()
+        return await _list_public_models(session, categories, with_meta)
+    return await _list_authenticated_models(
+        request, session, caller, categories, with_meta
+    )
 
 
 def _route_to_oai_model(
@@ -189,9 +311,18 @@ async def _prefetch_owner_principals(
     return {p.id: p for p in rows}
 
 
+async def _parse_model_request_body(request: Request, caller: OptionalCaller):
+    try:
+        return await parse_request_body(request)
+    except BadRequestException:
+        if caller.user is None:
+            raise caller.error or credentials_exception()
+        raise
+
+
 async def proxy_request_by_model(
     request: Request,
-    user: CurrentUserDep,
+    caller: OptionalCallerDep,
 ):
     """
     Proxy the request to the model instance that is running the model specified in the
@@ -201,28 +332,29 @@ async def proxy_request_by_model(
     after the initial lookups, preventing long-lived streaming inference
     responses from holding a database connection.
     """
+    public_access_enabled = _is_openai_public_access_enabled(request)
+    if not public_access_enabled and caller.user is None:
+        raise caller.error or credentials_exception()
+
     endpoint = re.sub(r"^.*/(?:v1|v1-openai)/", "", request.url.path)
-    model_name, stream, body_json, form_data = await parse_request_body(request)
+    model_name, stream, body_json, form_data = await _parse_model_request_body(
+        request, caller
+    )
 
     async with async_session() as session:
-        # The per-user access list is a USER question, and one caller is not a
-        # user: the benchmark proxy is entered with a worker token, by a load
-        # generator this server told a worker to start. Its own prefix carries
-        # the exemption (see `internal_inference` in routes.py) rather than the
-        # check learning about principal kinds -- so nothing about `/v1`'s gate
-        # changes, and the exemption cannot be reached from `/v1`.
-        if not getattr(request.state, "internal_inference", False) and not (
-            await UserService(session).model_allowed_for_user(
-                model_name=model_name,
-                user_id=user.id,
-                api_key=getattr(request.state, "api_key", None),
-            )
-        ):
-            raise NotFoundException(
-                message="Model not found",
-                is_openai_exception=True,
-            )
         model_route_service = ModelRouteService(session)
+        model_route = await model_route_service.get_by_name(model_name)
+        await authorize_inference_request(
+            request=request,
+            session=session,
+            caller=caller,
+            model_name=model_name,
+            route=model_route,
+            public_access_enabled=public_access_enabled,
+            internal_inference=bool(
+                getattr(request.state, "internal_inference", False)
+            ),
+        )
         route_targets: List[RouteTargetResolution] = (
             await model_route_service.resolve_route_targets(model_name)
         )
@@ -233,7 +365,7 @@ async def proxy_request_by_model(
             # misses /healthz does that to every model on it; a group with a
             # role at zero ready members does it too). 404 would tell the
             # caller a deployed model is gone and not to retry, so split them.
-            if await model_route_service.get_by_name(model_name) is None:
+            if model_route is None:
                 raise NotFoundException(
                     message="Model not found",
                     is_openai_exception=True,
@@ -259,10 +391,7 @@ async def proxy_request_by_model(
         request.state.model = model
         request.state.overridden_model_name = target.overridden_model_name
 
-        # Resolve the route id so downstream middleware (usage recording) can
-        # attribute the request to the route it entered through. The lookup
-        # is @locked_cached so repeat hits within the same session are cheap.
-        model_route = await model_route_service.get_by_name(model_name)
+        # Attribute the request to the route resolved above.
         request.state.model_route_id = model_route.id if model_route else None
 
         mutate_request(request, model_name, body_json, form_data)
