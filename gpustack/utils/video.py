@@ -2,7 +2,12 @@
 
 from typing import Any, Dict, Optional
 
-from gpustack.schemas.models import BackendEnum, Model, get_backend
+from gpustack.schemas.models import (
+    BackendEnum,
+    Model,
+    get_backend,
+    require_backend_family,
+)
 from gpustack.utils.command import find_last_parameter
 
 MINIMAX_H3_PIPELINES = frozenset({"MiniMaxH3ModularPipeline", "MiniMaxH3Pipeline"})
@@ -10,13 +15,17 @@ MINIMAX_H3_REPOSITORIES = frozenset({"minimaxai/minimax-h3", "minimax/minimax-h3
 
 
 def get_video_capabilities(
-    model: Model, index: Optional[Dict[str, Any]] = None
+    model: Model,
+    index: Optional[Dict[str, Any]] = None,
+    *,
+    backend_family: Optional[str] = None,
 ) -> Optional[Dict[str, Any]]:
     """Resolve H3's request contract from the artifact and selected runtime.
 
     A stored artifact identity allows local-path models to reuse inspected
     metadata without performing filesystem or Hub requests during inference.
     """
+    backend = require_backend_family(get_backend(model), backend_family)
     stored = (getattr(model, "meta", None) or {}).get("video") or {}
     if not isinstance(stored, dict):
         stored = {}
@@ -32,7 +41,6 @@ def get_video_capabilities(
     )
     if not recognized:
         return None
-    backend = get_backend(model)
     if backend not in (BackendEnum.SGLANG, BackendEnum.VLLM):
         return None
     parameters = model.backend_parameters or []
@@ -87,9 +95,14 @@ def get_video_capabilities(
     }
 
 
-def update_video_metadata(model: Model, index: Optional[Dict[str, Any]] = None) -> bool:
+def update_video_metadata(
+    model: Model,
+    index: Optional[Dict[str, Any]] = None,
+    *,
+    backend_family: Optional[str] = None,
+) -> bool:
     """Merge derived capabilities while retaining other model metadata."""
-    capabilities = get_video_capabilities(model, index)
+    capabilities = get_video_capabilities(model, index, backend_family=backend_family)
     if capabilities is None:
         meta = model.meta or {}
         stored = meta.get("video")

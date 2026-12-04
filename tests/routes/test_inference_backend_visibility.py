@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock, MagicMock
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 import pytest
+import yaml
 from sqlalchemy.orm.evaluator import _EvaluatorCompiler
 
 from gpustack.api.exceptions import register_handlers
@@ -32,6 +33,7 @@ SCOPES = [
     "admin-org",
     "server",
 ]
+BACKEND_PATH = "/v2/inference-backends"
 
 
 def _context(scope):
@@ -117,9 +119,150 @@ def backends(monkeypatch):
     )
     app = FastAPI()
     register_handlers(app)
-    app.include_router(route.router, prefix="/v2/inference-backends")
+    app.include_router(route.router, prefix=BACKEND_PATH)
     app.dependency_overrides[get_session] = lambda: session
     return SimpleNamespace(app=app, rows=rows)
+
+
+@pytest.mark.parametrize("from_yaml", [False, True])
+def test_backend_family_crud_round_trip(backends, monkeypatch, from_yaml):
+    backends.app.dependency_overrides[get_tenant_context] = lambda: _context("admin")
+
+    async def create(session, row):
+        row.id = len(backends.rows) + 1
+        row.created_at = row.updated_at = backends.rows[0].created_at
+        backends.rows.append(row)
+        return row
+
+    async def update(row, session, values):
+        for field, value in values.items():
+            setattr(row, field, value)
+
+    monkeypatch.setattr(InferenceBackend, "create", create)
+    monkeypatch.setattr(InferenceBackend, "update", update)
+    name = "vendor-custom"
+    backend = {
+        "backend_name": name,
+        "backend_family": "vLLM",
+        "backend_source": "custom",
+        "version_configs": {"nightly": {"image_name": "vendor:nightly"}},
+    }
+
+    def payload(data):
+        return {"content": yaml.safe_dump(data)} if from_yaml else data
+
+    suffix = "/from-yaml" if from_yaml else ""
+    with TestClient(backends.app) as client:
+        created = client.post(BACKEND_PATH + suffix, json=payload(backend))
+        assert created.status_code == 200
+        assert created.json()["backend_family"] == "vLLM"
+        assert backends.rows[-1].backend_family is BackendEnum.VLLM
+        backend_id = created.json()["id"]
+
+        detail = client.get(f"{BACKEND_PATH}/{backend_id}").json()
+        assert detail["backend_name"] == name
+        assert detail["backend_family"] == "vLLM"
+        assert detail["backend_source"] == "custom"
+        assert detail["version_configs"]["nightly"]["image_name"] == "vendor:nightly"
+
+        # The detail response can be exported to YAML and submitted for editing.
+        edit = detail.copy()
+        exported = client.put(
+            f"{BACKEND_PATH}/{backend_id}{suffix}", json=payload(edit)
+        )
+        assert exported.status_code == 200
+        assert exported.json()["backend_family"] == "vLLM"
+        edit["backend_family"] = "SGLang"
+        changed = client.put(f"{BACKEND_PATH}/{backend_id}{suffix}", json=payload(edit))
+        assert changed.status_code == 200
+        assert changed.json()["backend_family"] == "SGLang"
+        assert backends.rows[-1].backend_family is BackendEnum.SGLANG
+
+        omitted = client.put(
+            f"{BACKEND_PATH}/{backend_id}{suffix}",
+            json=payload({k: v for k, v in edit.items() if k != "backend_family"}),
+        )
+        assert omitted.json()["backend_family"] == "SGLang"
+
+        cleared = client.put(
+            f"{BACKEND_PATH}/{backend_id}{suffix}",
+            json=payload({**edit, "backend_family": None}),
+        )
+        assert cleared.status_code == 200
+        assert cleared.json()["backend_family"] is None
+
+
+@pytest.mark.parametrize("family", ["Custom", "MindIE", "VoxBox", "vllm", "other"])
+@pytest.mark.parametrize("from_yaml", [False, True])
+def test_backend_family_rejects_unsupported_values(
+    backends, monkeypatch, family, from_yaml
+):
+    backends.app.dependency_overrides[get_tenant_context] = lambda: _context("admin")
+    create = AsyncMock()
+    monkeypatch.setattr(InferenceBackend, "create", create)
+    data = {"backend_name": "vendor-custom", "backend_family": family}
+    with TestClient(backends.app) as client:
+        if from_yaml:
+            response = client.post(
+                BACKEND_PATH + "/from-yaml", json={"content": yaml.safe_dump(data)}
+            )
+        else:
+            response = client.post(BACKEND_PATH, json=data)
+    assert response.status_code in (400, 422)
+    assert "backend_family" in response.text
+    create.assert_not_awaited()
+
+
+@pytest.mark.parametrize("from_yaml", [False, True])
+def test_builtin_backend_cannot_be_reassigned(backends, monkeypatch, from_yaml):
+    backends.app.dependency_overrides[get_tenant_context] = lambda: _context("admin")
+    backends.rows[0].backend_name = "vLLM"
+    backends.rows[0].is_built_in = True
+    backends.rows[0].backend_source = BackendSourceEnum.BUILT_IN
+    update = AsyncMock()
+    monkeypatch.setattr(InferenceBackend, "update", update)
+    data = {"backend_name": "vLLM", "backend_family": "SGLang"}
+    with TestClient(backends.app) as client:
+        if from_yaml:
+            response = client.put(
+                BACKEND_PATH + "/1/from-yaml", json={"content": yaml.safe_dump(data)}
+            )
+        else:
+            response = client.put(BACKEND_PATH + "/1", json=data)
+    assert response.status_code == (400 if from_yaml else 422)
+    assert "backend_family cannot be set on a built-in backend" in response.text
+    update.assert_not_awaited()
+
+
+@pytest.mark.parametrize("path", ["", "/list"])
+@pytest.mark.parametrize(
+    "scope,expected", [("org-a", "vLLM"), ("org-b", "SGLang"), ("admin", "vLLM")]
+)
+def test_backend_lists_use_effective_family(backends, path, scope, expected):
+    for backend in backends.rows:
+        backend.backend_name = "shared-custom"
+    backends.rows[0].backend_family = BackendEnum.VLLM
+    backends.rows[1].backend_family = None
+    backends.rows[2].backend_family = BackendEnum.SGLANG
+    backends.app.dependency_overrides[get_tenant_context] = lambda: _context(scope)
+    with TestClient(backends.app) as client:
+        response = client.get(BACKEND_PATH + path)
+    assert response.status_code == 200
+    items = [
+        item
+        for item in response.json()["items"]
+        if item["backend_name"] == "shared-custom"
+    ]
+    if scope == "admin" and not path:
+        assert {item["id"]: item["backend_family"] for item in items} == {
+            1: "vLLM",
+            2: None,
+            3: "SGLang",
+        }
+    else:
+        assert [item["backend_family"] for item in items] == [expected]
+
+    assert backends.rows[1].backend_family is None
 
 
 @pytest.mark.parametrize("scope", SCOPES)
@@ -198,6 +341,7 @@ async def test_backend_watch_scopes_replay_and_live_events(
     backends, monkeypatch, scope
 ):
     cached_all = AsyncMock(return_value=backends.rows)
+    backends.rows[1].backend_family = BackendEnum.SGLANG
     monkeypatch.setattr(InferenceBackend, "cached_all", cached_all)
     events = [
         Event(type=kind, data=row)
@@ -230,6 +374,9 @@ async def test_backend_watch_scopes_replay_and_live_events(
         )
         for row_id in _visible_ids(scope)
     ]
+    for event in payloads:
+        expected_family = "SGLang" if event["data"]["id"] == 2 else None
+        assert event["data"]["backend_family"] == expected_family
     cached_all.assert_awaited_once()
     bus.unsubscribe.assert_called_once_with("inferencebackend", subscriber)
 

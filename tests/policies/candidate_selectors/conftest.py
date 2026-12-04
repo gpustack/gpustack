@@ -17,7 +17,6 @@ from gpustack.scheduler.calculator import (
 )
 from gpustack.schemas.port_reservations import WorkerPortAvailability
 
-
 _MOCK_PRETRAINED_DEEPSEEK_R1 = SimpleNamespace(
     architectures=["DeepseekV3ForCausalLM"],
     num_hidden_layers=61,
@@ -129,14 +128,17 @@ _MOCK_PRETRAINED_BY_REPO_ID = {
 
 
 async def _mock_or_real_get_pretrained_config_with_workers(
-    model, workers=None, trust_remote_code=False
+    model, workers=None, trust_remote_code=False, *, backend_family=None
 ):
     repo_id = model.huggingface_repo_id or model.model_scope_model_id
     mocked = _MOCK_PRETRAINED_BY_REPO_ID.get(repo_id)
     if mocked is not None:
         return mocked
     return await _orig_get_pretrained_config_with_workers(
-        model, workers, trust_remote_code=trust_remote_code
+        model,
+        workers,
+        trust_remote_code=trust_remote_code,
+        backend_family=backend_family,
     )
 
 

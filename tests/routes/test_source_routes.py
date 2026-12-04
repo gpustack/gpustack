@@ -983,6 +983,56 @@ class TestBackendSourceConfig:
         _install_fake_url_fetch(monkeypatch)
 
     @pytest.mark.asyncio
+    async def test_family_refresh_preserves_deployed_backend_identity(self, session):
+        document = yaml.safe_load(_backends("my-community", "v1"))
+        document[0]["backend_family"] = "vLLM"
+        await _configure_community(session, yaml.safe_dump(document))
+        await _materialize_backends(session)
+        backend = await InferenceBackend.one_by_field(
+            session, "backend_name", "my-community"
+        )
+        assert backend.backend_family is BackendEnum.VLLM
+        backend_id = backend.id
+        await _deploy(session, "model-a", "my-community", "v1")
+
+        del document[0]["backend_family"]
+        for fields, expected in [
+            ({}, None),
+            ({"backend_family": "SGLang"}, BackendEnum.SGLANG),
+            ({"backend_family": None}, None),
+        ]:
+            document[0].update(fields)
+            _REMOTE["doc"] = yaml.safe_dump(document)
+            await reload_source_config(session, _COMMUNITY_BACKEND_SPEC, None)
+            assert yaml.safe_load(await _configured_content(session)) == document
+            await _materialize_backends(session)
+            backend = await InferenceBackend.one_by_id(session, backend_id)
+            assert backend.backend_family is expected
+            assert backend.backend_name == "my-community"
+            assert backend.backend_source is BackendSourceEnum.COMMUNITY
+            assert backend.version_configs.root["v1"].image_name == "img:v1"
+
+    @pytest.mark.asyncio
+    async def test_url_source_skips_only_the_card_with_an_unknown_family(self, session):
+        document = yaml.safe_load(_backends("my-community", "v1"))
+        document.extend(yaml.safe_load(_backends("future", "v2")))
+        document[0]["backend_family"] = "vLLM"
+        document[1]["backend_family"] = "TensorRT-LLM"
+
+        await _configure_community(session, yaml.safe_dump(document))
+        assert yaml.safe_load(await _configured_content(session)) == document
+        await _materialize_backends(session)
+
+        valid = await InferenceBackend.one_by_field(
+            session, "backend_name", "my-community"
+        )
+        assert valid.backend_family is BackendEnum.VLLM
+        assert (
+            await InferenceBackend.one_by_field(session, "backend_name", "future")
+            is None
+        )
+
+    @pytest.mark.asyncio
     async def test_a_source_write_that_would_take_away_a_version_in_use_is_rejected(
         self, session
     ):

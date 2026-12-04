@@ -2,7 +2,7 @@
 
 import json
 
-from typing import Any, List, Optional, Union
+from typing import Any, List, Optional, Union, Mapping
 
 from gpustack.api.exceptions import BadRequestException
 from gpustack.schemas.models import (
@@ -17,10 +17,11 @@ from gpustack.schemas.models import (
     SpeculativeAlgorithmEnum,
     SpeculativeConfig,
     role_backend_field,
+    get_backend_family,
 )
 from gpustack.schemas.pd_modes import iter_placeholders
 from gpustack.utils.command import find_last_parameter, flatten_to_argv
-from gpustack.validation.pd.common import model_field
+from gpustack.validation.pd.common import effective_model_spec, model_field
 from gpustack.validation.pd.environment import (
     environment_pairing_factors,
     modern_nixl_hma,
@@ -34,7 +35,7 @@ from gpustack.validation.pd.parameters import (
     role_parameters,
 )
 from gpustack.schemas.inference_backend import is_built_in_backend_custom_version
-from gpustack.utils.hybrid_attention import is_hybrid_attention
+from gpustack.utils.hybrid_attention import has_qwen3_gdn_state, is_hybrid_attention
 
 
 def _validate_connector_json(parameters: List[str], role: str) -> None:
@@ -72,8 +73,12 @@ def _toggle_enabled(toggle, parameters: List[str]) -> bool:
     return enabled
 
 
-def _nixl_mtp_enabled(
-    role: RoleSpec, inherited: Optional[SpeculativeConfig], parameters: List[str]
+def _mtp_enabled(
+    role: RoleSpec,
+    inherited: Optional[SpeculativeConfig],
+    parameters: List[str],
+    *,
+    compare_methods: bool,
 ) -> Optional[bool]:
     flags = ("--speculative-config", "--speculative_config")
     argv = flatten_to_argv(parameters)
@@ -88,83 +93,118 @@ def _nixl_mtp_enabled(
         method = find_last_parameter(
             argv, [f"{flag[2:]}.method" for flag in flags], tokenized=True
         )
-        return True if method == "mtp" else None
+        return _known_mtp_method(method, compare_methods)
     if has_object:
         raw = find_last_parameter(argv, [flag[2:] for flag in flags], tokenized=True)
         try:
             config = json.loads(raw) if raw is not None else None
         except ValueError:
             return None
-        if isinstance(config, dict) and config.get("method") == "mtp":
-            return True
-        return None
+        return (
+            _known_mtp_method(config.get("method"), compare_methods)
+            if isinstance(config, dict)
+            else None
+        )
 
     effective = role.speculative_config or inherited
     if effective is None or not effective.enabled:
         return False
-    return effective.algorithm == SpeculativeAlgorithmEnum.MTP
+    return _known_mtp_method(effective.algorithm, compare_methods)
 
 
-def _check_nixl_mtp_pairing(
-    field,
-    prefill,
-    decode,
-    prefill_params,
-    decode_params,
-    *,
-    replicas: int,
-    pretrained_config: Optional[Any],
-) -> None:
-    if field("disaggregation").mode != PDModeEnum.VLLM_NIXL:
-        return
-    if pretrained_config is None or not is_hybrid_attention(pretrained_config):
-        return
+def _known_mtp_method(method: Any, compare_methods: bool) -> Optional[bool]:
+    if method == SpeculativeAlgorithmEnum.MTP:
+        return True
+    if compare_methods and method in (
+        SpeculativeAlgorithmEnum.EAGLE3,
+        SpeculativeAlgorithmEnum.NGRAM,
+    ):
+        return False
+    return None
+
+
+def one_sided_mtp_role(
+    model_in: ModelSpecBase, stored: Optional[Model] = None
+) -> Optional[RoleSpec]:
+    """Find the MTP role when both managed engine configurations are known."""
+
+    def field(name):
+        return model_field(model_in, stored, name)
+
+    disaggregation = field("disaggregation")
+    if not disaggregation or disaggregation.mode not in (
+        PDModeEnum.VLLM_NIXL,
+        PDModeEnum.VLLM_MOONCAKE,
+    ):
+        return None
+    replicas = model_in.replicas
+    if stored is not None and "replicas" not in model_in.model_fields_set:
+        replicas = stored.replicas
     schedule = field("scaling_schedule")
     if schedule and schedule.enabled:
         if schedule.paused:
-            return
+            return None
     elif replicas == 0:
-        return
+        return None
 
-    for role, parameters in ((prefill, prefill_params), (decode, decode_params)):
-        if (role.backend or field("backend") or BackendEnum.VLLM) != BackendEnum.VLLM:
-            return
-        if any(
+    roles = field("roles") or []
+    prefill = next((r for r in roles if r.name == RoleNameEnum.PREFILL), None)
+    decode = next((r for r in roles if r.name == RoleNameEnum.DECODE), None)
+    if prefill is None or decode is None:
+        return None
+
+    mtp_states = []
+    for role in (prefill, decode):
+        backend = role.backend or field("backend") or BackendEnum.VLLM
+        if backend != BackendEnum.VLLM:
+            return None
+        image, command, version = (
             role_backend_field(role, name, field(name))
-            for name in ("image_name", "run_command")
+            for name in ("image_name", "run_command", "backend_version")
+        )
+        if command or is_built_in_backend_custom_version(backend, version, image):
+            return None
+        parameters = role_parameters(role, field("backend_parameters"))
+        if any(
+            token.split("=", 1)[0].split(".", 1)[0].replace("_", "-")
+            in {"--kv-transfer-config", "--hf-overrides", "--config"}
+            for token in flatten_to_argv(parameters)
         ):
-            return
-        if is_built_in_backend_custom_version(
-            role.backend or field("backend"),
-            role_backend_field(role, "backend_version", field("backend_version")),
-            role_backend_field(role, "image_name", field("image_name")),
-        ):
-            return
-        if (
-            find_last_parameter(
-                parameters, ["kv-transfer-config", "kv_transfer_config"]
+            return None
+        mtp_states.append(
+            _mtp_enabled(
+                role,
+                field("speculative_config"),
+                parameters,
+                compare_methods=disaggregation.mode == PDModeEnum.VLLM_NIXL,
             )
-            is not None
-        ):
-            return
-
-    inherited = field("speculative_config")
-    left = _nixl_mtp_enabled(prefill, inherited, prefill_params)
-    right = _nixl_mtp_enabled(decode, inherited, decode_params)
+        )
+    left, right = mtp_states
     if left is None or right is None or left == right:
+        return None
+    return prefill if left else decode
+
+
+def _check_mtp_pairing(model_in, stored, pretrained_config) -> None:
+    if not is_hybrid_attention(pretrained_config):
         return
-    enabled, disabled = (prefill, decode) if left else (decode, prefill)
+    mode = model_field(model_in, stored, "disaggregation").mode
+    if mode == PDModeEnum.VLLM_MOONCAKE and not has_qwen3_gdn_state(pretrained_config):
+        return
+    role = one_sided_mtp_role(model_in, stored)
+    if role is None:
+        return
     raise BadRequestException(
         message=(
-            f"vllm-nixl cannot pair {enabled.name} with MTP enabled and "
-            f"{disabled.name} with speculative decoding disabled. Disable MTP on "
-            "both roles or configure compatible MTP on both roles."
+            f"{mode.value} cannot pair {role.name} with MTP enabled and the other "
+            "role without MTP. Disable MTP on both roles or configure compatible "
+            "MTP on both roles."
         )
     )
 
 
 def _check_pairing_toggles(
-    field, prefill_params, decode_params, *, resolve_hma: bool = False
+    backend, prefill_params, decode_params, *, resolve_hma: bool = False
 ) -> None:
     """Refuse a pair whose two roles land a declared boolean switch differently.
 
@@ -176,9 +216,6 @@ def _check_pairing_toggles(
     """
     from gpustack.server.pd_mode_catalog import get_pairing_toggles
 
-    # A deployment that names no backend runs vLLM, the same default
-    # `get_backend` applies once the row exists.
-    backend = field("backend") or BackendEnum.VLLM
     for toggle in get_pairing_toggles(backend):
         if resolve_hma and toggle.key == "hybrid_kv_cache_manager":
             # HMA-capable NIXL runtimes resolve this from flags, env and model shape.
@@ -203,6 +240,7 @@ def validate_role_pairing(  # noqa: C901
     model_in: Union[ModelCreate, ModelUpdate, ModelSpecBase],
     stored: Optional[Model] = None,
     *,
+    backend_families: Optional[Mapping[str, str]] = None,
     pretrained_config: Optional[Any] = None,
     skip_compatibility: bool = False,
 ) -> None:
@@ -237,26 +275,18 @@ def validate_role_pairing(  # noqa: C901
     prefill_params = role_parameters(prefill, model_parameters)
     decode_params = role_parameters(decode, model_parameters)
 
-    backend = field("backend") or BackendEnum.VLLM.value
-    for role, parameters in ((prefill, prefill_params), (decode, decode_params)):
-        if (role.backend or backend) == BackendEnum.VLLM.value:
-            _validate_connector_json(parameters, role.name)
+    effective = effective_model_spec(model_in, stored)
+    prefill_family = get_backend_family(effective, backend_families, prefill)
+    decode_family = get_backend_family(effective, backend_families, decode)
+    if prefill_family == BackendEnum.VLLM:
+        _validate_connector_json(prefill_params, prefill.name)
+    if decode_family == BackendEnum.VLLM:
+        _validate_connector_json(decode_params, decode.name)
 
     if skip_compatibility:
         return
 
-    replicas = model_in.replicas
-    if stored is not None and "replicas" not in model_in.model_fields_set:
-        replicas = stored.replicas
-    _check_nixl_mtp_pairing(
-        field,
-        prefill,
-        decode,
-        prefill_params,
-        decode_params,
-        replicas=replicas,
-        pretrained_config=pretrained_config,
-    )
+    _check_mtp_pairing(model_in, stored, pretrained_config)
 
     verdict, prefill_len, decode_len = compare_max_model_len(
         prefill_params, decode_params
@@ -274,12 +304,15 @@ def validate_role_pairing(  # noqa: C901
             )
         )
 
-    _check_pairing_toggles(
-        field,
-        prefill_params,
-        decode_params,
-        resolve_hma=modern_nixl_hma(model_in, stored=stored),
-    )
+    if prefill_family == decode_family:
+        _check_pairing_toggles(
+            prefill_family,
+            prefill_params,
+            decode_params,
+            resolve_hma=modern_nixl_hma(
+                model_in, stored=stored, backend_families=backend_families
+            ),
+        )
 
     for label, names in PAIRING_MUST_MATCH.items():
         if compare_must_match(label, names, prefill_params, decode_params) != DIFFER:
@@ -296,14 +329,22 @@ def validate_role_pairing(  # noqa: C901
         )
 
     for factor in environment_pairing_factors(
-        model_in, stored=stored, pretrained_config=pretrained_config
+        model_in,
+        stored=stored,
+        pretrained_config=pretrained_config,
+        backend_families=backend_families,
     ):
         if factor.verdict == DIFFER:
             raise BadRequestException(message=factor.message)
 
 
 def undecidable_factors(
-    prefill, decode, model_parameters, *, model: Optional[Any] = None
+    prefill,
+    decode,
+    model_parameters,
+    *,
+    backend_families: Optional[Mapping[str, str]] = None,
+    model: Optional[Any] = None,
 ) -> List[str]:
     """The pairing factors where one side declared and the other went silent.
 
@@ -331,7 +372,9 @@ def undecidable_factors(
             factors.append(label)
 
     if model is not None:
-        for factor in environment_pairing_factors(model):
+        for factor in environment_pairing_factors(
+            model, backend_families=backend_families
+        ):
             if factor.verdict == UNDECIDABLE and factor.label not in factors:
                 factors.append(factor.label)
 

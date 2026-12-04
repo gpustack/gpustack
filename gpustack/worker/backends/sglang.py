@@ -17,7 +17,6 @@ from gpustack_runtime.deployer import (
     create_workload,
     ContainerRestartPolicyEnum,
 )
-from gpustack_runtime.deployer.__utils__ import compare_versions
 
 from gpustack.logging import log_export_configured
 from gpustack.observability.tracing import (
@@ -29,6 +28,7 @@ from gpustack.scheduler.model_registry import is_multimodal_model
 from gpustack.schemas.inference_backend import is_built_in_backend_custom_version
 from gpustack.schemas.models import (
     BackendEnum,
+    get_engine_version,
     LoraListEntry,
     ModelInstance,
     ModelInstanceComponent,
@@ -41,6 +41,7 @@ from gpustack.schemas.models import (
     ModelInstanceDeploymentMetadata,
 )
 from gpustack.utils.command import (
+    backend_version_in_range,
     find_bool_parameter,
     find_parameter,
     extend_args_no_exist,
@@ -243,7 +244,9 @@ class SGLangServer(InferenceServer):
         )
 
         managed = get_model_instance_workloads(self._model_instance) is not None
-        if managed and not sglang_smg_mode(self._model):
+        if managed and not sglang_smg_mode(
+            self._model, backend_family=self._backend_family
+        ):
             raise ValueError(
                 "Managed components require ordinary multi-rank SGLang DP/DPA"
             )
@@ -267,7 +270,7 @@ class SGLangServer(InferenceServer):
         if not image:
             raise ValueError("Can't find compatible SGLang image")
 
-        validate_sglang_dpa_version(self._model)
+        validate_sglang_dpa_version(self._model, backend_family=self._backend_family)
 
         if managed:
             self._smg_image_dependencies = dict(self._resolved_image_dependencies or {})
@@ -328,15 +331,15 @@ class SGLangServer(InferenceServer):
         env: Dict[str, str],
         image: str,
     ):
+        engine_version = get_engine_version(self._model) if self.is_diffusion else None
         if (
-            self.is_diffusion
-            and self._model.backend_version is not None
+            engine_version is not None
             and not is_built_in_backend_custom_version(
                 BackendEnum.SGLANG,
                 self._model.backend_version,
                 self._model.image_name,
             )
-            and compare_versions(self._model.backend_version, "0.5.5") < 0
+            and version_in_range(engine_version, "<0.5.5") is True
         ):
             raise ValueError(
                 "SGLang versions <= 0.5.5 do not support Diffusion models."
@@ -582,13 +585,13 @@ class SGLangServer(InferenceServer):
 
         # Suppress high-frequency /metrics access logs by default.
         access_log_arguments = get_access_log_arguments(
-            self._model.backend_parameters, self._model.backend_version
+            self._model.backend_parameters, get_engine_version(self._model)
         )
         arguments.extend(access_log_arguments)
 
         # Expose prefix-cache hits as cached_tokens in OpenAI usage.
         cache_report_arguments = get_cache_report_arguments(
-            self._model.backend_parameters, self._model.backend_version
+            self._model.backend_parameters, get_engine_version(self._model)
         )
         arguments.extend(cache_report_arguments)
 
@@ -698,13 +701,13 @@ class SGLangServer(InferenceServer):
         if "--config" in options:
             return []
 
-        backend_version = self._model.backend_version
+        engine_version = get_engine_version(self._model)
         arguments: List[str] = []
         # SGLang 0.5.7 added --log-requests-format json and 0.5.9 added
         # SGLANG_LOG_REQUEST_HEADERS for platform request ID correlation.
         if (
             log_enabled
-            and version_in_range(backend_version or "", ">=0.5.9")
+            and version_in_range(engine_version or "", ">=0.5.9")
             and not env.get("SGLANG_LOG_REQUEST_HEADERS")
             and options.isdisjoint(
                 (
@@ -731,7 +734,7 @@ class SGLangServer(InferenceServer):
         if (
             trace_endpoint
             and getattr(self, "_resolved_runner_image", False)
-            and version_in_range(backend_version or "", ">=0.5.12")
+            and version_in_range(engine_version or "", ">=0.5.12")
             and options.isdisjoint(("--enable-trace", "--otlp-traces-endpoint"))
             and allows_managed_engine_tracing(env)
         ):
@@ -871,7 +874,9 @@ class SGLangServer(InferenceServer):
 
     def _port_layout(self, parameters: Optional[List[str]] = None) -> SGLangPortLayout:
         """Refine possible CP port demand using the launch's cached model config."""
-        layout = sglang_port_layout_for_instance(self._model, self._model_instance)
+        layout = sglang_port_layout_for_instance(
+            self._model, self._model_instance, backend_family=self._backend_family
+        )
         tokenized = parameters is not None
         parameters = (
             self._model.backend_parameters if parameters is None else parameters
@@ -900,7 +905,10 @@ class SGLangServer(InferenceServer):
         if is_mla is None:
             return layout
         return sglang_port_layout_for_instance(
-            self._model, self._model_instance, is_mla=is_mla
+            self._model,
+            self._model_instance,
+            is_mla=is_mla,
+            backend_family=self._backend_family,
         )
 
     def _port_bindings(
@@ -954,7 +962,8 @@ class SGLangServer(InferenceServer):
                     ]
                 )
 
-            supports_bounds = _supports_ngram_match_window(self._model.backend_version)
+            engine_version = get_engine_version(self._model)
+            supports_bounds = _supports_ngram_match_window(engine_version)
             if (
                 speculative_config.ngram_min_match_length
                 or speculative_config.ngram_max_match_length
@@ -966,7 +975,7 @@ class SGLangServer(InferenceServer):
                     "SGLang 0.5.10; using SGLang's own n-gram defaults.",
                     speculative_config.ngram_min_match_length,
                     speculative_config.ngram_max_match_length,
-                    self._model.backend_version or 'unknown',
+                    engine_version or 'unknown',
                 )
 
             if supports_bounds and speculative_config.ngram_max_match_length:
@@ -1122,9 +1131,7 @@ def get_access_log_arguments(
     Get default SGLang access log filter arguments.
     --uvicorn-access-log-exclude-prefixes was introduced in SGLang v0.5.8.post1.
     """
-    if not backend_version:
-        return []
-    if compare_versions(backend_version, "0.5.8.post1") < 0:
+    if not backend_version_in_range(backend_version, ">=0.5.8.post1"):
         return []
 
     access_log_filter = find_parameter(
@@ -1146,9 +1153,7 @@ def get_cache_report_arguments(
     SGLang v0.3.4. RadixAttention prefix caching is on by default, so no
     separate cache-enable flag is needed.
     """
-    if not backend_version:
-        return []
-    if compare_versions(backend_version, "0.3.4") < 0:
+    if not backend_version_in_range(backend_version, ">=0.3.4"):
         return []
     if find_bool_parameter(backend_parameters, ["enable-cache-report"]):
         return []

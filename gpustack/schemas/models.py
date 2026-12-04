@@ -6,6 +6,7 @@ import hashlib
 from pathlib import Path
 from uuid import UUID
 from typing import (
+    Mapping,
     TYPE_CHECKING,
     Any,
     ClassVar,
@@ -108,6 +109,9 @@ class BackendEnum(str, Enum):
     ASCEND_MINDIE = "MindIE"
     SGLANG = "SGLang"
     CUSTOM = "Custom"
+
+
+_RESERVED_BACKEND_NAMES = frozenset(backend.value.lower() for backend in BackendEnum)
 
 
 class BackendSourceEnum(str, Enum):
@@ -1040,6 +1044,7 @@ class DegradationReasonEnum(str, Enum):
 
 
 class ModelSpecBase(SQLModel, ModelSource):
+
     name: str = Field(index=True)
     description: Optional[str] = Field(
         sa_type=Text,
@@ -1160,12 +1165,20 @@ class ModelSpecBase(SQLModel, ModelSource):
     @model_validator(mode="after")
     def set_defaults(self):
         backend = get_backend(self)
-        if self.distributed_inference_across_workers is None:
-            self.distributed_inference_across_workers = (
-                True
-                if backend
-                in [BackendEnum.VLLM, BackendEnum.ASCEND_MINDIE, BackendEnum.SGLANG]
-                else False
+        if self.distributed_inference_across_workers is None and (
+            "distributed_inference_across_workers" not in self.model_fields_set
+            or backend.lower() in _RESERVED_BACKEND_NAMES
+        ):
+            # Preserve the request's field set for owner-scoped admission defaults.
+            object.__setattr__(
+                self,
+                "distributed_inference_across_workers",
+                backend
+                in (
+                    BackendEnum.VLLM,
+                    BackendEnum.ASCEND_MINDIE,
+                    BackendEnum.SGLANG,
+                ),
             )
         return self
 
@@ -1346,7 +1359,11 @@ class ModelCreate(ModelWriteBase):
 
 
 class ModelUpdate(ModelWriteBase):
-    pass
+    @model_validator(mode="after")
+    def set_defaults(self):
+        # Admission handles both omitted values and explicit nulls against
+        # the stored deployment and its effective backend.
+        return self
 
 
 class ModelRestartResult(BaseModel):
@@ -2140,6 +2157,10 @@ class DistributedServers(BaseModel):
     group_recovery: Optional[bool] = PydanticField(
         default=None, json_schema_extra={"readOnly": True}
     )
+    # Engine used to validate the independent backend's recovery policy for this round.
+    recovery_backend: Optional[Literal["vLLM", "SGLang", "Custom"]] = PydanticField(
+        default=None, json_schema_extra={"readOnly": True}
+    )
     model_config = ConfigDict(from_attributes=True)
 
     @model_validator(mode="before")
@@ -2645,16 +2666,16 @@ def is_llm_model(model: Model):
     return not model.categories or CategoryEnum.LLM in model.categories
 
 
-def is_omni_model(model: Model) -> bool:
+def is_omni_model(model: Model, backend_family: Optional[str] = None) -> bool:
     """
-    Check if the model is an omni model (image, video, or audio generation).
+    Check if the model enables vLLM Omni or generates images, video, or speech.
     Args:
         model: Model to check.
     """
 
-    if model.backend == BackendEnum.VLLM and find_bool_parameter(
-        model.backend_parameters, ["omni"]
-    ):
+    if (
+        require_backend_family(get_backend(model), backend_family)
+    ) == BackendEnum.VLLM and find_bool_parameter(model.backend_parameters, ["omni"]):
         return True
 
     OMNI_CATEGORIES = (
@@ -2788,7 +2809,9 @@ def apply_decision_image_input_meta(model: "Model") -> bool:
     return True
 
 
-def get_backend(model: Model) -> str:
+def get_backend(model: ModelSpecBase, role: Optional[RoleSpec] = None) -> str:
+    if role is not None and role.backend:
+        return role.backend
     if model.backend:
         return model.backend
 
@@ -2796,6 +2819,58 @@ def get_backend(model: Model) -> str:
         return BackendEnum.CUSTOM
 
     return BackendEnum.VLLM
+
+
+def get_engine_version(
+    model: ModelSpecBase, role: Optional[RoleSpec] = None
+) -> Optional[str]:
+    """Read a built-in engine version without interpreting independent version keys.
+
+    Independent backend versions select images and commands, even when the
+    backend declares an engine family. No resolved family context is required.
+    Built-in versions retain their existing comparison semantics at call sites.
+    """
+    backend = get_backend(model, role).lower()
+    if backend not in _RESERVED_BACKEND_NAMES or backend == BackendEnum.CUSTOM.lower():
+        return None
+    return (
+        role_backend_field(role, "backend_version", model.backend_version)
+        if role is not None
+        else model.backend_version
+    )
+
+
+def get_backend_family(
+    model: ModelSpecBase,
+    backend_families: Optional[Mapping[str, str]],
+    role: Optional[RoleSpec] = None,
+) -> str:
+    """Read the effective engine from the operation's resolved definitions."""
+    backend = get_backend(model, role)
+    if backend.lower() in _RESERVED_BACKEND_NAMES or (
+        role is not None and role.name == RoleNameEnum.ROUTER.value
+    ):
+        return backend
+    if backend_families is None:
+        raise ValueError(
+            f"backend_families is required for non-built-in backend '{backend}'"
+        )
+    return backend_families.get(backend, backend)
+
+
+def require_backend_family(
+    backend: str, backend_family: Optional[str], *, role: Optional[str] = None
+) -> str:
+    """Use the resolved family, including the identity of an independent backend."""
+    if backend_family is not None:
+        return backend_family
+    if (
+        not backend
+        or backend.lower() in _RESERVED_BACKEND_NAMES
+        or role == RoleNameEnum.ROUTER.value
+    ):
+        return backend
+    raise ValueError(f"backend_family is required for non-built-in backend '{backend}'")
 
 
 # Canonical glob identifying multimodal projector GGUF files by llama.cpp

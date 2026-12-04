@@ -2,18 +2,21 @@
 
 import json
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple, Mapping
 
 from packaging.version import InvalidVersion, Version
 
 from gpustack.schemas.models import (
+    BackendEnum,
     Model,
     ModelSpecBase,
     RoleSpec,
+    get_backend_family,
+    get_engine_version,
     role_backend_field,
     role_effective_env,
 )
-from gpustack.validation.pd.common import model_field
+from gpustack.validation.pd.common import effective_model_spec, model_field
 from gpustack.validation.pd.parameters import (
     AGREE,
     DIFFER,
@@ -68,7 +71,10 @@ class _RoleEnvironment:
 
 
 def _roles(
-    model: ModelSpecBase, stored: Optional[Model]
+    model: ModelSpecBase,
+    stored: Optional[Model],
+    *,
+    backend_families: Optional[Mapping[str, str]] = None,
 ) -> Optional[Tuple[_RoleEnvironment, _RoleEnvironment]]:
     disaggregation = model_field(model, stored, "disaggregation")
     if not disaggregation or disaggregation.mode != "vllm-nixl":
@@ -78,8 +84,11 @@ def _roles(
     decode = next((role for role in roles if role.name == "decode"), None)
     if prefill is None or decode is None:
         return None
-    backend = model_field(model, stored, "backend") or "vLLM"
-    if any((role.backend or backend) != "vLLM" for role in (prefill, decode)):
+    effective = effective_model_spec(model, stored)
+    if any(
+        get_backend_family(effective, backend_families, role) != BackendEnum.VLLM
+        for role in (prefill, decode)
+    ):
         return None
     parameters = model_field(model, stored, "backend_parameters")
     env = model_field(model, stored, "env")
@@ -111,14 +120,11 @@ def _enabled_override(role, model, stored, name) -> bool:
 def _version(
     role: RoleSpec, model: ModelSpecBase, stored: Optional[Model]
 ) -> Optional[Version]:
-    image = role_backend_field(
-        role, "image_name", model_field(model, stored, "image_name")
-    )
+    model = effective_model_spec(model, stored)
+    image = role_backend_field(role, "image_name", model.image_name)
     if image:
         return None
-    value = role_backend_field(
-        role, "backend_version", model_field(model, stored, "backend_version")
-    )
+    value = get_engine_version(model, role)
     try:
         return Version(value) if value else None
     except InvalidVersion:
@@ -338,9 +344,14 @@ def _hma_value(role: _RoleEnvironment) -> Optional[bool]:
     return _boolean(role.env.get(_HMA_ENV))
 
 
-def modern_nixl_hma(model: ModelSpecBase, stored: Optional[Model] = None) -> bool:
+def modern_nixl_hma(
+    model: ModelSpecBase,
+    stored: Optional[Model] = None,
+    *,
+    backend_families: Optional[Mapping[str, str]] = None,
+) -> bool:
     """Whether both managed roles use NIXL's HMA-capable runtime contract."""
-    roles = _roles(model, stored)
+    roles = _roles(model, stored, backend_families=backend_families)
     return bool(
         roles
         and all(
@@ -449,6 +460,7 @@ def environment_pairing_factors(
     model: ModelSpecBase,
     stored: Optional[Model] = None,
     *,
+    backend_families: Optional[Mapping[str, str]] = None,
     pretrained_config: Optional[Any] = None,
 ) -> List[EnvironmentPairingFactor]:
     """Compare managed NIXL roles using their merged deployment specification.
@@ -464,7 +476,7 @@ def environment_pairing_factors(
     Returns:
         Applicable factors, each with an agreement, mismatch or undecidable verdict.
     """
-    roles = _roles(model, stored)
+    roles = _roles(model, stored, backend_families=backend_families)
     if roles is None:
         return []
     prefill, decode = roles
@@ -484,7 +496,10 @@ def environment_pairing_factors(
 
 
 def environment_pairing_needs_config(
-    model: ModelSpecBase, stored: Optional[Model] = None
+    model: ModelSpecBase,
+    stored: Optional[Model] = None,
+    *,
+    backend_families: Optional[Mapping[str, str]] = None,
 ) -> bool:
     """Whether reading model metadata can settle a conditional pairing rule."""
     labels = {
@@ -492,8 +507,10 @@ def environment_pairing_needs_config(
         "SSM convolution state layout",
         "hybrid KV cache manager",
     }
-    factors = environment_pairing_factors(model, stored=stored)
-    roles = _roles(model, stored)
+    factors = environment_pairing_factors(
+        model, stored=stored, backend_families=backend_families
+    )
+    roles = _roles(model, stored, backend_families=backend_families)
     if roles is None or any(_connector(role) is None for role in roles):
         return False
     if any(

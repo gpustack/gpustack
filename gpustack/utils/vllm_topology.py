@@ -12,12 +12,15 @@ from functools import reduce
 from math import gcd
 from typing import Dict, List, Literal, Optional, Tuple, Union
 
+from gpustack.schemas.models import BackendEnum, ModelSpecBase
 from gpustack.utils.command import (
+    ExecutorBackend,
     find_int_parameter,
     find_last_int_parameter,
     find_last_parameter,
     find_bool_parameter,
     flatten_to_argv,
+    resolve_executor_backend,
 )
 
 # vLLM excludes this window from automatic ports when VLLM_DP_MASTER_PORT
@@ -41,6 +44,29 @@ def normalize_vllm_parameters(
             token = f'{name.replace("_", "-")}{dot}{field}{separator}{value}'
         result.append(token)
     return result
+
+
+def vllm_executor_parameter(
+    parameters: Optional[List[str]], *, tokenized: bool = False
+) -> Optional[str]:
+    """Read the executor option with vLLM's aliases and last-value semantics."""
+    return find_last_parameter(
+        parameters,
+        ["distributed-executor-backend", "distributed_executor_backend"],
+        tokenized=tokenized,
+    )
+
+
+def model_executor_backend(model: ModelSpecBase) -> ExecutorBackend:
+    """Choose the distributed launcher for a model using vLLM."""
+    explicit = vllm_executor_parameter(model.backend_parameters)
+    if explicit is not None:
+        return "mp" if explicit == "mp" else "ray"
+    backend = getattr(model, "backend", None)
+    if backend and backend != BackendEnum.VLLM:
+        # Independent backend definitions select their own runtime image.
+        return "mp"
+    return resolve_executor_backend(None, model.backend_version, model.image_name)
 
 
 def manual_dp_enabled(env: Optional[Dict[str, str]]) -> bool:

@@ -1230,3 +1230,43 @@ async def test_a_custom_image_bypasses_the_runner_catalog():
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("owner, supported", [(42, True), (7, False)])
+@pytest.mark.parametrize("family", [BackendEnum.VLLM, BackendEnum.SGLANG])
+async def test_community_family_keeps_framework_matching_scoped_to_backend_identity(
+    owner, supported, family
+):
+    model = create_model(
+        backend="vendor-engine", backend_version="nightly", owner_principal_id=owner
+    )
+    workers = [linux_nvidia_4_4080_16gx4()]
+    vendor_backend = create_inference_backend(
+        backend_name=model.backend,
+        owner_principal_id=42,
+        version_configs={
+            "nightly": VersionConfig(
+                image_name="vendor/engine:nightly", built_in_frameworks=["cuda"]
+            ),
+        },
+    )
+    with (
+        patch.object(InferenceBackend, "all", AsyncMock(return_value=[vendor_backend])),
+        patch.object(RunnerOverrideEntry, "all", AsyncMock(return_value=[])),
+        patch(
+            'gpustack.policies.worker_filters.backend_framework_filter.async_session'
+        ),
+        patch(
+            'gpustack.policies.worker_filters.backend_framework_filter.merged_service_runners',
+            return_value=[],
+        ) as runners,
+    ):
+        filtered, _ = await BackendFrameworkFilter(model).filter(workers)
+    assert filtered == (workers if supported else [])
+    if supported:
+        runners.assert_not_called()
+    else:
+        assert all(
+            call.kwargs["service"] == "vendor-engine" for call in runners.call_args_list
+        )

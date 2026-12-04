@@ -57,6 +57,8 @@ The **Applies to** column indicates where the environment variable should be set
 | `GPUSTACK_DB_MAX_OVERFLOW` | Database connection pool max overflow.       | `20`    | Server     |
 | `GPUSTACK_DB_POOL_TIMEOUT` | Database connection pool timeout in seconds. | `30`    | Server     |
 | `GPUSTACK_DB_POOL_RECYCLE` | Database connection recycle time in seconds. | `1800`  | Server     |
+| `GPUSTACK_DB_IDLE_IN_TRANSACTION_SESSION_TIMEOUT_SECONDS` | PostgreSQL `idle_in_transaction_session_timeout` in seconds. Terminates sessions that hold a transaction open while idle, so leaked sessions cannot exhaust the pool. Running queries are never affected. `0` disables it. Ignored for non-PostgreSQL databases. | `28800` | Server |
+| `GPUSTACK_DATA_MIGRATION` | Set to `true` to migrate the legacy embedded SQLite database in the data directory on startup. See [Migration](migration.md). | `false` | Server |
 
 ### Network Configuration
 
@@ -67,6 +69,7 @@ The **Applies to** column indicates where the environment variable should be set
 | `GPUSTACK_PROXY_STREAM_IDLE_TIMEOUT_SECONDS`   | Maximum gap between chunks once a streaming response has started, in seconds. Never applied to a non-streaming response, whose body only arrives at the end. | `60`    | Server & Worker |
 | `GPUSTACK_PROXY_UPSTREAM_IDLE_TIMEOUT_SECONDS` | Upstream connection-pool idle timeout for higress, in seconds. Unrelated to request duration: it reaps idle connections, it does not bound a request.        | `3`     | Server          |
 | `GPUSTACK_TCP_CONNECTOR_LIMIT`                 | HTTP client TCP connector limit.                                                                                                                             | `1000`  | Server & Worker |
+| `GPUSTACK_SKIP_RESERVE_EPHEMERAL_PORTS` | Skip writing GPUStack's configured port ranges to `/proc/sys/net/ipv4/ip_local_reserved_ports` on startup. Use it when the host already manages the reservation, or when reserving the ranges would starve the ephemeral port pool. | `false` | Worker |
 
 ### Server Cache Configuration
 
@@ -154,6 +157,8 @@ warning.
 | `GPUSTACK_USAGE_EVENTS_ARCHIVE_CRON`               | Cron expression (UTC) for the resource-events archiver's recurring sweep. The archiver also runs once on server startup regardless of this schedule.                                                                                               | `30 3 * * *` | Server     |
 | `GPUSTACK_USAGE_EVENTS_ARCHIVE_BATCH_SIZE`         | Per-batch row count for resource-events archival moves.                                                                                                                                                                                            | `5000`       | Server     |
 | `GPUSTACK_USAGE_BREAKDOWN_MAX_NO_PAGINATION_ROWS`  | Max buckets an unpaginated (`page=-1`) breakdown may return; trend charts and exports fetch the whole series at once. A request exceeding it is rejected (HTTP 400), not silently truncated. Raise for wide dashboards, lower to cap memory.       | `50000`      | Server     |
+| `GPUSTACK_USAGE_EXPORT_MAX_ROWS` | Maximum number of rows in one sheet of a usage export. Sheets are counted separately. When a sheet exceeds it, the export is rejected, unless the request sets `split: auto`, in which case the rows are split into multiple files returned as one archive whose total can exceed this value. The database still computes each full result first, so raise this with care. | `100000` | Server |
+| `GPUSTACK_USAGE_EXPORT_SOFT_ROWS` | Rows in the largest sheet above which the UI warns that a usage export may take a while. The export still runs. | `10000` | Server |
 
 !!! note "`GPUSTACK_TIMEZONE` scope & DST"
 
@@ -231,6 +236,7 @@ These weights and windows apply to deployments that declare roles — a prefill-
 | `GPUSTACK_MODEL_INSTANCE_HEALTH_CHECK_INTERVAL`                  | Model instance health check interval in seconds.                                                                                | `3`     | Worker         |
 | `GPUSTACK_DISABLE_OS_FILELOCK`                                   | Disable OS file lock.                                                                                                           | `false` | Worker         |
 | `GPUSTACK_ENABLE_CUDA_MINOR_VERSION_COMPATIBILITY`               | Allow lower-minor CUDA devices to run higher-minor images. Set globally on the worker or per model; per-model takes precedence. | `false` | Worker & Model |
+| `GPUSTACK_HOST_IPC` | Whether inference containers join the host IPC namespace. When unset, only deployments attached to a [cache service](user-guide/cache-service-management.md) use host IPC, which its CUDA-IPC zero-copy transfer requires. Set `true` or `false` globally on the worker or per model (per-model takes precedence) to override, e.g. `false` on Kubernetes clusters whose PodSecurity policy rejects `hostIPC` pods; the cache then falls back to host copies. Under host IPC, Docker ignores `shm_size`. Also applies to cache service containers via the cache service env. | (empty) | Worker & Model |
 | `GPUSTACK_RESTART_IN_FLIGHT_LAPSE_SECONDS`                       | How long `POST /models/{id}/restart` keeps rejecting a second request with HTTP 409 while the first restart is still rebuilding — without the guard, the second teardown deletes the replacements the first one just created. The guard lapses on its own so that a deployment which never reaches `running` can still be restarted; size it to outlast a cold start that pulls an image and reads weights off disk. | `900`   | Server         |
 | `GPUSTACK_SERVE_LOG_MAX_BYTES`                                   | Byte budget for one restart of one serving log. Past it the head is kept, the tail rotates, and a marker sits between them. `0` lifts the cap. | `67108864` | Worker |
 | `GPUSTACK_SERVE_LOG_HEAD_BYTES`                                  | How much of that budget the head keeps, written once and never rewritten. Capped at half the budget; `0` keeps only the first line. | `8388608` | Worker |

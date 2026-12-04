@@ -11,7 +11,7 @@ from httpx import ASGITransport, AsyncClient
 from gpustack.api.exceptions import register_handlers
 from gpustack.routes import models
 from gpustack.schemas.inference_backend import InferenceBackend
-from gpustack.schemas.models import Model, RoleSpec, DisaggregationSpec
+from gpustack.schemas.models import BackendEnum, Model, RoleSpec, DisaggregationSpec
 from gpustack.schemas.principals import PrincipalType
 from gpustack.server.deps import get_session, get_tenant_context
 
@@ -19,8 +19,9 @@ from gpustack.server.deps import get_session, get_tenant_context
 @pytest.mark.asyncio
 @pytest.mark.parametrize('operation', ['create', 'update'])
 @pytest.mark.parametrize('valid_org_command', [True, False])
+@pytest.mark.parametrize('independent_engines', [False, True])
 async def test_pd_model_routes_validate_the_owning_org_backend(
-    monkeypatch, operation, valid_org_command
+    monkeypatch, operation, valid_org_command, independent_engines
 ):
     payload = {
         'name': 'pd',
@@ -38,6 +39,15 @@ async def test_pd_model_routes_validate_the_owning_org_backend(
         'disaggregation': {'mode': 'custom'},
         'enable_model_route': False,
     }
+    engines = {}
+    if independent_engines:
+        payload.update(
+            backend='org-prefill',
+            image_name=None,
+            run_command=None,
+        )
+        payload['roles'][1]['backend'] = 'org-decode'
+        engines = {'org-prefill': BackendEnum.VLLM, 'org-decode': BackendEnum.SGLANG}
     stored = Model(
         id=7,
         owner_principal_id=42,
@@ -63,11 +73,18 @@ async def test_pd_model_routes_validate_the_owning_org_backend(
             else 'router {{ORG_UNDECLARED}}'
         ),
     )
-    lookup = AsyncMock(
-        side_effect=lambda session, fields: (
-            owner if fields['owner_principal_id'] == 42 else platform
+
+    def lookup_definition(session, fields):
+        name, owner_id = fields['backend_name'], fields['owner_principal_id']
+        if name == 'router-custom':
+            return owner if owner_id == 42 else platform
+        return InferenceBackend(
+            backend_name=name,
+            owner_principal_id=owner_id,
+            backend_family=engines[name] if owner_id == 42 else None,
         )
-    )
+
+    lookup = AsyncMock(side_effect=lookup_definition)
     monkeypatch.setattr(InferenceBackend, 'one_by_fields', lookup)
     session = MagicMock(commit=AsyncMock(), rollback=AsyncMock())
     ctx = SimpleNamespace(
@@ -111,12 +128,14 @@ async def test_pd_model_routes_validate_the_owning_org_backend(
                 },
             )
     assert response.status_code == (200 if valid_org_command else 400), response.text
-    assert [call.args[1]['owner_principal_id'] for call in lookup.call_args_list] == [
-        None,
-        42,
+    assert [call.args[1] for call in lookup.call_args_list] == [
+        {'backend_name': backend, 'owner_principal_id': scope}
+        for backend in [*engines, 'router-custom']
+        for scope in (None, 42)
     ]
     if valid_org_command:
         assert response.json()['owner_principal_id'] == 42
+        assert response.json()['backend'] == payload['backend']
         (persist if operation == 'create' else save).assert_awaited_once()
         session.commit.assert_awaited_once()
     else:
