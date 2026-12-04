@@ -253,3 +253,20 @@ def test_v231_bundle_applies_snapshot_and_lookup_indexes(lookup_migration, monke
     migration.op.drop_column.assert_called_once_with(
         'model_instances', 'model_config_snapshot'
     )
+
+
+def test_pending_resource_settlements_are_in_current_bundle():
+    from alembic.config import Config
+    from alembic.script import ScriptDirectory
+
+    cfg = Config()
+    cfg.set_main_option(
+        "script_location",
+        str(Path(__file__).resolve().parents[2] / "gpustack/migrations"),
+    )
+    scripts = ScriptDirectory.from_config(cfg)
+    assert scripts.get_heads() == ["b6e37a509d24"]
+    assert (
+        scripts.get_revision("b6e37a509d24").module.TABLE
+        == "pending_resource_settlements"
+    )

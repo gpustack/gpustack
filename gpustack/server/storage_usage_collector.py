@@ -12,11 +12,14 @@ double-counts.
 """
 
 import asyncio
+from collections import Counter
 import logging
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from decimal import Decimal
 from typing import Dict, Optional
 
+from pydantic import TypeAdapter
 from sqlalchemy import func
 from sqlmodel import select
 
@@ -26,18 +29,24 @@ from gpustack.schemas.metered_usage import (
     RESOURCE_TYPE_PERSISTENT_VOLUME,
     UNIT_MIB_SECONDS,
     MeteredUsage,
+    MeteredUsageArchive,
 )
 from gpustack.schemas.resource_events import (
     EVENT_TYPE_CREATED,
     EVENT_TYPE_DELETED,
     RESOURCE_TYPE_PERSISTENT_VOLUME as EVENT_RESOURCE_TYPE_PV,
+    PendingResourceSettlement,
     ResourceEvent,
 )
-from gpustack.server.bus import EventType
+from gpustack.server.bus import EventType, Subscriber, event_bus
 from gpustack.server.db import async_session
 from gpustack.server.resource_usage_collector import (
+    _apply_opening,
     _clamped_seconds,
+    _is_current_opening,
     _naive_utc,
+    _precedes_close,
+    _retry_openings,
     _snapshot_dict,
 )
 from gpustack.schemas.gpu_instance_persistent_volume_types import (
@@ -78,6 +87,7 @@ class _OpenVolume:
     volume_type_id: Optional[int] = None
     storage_category: Optional[str] = None
     category_resolved: bool = False
+    open_event_id: Optional[int] = None
 
 
 def _open_volume_from_event(evt: ResourceEvent) -> Optional[_OpenVolume]:
@@ -99,6 +109,7 @@ def _open_volume_from_event(evt: ResourceEvent) -> Optional[_OpenVolume]:
         creator_id=evt.creator_id,
         creator_name=evt.creator_name,
         window_start=_naive_utc(evt.occurred_at),
+        open_event_id=evt.id,
         capacity_mib=parse_quantity_to_mib(spec.get("capacity")),
     )
 
@@ -149,15 +160,45 @@ class StorageUsageCollector:
 
     SOURCE = "storage_usage_collector"
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        lock: Optional[asyncio.Lock] = None,
+        *,
+        inflight: Optional[Counter[int]] = None,
+    ) -> None:
+        self._inflight = inflight if inflight is not None else Counter()
         self._open: Dict[int, _OpenVolume] = {}
-        self._lock = asyncio.Lock()
+        self._open_retries: Dict[int, ResourceEvent] = {}
+        self._closing: Dict[tuple[int, datetime], _OpenVolume] = {}
+        self._lock = lock if lock is not None else asyncio.Lock()
 
     async def start(self) -> None:
-        await self._reconcile_open_volumes()
-        await asyncio.gather(self._run_events(), self._run_tick())
+        topic = ResourceEvent.__name__.lower()
+        subscriber = event_bus.subscribe(
+            topic, source=self.SOURCE, event_types=(EventType.CREATED,)
+        )
+        try:
+            delay = 1
+            while True:
+                try:
+                    async with self._lock:
+                        async with async_session() as session:
+                            watermark = (
+                                await session.exec(select(func.max(ResourceEvent.id)))
+                            ).one() or 0
+                        await self._reconcile_open_volumes(raise_on_error=True)
+                    break
+                except Exception:
+                    logger.exception("storage_usage_collector: startup retry")
+                    await asyncio.sleep(delay)
+                    delay = min(delay * 2, 30)
+            await asyncio.gather(
+                self._run_events(subscriber, watermark), self._run_tick()
+            )
+        finally:
+            event_bus.unsubscribe(topic, subscriber)
 
-    async def _reconcile_open_volumes(self) -> None:
+    async def _reconcile_open_volumes(self, *, raise_on_error: bool = False) -> None:
         """Rebuild open PV windows from ``resource_events`` on startup — a volume
         whose latest lifecycle event is ``created`` (no later ``deleted``) is
         still metering. Per-row ``settled_until`` keeps re-settle idempotent."""
@@ -202,6 +243,8 @@ class StorageUsageCollector:
                     )
         except Exception:
             logger.exception("storage_usage_collector: startup reconcile failed")
+            if raise_on_error:
+                raise
 
     async def _seed_settled_through(self, session) -> None:
         """Seed each rebuilt volume's ``settled_through`` from its row's persisted
@@ -227,13 +270,14 @@ class StorageUsageCollector:
             if vol is not None and hwm is not None:
                 vol.settled_through = _naive_utc(hwm)
 
-    async def _run_events(self) -> None:
-        async for event in ResourceEvent.subscribe(source=self.SOURCE):
-            if event.type == EventType.HEARTBEAT:
+    async def _run_events(self, subscriber: Subscriber, watermark: int) -> None:
+        while True:
+            event = await subscriber.receive()
+            resource_event = event.data
+            if not isinstance(resource_event, ResourceEvent):
                 continue
-            if event.data is None:
+            if resource_event.id is None or resource_event.id <= watermark:
                 continue
-            resource_event: ResourceEvent = event.data
             if resource_event.resource_type != EVENT_RESOURCE_TYPE_PV:
                 continue
             try:
@@ -249,17 +293,121 @@ class StorageUsageCollector:
     async def _handle_event(self, evt: ResourceEvent) -> None:
         async with self._lock:
             if evt.event_type == EVENT_TYPE_CREATED:
-                vol = _open_volume_from_event(evt)
-                if vol is not None and vol.capacity_mib > 0:
-                    self._open[vol.volume_id] = vol
+                if evt.id is None:
+                    await self._install_opening(evt)
+                else:
+                    await _apply_opening(self._open_retries, evt, self._install_opening)
                 return
             if evt.event_type == EVENT_TYPE_DELETED:
                 if evt.resource_id is None:
                     return
-                vol = self._open.pop(evt.resource_id, None)
-                if vol is not None:
-                    await self._settle_locked(vol, _naive_utc(evt.occurred_at))
+                if evt.id is not None:
+                    active = self._open.get(evt.resource_id)
+                    if active is not None and _precedes_close(
+                        active, evt.id, _naive_utc(evt.occurred_at)
+                    ):
+                        del self._open[evt.resource_id]
+                    await self._drain_pending_locked(resource_id=evt.resource_id)
+                    return
+                end_ts = _naive_utc(evt.occurred_at)
+                key = (evt.resource_id, end_ts)
+                if key not in self._closing:
+                    vol = self._open.get(evt.resource_id)
+                    if vol is None or vol.window_start > end_ts:
+                        return
+                    self._closing[key] = self._open.pop(evt.resource_id)
+                for pending in list(self._closing):
+                    if pending[0] == evt.resource_id:
+                        await self._finish_close_locked(pending)
+                        if pending == key:
+                            break
             # UPDATED / attached / detached — audit-only, no rollup effect.
+
+    async def _install_opening(self, evt: ResourceEvent) -> None:
+        vol = _open_volume_from_event(evt)
+        if vol is None or vol.capacity_mib <= 0:
+            return
+        if evt.id is not None:
+            async with async_session() as session:
+                if not await _is_current_opening(
+                    session,
+                    evt,
+                    (EVENT_RESOURCE_TYPE_PV,),
+                    (EVENT_TYPE_CREATED, EVENT_TYPE_DELETED),
+                ):
+                    return
+        self._open[vol.volume_id] = vol
+
+    async def snapshot_for_close(
+        self, session, opening: ResourceEvent
+    ) -> Optional[dict]:
+        vol = self._open.get(opening.resource_id)
+        if vol is None or vol.open_event_id != opening.id:
+            vol = _open_volume_from_event(opening)
+        if vol is None:
+            return None
+        if not vol.storage_category:
+            vol.storage_category = await _resolve_storage_category(session, vol)
+            vol.category_resolved = vol.storage_category is not None
+        return TypeAdapter(_OpenVolume).dump_python(vol, mode="json")
+
+    async def _drain_pending_locked(
+        self, *, resource_id: Optional[int] = None
+    ) -> set[int]:
+        statement = select(
+            PendingResourceSettlement.close_event_id,
+            PendingResourceSettlement.resource_id,
+        ).where(PendingResourceSettlement.meter_key == METER_STORAGE_CAPACITY)
+        if resource_id is not None:
+            statement = statement.where(
+                PendingResourceSettlement.resource_id == resource_id
+            )
+        async with async_session() as session:
+            pending_ids = (
+                await session.exec(
+                    statement.order_by(PendingResourceSettlement.close_event_id)
+                )
+            ).all()
+        blocked: set[int] = set()
+        for close_id, resource_id in pending_ids:
+            if resource_id in blocked:
+                continue
+            try:
+                async with async_session() as session:
+                    pending = await session.get(PendingResourceSettlement, close_id)
+                    if pending is None:
+                        continue
+                    end = _naive_utc(pending.ended_at)
+                    active = self._open.get(resource_id)
+                    if active is not None and _precedes_close(active, close_id, end):
+                        del self._open[resource_id]
+                    if pending.window_snapshot is not None:
+                        vol = TypeAdapter(_OpenVolume).validate_python(
+                            pending.window_snapshot
+                        )
+                    else:
+                        vol = _open_volume_from_event(
+                            ResourceEvent.model_validate(pending.open_event_snapshot)
+                        )
+                        if vol is None:
+                            raise ValueError("Missing resource window snapshot")
+                    if not await self._settle_locked(
+                        vol, end, session=session, include_archive=True
+                    ):
+                        blocked.add(resource_id)
+                        continue
+                    await session.delete(pending)
+                    await session.commit()
+            except Exception:
+                blocked.add(resource_id)
+                logger.exception(
+                    "storage_usage_collector: pending settlement failed id=%s", close_id
+                )
+        return blocked
+
+    async def _finish_close_locked(self, key: tuple[int, datetime]) -> None:
+        await self._settle_locked(self._closing[key], key[1])
+        del self._closing[key]
 
     async def _run_tick(self) -> None:
         interval = max(60, envs.STORAGE_USAGE_TICK_SECONDS)
@@ -273,7 +421,26 @@ class StorageUsageCollector:
     async def _tick_once(self) -> None:
         async with self._lock:
             now = _utc_now()
+            blocked_ids = await self._drain_pending_locked()
+            await _retry_openings(self._open_retries, self._install_opening)
+            for key in list(self._closing):
+                if key[0] in blocked_ids:
+                    continue
+                try:
+                    await self._finish_close_locked(key)
+                except Exception:
+                    blocked_ids.add(key[0])
+                    logger.exception(
+                        "storage_usage_collector: close retry failed id=%s",
+                        key[0],
+                    )
             for volume_id, vol in list(self._open.items()):
+                if (
+                    volume_id in blocked_ids
+                    or volume_id in self._inflight
+                    or volume_id in self._open_retries
+                ):
+                    continue
                 try:
                     await self._settle_locked(vol, now)
                 except Exception:
@@ -281,8 +448,8 @@ class StorageUsageCollector:
                         "storage_usage_collector: tick settle failed volume_id=%s",
                         volume_id,
                     )
-        # Seal fully-elapsed buckets after settling (see MeteredUsage.seal_due).
-        await self._seal_due(now)
+            # Seal fully-elapsed buckets after settling (see MeteredUsage.seal_due).
+            await self._seal_due(now)
 
     async def _seal_due(self, now: datetime) -> None:
         try:
@@ -292,11 +459,22 @@ class StorageUsageCollector:
                     METER_STORAGE_CAPACITY,
                     now,
                     envs.METERED_USAGE_SEAL_GRACE_SECONDS,
+                    exclude_resource_ids={key[0] for key in self._closing}
+                    | self._inflight.keys()
+                    | self._open_retries.keys(),
+                    protect_pending=True,
                 )
         except Exception:
             logger.exception("storage_usage_collector: seal failed")
 
-    async def _settle_locked(self, vol: _OpenVolume, end_ts: datetime) -> None:
+    async def _settle_locked(
+        self,
+        vol: _OpenVolume,
+        end_ts: datetime,
+        *,
+        session=None,
+        include_archive: bool = False,
+    ) -> bool:
         # All hour-segments of one settle share a single session/transaction;
         # the per-row settled_until clamp keeps it idempotent on retry.
         start = vol.window_start
@@ -304,33 +482,69 @@ class StorageUsageCollector:
             start = vol.settled_through
         segments = iter_utc_hour_segments(start, end_ts)
         if segments:
-            async with async_session() as session:
-                # Resolve the provisioner category once per window (cached on the
-                # vol); it's static for a volume type, so later settles reuse it.
-                if not vol.category_resolved:
-                    vol.storage_category = await _resolve_storage_category(session, vol)
-                    vol.category_resolved = True
-                # A live volume always has a type (``spec.type_`` is required)
-                # whose provisioner resolves — the type can't be deleted while in
-                # use (FK RESTRICT) and a valid type always has nfs/s3. A missing
-                # value means a malformed snapshot: skip the rollup with a warning
-                # rather than record an unattributable sku.
-                if vol.storage_type and vol.storage_category:
-                    for bucket_start, seg_start, seg_end in segments:
-                        await self._upsert_bucket(
-                            session, vol, bucket_start, seg_start, seg_end
+            if session is None:
+                async with async_session() as owned:
+                    watermark = vol.settled_through
+                    try:
+                        settled = await self._settle_locked(
+                            vol, end_ts, session=owned, include_archive=include_archive
                         )
-                    await session.commit()
-                else:
-                    logger.warning(
-                        "storage_usage_collector: missing storage type/category "
-                        "for volume_id=%s (type=%r category=%r); skipping rollup",
-                        vol.volume_id,
-                        vol.storage_type,
-                        vol.storage_category,
+                        if settled:
+                            await owned.commit()
+                        return settled
+                    except BaseException:
+                        vol.settled_through = watermark
+                        raise
+            # Resolve the provisioner category once per window (cached on the
+            # vol); it's static for a volume type, so later settles reuse it.
+            if not vol.category_resolved or (
+                include_archive and not vol.storage_category
+            ):
+                vol.storage_category = await _resolve_storage_category(session, vol)
+                vol.category_resolved = vol.storage_category is not None
+            # A live volume always has a type (``spec.type_`` is required)
+            # whose provisioner resolves — the type can't be deleted while in
+            # use (FK RESTRICT) and a valid type always has nfs/s3. A missing
+            # value means a malformed snapshot: skip the rollup with a warning
+            # rather than record an unattributable sku.
+            if vol.storage_type and vol.storage_category:
+                archived = set()
+                if include_archive:
+                    archived = {
+                        _naive_utc(bucket)
+                        for bucket in await MeteredUsageArchive.sealed_bucket_starts(
+                            session,
+                            meter_key=METER_STORAGE_CAPACITY,
+                            resource_id=vol.volume_id,
+                            sku=volume_sku(vol.storage_category, vol.storage_type),
+                            sku_count=Decimal(1),
+                            first=segments[0][0],
+                            last=segments[-1][0],
+                        )
+                    }
+                for bucket_start, seg_start, seg_end in segments:
+                    if bucket_start in archived:
+                        continue
+                    await self._upsert_bucket(
+                        session,
+                        vol,
+                        bucket_start,
+                        seg_start,
+                        seg_end,
+                        include_archive=include_archive,
                     )
+            else:
+                logger.warning(
+                    "storage_usage_collector: missing storage type/category "
+                    "for volume_id=%s (type=%r category=%r); skipping rollup",
+                    vol.volume_id,
+                    vol.storage_type,
+                    vol.storage_category,
+                )
+                return False
         if vol.settled_through is None or end_ts > vol.settled_through:
             vol.settled_through = end_ts
+        return True
 
     async def _upsert_bucket(  # noqa: C901
         self,
@@ -339,6 +553,8 @@ class StorageUsageCollector:
         bucket_start: datetime,
         seg_start: datetime,
         seg_end: datetime,
+        *,
+        include_archive: bool = False,
     ) -> None:
         if vol.capacity_mib <= 0:
             return
@@ -357,9 +573,32 @@ class StorageUsageCollector:
                     MeteredUsage.resource_id == vol.volume_id,
                     MeteredUsage.bucket_start == bucket_start,
                     MeteredUsage.sku == sku,
+                    MeteredUsage.sku_count == 1,
                 )
             )
         ).first()
+
+        # Archival may commit between the initial cold lookup and the hot lookup.
+        if row is None and include_archive:
+            row = await MeteredUsageArchive.find_bucket(
+                session,
+                meter_key=METER_STORAGE_CAPACITY,
+                resource_id=vol.volume_id,
+                sku=sku,
+                sku_count=Decimal(1),
+                bucket_start=bucket_start,
+            )
+            # Older archivers also moved unsealed buckets. Complete only their
+            # missing tail in place so the billing key stays in a single table.
+            if row is not None and row.sealed_at is None:
+                end = _naive_utc(row.settled_until) if row.settled_until else None
+                if end is None and row.quantity:
+                    raise ValueError("Archived usage has no settlement cursor")
+                seconds = _clamped_seconds(seg_start, seg_end, end)
+                if seconds > 0:
+                    row.quantity += seconds * vol.capacity_mib
+                    row.settled_until = seg_end
+                return
 
         prior = _naive_utc(row.settled_until) if row is not None else None
         add_seconds = _clamped_seconds(seg_start, seg_end, prior)

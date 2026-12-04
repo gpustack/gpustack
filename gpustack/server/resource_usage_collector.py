@@ -43,13 +43,15 @@ only in memory.
 """
 
 import asyncio
+from collections import Counter
 import json
 import logging
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from decimal import Decimal
 from typing import Any, Dict, Optional
-from sqlalchemy import func
+from pydantic import TypeAdapter
+from sqlalchemy import func, union_all
 from sqlmodel import select
 
 from gpustack import envs
@@ -61,6 +63,7 @@ from gpustack.schemas.metered_usage import (
     METER_INSTANCE_UPTIME,
     UNIT_SECONDS,
     MeteredUsage,
+    MeteredUsageArchive,
 )
 from gpustack.schemas.resource_events import (
     EVENT_TYPE_DELETED,
@@ -68,9 +71,11 @@ from gpustack.schemas.resource_events import (
     EVENT_TYPE_PHASE_TO_METERED,
     RESOURCE_TYPE_CPU_INSTANCE,
     RESOURCE_TYPE_GPU_INSTANCE,
+    PendingResourceSettlement,
     ResourceEvent,
+    ResourceEventArchive,
 )
-from gpustack.server.bus import EventType
+from gpustack.server.bus import EventType, Subscriber, event_bus
 from gpustack.server.db import async_session
 from gpustack.utils.resource_usage import (
     SLICE_MODE_PROFILE,
@@ -92,6 +97,56 @@ from gpustack.utils.resource_usage import (
 logger = logging.getLogger(__name__)
 
 _INSTANCE_RESOURCE_TYPES = (RESOURCE_TYPE_GPU_INSTANCE, RESOURCE_TYPE_CPU_INSTANCE)
+_INSTANCE_LIFECYCLE_EVENTS = (
+    EVENT_TYPE_PHASE_TO_METERED,
+    EVENT_TYPE_PHASE_LEFT_METERED,
+    EVENT_TYPE_DELETED,
+)
+
+
+async def _is_current_opening(session, event, resource_types, lifecycle_types) -> bool:
+    # The notification may arrive after a subsequent close or reopen committed.
+    # Read both tables in one statement so archiving cannot hide an event.
+    candidates = union_all(
+        *(
+            select(table.id.label("event_id")).where(
+                table.resource_id == event.resource_id,
+                table.resource_type.in_(resource_types),
+                table.event_type.in_(lifecycle_types),
+                table.id >= event.id,
+            )
+            for table in (ResourceEvent, ResourceEventArchive)
+        )
+    ).subquery()
+    latest_id = (await session.exec(select(func.max(candidates.c.event_id)))).one()
+    return latest_id == event.id
+
+
+def _precedes_close(window, close_id: int, ended_at: datetime) -> bool:
+    if window.open_event_id is not None:
+        return window.open_event_id < close_id
+    return window.window_start <= ended_at
+
+
+async def _apply_opening(pending, event, install) -> None:
+    resource_id = event.resource_id
+    if resource_id is None:
+        return
+    previous = pending.get(resource_id)
+    if previous is not None and previous.id > event.id:
+        return
+    pending[resource_id] = event
+    await install(event)
+    del pending[resource_id]
+
+
+async def _retry_openings(pending, install) -> None:
+    for event in list(pending.values()):
+        try:
+            await _apply_opening(pending, event, install)
+        except Exception:
+            logger.exception("Failed to activate resource event id=%s", event.id)
+
 
 # ``dimensions.sku_source`` — which source produced ``sku`` / the hardware
 # facets. Anything other than ``type_snapshot`` means the authoritative catalog
@@ -209,6 +264,7 @@ class _OpenWindow:
     deferral_logged: bool = field(default=False)
 
     settled_through: Optional[datetime] = field(default=None)
+    open_event_id: Optional[int] = field(default=None)
 
 
 def _clamped_seconds(
@@ -427,6 +483,7 @@ def _open_window_from_event(  # noqa: C901
         cluster_id=evt.cluster_id,
         cluster_name=evt.cluster_name,
         window_start=_naive_utc(evt.occurred_at),
+        open_event_id=evt.id,
         sku=sku,
         gpu_count=gpu_count,
         sku_count=sku_count,
@@ -755,17 +812,49 @@ class ResourceUsageCollector:
 
     SOURCE = "resource_usage_collector"
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        lock: Optional[asyncio.Lock] = None,
+        *,
+        inflight: Optional[Counter[int]] = None,
+    ) -> None:
+        self._inflight = inflight if inflight is not None else Counter()
         self._open: Dict[int, _OpenWindow] = {}
+        self._open_retries: Dict[int, ResourceEvent] = {}
+        self._closing: Dict[tuple[int, datetime], _OpenWindow] = {}
         # One mutex guards ``_open`` + rollup writes; tick and event paths can
         # both touch the same instance. Contention is low.
-        self._lock = asyncio.Lock()
+        self._lock = lock if lock is not None else asyncio.Lock()
 
     async def start(self) -> None:
-        await self._reconcile_open_windows()
-        await asyncio.gather(self._run_events(), self._run_tick())
+        topic = ResourceEvent.__name__.lower()
+        subscriber = event_bus.subscribe(
+            topic, source=self.SOURCE, event_types=(EventType.CREATED,)
+        )
+        try:
+            delay = 1
+            while True:
+                try:
+                    # Do not hold the shared lock while backing off: lifecycle
+                    # events must still be able to register their boundaries.
+                    async with self._lock:
+                        async with async_session() as session:
+                            watermark = (
+                                await session.exec(select(func.max(ResourceEvent.id)))
+                            ).one() or 0
+                        await self._reconcile_open_windows(raise_on_error=True)
+                    break
+                except Exception:
+                    logger.exception("resource_usage_collector: startup retry")
+                    await asyncio.sleep(delay)
+                    delay = min(delay * 2, 30)
+            await asyncio.gather(
+                self._run_events(subscriber, watermark), self._run_tick()
+            )
+        finally:
+            event_bus.unsubscribe(topic, subscriber)
 
-    async def _reconcile_open_windows(self) -> None:
+    async def _reconcile_open_windows(self, *, raise_on_error: bool = False) -> None:
         """Rebuild in-memory open windows from ``resource_events`` on startup.
 
         An instance that was already metered before this process started won't
@@ -823,6 +912,8 @@ class ResourceUsageCollector:
                     )
         except Exception:
             logger.exception("resource_usage_collector: startup reconcile failed")
+            if raise_on_error:
+                raise
 
     async def _seed_settled_through(self, session) -> None:
         """Seed each rebuilt window's ``settled_through`` from its row's persisted
@@ -857,13 +948,14 @@ class ResourceUsageCollector:
     # Event-driven path
     # ------------------------------------------------------------------
 
-    async def _run_events(self) -> None:
-        async for event in ResourceEvent.subscribe(source=self.SOURCE):
-            if event.type == EventType.HEARTBEAT:
+    async def _run_events(self, subscriber: Subscriber, watermark: int) -> None:
+        while True:
+            event = await subscriber.receive()
+            resource_event = event.data
+            if not isinstance(resource_event, ResourceEvent):
                 continue
-            if event.data is None:
+            if resource_event.id is None or resource_event.id <= watermark:
                 continue
-            resource_event: ResourceEvent = event.data
             if resource_event.resource_type not in _INSTANCE_RESOURCE_TYPES:
                 continue
             try:
@@ -879,33 +971,129 @@ class ResourceUsageCollector:
     async def _handle_event(self, evt: ResourceEvent) -> None:
         async with self._lock:
             if evt.event_type == EVENT_TYPE_PHASE_TO_METERED:
-                window = _open_window_from_event(evt)
-                if window is not None:
-                    # Resolve the instance type (sku facets + the billed share)
-                    # and snapshot the persistent-volume size while the PV still
-                    # exists — one session for both.
-                    if window.needs_type_lookup or window.dimensions.get(
-                        "persistent_name"
-                    ):
-                        async with async_session() as session:
-                            await _resolve_instance_type(session, window)
-                            await _resolve_persistent_mib(session, window)
-                    # Replace any stale window (missed close during a crash);
-                    # the per-row settled_until absorbs the older time safely.
-                    self._open[window.resource_id] = window
+                if evt.id is None:
+                    await self._install_opening(evt)
+                else:
+                    await _apply_opening(self._open_retries, evt, self._install_opening)
                 return
 
             if evt.event_type in (EVENT_TYPE_PHASE_LEFT_METERED, EVENT_TYPE_DELETED):
                 if evt.resource_id is None:
                     return
-                window = self._open.pop(evt.resource_id, None)
-                if window is None:
+                if evt.id is not None:
+                    active = self._open.get(evt.resource_id)
+                    if active is not None and _precedes_close(
+                        active, evt.id, _naive_utc(evt.occurred_at)
+                    ):
+                        del self._open[evt.resource_id]
+                    await self._drain_pending_locked(resource_id=evt.resource_id)
                     return
-                await self._settle_locked(window, _naive_utc(evt.occurred_at))
+                end_ts = _naive_utc(evt.occurred_at)
+                key = (evt.resource_id, end_ts)
+                if key not in self._closing:
+                    window = self._open.get(evt.resource_id)
+                    if window is None or window.window_start > end_ts:
+                        return
+                    self._closing[key] = self._open.pop(evt.resource_id)
+                for pending in list(self._closing):
+                    if pending[0] == evt.resource_id:
+                        await self._finish_close_locked(pending)
+                        if pending == key:
+                            break
 
-    # ------------------------------------------------------------------
-    # Periodic tick
-    # ------------------------------------------------------------------
+    async def _install_opening(self, evt: ResourceEvent) -> None:
+        window = _open_window_from_event(evt)
+        if window is None:
+            return
+        needs_lookup = window.needs_type_lookup or window.dimensions.get(
+            "persistent_name"
+        )
+        if evt.id is not None or needs_lookup:
+            async with async_session() as session:
+                if evt.id is not None and not await _is_current_opening(
+                    session, evt, _INSTANCE_RESOURCE_TYPES, _INSTANCE_LIFECYCLE_EVENTS
+                ):
+                    return
+                if needs_lookup:
+                    await _resolve_instance_type(session, window)
+                    await _resolve_persistent_mib(session, window)
+        self._open[window.resource_id] = window
+
+    async def snapshot_for_close(
+        self, session, opening: ResourceEvent
+    ) -> Optional[dict]:
+        window = self._open.get(opening.resource_id)
+        if window is not None and window.open_event_id == opening.id:
+            return TypeAdapter(_OpenWindow).dump_python(window, mode="json")
+        window = _open_window_from_event(opening)
+        if window is None:
+            return None
+        await _resolve_instance_type(session, window)
+        await _resolve_persistent_mib(session, window)
+        return TypeAdapter(_OpenWindow).dump_python(window, mode="json")
+
+    async def _drain_pending_locked(
+        self, *, resource_id: Optional[int] = None
+    ) -> set[int]:
+        statement = select(
+            PendingResourceSettlement.close_event_id,
+            PendingResourceSettlement.resource_id,
+        ).where(PendingResourceSettlement.meter_key == METER_INSTANCE_UPTIME)
+        if resource_id is not None:
+            statement = statement.where(
+                PendingResourceSettlement.resource_id == resource_id
+            )
+        async with async_session() as session:
+            pending_ids = (
+                await session.exec(
+                    statement.order_by(PendingResourceSettlement.close_event_id)
+                )
+            ).all()
+        blocked: set[int] = set()
+        for close_id, resource_id in pending_ids:
+            if resource_id in blocked:
+                continue
+            try:
+                async with async_session() as session:
+                    pending = await session.get(PendingResourceSettlement, close_id)
+                    if pending is None:
+                        continue
+                    end = _naive_utc(pending.ended_at)
+                    active = self._open.get(resource_id)
+                    if active is not None and _precedes_close(active, close_id, end):
+                        del self._open[resource_id]
+                    if pending.window_snapshot is not None:
+                        window = TypeAdapter(_OpenWindow).validate_python(
+                            pending.window_snapshot
+                        )
+                    else:
+                        window = _open_window_from_event(
+                            ResourceEvent.model_validate(pending.open_event_snapshot)
+                        )
+                        if window is None:
+                            raise ValueError("Missing resource window snapshot")
+                        await _resolve_instance_type(session, window)
+                        await _resolve_persistent_mib(session, window)
+                    if window.sku_count is None and pending.window_snapshot is not None:
+                        await _resolve_instance_type(session, window)
+                    if not await self._settle_locked(
+                        window, end, session=session, include_archive=True
+                    ):
+                        blocked.add(resource_id)
+                        continue
+                    await session.delete(pending)
+                    await session.commit()
+            except Exception:
+                blocked.add(resource_id)
+                logger.exception(
+                    "resource_usage_collector: pending settlement failed id=%s",
+                    close_id,
+                )
+        return blocked
+
+    async def _finish_close_locked(self, key: tuple[int, datetime]) -> None:
+        await self._settle_locked(self._closing[key], key[1])
+        del self._closing[key]
 
     async def _run_tick(self) -> None:
         interval = max(60, envs.RESOURCE_USAGE_TICK_SECONDS)
@@ -919,8 +1107,27 @@ class ResourceUsageCollector:
     async def _tick_once(self) -> None:
         async with self._lock:
             now = _utc_now()
+            blocked_ids = await self._drain_pending_locked()
+            await _retry_openings(self._open_retries, self._install_opening)
+            for key in list(self._closing):
+                if key[0] in blocked_ids:
+                    continue
+                try:
+                    await self._finish_close_locked(key)
+                except Exception:
+                    blocked_ids.add(key[0])
+                    logger.exception(
+                        "resource_usage_collector: close retry failed id=%s",
+                        key[0],
+                    )
             await self._retry_type_lookups()
             for resource_id, window in list(self._open.items()):
+                if (
+                    resource_id in blocked_ids
+                    or resource_id in self._inflight
+                    or resource_id in self._open_retries
+                ):
+                    continue
                 try:
                     await self._settle_locked(window, now)
                 except Exception:
@@ -928,9 +1135,9 @@ class ResourceUsageCollector:
                         "resource_usage_collector: tick settle failed id=%s",
                         resource_id,
                     )
-        # Seal fully-elapsed buckets *after* settling, so a still-running
-        # instance's current hour is written before it becomes eligible.
-        await self._seal_due(now)
+            # Seal fully-elapsed buckets *after* settling, so a still-running
+            # instance's current hour is written before it becomes eligible.
+            await self._seal_due(now)
 
     async def _retry_type_lookups(self) -> None:
         """Re-resolve windows whose instance type was not fully readable yet.
@@ -966,6 +1173,10 @@ class ResourceUsageCollector:
                     METER_INSTANCE_UPTIME,
                     now,
                     envs.METERED_USAGE_SEAL_GRACE_SECONDS,
+                    exclude_resource_ids={key[0] for key in self._closing}
+                    | self._inflight.keys()
+                    | self._open_retries.keys(),
+                    protect_pending=True,
                 )
         except Exception:
             logger.exception("resource_usage_collector: seal failed")
@@ -974,7 +1185,14 @@ class ResourceUsageCollector:
     # Settlement core
     # ------------------------------------------------------------------
 
-    async def _settle_locked(self, window: _OpenWindow, end_ts: datetime) -> None:
+    async def _settle_locked(
+        self,
+        window: _OpenWindow,
+        end_ts: datetime,
+        *,
+        session=None,
+        include_archive: bool = False,
+    ) -> bool:
         """Settle ``[window_start, end_ts]`` into per-hour rollup rows, clamping
         each hour-segment against the row's persisted ``settled_until``.
 
@@ -1013,7 +1231,7 @@ class ResourceUsageCollector:
                     window.slice_mode,
                     window.partitioned_profile,
                 )
-            return
+            return False
         if window.deferral_logged:
             window.deferral_logged = False
             logger.info(
@@ -1027,17 +1245,53 @@ class ResourceUsageCollector:
             start = window.settled_through
         segments = iter_utc_hour_segments(start, end_ts)
         if segments:
-            async with async_session() as session:
-                for bucket_start, seg_start, seg_end in segments:
-                    await self._upsert_bucket(
-                        session, window, bucket_start, seg_start, seg_end
+            if session is None:
+                async with async_session() as owned:
+                    watermark = window.settled_through
+                    try:
+                        settled = await self._settle_locked(
+                            window,
+                            end_ts,
+                            session=owned,
+                            include_archive=include_archive,
+                        )
+                        if settled:
+                            await owned.commit()
+                        return settled
+                    except BaseException:
+                        window.settled_through = watermark
+                        raise
+            archived = set()
+            if include_archive:
+                archived = {
+                    _naive_utc(bucket)
+                    for bucket in await MeteredUsageArchive.sealed_bucket_starts(
+                        session,
+                        meter_key=METER_INSTANCE_UPTIME,
+                        resource_id=window.resource_id,
+                        sku=window.sku,
+                        sku_count=window.sku_count,
+                        first=segments[0][0],
+                        last=segments[-1][0],
                     )
-                await session.commit()
+                }
+            for bucket_start, seg_start, seg_end in segments:
+                if bucket_start in archived:
+                    continue
+                await self._upsert_bucket(
+                    session,
+                    window,
+                    bucket_start,
+                    seg_start,
+                    seg_end,
+                    include_archive=include_archive,
+                )
         if (
             end_ts > (window.settled_through or end_ts)
             or window.settled_through is None
         ):
             window.settled_through = end_ts
+        return True
 
     async def _upsert_bucket(  # noqa: C901
         self,
@@ -1046,6 +1300,8 @@ class ResourceUsageCollector:
         bucket_start: datetime,
         seg_start: datetime,
         seg_end: datetime,
+        *,
+        include_archive: bool = False,
     ) -> None:
         # Match the full natural key, INCLUDING the billed shape: a mid-hour
         # reconfiguration (4 cards -> 1, 25% -> 50%, or a switch to another
@@ -1069,6 +1325,28 @@ class ResourceUsageCollector:
         # idempotent. Two shapes in one hour never overlap in time (a
         # reconfiguration goes through a non-metered Stopped phase), so clamping
         # them independently stays correct.
+        # Archival may commit between the initial cold lookup and the hot lookup.
+        if row is None and include_archive:
+            row = await MeteredUsageArchive.find_bucket(
+                session,
+                meter_key=METER_INSTANCE_UPTIME,
+                resource_id=window.resource_id,
+                sku=window.sku,
+                sku_count=window.sku_count,
+                bucket_start=bucket_start,
+            )
+            # Older archivers also moved unsealed buckets. Complete only their
+            # missing tail in place so the billing key stays in a single table.
+            if row is not None and row.sealed_at is None:
+                end = _naive_utc(row.settled_until) if row.settled_until else None
+                if end is None and row.quantity:
+                    raise ValueError("Archived usage has no settlement cursor")
+                seconds = _clamped_seconds(seg_start, seg_end, end)
+                if seconds > 0:
+                    row.quantity += seconds
+                    row.settled_until = seg_end
+                return
+
         prior = _naive_utc(row.settled_until) if row is not None else None
         add_seconds = _clamped_seconds(seg_start, seg_end, prior)
 

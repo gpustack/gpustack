@@ -1,4 +1,5 @@
 import asyncio
+from collections import Counter
 from multiprocessing import Process
 import os
 import re
@@ -643,9 +644,26 @@ class Server:
         surface that and skip just the archiver, keeping the logger + collectors
         (and the rest of the leader tasks) running.
         """
-        self._create_async_task(ResourceEventLogger().start())
-        self._create_async_task(ResourceUsageCollector().start())
-        self._create_async_task(StorageUsageCollector().start())
+        instance_lock = asyncio.Lock()
+        volume_lock = asyncio.Lock()
+        instance_inflight = Counter()
+        volume_inflight = Counter()
+        instance_collector = ResourceUsageCollector(
+            instance_lock, inflight=instance_inflight
+        )
+        volume_collector = StorageUsageCollector(volume_lock, inflight=volume_inflight)
+        self._create_async_task(
+            ResourceEventLogger(
+                instance_lock,
+                volume_lock,
+                instance_inflight=instance_inflight,
+                volume_inflight=volume_inflight,
+                snapshot_instance=instance_collector.snapshot_for_close,
+                snapshot_volume=volume_collector.snapshot_for_close,
+            ).start()
+        )
+        self._create_async_task(instance_collector.start())
+        self._create_async_task(volume_collector.start())
 
         # Hot/cold archivers for metered_usage + resource_events. Construction can
         # fail on schema drift / bad cron; surface that and skip just the failed
