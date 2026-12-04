@@ -11,7 +11,11 @@ from sqlmodel import SQLModel
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from gpustack.schemas.catalog_source import CatalogSource, normalize_catalog_yaml
-from gpustack.schemas.inference_backend_source import InferenceBackendSource
+from gpustack.schemas.custom_recipes import CustomRecipe
+from gpustack.schemas.inference_backend_source import (
+    InferenceBackendSource,
+    normalize_backend_yaml,
+)
 from gpustack.schemas.runner_source import InferenceRunnerSource
 from gpustack.server.sources import probe
 from gpustack.server.sources import routes as sources_routes
@@ -231,6 +235,7 @@ async def session():
             SQLModel.metadata.create_all,
             tables=[
                 CatalogSource.__table__,
+                CustomRecipe.__table__,
                 InferenceBackendSource.__table__,
                 InferenceRunnerSource.__table__,
             ],
@@ -483,11 +488,13 @@ async def test_a_source_refreshes_only_once_its_cadence_is_due(
 
 
 @pytest.mark.asyncio
-async def test_a_masked_official_is_not_fetched_and_a_user_url_refreshes(
+async def test_a_masked_official_catalog_keeps_refreshing_and_a_user_url_refreshes(
     session, mirror, monkeypatch
 ):
-    """A user URL source masks its OFFICIAL slot (created disabled, never fetched)
-    and refreshes itself when opted in, while the unmasked kinds land as usual.
+    """A user URL source masks its OFFICIAL slot (created disabled) and refreshes
+    itself when opted in, while the unmasked kinds land as usual. The masked
+    catalog slot is still fetched: an admin's catalog can draw on it — beneath
+    one including the platform's entries, or for its recipes.
     """
     stale = normalize_catalog_yaml(_catalog("Stale"))
     await CatalogSource.create(
@@ -510,8 +517,7 @@ async def test_a_masked_official_is_not_fetched_and_a_user_url_refreshes(
     monkeypatch.setattr(probe, "fetch_source_text", fake_fetch)
 
     # The user URL refreshes; the masked kind's slot is created disabled and
-    # never fetched, while the unmasked kinds' slots are created enabled and
-    # fetched.
+    # fetched all the same, as the unmasked kinds' slots are.
     result = await refresh_sources(session, now=_T0)
     assert result.changed["catalog_sources:custom"] is True
     custom = await CatalogSource.one_by_field(session, "name", "custom")
@@ -519,11 +525,10 @@ async def test_a_masked_official_is_not_fetched_and_a_user_url_refreshes(
 
     masked = await _official(session, CatalogSource)
     assert masked.enabled is False
-    assert masked.content is None
-    assert "catalog" not in result.changed
+    assert masked.content == normalize_catalog_yaml(_catalog("Official"))
+    assert result.changed["catalog"] is True
     assert result.changed["built-in-backend"] is True
     assert (await _official(session, InferenceRunnerSource)).enabled is True
-    assert _CATALOG_FILE not in mirror.file_requests
 
 
 @pytest.mark.asyncio
@@ -717,30 +722,30 @@ async def test_unmasking_a_kind_refetches_it_even_when_its_sibling_stayed_curren
     session, mirror
 ):
     """The download decision is per kind (its own row's checksum), not per repo:
-    masking catalog while its same-repo sibling (community-backend) refreshes must
-    not starve catalog once it is unmasked and the release has not moved (S1
-    regression).
+    masking community-backend while its same-repo sibling (catalog) refreshes
+    must not starve community-backend once it is unmasked and the release has
+    not moved (S1 regression).
     """
-    custom_text = normalize_catalog_yaml(_catalog("Custom"))
-    custom = await CatalogSource.create(
+    custom_text = normalize_backend_yaml(_backends("custom"))
+    custom = await InferenceBackendSource.create(
         session,
-        CatalogSource(
+        InferenceBackendSource(
             name="custom",
             source_type=SourceTypeEnum.URL,
-            url="https://intranet.example.com/catalog.yaml",
+            url="https://intranet.example.com/backends.yaml",
             content=custom_text,
             content_hash=sha256_of(custom_text),
-            remote_hash=sha256_of(_catalog("Custom")),
+            remote_hash=sha256_of(_backends("custom")),
             enabled=True,
         ),
     )
 
-    # Round 1: catalog masked (never fetched); community-backend (same repo) is
-    # fetched, marking the release applied — but only for community-backend.
+    # Round 1: community-backend masked (never fetched); catalog (same repo) is
+    # fetched, marking the release applied — but only for catalog.
     result = await refresh_sources(session, now=_T0)
-    assert "catalog" not in result.changed
-    assert result.changed["community-backend"] is True
-    assert (await _official(session, CatalogSource)).content is None
+    assert "community-backend" not in result.changed
+    assert result.changed["catalog"] is True
+    assert (await _official(session, InferenceBackendSource)).content is None
 
     # Unmask by dropping the custom source through the config API, which is what
     # unmasks: a round only ever masks, so that it can never overrule an admin
@@ -748,16 +753,59 @@ async def test_unmasking_a_kind_refetches_it_even_when_its_sibling_stayed_curren
     await sources_routes.delete_source_config(
         session,
         sources_routes.SourceConfigSpec(
-            source_cls=CatalogSource,
-            normalize=normalize_catalog_yaml,
+            source_cls=InferenceBackendSource,
+            normalize=normalize_backend_yaml,
             custom_name=custom.name,
             builtin_name="builtin",
         ),
     )
-    # The OFFICIAL catalog is still empty and the release has not moved.
+    # The OFFICIAL community backends are still empty and the release has not
+    # moved.
     result = await refresh_sources(session, now=_T0 + 13 * _HOUR)
 
-    catalog_official = await _official(session, CatalogSource)
-    assert catalog_official.enabled is True
-    assert result.changed["catalog"] is True  # not starved by the sibling
-    assert catalog_official.content == normalize_catalog_yaml(_catalog("Official"))
+    official = await _official(session, InferenceBackendSource)
+    assert official.enabled is True
+    assert result.changed["community-backend"] is True  # not starved by the sibling
+    assert official.content == normalize_backend_yaml(_backends())
+
+
+_RECIPES_FILE = "model-recipes.yaml"
+
+
+def _recipes(*names) -> str:
+    return yaml.safe_dump(
+        {"recipes": [{"name": f"org/{name}", "title": name} for name in names]}
+    )
+
+
+@pytest.mark.asyncio
+async def test_the_recipes_published_beside_the_official_catalog_move_on_their_own(
+    session, mirror
+):
+    """The OTA server publishes the recipe document beside the catalog, with a
+    checksum of its own: when only the recipes move, only they are downloaded."""
+    mirror.repos[_RECIPES_FILE] = "gpustack/gpustack"
+    mirror.files[_RECIPES_FILE] = _recipes("A")
+
+    await refresh_sources(session, now=_T0)
+    official = await _official(session, CatalogSource)
+    assert official.recipe_content == _recipes("A")
+
+    mirror.files[_RECIPES_FILE] = _recipes("A", "B")
+    mirror.file_requests.clear()
+    result = await refresh_sources(session, now=_T0 + OFFICIAL_DEFAULT_HOURS * _HOUR)
+
+    official = await _official(session, CatalogSource)
+    assert official.recipe_content == _recipes("A", "B")
+    assert result.changed["catalog"] is True
+    assert mirror.file_requests == [_RECIPES_FILE]
+
+
+@pytest.mark.asyncio
+async def test_an_ota_server_publishing_no_recipes_leaves_the_packaged_ones(
+    session, mirror
+):
+    await refresh_sources(session, now=_T0)
+    official = await _official(session, CatalogSource)
+    assert official.content is not None
+    assert official.recipe_content is None

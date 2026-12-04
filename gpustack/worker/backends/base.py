@@ -1211,6 +1211,25 @@ class InferenceServer(ABC):
             # instead of AI CPU.
             env.setdefault("HCCL_OP_EXPANSION_MODE", "AIV")
 
+    def _set_hub_cache_env(self, env: Dict[str, str]):
+        """
+        Point the backend's own Hugging Face and ModelScope downloads at a
+        persistent directory under gpustack's data dir.
+
+        A backend downloads what its parameters name beside the served model —
+        a draft model, a tokenizer or config from another repository — itself,
+        and without this into the container's own filesystem, so every start
+        downloads it again. Kept apart from gpustack's model cache, whose layout
+        is its own. ``HF_HOME`` set already decides the Hugging Face cache.
+        """
+        if "HF_HOME" not in env:
+            self._set_cache_env(
+                env, "HF_HUB_CACHE", os.path.join("hub-cache", "huggingface")
+            )
+        self._set_cache_env(
+            env, "MODELSCOPE_CACHE", os.path.join("hub-cache", "modelscope")
+        )
+
     @lru_cache
     def _get_selected_gpu_devices(self) -> GPUDevicesStatus:
         """

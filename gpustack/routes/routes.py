@@ -33,7 +33,9 @@ from gpustack.routes import (
     pd_modes,
     probes,
     proxy,
+    recipes,
     request_traces,
+    custom_recipes,
     source_probe,
     update,
     user_groups,
@@ -399,6 +401,14 @@ tenant_routers = model_routers + [
         "tags": ["Model Evaluations"],
         "dependencies": _org_owner_only,
     },
+    # Deployment recipes are platform content, but only someone who can deploy
+    # a model has a use for them; evaluation reads the caller's cluster.
+    {
+        "router": recipes.router,
+        "prefix": "/recipes",
+        "tags": ["Recipes"],
+        "dependencies": _org_owner_only,
+    },
     # Read-only platform catalogs (no tenant data) — every logged-in user
     # needs them to deploy models, including Org owners/managers.
     {"router": model_sets.router, "prefix": "/model-sets", "tags": ["Model Sets"]},
@@ -460,6 +470,13 @@ admin_routers = [
         'router': artifact_storage.router,
         'prefix': '/artifact-storage',
         'tags': ['Benchmark Archive Capacity'],
+    },
+    # Recipes an admin manages in the UI, platform content like the catalog
+    # sources they sit above.
+    {
+        "router": custom_recipes.router,
+        "prefix": "/custom-recipes",
+        "tags": ["Custom Recipes"],
     },
     {"router": users.router, "prefix": "/users", "tags": ["Users"]},
     {

@@ -1926,6 +1926,90 @@ def test_sglang_ngram_match_length_arguments(
         assert not caplog.records
 
 
+@pytest.mark.parametrize(
+    "config, draft_path, expected",
+    [
+        pytest.param(
+            dict(algorithm="mtp", num_draft_tokens=3),
+            None,
+            {"method": "mtp", "num_speculative_tokens": 3},
+            id="known-algorithm",
+        ),
+        pytest.param(
+            dict(algorithm="dflash", draft_model="org/Draft", num_draft_tokens=7),
+            "/cache/org/Draft",
+            {
+                "method": "dflash",
+                "num_speculative_tokens": 7,
+                "model": "/cache/org/Draft",
+            },
+            id="vllm-own-method",
+        ),
+        pytest.param(
+            dict(draft_model="org/Draft.speculator", num_draft_tokens=5),
+            "/cache/org/Draft.speculator",
+            {"num_speculative_tokens": 5, "model": "/cache/org/Draft.speculator"},
+            id="method-from-draft-config",
+        ),
+        pytest.param(dict(num_draft_tokens=5), None, None, id="nothing-to-run"),
+    ],
+)
+def test_vllm_speculative_arguments(config, draft_path, expected):
+    backend = VLLMServer.__new__(VLLMServer)
+    backend._model = types.SimpleNamespace(
+        speculative_config=SpeculativeConfig(enabled=True, **config)
+    )
+    backend._draft_model_path = draft_path
+
+    arguments = backend._get_speculative_arguments()
+
+    if expected is None:
+        assert arguments == []
+    else:
+        assert arguments[0] == "--speculative-config"
+        assert json.loads(arguments[1]) == expected
+
+
+@pytest.mark.parametrize(
+    "algorithm, parameters, expected",
+    [
+        pytest.param(
+            "eagle3",
+            [],
+            ["--speculative-algorithm", "EAGLE3", "--speculative-num-steps", "5"],
+            id="known-takes-default-steps",
+        ),
+        pytest.param(
+            "eagle3",
+            ["--speculative-num-steps=3"],
+            ["--speculative-algorithm", "EAGLE3"],
+            id="steps-set-in-parameters",
+        ),
+        pytest.param(
+            "dflash",
+            [],
+            ["--speculative-algorithm", "DFLASH"],
+            id="sglang-own-takes-no-default-steps",
+        ),
+    ],
+)
+def test_sglang_speculative_algorithm_arguments(algorithm, parameters, expected):
+    backend = SGLangServer.__new__(SGLangServer)
+    backend._model = types.SimpleNamespace(
+        backend_version="0.5.23",
+        backend_parameters=parameters,
+        speculative_config=SpeculativeConfig(enabled=True, algorithm=algorithm),
+    )
+    backend._pretrained_config = types.SimpleNamespace(architectures=[])
+    backend._draft_model_path = None
+
+    arguments = backend._get_speculative_arguments()
+
+    assert arguments[: len(expected)] == expected
+    if "--speculative-num-steps" not in expected:
+        assert "--speculative-num-steps" not in arguments
+
+
 CACHE_ENV_BACKENDS = [
     (VLLMServer, "VLLM_CACHE_ROOT", "vllm"),
     (SGLangServer, "SGLANG_CACHE_DIR", "sglang"),
@@ -1951,6 +2035,27 @@ def test_set_cache_env_defaults_to_config_cache_dir(
     env = {}
     backend._set_cache_env(env, variable, subdirectory)
     assert env == {}
+
+
+@pytest.mark.parametrize("backend_class", [VLLMServer, SGLangServer])
+def test_a_backend_s_own_downloads_persist_apart_from_the_model_cache(
+    tmp_path, backend_class
+):
+    backend = backend_class.__new__(backend_class)
+    backend._config = types.SimpleNamespace(cache_dir=str(tmp_path))
+
+    env = {}
+    backend._set_hub_cache_env(env)
+    assert env == {
+        "HF_HUB_CACHE": str(tmp_path / "hub-cache" / "huggingface"),
+        "MODELSCOPE_CACHE": str(tmp_path / "hub-cache" / "modelscope"),
+    }
+
+    # A Hugging Face home set already decides where its cache is.
+    env = {"HF_HOME": "/data/hf"}
+    backend._set_hub_cache_env(env)
+    assert "HF_HUB_CACHE" not in env
+    assert env["MODELSCOPE_CACHE"] == str(tmp_path / "hub-cache" / "modelscope")
 
 
 @pytest.mark.parametrize("backend_class, variable, subdirectory", CACHE_ENV_BACKENDS)
@@ -2382,6 +2487,55 @@ def test_vllm_command_args_inject_omni_or_model_length_and_late_flags(
     ]
     assert arguments == ["/models/llm", *model_flags, *parameters, *late_flags]
     assert injected == [*model_flags, *late_flags]
+
+
+def test_vllm_command_args_join_the_users_speculative_options_to_the_deployments():
+    backend = VLLMServer.__new__(VLLMServer)
+    backend.inference_backend = None
+    backend._model_path = "/models/llm"
+    backend._draft_model_path = "/models/draft"
+    backend._worker = types.SimpleNamespace(ip="192.168.50.10")
+    backend._model_instance = types.SimpleNamespace(
+        model_name="llm",
+        distributed_servers=None,
+        gpu_indexes=[],
+        ports=[4000],
+        computed_resource_claim=None,
+        mounted_loras=None,
+    )
+    backend._model = types.SimpleNamespace(
+        name="llm",
+        backend=BackendEnum.VLLM,
+        backend_parameters=[
+            "--max-num-seqs=64",
+            "--speculative-config.draft_sample_method=probabilistic",
+        ],
+        backend_version=None,
+        image_name=None,
+        categories=[],
+        extended_kv_cache=None,
+        speculative_config=SpeculativeConfig(
+            enabled=True, algorithm="dflash", draft_model="org/Draft"
+        ),
+    )
+    backend._derive_max_model_len = lambda: None
+    backend._get_selected_gpu_devices = lambda: [
+        types.SimpleNamespace(vendor="NVIDIA", arch_family=None)
+    ]
+
+    arguments, injected = backend._build_command_args(port=4000, is_distributed=False)
+
+    flags = [a for a in arguments if a.startswith("--speculative-config")]
+    assert flags == ["--speculative-config"]
+    index = arguments.index("--speculative-config")
+    assert json.loads(arguments[index + 1]) == {
+        "method": "dflash",
+        "model": "/models/draft",
+        "draft_sample_method": "probabilistic",
+    }
+    # The user's other parameters are still told apart from GPUStack's.
+    assert "--max-num-seqs=64" not in injected
+    assert "--speculative-config" in injected
 
 
 def test_vllm_command_args_exclude_user_backend_parameters_from_injected():
