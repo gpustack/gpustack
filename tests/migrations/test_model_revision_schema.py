@@ -253,3 +253,17 @@ def test_v231_bundle_applies_snapshot_and_lookup_indexes(lookup_migration, monke
     migration.op.drop_column.assert_called_once_with(
         'model_instances', 'model_config_snapshot'
     )
+
+
+def test_pending_resource_settlements_revision_extends_current_head():
+    from alembic.config import Config
+    from alembic.script import ScriptDirectory
+
+    cfg = Config()
+    cfg.set_main_option(
+        "script_location",
+        str(Path(__file__).resolve().parents[2] / "gpustack/migrations"),
+    )
+    scripts = ScriptDirectory.from_config(cfg)
+    assert scripts.get_heads() == ["a40f9d67b28e"]
+    assert scripts.get_revision("a40f9d67b28e").down_revision == "b6e37a509d24"

@@ -1,4 +1,5 @@
 import asyncio
+from collections import Counter
 from multiprocessing import Process
 import os
 import re
@@ -17,7 +18,7 @@ import tenacity
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from gpustack.gpu_instances import sync_builtin_templates_to_db
-from gpustack.logging import setup_logging, uvicorn_log_config
+from gpustack.logging import setup_logging
 from gpustack.schemas.users import (
     User,
     get_default_cluster_principal,
@@ -79,7 +80,6 @@ from gpustack.schemas.catalog_source import normalize_catalog_yaml
 from gpustack.server.catalog import read_builtin_catalog_text
 from gpustack.server.db import async_session
 from gpustack.server.gateway_auth_reconciler import GatewayAuthReconciler
-from gpustack.server.video_model_categories import VideoCategoryReconciler
 from gpustack.server.lora_model_routes import (
     cleanup_orphan_lora_routes,
     create_lora_model_routes,
@@ -90,7 +90,6 @@ from gpustack.server.init_db import init_db, get_query_count
 from gpustack.scheduler.scheduler import Scheduler
 from gpustack.server.system_load import SystemLoadCollector
 from gpustack.server.sources.probe import SourceRefresher
-from gpustack.server.update_check import UpdateChecker
 from gpustack.server.worker_status_buffer import flush_worker_status_to_db
 from gpustack.server.metrics_collector import flush_gateway_metrics_to_db
 from gpustack.server.usage_details_archiver import UsageDetailsArchiver
@@ -267,7 +266,6 @@ class Server:
         self._coordinator = None
         self._leader_election_task = None
         self._leader_ai_proxy_cleanup_task = None
-        self._benchmark_monitoring_archiver_task = None
 
     @property
     def all_processes(self):
@@ -332,7 +330,6 @@ class Server:
         await self._start_leader_only_tasks()
 
         # These tasks can run on all instances
-        self._start_benchmark_monitoring_archiver()
         self._start_worker_status_flusher()
         self._start_gateway_metrics_flusher()
         self._start_metrics_exporter()
@@ -350,11 +347,11 @@ class Server:
 
         config = uvicorn.Config(
             app,
+            proxy_headers=getattr(app.state, "uvicorn_proxy_headers", True),
             host=serving_host,
             port=self._config.get_api_port(),
             access_log=False,
             log_level="error",
-            log_config=uvicorn_log_config(),
         )
 
         setup_logging()
@@ -542,8 +539,6 @@ class Server:
         cache_service_controller = CacheServiceController(self._config)
         tasks.append(asyncio.create_task(cache_service_controller.start()))
 
-        tasks.append(asyncio.create_task(VideoCategoryReconciler().start()))
-
         logger.debug("Controllers started.")
         return tasks
 
@@ -601,7 +596,7 @@ class Server:
         logger.debug("Gateway metrics flusher started.")
 
     def _start_worker_instance_cleaner(self):
-        worker_instance_cleaner = WorkerInstanceCleaner()
+        worker_instance_cleaner = WorkerInstanceCleaner(self._config)
         self._create_async_task(worker_instance_cleaner.start())
 
         logger.debug("Worker instance cleaner started.")
@@ -643,9 +638,26 @@ class Server:
         surface that and skip just the archiver, keeping the logger + collectors
         (and the rest of the leader tasks) running.
         """
-        self._create_async_task(ResourceEventLogger().start())
-        self._create_async_task(ResourceUsageCollector().start())
-        self._create_async_task(StorageUsageCollector().start())
+        instance_lock = asyncio.Lock()
+        volume_lock = asyncio.Lock()
+        instance_inflight = Counter()
+        volume_inflight = Counter()
+        instance_collector = ResourceUsageCollector(
+            instance_lock, inflight=instance_inflight
+        )
+        volume_collector = StorageUsageCollector(volume_lock, inflight=volume_inflight)
+        self._create_async_task(
+            ResourceEventLogger(
+                instance_lock,
+                volume_lock,
+                instance_inflight=instance_inflight,
+                volume_inflight=volume_inflight,
+                snapshot_instance=instance_collector.snapshot_for_close,
+                snapshot_volume=volume_collector.snapshot_for_close,
+            ).start()
+        )
+        self._create_async_task(instance_collector.start())
+        self._create_async_task(volume_collector.start())
 
         # Hot/cold archivers for metered_usage + resource_events. Construction can
         # fail on schema drift / bad cron; surface that and skip just the failed
@@ -689,14 +701,6 @@ class Server:
                 self._create_async_task(archiver.start())
 
         logger.debug("Resource usage metering started.")
-
-    def _start_update_checker(self):
-        """Start update checker."""
-        if self._config.disable_update_check:
-            return
-        update_checker = UpdateChecker(update_check_url=self._config.update_check_url)
-        self._create_async_task(update_checker.start())
-        logger.debug("Update checker started.")
 
     def _start_source_probe(self):
         """Start the source refresher (leader-only): each OFFICIAL slot tracks
@@ -863,7 +867,11 @@ class Server:
 
         exporter = MetricExporter(cfg=self._config)
         self._create_async_task(exporter.generate_metrics_cache())
-        self._create_async_task(exporter.start())
+        self._create_async_task(
+            exporter.start(
+                server_id=self._config.server_id, coordinator=self._coordinator
+            )
+        )
 
     def _start_query_count_logger(self):
         """Start a background task to log query count periodically."""
@@ -1582,10 +1590,6 @@ class Server:
             "worker",
             "model",
             "modelinstance",
-            "cacheservice",
-            "cacheserviceinstance",
-            "gpuinstance",
-            "gpuinstancepersistentvolume",
             "modelroute",
             "modelroutetarget",
             "workerpool",
@@ -1636,18 +1640,6 @@ class Server:
             "jwt_secret_key must be explicitly set in distributed mode. "
             "Mount a Kubernetes Secret or pass it via the --jwt-secret-key flag "
             "or set the GPUSTACK_JWT_SECRET_KEY environment variable."
-        )
-
-    def _start_benchmark_monitoring_archiver(self):
-        task = self._benchmark_monitoring_archiver_task
-        if task is not None and not task.done():
-            return
-        from gpustack.server.benchmark_monitoring_archiver import (
-            BenchmarkMonitoringArchiver,
-        )
-
-        self._benchmark_monitoring_archiver_task = self._create_async_task(
-            BenchmarkMonitoringArchiver(self._config).run()
         )
 
     async def _start_leader_only_tasks(self):
@@ -1739,9 +1731,6 @@ class Server:
         self._start_system_load_collector()
 
         # Cache Service Metrics Collector
-
-        # Update Checker
-        self._start_update_checker()
 
         # Official Source Probe
         self._start_source_probe()

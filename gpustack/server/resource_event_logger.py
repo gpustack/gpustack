@@ -25,28 +25,29 @@ so the row publishes onto the event bus the collectors subscribe to.
 
 import asyncio
 import logging
+from collections import Counter
 from datetime import datetime, timezone
-from typing import Any, Dict, Optional, Set, Tuple
+from typing import Any, Awaitable, Callable, Dict, Optional, Set, Tuple
 
 from sqlalchemy import func
-from sqlmodel import col, select
+from sqlalchemy.exc import DBAPIError, OperationalError, TimeoutError
+from sqlmodel import select
+from sqlmodel.ext.asyncio.session import AsyncSession
 
 from gpustack.schemas.gpu_instance_persistent_volumes import GPUInstancePersistentVolume
 from gpustack.schemas.gpu_instances import GPUInstance
+from gpustack.schemas.metered_usage import METER_INSTANCE_UPTIME, METER_STORAGE_CAPACITY
 from gpustack.schemas.resource_events import (
     EVENT_TYPE_CREATED,
     EVENT_TYPE_DELETED,
     EVENT_TYPE_PHASE_LEFT_METERED,
     EVENT_TYPE_PHASE_TO_METERED,
     RESOURCE_TYPE_PERSISTENT_VOLUME,
+    PendingResourceSettlement,
     ResourceEvent,
+    ResourceEventArchive,
 )
-from gpustack.server.bus import (
-    EventType,
-    event_field,
-    is_id_only,
-    resolve_event_id,
-)
+from gpustack.server.bus import EventType
 from gpustack.server.db import async_session
 from gpustack.server.services import ClusterService, PrincipalService
 from gpustack.utils.resource_usage import (
@@ -63,20 +64,29 @@ def _utc_now() -> datetime:
     return datetime.now(timezone.utc).replace(tzinfo=None)
 
 
-def _phase_of(instance: Any) -> Optional[str]:
-    """Read ``status.phase`` defensively across ORM rows and dict payloads."""
-    status = event_field(instance, "status")
+def _phase_of(instance: GPUInstance) -> Optional[str]:
+    """Read ``status.phase`` defensively. Cross-instance bus replay can deliver
+    ``status`` as a plain dict instead of :class:`GPUInstanceStatus`."""
+    status = instance.status
     if status is None:
         return None
-    return event_field(status, "phase")
+    if isinstance(status, dict):
+        return status.get("phase")
+    return getattr(status, "phase", None)
 
 
-def _instance_resource_type(instance: Any) -> str:
+def _instance_resource_type(instance: GPUInstance) -> str:
     """Derive ``gpu_instance`` vs ``cpu_instance`` from the requested
-    accelerator count across ORM rows and dict payloads."""
-    spec = event_field(instance, "spec")
-    resources = event_field(spec, "resources")
-    accelerator = event_field(resources, "accelerator")
+    accelerator count. Defensive against ``spec`` arriving as a dict."""
+    spec = instance.spec
+    if isinstance(spec, dict):
+        resources = spec.get("resources") or {}
+        accelerator = (
+            resources.get("accelerator") if isinstance(resources, dict) else None
+        )
+    else:
+        resources = getattr(spec, "resources", None)
+        accelerator = getattr(resources, "accelerator", None)
     return instance_resource_type(parse_accelerator_count(accelerator))
 
 
@@ -171,13 +181,34 @@ class ResourceEventLogger:
 
     SOURCE = "resource_event_logger"
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        instance_lock: Optional[asyncio.Lock] = None,
+        volume_lock: Optional[asyncio.Lock] = None,
+        *,
+        instance_inflight: Optional[Counter[int]] = None,
+        volume_inflight: Optional[Counter[int]] = None,
+        snapshot_instance: Optional[
+            Callable[[AsyncSession, ResourceEvent], Awaitable[Optional[dict]]]
+        ] = None,
+        snapshot_volume: Optional[
+            Callable[[AsyncSession, ResourceEvent], Awaitable[Optional[dict]]]
+        ] = None,
+    ) -> None:
+        self._instance_lock = (
+            instance_lock if instance_lock is not None else asyncio.Lock()
+        )
+        self._volume_lock = volume_lock if volume_lock is not None else asyncio.Lock()
+        self._instance_inflight = (
+            instance_inflight if instance_inflight is not None else Counter()
+        )
+        self._volume_inflight = (
+            volume_inflight if volume_inflight is not None else Counter()
+        )
+        self._snapshot_instance = snapshot_instance
+        self._snapshot_volume = snapshot_volume
         # resource_id → last-known metered state (open window or not).
         self._instance_metered: Dict[int, bool] = {}
-        # resource_id → last-known metadata, preserved so an id-only
-        # cross-instance DELETE keeps resource_type, owner, creator, and cluster.
-        self._instance_metadata: Dict[int, Dict[str, Any]] = {}
-        self._volume_metadata: Dict[int, Dict[str, Any]] = {}
         # resource_ids we've already written a ``created`` row for this process.
         self._instance_created: Set[int] = set()
         self._volume_created: Set[int] = set()
@@ -250,169 +281,80 @@ class ResourceEventLogger:
                 continue
             if resource_type == RESOURCE_TYPE_PERSISTENT_VOLUME:
                 self._volume_created.add(rid)
-                self._volume_metadata[rid] = {
-                    "name": e.resource_name,
-                    "owner_principal_id": e.consumer_principal_id,
-                    "creator_id": e.creator_id,
-                }
             else:
                 self._instance_created.add(rid)
-                self._instance_metadata[rid] = {
-                    "resource_type": resource_type,
-                    "name": e.resource_name,
-                    "owner_principal_id": e.consumer_principal_id,
-                    "creator_id": e.creator_id,
-                    "cluster_id": e.cluster_id,
-                }
                 self._instance_metered[rid] = (
                     e.event_type == EVENT_TYPE_PHASE_TO_METERED
                 )
-
-    async def _recover_instance_metadata(
-        self, rid: int
-    ) -> Optional[Tuple[Dict[str, Any], bool]]:
-        """Look up the latest lifecycle row for an instance whose in-memory
-        metadata is missing (e.g. after a failed startup warmup)."""
-        try:
-            async with async_session() as session:
-                stmt = (
-                    select(ResourceEvent)
-                    .where(
-                        ResourceEvent.resource_id == rid,
-                        ResourceEvent.resource_type != RESOURCE_TYPE_PERSISTENT_VOLUME,
-                        ResourceEvent.event_type.in_(
-                            [
-                                EVENT_TYPE_CREATED,
-                                EVENT_TYPE_PHASE_TO_METERED,
-                                EVENT_TYPE_PHASE_LEFT_METERED,
-                                EVENT_TYPE_DELETED,
-                            ]
-                        ),
-                    )
-                    .order_by(col(ResourceEvent.id).desc())
-                    .limit(1)
-                )
-                latest = (await session.exec(stmt)).first()
-        except Exception:
-            logger.exception(
-                "resource_event_logger: failed to look up metadata for instance %s",
-                rid,
-            )
-            return None
-        if latest is None or latest.event_type == EVENT_TYPE_DELETED:
-            return None
-        return (
-            {
-                "resource_type": latest.resource_type,
-                "name": latest.resource_name,
-                "owner_principal_id": latest.consumer_principal_id,
-                "creator_id": latest.creator_id,
-                "cluster_id": latest.cluster_id,
-            },
-            latest.event_type == EVENT_TYPE_PHASE_TO_METERED,
-        )
-
-    async def _recover_volume_metadata(self, rid: int) -> Optional[Dict[str, Any]]:
-        """Look up the latest lifecycle row for a persistent volume whose
-        in-memory metadata is missing (e.g. after a failed startup warmup)."""
-        try:
-            async with async_session() as session:
-                stmt = (
-                    select(ResourceEvent)
-                    .where(
-                        ResourceEvent.resource_id == rid,
-                        ResourceEvent.resource_type == RESOURCE_TYPE_PERSISTENT_VOLUME,
-                        ResourceEvent.event_type.in_(
-                            [EVENT_TYPE_CREATED, EVENT_TYPE_DELETED]
-                        ),
-                    )
-                    .order_by(col(ResourceEvent.id).desc())
-                    .limit(1)
-                )
-                latest = (await session.exec(stmt)).first()
-        except Exception:
-            logger.exception(
-                "resource_event_logger: failed to look up metadata for volume %s",
-                rid,
-            )
-            return None
-        if latest is None or latest.event_type == EVENT_TYPE_DELETED:
-            return None
-        return {
-            "name": latest.resource_name,
-            "owner_principal_id": latest.consumer_principal_id,
-            "creator_id": latest.creator_id,
-        }
 
     # ------------------------------------------------------------------
     # GPU / CPU instances — state-gated time-based (Pending/Ready/...)
     # ------------------------------------------------------------------
 
     async def _run_instances(self) -> None:
-        async for event in GPUInstance.subscribe(source=self.SOURCE):
-            if event.type == EventType.HEARTBEAT:
-                continue
-            if event.data is None:
-                continue
+        await self._consume(GPUInstance, self._handle_instance, self._instance_inflight)
+
+    async def _consume(self, model, handler, inflight: Counter[int]) -> None:
+        tails = {}
+
+        async def apply(event, occurred_at, resource_id, previous):
             try:
-                await self._handle_instance(event)
+                if previous is not None:
+                    await previous
+                await handler(event, occurred_at=occurred_at)
             except Exception:
                 logger.exception(
-                    "resource_event_logger: failed to handle GPUInstance event "
-                    "type=%s id=%s",
-                    event.type,
-                    event.id,
+                    "Failed to record %s lifecycle event id=%s",
+                    model.__name__,
+                    resource_id,
+                )
+            finally:
+                inflight[resource_id] -= 1
+                if not inflight[resource_id]:
+                    del inflight[resource_id]
+                if tails.get(resource_id) is asyncio.current_task():
+                    del tails[resource_id]
+
+        async with asyncio.TaskGroup() as tasks:
+            async for event in model.subscribe(source=self.SOURCE):
+                if event.type == EventType.HEARTBEAT or event.data is None:
+                    continue
+                resource_id = event.id
+                if resource_id is None:
+                    continue
+                # Register before yielding so ticks cannot pass an observed transition.
+                occurred_at = _utc_now()
+                inflight[resource_id] += 1
+                tails[resource_id] = tasks.create_task(
+                    apply(event, occurred_at, resource_id, tails.get(resource_id))
                 )
 
-    async def _handle_instance(self, event) -> None:
-        instance = event.data
-        rid = resolve_event_id(event)
+    async def _handle_instance(
+        self, event, *, occurred_at: Optional[datetime] = None
+    ) -> None:
+        instance: GPUInstance = event.data
+        rid = instance.id
         if rid is None:
             return
-        id_only = is_id_only(instance)
-        if id_only:
-            metadata = self._instance_metadata.get(rid)
-            if metadata is None and event.type == EventType.DELETED:
-                recovered = await self._recover_instance_metadata(rid)
-                if recovered is not None:
-                    metadata, was_metered = recovered
-                    if was_metered:
-                        self._instance_metered[rid] = True
-            if metadata is None:
-                logger.debug(
-                    "resource_event_logger: skipping id-only %s for unseen instance %s",
-                    event.type,
-                    rid,
-                )
-                return
-            resource_type = metadata["resource_type"]
-            new_phase = None
-        else:
-            resource_type = _instance_resource_type(instance)
-            new_phase = _phase_of(instance)
-            metadata = {
-                "resource_type": resource_type,
-                "name": event_field(instance, "name"),
-                "owner_principal_id": event_field(instance, "owner_principal_id"),
-                "creator_id": event_field(instance, "creator_id"),
-                "cluster_id": event_field(instance, "cluster_id"),
-            }
-            self._instance_metadata[rid] = metadata
+        new_phase = _phase_of(instance)
+        now_metered = is_metered_phase(new_phase)
+        resource_type = _instance_resource_type(instance)
 
         def emit(event_type: str, message: Optional[str] = None):
             return self._write_event(
                 resource_type=resource_type,
                 resource_id=rid,
-                resource_name=metadata["name"],
+                resource_name=instance.name,
                 # The instance's owning tenant is the consumer; the
                 # provider (owner) is derived from the cluster downstream.
-                consumer_principal_id=metadata["owner_principal_id"],
-                creator_id=metadata["creator_id"],
-                cluster_id=metadata["cluster_id"],
+                consumer_principal_id=instance.owner_principal_id,
+                creator_id=instance.creator_id,
+                cluster_id=instance.cluster_id,
                 event_type=event_type,
                 phase=new_phase,
-                spec_snapshot=None if id_only else _model_dump_safe(instance),
+                spec_snapshot=_model_dump_safe(instance),
                 message=message,
+                occurred_at=occurred_at,
             )
 
         if event.type == EventType.DELETED:
@@ -421,10 +363,6 @@ class ResourceEventLogger:
             await emit(EVENT_TYPE_DELETED, "instance deleted")
             self._instance_metered.pop(rid, None)
             self._instance_created.discard(rid)
-            self._instance_metadata.pop(rid, None)
-            return
-
-        if id_only:
             return
 
         # CREATED / UPDATED — write ``created`` once, then only on metered flips.
@@ -432,80 +370,49 @@ class ResourceEventLogger:
             self._instance_created.add(rid)
             await emit(EVENT_TYPE_CREATED, "instance created")
 
-        now_metered = is_metered_phase(new_phase)
         prev_metered = self._instance_metered.get(rid, False)
         if now_metered and not prev_metered:
-            self._instance_metered[rid] = True
             await emit(EVENT_TYPE_PHASE_TO_METERED)
+            self._instance_metered[rid] = True
         elif not now_metered and prev_metered:
-            self._instance_metered[rid] = False
             await emit(EVENT_TYPE_PHASE_LEFT_METERED)
+            self._instance_metered[rid] = False
 
     # ------------------------------------------------------------------
     # Persistent volumes — lifecycle-gated (created → ... → deleted)
     # ------------------------------------------------------------------
 
     async def _run_persistent_volumes(self) -> None:
-        async for event in GPUInstancePersistentVolume.subscribe(source=self.SOURCE):
-            if event.type == EventType.HEARTBEAT:
-                continue
-            if event.data is None:
-                continue
-            try:
-                await self._handle_volume(event)
-            except Exception:
-                logger.exception(
-                    "resource_event_logger: failed to handle PV event type=%s id=%s",
-                    event.type,
-                    event.id,
-                )
+        await self._consume(
+            GPUInstancePersistentVolume, self._handle_volume, self._volume_inflight
+        )
 
-    async def _handle_volume(self, event) -> None:
-        volume = event.data
-        rid = resolve_event_id(event)
+    async def _handle_volume(
+        self, event, *, occurred_at: Optional[datetime] = None
+    ) -> None:
+        volume: GPUInstancePersistentVolume = event.data
+        rid = volume.id
         if rid is None:
             return
-        id_only = is_id_only(volume)
-        if id_only:
-            metadata = self._volume_metadata.get(rid)
-            if metadata is None and event.type == EventType.DELETED:
-                metadata = await self._recover_volume_metadata(rid)
-            if metadata is None:
-                logger.debug(
-                    "resource_event_logger: skipping id-only %s for unseen volume %s",
-                    event.type,
-                    rid,
-                )
-                return
-        else:
-            metadata = {
-                "name": event_field(volume, "name"),
-                "owner_principal_id": event_field(volume, "owner_principal_id"),
-                "creator_id": event_field(volume, "creator_id"),
-            }
-            self._volume_metadata[rid] = metadata
 
         def emit(event_type: str, message: Optional[str] = None):
             return self._write_event(
                 resource_type=RESOURCE_TYPE_PERSISTENT_VOLUME,
                 resource_id=rid,
-                resource_name=metadata["name"],
-                consumer_principal_id=metadata["owner_principal_id"],
-                creator_id=metadata["creator_id"],
+                resource_name=volume.name,
+                consumer_principal_id=volume.owner_principal_id,
+                creator_id=volume.creator_id,
                 cluster_id=None,  # PVs aren't pinned to a cluster → owner==consumer
                 event_type=event_type,
                 phase=None,
-                spec_snapshot=None if id_only else _model_dump_safe(volume),
+                spec_snapshot=_model_dump_safe(volume),
                 message=message,
+                occurred_at=occurred_at,
             )
 
         if event.type == EventType.DELETED:
             await emit(EVENT_TYPE_DELETED, "persistent volume deleted")
             self._volume_created.discard(rid)
-            self._volume_metadata.pop(rid, None)
-            return
-
-        if id_only:
             return
 
         # PV meters from creation regardless of attach; only ``created`` matters
@@ -532,8 +439,86 @@ class ResourceEventLogger:
         phase: Optional[str],
         spec_snapshot: Optional[dict] = None,
         message: Optional[str] = None,
+        occurred_at: Optional[datetime] = None,
+    ) -> None:
+        lock = (
+            self._volume_lock
+            if resource_type == RESOURCE_TYPE_PERSISTENT_VOLUME
+            else self._instance_lock
+        )
+        occurred_at = occurred_at if occurred_at is not None else _utc_now()
+        closing = resource_id is not None and event_type in (
+            EVENT_TYPE_PHASE_LEFT_METERED,
+            EVENT_TYPE_DELETED,
+        )
+        delay = 1
+        while True:
+            try:
+                async with lock:
+                    await self._persist_event(
+                        resource_type,
+                        resource_id,
+                        resource_name,
+                        consumer_principal_id,
+                        creator_id,
+                        cluster_id,
+                        event_type,
+                        phase,
+                        spec_snapshot,
+                        message,
+                        occurred_at=occurred_at,
+                        closing=closing,
+                        retrying=delay > 1,
+                    )
+                return
+            except (DBAPIError, TimeoutError) as exc:
+                if not closing or (
+                    isinstance(exc, DBAPIError)
+                    and not isinstance(exc, OperationalError)
+                    and not exc.connection_invalidated
+                ):
+                    raise
+                logger.warning(
+                    "Retrying close registration for %s id=%s in %ss",
+                    resource_type,
+                    resource_id,
+                    delay,
+                    exc_info=True,
+                )
+                await asyncio.sleep(delay)
+                delay = min(delay * 2, 30)
+
+    async def _persist_event(
+        self,
+        resource_type: str,
+        resource_id: Optional[int],
+        resource_name: Optional[str],
+        consumer_principal_id: Optional[int],
+        creator_id: Optional[int],
+        cluster_id: Optional[int],
+        event_type: str,
+        phase: Optional[str],
+        spec_snapshot: Optional[dict],
+        message: Optional[str],
+        *,
+        occurred_at: datetime,
+        closing: bool,
+        retrying: bool,
     ) -> None:
         async with async_session() as session:
+            if retrying:
+                existing = await session.exec(
+                    select(ResourceEvent.id)
+                    .where(
+                        ResourceEvent.resource_type == resource_type,
+                        ResourceEvent.resource_id == resource_id,
+                        ResourceEvent.event_type == event_type,
+                        ResourceEvent.occurred_at == occurred_at,
+                    )
+                    .limit(1)
+                )
+                if existing.first() is not None:
+                    return
             (
                 owner_principal_id,
                 owner_name,
@@ -545,7 +530,7 @@ class ResourceEventLogger:
                 session, consumer_principal_id, creator_id, cluster_id
             )
             row = ResourceEvent(
-                occurred_at=_utc_now(),
+                occurred_at=occurred_at,
                 owner_principal_id=owner_principal_id,
                 owner_name=owner_name,
                 consumer_principal_id=consumer_principal_id,
@@ -565,4 +550,54 @@ class ResourceEventLogger:
             )
             # Must go through ``create`` (not raw session.add) so the row
             # publishes onto the event bus the collectors subscribe to.
-            await ResourceEvent.create(session, row)
+            if closing:
+                await ResourceEvent.create(session, row, auto_commit=False)
+                await self._enqueue_close(session, row)
+                await session.commit()
+            else:
+                await ResourceEvent.create(session, row)
+
+    async def _enqueue_close(self, session, closing: ResourceEvent) -> None:
+        is_volume = closing.resource_type == RESOURCE_TYPE_PERSISTENT_VOLUME
+        opened = EVENT_TYPE_CREATED if is_volume else EVENT_TYPE_PHASE_TO_METERED
+        lifecycle = [opened, EVENT_TYPE_DELETED]
+        if not is_volume:
+            lifecycle.append(EVENT_TYPE_PHASE_LEFT_METERED)
+        previous = None
+        for table in (ResourceEvent, ResourceEventArchive):
+            statement = select(table).where(
+                table.resource_id == closing.resource_id,
+                table.event_type.in_(lifecycle),
+                table.id < closing.id,
+            )
+            if is_volume:
+                statement = statement.where(
+                    table.resource_type == RESOURCE_TYPE_PERSISTENT_VOLUME
+                )
+            else:
+                statement = statement.where(
+                    table.resource_type != RESOURCE_TYPE_PERSISTENT_VOLUME
+                )
+            candidate = (
+                await session.exec(statement.order_by(table.id.desc()).limit(1))
+            ).first()
+            if candidate is not None and (
+                previous is None or candidate.id > previous.id
+            ):
+                previous = candidate
+        if previous is None or previous.event_type != opened:
+            return
+        snapshotter = self._snapshot_volume if is_volume else self._snapshot_instance
+        snapshot = await snapshotter(session, previous) if snapshotter else None
+        session.add(
+            PendingResourceSettlement(
+                close_event_id=closing.id,
+                meter_key=(
+                    METER_STORAGE_CAPACITY if is_volume else METER_INSTANCE_UPTIME
+                ),
+                resource_id=closing.resource_id,
+                ended_at=closing.occurred_at,
+                open_event_snapshot=previous.model_dump(mode="json"),
+                window_snapshot=snapshot,
+            )
+        )

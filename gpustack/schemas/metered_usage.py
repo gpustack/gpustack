@@ -66,10 +66,11 @@ from sqlalchemy import (
     UniqueConstraint,
     update,
 )
-from sqlmodel import Field, SQLModel
+from sqlmodel import Field, SQLModel, select
 
 from gpustack.mixins import BaseModelMixin
 from gpustack.schemas.common import JSON, UTCDateTime
+from gpustack.schemas.resource_events import PendingResourceSettlement
 
 # ---------------------------------------------------------------------------
 # Constants
@@ -264,6 +265,9 @@ class MeteredUsage(SQLModel, BaseModelMixin, table=True):
         meter_key: str,
         now: datetime,
         grace_seconds: int,
+        *,
+        exclude_resource_ids: Optional[set[int]] = None,
+        protect_pending: bool = False,
     ) -> None:
         """Seal every still-open bucket whose hour has fully elapsed.
 
@@ -275,15 +279,23 @@ class MeteredUsage(SQLModel, BaseModelMixin, table=True):
         meter are touched.
         """
         cutoff = now - timedelta(hours=1, seconds=grace_seconds)
-        await session.exec(
-            update(cls)
-            .where(
-                cls.meter_key == meter_key,
-                cls.sealed_at.is_(None),
-                cls.bucket_start <= cutoff,
-            )
-            .values(sealed_at=now)
+        statement = update(cls).where(
+            cls.meter_key == meter_key,
+            cls.sealed_at.is_(None),
+            cls.bucket_start <= cutoff,
         )
+        if exclude_resource_ids:
+            statement = statement.where(
+                cls.resource_id.is_(None) | cls.resource_id.not_in(exclude_resource_ids)
+            )
+        if protect_pending:
+            pending = select(PendingResourceSettlement.close_event_id).where(
+                PendingResourceSettlement.meter_key == cls.meter_key,
+                PendingResourceSettlement.resource_id == cls.resource_id,
+                PendingResourceSettlement.ended_at > cls.bucket_start,
+            )
+            statement = statement.where(~pending.exists())
+        await session.exec(statement.values(sealed_at=now))
         await session.commit()
 
 
@@ -347,3 +359,32 @@ class MeteredUsageArchive(SQLModel, BaseModelMixin, table=True):
     )
 
     model_config = ConfigDict(protected_namespaces=())
+
+    @classmethod
+    async def sealed_bucket_starts(
+        cls,
+        session,
+        *,
+        meter_key: str,
+        resource_id: int,
+        sku: Optional[str],
+        sku_count: Decimal,
+        first: datetime,
+        last: datetime,
+    ) -> set[datetime]:
+        """Find immutable buckets for one billed shape in a settlement range."""
+        return set(
+            (
+                await session.exec(
+                    select(cls.bucket_start).where(
+                        cls.meter_key == meter_key,
+                        cls.resource_id == resource_id,
+                        cls.sku == sku,
+                        cls.sku_count == sku_count,
+                        cls.bucket_start >= first,
+                        cls.bucket_start <= last,
+                        cls.sealed_at.is_not(None),
+                    )
+                )
+            ).all()
+        )
