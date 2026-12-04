@@ -3,6 +3,8 @@ import subprocess
 from pathlib import Path
 from typing import Dict, List, Optional
 
+SKIP_MODEL_EVALUATION_ENV = "GPUSTACK_SKIP_MODEL_EVALUATION"
+
 
 def extract_unix_vars_of_source(script_paths: List[Path]) -> Dict[str, str]:
     """
@@ -74,6 +76,11 @@ def get_gpustack_env_bool(env_var: str) -> Optional[bool]:
     return None
 
 
+def should_skip_model_evaluation(env: Optional[Dict[str, str]]) -> bool:
+    """Enable the deployment opt-out for any non-empty value."""
+    return bool(env and env.get(SKIP_MODEL_EVALUATION_ENV))
+
+
 def is_docker_env() -> bool:
     return os.path.exists("/.dockerenv")
 
@@ -99,7 +106,9 @@ def sanitize_env(env: Dict[str, str]) -> Dict[str, str]:
     return {
         k: v
         for k, v in env.items()
-        if not k.startswith(prefixes) and not k.endswith(suffixes)
+        if not k.startswith(prefixes)
+        and not k.endswith(suffixes)
+        and k not in ("OTEL_EXPORTER_OTLP_HEADERS", "OTEL_EXPORTER_OTLP_TRACES_HEADERS")
     }
 
 

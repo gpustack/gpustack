@@ -25,17 +25,20 @@ scheduled and are skipped.
 from __future__ import annotations
 
 import logging
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple, Mapping
 
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from gpustack import envs
+from gpustack.utils.inference_backend import ScopedBackendFamilies
 from gpustack.policies.resource_view import ResourceView
 from gpustack.server.cache_service_resources import cache_resource_reservations
 from gpustack.config.config import Config
 from gpustack.policies.scorers.model_file_locality_scorer import ready_worker_ids
 from gpustack.schemas.clusters import Cluster, GatherStrategyEnum
 from gpustack.schemas.models import (
+    find_role,
+    get_backend_family,
     Model,
     ModelInstance,
     role_effective_model,
@@ -121,6 +124,9 @@ async def schedule_group(
     workers: List[Worker],
     model_instances: List[ModelInstance],
     group_instances: List[ModelInstance],
+    *,
+    backend_families: Optional[Mapping[str, str]] = None,
+    families_by_owner: Optional[ScopedBackendFamilies] = None,
 ) -> Tuple[Optional[Dict[int, object]], List[str]]:
     """Solve the whole group, and return one candidate per member row.
 
@@ -177,6 +183,8 @@ async def schedule_group(
         model_instances,
         cache_instances,
         resource_view=resource_view,
+        backend_families=backend_families,
+        families_by_owner=families_by_owner,
     )
     # One chain, walked from the host upward. Picking which chain to walk used
     # to be a step here — the layer name was looked up to decide whether the
@@ -286,7 +294,15 @@ async def schedule_group(
             ]
         for row, candidate in zip(rows, candidates):
             by_instance[row.id] = candidate
-            already.append(stand_in(candidate, role_effective_model(model, role)))
+            already.append(
+                stand_in(
+                    candidate,
+                    role_effective_model(model, role),
+                    backend_family=get_backend_family(
+                        model, backend_families, find_role(model, role)
+                    ),
+                )
+            )
 
     return by_instance, []
 
@@ -317,8 +333,10 @@ async def cache_instances_in(
     )
 
 
-def stand_in(candidate, model: Optional[Model] = None) -> object:
+def stand_in(
+    candidate, model: Optional[Model] = None, *, backend_family: Optional[str] = None
+) -> object:
     """Share the capacity counter's resource and backend policy projection."""
     from gpustack.scheduler.offer_slot import _stand_in_for
 
-    return _stand_in_for(candidate, model)
+    return _stand_in_for(candidate, model, backend_family=backend_family)

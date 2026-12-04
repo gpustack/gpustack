@@ -55,7 +55,7 @@ model_sets:
       huggingface_repo_id: Qwen/Qwen3-0.6B
       backend: vLLM
       backend_parameters:
-        - --reasoning-parser=deepseek_r1
+        - --reasoning-parser=qwen3
         - --max-model-len=8192
 - name: Qwen3-8B
   description: Qwen3 is a family of large language models in Qwen series, offering a comprehensive suite of dense and mixture-of-experts (MoE) models. Built upon extensive training, Qwen3 delivers groundbreaking advancements in reasoning, instruction-following, agent capabilities, and multilingual support.
@@ -88,7 +88,7 @@ model_sets:
       huggingface_repo_id: Qwen/Qwen3-8B-FP8
       backend: vLLM
       backend_parameters:
-        - --reasoning-parser=deepseek_r1
+        - --reasoning-parser=qwen3
         - --max-model-len=32768
     - mode: standard
       quantization: BF16
@@ -96,7 +96,7 @@ model_sets:
       huggingface_repo_id: Qwen/Qwen3-8B
       backend: vLLM
       backend_parameters:
-        - --reasoning-parser=deepseek_r1
+        - --reasoning-parser=qwen3
         - --max-model-len=32768
 - name: Falcon-H1R-7B
   description: Falcon-H1R-7B is a reasoning-specialized language model built on top of Falcon-H1-7B-Base, featuring a Hybrid-Head Language Model (Transformer-SSM) architecture that delivers outstanding performance in mathematics, programming, and instruction following.
@@ -164,7 +164,7 @@ model_sets:
       huggingface_repo_id: Qwen/Qwen3-14B-FP8
       backend: vLLM
       backend_parameters:
-        - --reasoning-parser=deepseek_r1
+        - --reasoning-parser=qwen3
         - --max-model-len=32768
     - mode: standard
       quantization: BF16
@@ -172,7 +172,7 @@ model_sets:
       huggingface_repo_id: Qwen/Qwen3-14B
       backend: vLLM
       backend_parameters:
-        - --reasoning-parser=deepseek_r1
+        - --reasoning-parser=qwen3
         - --max-model-len=32768
 - name: Qwen3-32B
   description: Qwen3 is a family of large language models in Qwen series, offering a comprehensive suite of dense and mixture-of-experts (MoE) models. Built upon extensive training, Qwen3 delivers groundbreaking advancements in reasoning, instruction-following, agent capabilities, and multilingual support.
@@ -205,7 +205,7 @@ model_sets:
       huggingface_repo_id: Qwen/Qwen3-32B-FP8
       backend: vLLM
       backend_parameters:
-        - --reasoning-parser=deepseek_r1
+        - --reasoning-parser=qwen3
         - --max-model-len=32768
     - mode: standard
       quantization: BF16
@@ -213,7 +213,7 @@ model_sets:
       huggingface_repo_id: Qwen/Qwen3-32B
       backend: vLLM
       backend_parameters:
-        - --reasoning-parser=deepseek_r1
+        - --reasoning-parser=qwen3
         - --max-model-len=32768
 - name: Qwen3-Coder-Next
   description: Qwen3-Coder-Next is a super-efficient coding model with 80B total parameters and 3B activated parameters (MoE architecture). It achieves performance comparable to models with 10-20x more active parameters, excelling at long-horizon reasoning, complex tool usage, and IDE integration.
@@ -3013,7 +3013,7 @@ model_sets:
       source: huggingface
       huggingface_repo_id: jinaai/jina-reranker-m0
       backend: vLLM
-# Image models
+# Image and video models
 - name: FLUX.1-dev
   description: FLUX.1 [dev] is a 12 billion parameter rectified flow transformer capable of generating images from text descriptions.
   home: https://blackforestlabs.ai
@@ -3253,6 +3253,96 @@ model_sets:
       backend_parameters:
         - --omni
         - --trust-remote-code
+- name: Wan2.2-TI2V-5B-Diffusers
+  description: Wan2.2 TI2V 5B is a dense video generation model supporting both text-to-video and image-to-video at 720p and 24 fps.
+  home: https://github.com/Wan-Video/Wan2.2
+  icon: /static/catalog_icons/qwen.png
+  size: 5
+  size_unit: B
+  categories:
+    - video
+  capabilities:
+    - TI2V
+  licenses:
+    - apache-2.0
+  release_date: "2025-07-28"
+  specs:
+    - mode: standard
+      quantization: BF16
+      source: huggingface
+      huggingface_repo_id: Wan-AI/Wan2.2-TI2V-5B-Diffusers
+      backend: vLLM
+      backend_version: "0.33.0"
+      gpu_filters:
+        vendor: nvidia
+      backend_parameters:
+        - --omni
+        - --num-gpus=1
+        - --tensor-parallel-size=1
+        - --vae-use-tiling
+        - --enforce-eager
+      meta:
+        default_width: 1280
+        default_height: 704
+    - mode: standard
+      quantization: BF16
+      source: huggingface
+      huggingface_repo_id: Wan-AI/Wan2.2-TI2V-5B-Diffusers
+      backend: SGLang
+      backend_version: "0.5.23"
+      gpu_filters:
+        vendor: nvidia
+      backend_parameters:
+        - --num-gpus=1
+        - --tp-size=1
+        - --dit-layerwise-offload=true
+      meta:
+        default_width: 1280
+        default_height: 704
+- name: MiniMax-H3
+  description: MiniMax H3 is a 33B dense model for video generation with synchronized stereo audio. It supports text, first/last frames, or multimodal references depending on the deployed checkpoint partition.
+  home: https://github.com/MiniMax-AI/MiniMax-H3
+  icon: /static/catalog_icons/minimax.png
+  size: 33
+  size_unit: B
+  categories:
+    - video
+  capabilities:
+    - TI2V
+    - sync_audio
+  licenses:
+    - minimax-h3-community-license-agreement
+  release_date: "2026-08-02"
+  specs:
+    - mode: standard
+      quantization: BF16
+      source: huggingface
+      huggingface_repo_id: MiniMaxAI/MiniMax-H3
+      backend: vLLM
+      backend_version: "0.33.0"
+      gpu_filters:
+        vendor: nvidia
+      backend_parameters:
+        - --omni
+        - --trust-remote-code
+        - --task-type=fl2va
+        - --enforce-eager
+      meta:
+        video:
+          family: minimax_h3
+    - mode: standard
+      quantization: BF16
+      source: huggingface
+      huggingface_repo_id: MiniMaxAI/MiniMax-H3
+      backend: SGLang
+      backend_version: "0.5.23"
+      gpu_filters:
+        vendor: nvidia
+      backend_parameters:
+        - --model-variant=fl2va
+      meta:
+        video:
+          family: minimax_h3
 - name: GLM-Image
   description: GLM-Image is Zhipu AI's text-to-image diffusion model built on the GlmImagePipeline architecture.
   home: https://z.ai
@@ -3980,6 +4070,32 @@ model_sets:
       source: huggingface
       huggingface_repo_id: Qwen/Qwen3-ASR-0.6B
       backend: vLLM
+      categories:
+        - speech_to_text
+- name: Oruk-Fourier-2B
+  description: Oruk-Fourier-2B is an English-only automatic speech recognition fine-tune of Qwen3-ASR-1.7B by Oruk. Released under CC BY-NC 4.0 for noncommercial use; commercial or hosted API serving requires separate permission from Oruk. Pinned to vLLM 0.34.0.
+  home: https://huggingface.co/oruk/oruk-fourier-2b
+  icon: /static/catalog_icons/oruk.png
+  size: 2
+  categories:
+    - speech_to_text
+  licenses:
+    - cc-by-nc-4.0
+  release_date: "2026-11-22"
+  specs:
+    - mode: standard
+      meta:
+        languages:
+          - en
+      gpu_filters:
+        vendor:
+          - nvidia
+          - amd
+      quantization: BF16
+      source: huggingface
+      huggingface_repo_id: oruk/oruk-fourier-2b
+      backend: vLLM
+      backend_version: "0.34.0"
       categories:
         - speech_to_text
 - name: Dia-1.6B

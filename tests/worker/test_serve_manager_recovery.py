@@ -6,7 +6,7 @@ import asyncio
 import httpx
 import pytest
 
-from gpustack.api.exceptions import NotFoundException
+from gpustack.api.exceptions import HTTPException, NotFoundException
 from gpustack.schemas.models import (
     BackendEnum,
     DistributedServerCoordinateModeEnum,
@@ -94,7 +94,7 @@ def recovery(monkeypatch, config):
         )
         manager._inference_backend_manager = MagicMock()
         manager._inference_backend_manager.get_backend_by_name.return_value = (
-            SimpleNamespace(health_check_path="/health")
+            SimpleNamespace(health_check_path="/health", backend_family=None)
         )
         monkeypatch.setattr(manager, "_ensure_container_log_persistence", MagicMock())
         state.managers.append(manager)
@@ -105,9 +105,48 @@ def recovery(monkeypatch, config):
     monkeypatch.setattr(serve_manager, "get_workload", state.get_workload)
     monkeypatch.setattr(serve_manager.requests, "get", state.health)
     monkeypatch.setattr(
-        serve_manager, "get_meta_from_running_instance", lambda *args: {}
+        serve_manager, "get_meta_from_running_instance", lambda *args, **kwargs: {}
     )
     return state
+
+
+def test_cached_role_resolves_family_without_changing_current_recovery_round(
+    recovery, monkeypatch
+):
+    from gpustack.schemas.models import RoleSpec
+
+    instance = recovery.instance
+    instance.role = 'decode'
+    instance.backend = 'decode-nightly'
+    instance.distributed_servers.group_recovery = True
+    manager = recovery.managers[0]
+    model = recovery.clients[0].models.get.return_value
+    model.owner_principal_id = 21
+    model.roles = [RoleSpec(name='decode', backend=instance.backend)]
+    backend = manager._inference_backend_manager.get_backend_by_name
+    stop = MagicMock()
+    start = MagicMock()
+    monkeypatch.setattr(manager, '_stop_model_instance', stop)
+    monkeypatch.setattr(manager, '_start_model_instance', start)
+
+    projected = manager._get_model(instance)
+    snapshot = dict(projected.__dict__)
+    backend.assert_not_called()
+    for family in (BackendEnum.VLLM, BackendEnum.SGLANG, None):
+        backend.return_value = SimpleNamespace(
+            backend_name=instance.backend, backend_family=family
+        )
+        assert manager._get_model(instance) is projected
+        assert manager._get_engine_family(instance, projected) == (
+            family or instance.backend
+        )
+        assert projected.__dict__ == snapshot
+        assert projected.backend == instance.backend
+    backend.assert_called_with(instance.backend, 21)
+    recovery.clients[0].models.get.assert_called_once_with(instance.model_id)
+    assert manager._uses_group_recovery(instance)
+    stop.assert_not_called()
+    start.assert_not_called()
 
 
 @pytest.mark.parametrize("index", [0, 9, 99, 100])
@@ -221,7 +260,9 @@ def test_legacy_group_failure_waits_for_real_stops_then_starts_one_round(
 
         def report(*, id, report, ctx=ctx):
             source = asyncio.run(
-                _legacy_runtime_fields(session, s.instance, ctx, report)
+                _legacy_runtime_fields(
+                    session, s.instance, ctx, report, ctx.user.worker
+                )
             )
             asyncio.run(persist(s.instance, source))
             return s.instance.model_copy(deep=True)
@@ -327,6 +368,168 @@ def test_recovered_subordinate_unblocks_main_health_check(recovery, mode):
         client.workers.get.assert_not_called()
 
 
+@pytest.mark.parametrize("change", ["restart", "reassign"])
+def test_legacy_readiness_conflict_reobserves_assignment_without_blocking_peers(
+    recovery, monkeypatch, change
+):
+    manager = recovery.managers[0]
+    client = recovery.clients[0].model_instances
+    old = recovery.instance.model_copy(deep=True)
+    old.distributed_servers = None
+    old.worker_id = 1
+    old.restart_count = 0
+    second = old.model_copy(deep=True, update={"id": 9, "name": "peer"})
+    rows = {old.id: old, second.id: second}
+    stale = old.model_copy(deep=True)
+    changed_on_server = False
+    events = []
+    manager._model_instance_by_instance_id[old.id] = old
+    stop = MagicMock()
+    monkeypatch.setattr(manager, "_stop_model_instance", stop)
+
+    def listing(params=None, use_cache=True):
+        if not use_cache:
+            events.append("refresh")
+        return SimpleNamespace(
+            items=[
+                item.model_copy(deep=True)
+                for item in ([stale, rows[second.id]] if use_cache else rows.values())
+            ]
+        )
+
+    def get(id, use_cache=True):
+        if id == old.id and not use_cache:
+            events.append("refresh")
+        row = stale if id == old.id and use_cache else rows[id]
+        return row.model_copy(deep=True)
+
+    def ready(backend, mi, *args, **kwargs):
+        events.append(("probe", mi.id, mi.restart_count, mi.port))
+        return True
+
+    def update(id, model_update):
+        nonlocal changed_on_server
+        events.append(("put", id, model_update.restart_count, model_update.port))
+        if id == old.id and not changed_on_server:
+            changed_on_server = True
+            rows[id] = old.model_copy(
+                deep=True,
+                update={
+                    "worker_id": 2 if change == "reassign" else 1,
+                    "restart_count": 1,
+                    "port": 8001,
+                },
+            )
+        if (model_update.restart_count, model_update.worker_id) != (
+            rows[id].restart_count,
+            rows[id].worker_id,
+        ):
+            raise HTTPException(
+                409, "Conflict", "Readiness report does not match the active assignment"
+            )
+        rows[id].state = model_update.state
+        return rows[id]
+
+    client.list.side_effect = listing
+    client.get.side_effect = get
+    client.update.side_effect = update
+    monkeypatch.setattr(serve_manager, "is_ready", ready)
+    manager.sync_model_instances_state()
+    assert events == [
+        ("probe", old.id, 0, 8000),
+        ("put", old.id, 0, 8000),
+        ("probe", second.id, 0, 8000),
+        ("put", second.id, 0, 8000),
+    ]
+    events.clear()
+    manager.sync_model_instances_state()
+    assert events[0] == "refresh"
+    if change == "reassign":
+        stop.assert_called_once_with(old, delete_logs=True)
+    else:
+        stop.assert_not_called()
+    requests = [event for event in events if event != "refresh"]
+    assert requests == (
+        []
+        if change == "reassign"
+        else [("probe", old.id, 1, 8001), ("put", old.id, 1, 8001)]
+    )
+
+
+@pytest.mark.parametrize("follower", [False, True])
+def test_legacy_readiness_cannot_cross_a_reassignment_during_probe(
+    recovery, monkeypatch, follower
+):
+    old = recovery.instance.model_copy(deep=True)
+    if not follower:
+        old.distributed_servers = None
+    old.restart_count = 0
+    current = old.model_copy(
+        deep=True,
+        update={
+            "restart_count": 1,
+            "port": 8001,
+            "state": ModelInstanceStateEnum.RUNNING,
+        },
+    )
+    worker_index = int(follower)
+    client = recovery.clients[worker_index].model_instances
+    client.list.side_effect = lambda: SimpleNamespace(items=[old])
+    client.get.side_effect = lambda **kwargs: current
+    probes = []
+
+    def ready(backend, mi, *args, **kwargs):
+        probes.append((mi.id, mi.restart_count, mi.port))
+        return True
+
+    monkeypatch.setattr(serve_manager, "is_ready", ready)
+    recovery.managers[worker_index].sync_model_instances_state()
+
+    if follower:
+        recovery.get_workload.assert_called_once_with(old.name + "-f0")
+        recovery.clients[worker_index].workers.get.assert_called_once_with(
+            2, use_cache=False
+        )
+    else:
+        assert probes == [(old.id, 0, 8000)]
+    client.update.assert_not_called()
+
+
+@pytest.mark.parametrize("status", [409, 503])
+def test_only_readiness_conflicts_force_refresh_and_failed_refresh_is_retried(
+    recovery, status
+):
+    manager = recovery.managers[0]
+    client = recovery.clients[0].model_instances
+    mi = recovery.instance
+    mi.distributed_servers = None
+    error = HTTPException(
+        status, "Conflict" if status == 409 else "Unavailable", "rejected"
+    )
+    client.update.side_effect = error
+    with pytest.raises(HTTPException) as raised:
+        manager._report_model_instance(mi, state=ModelInstanceStateEnum.RUNNING)
+    assert raised.value is error
+
+    reads = []
+
+    def listing(params=None, use_cache=True):
+        reads.append(use_cache)
+        if not use_cache and reads.count(False) == 1:
+            raise httpx.ReadTimeout("server unavailable")
+        return SimpleNamespace(items=[])
+
+    client.list.side_effect = listing
+    if status == 409:
+        with pytest.raises(httpx.ReadTimeout):
+            manager.sync_model_instances_state()
+    manager.sync_model_instances_state()
+    manager.sync_model_instances_state()
+    assert reads == (
+        [True, False, True, False, True] if status == 409 else [True, True]
+    )
+
+
 @pytest.mark.parametrize("initially_ready", [True, False])
 def test_recovery_shares_worker_read_only_within_one_sync(recovery, initially_ready):
     client = recovery.clients[1]
@@ -387,7 +590,6 @@ def test_recovery_shares_worker_read_only_within_one_sync(recovery, initially_re
     [
         (WorkerStateEnum.UNREACHABLE, True),
         (WorkerStateEnum.NOT_READY, False),
-        (WorkerStateEnum.MAINTENANCE, False),
         (WorkerStateEnum.READY, True),
     ],
 )
@@ -409,6 +611,19 @@ def test_subordinate_waits_for_server_confirmed_recovery(
         recovery.instance.distributed_servers.subordinate_workers[0].state
         == ModelInstanceStateEnum.RUNNING
     )
+
+
+@pytest.mark.parametrize("unreachable", [False, True])
+def test_maintenance_follower_can_report_local_runtime_recovery(recovery, unreachable):
+    recovery.worker.state = WorkerStateEnum.MAINTENANCE
+    recovery.worker.unreachable = unreachable
+    member = recovery.instance.distributed_servers.subordinate_workers[0]
+    member.state = ModelInstanceStateEnum.UNREACHABLE
+    recovery.managers[1].sync_model_instances_state()
+    assert recovery.instance.distributed_servers.subordinate_workers[0].state == (
+        ModelInstanceStateEnum.RUNNING
+    )
+    assert recovery.instance.state == ModelInstanceStateEnum.UNREACHABLE
 
 
 @pytest.mark.parametrize(

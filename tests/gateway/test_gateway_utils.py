@@ -10,6 +10,8 @@ from gpustack import envs
 from gpustack.gateway.labels_annotations import managed_labels
 from gpustack.gateway.utils import (
     RoutePrefix,
+    async_video_regexes,
+    cleanup_generic_proxy_router,
     cleanup_generic_proxy_router_spec_diff,
     cleanup_model_mapper,
     diff_proxies,
@@ -20,14 +22,19 @@ from gpustack.gateway.utils import (
     generic_proxy_router_diff_spec,
     get_expected_match_list,
     higress_metadata_equal,
+    ingress_rule_for_model,
+    is_video_route,
     mirror_from_anchor_ingress,
     model_instance_registry,
     model_instances_registry_list,
     provider_proxy_plugin_spec,
     provider_registry,
+    route_alias_enabled,
     route_rule_ingress_names,
+    video_category,
 )
 from gpustack.schemas.models import ModelInstance
+from gpustack.schemas.model_routes import ModelRoute
 from gpustack.gateway.client.extensions_higress_io_v1_api import (
     WasmPluginMatchRule,
     WasmPluginSpec,
@@ -609,6 +616,140 @@ def test_included_proxy_route_off_has_no_proxy_paths():
     assert not any("model/proxy" in p for p in paths)
 
 
+# --- Asynchronous video ----------------------------------------------------
+
+
+def _ingress_regexes():
+    return [path.path for path in ingress_rule_for_model().http.paths]
+
+
+def _ingress_matches(path: str) -> bool:
+    # Envoy matches a route regex against the whole path.
+    return any(re.fullmatch(pattern, path) for pattern in _ingress_regexes())
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/v1/videos",  # async create
+        "/v1/videos/gpustack_2-7_video_abc",  # status / cancel, as the client sends it
+        "/v1/videos/video_abc",  # status / cancel, as the router rewrites it
+        "/v1/videos/gpustack_2-provider-5_video_abc/content",
+        "/v1/videos/video_abc/content",
+        "/v1/videos/sync",  # synchronous generation
+    ],
+)
+def test_model_ingress_routes_every_video_path(path):
+    """The whole video family rides the model ingress, so a create's body
+    resolves the model and a follow-up stays on the route the router picked."""
+    assert _ingress_matches(path)
+
+
+@pytest.mark.parametrize(
+    "path, target, origin, upstream",
+    [
+        (
+            "/v1/videos/gpustack_2-7_video_abc",
+            "2-7",
+            "video_abc",
+            "/v1/videos/video_abc",
+        ),
+        (
+            "/v1/videos/gpustack_2-provider-5_video_abc/content",
+            "2-provider-5",
+            "video_abc",
+            "/v1/videos/video_abc/content",
+        ),
+    ],
+)
+def test_video_regexes_split_the_id_and_render_the_native_path(
+    path, target, origin, upstream
+):
+    """``target`` is the route id plus the instance, as ``targetPatterns``
+    spell it; ``origin`` is the engine's own id, and ``path`` is what the
+    upstream must receive in its place."""
+    matched = [rule for rule in async_video_regexes if re.match(rule["regex"], path)]
+    assert len(matched) == 1
+    match = re.match(matched[0]["regex"], path)
+    assert (match["target"], match["origin"]) == (target, origin)
+    assert re.sub(r"\{([a-z]+)\}", lambda m: match[m[1]], matched[0]["path"]) == (
+        upstream
+    )
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/v1/videos",  # the create: body-driven, never a follow-up
+        "/v1/videos/sync",
+        "/v1/videos/gpustack_2-7_video_abc/extra",  # no operation this shape names
+        "/v1/videos/gpustack_2-7_",  # no native id
+        "/model/proxy/2/v1/videos/gpustack_2-7_video_abc",  # the alias spelling
+    ],
+)
+def test_video_regexes_leave_everything_else_alone(path):
+    assert not any(re.match(rule["regex"], path) for rule in async_video_regexes)
+
+
+def test_every_video_upstream_path_stays_on_the_model_ingress():
+    """The router rewrites ``:path`` before the route match, so the path it
+    writes has to be one the model ingress routes -- or the follow-up falls
+    through to the Server with an id the Server cannot read."""
+    for rule in async_video_regexes:
+        assert _ingress_matches(rule["path"].replace("{origin}", "video_abc"))
+
+
+@pytest.mark.parametrize(
+    "generic_proxy, categories, expected",
+    [
+        (True, [], True),
+        (False, [video_category], True),
+        (True, ["llm", video_category], True),
+        (False, ["llm"], False),
+        # the row is gone by the time the reconcile reads it
+        (None, None, False),
+    ],
+)
+def test_alias_entry_follows_generic_proxy_or_video_category(
+    generic_proxy, categories, expected
+):
+    """Generic proxy addresses a route by id; a video route's follow-ups
+    name it by id inside the job id. Either needs the mapping, and nothing
+    else does."""
+    route = (
+        None
+        if generic_proxy is None
+        else ModelRoute(
+            id=7, name="r", generic_proxy=generic_proxy, categories=categories
+        )
+    )
+
+    assert route_alias_enabled(route) is expected
+    assert is_video_route(route) is (bool(categories) and video_category in categories)
+
+
+@pytest.mark.asyncio
+async def test_cleanup_keeps_a_video_route_alias_without_generic_proxy():
+    """The startup prune must not retire the entry a video route's
+    follow-ups resolve through just because generic proxy is off."""
+    live = _empty_router_spec()
+    live = generic_proxy_router_diff_spec(live, 1, "plain-route")
+    live = generic_proxy_router_diff_spec(live, 2, "video-route")
+    live = generic_proxy_router_diff_spec(live, 3, "gone-route")
+    routes = [
+        ModelRoute(id=1, name="plain-route", generic_proxy=False, categories=[]),
+        ModelRoute(id=2, name="video-route", generic_proxy=False, categories=["video"]),
+    ]
+
+    ensure = AsyncMock()
+    with patch("gpustack.gateway.utils.ensure_wasm_plugin", ensure):
+        await cleanup_generic_proxy_router(routes, api=object(), namespace="gpustack")
+
+    assert ensure.await_count == 1
+    spec_diff = ensure.await_args.kwargs["spec_diff"]
+    assert _alias_mapping(spec_diff(live)) == {"2": "video-route"}
+
+
 def test_lora_destinations_reuse_instance_registries():
     instances = [
         ModelInstance(id=1, model_id=5, worker_ip="1.2.3.4", port=8000),
@@ -1132,6 +1273,163 @@ def rank_workers():
     }
 
 
+@pytest.fixture(params=['rank', 'hybrid'])
+def independent_api_instance(managed_rank_instance, request):
+    from tests.routes.test_worker_proxy import hybrid_instance
+    from gpustack.schemas.models import ModelInstanceSubordinateWorker
+
+    if request.param == 'hybrid':
+        return hybrid_instance.__wrapped__(managed_rank_instance)
+    instance = managed_rank_instance
+    first = instance.distributed_servers.workloads[0]
+    second = first.model_copy(deep=True)
+    second.worker_id, second.name = 2, 'second-worker'
+    second.dp_rank_placements = second.dp_rank_placements[1:]
+    first.dp_rank_placements = first.dp_rank_placements[:1]
+    instance.distributed_servers.workloads.append(second)
+    instance.distributed_servers.subordinate_workers = [
+        ModelInstanceSubordinateWorker(worker_id=2)
+    ]
+    return instance
+
+
+@pytest.mark.parametrize(
+    'mode,unreachable,address,count',
+    [
+        ('direct', True, None, 2),
+        ('worker', True, None, 1),
+        ('tunnel', False, None, 1),
+        ('tunnel', True, 'http://127.0.0.1:30079', 1),
+        ('tunnel', False, 'http://127.0.0.1:30079', 2),
+    ],
+)
+def test_maintenance_withdraws_only_unavailable_api_owner(
+    independent_api_instance, rank_workers, mode, unreachable, address, count
+):
+    from gpustack.schemas.workers import WorkerStateEnum
+
+    worker = rank_workers[2]
+    worker.state = WorkerStateEnum.MAINTENANCE
+    worker.proxy_mode, worker.unreachable, worker.proxy_address = (
+        mode,
+        unreachable,
+        address,
+    )
+    destinations = model_instances_registry_list(
+        [independent_api_instance], rank_workers, downstream_model_name='moe:adapter'
+    )
+    assert len(destinations) == count
+    assert all(name == 'moe:adapter' for _, name, _ in destinations)
+    assert destinations[0][2].domain.startswith('10.0.0.1:')
+
+
+def test_hybrid_without_serving_apis_has_no_endpoints(
+    managed_rank_instance, rank_workers
+):
+    from gpustack.utils.model_instance_workers import model_instance_endpoints
+    from tests.routes.test_worker_proxy import hybrid_instance
+
+    instance = hybrid_instance.__wrapped__(managed_rank_instance)
+    for workload in instance.distributed_servers.workloads:
+        workload.component.api_port = None
+        workload.component.dp_size = None
+        workload.component.ready = None
+
+    assert model_instance_endpoints(instance) == []
+    assert model_instances_registry_list([instance], rank_workers) == []
+
+
+@pytest.mark.parametrize('failure', ['runtime', 'readiness', 'deleted', 'foreign'])
+def test_maintenance_does_not_bypass_generation_readiness(
+    independent_api_instance, rank_workers, failure
+):
+    from datetime import datetime, timezone
+    from gpustack.schemas.models import ModelInstanceWorkloadStateEnum
+    from gpustack.schemas.workers import WorkerStateEnum
+
+    worker = rank_workers[2]
+    worker.state, worker.proxy_mode = WorkerStateEnum.MAINTENANCE, 'tunnel'
+    if failure == 'deleted':
+        worker.deleted_at = datetime.now(timezone.utc)
+    elif failure == 'foreign':
+        independent_api_instance.cluster_id = 11
+        worker.cluster_id = 12
+    else:
+        task = independent_api_instance.distributed_servers.workloads[1]
+        if failure == 'runtime':
+            task.state = ModelInstanceWorkloadStateEnum.FAILED
+        elif task.component:
+            task.component.ready = False
+        else:
+            task.dp_rank_placements[0].ready = False
+    assert model_instances_registry_list([independent_api_instance], rank_workers) == []
+
+
+@pytest.mark.parametrize('mode,count', [('direct', 1), ('worker', 0), ('tunnel', 0)])
+def test_legacy_registry_uses_only_its_inference_owner(rank_workers, mode, count):
+    from gpustack.schemas.models import (
+        DistributedServers,
+        ModelInstanceSubordinateWorker,
+    )
+    from gpustack.schemas.workers import WorkerStateEnum
+
+    rank_workers[2].state = WorkerStateEnum.MAINTENANCE
+    rank_workers[2].proxy_mode = 'tunnel'
+    rank_workers[1].state = WorkerStateEnum.MAINTENANCE
+    rank_workers[1].proxy_mode = mode
+    rank_workers[1].unreachable = True
+    instance = ModelInstance(
+        id=7,
+        model_id=1,
+        worker_id=1,
+        worker_ip='10.0.0.1',
+        port=41000,
+        distributed_servers=DistributedServers(
+            subordinate_workers=[ModelInstanceSubordinateWorker(worker_id=2)]
+        ),
+    )
+    assert len(model_instances_registry_list([instance], rank_workers)) == count
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('connected', [False, True])
+async def test_tunnel_resolver_rechecks_maintenance_path(
+    managed_rank_instance, rank_workers, monkeypatch, connected
+):
+    from types import SimpleNamespace
+    from fastapi import HTTPException
+    from gpustack.gateway import utils
+    from gpustack.schemas.principals import PrincipalType
+    from gpustack.schemas.workers import Worker, WorkerStateEnum
+    from tests.utils.mock import mock_async_session
+
+    worker = rank_workers[1]
+    worker.state, worker.proxy_mode = WorkerStateEnum.MAINTENANCE, 'tunnel'
+    worker.proxy_address = 'http://127.0.0.1:30079' if connected else None
+    principal = SimpleNamespace(kind=PrincipalType.SYSTEM)
+    monkeypatch.setattr(utils, 'async_session', lambda: mock_async_session())
+    monkeypatch.setattr(
+        'gpustack.api.auth.authenticate_worker_by_request_headers',
+        AsyncMock(return_value=principal),
+    )
+    monkeypatch.setattr(utils, '_assert_rank_destination_visible', AsyncMock())
+    monkeypatch.setattr(utils, '_assert_rank_destination_binding', AsyncMock())
+    monkeypatch.setattr(
+        ModelInstance, 'one_by_id', AsyncMock(return_value=managed_rank_instance)
+    )
+    monkeypatch.setattr(Worker, 'one_by_id', AsyncMock(return_value=worker))
+    headers = {utils.router_header_key: 'model-1-7-dp0.static'}
+    if connected:
+        assert await utils.resolve_instance_address_from_model_header(headers) == (
+            worker.ip,
+            41000,
+        )
+    else:
+        with pytest.raises(HTTPException) as error:
+            await utils.resolve_instance_address_from_model_header(headers)
+        assert error.value.status_code == 404
+
+
 def test_registry_list_expands_ranks_and_keeps_lora_identity(
     managed_rank_instance, rank_workers
 ):
@@ -1534,3 +1832,22 @@ def test_smg_endpoint_rejects_a_missing_component(managed_rank_instance):
     assert len(model_instance_endpoints(instance)) == 1
     instance.distributed_servers.workloads[-1].component = None
     assert model_instance_endpoints(instance) == []
+
+
+@pytest.mark.parametrize("api_port, expected", [(40000, 40000), (None, 30000)])
+def test_unmanaged_instance_uses_api_port_before_reserved_ports(api_port, expected):
+    from gpustack.schemas.models import ModelInstanceStateEnum
+    from gpustack.utils.model_instance_workers import model_instance_endpoints
+
+    instance = ModelInstance(
+        id=7,
+        model_id=1,
+        worker_id=1,
+        state=ModelInstanceStateEnum.RUNNING,
+        port=api_port,
+        ports=[30000, 40000],
+    )
+
+    (endpoint,) = model_instance_endpoints(instance)
+
+    assert endpoint.port == expected

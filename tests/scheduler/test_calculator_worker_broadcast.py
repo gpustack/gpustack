@@ -3,15 +3,24 @@ after it has already returned a result to its caller."""
 
 import asyncio
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import aiohttp
 import pytest
 
 from gpustack.policies.worker_filters.local_path_filter import LocalPathFilter
 from gpustack.schemas.filesystem import FileExistsResponse
-from gpustack.schemas.models import GPUSelector, Model, SourceEnum
-from gpustack.scheduler import evaluator
+from gpustack.schemas.models import (
+    BackendEnum,
+    CategoryEnum,
+    DisaggregationSpec,
+    GPUSelector,
+    Model,
+    RoleSpec,
+    SourceEnum,
+    role_effective_model,
+)
+from gpustack.scheduler import calculator, evaluator
 from gpustack.schemas.model_evaluations import ModelEvaluationResult
 from gpustack.scheduler.calculator import read_local_path_file_from_workers
 from gpustack.scheduler.evaluator import evaluate_model_metadata
@@ -28,11 +37,140 @@ def make_local_path_model() -> Model:
 
 
 @pytest.mark.asyncio
+async def test_remote_gguf_claim_uses_family_for_worker_filter(monkeypatch, tmp_path):
+    from gpustack.policies.worker_filters import label_matching_filter
+
+    model = make_local_path_model()
+    model.backend = "vendor-vllm"
+    model.local_path = str(tmp_path / "remote.gguf")
+    model.worker_selector = {"zone": "gpu"}
+    workers = [SimpleNamespace(labels={"zone": "gpu"}), SimpleNamespace(labels={})]
+    monkeypatch.setattr(
+        LocalPathFilter, "filter", AsyncMock(return_value=(workers[:1], []))
+    )
+    parse = AsyncMock()
+    monkeypatch.setattr(calculator, "_try_parse_on_workers", parse)
+    label_filter = Mock(wraps=label_matching_filter.LabelMatchingFilter)
+    monkeypatch.setattr(label_matching_filter, "LabelMatchingFilter", label_filter)
+
+    claim = await calculator.calculate_gguf_model_resource_claim(
+        model, workers=workers, backend_family=BackendEnum.VLLM
+    )
+
+    assert claim is parse.return_value
+    label_filter.assert_called_once_with(model, backend_family=BackendEnum.VLLM)
+    parse.assert_awaited_once_with(model, workers[:1], calculator.GPUOffloadEnum.Full)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "backend, family, fallback",
+    [
+        ("community-asr", BackendEnum.VLLM, True),
+        ("community-asr", "community-asr", False),
+        (BackendEnum.VLLM, None, True),
+    ],
+)
+async def test_auto_audio_metadata_fallback_uses_bound_family(
+    monkeypatch, config, backend, family, fallback
+):
+    model = Model(
+        name="audio",
+        source=SourceEnum.HUGGING_FACE,
+        huggingface_repo_id="test/audio",
+        backend=backend,
+        categories=[CategoryEnum.SPEECH_TO_TEXT],
+    )
+    failure = ValueError("configuration could not be loaded")
+    monkeypatch.setattr(calculator, "get_pretrained_config", Mock(side_effect=failure))
+    read_json = Mock(return_value={"architectures": ["AudioForConditionalGeneration"]})
+    monkeypatch.setattr(calculator, "read_repo_file_content", read_json)
+
+    if fallback:
+        metadata = await calculator.get_pretrained_config_with_workers(
+            model, backend_family=family
+        )
+        assert metadata.architectures == ["AudioForConditionalGeneration"]
+        read_json.assert_called_once_with(
+            model, "config.json", token=config.huggingface_token
+        )
+    else:
+        with pytest.raises(ValueError, match="configuration could not be loaded"):
+            await calculator.get_pretrained_config_with_workers(
+                model, backend_family=family
+            )
+        read_json.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "error, runtime",
+    [
+        (ValueError("unreadable config"), {"backend_version": "custom"}),
+        (ValueError("unreadable config"), {"image_name": "custom:latest"}),
+        (ImportError("config class unavailable"), {}),
+        (ValueError("Transformers does not recognize this architecture"), {}),
+    ],
+)
+def test_config_json_fallbacks_require_valid_local_directory(tmp_path, error, runtime):
+    model = make_local_path_model()
+    model.backend = "undeclared-engine"
+    for name, value in runtime.items():
+        setattr(model, name, value)
+    directory = tmp_path / "model"
+    model.local_path = str(directory)
+
+    assert not calculator.should_fallback_load_config_json(
+        error, model, backend_family=model.backend
+    )
+    directory.mkdir()
+    assert calculator.should_fallback_load_config_json(
+        error, model, backend_family=model.backend
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "pd, deployment_flag, role_env, tolerate_error",
+    [
+        (True, "0", {"ROLE_VAR": "decode"}, True),
+        (True, "false", {}, True),
+        (True, None, {"GPUSTACK_SKIP_MODEL_EVALUATION": "1"}, True),
+        (True, None, {}, False),
+        (False, "1", {}, False),
+    ],
+)
+async def test_projected_pd_metadata_read_honors_deployment_opt_out(
+    monkeypatch, tmp_path, pd, deployment_flag, role_env, tolerate_error
+):
+    model = make_local_path_model()
+    model.owner_principal_id = 1
+    model.local_path = str(tmp_path / "model")
+    model.disaggregation = DisaggregationSpec(mode="vllm-nixl") if pd else None
+    model.env = (
+        {"GPUSTACK_SKIP_MODEL_EVALUATION": deployment_flag} if deployment_flag else None
+    )
+    model.roles = [RoleSpec(name="prefill"), RoleSpec(name="decode", env=role_env)]
+    read_config = AsyncMock(side_effect=ValueError("metadata unavailable"))
+    monkeypatch.setattr(calculator, "get_pretrained_config_from_workers", read_config)
+
+    projected = role_effective_model(model, "decode").model_copy()
+
+    assert projected.env == role_env
+    assert projected.model_dump()["env"] == role_env
+    if tolerate_error:
+        assert await calculator.get_pretrained_config_with_workers(projected) is None
+    else:
+        with pytest.raises(ValueError, match="metadata unavailable"):
+            await calculator.get_pretrained_config_with_workers(projected)
+    read_config.assert_awaited_once()
+
+
+@pytest.mark.asyncio
 async def test_read_local_path_file_from_workers_cancels_losers():
     model = make_local_path_model()
     workers = [SimpleNamespace(name=f"worker-{i}") for i in range(5)]
 
-    async def fake_read_model_config(self, worker, path):
+    async def fake_read_model_config(self, worker, path, *, missing_ok=False):
         if worker.name == "worker-0":
             return {"ok": True}
         await asyncio.sleep(2)
@@ -55,7 +193,7 @@ async def test_read_local_path_file_from_workers_reports_all_errors():
     model = make_local_path_model()
     workers = [SimpleNamespace(name=f"worker-{i}") for i in range(3)]
 
-    async def fake_read_model_config(self, worker, path):
+    async def fake_read_model_config(self, worker, path, *, missing_ok=False):
         raise RuntimeError(f"boom from {worker.name}")
 
     with patch(
@@ -64,6 +202,53 @@ async def test_read_local_path_file_from_workers_reports_all_errors():
     ):
         with pytest.raises(ValueError, match="Failed to read 'config.json'"):
             await read_local_path_file_from_workers(model, "config.json", workers)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("unavailable", [False, True])
+async def test_negative_index_result_requires_every_worker_to_confirm_absence(
+    unavailable,
+):
+    model = make_local_path_model()
+    workers = [SimpleNamespace(name=f"worker-{i}") for i in range(2)]
+
+    async def read(self, worker, path, *, missing_ok=False):
+        assert missing_ok
+        if unavailable and worker.name == "worker-1":
+            raise TimeoutError("worker unavailable")
+        return None
+
+    with patch(
+        "gpustack.client.worker_filesystem_client.WorkerFilesystemClient.read_model_config",
+        new=read,
+    ):
+        if unavailable:
+            with pytest.raises(ValueError, match="Failed to read 'model_index.json'"):
+                await read_local_path_file_from_workers(
+                    model, "model_index.json", workers, missing_ok=True
+                )
+        else:
+            assert (
+                await read_local_path_file_from_workers(
+                    model, "model_index.json", workers, missing_ok=True
+                )
+                is None
+            )
+
+
+@pytest.mark.asyncio
+async def test_empty_metadata_is_a_successful_read():
+    workers = [SimpleNamespace(name="worker")]
+    with patch(
+        "gpustack.client.worker_filesystem_client.WorkerFilesystemClient.read_model_config",
+        new=AsyncMock(return_value={}),
+    ):
+        assert (
+            await read_local_path_file_from_workers(
+                make_local_path_model(), "model_index.json", workers, missing_ok=True
+            )
+            == {}
+        )
 
 
 @pytest.mark.asyncio
@@ -347,6 +532,7 @@ async def test_worker_path_check_failure_is_not_cached_as_model_incompatibility(
     )
     monkeypatch.setattr(evaluator, "cache_instances_in", AsyncMock(return_value=[]))
     monkeypatch.setattr(evaluator, "evaluate_model", evaluate)
+    monkeypatch.setattr(evaluator, "set_default_spec", AsyncMock(return_value=False))
     monkeypatch.setattr(evaluator.os.path, "exists", lambda path: False)
     monkeypatch.setattr(evaluator.scheduler, "evaluate_pretrained_config", AsyncMock())
     with patch(

@@ -39,7 +39,7 @@ TensorRT-LLM を例に、バックエンドの追加と利用を説明します�
 > 以下は機能の実演用であり、性能を最適化した設定ではありません。性能調整は各バックエンドの公式ドキュメントを確認してください。
 
 1. TensorRT-LLM ドキュメントからリンクされた[リリースページ](https://catalog.ngc.nvidia.com/orgs/nvidia/teams/tensorrt-llm/containers/release)で、必要なイメージを探します。
-2. TensorRT-LLM イメージは、`trtllm-serve` で推論サービスを起動する必要があります。指定しないと対話シェルになります。`run_command` は `{{model_path}}`、`{{port}}`（必要に応じて `{{model_name}}`、`{{worker_ip}}`、`{{gpu_count}}`、`{{gpu_ids}}`）などのプレースホルダーに対応し、ワーカーへの配置時に実際の値へ置換されます。`{{gpu_count}}` と `{{gpu_ids}}` は配置先ワーカーに割り当てられた GPU を示します（カスタムバックエンドは単一ワーカーで動作します）。
+2. TensorRT-LLM イメージは、`trtllm-serve` で推論サービスを起動する必要があります。指定しないと対話シェルになります。`run_command` は `{{model_path}}`、`{{port}}`（必要に応じて `{{model_name}}`、`{{worker_ip}}`、`{{gpu_count}}`、`{{gpu_ids}}`）などのプレースホルダーに対応し、ワーカーへの配置時に実際の値へ置換されます。`{{gpu_count}}` と `{{gpu_ids}}` は配置先ワーカーに割り当てられた GPU を示します。
 3. Inference Backend ページで設定を追加します。YAML のインポートにも対応しています。例：
 ```yaml
 backend_name: TensorRT-LLM-custom
@@ -60,6 +60,44 @@ version_configs:
 ![カスタムバックエンドの画面](../assets/tutorials/using-custom-backend/custom-backend-running.png)
 Playground で会話できます。
 ![カスタムバックエンドの画面](../assets/tutorials/using-custom-backend/use-custom-backend-in-playground.png)
+
+### 互換エンジンを指定したカスタムバックエンド { #custom-backends-with-a-compatible-engine }
+
+以下の YAML をそれぞれ別のカスタムバックエンドとしてインポートします。例のイメージは、参加するすべての Worker が取得できる互換イメージに置き換えてください。`version_configs` のキーはイメージ設定を識別し、`default_version` はそのキーの一つを選択します。上流エンジンのバージョンを宣言するものではありません。デプロイ時は設定した名前でバックエンドを選択します。複数の Worker を使用するには、**Allow Distributed Inference Across Workers** を有効にし、自動スケジューリングを利用するか、複数の Worker の GPU を手動で選択します。GPUStack は選択したエンジンの起動とトポロジーに必要な引数を追加します。
+
+[互換エンジンの要件](../user-guide/inference-backend-management.md#compatible-engine)を参照してください。
+
+#### 例：独立した vLLM バックエンド { #example-independent-vllm-backend }
+
+```yaml
+backend_name: vendor-vllm-custom
+backend_family: vLLM
+default_version: 0.19.0-custom
+version_configs:
+  0.19.0-custom:
+    image_name: registry.example.com/team/vendor-vllm:0.19.0
+    custom_framework: cuda
+    entrypoint: vllm serve
+    run_command: '"{{model_path}}"'
+```
+
+vLLM を複数の Worker にデプロイする場合、イメージがマルチノードの multiprocessing に対応していれば、**Backend Parameters** に `--distributed-executor-backend=mp` を設定できます。`--distributed-executor-backend=ray` を使用する場合は、互換性のある Ray が含まれるイメージを使用してください。
+
+#### 例：独立した SGLang バックエンド { #example-independent-sglang-backend }
+
+```yaml
+backend_name: vendor-sglang-custom
+backend_family: SGLang
+default_version: 0.5.10-custom
+version_configs:
+  0.5.10-custom:
+    image_name: registry.example.com/team/vendor-sglang:0.5.10
+    custom_framework: cuda
+    entrypoint: sglang serve
+    run_command: '--model-path "{{model_path}}"'
+```
+
+`--nnodes`、`--node-rank`、`--dist-init-addr` など、SGLang のネイティブなマルチノード起動引数に対応したイメージを使用してください。マネージドルーティングには、選択したイメージに対する信頼できる `sglang-router` の依存関係メタデータも必要です。
 
 ## 高度な設定 { #advanced-configuration }
 

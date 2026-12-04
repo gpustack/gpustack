@@ -34,6 +34,7 @@ from gpustack.server.bus import Event, EventType
 from gpustack.schemas.workers import WorkerStateEnum
 from gpustack.server.controllers import model_members_stale, model_spec_digest
 from gpustack.utils import network
+from gpustack.utils.model_instance_workers import WORKLOAD_RESTART_COUNT_LABEL
 from gpustack.utils.process import terminate_multiprocessing_process
 from gpustack.worker.serve_manager import ServeManager
 from gpustack.worker.backends.base import InferenceServer
@@ -2170,7 +2171,9 @@ def test_instance_failure_does_not_starve_peers_or_prevent_retry(
             'GPUSTACK_MODEL_INFERENCE_HEALTH_CHECK_ENABLED': 'true',
             'GPUSTACK_MODEL_INFERENCE_HEALTH_CHECK_FAILURE_THRESHOLD': '1',
         }
-        monkeypatch.setattr(serve, '_probe_running_instance', lambda *args: False)
+        monkeypatch.setattr(
+            serve, '_probe_running_instance', lambda *args, **kwargs: False
+        )
     if operation == 'restart':
         serve._pending_model_instance_errors = {
             instance.id: {'state': ModelInstanceStateEnum.ERROR}
@@ -2796,6 +2799,95 @@ def test_failed_state_write_keeps_workload_without_tracked_process(manager):
     _terminate_mock().assert_not_called()
 
 
+@pytest.mark.parametrize('manager', [1], indirect=True)
+@pytest.mark.parametrize(
+    'observed, current, response_code, log',
+    [
+        ('3', 3, 200, None),
+        ('2', 3, None, 'Ignoring stale Router CPU rejection'),
+        ('3', 4, None, 'Ignoring stale Router CPU rejection'),
+        (None, 4, None, 'Ignoring stale Router CPU rejection'),
+        (None, 3, 200, None),
+        ('invalid', 3, None, 'invalid workload restart-count label'),
+        ('3', 3, 409, 'Server declined Router CPU rejection'),
+    ],
+)
+def test_router_cpu_report_uses_observed_workload_generation(
+    manager, observed, current, response_code, log, caplog
+):
+    serve, client = manager
+    instance = _instance()
+    instance.role = 'router'
+    instance.distributed_servers = None
+    instance.restart_count = 3
+    instance.state = ModelInstanceStateEnum.STARTING
+    client.model_instances.list.return_value = SimpleNamespace(items=[instance])
+    client.model_instances.get.return_value = instance.model_copy(
+        update={'restart_count': current}
+    )
+    workload = SimpleNamespace(
+        state=WorkloadStatusStateEnum.FAILED,
+        state_message="Node didn't have enough resource: cpu, requested: 2000",
+        labels={} if observed is None else {WORKLOAD_RESTART_COUNT_LABEL: observed},
+    )
+    if response_code == 409:
+        client.model_instances.update.side_effect = HTTPException(
+            409, 'Conflict', 'CPU rejection does not match the active Router'
+        )
+    with (
+        patch('gpustack.worker.serve_manager.get_workload', return_value=workload),
+        caplog.at_level('DEBUG', logger='gpustack.worker.serve_manager'),
+    ):
+        serve.sync_model_instances_state()
+
+    if observed == 'invalid':
+        client.model_instances.get.assert_not_called()
+    else:
+        client.model_instances.get.assert_called_with(id=instance.id, use_cache=False)
+    if response_code is not None:
+        client.model_instances.update.assert_called_once()
+        updated = client.model_instances.update.call_args.kwargs['model_update']
+        assert updated.restart_count == 3
+        assert updated.state is ModelInstanceStateEnum.ERROR
+        assert updated.state_message.startswith('OutOfcpu:')
+    else:
+        client.model_instances.update.assert_not_called()
+    serve._update_model_instance.assert_not_called()
+    if log is not None:
+        assert log in caplog.text
+        assert 'OutOfcpu:' in caplog.text
+        assert 'Failed to sync model instance' not in caplog.text
+
+
+@pytest.mark.parametrize('manager', [1], indirect=True)
+@pytest.mark.parametrize('local_restart', [False, True])
+def test_router_status_uses_observed_generation(manager, monkeypatch, local_restart):
+    serve, client = manager
+    observed = _instance()
+    observed.role = 'router'
+    observed.distributed_servers = None
+    observed.restart_count = 3
+    monkeypatch.setattr(
+        serve,
+        '_update_model_instance',
+        ServeManager._update_model_instance.__get__(serve),
+    )
+    client.model_instances.get.return_value = observed.model_copy(
+        update={'restart_count': 5}
+    )
+    fields = (
+        {'state': ModelInstanceStateEnum.SCHEDULED, 'restart_count': 4}
+        if local_restart
+        else {'state': ModelInstanceStateEnum.ERROR}
+    )
+
+    serve._report_model_instance(observed, **fields)
+
+    update = client.model_instances.update.call_args.kwargs['model_update']
+    assert update.state == fields['state']
+    assert update.restart_count == (4 if local_restart else 3)
+
+
 def test_failed_state_write_cancels_queued_recovery_of_running_workload(manager):
     serve, _ = manager
     instance = _failing_state_write(serve)
@@ -3050,29 +3142,17 @@ async def test_launch_callback_keeps_worker_api_event_loop_available(manager):
     assert calls == ["worker API responded"]
 
 
-def test_failed_launch_releases_ports_before_provisioning(manager):
+def test_failed_backend_lookup_reports_error_without_reserving_ports(manager):
     serve, _ = manager
     instance = _instance()
     serve._inference_backend_manager.get_backend_by_name.side_effect = RuntimeError(
         "backend unavailable"
     )
-    with patch("gpustack.worker.serve_manager.delete_workload"):
+    with patch("gpustack.worker.serve_manager.delete_workload") as delete:
         serve._start_model_instance(instance)
+
+    delete.assert_not_called()
     assert instance.id not in serve._assigned_ports
-
-
-def test_failed_launch_reports_error_even_when_cleanup_fails(manager):
-    serve, _ = manager
-    instance = _instance()
-    serve._inference_backend_manager.get_backend_by_name.side_effect = RuntimeError(
-        "backend unavailable"
-    )
-    with patch(
-        "gpustack.worker.serve_manager.delete_workload",
-        side_effect=RuntimeError("runtime unavailable"),
-    ):
-        serve._start_model_instance(instance)
-    assert len(serve._assigned_ports[instance.id]) == 14
     update = serve._update_model_instance.call_args.kwargs
     if serve._worker_id == 1:
         assert update["state"] == ModelInstanceStateEnum.ERROR
@@ -3081,6 +3161,34 @@ def test_failed_launch_reports_error_even_when_cleanup_fails(manager):
         worker = update["distributed_servers.subordinate_workers.0"]
         assert worker.state == ModelInstanceStateEnum.ERROR
         assert "backend unavailable" in worker.state_message
+
+
+def test_failed_launch_reports_error_even_when_cleanup_fails(manager):
+    serve, _ = manager
+    instance = _instance()
+    with (
+        patch("gpustack.worker.serve_manager.multiprocessing.Process") as process,
+        patch(
+            "gpustack.worker.serve_manager.delete_workload",
+            side_effect=RuntimeError("runtime unavailable"),
+        ) as delete,
+    ):
+        process.return_value.start.side_effect = RuntimeError("provisioning failed")
+        serve._start_model_instance(instance)
+
+    process.return_value.start.assert_called_once_with()
+    delete.assert_called_once_with(
+        instance.get_deployment_metadata(serve._worker_id).name
+    )
+    assert len(serve._assigned_ports[instance.id]) == 14
+    update = serve._update_model_instance.call_args.kwargs
+    if serve._worker_id == 1:
+        assert update["state"] == ModelInstanceStateEnum.ERROR
+        assert "provisioning failed" in update["state_message"]
+    else:
+        worker = update["distributed_servers.subordinate_workers.0"]
+        assert worker.state == ModelInstanceStateEnum.ERROR
+        assert "provisioning failed" in worker.state_message
 
 
 def test_cleanup_does_not_release_ports_on_authoritative_read_failure(manager):
@@ -3113,6 +3221,69 @@ def test_reconnect_snapshot_cannot_reap_an_instance_still_assigned(manager):
         serve.sync_model_instances_state()
     delete.assert_not_called()
     assert len(serve._assigned_ports[instance.id]) == 14
+
+
+def test_reap_cannot_delete_router_reassigned_during_reconciliation(manager):
+    serve, clientset = manager
+    old = _instance().model_copy(
+        update={
+            'role': 'router',
+            'worker_id': serve._worker_id,
+            'distributed_servers': None,
+            'restart_count': 1,
+        }
+    )
+    remote = old.model_copy(update={'worker_id': 3, 'restart_count': 2})
+    replacement = old.model_copy(update={'name': 'router-1-3-rr', 'restart_count': 3})
+    serve._model_instance_by_instance_id[old.id] = old
+
+    def list_instances(**kwargs):
+        if not kwargs.get('use_cache', True):
+            serve._model_instance_by_instance_id[old.id] = replacement
+        return SimpleNamespace(items=[remote])
+
+    clientset.model_instances.list.side_effect = list_instances
+    with patch('gpustack.worker.serve_manager.delete_workload') as delete:
+        serve.sync_model_instances_state()
+
+    delete.assert_not_called()
+    assert serve._model_instance_by_instance_id[old.id] is replacement
+
+
+@pytest.mark.parametrize('event_type', [EventType.CREATED, EventType.UPDATED])
+def test_router_returning_to_same_worker_stops_retired_workload(manager, event_type):
+    serve, clientset = manager
+    old = _instance().model_copy(
+        update={
+            'role': 'router',
+            'worker_id': serve._worker_id,
+            'distributed_servers': None,
+            'restart_count': 1,
+        }
+    )
+    replacement = old.model_copy(
+        update={
+            'name': 'router-1-2-rr',
+            'restart_count': 2,
+            'state': ModelInstanceStateEnum.SCHEDULED,
+        }
+    )
+    serve._model_instance_by_instance_id[old.id] = old
+    clientset.model_instances.get.return_value = replacement
+    deleted = []
+
+    def start(mi):
+        assert mi.name == replacement.name
+        assert deleted[0] == old.name
+
+    with (
+        patch(
+            'gpustack.worker.serve_manager.delete_workload', side_effect=deleted.append
+        ),
+        patch.object(serve, '_start_model_instance', side_effect=start) as launch,
+    ):
+        serve._dispatch_model_instance_event(Event(type=event_type, data=replacement))
+        launch.assert_called_once()
 
 
 def test_recreation_can_retry_after_old_instance_finishes_cleanup(manager):
@@ -3456,6 +3627,8 @@ def test_edit_after_recovery_decision_blocks_actual_launch(manager, role):
     instance.state = ModelInstanceStateEnum.ERROR
     assert serve._auto_restart_enabled(instance)
     instance.state = ModelInstanceStateEnum.SCHEDULED
+    instance.worker_id = serve._worker_id
+    clientset.model_instances.get.return_value = instance.model_copy(deep=True)
     clientset.models.get.return_value = serve._get_model.return_value.model_copy(
         update={"stale": True}
     )
@@ -3791,6 +3964,7 @@ def test_group_can_launch_and_recover_between_actual_version_writeback_requests(
 
     serve._update_model_instance.side_effect = persist_manager_update
     backend = SimpleNamespace(
+        _backend_family=BackendEnum.VLLM,
         _clientset=clientset,
         _model_instance=waiting,
         _config=SimpleNamespace(data_dir="/tmp"),
@@ -3812,6 +3986,7 @@ def test_group_can_launch_and_recover_between_actual_version_writeback_requests(
 
     clientset.models.update.side_effect = persist_model
     writer = SimpleNamespace(
+        _backend_family=BackendEnum.VLLM,
         _clientset=clientset,
         _model=model.model_copy(deep=True),
         _model_spec=model.model_copy(deep=True),
@@ -4176,6 +4351,31 @@ def test_stale_start_snapshot_cannot_launch_after_legacy_stop_intent(
     stop.assert_called_once()
 
 
+@pytest.mark.parametrize(
+    'change',
+    [{}, {'worker_id': 3}, {'restart_count': 2}],
+    ids=['current-assignment', 'moved', 'new-generation'],
+)
+def test_router_start_requires_current_assignment(manager, change):
+    serve, client = manager
+    mi = _instance()
+    mi.role = 'router'
+    mi.worker_id = serve._worker_id
+    mi.restart_count = 1
+    mi.state = ModelInstanceStateEnum.STARTING
+    mi.distributed_servers = None
+    client.model_instances.get.return_value = mi.model_copy(update=change)
+
+    with patch.object(serve, '_launch_model_instance') as launch:
+        serve._start_model_instance(mi)
+
+    client.model_instances.get.assert_called_once_with(id=mi.id, use_cache=False)
+    if change:
+        launch.assert_not_called()
+    else:
+        launch.assert_called_once_with(mi)
+
+
 def _sglang_local_components(state):
     worker_id = state.serve._worker_id
     primary = worker_id == state.instance.worker_id
@@ -4446,7 +4646,7 @@ def test_managed_sglang_starts_preparer_without_waiting_for_peer_health(
         backend='SGLang',
         backend_parameters=['--dp=4'],
     )
-    state.serve._get_model = lambda current: model
+    state.serve._get_model = lambda current, *, bind_family=True: model
     coordinator = MagicMock()
     coordinator.availability.return_value = [
         SimpleNamespace(
@@ -4642,6 +4842,7 @@ def test_smg_stop_keeps_engine_and_port_claims(smg, worker_state):
 @pytest.mark.parametrize('public_model', [False, True])
 def test_smg_server_pending_attempt_creates_only_cpu_and_is_adopted(smg, public_model):
     s = smg
+    s.serve._config.log_pod_release = "trace-test"
     if public_model:
         from gpustack.schemas.models import ModelPublic
 
@@ -4682,6 +4883,7 @@ def test_smg_server_pending_attempt_creates_only_cpu_and_is_adopted(smg, public_
         assert plan.name == item.name
         assert plan.containers[0].image == 'mirror/engine:v1'
         assert plan.labels['gpustack.ai/component-attempt'] == '1'
+        assert plan.labels['gpustack.ai/log-role'] == 'router'
 
 
 @pytest.mark.parametrize('unknown', ['list', 'lookup', 'worker', 'delete_pending'])
@@ -4849,6 +5051,7 @@ def test_initial_cpu_create_failure_keeps_already_created_engine(smg):
     s = smg
     if s.serve._worker_id != 1:
         return
+    s.serve._config.log_pod_release = "trace-test"
     local = _local_manifest(s)
     for w in local:
         w.state = ModelInstanceWorkloadStateEnum.PENDING
@@ -4866,6 +5069,10 @@ def test_initial_cpu_create_failure_keeps_already_created_engine(smg):
 
     s.create.side_effect = fail_cpu
     assert s.serve._start_managed_workloads(s.instance, local, _managed_plans(local))
+    assert {
+        plan.labels['gpustack.ai/component-kind']: plan.labels['gpustack.ai/log-role']
+        for (plan,), _kwargs in s.create.call_args_list
+    } == {'sglang_engine': 'engine', 'sglang_smg': 'router'}
     assert any(w.name == 'engine-1' for w in s.runtime)
     assert not s.serve._managed_stopping
     assert all(not c.args[0].startswith('engine') for c in s.delete.call_args_list)
@@ -5174,6 +5381,31 @@ def test_legacy_stop_reaps_owned_zombie_before_orphan_identity_scan(
     assert s.serve._legacy_stop_runtime_absent(mi, {'legacy-router'}) is True
     owned.join.assert_called_once_with(timeout=0)
     terminate.assert_not_called()
+
+
+def test_legacy_router_cleanup_does_not_delete_replacement(managed, monkeypatch):
+    s = managed
+    old = s.instance
+    old.role = 'router'
+    old.distributed_servers = None
+    labels = {'gpustack.ai/model-instance-id': str(old.id)}
+    retired = SimpleNamespace(name=old.name, labels=labels)
+    replacement = SimpleNamespace(name=f'{old.name}-replacement', labels=labels)
+    s.runtime.append(retired)
+    remove = s.delete.side_effect
+
+    def delete_after_replacement_exists(name):
+        s.runtime.append(replacement)
+        remove(name)
+
+    s.delete.side_effect = delete_after_replacement_exists
+    monkeypatch.setattr(s.serve, '_legacy_preparers_absent', lambda _: True)
+
+    s.serve._legacy_stop_runtime_absent(old, {old.name})
+    s.serve._legacy_stop_runtime_absent(old, {old.name})
+
+    s.delete.assert_called_once_with(old.name)
+    assert s.runtime == [replacement]
 
 
 @pytest.mark.parametrize('event_type', [EventType.DELETED, EventType.UPDATED])

@@ -25,7 +25,7 @@ GPUStack 支持按集群管理 Worker，并提供多种集群类型。可以通�
    - `Specify the worker IP`，或让 Worker `Auto-detect the Worker IP`。确保 GPUStack Server 可以访问 Worker IP。
    - 为 Worker 容器指定 `Additional Volume Mount`。此挂载路径可以用于复用已有模型文件。
 
-7. 执行 `Run command`，创建并启动 Worker 容器。复制 Bash 脚本并在你的环境中运行。
+7. 在 `Run command` 中复制生成的命令，并在 Worker 节点上运行。自行编写命令时，可通过 `--token` 传入集群注册令牌，也可在 Worker 容器中设置 `GPUSTACK_TOKEN`。
 
 集群创建后也可以添加 Worker。
 
@@ -309,6 +309,7 @@ image_name_override: "gpustack/gpustack:main"
 image_repo: "gpustack/gpustack"
 # ========= service & networking ===========
 worker_ifname: en0
+# kv_transfer_ifname: "ens5f0"
 worker_port: 10150
 worker_metrics_port: 10151
 disable_worker_metrics: false
@@ -326,6 +327,8 @@ enable_hf_transfer: false
 insecure_tls: false
 ```
 
+`kv_transfer_ifname` 用于设置内置 vLLM NIXL 和 SGLang NIXL 部署在集群内传输 KV 缓存时的默认设备。如果节点的接口名称不同，请通过 **编辑节点**为各节点选择本机设备。参见 [KV 传输接口](pd-disaggregation.md#the-kv-transfer-interface)。
+
 上方 YAML 列出了 `Worker Configuration YAML` 当前支持的全部选项。各选项的含义参见完整的 GPUStack [配置文件文档](../cli-reference/start.md#config-file)。`proxy_mode` 选项控制 GPUStack Server 访问 Worker 的方式，参见 [Worker 连接模式](#worker-connection-modes)。
 
 `container_namespace` 用于替换 GPUStack 默认 Worker、Runner 和 Runtime 镜像的 `gpustack` 命名空间。例如，将集群的 `Default Container Registry` 设置为 `registry.example.com`，并设置 `container_namespace: gpustack-ai` 后，默认 Worker 镜像解析为 `registry.example.com/gpustack-ai/gpustack:<version>`，Runner 和 Runtime 镜像分别解析到 `registry.example.com/gpustack-ai/runner` 和 `registry.example.com/gpustack-ai/runtime` 下。显式设置的 `image_name_override` 优先于此配置；显式设置的集群 `image_repo` 仅覆盖 Worker 镜像，Runner 和 Runtime 镜像仍使用 `container_namespace`。
@@ -341,6 +344,10 @@ insecure_tls: false
 - `tunnel`——Worker 保持一条到 GPUStack Server 的**出站** WebSocket 连接，GPUStack Server 仅通过该隧道访问 Worker。Worker 无法接受来自 GPUStack Server 的入站连接时，请使用此模式。
 
 GPUStack Server 内嵌 Worker 默认为 `direct`，独立 Worker 默认为 `worker`。
+
+!!! note
+
+    无论使用哪种代理模式，在 Kubernetes 部署中 Worker 的 `--server-url`（注册、心跳、watch 以及 tunnel WebSocket）都应**不经过 Higress 网关**直达 Server：若指向网关的 ingress 地址，网关重启或被 OOMKill 会让所有 Worker 同时断连，后果见 [Worker 直连 Server](../installation/helm.md#connecting-workers-directly-to-the-server)。优先使用 Server 的集群内 Service 地址。Docker 与嵌入式部署有所不同：那里 Server 的 `port`（默认 80）本身就是嵌入式 Higress 监听端口，API 监听在 `api_port`（默认 30080），因此默认的 Add Worker 命令（使用请求 Host）会让 Worker 经由网关连接；只有在 Worker 能访问 API 端口时才把它用于 `--server-url`。
 
 ### 隧道模式（Worker 位于防火墙或 NAT 后） { #tunnel-mode-worker-behind-a-firewall-or-nat }
 

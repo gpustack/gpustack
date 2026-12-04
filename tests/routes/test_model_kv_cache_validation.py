@@ -24,6 +24,8 @@ from gpustack.schemas.models import (
     ExtendedKVCacheConfig,
     KVCacheModeEnum,
     RoleSpec,
+    BackendEnum,
+    SourceEnum,
 )
 
 OWNER_PRINCIPAL = 42
@@ -43,6 +45,8 @@ def _fake_lookup(provider):
 
 def _model_in(ext, backend=None, distributed=False, backend_version=None, roles=None):
     return SimpleNamespace(
+        source=SourceEnum.HUGGING_FACE,
+        huggingface_filename=None,
         extended_kv_cache=ext,
         backend=backend,
         distributed_inference_across_workers=distributed,
@@ -233,7 +237,10 @@ async def test_shared_allows_distributed_permission_flag(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_shared_rejects_cluster_without_supported_accelerator(monkeypatch):
+@pytest.mark.parametrize("backend", [BackendEnum.VLLM, "community-vllm"])
+async def test_shared_rejects_cluster_without_supported_accelerator(
+    monkeypatch, backend
+):
     """A cluster whose accelerators are all outside the provider's
     framework-scoped integrations would degrade on every instance —
     caught at creation instead."""
@@ -243,9 +250,11 @@ async def test_shared_rejects_cluster_without_supported_accelerator(monkeypatch)
         frameworks=["cuda"],
         workers=[_worker("cann"), _worker()],
     )
+    model = _model_in(_shared_ext(), backend=backend)
+    backend_families = {"community-vllm": BackendEnum.VLLM}
     with pytest.raises(BadRequestException) as exc_info:
         await models_route.validate_shared_kv_cache(
-            MagicMock(), _model_in(_shared_ext()), OWNER_PRINCIPAL, 1
+            MagicMock(), model, OWNER_PRINCIPAL, 1, backend_families=backend_families
         )
 
     assert "cann" in exc_info.value.message
@@ -1001,6 +1010,10 @@ async def test_active_cache_references_are_protected_and_validated(
     'backend,version,allowed',
     [
         ('SGLang', None, True),
+        ('community-sglang', '0.26.0', True),
+        ('community-sglang', '0.24.1', True),
+        ('community-sglang', 'nightly', True),
+        ('community-sglang', '0.23.0-custom', True),
         (None, '0.26.0', True),
         (None, None, False),
         (None, '0.24.1', False),
@@ -1021,13 +1034,18 @@ async def test_cache_version_checks_follow_role_backend_ownership(
         backend_version='0.24.1',
         roles=[_role('prefill', backend=backend, backend_version=version)],
     )
+    backend_families = {'community-sglang': BackendEnum.SGLANG}
     if allowed:
         await models_route.validate_shared_kv_cache(
-            MagicMock(), model, OWNER_PRINCIPAL, 1
+            MagicMock(), model, OWNER_PRINCIPAL, 1, backend_families=backend_families
         )
     else:
         with pytest.raises(BadRequestException) as exc:
             await models_route.validate_shared_kv_cache(
-                MagicMock(), model, OWNER_PRINCIPAL, 1
+                MagicMock(),
+                model,
+                OWNER_PRINCIPAL,
+                1,
+                backend_families=backend_families,
             )
         assert '0.24.1' in exc.value.message

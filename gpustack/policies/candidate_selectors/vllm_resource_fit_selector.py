@@ -5,6 +5,7 @@ import logging
 from math import ceil
 import re
 from typing import Dict, List, Optional, Tuple
+from gpustack.utils.inference_backend import ScopedBackendFamilies
 from gpustack.policies.resource_view import ResourceView
 from gpustack.policies.lookup_table import estimate_offloaded_lookup_bytes
 from gpustack.policies.base import (
@@ -42,8 +43,6 @@ from gpustack.config import Config
 from gpustack.utils.command import (
     find_bool_parameter,
     find_parameter,
-    find_int_parameter,
-    resolve_executor_backend,
 )
 from gpustack.utils.unit import byte_to_gib
 from gpustack.validation.pd.roles import validate_managed_pd_topology
@@ -53,6 +52,7 @@ from gpustack.utils.vllm_topology import (
     vllm_lb_mode,
     managed_lb_parallelism,
     manual_dp_enabled,
+    model_executor_backend,
 )
 
 logger = logging.getLogger(__name__)
@@ -82,9 +82,18 @@ class VLLMResourceFitSelector(ScheduleCandidatesSelector):
         model: Model,
         model_instances: List[ModelInstance],
         *,
+        backend_family: Optional[str] = None,
+        families_by_owner: Optional[ScopedBackendFamilies] = None,
         resource_view: ResourceView,
     ):
-        super().__init__(cfg, model, model_instances, resource_view=resource_view)
+        super().__init__(
+            cfg,
+            model,
+            model_instances,
+            resource_view=resource_view,
+            backend_family=backend_family,
+            families_by_owner=families_by_owner,
+        )
 
         self._vram_claim = 0
         self._ram_claim = 0
@@ -312,7 +321,7 @@ class VLLMResourceFitSelector(ScheduleCandidatesSelector):
         await self._init_model_parameters(workers)
 
         offloaded_weights = estimate_offloaded_lookup_bytes(
-            self._model, self._pretrained_config
+            self._model, self._pretrained_config, backend_family=self._backend_family
         )
         estimate_kwargs = (
             {"offloaded_weights": offloaded_weights} if offloaded_weights else {}
@@ -486,22 +495,22 @@ class VLLMResourceFitSelector(ScheduleCandidatesSelector):
         PCP replicas retain independent TP-sharded tables; when PCP spans nodes,
         count only the replicas that can reside on each worker.
         """
-        user = parse_user_parallelism(self._model.backend_parameters)
+        user = parse_user_parallelism(self._model.backend_parameters, last_wins=True)
         pcp = user.pcp or 1
         if pcp == 1:
             return [1] * len(gpu_per_node)
         tp = user.tp or 1
-        if (
-            len(gpu_per_node) > 1
-            and resolve_executor_backend(
-                self._model.backend_parameters,
-                self._model.backend_version,
-                self._model.image_name,
-            )
-            == "mp"
-        ):
+        if len(gpu_per_node) > 1 and model_executor_backend(self._model) == "mp":
             try:
-                tp = validate_multinode_topology(gpu_per_node, user).tp
+                if (
+                    not manual_dp_enabled(self._model.env)
+                    and vllm_lb_mode(self._model.backend_parameters) != "internal"
+                ):
+                    tp = managed_lb_parallelism(
+                        self._model.backend_parameters, gpu_per_node
+                    ).tp
+                else:
+                    tp = validate_multinode_topology(gpu_per_node, user).tp
             except ValueError:
                 if not self._selected_gpu_workers:
                     raise
@@ -513,19 +522,20 @@ class VLLMResourceFitSelector(ScheduleCandidatesSelector):
         return [min(pcp, max(1, ceil(count / tp))) for count in gpu_per_node]
 
     def _auto_topology_valid(self, gpu_per_node: List[int]) -> bool:
-        """Validate automatic allocations against the MP executor's topology rules."""
+        """Validate automatic allocations against their launch topology rules."""
         if (
-            resolve_executor_backend(
-                self._model.backend_parameters,
-                self._model.backend_version,
-                self._model.image_name,
-            )
-            != "mp"
+            not manual_dp_enabled(self._model.env)
+            and vllm_lb_mode(self._model.backend_parameters) != "internal"
         ):
+            # Managed LB may split a rank across nodes differently from legacy MP.
+            # Its complete allocation is validated when building the candidate.
+            return True
+        if model_executor_backend(self._model) != "mp":
             return True
         try:
             validate_multinode_topology(
-                gpu_per_node, parse_user_parallelism(self._model.backend_parameters)
+                gpu_per_node,
+                parse_user_parallelism(self._model.backend_parameters, last_wins=True),
             )
         except ValueError as e:
             logger.debug("Skipping automatic GPU allocation %s: %s", gpu_per_node, e)
@@ -859,7 +869,16 @@ class VLLMResourceFitSelector(ScheduleCandidatesSelector):
             allocatable_vram = allocatable.vram.get(gpu.index, 0)
             total_allocatable_vram += allocatable_vram
 
-            if allocatable_vram / gpu.memory.total > self._gpu_memory_utilization:
+            # Compare with the bytes `_find_single_worker_gpu_claim` books on
+            # the card. Without a utilization the claim is whatever is left,
+            # so the card needs some VRAM left.
+            if self._gpu_memory_utilization > 0:
+                fits = allocatable_vram >= int(
+                    gpu.memory.total * self._gpu_memory_utilization
+                )
+            else:
+                fits = allocatable_vram > 0
+            if fits:
                 satisfied_gpu_count += 1
                 gpu_list.append(gpu)
 
@@ -1106,22 +1125,13 @@ class VLLMResourceFitSelector(ScheduleCandidatesSelector):
             )
 
     def _validate_arguments(self):
-        tp = find_int_parameter(
-            self._model.backend_parameters, ["tensor-parallel-size", "tp"]
-        )
+        tp = parse_user_parallelism(self._model.backend_parameters, last_wins=True).tp
         if msg := self._check_tp_size_divisibility(tp):
             raise ValueError(
                 msg + " Consider adjusting your tensor-parallel-size value."
             )
 
-        if (
-            resolve_executor_backend(
-                self._model.backend_parameters,
-                self._model.backend_version,
-                self._model.image_name,
-            )
-            == "mp"
-        ):
+        if model_executor_backend(self._model) == "mp":
             self._validate_mp_multinode_arguments()
 
     def _validate_mp_multinode_arguments(self):
@@ -1133,12 +1143,8 @@ class VLLMResourceFitSelector(ScheduleCandidatesSelector):
         deployment metadata is known; here we only catch contradictions
         detectable from backend_parameters alone.
         """
-        dp = find_int_parameter(
-            self._model.backend_parameters, ["data-parallel-size", "dp"]
-        )
-        dpl = find_int_parameter(
-            self._model.backend_parameters, ["data-parallel-size-local", "dpl"]
-        )
+        user = parse_user_parallelism(self._model.backend_parameters, last_wins=True)
+        dp, dpl = user.dp, user.dpl
 
         # Positivity of dp/dpl is already enforced at construction time by
         # get_world_size_from_backend_parameters (all backends), so here we only
@@ -1171,13 +1177,7 @@ def _create_candidate(
             else vllm_lb_mode(model.backend_parameters)
         )
         if mode in ("external", "multi_port_external", "hybrid") or (
-            len(selected_workers) > 1
-            and (
-                resolve_executor_backend(
-                    model.backend_parameters, model.backend_version, model.image_name
-                )
-                == "mp"
-            )
+            len(selected_workers) > 1 and (model_executor_backend(model) == "mp")
         ):
             gpu_per_node = [len(w.status.gpu_devices or []) for w in selected_workers]
             if mode in ("external", "multi_port_external", "hybrid"):
@@ -1187,7 +1187,8 @@ def _create_candidate(
                 validate_managed_pd_topology(model, topology)
             else:
                 validate_multinode_topology(
-                    gpu_per_node, parse_user_parallelism(model.backend_parameters)
+                    gpu_per_node,
+                    parse_user_parallelism(model.backend_parameters, last_wins=True),
                 )
     except ValueError as e:
         logger.info(

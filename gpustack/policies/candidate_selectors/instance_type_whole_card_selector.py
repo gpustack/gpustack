@@ -31,6 +31,7 @@ from __future__ import annotations
 import logging
 from typing import List, Optional
 
+from gpustack.utils.inference_backend import ScopedBackendFamilies
 from gpustack.policies.resource_view import ResourceView
 from gpustack.config.config import Config
 from gpustack.policies.base import ModelInstanceScheduleCandidate
@@ -77,8 +78,17 @@ class InstanceTypeWholeCardSelector(VGPUResourceFitSelector):
         cards_per_member: int = 1,
         *,
         resource_view: ResourceView,
+        backend_family: Optional[str] = None,
+        families_by_owner: Optional[ScopedBackendFamilies] = None,
     ):
-        super().__init__(config, model, model_instances, resource_view=resource_view)
+        super().__init__(
+            config,
+            model,
+            model_instances,
+            resource_view=resource_view,
+            backend_family=backend_family,
+            families_by_owner=families_by_owner,
+        )
         # Never below one: a member that occupies an accelerator occupies at
         # least one, and a zero here would make the claim empty and the worker
         # look free.

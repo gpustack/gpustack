@@ -1,5 +1,6 @@
 import inspect
 import asyncio
+from uuid import uuid4
 import logging
 import functools
 from typing import Any, Callable, Optional, TYPE_CHECKING
@@ -213,3 +214,13 @@ class locked_cached:
                 await self.set_in_cache(key, result)
 
         return result
+
+
+@locked_cached()
+async def evaluation_defaults_revision() -> str:
+    """Identify the catalog and backend definitions used to prepare evaluation defaults.
+
+    Invalidating this key on a write also retires results computed concurrently
+    from the old defaults, even if their evaluation finishes after the write.
+    """
+    return uuid4().hex

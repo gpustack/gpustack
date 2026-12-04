@@ -11,6 +11,7 @@ from sqlalchemy.orm.attributes import set_committed_value
 
 from gpustack.api.exceptions import (
     ConflictException,
+    ForbiddenException,
     HTTPException,
     InternalServerErrorException,
 )
@@ -26,8 +27,10 @@ from gpustack.schemas.links import (
     ModelInstanceModelFileLink,
     ModelInstanceDraftModelFileLink,
 )
+from gpustack.schemas.inference_backend import is_built_in_backend, is_custom_backend
 from gpustack.schemas.model_files import ModelFile
 from gpustack.schemas.models import (
+    find_role,
     BackendEnum,
     get_backend,
     ROUTER_DEFAULT_MEMORY,
@@ -37,8 +40,10 @@ from gpustack.schemas.models import (
     ModelInstanceStateEnum,
     ModelInstanceWorkload,
     ModelInstanceLegacyStop,
+    ModelInstanceUpdate,
     DistributedServers,
     ModelInstanceWorkloadStateEnum,
+    RouterCPURejection,
     member_worker_ids,
 )
 from gpustack.schemas.model_routes import (
@@ -62,6 +67,7 @@ from gpustack.schemas.clusters import Cluster
 from gpustack.schemas.workers import Worker, WorkerStateEnum
 from gpustack import envs
 from gpustack.utils.network import is_offline
+from gpustack.utils.name import router_recovery_workload_name
 from gpustack.server.cache import (
     delete_cache_by_key,
     locked_cached,
@@ -73,7 +79,9 @@ from gpustack.server.worker_allocated_cache import (
     invalidate_workers_allocated,
 )
 from gpustack.utils.usage_snapshots import propagate_user_rename
+from gpustack.utils.inference_backend import resolve_backend_family_name
 from gpustack.utils.model_instance_workers import (
+    requires_group_recovery,
     get_model_instance_workloads,
     has_model_instance_stop_barrier,
     requires_model_instance_stop_barrier,
@@ -81,8 +89,13 @@ from gpustack.utils.model_instance_workers import (
     get_model_instance_worker_match,
     model_instance_workloads_stopped,
     model_instance_legacy_stop,
-    requires_group_recovery,
-    calculate_group_recovery_policy,
+    router_cpu_rejection,
+    maintenance_inference_path_unavailable,
+    managed_workload_serving_apis,
+    model_instance_endpoints,
+    requires_group_recovery_for_model,
+    has_group_recovery_layout,
+    independent_recovery_backend,
 )
 
 logger = logging.getLogger(__name__)
@@ -1379,10 +1392,74 @@ class ModelInstanceService:
     async def ensure_recovery_policy(self, instance: ModelInstance) -> None:
         """Backfill a bound legacy round before exposing it to a Worker."""
         if (
-            calculate_group_recovery_policy(instance, None) is not None
+            has_group_recovery_layout(instance)
             and instance.distributed_servers.group_recovery is None
         ):
             await self.update(instance, {})
+
+    async def prepare_router_cpu_recovery(
+        self,
+        instance: ModelInstance,
+        update: ModelInstanceUpdate,
+        message: str,
+        worker: Optional[Worker],
+        principal_id: int,
+    ) -> dict:
+        """Atomically fence an admission failure reported by the assigned Worker."""
+        if (
+            worker is None
+            or worker.deleted_at is not None
+            or worker.cluster_id != instance.cluster_id
+            or worker.system_principal_id != principal_id
+        ):
+            raise ForbiddenException(message="CPU rejection requires a bound Worker")
+        if (
+            instance.worker_id != worker.id
+            or update.worker_id != worker.id
+            or (update.restart_count or 0) != (instance.restart_count or 0)
+            or instance.draining_since is not None
+            or instance.spans_workers
+            or get_model_instance_workloads(instance) is not None
+            or instance.state
+            not in (
+                ModelInstanceStateEnum.STARTING,
+                ModelInstanceStateEnum.RUNNING,
+                ModelInstanceStateEnum.UNREACHABLE,
+                ModelInstanceStateEnum.ERROR,
+            )
+        ):
+            raise ConflictException(
+                message="CPU rejection does not match the active Router"
+            )
+        # Do not apply unrelated fields from a legacy snapshot, including a
+        # snapshot that was read before the Server installed the stop barrier.
+        if model_instance_legacy_stop(instance) is not None:
+            return {}
+        source = {"state": ModelInstanceStateEnum.ERROR, "state_message": message}
+        supports_recovery = worker.status is not None and getattr(
+            worker.status, "supports_router_cpu_recovery", False
+        )
+        if not supports_recovery:
+            return source
+        model = await Model.one_by_id(self.session, instance.model_id, refresh=True)
+        if (
+            model is None
+            or model.deleted_at is not None
+            or not model.restart_on_error
+            or model.replicas == 0
+            or model.restarting_since is not None
+            or model.stale
+        ):
+            return source
+
+        servers = await self._legacy_stop_servers(instance, {worker.id: principal_id})
+        previous = router_cpu_rejection(instance)
+        servers.router_cpu_rejection = RouterCPURejection(
+            worker_ids=sorted({worker.id, *(previous.worker_ids if previous else [])}),
+            message=message,
+        )
+        source["distributed_servers"] = servers
+        return source
 
     async def _prepare_recovery_policy(self, instance, source):
         fields = (
@@ -1394,16 +1471,19 @@ class ModelInstanceService:
         # Policy calculation must not mark incoming values as already persisted.
         values = {key: getattr(instance, key) for key in type(instance).model_fields}
         candidate = ModelInstance(**{**values, **fields})
-        if calculate_group_recovery_policy(candidate, None) is None:
+        if not has_group_recovery_layout(candidate):
             return source
         servers = candidate.distributed_servers.model_copy(deep=True)
         new_round = (candidate.restart_count or 0) != (instance.restart_count or 0)
         if not new_round and instance.distributed_servers is not None:
             servers.group_recovery = instance.distributed_servers.group_recovery
+            servers.recovery_backend = instance.distributed_servers.recovery_backend
         if new_round:
             # An old launch snapshot must not select the next launch's policy.
             servers.group_recovery = None
+            servers.recovery_backend = None
             servers.legacy_stop = None
+            servers.maintenance_pending_worker_ids = []
             fields['model_config_snapshot'] = None
             candidate.model_config_snapshot = None
         candidate.distributed_servers = servers
@@ -1413,7 +1493,25 @@ class ModelInstanceService:
                 raise ConflictException(
                     message='Model is unavailable for launch policy'
                 )
-            servers.group_recovery = requires_group_recovery(candidate, model)
+            role = find_role(model, candidate.role)
+            backend = get_backend(model, role)
+            family = (
+                await resolve_backend_family_name(
+                    self.session, backend, model.owner_principal_id, cached=False
+                )
+                if candidate.role != 'router' and backend == candidate.backend
+                else backend
+            )
+            servers.group_recovery = requires_group_recovery(
+                candidate, model, backend_family=family
+            )
+            if (
+                not is_built_in_backend(candidate.backend)
+                and servers.legacy_stop is None
+            ):
+                servers.recovery_backend = independent_recovery_backend(
+                    candidate, model, backend_family=family
+                )
         if (
             new_round
             and instance.distributed_servers is not None
@@ -1532,8 +1630,17 @@ class ModelInstanceService:
         return due
 
     async def _legacy_recovery(self, instance, allow_restart):
+        if (
+            router_cpu_rejection(instance) is not None
+            and model_instance_legacy_stop(instance) is not None
+        ):
+            if allow_restart and instance.draining_since is None:
+                return await self._managed_restart(instance, None)
+            return {}, None
         model = await Model.one_by_id(self.session, instance.model_id, refresh=True)
-        if model is None or not requires_group_recovery(instance, model):
+        if model is None or not await requires_group_recovery_for_model(
+            self.session, instance, model, cached=False
+        ):
             return {}, None
         if instance.draining_since is not None:
             return {}, None
@@ -1590,8 +1697,14 @@ class ModelInstanceService:
         self, instance: ModelInstance, workloads: List[ModelInstanceWorkload]
     ) -> bool:
         members = set(member_worker_ids(instance))
-        if not workloads or {item.worker_id for item in workloads} != members:
+        servers = instance.distributed_servers
+        if (
+            not workloads
+            or servers is None
+            or {item.worker_id for item in workloads} != members
+        ):
             return False
+        pending = set(servers.maintenance_pending_worker_ids)
         if any(
             item.component is not None and item.component.kind == "vllm_hybrid"
             for item in workloads
@@ -1604,7 +1717,7 @@ class ModelInstanceService:
                     for w in workloads
                 )
                 and bool(apis)
-                and all(w.component.ready for w in apis)
+                and all(w.component.ready or w.worker_id in pending for w in apis)
             )
         elif any(item.component is not None for item in workloads):
             engines = [
@@ -1626,40 +1739,141 @@ class ModelInstanceService:
                 and mains[0].component.ready
                 and len(smgs) == 1
                 and smgs[0].worker_id == instance.worker_id
-                and smgs[0].component.ready
+                and (smgs[0].component.ready or smgs[0].worker_id in pending)
                 and not smgs[0].component.stop_requested
                 and all(w.component is not None for w in workloads)
             )
         else:
             mains = [
-                placement
+                (item.worker_id, placement)
                 for item in workloads
                 for placement in item.dp_rank_placements
                 if placement.node_rank == 0
             ]
-            ready = bool(mains) and all(p.ready for p in mains)
+            ready = bool(mains) and all(
+                placement.ready or worker_id in pending
+                for worker_id, placement in mains
+            )
         if not ready or any(
             item.state != ModelInstanceWorkloadStateEnum.RUNNING for item in workloads
         ):
             return False
-        return await self._managed_workers_ready(members)
+        return await self._managed_workers_ready(members, instance=instance)
 
-    async def _managed_workers_ready(self, members: Set[int]) -> bool:
+    async def managed_maintenance_paths_unavailable(
+        self, instance: ModelInstance, worker: Worker
+    ) -> bool:
+        """Check serving paths while the caller holds the instance and Worker locks.
+
+        Workload observations remain unchanged. The triggering Worker's locked
+        facts are reused, and other API owners are read from current storage.
+        """
+        owners = {
+            endpoint.worker_id
+            for endpoint in model_instance_endpoints(
+                instance.model_copy(update={"state": ModelInstanceStateEnum.RUNNING})
+            )
+        }
+        if worker.id not in owners or not maintenance_inference_path_unavailable(
+            worker
+        ):
+            return False
+        others = owners - {worker.id}
+        workers = (
+            await Worker.all_by_ids(self.session, others, refresh=True)
+            if others
+            else []
+        )
+        by_id = {item.id: item for item in workers}
+        by_id[worker.id] = worker
+        return not any(
+            self._managed_inference_path_available(by_id.get(worker_id))
+            for worker_id in owners
+        )
+
+    @staticmethod
+    def _managed_worker_ready(
+        worker: Worker,
+        *,
+        allow_maintenance_disconnect: bool = False,
+        allow_maintenance_offline: bool = False,
+    ) -> bool:
+        return (
+            worker.deleted_at is None
+            and worker.state in (WorkerStateEnum.READY, WorkerStateEnum.MAINTENANCE)
+            and (
+                (
+                    allow_maintenance_offline
+                    and worker.state == WorkerStateEnum.MAINTENANCE
+                )
+                or not is_offline(
+                    worker.heartbeat_time, envs.WORKER_HEARTBEAT_GRACE_PERIOD
+                )[0]
+            )
+            and (
+                not worker.unreachable
+                or (
+                    allow_maintenance_disconnect
+                    and worker.state == WorkerStateEnum.MAINTENANCE
+                )
+            )
+        )
+
+    @classmethod
+    def _managed_inference_path_available(cls, worker: Optional[Worker]) -> bool:
+        if worker is None or worker.deleted_at is not None:
+            return False
+        if worker.state == WorkerStateEnum.MAINTENANCE:
+            return not maintenance_inference_path_unavailable(worker)
+        return cls._managed_worker_ready(worker)
+
+    async def _managed_workers_ready(
+        self, members: Set[int], *, instance: Optional[ModelInstance] = None
+    ) -> bool:
+        servers = instance.distributed_servers if instance is not None else None
+        if instance is not None and (servers is None or not servers.workloads):
+            return False
         workers = await Worker.all_by_ids(self.session, members, refresh=True)
         if {worker.id for worker in workers} != members:
             return False
-        for worker in workers:
-            if (
-                worker.deleted_at is not None
-                or worker.unreachable
-                or worker.state
-                not in (WorkerStateEnum.READY, WorkerStateEnum.MAINTENANCE)
-                or is_offline(
-                    worker.heartbeat_time, envs.WORKER_HEARTBEAT_GRACE_PERIOD
-                )[0]
-            ):
-                return False
-        return True
+        pending = set(servers.maintenance_pending_worker_ids) if servers else set()
+        retained_running = instance is not None and (
+            instance.state == ModelInstanceStateEnum.UNREACHABLE or bool(pending)
+        )
+        # Retained headless processes have no public inference path to restore.
+        # Include every declared API owner, including unconfirmed endpoints.
+        headless = (
+            members
+            - {
+                item.worker_id
+                for item in get_model_instance_workloads(instance) or []
+                if managed_workload_serving_apis(item)
+            }
+            if instance is not None
+            and instance.state == ModelInstanceStateEnum.UNREACHABLE
+            else set()
+        )
+        if not all(
+            self._managed_worker_ready(
+                worker,
+                allow_maintenance_disconnect=retained_running,
+                allow_maintenance_offline=worker.id in pending or worker.id in headless,
+            )
+            for worker in workers
+        ):
+            return False
+        if instance is None:
+            return True
+        owners = {
+            endpoint.worker_id
+            for endpoint in model_instance_endpoints(
+                instance.model_copy(update={"state": ModelInstanceStateEnum.RUNNING})
+            )
+        }
+        return any(
+            worker.id in owners and self._managed_inference_path_available(worker)
+            for worker in workers
+        )
 
     async def _managed_smg_reconcile(
         self,
@@ -1818,6 +2032,7 @@ class ModelInstanceService:
         # running; late reports for this generation fail after the locked bump.
         servers = instance.distributed_servers.model_copy(deep=True)
         servers.workloads = []
+        servers.maintenance_pending_worker_ids = []
         source = {
             "restart_count": count + 1,
             "last_restart_time": now,
@@ -1828,12 +2043,40 @@ class ModelInstanceService:
         if workloads is None:
             servers.workloads = None
             servers.legacy_stop = None
-            for worker in servers.subordinate_workers:
+            for worker in servers.subordinate_workers or []:
                 worker.state = ModelInstanceStateEnum.PENDING
                 worker.state_message = None
                 worker.pid = None
             source['pid'] = None
+            if rejection := router_cpu_rejection(instance):
+                # The stop ACK is committed before any Worker or claim changes.
+                servers.router_cpu_rejection = rejection.model_copy(
+                    update={"retry_pending": True}
+                )
+                source.update(
+                    # Runtime deletion is scoped by name, not Worker. Give each
+                    # handoff a name distinct from all previous generations.
+                    name=router_recovery_workload_name(instance.id, count + 1),
+                    state=ModelInstanceStateEnum.PENDING,
+                    state_message=rejection.message,
+                    worker_id=None,
+                    worker_name=None,
+                    worker_ip=None,
+                    worker_advertise_address=None,
+                    worker_ifname=None,
+                    port=None,
+                    ports=None,
+                    named_ports=None,
+                    router_peer_snapshot=None,
+                    model_config_snapshot=None,
+                    computed_resource_claim=None,
+                )
             return source, None
+        family = get_backend(model)
+        if instance.role is None:
+            family = await resolve_backend_family_name(
+                self.session, family, model.owner_principal_id, cached=False
+            )
         configuration_changed = False
         if not instance.group_id and instance.spec_digest:
             from gpustack.server.controllers import model_spec_digest
@@ -1844,7 +2087,9 @@ class ModelInstanceService:
             if configuration_changed:
                 # Every old task has stopped; preparation can reserve a new layout.
                 source.update(
-                    await self._managed_restart_configuration(instance, model)
+                    await self._managed_restart_configuration(
+                        instance, model, backend_family=family
+                    )
                 )
                 source.update(
                     port=None,
@@ -1861,20 +2106,26 @@ class ModelInstanceService:
             item.component is not None and item.component.kind == "sglang_engine"
             for item in workloads
         )
+        # An Engine manifest also identifies layouts whose independent
+        # backend declaration changed without changing the model spec.
+        sglang_layout = sglang_engines and (
+            family == BackendEnum.SGLANG
+            or (
+                instance.backend == get_backend(model)
+                and is_custom_backend(instance.backend)
+            )
+        )
         single_entry = (
             vllm_lb_mode(model.backend_parameters) == 'internal'
-            if get_backend(model) == BackendEnum.VLLM
-            else not sglang_smg_mode(model)
+            if family == BackendEnum.VLLM
+            else not sglang_smg_mode(model, backend_family=family)
         )
         if (
             instance.role is None
             and not instance.group_id
             and model.disaggregation is None
             and single_entry
-            and (
-                configuration_changed
-                or (sglang_engines and get_backend(model) == BackendEnum.SGLANG)
-            )
+            and (configuration_changed or sglang_layout)
         ):
             # All old tasks have stopped before the next launch changes its layout.
             servers.workloads = None
@@ -1888,7 +2139,11 @@ class ModelInstanceService:
         return source, None
 
     async def _managed_restart_configuration(
-        self, instance: ModelInstance, model: Model
+        self,
+        instance: ModelInstance,
+        model: Model,
+        *,
+        backend_family: Optional[str] = None,
     ) -> dict:
         """Rebind launch inputs and file associations after every old task stops."""
         from gpustack.utils.model_source import get_draft_model_source
@@ -1896,7 +2151,11 @@ class ModelInstanceService:
         draft_source = await get_draft_model_source(self.session, model)
         worker = await Worker.one_by_id(self.session, instance.worker_id)
         cache_config = await resolve_instance_cache_config_safe(
-            self.session, model, worker=worker, spans_workers=instance.spans_workers
+            self.session,
+            model,
+            worker=worker,
+            spans_workers=instance.spans_workers,
+            backend_family=backend_family,
         )
         # Cached files remain reusable; only this instance's old associations go.
         for link in (ModelInstanceModelFileLink, ModelInstanceDraftModelFileLink):

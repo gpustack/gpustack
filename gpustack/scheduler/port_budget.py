@@ -46,7 +46,12 @@ logger = logging.getLogger(__name__)
 
 
 def member_port_demand(
-    model, role: Optional[str], cards: int, gpu_per_node: Optional[List[int]] = None
+    model,
+    role: Optional[str],
+    cards: int,
+    gpu_per_node: Optional[List[int]] = None,
+    *,
+    backend_family: Optional[str] = None,
 ) -> int:
     """Ports one member of `role` occupies on the host it lands on.
 
@@ -64,17 +69,26 @@ def member_port_demand(
     the stricter of two checks that are supposed to be the same check.
     """
     return sum(
-        count for count, _ in member_port_requests(model, role, gpu_per_node or [cards])
+        count
+        for count, _ in member_port_requests(
+            model, role, gpu_per_node or [cards], backend_family=backend_family
+        )
     )
 
 
 def member_port_requests(
-    model: Model, role: Optional[str], allocation: List[int]
+    model: Model,
+    role: Optional[str],
+    allocation: List[int],
+    *,
+    backend_family: Optional[str] = None,
 ) -> List[Tuple[int, Optional[int]]]:
     """Ordered bands, including fixed listeners, as the Worker allocates them."""
     return [
         (count, fixed)
-        for _, count, fixed in model_port_requests(model, role, allocation)
+        for _, count, fixed in model_port_requests(
+            model, role, allocation, backend_family=backend_family
+        )
     ]
 
 
@@ -168,6 +182,8 @@ async def filter_candidates(
     workers: List[Worker],
     model_instances: Iterable[object],
     exclude_instance_id: Optional[int] = None,
+    *,
+    backend_family: Optional[str] = None,
 ) -> Tuple[List[ModelInstanceScheduleCandidate], List[str]]:
     """Remove candidates that cannot fit the same port layout on every member."""
     if not candidates:
@@ -182,7 +198,9 @@ async def filter_candidates(
             len(w.gpu_indexes or []) for w in candidate.subordinate_workers or []
         ]
         try:
-            requests = member_port_requests(model, role, counts)
+            requests = member_port_requests(
+                model, role, counts, backend_family=backend_family
+            )
         except (ValueError, PDPortScopeUnsupportedError) as error:
             messages.append(str(error))
             continue

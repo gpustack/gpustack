@@ -53,47 +53,53 @@ usually be faster without it.
 
 ### Independent role backends
 
-The deployment's backend, version, image and execution command are defaults for
-all three roles. Each role's **Backend** dropdown initially selects **Inherit
-deployment**, followed by the current backend and version or image. Changes to
-the deployment continue to apply while this option is selected. The deployment command is an engine default; Router command sources are resolved separately below.
+Prefill, Decode and Router can each use a different backend, version and image.
+**Deployment defaults** means the backend settings at the top of the deployment form.
 
-Select a specific backend on Prefill, Decode or Router to configure that role
-independently. Selecting the deployment's current backend copies its current
-launch configuration; selecting a different backend starts with that backend's
-defaults. All three roles offer the same backend list and fields as the deployment:
+**Inherit or configure a role separately**
 
-- Select a backend and version to use its configured runner image. **Auto**
-  selects a version independently of the deployment's version.
-- Select **Custom** to supply an image. P/D roles also require a command.
-  A Router in a built-in PD mode can leave it empty: GPUStack generates the
-  command after P/D is ready. The image tag or digest identifies its version.
-- Built-in backends that support custom images retain their image override
-  option and optional execution command.
+- Keep **Inherit deployment** to follow the deployment's backend, version and image.
+- To configure one role separately, select a backend in that role. Its backend, version, image and command are then a separate set of settings. Later changes to the deployment defaults do not change this set.
 
-For a Router, selecting the deployment's backend copies its image and version but leaves the command empty for the selected backend definition or PD recipe to supply. The deployment's inference command is never copied. Reselecting an already independent backend preserves any Router command you entered.
+For example, Prefill and Decode can keep using vLLM while Router uses a backend you registered for routing.
 
-An independent role keeps its selection when the deployment defaults change,
-including when its values initially match the defaults. Select **Inherit
-deployment** again to clear the role's backend overrides and resume inheritance. Parameters,
-environment, resources and scheduling retain their own existing settings.
+**Which setting takes priority?**
 
-For API clients, a non-null `roles[].backend` selects an independent group of
-`backend`, `backend_version`, `image_name` and `run_command`. Null version means
-Auto, and null image/command uses that backend's generated configuration. Set all
-four fields to null to inherit the deployment defaults. Existing API overrides
-that leave `backend` null continue to inherit unspecified fields individually.
+After selecting a backend for a role, use these rules. In a priority list, the first available value wins.
 
-The selected backend and version supply the Router image. Command priority is: the Router role's explicit command, the selected backend version's command, the backend's default command, then the PD recipe's command. This order applies to every backend, including built-in backends. Overriding only the image retains the recipe command. Custom commands without peer references use manual membership management; peer-dependent templates refresh by restarting the Router. The `custom` PD mode also leaves connector configuration to the operator.
+| Setting | Rule |
+| --- | --- |
+| Version | Use the role's selected version. **Auto** lets that role's backend choose a version; it does not use the deployment's version. |
+| Image | Image entered for the role → image configured for its backend/version → compatible GPUStack runner image. An image you enter is identified by its own tag or digest. |
+| Prefill / Decode command | A command entered for the role takes priority. Otherwise, GPUStack uses the selected inference backend's normal startup behavior. |
 
-Different images and versions must implement compatible connector protocols and
-KV layouts. Built-in PD recipes validate P/D engine compatibility. Router
-selection uses the same backend options without the P/D engine restrictions.
+Select **Custom** to provide an image directly. Prefill and Decode also need an execution command. Router uses the command priority below.
 
-Catalog connection arguments and tunable defaults are shown only when the command comes from the PD recipe.
+**Router command priority**
 
-A router is structurally one replica, so there is no count to set: a second
-would split the prefix cache and give the group two addresses.
+GPUStack checks these sources in order and uses the first available command:
+
+1. The execution command entered for the Router role.
+2. The execution command defined for the version selected on Router.
+3. The default execution command of the backend selected on Router.
+4. The Router command generated by the PD recipe.
+
+Items 2 and 3 come from the backend selected on Router itself. The same order applies to built-in, community and user-registered backends. Changing only the Router image keeps this command priority. If none of these sources provides a command, the deployment cannot be saved.
+
+**Backend parameters and environment variables**
+
+These are configured separately from the backend, version, image and command:
+
+- **Parameters:** a Prefill or Decode role's own list replaces the deployment's list. Router uses its own parameter list and appends it to the Router command. Backend default parameters are filled into the form when selecting a backend; the saved role list determines what is passed at startup.
+- **Environment variables.** When the deployment defines environment variables, each role offers an environment mode. New roles default to **Inherit and override**.
+    - **Inherit and override** (`env_mode: merge`) combines deployment and role variables. The role value wins for each matching key.
+    - **Use only role variables** (`env_mode: replace`) uses the role's own map. An empty role map supplies no user variables.
+
+    The selected mode stays saved when the deployment has no environment variables and the selector is hidden. With `env_mode` omitted or `null`, a role's `env: null` inherits the deployment map. An explicit map, including `{}`, replaces it.
+
+    Backend defaults loaded into the Prefill and Decode forms are saved as role values. Router uses the effective role environment first. The selected backend version, backend defaults, and applicable PD recipe defaults supply missing variables in that order.
+
+The backends and versions used by Prefill and Decode must meet the selected PD recipe's requirements. Any image you provide must contain the required startup program and support the matching connector protocol.
 
 ### Runtime Router command templates { #runtime-router-command-arguments }
 
@@ -127,7 +133,7 @@ my-router --listen {{worker_ip}} --listen-port {{port}}
 
 Only variable values, single-level loops over the endpoint/URL lists, and joining URL lists with a literal separator are supported. Unknown names and unsupported syntax are rejected on save; unavailable named ports fail startup. Arbitrary calls, imports, conditionals, nested loops and other filters are unavailable. Newlines separate arguments; this is an argv template, with no implicit shell execution. Substituted values remain atomic even when they contain spaces or quotes.
 
-Templates can reference explicitly configured environment values such as `{{ROUTER_CONFIG}}`. The Router uses its role-level environment when provided, otherwise the deployment environment; catalog defaults are merged underneath. Template runtime variables take precedence when names overlap.
+Templates can reference explicitly configured environment values such as `{{ROUTER_CONFIG}}`. The Router uses the effective environment determined by its environment mode, with catalog defaults applied at lower priority. Template runtime variables take precedence when names overlap.
 
 A Router inheriting the deployment configuration reuses its image/version but never its inference command, in any PD mode. An independently selected backend supplies its version-level `run_command` or `default_run_command`; its configured entrypoint and command retain their normal argument semantics. A role-level `run_command` is a complete invocation and overrides that entrypoint. If no command source is available, including in `custom` PD mode, the deployment is rejected with a missing-command error.
 
@@ -158,6 +164,22 @@ see while a group comes up:
 
 A group therefore reports `Partially ready` for a while before it serves, and
 that is the normal path rather than a fault.
+
+### Router CPU placement
+
+GPUStack compares the Router's CPU request (2 cores by default) with the
+Worker's reported CPU capacity, minus other PD Router reservations. A placement
+reserves CPU before its container is created. A Worker without CPU capacity
+telemetry is not eligible, and assignments from older versions without a CPU
+claim start counting when they are placed again.
+
+This is GPUStack's own resource accounting, not Kubernetes node headroom.
+Kubernetes may still reject a Pod with `OutOfcpu`. With **Restart on error**
+enabled, GPUStack keeps the reason. If the Worker supports stop confirmation,
+GPUStack waits for the old Pod to be removed and tries eligible Workers that
+have not rejected this Router in the current recovery cycle. After backoff it
+can start a new cycle when all eligible Workers have been tried. During a
+rolling upgrade, a Worker without stop confirmation still retries locally.
 
 ## Reading a group's state
 
@@ -195,8 +217,7 @@ While configuration changes are pending, failed group members are not
 automatically restarted, even with **Restart on error** enabled. Healthy members
 keep running, but the deployment becomes unavailable if a required role has no
 ready members. The configuration-change notice explains that automatic recovery
-is paused. A deployment with a scaling schedule resumes that schedule when
-started; it may wait for an active scheduling window before creating instances.
+is paused.
 
 Scaling changes each role's instance count without restarting the whole group,
 provided no configuration changes are pending. Router behavior depends on
@@ -314,23 +335,35 @@ for what that means on a cluster you brought yourself, including what it does
 
 ### The KV transfer interface
 
-The KV cache crosses the network on every request, and the interface it crosses
-matters. Left to itself, the transport layer will happily pick up a container
-bridge (`docker0`, `br-*`, `flannel.1`) and advertise an address the peer cannot
-reach — which fails as a connector error at handshake time, not as a
-configuration error.
+In built-in vLLM NIXL and SGLang NIXL deployments, UCX can pick a container bridge
+such as `docker0`, `br-*`, or `flannel.1`. If it advertises an address the peer
+cannot reach, the handshake fails. GPUStack resolves each worker's KV interface
+in this order.
 
-GPUStack derives the interface per worker:
+1. **KV Transfer Interface** in **Edit Worker**.
+2. The worker startup setting (`--kv-transfer-ifname`,
+   `GPUSTACK_KV_TRANSFER_IFNAME`, or `kv_transfer_ifname` in its local YAML).
+3. `kv_transfer_ifname` in the cluster's **Worker Configuration** YAML.
+4. Automatic detection. If multiple candidate interfaces are found, the
+   instance error lists them so you can specify the transfer interface.
 
-- **One routable interface** — it is used. Nothing to configure.
-- **Several routable interfaces** — GPUStack refuses to guess. Set
-  `--kv-transfer-ifname` (or the `kv_transfer_ifname` worker config key, or
-  `GPUSTACK_KV_TRANSFER_IFNAME`) on that worker to the interface carrying KV traffic. The
-  worker log lists the candidates it found.
+GPUStack treats a value containing only whitespace as unset. At instance startup,
+it trims whitespace around each comma-separated entry and passes device names
+and ports in their specified order to UCX via `UCX_NET_DEVICES`. Examples include
+the Linux interface `ens5f0`, the local RDMA HCA port `mlx5_2:1`, and a
+comma-separated device list such as `ens5f0,ens6f0`.
 
-Set it explicitly on any machine with more than one fabric — a management NIC
-plus an RDMA NIC is the common case, and the management NIC is almost never the
-right answer.
+GPUStack reads the Worker override and cluster default each time a Prefill or
+Decode instance starts, including during scale-out or recovery. Running
+instances use the device they resolved at startup. Restart the PD deployment to
+apply an edit to all its instances.
+
+### Ascend Mooncake networking
+
+In `vllm-ascend-mooncake`, the host-side handshake uses the Worker's registered
+IP (`worker_ip`) and the host interface that holds it (`Worker.ifname`). KV data
+travels through the NPU-side RoCE ports. GPUStack mounts the local
+`/etc/hccn.conf` into both Prefill and Decode containers.
 
 ### Ports
 
@@ -372,14 +405,26 @@ consumes nine of them. If you run several such members per host, widen
 
 ## Constraints
 
-Configuration that would produce a group serving wrong answers is rejected at
-save time rather than at run time:
+Supported tensor-parallel topologies depend on the engine version, model, and KV
+connector. An unsupported topology can fail at startup or during KV transfer.
+After both roles start, send an inference request and confirm that Decode
+receives remote KV.
+
+Set `GPUSTACK_SKIP_MODEL_EVALUATION` to a non-empty value such as `1` in the
+deployment's top-level `env` to continue the preview after model metadata
+evaluation errors. A catalog model spec can supply this value as a default.
+Deployment previews still validate inputs, report which roles must span
+machines, and estimate resources when possible.
+
+For PD, the flag skips the early accelerator type check and the P/D pairing
+checks during preview, save, and scheduler analysis. GPUStack still validates
+the deployment structure. Actual scheduling checks worker eligibility and
+allocates resources and ports.
+
+By default, GPUStack checks these settings when saving a deployment.
 
 - **Prefill and decode must declare the same context length.** No engine checks
   this, and a mismatch is invisible until a long prompt arrives.
-- **Decode's tensor parallelism must be at least prefill's.** The engine does
-  assert this, but reports it as an internal error inside decode rather than as
-  a configuration problem.
 - **Data type, KV cache data type, block size and KV cache layout must agree**
   between the two sides.
 - **A role's engine must be one the chosen mode can configure.** Mixing engines
@@ -400,10 +445,10 @@ KV representations. NIXL's recurrent-state transfer requires
 `VLLM_ALLOW_CHUNKED_LOCAL_ATTN_WITH_HYBRID_KV_CACHE` is checked together with the
 HMA flags. Explicit attention backend choices are also compared.
 
-A role with an unset environment inherits the deployment's environment; an
-explicit dictionary replaces it, including an empty dictionary. Model-dependent
-checks use the source configuration and role overrides. Unknown configurations,
-runtime versions and transfer layouts are reported through `pairing_unverified`.
+These checks use each role's effective environment according to its environment
+mode. Model-dependent checks also use the source configuration. Unknown
+configurations, runtime versions and transfer layouts are reported through
+`pairing_unverified`.
 Network addresses, ports, device names and performance settings may differ between
 roles. Experimental layout permutation remains subject to the engine's direction
 and HMA restrictions.

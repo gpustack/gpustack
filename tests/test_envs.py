@@ -64,6 +64,39 @@ def test_debug_enable_tracemalloc(envs_with, value, enabled):
     )
 
 
+@pytest.mark.parametrize(
+    "value,expected",
+    [
+        (None, "168h"),
+        ("", "168h"),
+        ("24h", "24h"),
+        ("invalid", "invalid"),
+    ],
+)
+def test_builtin_tempo_retention_is_validated_at_preparation(
+    envs_with, value, expected
+):
+    assert (
+        envs_with(GPUSTACK_BUILTIN_TEMPO_RETENTION=value).BUILTIN_TEMPO_RETENTION
+        == expected
+    )
+
+
+@pytest.mark.parametrize(
+    "value,expected",
+    [
+        (None, "[]"),
+        ("", "[]"),
+        ('["private"]', '["private"]'),
+        ("invalid", "invalid"),
+    ],
+)
+def test_log_redaction_patterns_are_validated_at_preparation(
+    envs_with, value, expected
+):
+    assert envs_with(GPUSTACK_LOG_REDACT_PATTERNS=value).LOG_REDACT_PATTERNS == expected
+
+
 def test_gpu_instance_finalizing_unreachable_tolerance(envs_with):
     """The finalizing tolerance defaults to 30 minutes and reads the environment."""
     assert (

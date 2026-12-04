@@ -2,7 +2,7 @@ import asyncio
 import httpx
 import contextlib
 from concurrent.futures import Future, ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from functools import partial, wraps
 import json
@@ -38,6 +38,7 @@ from gpustack.api.exceptions import HTTPException, NotFoundException
 from gpustack.config.config import Config
 from gpustack.config import registration
 from gpustack.logging import (
+    log_export_configured,
     RedirectStdoutStderr,
 )
 from gpustack.schemas.inference_backend import (
@@ -85,6 +86,7 @@ from gpustack.worker.log_sources import (
     list_log_sources,
 )
 from gpustack.worker.container_logs import ContainerLogPersister
+from gpustack.worker.log_export import EngineLogExport, pod_log_labels
 from gpustack.worker.model_meta import get_meta_from_running_instance
 from gpustack.client import ClientSet
 from gpustack.client.distributed_port_client import DistributedPortClient
@@ -116,23 +118,27 @@ from gpustack.schemas.models import (
     DistributedServerCoordinateModeEnum,
     ModelInstanceSubordinateWorker,
     CategoryEnum,
+    is_image_or_video_model,
     PortBand,
     member_worker_ids,
     RoleNameEnum,
     role_effective_model,
+    require_backend_family,
 )
 from gpustack.utils.model_instance_workers import (
+    WORKLOAD_RESTART_COUNT_LABEL,
     get_model_instance_workloads,
     model_instance_legacy_stop,
     has_model_instance_stop_barrier,
     managed_instance_update,
     requires_group_recovery,
-    calculate_group_recovery_policy,
+    has_group_recovery_layout,
     build_member_state_report,
     worker_workload_report,
     ModelInstanceTarget,
     ModelInstanceEndpoint,
     resolve_model_instance_endpoint,
+    router_cpu_rejection_message,
 )
 from gpustack.utils.vllm_topology import vllm_lb_mode
 from gpustack.schemas.workers import WorkerStateEnum
@@ -140,6 +146,7 @@ from gpustack.utils.model_ports import model_port_requests
 from gpustack.worker.pd_injection import band_specs_for
 from gpustack.server.bus import Event, EventType
 from gpustack.worker.inference_backend_manager import InferenceBackendManager
+from gpustack.utils.inference_backend import backend_family_from_definition
 
 logger = logging.getLogger(__name__)
 
@@ -373,6 +380,14 @@ class _LocalPortReservationChanged(RuntimeError):
         self.ports = ports
 
 
+def _same_readiness_assignment(observed, current) -> bool:
+    return (
+        observed.worker_id == current.worker_id
+        and (observed.restart_count or 0) == (current.restart_count or 0)
+        and get_model_instance_workloads(current) is None
+    )
+
+
 def _model_lifecycle(method, *, blocking: bool = True):
     @wraps(method)
     def serialized(self, *args, **kwargs):
@@ -431,6 +446,7 @@ class ServeManager(ContainerLogPersister):
     The mapping of model instance ID to the current generation of its log
     persistence threads. Replacing an entry retires the previous generation.
     """
+    _log_export: Optional[EngineLogExport] = None
     _log_persistence_lock: threading.Lock
     """
     Serializes starting and stopping log persistence, which both the watch
@@ -462,6 +478,8 @@ class ServeManager(ContainerLogPersister):
         self._worker_id_getter = worker_id_getter
         self._config = cfg
         self._serve_log_dir = f"{cfg.log_dir}/serve"
+        if log_export_configured(cfg) and not cfg.log_pod_release:
+            self._log_export = EngineLogExport(Path(cfg.log_dir))
         self._clientset_getter = clientset_getter
 
         self._provisioning_processes = {}
@@ -515,6 +533,7 @@ class ServeManager(ContainerLogPersister):
         # the state sync, for the optional periodic backstop. Starts "now" so
         # the first forced reconciliation is one full period in, not immediate.
         self._last_state_reconcile_time: float = time.time()
+        self._refresh_after_readiness_conflict = threading.Event()
 
         os.makedirs(self._serve_log_dir, exist_ok=True)
 
@@ -530,7 +549,7 @@ class ServeManager(ContainerLogPersister):
     def _managed_workload_labels(self, mi: ModelInstance) -> Dict[str, str]:
         return {
             "gpustack.ai/model-instance-id": str(mi.id),
-            "gpustack.ai/restart-count": str(mi.restart_count or 0),
+            WORKLOAD_RESTART_COUNT_LABEL: str(mi.restart_count or 0),
             "gpustack.ai/worker-id": str(self._worker_id),
         }
 
@@ -543,16 +562,33 @@ class ServeManager(ContainerLogPersister):
             "gpustack.ai/component-attempt": str(item.component.attempt),
         }
 
+    def _registered_workload_labels(
+        self, mi: ModelInstance, item: ModelInstanceWorkload
+    ) -> Dict[str, str]:
+        role = (
+            "router" if item.component and item.component.kind == "sglang_smg" else None
+        )
+        return {
+            **self._managed_workload_labels(mi),
+            **self._component_workload_labels(item),
+            **pod_log_labels(self._config, mi, self._worker_id, role=role),
+        }
+
     @staticmethod
-    def _managed_launcher_available(mi, model) -> bool:
+    def _managed_launcher_available(
+        mi, model, *, backend_family: Optional[str] = None
+    ) -> bool:
         from gpustack.utils.model_instance_workers import sglang_smg_mode
 
+        family = require_backend_family(
+            get_backend(model), backend_family, role=mi.role
+        )
         return (
-            get_backend(model) == BackendEnum.VLLM
+            family == BackendEnum.VLLM
             and mi.role in (None, "prefill", "decode")
             and vllm_lb_mode(model.backend_parameters)
             in ("external", "multi_port_external", "hybrid")
-        ) or (mi.role is None and sglang_smg_mode(model))
+        ) or (mi.role is None and sglang_smg_mode(model, backend_family=family))
 
     @staticmethod
     def _has_hybrid_components(mi: ModelInstance) -> bool:
@@ -648,7 +684,7 @@ class ServeManager(ContainerLogPersister):
         ):
             return False
         try:
-            restart = int(labels.get('gpustack.ai/restart-count', ''))
+            restart = int(labels.get(WORKLOAD_RESTART_COUNT_LABEL, ''))
         except (TypeError, ValueError):
             return False
         if not 0 <= restart < (mi.restart_count or 0):
@@ -879,8 +915,7 @@ class ServeManager(ContainerLogPersister):
                     )
                 plan.labels = {
                     **(plan.labels or {}),
-                    **self._managed_workload_labels(mi),
-                    **self._component_workload_labels(item),
+                    **self._registered_workload_labels(mi, item),
                 }
                 create_workload(plan)
                 if item.component is not None:
@@ -1210,8 +1245,7 @@ class ServeManager(ContainerLogPersister):
         plan = transform_workload_plan(self._config, plan, fallback)
         plan.labels = {
             **(plan.labels or {}),
-            **self._managed_workload_labels(current),
-            **self._component_workload_labels(item),
+            **self._registered_workload_labels(current, item),
         }
         # CPU preparation is pure and synchronous under the instance lifecycle
         # lock; a stop cannot acknowledge absence while this create is in flight.
@@ -1544,7 +1578,9 @@ class ServeManager(ContainerLogPersister):
         connection = self._managed_launches.get(key)
         if connection is None:
             model = self._get_model(mi)
-            if self._managed_launcher_available(mi, model):
+            if self._managed_launcher_available(
+                mi, model, backend_family=self._get_engine_family(mi, model)
+            ):
                 self._launch_model_instance(mi)
             return
         if not connection.poll():
@@ -1603,7 +1639,7 @@ class ServeManager(ContainerLogPersister):
             name
             for name, _ in engine_log_targets(mi, self._worker_id)
             if any(
-                (status.labels or {}).get('gpustack.ai/restart-count')
+                (status.labels or {}).get(WORKLOAD_RESTART_COUNT_LABEL)
                 == str(mi.restart_count or 0)
                 and getattr(status, 'loggable', None) != []
                 for status in observed.get(name, [])
@@ -1866,14 +1902,16 @@ class ServeManager(ContainerLogPersister):
         observed = list_workloads()
         if observed is None or not names:
             return False
-        names.update(
-            item.name
-            for item in observed
-            if (getattr(item, "labels", None) or {}).get(
-                "gpustack.ai/model-instance-id"
+        scoped_router = mi.role == RoleNameEnum.ROUTER.value and not mi.spans_workers
+        if not scoped_router:
+            names.update(
+                item.name
+                for item in observed
+                if (getattr(item, "labels", None) or {}).get(
+                    "gpustack.ai/model-instance-id"
+                )
+                == str(mi.id)
             )
-            == str(mi.id)
-        )
         for name in sorted(names):
             current = get_workload(name)
             owner = (getattr(current, "labels", None) or {}).get(
@@ -1964,15 +2002,21 @@ class ServeManager(ContainerLogPersister):
             self._assigned_ports.setdefault(mi.id, set()).update(
                 model_instance_ports(mi, self._worker_id)
             )
-            for known in (mi, local):
-                metadata = (
-                    known.get_deployment_metadata(self._worker_id) if known else None
-                )
-                if metadata is not None:
-                    names.add(metadata.name)
-            persistence = self._log_persistence.get(mi.id)
-            if getattr(persistence, 'workload_name', None):
-                names.add(persistence.workload_name)
+            if mi.role == RoleNameEnum.ROUTER.value and not mi.spans_workers:
+                # Another Router generation can share the instance ID, not this name.
+                names.add(mi.name)
+            else:
+                for known in (mi, local):
+                    metadata = (
+                        known.get_deployment_metadata(self._worker_id)
+                        if known
+                        else None
+                    )
+                    if metadata is not None:
+                        names.add(metadata.name)
+                persistence = self._log_persistence.get(mi.id)
+                if getattr(persistence, 'workload_name', None):
+                    names.add(persistence.workload_name)
             if mi.id in self._starting_model_instances:
                 return False
         return self._confirm_legacy_stop(mi, current, names, delete_logs)
@@ -2134,14 +2178,21 @@ class ServeManager(ContainerLogPersister):
         - If everything is fine, update the model instance state to RUNNING.
         """
 
+        if self._log_export:
+            try:
+                self._log_export.prune()
+            except OSError as exc:
+                logger.warning("Cannot expire retained log archives: %s", exc)
         self._retry_managed_stops()
 
         # Snapshot local state BEFORE the list call. Reversing this order
         # races with CREATED events and reaps freshly-assigned instances.
         with self._model_instance_start_lock:
-            local_instances = list(self._model_instance_by_instance_id.items())
+            local_instances = dict(self._model_instance_by_instance_id)
         local_assigned_ids = {
-            mid for mid, mi in local_instances if self._is_local_model_instance(mi)
+            mid
+            for mid, mi in local_instances.items()
+            if self._is_local_model_instance(mi)
         }
 
         # Read from the watch-backed cache. It holds the full set, so the
@@ -2177,12 +2228,22 @@ class ServeManager(ContainerLogPersister):
         # during a reconnect window can see an empty-but-"authoritative" cache
         # and surface healthy instances as stale. So confirm reap candidates
         # against a fresh, unpaginated, uncached fetch — this only touches the
-        # DB when something looks reapable or on the periodic reconciliation.
-        if reap_ids or force_authoritative:
-            response = self._clientset.model_instances.list(
-                params={"page": -1},
-                use_cache=False,
-            )
+        # DB when there is a conflict, a reap candidate, or a scheduled check.
+        readiness_conflict = self._refresh_after_readiness_conflict.is_set()
+        if reap_ids or force_authoritative or readiness_conflict:
+            # A rejected readiness observation may refer to a former assignment.
+            # Reuse the same authoritative view for reaping and fresh probes.
+            if readiness_conflict:
+                self._refresh_after_readiness_conflict.clear()
+            try:
+                response = self._clientset.model_instances.list(
+                    params={"page": -1},
+                    use_cache=False,
+                )
+            except Exception:
+                if readiness_conflict:
+                    self._refresh_after_readiness_conflict.set()
+                raise
             # Any successful authoritative fetch counts as a reconciliation —
             # whether triggered by the timer or by a reap candidate — so reset
             # the timer here (list() raises on API failure, so a failed fetch
@@ -2204,6 +2265,10 @@ class ServeManager(ContainerLogPersister):
                 # A start can still create a process or container. Keep its
                 # reservations until the next pass can stop the finished start.
                 continue
+            # Match the Router workload to the snapshot that the reap evaluated.
+            observed = local_instances[stale_id]
+            if observed.role == RoleNameEnum.ROUTER.value:
+                stale = observed
             logger.info(
                 f"Reaping stale model instance {stale.name} (id={stale_id}); "
                 f"server no longer reports it assigned to this worker."
@@ -2374,6 +2439,19 @@ class ServeManager(ContainerLogPersister):
                             model_instance, failure_message
                         )
                         with contextlib.suppress(NotFoundException):
+                            if (
+                                is_main_worker
+                                and model_instance.role == RoleNameEnum.ROUTER.value
+                                and (
+                                    rejection := router_cpu_rejection_message(
+                                        failure_message
+                                    )
+                                )
+                            ):
+                                self._report_router_cpu_rejection(
+                                    model_instance, workload, rejection
+                                )
+                                continue
                             # Get patch dict for main worker.
                             if is_main_worker:
                                 patch_dict = {
@@ -2433,6 +2511,7 @@ class ServeManager(ContainerLogPersister):
                     continue
 
                 backend = get_backend(model)
+                family = self._get_engine_family(model_instance, model)
                 health_check_path = self._get_health_check_path(
                     backend, model.owner_principal_id
                 )
@@ -2484,7 +2563,11 @@ class ServeManager(ContainerLogPersister):
                             ):
                                 continue
                             if not is_ready(
-                                backend, model_instance, health_check_path, model
+                                backend,
+                                model_instance,
+                                health_check_path,
+                                model,
+                                backend_family=family,
                             ):
                                 continue
 
@@ -2500,7 +2583,7 @@ class ServeManager(ContainerLogPersister):
 
                             # Fetch model meta once running.
                             meta = get_meta_from_running_instance(
-                                model_instance, backend, model
+                                model_instance, backend, model, backend_family=family
                             )
                             if meta:
                                 # Some meta is set in server evaluation and should be preserved, so we update meta instead of overwrite.
@@ -2553,9 +2636,15 @@ class ServeManager(ContainerLogPersister):
                                 recovery_worker = self._clientset.workers.get(
                                     self._worker_id, use_cache=False
                                 )
+                            # This follower has no public inference endpoint.
+                            # During maintenance its local runtime observation
+                            # can unblock the leader's own readiness check.
                             if (
-                                recovery_worker.state != WorkerStateEnum.READY
-                                or recovery_worker.unreachable
+                                recovery_worker.state != WorkerStateEnum.MAINTENANCE
+                                and (
+                                    recovery_worker.state != WorkerStateEnum.READY
+                                    or recovery_worker.unreachable
+                                )
                             ):
                                 continue
                         # Do not mutate the watch cache before the update succeeds:
@@ -2864,7 +2953,9 @@ class ServeManager(ContainerLogPersister):
     def _rank_health_targets(self, mi: ModelInstance, model: Model) -> Dict:
         """Only local main APIs participate; headless liveness comes from runtime."""
         startup = mi.state != ModelInstanceStateEnum.RUNNING
-        config = _get_inference_health_check_config(model, mi.role)
+        config = _get_inference_health_check_config(
+            model, mi.role, backend_family=self._get_engine_family(mi, model)
+        )
         targets = {}
         for workload in get_model_instance_workloads(mi, self._worker_id) or []:
             running = workload.state == ModelInstanceWorkloadStateEnum.RUNNING
@@ -2928,7 +3019,9 @@ class ServeManager(ContainerLogPersister):
                 and model is not None
                 and mi.role is None
             ):
-                config = _get_inference_health_check_config(model, mi.role)
+                config = _get_inference_health_check_config(
+                    model, mi.role, backend_family=self._get_engine_family(mi, model)
+                )
                 if config['enabled']:
                     targets[(*key[:5], 'inference')] = (
                         component,
@@ -3117,10 +3210,9 @@ class ServeManager(ContainerLogPersister):
             ):
                 self._sync_component_health(current, model, completed)
                 return
-            if (
-                current.role not in (None, "prefill", "decode")
-                or get_backend(current) != BackendEnum.VLLM
-                or get_model_instance_workloads(current) is None
+            if current.role not in (None, "prefill", "decode") or not any(
+                workload.dp_rank_placements
+                for workload in get_model_instance_workloads(current) or []
             ):
                 self._clear_rank_health(mi.id)
                 return
@@ -3249,12 +3341,18 @@ class ServeManager(ContainerLogPersister):
                         path,
                         'get' if key[5] == 'component' else key[5],
                         timeout,
+                        backend_family=self._get_engine_family(mi, model),
                     )
                 self._rank_health_futures[key] = check.future
                 self._rank_health_last_dispatch[mi.id] = time.monotonic()
 
     def _probe_running_instance(
-        self, mi: ModelInstance, model: Model, timeout: int
+        self,
+        mi: ModelInstance,
+        model: Model,
+        timeout: int,
+        *,
+        backend_family: Optional[str] = None,
     ) -> bool:
         """Is this member still serving? Asked of a member already RUNNING.
 
@@ -3287,13 +3385,21 @@ class ServeManager(ContainerLogPersister):
         already gives.
         """
         role = getattr(mi, "role", None)
+        if backend_family is None:
+            backend_family = self._get_engine_family(mi, model)
         if not role or role == RoleNameEnum.ROUTER.value:
             backend = self._router_backend(model, role)
             if backend is not None:
                 return is_inference_ready(
-                    mi, model, timeout=timeout, inference_backend=backend
+                    mi,
+                    model,
+                    timeout=timeout,
+                    inference_backend=backend,
+                    backend_family=backend_family,
                 )
-            return is_inference_ready(mi, model, timeout=timeout)
+            return is_inference_ready(
+                mi, model, timeout=timeout, backend_family=backend_family
+            )
 
         backend = get_backend(model)
         health_check_path = self._get_health_check_path(
@@ -3303,7 +3409,14 @@ class ServeManager(ContainerLogPersister):
             health_check_path = model.env['GPUSTACK_MODEL_HEALTH_CHECK_PATH']
         # The probe's own timeout, not the readiness default: a failure
         # here retires the member, so it has to outlast a busy engine.
-        return is_ready(backend, mi, health_check_path, model, timeout=timeout)
+        return is_ready(
+            backend,
+            mi,
+            health_check_path,
+            model,
+            timeout=timeout,
+            backend_family=backend_family,
+        )
 
     def sync_model_instances_inference_health(self):
         """
@@ -3354,7 +3467,10 @@ class ServeManager(ContainerLogPersister):
                     continue
 
                 # Read per-model config from model.env.
-                config = _get_inference_health_check_config(model, model_instance.role)
+                family = self._get_engine_family(model_instance, model)
+                config = _get_inference_health_check_config(
+                    model, model_instance.role, backend_family=family
+                )
                 if not config["enabled"]:
                     continue
 
@@ -3385,7 +3501,9 @@ class ServeManager(ContainerLogPersister):
                     continue
 
                 # Perform inference health check.
-                if not self._probe_running_instance(model_instance, model, timeout):
+                if not self._probe_running_instance(
+                    model_instance, model, timeout, backend_family=family
+                ):
                     failure_count = self._inference_health_check_failures.get(
                         model_instance.id, 0
                     )
@@ -3469,8 +3587,12 @@ class ServeManager(ContainerLogPersister):
         is_main_worker = mi.worker_id == self._worker_id
 
         if is_main_worker:
-            with self._model_instance_start_lock:
-                self._model_instance_by_instance_id[mi.id] = mi
+            if mi.role == RoleNameEnum.ROUTER.value:
+                if not self._track_router_assignment(mi):
+                    return
+            else:
+                with self._model_instance_start_lock:
+                    self._model_instance_by_instance_id[mi.id] = mi
             # Return if all subordinate workers aren't running.
             if (
                 mi.distributed_servers
@@ -3599,6 +3721,33 @@ class ServeManager(ContainerLogPersister):
                 return
             self._start_model_instance(mi)
             logger.trace(f"CREATED event: started created model instance {mi.name}.")
+
+    @_model_lifecycle
+    def _track_router_assignment(self, mi: ModelInstance) -> bool:
+        with self._model_instance_start_lock:
+            local = self._model_instance_by_instance_id.get(mi.id)
+        if local is not None:
+            generation = mi.restart_count or 0
+            local_generation = local.restart_count or 0
+            if local_generation > generation:
+                return False
+            if local_generation < generation and local.name != mi.name:
+                try:
+                    current = self._clientset.model_instances.get(
+                        id=mi.id, use_cache=False
+                    )
+                except NotFoundException:
+                    return False
+                if (
+                    not _same_readiness_assignment(mi, current)
+                    or mi.name != current.name
+                ):
+                    return False
+                # Release the retiring workload before replacing its local snapshot.
+                self._stop_model_instance(local, clear_restart_backoff=False)
+        with self._model_instance_start_lock:
+            self._model_instance_by_instance_id[mi.id] = mi
+        return True
 
     def _start_or_restart_subordinate(self, mi: ModelInstance) -> None:
         """Start a follower, respecting the deployment's recovery policy."""
@@ -3969,9 +4118,11 @@ class ServeManager(ContainerLogPersister):
                     )
                 ):
                     multi_port_external = False
-                write_log_sources(
+                directory = write_log_sources(
                     Path(self._serve_log_dir), mi, self._worker_id, multi_port_external
                 )
+                if self._log_export and engine_log_targets(mi, self._worker_id):
+                    self._log_export.register(directory, mi, self._worker_id)
         except Exception as exc:
             logger.warning("Cannot persist log sources for instance %s: %s", mi.id, exc)
 
@@ -4157,7 +4308,7 @@ class ServeManager(ContainerLogPersister):
             if restart_count in keep:
                 continue
             try:
-                shutil.rmtree(path)
+                self._remove_serve_log_directory(path)
                 logger.info(f"Deleted serve logs of restart {restart_count}: {path}")
             except OSError as e:
                 logger.warning(f"Failed to delete serve log directory {path}: {e}")
@@ -4193,7 +4344,7 @@ class ServeManager(ContainerLogPersister):
 
         if instance_dir is not None:
             try:
-                shutil.rmtree(instance_dir)
+                self._remove_serve_log_directory(instance_dir)
                 logger.info(f"Deleted serve log directory: {instance_dir}")
             except OSError as e:
                 logger.warning(
@@ -4206,6 +4357,15 @@ class ServeManager(ContainerLogPersister):
                 logger.info(f"Deleted serve log file: {path}")
             except OSError as e:
                 logger.warning(f"Failed to delete serve log file {path}: {e}")
+
+    def _remove_serve_log_directory(self, path: Path) -> None:
+        if self._log_export:
+            try:
+                self._log_export.retain(path)
+            except OSError as exc:
+                logger.warning("Cannot retain serve logs for %s: %s", path, exc)
+        if path.exists():
+            shutil.rmtree(path)
 
     def _start_model_instance(self, mi: ModelInstance):
         """Start once, deferring periodic reaping until process creation finishes."""
@@ -4228,6 +4388,11 @@ class ServeManager(ContainerLogPersister):
         # Bypass the event cache before allocating ports or creating work.
         try:
             current = self._clientset.model_instances.get(id=mi.id, use_cache=False)
+            if mi.role == RoleNameEnum.ROUTER.value and (
+                current.worker_id != self._worker_id
+                or not _same_readiness_assignment(mi, current)
+            ):
+                return
             if model_instance_legacy_stop(current) is not None:
                 self._stop_model_instance(ModelInstance.model_validate(current))
                 return
@@ -4326,22 +4491,27 @@ class ServeManager(ContainerLogPersister):
             if model_instance_legacy_stop(mi) is not None:
                 self._stop_model_instance(mi)
                 return
-            model = self._get_model(mi)
+            model, inference_backend = self._get_launch_model(mi)
             backend = get_backend(model)
+            launcher = backend_family_from_definition(
+                backend, inference_backend, role=mi.role
+            )
 
             if managed:
-                if not self._managed_launcher_available(mi, model):
+                if not self._managed_launcher_available(
+                    mi, model, backend_family=launcher
+                ):
                     raise ValueError(
                         "No managed workload launcher is available for this deployment."
                     )
-                if backend == BackendEnum.VLLM:
+                if launcher == BackendEnum.VLLM:
                     self._assign_external_ports(mi, model)
                 elif mi.spans_workers and not mi.ports:
-                    self._assign_distributed_ports(mi, model, backend)
+                    self._assign_distributed_ports(mi, model, launcher)
                 else:
-                    self._assign_ports(mi, model, backend)
+                    self._assign_ports(mi, model, launcher)
             else:
-                self._assign_ports(mi, model, backend)
+                self._assign_ports(mi, model, launcher)
             ports_assigned = True
 
             if managed:
@@ -4373,18 +4543,12 @@ class ServeManager(ContainerLogPersister):
                 target=ServeManager._serve_model_instance,
                 args=(
                     mi,
-                    backend,
+                    launcher,
                     self._clientset.headers,
                     log_file_path,
                     self._config,
                     self._worker_id,
-                    (
-                        self._router_backend(model, mi.role)
-                        if mi.role == 'router'
-                        else self._inference_backend_manager.get_backend_by_name(
-                            backend, model.owner_principal_id
-                        )
-                    ),
+                    inference_backend,
                     fallback_registry,
                 )
                 + ((sender,) if managed else ()),
@@ -4532,7 +4696,9 @@ class ServeManager(ContainerLogPersister):
             len(w.gpu_indexes or [])
             for w in mi.distributed_servers.subordinate_workers or []
         ]
-        requests = model_port_requests(model, mi.role, counts, managed=True)
+        requests = model_port_requests(
+            model, mi.role, counts, managed=True, backend_family=BackendEnum.VLLM
+        )
         bands = self._allocate_port_plan(mi, requests, unavailable, port_range)
         mi.port = bands["_vllm_external_api"].base
         api_count = bands["_vllm_external_api"].count
@@ -4884,13 +5050,20 @@ class ServeManager(ContainerLogPersister):
             len(worker.gpu_indexes or [])
             for worker in mi.distributed_servers.subordinate_workers or []
         ]
-        layout = sglang_port_layout(model, mi.role, counts)
+        layout = sglang_port_layout(
+            model, mi.role, counts, backend_family=BackendEnum.SGLANG
+        )
         if not layout.components:
             raise ValueError(
                 "Managed components require ordinary multi-rank SGLang DP/DPA"
             )
         bands = ServeManager._allocate_port_plan(
-            mi, model_port_requests(model, mi.role, counts), unavailable, port_range
+            mi,
+            model_port_requests(
+                model, mi.role, counts, backend_family=BackendEnum.SGLANG
+            ),
+            unavailable,
+            port_range,
         )
         mi.port = bands[layout.api_band].base
         mi.ports = [band.base for band in bands.values()]
@@ -4923,7 +5096,9 @@ class ServeManager(ContainerLogPersister):
             if mi.distributed_servers
             else [len(mi.gpu_indexes or [])]
         )
-        requests = model_port_requests(model, mi.role, counts, managed=False)
+        requests = model_port_requests(
+            model, mi.role, counts, managed=False, backend_family=backend
+        )
         bands = self._allocate_port_plan(mi, requests, unavailable_ports, port_range)
         connector_names = [spec.name for spec in band_specs_for(model, mi.role)]
         named = dict(mi.named_ports or {})
@@ -5082,6 +5257,20 @@ class ServeManager(ContainerLogPersister):
             ):
                 self._start_model_instance(mi)
             return
+        if mi.role == RoleNameEnum.ROUTER.value:
+            try:
+                current = self._clientset.model_instances.get(id=mi.id, use_cache=False)
+            except NotFoundException:
+                return
+            if (
+                current.worker_id != self._worker_id
+                or not _same_readiness_assignment(mi, current)
+                or mi.name != current.name
+                or current.state != ModelInstanceStateEnum.SCHEDULED
+                or current.draining_since is not None
+                or model_instance_legacy_stop(current) is not None
+            ):
+                return
         self._stop_model_instance(mi, clear_restart_backoff=False)
         self._start_model_instance(mi)
 
@@ -5105,6 +5294,56 @@ class ServeManager(ContainerLogPersister):
         except NotFoundException:
             logger.warning(f"Model with ID {id} not found when trying to update.")
 
+    def _report_router_cpu_rejection(
+        self, mi: ModelInstance, workload: WorkloadStatus, message: str
+    ) -> None:
+        # Existing unlabelled Pods use the snapshot taken before observing the
+        # workload. Never replace its generation with a later API read.
+        label = (workload.labels or {}).get(WORKLOAD_RESTART_COUNT_LABEL)
+        observed = (
+            (mi.restart_count or 0) if label is None else safe_int(label, default=-1)
+        )
+        if observed < 0:
+            logger.warning(
+                "Cannot report Router CPU rejection for instance %s: "
+                "invalid workload restart-count label %r (%s)",
+                mi.id,
+                label,
+                message,
+            )
+            return
+        current = self._clientset.model_instances.get(id=mi.id, use_cache=False)
+        current_generation = current.restart_count or 0
+        if observed != current_generation or current.worker_id != self._worker_id:
+            logger.debug(
+                "Ignoring stale Router CPU rejection for instance %s: generation %s "
+                "on Worker %s, current generation %s on Worker %s (%s)",
+                mi.id,
+                observed,
+                self._worker_id,
+                current_generation,
+                current.worker_id,
+                message,
+            )
+            return
+        update = ModelInstanceUpdate.model_validate(current.model_dump())
+        update.restart_count = observed
+        update.state = ModelInstanceStateEnum.ERROR
+        update.state_message = message
+        try:
+            self._clientset.model_instances.update(id=mi.id, model_update=update)
+        except HTTPException as exc:
+            if exc.status_code != 409:
+                raise
+            logger.debug(
+                "Server declined Router CPU rejection for instance %s at generation %s: "
+                "%s (%s)",
+                mi.id,
+                observed,
+                exc.message,
+                message,
+            )
+
     def _report_model_instance(self, mi: ModelInstance, **fields):
         """Keep the observed round attached to local runtime state reports."""
         if self._uses_group_recovery(mi):
@@ -5112,11 +5351,24 @@ class ServeManager(ContainerLogPersister):
                 id=mi.id,
                 report=build_member_state_report(mi, self._worker_id, **fields),
             )
+        if getattr(mi, 'role', None) == RoleNameEnum.ROUTER.value:
+            fields.setdefault('restart_count', mi.restart_count or 0)
+        readiness = fields.get(
+            "state", mi.state
+        ) == ModelInstanceStateEnum.RUNNING or any(
+            isinstance(value, ModelInstanceSubordinateWorker)
+            and value.state == ModelInstanceStateEnum.RUNNING
+            for value in fields.values()
+        )
+        if readiness and get_model_instance_workloads(mi) is None:
+            return self._update_model_instance(
+                mi.id, readiness_observation=mi, **fields
+            )
         return self._update_model_instance(mi.id, **fields)
 
     def _uses_group_recovery(self, mi: ModelInstance) -> bool:
         """Read the Server's round policy without consulting mutable model inputs."""
-        if calculate_group_recovery_policy(mi, None) is None:
+        if not has_group_recovery_layout(mi):
             return False
         if mi.distributed_servers.group_recovery is None:
             current = self._clientset.model_instances.get(id=mi.id, use_cache=False)
@@ -5127,17 +5379,36 @@ class ServeManager(ContainerLogPersister):
             raise RuntimeError('Instance recovery policy is not initialized')
         return requires_group_recovery(mi)
 
-    def _update_model_instance(self, id: int, **kwargs):
+    def _update_model_instance(
+        self,
+        id: int,
+        *,
+        readiness_observation: Optional[ModelInstance] = None,
+        **kwargs,
+    ):
         """
         Update model instance with given fields.
 
         Args:
             id: The ID of the model instance to update.
+            readiness_observation: The legacy assignment on which readiness was observed.
             **kwargs: The fields to update, group by field name and value.
         """
 
         try:
             mi_public = self._clientset.model_instances.get(id=id)
+            if readiness_observation is not None:
+                # Keep the report in the generation that supplied the probe
+                # target. A cached GET can be either ahead of or behind it.
+                if not _same_readiness_assignment(readiness_observation, mi_public):
+                    mi_public = self._clientset.model_instances.get(
+                        id=id, use_cache=False
+                    )
+                    if not _same_readiness_assignment(readiness_observation, mi_public):
+                        self._refresh_after_readiness_conflict.set()
+                        raise RuntimeError(
+                            "Instance assignment changed during readiness check"
+                        )
             if get_model_instance_workloads(mi_public) is not None:
                 current = self._clientset.model_instances.get(id=id, use_cache=False)
                 tracked = self._model_instance_by_instance_id.get(id)
@@ -5159,6 +5430,10 @@ class ServeManager(ContainerLogPersister):
             logger.warning(
                 f"Model instance with ID {id} not found when trying to update."
             )
+        except HTTPException as exc:
+            if readiness_observation is not None and exc.status_code == 409:
+                self._refresh_after_readiness_conflict.set()
+            raise
 
     def _stop_model_instance(
         self,
@@ -5198,6 +5473,13 @@ class ServeManager(ContainerLogPersister):
             return self._stop_managed_model_instance(
                 mi, self._managed_stopping.get(key, delete_logs)
             )
+        local = self._model_instance_by_instance_id.get(mi.id)
+        if (
+            mi.role == RoleNameEnum.ROUTER.value
+            and local is not None
+            and (local.restart_count or 0) > (mi.restart_count or 0)
+        ):
+            return
         logger.debug(f"Stopping model instance {mi.name or mi.id}")
 
         # Stop container log persistence thread
@@ -5365,6 +5647,19 @@ class ServeManager(ContainerLogPersister):
             mi.group_id and model.stale is True
         )
 
+    def _get_launch_model(
+        self, mi: ModelInstance
+    ) -> Tuple[Model, Optional[InferenceBackend]]:
+        """Use one definition for launch planning and the child process."""
+        if mi.role == 'router':
+            model, definition = self._read_role_model(mi)
+            self._model_cache_by_instance[mi.id] = model
+            return model, definition
+
+        model = self._get_model(mi)
+        definition = self._get_engine_backend(mi, model, include_built_in=True)
+        return model, definition
+
     def _get_model(self, mi: ModelInstance) -> Model:
         """
         Efficiently get model related to the model instance with caching.
@@ -5372,9 +5667,16 @@ class ServeManager(ContainerLogPersister):
         Args:
             mi: The model instance whose model to get.
         """
-        if model := self._model_cache_by_instance.get(mi.id):
-            return model
+        model = self._model_cache_by_instance.get(mi.id)
+        if model is None:
+            model, _ = self._read_role_model(mi)
+            self._model_cache_by_instance[mi.id] = model
+        return model
 
+    def _read_role_model(
+        self, mi: ModelInstance
+    ) -> Tuple[Model, Optional[InferenceBackend]]:
+        """Read the role projection and the definition used to prepare a router."""
         # Project the role's overrides here too. This is a third cluster of
         # worker-side readers, and every one of them wants the role's value:
         # the vGPU type and backend version at sync, `env` for the health-check
@@ -5390,11 +5692,11 @@ class ServeManager(ContainerLogPersister):
         # is what picks the port band and the fallback registry. No peers are
         # passed — the command they render into is the child's business, and
         # rendering it here would only be rendering it twice.
-        model = apply_managed_router(
-            model, mi.role, inference_backend=self._router_backend(model, mi.role)
+        definition = self._router_backend(model, mi.role)
+        return (
+            apply_managed_router(model, mi.role, inference_backend=definition),
+            definition,
         )
-        self._model_cache_by_instance[mi.id] = model
-        return model
 
     def _refresh_model(self, mi: ModelInstance) -> Model:
         """
@@ -5407,16 +5709,27 @@ class ServeManager(ContainerLogPersister):
             The refreshed model.
         """
         logger.debug(f"Refreshing model {mi.model_name} information from server.")
-        refreshed_model = role_effective_model(
-            self._clientset.models.get(mi.model_id), mi.role
-        )
-        refreshed_model = apply_managed_router(
-            refreshed_model,
-            mi.role,
-            inference_backend=self._router_backend(refreshed_model, mi.role),
-        )
+        refreshed_model, _ = self._read_role_model(mi)
         self._model_cache_by_instance[mi.id] = refreshed_model
         return refreshed_model
+
+    def _get_engine_backend(
+        self, mi: ModelInstance, model: Model, *, include_built_in: bool = False
+    ) -> Optional[InferenceBackend]:
+        if mi.role == 'router':
+            return None
+        backend = get_backend(model)
+        independent = not is_built_in_backend(backend)
+        if not include_built_in and not independent:
+            return None
+        return self._inference_backend_manager.get_backend_by_name(
+            backend, model.owner_principal_id
+        )
+
+    def _get_engine_family(self, mi: ModelInstance, model: Model) -> str:
+        return backend_family_from_definition(
+            get_backend(model), self._get_engine_backend(mi, model), role=mi.role
+        )
 
     def _is_provisioning(self, mi: ModelInstance) -> bool:
         """
@@ -5525,7 +5838,7 @@ class ServeManager(ContainerLogPersister):
                     return None
                 if observed != endpoint:
                     return None
-        return endpoint
+        return replace(endpoint, instance_name=instance.name)
 
 
 def is_ready(
@@ -5534,6 +5847,8 @@ def is_ready(
     health_check_path: Optional[str] = None,
     model: Model = None,
     timeout: Optional[int] = None,
+    *,
+    backend_family: Optional[str] = None,
 ) -> bool:
     """
     Access the health endpoint of the given model instance to check if it is servable.
@@ -5542,14 +5857,16 @@ def is_ready(
     second for other paths. A caller that turns a failure into ERROR passes its
     own timeout so a busy engine is not retired for answering late.
     """
-    is_built_in = is_built_in_backend(backend)
-    custom_image = bool(
+    family = require_backend_family(backend, backend_family, role=mi.role)
+    custom_image = family != backend or bool(
         model
         and backend in (BackendEnum.VLLM, BackendEnum.SGLANG)
         and is_built_in_backend_custom_version(
             backend, model.backend_version, model.image_name
         )
     )
+    backend = family
+    is_built_in = is_built_in_backend(backend)
     allow_missing_health_route = custom_image and not health_check_path
     if (not is_built_in or backend == BackendEnum.CUSTOM) and (not health_check_path):
         # If custom backend does not have health check path, consider it always ready.
@@ -5562,7 +5879,7 @@ def is_ready(
     elif (
         backend == BackendEnum.SGLANG
         and model
-        and CategoryEnum.IMAGE in model.categories
+        and is_image_or_video_model(model)
         and not health_check_path
     ):
         version = mi.backend_version or model.backend_version
@@ -5622,6 +5939,7 @@ def _get_inference_endpoint_and_payload(model: Model) -> tuple[str, dict] | None
     """
     skip_categories = {
         CategoryEnum.IMAGE,
+        CategoryEnum.VIDEO,
         CategoryEnum.SPEECH_TO_TEXT,
         CategoryEnum.TEXT_TO_SPEECH,
         CategoryEnum.UNKNOWN,
@@ -5653,7 +5971,7 @@ def _get_inference_endpoint_and_payload(model: Model) -> tuple[str, dict] | None
 
 
 def _get_inference_health_check_config(
-    model: Model, role: Optional[str] = None
+    model: Model, role: Optional[str] = None, *, backend_family: Optional[str] = None
 ) -> dict:
     """Read per-model inference health check config from model.env."""
     env = model.env or {}
@@ -5673,7 +5991,8 @@ def _get_inference_health_check_config(
     # Ref: https://github.com/sgl-project/sglang/blob/v0.5.20/python/sglang/srt/entrypoints/http_server.py#L193
     default_timeout = (
         25
-        if get_backend(model) == BackendEnum.SGLANG
+        if require_backend_family(get_backend(model), backend_family, role=role)
+        == BackendEnum.SGLANG
         and model.disaggregation is not None
         and role
         and role != RoleNameEnum.ROUTER.value
@@ -5699,6 +6018,7 @@ def is_inference_ready(
     model: Model,
     timeout: int = 15,
     *,
+    backend_family: Optional[str] = None,
     allow_redirects: bool = True,
     inference_backend: Optional[InferenceBackend] = None,
 ) -> bool:
@@ -5708,8 +6028,11 @@ def is_inference_ready(
     # Check Custom backend (no standard inference API). A managed router is the
     # exception: it is only *launched* as a custom backend, and it serves the
     # group's OpenAI API -- which is exactly what this probe is for.
-    if is_custom_backend(model.backend) and not is_managed_router(
-        model, mi.role, inference_backend
+    family = require_backend_family(get_backend(model), backend_family, role=mi.role)
+    if (
+        is_custom_backend(model.backend)
+        and family not in (BackendEnum.VLLM, BackendEnum.SGLANG)
+        and not is_managed_router(model, mi.role, inference_backend)
     ):
         return True
 
@@ -5747,12 +6070,18 @@ def is_inference_ready(
     return False
 
 
-def _probe_rank_health(mi, model, path, kind, timeout) -> Tuple[bool, str]:
+def _probe_rank_health(
+    mi, model, path, kind, timeout, *, backend_family: Optional[str] = None
+) -> Tuple[bool, str]:
     """A direct rank probe; HTTP 200 does not prove generation can progress."""
     try:
         if kind == 'inference':
             healthy = is_inference_ready(
-                mi, model, timeout=timeout, allow_redirects=False
+                mi,
+                model,
+                timeout=timeout,
+                allow_redirects=False,
+                backend_family=backend_family,
             )
             return healthy, 'inference request failed' if not healthy else ''
         url = f"http://{mi.worker_ip}:{mi.port}{path}"

@@ -30,6 +30,35 @@ class _ModelRegistry:
         'modelinstance': lambda: _import_model(
             'gpustack.schemas.models', 'ModelInstance'
         ),
+        'cacheservice': lambda: _import_model(
+            'gpustack.schemas.cache_services', 'CacheService'
+        ),
+        'cacheserviceinstance': lambda: _import_model(
+            'gpustack.schemas.cache_services', 'CacheServiceInstance'
+        ),
+        'gpuinstance': lambda: _import_model(
+            'gpustack.schemas.gpu_instances', 'GPUInstance'
+        ),
+        'gpuinstancepersistentvolume': lambda: _import_model(
+            'gpustack.schemas.gpu_instance_persistent_volumes',
+            'GPUInstancePersistentVolume',
+        ),
+        'gpuinstancepersistentvolumetype': lambda: _import_model(
+            'gpustack.schemas.gpu_instance_persistent_volume_types',
+            'GPUInstancePersistentVolumeType',
+        ),
+        'gpuinstancesshpublickey': lambda: _import_model(
+            'gpustack.schemas.gpu_instance_ssh_public_keys',
+            'GPUInstanceSSHPublicKey',
+        ),
+        'gpuinstancetemplate': lambda: _import_model(
+            'gpustack.schemas.gpu_instance_templates',
+            'GPUInstanceTemplate',
+        ),
+        'gpuinstancetype': lambda: _import_model(
+            'gpustack.schemas.gpu_instance_types',
+            'GPUInstanceType',
+        ),
         'modelfile': lambda: _import_model('gpustack.schemas.model_files', 'ModelFile'),
         'modelroute': lambda: _import_model(
             'gpustack.schemas.model_routes', 'ModelRoute'

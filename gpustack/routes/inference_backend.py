@@ -594,6 +594,7 @@ async def list_backend_configs(  # noqa: C901
                 # For custom backends, use backend_name as show_name
                 backend_item = InferenceBackendListItem(
                     backend_name=backend.backend_name,
+                    backend_family=backend.backend_family,
                     default_version=backend.default_version,
                     default_backend_param=backend.default_backend_param,
                     default_command_version=backend.resolve_target_version(),
@@ -794,6 +795,7 @@ def _collapse_by_backend_name(
             **(org_row.version_configs.root if org_row.version_configs else {}),
         }
         target.version_configs = VersionConfigDict(root=merged_versions)
+        target.backend_family = org_row.backend_family or platform_row.backend_family
         target.enabled = bool(org_row.enabled) or bool(platform_row.enabled)
         target.icon = platform_row.icon
         by_name[backend.backend_name] = target
@@ -1215,6 +1217,7 @@ async def create_inference_backend(
     try:
         backend = InferenceBackend(
             backend_name=backend_in.backend_name,
+            backend_family=backend_in.backend_family,
             version_configs=backend_in.version_configs,
             default_version=backend_in.default_version,
             default_backend_param=backend_in.default_backend_param,
@@ -1259,6 +1262,7 @@ async def _redirect_global_edit_to_org_row(
         cluster_scoped_system(ctx)
         or backend.owner_principal_id is not None
         or ctx.current_principal_id is None
+        or backend_in.backend_name != backend.backend_name
     ):
         return None
 
@@ -1292,6 +1296,7 @@ async def _redirect_global_edit_to_org_row(
     ).model_copy(deep=True)
     new_row = InferenceBackend(
         backend_name=backend_in.backend_name,
+        backend_family=backend_in.backend_family,
         version_configs=seed_version_configs,
         default_version=backend_in.default_version,
         default_backend_param=backend_in.default_backend_param,
@@ -1308,6 +1313,7 @@ async def _redirect_global_edit_to_org_row(
         icon=backend.icon,
         owner_principal_id=ctx.current_principal_id,
     )
+    assert_org_owned_writable(ctx, new_row, resource_label="inference backend")
     return await InferenceBackend.create(session, new_row)
 
 
@@ -1385,6 +1391,8 @@ async def update_inference_backend(  # noqa: C901
             "parameter_format": backend_in.parameter_format,
             "common_parameters": backend_in.common_parameters,
         }
+        if "backend_family" in backend_in.model_fields_set:
+            update_data["backend_family"] = backend_in.backend_family
         if backend_in.backend_source == BackendSourceEnum.COMMUNITY:
             if backend_in.enabled is not None:
                 update_data["enabled"] = backend_in.enabled
@@ -1452,6 +1460,7 @@ async def create_inference_backend_from_yaml(  # noqa: C901
     Expected YAML format:
     ```yaml
     backend_name: "my-custom-backend"
+    backend_family: "vLLM"
     version_configs:
       "v1.0.0":
         image_name: "my-backend:v1.0.0"
@@ -1512,6 +1521,7 @@ async def create_inference_backend_from_yaml(  # noqa: C901
 
         allowed_keys = [
             "backend_name",
+            "backend_family",
             "version_configs",
             "default_version",
             "default_backend_param",
@@ -1541,12 +1551,13 @@ async def create_inference_backend_from_yaml(  # noqa: C901
 
         # Validate YAML data using Pydantic model to ensure field types are correct
         try:
-            InferenceBackendCreate.model_validate(yaml_data)
+            backend = InferenceBackend.model_validate(
+                yaml_data, update={"owner_principal_id": target_org_id}
+            )
         except ValidationError as e:
             raise BadRequestException(message=f"Invalid YAML data: {e}")
 
         # Create the backend
-        backend = InferenceBackend(**yaml_data, owner_principal_id=target_org_id)
         backend = await InferenceBackend.create(session, backend)
 
         return backend
@@ -1603,6 +1614,7 @@ async def update_inference_backend_from_yaml(  # noqa: C901
 
         allowed_keys = [
             "backend_name",
+            "backend_family",
             "version_configs",
             "default_backend_param",
             "default_run_command",
@@ -1652,12 +1664,13 @@ async def update_inference_backend_from_yaml(  # noqa: C901
 
         # Validate YAML data using Pydantic model to ensure field types are correct
         try:
-            InferenceBackendUpdate.model_validate(yaml_data)
+            backend_in = InferenceBackendUpdate.model_validate(yaml_data)
         except ValidationError as e:
             raise BadRequestException(message=f"Invalid YAML data: {e}")
 
-        # Update the backend from YAML data (after normalization)
-        await backend.update(session, yaml_data)
+        await backend.update(
+            session, {key: getattr(backend_in, key) for key in yaml_data}
+        )
 
         return backend
 
