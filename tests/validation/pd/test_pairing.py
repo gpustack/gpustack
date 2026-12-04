@@ -11,9 +11,13 @@ from gpustack.schemas.models import (
     GPUSelector,
     Model,
     ModelCreate,
+    ModelUpdate,
     PDModeEnum,
     RoleSpec,
+    ScalingSchedule,
+    ScalingScheduleRule,
     SourceEnum,
+    SpeculativeConfig,
 )
 from gpustack.validation.pd.pairing import undecidable_factors
 
@@ -50,6 +54,188 @@ def _roles(prefill_params=None, decode_params=None):
         RoleSpec(name="decode", replicas=1, backend_parameters=decode_params),
         RoleSpec(name="router", replicas=1, cpu_only=True),
     ]
+
+
+QWEN_GDN = {
+    "text_config": {
+        "model_type": "qwen3_5_text",
+        "layer_types": ["linear_attention", "full_attention"],
+    }
+}
+
+
+@pytest.mark.parametrize("mode", [PDModeEnum.VLLM_NIXL, PDModeEnum.VLLM_MOONCAKE])
+@pytest.mark.parametrize("index", [0, 1])
+def test_managed_pd_rejects_single_role_mtp(index, mode):
+    roles = _roles()
+    roles[index].speculative_config = SpeculativeConfig(enabled=True, algorithm="mtp")
+    with rejects(f"{roles[index].name} with MTP enabled"):
+        validate_role_pairing(_model_in(roles, mode=mode), pretrained_config=QWEN_GDN)
+
+
+@pytest.mark.parametrize(
+    "parameters",
+    [
+        ["--speculative-config", '{"method":"mtp"}'],
+        ['--speculative-config={"method":"mtp"}'],
+        ["--speculative-config.method=mtp"],
+        ["--speculative-config.method", "mtp"],
+        ['--speculative-config={"method":"deepseek_mtp"}'],
+        ["--speculative-config.method=qwen3_5_mtp"],
+        ["--speculative-config.method", "qwen3_next_mtp"],
+    ],
+)
+def test_nixl_matches_effective_raw_mtp(parameters):
+    model = _model_in(_roles(decode_params=[]), backend_parameters=parameters)
+    with rejects("prefill with MTP enabled"):
+        validate_role_pairing(
+            model, pretrained_config={"layer_types": ["linear_attention"]}
+        )
+
+
+def test_nixl_mtp_inheritance_and_recovery():
+    model = _model_in(_roles())
+    model.speculative_config = SpeculativeConfig(enabled=True, algorithm="mtp")
+    validate_role_pairing(
+        model, pretrained_config={"layer_types": ["linear_attention"]}
+    )
+    model.roles[0].speculative_config = SpeculativeConfig(enabled=False)
+    stored = Model.model_validate(model)
+    with rejects("decode with MTP enabled"):
+        validate_role_pairing(
+            model, pretrained_config={"layer_types": ["linear_attention"]}
+        )
+    stop = ModelUpdate(
+        name=model.name,
+        source=model.source,
+        huggingface_repo_id=model.huggingface_repo_id,
+        replicas=0,
+    )
+    validate_role_pairing(stop, stored=stored, pretrained_config=QWEN_GDN)
+    stored.replicas = 0
+    validate_role_pairing(
+        ModelUpdate(
+            name=model.name,
+            source=model.source,
+            huggingface_repo_id=model.huggingface_repo_id,
+        ),
+        stored=stored,
+        pretrained_config=QWEN_GDN,
+    )
+    with rejects("decode with MTP enabled"):
+        validate_role_pairing(
+            stop.model_copy(update={"replicas": 1}),
+            stored=stored,
+            pretrained_config={"layer_types": ["linear_attention"]},
+        )
+    schedule = ScalingSchedule(
+        enabled=True,
+        baseline_replicas=1,
+        rules=[
+            ScalingScheduleRule(
+                name="peak", start_cron="0 9 * * *", duration_seconds=3600, replicas=1
+            )
+        ],
+    )
+    with rejects("decode with MTP enabled"):
+        validate_role_pairing(
+            stop.model_copy(update={"scaling_schedule": schedule}),
+            stored=stored,
+            pretrained_config={"layer_types": ["linear_attention"]},
+        )
+    validate_role_pairing(
+        stop.model_copy(
+            update={
+                "replicas": 1,
+                "scaling_schedule": schedule.model_copy(update={"paused": True}),
+            }
+        ),
+        stored=stored,
+        pretrained_config=QWEN_GDN,
+    )
+    validate_role_pairing(
+        model,
+        skip_compatibility=True,
+        pretrained_config={"layer_types": ["linear_attention"]},
+    )
+    model.roles[0].speculative_config = SpeculativeConfig(
+        enabled=True, algorithm="mtp", num_draft_tokens=1
+    )
+    model.speculative_config.num_draft_tokens = 4
+    validate_role_pairing(
+        model, pretrained_config={"layer_types": ["linear_attention"]}
+    )
+
+
+@pytest.mark.parametrize(
+    "mode,config",
+    [
+        (PDModeEnum.CUSTOM, QWEN_GDN),
+        (PDModeEnum.VLLM_NIXL, None),
+        (PDModeEnum.VLLM_NIXL, {"layer_types": ["full_attention"]}),
+        (PDModeEnum.VLLM_MOONCAKE, {"model_type": "lfm2", "layer_types": ["conv"]}),
+    ],
+)
+def test_mtp_check_leaves_unverified_pairings_available(mode, config):
+    model = _model_in(_roles(), mode=mode)
+    model.roles[0].speculative_config = SpeculativeConfig(enabled=True, algorithm="mtp")
+    validate_role_pairing(model, pretrained_config=config)
+
+
+@pytest.mark.parametrize("mode", [PDModeEnum.VLLM_NIXL, PDModeEnum.VLLM_MOONCAKE])
+@pytest.mark.parametrize("action", ["create", "update", "start", "stop", "custom"])
+@pytest.mark.asyncio
+async def test_mtp_pairing_at_admission(monkeypatch, mode, action):
+    from unittest.mock import AsyncMock
+
+    from gpustack.scheduler import calculator
+    from gpustack.validation.pd import validate_pd_config
+
+    fetch = AsyncMock(return_value=QWEN_GDN)
+    monkeypatch.setattr(calculator, "get_pretrained_config_with_workers", fetch)
+    model = _model_in(_roles(), mode=mode)
+    model.roles[0].speculative_config = SpeculativeConfig(enabled=True, algorithm="mtp")
+    if action == "custom":
+        model.roles[0].backend_version = "0.33.0-custom"
+    stored = None
+    request = model
+    if action in ("update", "start", "stop"):
+        stored = Model.model_validate(model)
+        fields = dict(
+            name=model.name,
+            source=model.source,
+            huggingface_repo_id=model.huggingface_repo_id,
+        )
+        if action == "start":
+            stored.replicas = 0
+            fields["replicas"] = 1
+        if action == "stop":
+            fields["replicas"] = 0
+        request = ModelUpdate(**fields)
+    if action in ("create", "update", "start"):
+        with rejects(f"{mode.value} cannot pair prefill"):
+            await validate_pd_config(None, request, stored=stored)
+        fetch.assert_awaited_once()
+    else:
+        await validate_pd_config(None, request, stored=stored)
+        fetch.assert_not_awaited()
+
+
+@pytest.mark.parametrize("mode", [PDModeEnum.VLLM_NIXL, PDModeEnum.VLLM_MOONCAKE])
+@pytest.mark.parametrize(
+    "parameters",
+    [
+        ['--speculative-config={"model":"draft"}'],
+        ['--hf_overrides={"layer_types":["full_attention"]}'],
+        ['--hf-overrides.layer_types=["full_attention"]'],
+        ['--kv-transfer-config.kv_connector=CustomConnector'],
+        ['--config', 'runtime.yaml'],
+    ],
+)
+def test_mtp_guard_does_not_infer_cli_overrides(mode, parameters):
+    model = _model_in(_roles(decode_params=parameters), mode=mode)
+    model.roles[0].speculative_config = SpeculativeConfig(enabled=True, algorithm="mtp")
+    validate_role_pairing(model, pretrained_config=QWEN_GDN)
 
 
 # --- the one nothing else checks ------------------------------------------- #
