@@ -1274,7 +1274,12 @@ class ResourceUsageCollector:
                 if bucket_start in archived:
                     continue
                 await self._upsert_bucket(
-                    session, window, bucket_start, seg_start, seg_end
+                    session,
+                    window,
+                    bucket_start,
+                    seg_start,
+                    seg_end,
+                    include_archive=include_archive,
                 )
         if (
             end_ts > (window.settled_through or end_ts)
@@ -1290,6 +1295,8 @@ class ResourceUsageCollector:
         bucket_start: datetime,
         seg_start: datetime,
         seg_end: datetime,
+        *,
+        include_archive: bool = False,
     ) -> None:
         # Match the full natural key, INCLUDING the billed shape: a mid-hour
         # reconfiguration (4 cards -> 1, 25% -> 50%, or a switch to another
@@ -1313,6 +1320,23 @@ class ResourceUsageCollector:
         # idempotent. Two shapes in one hour never overlap in time (a
         # reconfiguration goes through a non-metered Stopped phase), so clamping
         # them independently stays correct.
+        # After a hot miss, recheck cold storage in case archival committed
+        # after the initial range lookup.
+        if (
+            row is None
+            and include_archive
+            and await MeteredUsageArchive.sealed_bucket_starts(
+                session,
+                meter_key=METER_INSTANCE_UPTIME,
+                resource_id=window.resource_id,
+                sku=window.sku,
+                sku_count=window.sku_count,
+                first=bucket_start,
+                last=bucket_start,
+            )
+        ):
+            return
+
         prior = _naive_utc(row.settled_until) if row is not None else None
         add_seconds = _clamped_seconds(seg_start, seg_end, prior)
 

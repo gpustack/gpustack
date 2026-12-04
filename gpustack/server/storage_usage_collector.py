@@ -521,7 +521,12 @@ class StorageUsageCollector:
                     if bucket_start in archived:
                         continue
                     await self._upsert_bucket(
-                        session, vol, bucket_start, seg_start, seg_end
+                        session,
+                        vol,
+                        bucket_start,
+                        seg_start,
+                        seg_end,
+                        include_archive=include_archive,
                     )
             else:
                 logger.warning(
@@ -543,6 +548,8 @@ class StorageUsageCollector:
         bucket_start: datetime,
         seg_start: datetime,
         seg_end: datetime,
+        *,
+        include_archive: bool = False,
     ) -> None:
         if vol.capacity_mib <= 0:
             return
@@ -564,6 +571,23 @@ class StorageUsageCollector:
                 )
             )
         ).first()
+
+        # After a hot miss, recheck cold storage in case archival committed
+        # after the initial range lookup.
+        if (
+            row is None
+            and include_archive
+            and await MeteredUsageArchive.sealed_bucket_starts(
+                session,
+                meter_key=METER_STORAGE_CAPACITY,
+                resource_id=vol.volume_id,
+                sku=sku,
+                sku_count=1,
+                first=bucket_start,
+                last=bucket_start,
+            )
+        ):
+            return
 
         prior = _naive_utc(row.settled_until) if row is not None else None
         add_seconds = _clamped_seconds(seg_start, seg_end, prior)

@@ -255,7 +255,7 @@ def test_v231_bundle_applies_snapshot_and_lookup_indexes(lookup_migration, monke
     )
 
 
-def test_pending_resource_settlements_revision_extends_current_head():
+def test_pending_resource_settlements_are_in_current_bundle():
     from alembic.config import Config
     from alembic.script import ScriptDirectory
 
@@ -265,5 +265,8 @@ def test_pending_resource_settlements_revision_extends_current_head():
         str(Path(__file__).resolve().parents[2] / "gpustack/migrations"),
     )
     scripts = ScriptDirectory.from_config(cfg)
-    assert scripts.get_heads() == ["a40f9d67b28e"]
-    assert scripts.get_revision("a40f9d67b28e").down_revision == "b6e37a509d24"
+    assert scripts.get_heads() == ["b6e37a509d24"]
+    assert (
+        scripts.get_revision("b6e37a509d24").module.TABLE
+        == "pending_resource_settlements"
+    )
