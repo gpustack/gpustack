@@ -986,7 +986,7 @@ class ResourceUsageCollector:
                         active, evt.id, _naive_utc(evt.occurred_at)
                     ):
                         del self._open[evt.resource_id]
-                    await self._drain_pending_locked()
+                    await self._drain_pending_locked(resource_id=evt.resource_id)
                     return
                 end_ts = _naive_utc(evt.occurred_at)
                 key = (evt.resource_id, end_ts)
@@ -1032,16 +1032,21 @@ class ResourceUsageCollector:
         await _resolve_persistent_mib(session, window)
         return TypeAdapter(_OpenWindow).dump_python(window, mode="json")
 
-    async def _drain_pending_locked(self) -> set[int]:
+    async def _drain_pending_locked(
+        self, *, resource_id: Optional[int] = None
+    ) -> set[int]:
+        statement = select(
+            PendingResourceSettlement.close_event_id,
+            PendingResourceSettlement.resource_id,
+        ).where(PendingResourceSettlement.meter_key == METER_INSTANCE_UPTIME)
+        if resource_id is not None:
+            statement = statement.where(
+                PendingResourceSettlement.resource_id == resource_id
+            )
         async with async_session() as session:
             pending_ids = (
                 await session.exec(
-                    select(
-                        PendingResourceSettlement.close_event_id,
-                        PendingResourceSettlement.resource_id,
-                    )
-                    .where(PendingResourceSettlement.meter_key == METER_INSTANCE_UPTIME)
-                    .order_by(PendingResourceSettlement.close_event_id)
+                    statement.order_by(PendingResourceSettlement.close_event_id)
                 )
             ).all()
         blocked: set[int] = set()
@@ -1320,22 +1325,27 @@ class ResourceUsageCollector:
         # idempotent. Two shapes in one hour never overlap in time (a
         # reconfiguration goes through a non-metered Stopped phase), so clamping
         # them independently stays correct.
-        # After a hot miss, recheck cold storage in case archival committed
-        # after the initial range lookup.
-        if (
-            row is None
-            and include_archive
-            and await MeteredUsageArchive.sealed_bucket_starts(
+        # Archival may commit between the initial cold lookup and the hot lookup.
+        if row is None and include_archive:
+            row = await MeteredUsageArchive.find_bucket(
                 session,
                 meter_key=METER_INSTANCE_UPTIME,
                 resource_id=window.resource_id,
                 sku=window.sku,
                 sku_count=window.sku_count,
-                first=bucket_start,
-                last=bucket_start,
+                bucket_start=bucket_start,
             )
-        ):
-            return
+            # Older archivers also moved unsealed buckets. Complete only their
+            # missing tail in place so the billing key stays in a single table.
+            if row is not None and row.sealed_at is None:
+                end = _naive_utc(row.settled_until) if row.settled_until else None
+                if end is None and row.quantity:
+                    raise ValueError("Archived usage has no settlement cursor")
+                seconds = _clamped_seconds(seg_start, seg_end, end)
+                if seconds > 0:
+                    row.quantity += seconds
+                    row.settled_until = seg_end
+                return
 
         prior = _naive_utc(row.settled_until) if row is not None else None
         add_seconds = _clamped_seconds(seg_start, seg_end, prior)

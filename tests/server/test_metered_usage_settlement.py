@@ -40,7 +40,16 @@ from gpustack.server import (
 )
 @pytest.mark.parametrize(
     "retry",
-    ["replay", "tick", "reopen", "seal", "restart", "restart_reopen", "archived"],
+    [
+        "replay",
+        "tick",
+        "reopen",
+        "seal",
+        "restart",
+        "restart_reopen",
+        "archived",
+        "legacy_archive",
+    ],
 )
 async def test_close_recovers_unsettled_usage_after_commit_failure(  # noqa: C901
     monkeypatch, resource_type: str, retry: str
@@ -49,7 +58,7 @@ async def test_close_recovers_unsettled_usage_after_commit_failure(  # noqa: C90
     checkpoint = start + timedelta(minutes=10)
     ended = start + timedelta(minutes=15)
     reopened_at = ended + timedelta(minutes=5)
-    if retry == "archived":
+    if retry in ("archived", "legacy_archive"):
         checkpoint = start + timedelta(hours=1)
         ended += timedelta(hours=1)
         reopened_at += timedelta(hours=1)
@@ -125,7 +134,7 @@ async def test_close_recovers_unsettled_usage_after_commit_failure(  # noqa: C90
         ]
 
         closing = event(close_event, ended)
-        if retry in ("restart", "restart_reopen", "archived"):
+        if retry in ("restart", "restart_reopen", "archived", "legacy_archive"):
             async with AsyncSession(engine) as session:
                 session.add(event(open_event, start))
                 await session.commit()
@@ -138,12 +147,15 @@ async def test_close_recovers_unsettled_usage_after_commit_failure(  # noqa: C90
                 return await snapshot_source.snapshot_for_close(session, opening)
 
             snapshot_source = collector
-            if retry == "archived":
+            if retry in ("archived", "legacy_archive"):
                 # The new collector has no in-memory cursor for the archived hour.
                 async with AsyncSession(engine) as session:
                     row = (await session.exec(select(MeteredUsage))).one()
                     archived = MeteredUsageArchive.model_validate(row)
-                    archived.sealed_at = checkpoint
+                    archived.sealed_at = checkpoint if retry == "archived" else None
+                    if retry == "legacy_archive":
+                        archived.quantity = 600 * units_per_second
+                        archived.settled_until = start + timedelta(minutes=10)
                     session.add(archived)
                     await session.delete(row)
                     await session.commit()
@@ -192,7 +204,9 @@ async def test_close_recovers_unsettled_usage_after_commit_failure(  # noqa: C90
                 await tick_task
             assert not fail_next_commit
             assert await quantities() == (
-                [] if retry == "archived" else [600 * units_per_second]
+                []
+                if retry in ("archived", "legacy_archive")
+                else [600 * units_per_second]
             )
             async with AsyncSession(engine) as session:
                 pending = (await session.exec(select(PendingResourceSettlement))).one()
@@ -216,7 +230,7 @@ async def test_close_recovers_unsettled_usage_after_commit_failure(  # noqa: C90
                 module, "_utc_now", lambda: ended + timedelta(minutes=5)
             )
             await collector._tick_once()
-        elif retry in ("restart", "restart_reopen", "archived"):
+        elif retry in ("restart", "restart_reopen", "archived", "legacy_archive"):
             collector = type(collector)()
             if resource_type == RESOURCE_TYPE_PERSISTENT_VOLUME:
                 await collector._reconcile_open_volumes()
@@ -251,10 +265,10 @@ async def test_close_recovers_unsettled_usage_after_commit_failure(  # noqa: C90
         else:
             await collector._handle_event(closing)
         assert await quantities() == [expected_seconds * units_per_second]
-        if retry in ("restart", "restart_reopen", "archived"):
+        if retry in ("restart", "restart_reopen", "archived", "legacy_archive"):
             async with AsyncSession(engine) as session:
                 assert not (await session.exec(select(PendingResourceSettlement))).all()
-                if retry == "archived":
+                if retry in ("archived", "legacy_archive"):
                     archived_row = (
                         await session.exec(select(MeteredUsageArchive))
                     ).one()
@@ -490,3 +504,79 @@ async def test_stale_opening_retry_does_not_reopen_after_close(
     assert 8 not in collector._open
     collector._settle_locked.assert_not_awaited()
     await engine.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("category", [None, "nfs"])
+async def test_close_snapshot_resolves_cached_volume_category(monkeypatch, category):
+    module = storage_usage_collector
+    collector = module.StorageUsageCollector()
+    opening = ResourceEvent(
+        id=1,
+        resource_type=RESOURCE_TYPE_PERSISTENT_VOLUME,
+        event_type=EVENT_TYPE_CREATED,
+        resource_id=1,
+        resource_name="volume",
+        occurred_at=datetime(2026, 5, 26, 10),
+        spec_snapshot={"spec": {"type_": "test-storage", "capacity": "1Gi"}},
+    )
+    collector._open[1] = module._open_volume_from_event(opening)
+    resolve = AsyncMock(return_value=category)
+    monkeypatch.setattr(module, "_resolve_storage_category", resolve)
+    snapshot = await collector.snapshot_for_close(None, opening)
+    assert snapshot["storage_category"] == category
+    resolve.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_volume_tail_waits_for_billing_category(monkeypatch):
+    module = storage_usage_collector
+    start = datetime(2026, 5, 26, 10)
+    opening = ResourceEvent(
+        id=1,
+        resource_type=RESOURCE_TYPE_PERSISTENT_VOLUME,
+        event_type=EVENT_TYPE_CREATED,
+        resource_id=1,
+        resource_name="volume",
+        occurred_at=start,
+        spec_snapshot={"spec": {"type_": "test-storage", "capacity": "1Gi"}},
+    )
+    closing = ResourceEvent(
+        id=2,
+        resource_type=opening.resource_type,
+        resource_id=opening.resource_id,
+        resource_name=opening.resource_name,
+        event_type=EVENT_TYPE_DELETED,
+        occurred_at=start + timedelta(minutes=15),
+    )
+    engine = create_async_engine("sqlite+aiosqlite://")
+    resolve = AsyncMock(side_effect=[None, "nfs"])
+    monkeypatch.setattr(module, "_resolve_storage_category", resolve)
+    monkeypatch.setattr(module, "async_session", lambda: AsyncSession(engine))
+    collector = module.StorageUsageCollector()
+    try:
+        async with engine.begin() as connection:
+            for model in (MeteredUsage, MeteredUsageArchive, PendingResourceSettlement):
+                await connection.run_sync(model.__table__.create)
+        async with AsyncSession(engine) as session:
+            session.add(
+                PendingResourceSettlement(
+                    close_event_id=closing.id,
+                    meter_key=module.METER_STORAGE_CAPACITY,
+                    resource_id=opening.resource_id,
+                    ended_at=closing.occurred_at,
+                    open_event_snapshot=opening.model_dump(mode="json"),
+                )
+            )
+            await session.commit()
+        await collector._handle_event(closing)
+        async with AsyncSession(engine) as session:
+            assert await session.get(PendingResourceSettlement, closing.id)
+            assert not (await session.exec(select(MeteredUsage))).all()
+        await collector._handle_event(closing)
+        await collector._handle_event(closing)
+        async with AsyncSession(engine) as session:
+            assert await session.get(PendingResourceSettlement, closing.id) is None
+            assert (await session.exec(select(MeteredUsage.quantity))).one() == 921600
+    finally:
+        await engine.dispose()

@@ -307,7 +307,7 @@ class StorageUsageCollector:
                         active, evt.id, _naive_utc(evt.occurred_at)
                     ):
                         del self._open[evt.resource_id]
-                    await self._drain_pending_locked()
+                    await self._drain_pending_locked(resource_id=evt.resource_id)
                     return
                 end_ts = _naive_utc(evt.occurred_at)
                 key = (evt.resource_id, end_ts)
@@ -342,27 +342,30 @@ class StorageUsageCollector:
         self, session, opening: ResourceEvent
     ) -> Optional[dict]:
         vol = self._open.get(opening.resource_id)
-        if vol is not None and vol.open_event_id == opening.id:
-            return TypeAdapter(_OpenVolume).dump_python(vol, mode="json")
-        vol = _open_volume_from_event(opening)
+        if vol is None or vol.open_event_id != opening.id:
+            vol = _open_volume_from_event(opening)
         if vol is None:
             return None
-        vol.storage_category = await _resolve_storage_category(session, vol)
-        vol.category_resolved = vol.storage_category is not None
+        if not vol.storage_category:
+            vol.storage_category = await _resolve_storage_category(session, vol)
+            vol.category_resolved = vol.storage_category is not None
         return TypeAdapter(_OpenVolume).dump_python(vol, mode="json")
 
-    async def _drain_pending_locked(self) -> set[int]:
+    async def _drain_pending_locked(
+        self, *, resource_id: Optional[int] = None
+    ) -> set[int]:
+        statement = select(
+            PendingResourceSettlement.close_event_id,
+            PendingResourceSettlement.resource_id,
+        ).where(PendingResourceSettlement.meter_key == METER_STORAGE_CAPACITY)
+        if resource_id is not None:
+            statement = statement.where(
+                PendingResourceSettlement.resource_id == resource_id
+            )
         async with async_session() as session:
             pending_ids = (
                 await session.exec(
-                    select(
-                        PendingResourceSettlement.close_event_id,
-                        PendingResourceSettlement.resource_id,
-                    )
-                    .where(
-                        PendingResourceSettlement.meter_key == METER_STORAGE_CAPACITY
-                    )
-                    .order_by(PendingResourceSettlement.close_event_id)
+                    statement.order_by(PendingResourceSettlement.close_event_id)
                 )
             ).all()
         blocked: set[int] = set()
@@ -494,9 +497,11 @@ class StorageUsageCollector:
                         raise
             # Resolve the provisioner category once per window (cached on the
             # vol); it's static for a volume type, so later settles reuse it.
-            if not vol.category_resolved:
+            if not vol.category_resolved or (
+                include_archive and not vol.storage_category
+            ):
                 vol.storage_category = await _resolve_storage_category(session, vol)
-                vol.category_resolved = True
+                vol.category_resolved = vol.storage_category is not None
             # A live volume always has a type (``spec.type_`` is required)
             # whose provisioner resolves — the type can't be deleted while in
             # use (FK RESTRICT) and a valid type always has nfs/s3. A missing
@@ -568,26 +573,32 @@ class StorageUsageCollector:
                     MeteredUsage.resource_id == vol.volume_id,
                     MeteredUsage.bucket_start == bucket_start,
                     MeteredUsage.sku == sku,
+                    MeteredUsage.sku_count == 1,
                 )
             )
         ).first()
 
-        # After a hot miss, recheck cold storage in case archival committed
-        # after the initial range lookup.
-        if (
-            row is None
-            and include_archive
-            and await MeteredUsageArchive.sealed_bucket_starts(
+        # Archival may commit between the initial cold lookup and the hot lookup.
+        if row is None and include_archive:
+            row = await MeteredUsageArchive.find_bucket(
                 session,
                 meter_key=METER_STORAGE_CAPACITY,
                 resource_id=vol.volume_id,
                 sku=sku,
-                sku_count=1,
-                first=bucket_start,
-                last=bucket_start,
+                sku_count=Decimal(1),
+                bucket_start=bucket_start,
             )
-        ):
-            return
+            # Older archivers also moved unsealed buckets. Complete only their
+            # missing tail in place so the billing key stays in a single table.
+            if row is not None and row.sealed_at is None:
+                end = _naive_utc(row.settled_until) if row.settled_until else None
+                if end is None and row.quantity:
+                    raise ValueError("Archived usage has no settlement cursor")
+                seconds = _clamped_seconds(seg_start, seg_end, end)
+                if seconds > 0:
+                    row.quantity += seconds * vol.capacity_mib
+                    row.settled_until = seg_end
+                return
 
         prior = _naive_utc(row.settled_until) if row is not None else None
         add_seconds = _clamped_seconds(seg_start, seg_end, prior)

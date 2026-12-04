@@ -361,6 +361,37 @@ class MeteredUsageArchive(SQLModel, BaseModelMixin, table=True):
     model_config = ConfigDict(protected_namespaces=())
 
     @classmethod
+    async def find_bucket(
+        cls,
+        session,
+        *,
+        meter_key: str,
+        resource_id: int,
+        sku: Optional[str],
+        sku_count: Decimal,
+        bucket_start: datetime,
+    ) -> Optional["MeteredUsageArchive"]:
+        """Find a cold bucket by its complete billing key."""
+        return (
+            await session.exec(
+                select(cls)
+                .where(
+                    cls.meter_key == meter_key,
+                    cls.resource_id == resource_id,
+                    cls.sku == sku,
+                    cls.sku_count == sku_count,
+                    cls.bucket_start == bucket_start,
+                )
+                .order_by(
+                    cls.sealed_at.is_not(None).desc(),
+                    cls.settled_until.desc(),
+                    cls.id.desc(),
+                )
+                .limit(1)
+            )
+        ).first()
+
+    @classmethod
     async def sealed_bucket_starts(
         cls,
         session,
