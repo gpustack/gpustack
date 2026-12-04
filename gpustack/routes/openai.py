@@ -936,9 +936,9 @@ async def _load_active_provider(
     session: AsyncSession, provider_id: int
 ) -> ModelProvider:
     provider = await ModelProvider.one_by_id(session, provider_id)
-    if not provider or provider.deleted_at is not None or not provider.api_tokens:
+    if not provider or provider.deleted_at is not None:
         raise ServiceUnavailableException(
-            message="Model provider is unavailable or has no API tokens configured",
+            message="Model provider is unavailable",
             is_openai_exception=True,
         )
     return provider
@@ -968,7 +968,10 @@ def _resolve_provider_upstream_url(provider: ModelProvider, endpoint: str) -> st
 
 
 def _build_provider_auth_headers(provider: ModelProvider) -> Dict[str, str]:
-    token = random.choice(provider.api_tokens)
+    tokens = [t for t in (provider.api_tokens or []) if t]
+    if not tokens:
+        return {}
+    token = random.choice(tokens)
     return {"Authorization": f"Bearer {token}"}
 
 

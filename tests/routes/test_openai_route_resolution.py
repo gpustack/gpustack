@@ -766,7 +766,6 @@ async def test_rewrite_provider_model_replaces_multipart_model_field():
     [
         None,
         SimpleNamespace(id=11, deleted_at="2026-01-01", api_tokens=["tok"]),
-        SimpleNamespace(id=11, deleted_at=None, api_tokens=[]),
     ],
 )
 async def test_inactive_provider_returns_service_unavailable(monkeypatch, provider_row):
@@ -776,9 +775,35 @@ async def test_inactive_provider_returns_service_unavailable(monkeypatch, provid
     with pytest.raises(ServiceUnavailableException) as exc:
         await openai_route._load_active_provider(MagicMock(), 11)
     assert exc.value.status_code == 503
+    assert exc.value.message == "Model provider is unavailable"
+
+
+@pytest.mark.asyncio
+async def test_tokenless_provider_is_allowed_and_omits_authorization(monkeypatch):
+    """Self-hosted OpenAI-compatible providers (e.g. Ollama) with empty api_tokens
+    load cleanly and omit the Authorization header."""
+    from gpustack.schemas import model_provider as mp
+
+    provider_row = SimpleNamespace(
+        id=11,
+        name="local-ollama",
+        deleted_at=None,
+        api_tokens=[],
+        config=mp.OllamaConfig(
+            type=mp.ModelProviderTypeEnum.OLLAMA,
+            ollamaServerHost="127.0.0.1",
+            ollamaServerPort=11434,
+        ),
+    )
+    monkeypatch.setattr(
+        openai_route.ModelProvider, "one_by_id", AsyncMock(return_value=provider_row)
+    )
+    loaded = await openai_route._load_active_provider(MagicMock(), 11)
+    assert loaded is provider_row
+    assert openai_route._build_provider_auth_headers(loaded) == {}
     assert (
-        exc.value.message
-        == "Model provider is unavailable or has no API tokens configured"
+        openai_route._resolve_provider_upstream_url(loaded, "chat/completions")
+        == "http://127.0.0.1:11434/v1/chat/completions"
     )
 
 
