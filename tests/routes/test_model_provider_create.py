@@ -5,7 +5,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from gpustack.api.exceptions import NotFoundException
+from gpustack.api.exceptions import InvalidException, NotFoundException
 from gpustack.api.tenant import TenantContext
 from gpustack.routes import model_provider as route_module
 from gpustack.schemas.model_provider import ModelProviderCreate
@@ -98,6 +98,86 @@ async def test_clone_source_access(
     assert saved["config"]["openaiCustomUrl"] == "https://destination.example/v1"
     assert result.api_tokens[0].hash == SOURCE_HASH
     assert result.api_tokens[0].input is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "config_url,proxy_url,field",
+    [
+        pytest.param("http://1.2.3.4:99999/v1", None, "openaiCustomUrl", id="url-port"),
+        pytest.param(
+            "192.168.50.14/v1", None, "openaiCustomUrl", id="url-without-scheme"
+        ),
+        # Has a query string but the path is empty: the "must include a path"
+        # rule is decided on the parsed path, so it is refused too.
+        pytest.param("http://host/?x=1", None, "openaiCustomUrl", id="url-query-only"),
+        pytest.param(
+            "https://destination.example/v1",
+            "http://proxy.example.com:99999",
+            "proxy_url",
+            id="proxy-port",
+        ),
+        pytest.param(
+            "https://destination.example/v1",
+            "ftp://proxy.example.com",
+            "proxy_url",
+            id="proxy-scheme",
+        ),
+    ],
+)
+async def test_create_rejects_unusable_endpoint(
+    provider_store, config_url, proxy_url, field
+):
+    # An endpoint the gateway cannot render must not be persisted: its
+    # registry is derived from these two fields.
+    ctx = TenantContext(
+        user=SimpleNamespace(kind=PrincipalType.USER),
+        is_platform_admin=False,
+        current_principal_id=20,
+        org_role=OrgRole.OWNER,
+    )
+    input = ModelProviderCreate.model_validate(
+        {
+            "name": "bad-endpoint",
+            "proxy_url": proxy_url,
+            "api_tokens": [{"input": "test-new-token"}],
+            "config": {"type": "openai", "openaiCustomUrl": config_url},
+            "models": [{"name": "x", "category": "llm"}],
+        }
+    )
+
+    with pytest.raises(InvalidException) as raised:
+        await route_module.create_model_provider(None, ctx, input)
+
+    assert field in raised.value.message
+    provider_store.create.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_create_accepts_socks5_proxy(provider_store):
+    # socks5 is how httpx dials outbound provider calls, so it must not be
+    # rejected the way a non-proxy URL is.
+    ctx = TenantContext(
+        user=SimpleNamespace(kind=PrincipalType.USER),
+        is_platform_admin=False,
+        current_principal_id=20,
+        org_role=OrgRole.OWNER,
+    )
+    input = ModelProviderCreate.model_validate(
+        {
+            "name": "socks-proxy",
+            "proxy_url": "socks5://127.0.0.1:1080",
+            "api_tokens": [{"input": "test-new-token"}],
+            "config": {"type": "openai"},
+            "models": [{"name": "x", "category": "llm"}],
+        }
+    )
+
+    await route_module.create_model_provider(None, ctx, input)
+
+    provider_store.create.assert_awaited_once()
+    saved = provider_store.create.call_args.kwargs["source"]
+    assert saved["proxy_url"] == "socks5://127.0.0.1:1080"
 
 
 @pytest.mark.asyncio

@@ -5375,7 +5375,13 @@ async def provider_destinations(
     provider = await ModelProvider.one_by_id(session, provider_id)
     if provider is None:
         return []
-    return [(1, provider_model_name, mcp_handler.provider_registry(provider))]
+    registry = mcp_handler.provider_registry(provider)
+    if registry is None:
+        # A provider whose URL cannot be rendered has no destination of its
+        # own; an empty list is the existing "no destination" signal, which
+        # ensure_model_ingress turns into a deleted ingress.
+        return []
+    return [(1, provider_model_name, registry)]
 
 
 async def calculate_model_destinations(
