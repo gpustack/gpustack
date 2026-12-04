@@ -1,7 +1,9 @@
 import logging
 from typing import List, Tuple
+from anyio import BrokenResourceError, ClosedResourceError
 from fastapi.responses import StreamingResponse
 from fastapi import status
+from starlette.requests import ClientDisconnect
 from starlette.types import Send
 
 from gpustack.api.exceptions import (
@@ -42,14 +44,23 @@ class StreamingResponseWithStatusCode(StreamingResponse):
         # the response then has nothing to forward and reports "No response
         # returned." as a server error. Close the response here, where the
         # missing start is known, with nginx's client-closed status.
-        await send(
-            {
-                "type": "http.response.start",
-                "status": 499,
-                "headers": [(b"content-length", b"0")],
-            }
-        )
-        await send({"type": "http.response.body", "body": b"", "more_body": False})
+        await self._close_abandoned_response(send)
+
+    async def _close_abandoned_response(self, send: Send) -> None:
+        try:
+            await send(
+                {
+                    "type": "http.response.start",
+                    "status": 499,
+                    "headers": [(b"content-length", b"0")],
+                }
+            )
+            await send({"type": "http.response.body", "body": b"", "more_body": False})
+        except (OSError, ClientDisconnect, ClosedResourceError, BrokenResourceError):
+            # Best effort: the peer is already gone, so a transport that has
+            # closed in the meantime is expected. Failing to tell it about the
+            # abandoned response must not become an unhandled server error.
+            logger.debug("Could not close an abandoned stream response", exc_info=True)
 
     async def stream_response(self, send: Send) -> None:
         started = False
