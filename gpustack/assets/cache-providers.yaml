@@ -473,13 +473,13 @@
     - --event-bus-queue-size
     - --trace-level
     - --trace-output
-  # /healthcheck verifies the engine is initialized (503 until then) —
-  # a stronger signal than a TCP connect on the ZMQ port. It lives on
-  # the HTTP frontend, the same listener the metrics come from.
+  # /healthcheck only proves the HTTP frontend is up and the engine object
+  # exists; an MP loop that stopped consuming requests still answers it. Ping
+  # the ZMQ port the engines use instead, through the same request path a
+  # store or lookup takes, so a wedged engine fails the probe and is
+  # restarted. The address port is the ZMQ control port.
   health_check:
-    scheme: http
-    path: /healthcheck
-    target: metrics
+    scheme: zmq
   # Metric names follow the LMCache MP observability docs
   # (https://docs.lmcache.ai/mp/observability.html). The mappings feed
   # the cache-service metrics endpoint backing the UI charts.
