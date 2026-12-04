@@ -3616,6 +3616,41 @@ async def test_router_owner_update_cannot_change_recovery_identity(
     api.service.update.assert_not_awaited()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'kind, state, generation, omitted, expected',
+    [
+        (PrincipalType.USER, 'starting', 2, ('worker_id', 'restart_count'), 200),
+        (PrincipalType.SYSTEM, 'running', 2, ('worker_id',), 200),
+        (PrincipalType.SYSTEM, 'running', 2, ('worker_id', 'restart_count'), 409),
+        (PrincipalType.SYSTEM, 'running', 0, ('worker_id', 'restart_count'), 200),
+    ],
+)
+async def test_router_update_with_omitted_assignment_fields(
+    router_report_api, kind, state, generation, omitted, expected
+):
+    api = router_report_api
+    api.ctx.user.kind = kind
+    row = api.instance
+    row.restart_count = generation
+    payload = row.model_dump(mode='json', exclude=set(omitted))
+    payload.update(state=state, state_message='Updated')
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=api.app), base_url='http://test'
+    ) as client:
+        response = await client.put('/model-instances/7', json=payload)
+
+    assert response.status_code == expected, response.text
+    assert row.worker_id == 1
+    assert row.restart_count == generation
+    if expected == 200:
+        assert row.state == state
+        assert row.state_message == 'Updated'
+    else:
+        api.service.update.assert_not_awaited()
+
+
 @pytest.mark.parametrize('headless', [False, True])
 def test_hybrid_component_reuses_existing_fields(headless):
     servers = DistributedServers(workloads=[new_hybrid_workload(headless=headless)])

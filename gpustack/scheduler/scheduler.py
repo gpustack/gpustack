@@ -270,6 +270,9 @@ class Scheduler:
         instance_id = instance.id
         is_router = getattr(instance, 'role', None) == RoleNameEnum.ROUTER.value
         recovering_router = _is_unassigned_recovering_router(instance)
+        bound_router_retry = (
+            is_router and instance.state == ModelInstanceStateEnum.SCHEDULED
+        )
         evaluation_identity = None
         async with async_session() as session:
             try:
@@ -286,13 +289,19 @@ class Scheduler:
                 if instance is None or not self._should_schedule(instance):
                     return
                 recovering_router = _is_unassigned_recovering_router(instance)
+                bound_router_retry = (
+                    is_router and instance.state == ModelInstanceStateEnum.SCHEDULED
+                )
 
                 model = await Model.one_by_id(session, instance.model_id)
                 if model is None:
                     raise Exception("Model not found.")
                 backend_families = await load_model_backend_families(session, model)
 
-                if instance.state != ModelInstanceStateEnum.ANALYZING:
+                if bound_router_retry:
+                    # Preserve the binding and its retryable state until placement decides.
+                    await session.commit()
+                elif instance.state != ModelInstanceStateEnum.ANALYZING:
                     instance.state = ModelInstanceStateEnum.ANALYZING
                     rejection = router_cpu_rejection(instance)
                     if rejection is None:
@@ -357,7 +366,9 @@ class Scheduler:
 
                 await self._queue.put(instance)
             except Exception as e:
-                if recovering_router and _is_transient_evaluation_error(e):
+                if (
+                    recovering_router or bound_router_retry
+                ) and _is_transient_evaluation_error(e):
                     # The periodic scan can retry the persisted pending or analyzing row.
                     logger.warning(
                         "Deferring evaluation of recovering Router %s (%s)",
@@ -513,6 +524,7 @@ class Scheduler:
         if not is_group_forming(model, group_instances):
             return False
 
+        all_workers = workers
         if families_by_owner is None:
             families_by_owner = await resolve_scheduling_backend_families(
                 session, model_instances, target=model
@@ -560,19 +572,17 @@ class Scheduler:
         group_instances = locked
         model_instance = next(row for row in locked if row.id == model_instance.id)
         if by_instance is None:
+            if not _retry_failed_placement(model_instance, all_workers):
+                logger.debug(
+                    "Group %s not placeable: %s", model.name, "".join(messages)
+                )
+                return True
             # All-or-nothing: not one member is placed, and the reason
             # is put on the instance that triggered the solve so it surfaces
             # somewhere rather than only in the log.
-            model_instance.state = ModelInstanceStateEnum.PENDING
             model_instance.state_message = (
                 "The group could not be placed.\nDetails:\n" + "".join(messages)
             )
-            # Nothing is placed, so nothing is claimed. A claim left on a row
-            # that is back in the queue is counted against its own worker by
-            # `compute_worker_allocated`, and the next attempt is then weighed
-            # against memory only this instance's last attempt is holding.
-            model_instance.computed_resource_claim = None
-            _clear_placement(model_instance)
             await ModelInstanceService(session).update(model_instance)
             logger.debug("Group %s not placeable: %s", model.name, "".join(messages))
             return True
@@ -703,16 +713,16 @@ class Scheduler:
                     ModelInstanceStateEnum.SCHEDULED,
                     ModelInstanceStateEnum.ANALYZING,
                 ):
-                    model_instance.state = ModelInstanceStateEnum.PENDING
+                    if not _retry_failed_placement(model_instance, workers):
+                        logger.debug(
+                            "Router %s placement is still pending: %s",
+                            model_instance.name,
+                            state_message or "".join(messages),
+                        )
+                        return
                     model_instance.state_message = (
                         "No suitable workers.\nDetails:\n" + "".join(messages)
                     )
-                    # Back in the queue means holding nothing. The exclusion a
-                    # few lines down only drops the claim of the instance being
-                    # placed; a sibling that came back here keeps its own, and
-                    # every later attempt is measured against it.
-                    model_instance.computed_resource_claim = None
-                    _clear_placement(model_instance)
                 if messages and model_requires_managed_worker_binding(
                     _model_cohort(model_instances, model.id), model.id
                 ):
@@ -812,8 +822,20 @@ def _is_unassigned_recovering_router(instance: ModelInstance) -> bool:
     return router_cpu_rejection(instance) is not None and instance.worker_id is None
 
 
-def _clear_placement(instance: ModelInstance) -> None:
-    """Return an unschedulable instance to the unassigned pending state."""
+def _retry_failed_placement(instance: ModelInstance, workers: List[Worker]) -> bool:
+    """Keep failed placements eligible for the periodic scheduler scan."""
+    if instance.role == RoleNameEnum.ROUTER.value and instance.worker_id is not None:
+        worker = next((w for w in workers if w.id == instance.worker_id), None)
+        if (
+            instance.state == ModelInstanceStateEnum.SCHEDULED
+            and worker is not None
+            and not getattr(worker.status, "supports_router_cpu_recovery", False)
+        ):
+            # Keep the legacy binding without emitting an update that starts it.
+            return False
+        _advance_router_workload_generation(instance)
+    instance.state = ModelInstanceStateEnum.PENDING
+    instance.computed_resource_claim = None
     instance.worker_id = None
     instance.worker_name = None
     instance.worker_advertise_address = None
@@ -828,6 +850,13 @@ def _clear_placement(instance: ModelInstance) -> None:
     instance.gpu_type = None
     instance.gpu_indexes = None
     instance.gpu_addresses = None
+    return True
+
+
+def _advance_router_workload_generation(instance: ModelInstance) -> None:
+    # Late cleanup on the old Worker must never address the new workload.
+    instance.restart_count = (instance.restart_count or 0) + 1
+    instance.name = router_recovery_workload_name(instance.id, instance.restart_count)
 
 
 def _is_transient_evaluation_error(exc: Exception) -> bool:
@@ -1081,11 +1110,7 @@ async def apply_candidate_to_instance(
         and model_instance.worker_id is not None
         and model_instance.worker_id != candidate.worker.id
     ):
-        # Late cleanup on the old Worker must never address the new workload.
-        model_instance.restart_count = (model_instance.restart_count or 0) + 1
-        model_instance.name = router_recovery_workload_name(
-            model_instance.id, model_instance.restart_count
-        )
+        _advance_router_workload_generation(model_instance)
         model_instance.pid = None
         model_instance.port = None
         model_instance.ports = None

@@ -14,8 +14,8 @@ from sqlalchemy.exc import TimeoutError as SQLAlchemyTimeoutError
 
 from gpustack.scheduler import scheduler as scheduling
 from gpustack.scheduler.scheduler import Scheduler
-from gpustack.scheduler.scheduler import _clear_placement
 from gpustack.schemas.models import (
+    ComputedResourceClaim,
     DistributedServers,
     ModelInstance,
     RouterCPURejection,
@@ -507,8 +507,11 @@ async def test_periodic_retry_observes_current_worker_admission_without_generati
     assert instance.state == ModelInstanceStateEnum.PENDING
 
 
-def test_failed_placement_clears_worker_and_resource_binding():
+@pytest.mark.asyncio
+async def test_failed_router_placement_retires_workload_before_reassignment():
     instance = new_model_instance(7, 'router', 1, state='pending')
+    instance.role = 'router'
+    instance.restart_count = 3
     instance.worker_id = 2
     instance.worker_name = 'worker-2'
     instance.worker_ip = '10.0.0.2'
@@ -521,8 +524,12 @@ def test_failed_placement_clears_worker_and_resource_binding():
     instance.gpu_type = 'NVIDIA'
     instance.gpu_indexes = [0]
     instance.gpu_addresses = ['0000:01:00.0']
+    retired_name = instance.get_deployment_metadata(2).name
 
-    _clear_placement(instance)
+    worker = SimpleNamespace(
+        id=2, status=SimpleNamespace(supports_router_cpu_recovery=True)
+    )
+    assert scheduling._retry_failed_placement(instance, [worker])
 
     assert instance.worker_id is None
     assert instance.worker_name is None
@@ -536,3 +543,74 @@ def test_failed_placement_clears_worker_and_resource_binding():
     assert instance.gpu_type is None
     assert instance.gpu_indexes is None
     assert instance.gpu_addresses is None
+    assert instance.restart_count == 4
+
+    candidate = SimpleNamespace(
+        worker=SimpleNamespace(
+            id=3, name='worker-3', ip='10.0.0.3', advertise_address=None, ifname=None
+        ),
+        computed_resource_claim=None,
+        gpu_type=None,
+        gpu_indexes=None,
+        gpu_addresses=None,
+        subordinate_workers=None,
+    )
+    assert await scheduling.apply_candidate_to_instance(
+        None,
+        new_model(1, 'test', huggingface_repo_id='org/repo'),
+        instance,
+        candidate,
+        backend_families={},
+        commit=False,
+        admission={instance.id: instance},
+    )
+    assert instance.worker_id == 3
+    assert instance.restart_count == 4
+    assert instance.get_deployment_metadata(3).name != retired_name
+
+
+@pytest.mark.parametrize(
+    'status', [None, SimpleNamespace(supports_router_cpu_recovery=False)]
+)
+@pytest.mark.asyncio
+async def test_failed_router_placement_keeps_legacy_worker_binding(config, status):
+    instance = new_model_instance(7, 'router', 1, state='scheduled')
+    instance.role = 'router'
+    instance.worker_id = 2
+    instance.restart_count = 3
+    instance.computed_resource_claim = ComputedResourceClaim(cpu_millicores=2000)
+    instance.created_at = datetime.now(timezone.utc) - timedelta(minutes=8)
+    instance.updated_at = datetime.now(timezone.utc) - timedelta(minutes=4)
+    before = instance.model_dump()
+    runner = Scheduler(config)
+    worker = SimpleNamespace(id=2, status=status)
+    model = new_model(1, 'test', huggingface_repo_id='org/repo')
+    update = AsyncMock()
+
+    @asynccontextmanager
+    async def session():
+        yield SimpleNamespace(commit=AsyncMock())
+
+    with (
+        patch.multiple(
+            scheduling,
+            async_session=session,
+            load_model_backend_families=AsyncMock(return_value={}),
+            prioritize_workers_with_model_files=AsyncMock(return_value=[worker]),
+            evaluate_pretrained_config=AsyncMock(return_value=False),
+            resolve_scheduling_backend_families=AsyncMock(return_value={}),
+            find_candidate=AsyncMock(return_value=(None, ['No fit'])),
+            _lock_scheduling_instances=AsyncMock(return_value=[instance]),
+            ModelInstanceService=lambda _: SimpleNamespace(update=update),
+        ),
+        patch.object(ModelInstance, 'all', AsyncMock(return_value=[instance])),
+        patch.object(ModelInstance, 'one_by_id', AsyncMock(return_value=instance)),
+        patch.object(scheduling.Worker, 'all', AsyncMock(return_value=[worker])),
+        patch.object(scheduling.Model, 'one_by_id', AsyncMock(return_value=model)),
+    ):
+        await runner._enqueue_pending_instances()
+        await runner._schedule_one(await asyncio.wait_for(runner._queue.get(), 1))
+
+    update.assert_not_awaited()
+    assert instance.model_dump() == before
+    assert runner._should_schedule(instance)

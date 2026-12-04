@@ -1947,17 +1947,22 @@ def _validate_router_worker_update(
     update: ModelInstanceUpdate,
     worker_id: Optional[int],
 ) -> None:
+    changes_worker = (
+        "worker_id" in update.model_fields_set
+        and update.worker_id != instance.worker_id
+    )
+    current_generation = instance.restart_count or 0
+    observed_generation = update.restart_count or 0
     if worker_id is None:
-        if update.worker_id != instance.worker_id or (update.restart_count or 0) != (
-            instance.restart_count or 0
+        if changes_worker or (
+            "restart_count" in update.model_fields_set
+            and observed_generation != current_generation
         ):
             raise ConflictException(message="Router assignment is server-owned")
         return
-    if worker_id != instance.worker_id or worker_id != update.worker_id:
+    if worker_id != instance.worker_id or changes_worker:
         raise ConflictException(message="Report does not match the active Router")
 
-    current_generation = instance.restart_count or 0
-    observed_generation = update.restart_count or 0
     scheduling = update.state == ModelInstanceStateEnum.SCHEDULED
     # A duplicate restart must not reset a Router that already left SCHEDULED.
     current_round = observed_generation == current_generation and (

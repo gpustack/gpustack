@@ -3250,6 +3250,42 @@ def test_reap_cannot_delete_router_reassigned_during_reconciliation(manager):
     assert serve._model_instance_by_instance_id[old.id] is replacement
 
 
+@pytest.mark.parametrize('event_type', [EventType.CREATED, EventType.UPDATED])
+def test_router_returning_to_same_worker_stops_retired_workload(manager, event_type):
+    serve, clientset = manager
+    old = _instance().model_copy(
+        update={
+            'role': 'router',
+            'worker_id': serve._worker_id,
+            'distributed_servers': None,
+            'restart_count': 1,
+        }
+    )
+    replacement = old.model_copy(
+        update={
+            'name': 'router-1-2-rr',
+            'restart_count': 2,
+            'state': ModelInstanceStateEnum.SCHEDULED,
+        }
+    )
+    serve._model_instance_by_instance_id[old.id] = old
+    clientset.model_instances.get.return_value = replacement
+    deleted = []
+
+    def start(mi):
+        assert mi.name == replacement.name
+        assert deleted[0] == old.name
+
+    with (
+        patch(
+            'gpustack.worker.serve_manager.delete_workload', side_effect=deleted.append
+        ),
+        patch.object(serve, '_start_model_instance', side_effect=start) as launch,
+    ):
+        serve._dispatch_model_instance_event(Event(type=event_type, data=replacement))
+        launch.assert_called_once()
+
+
 def test_recreation_can_retry_after_old_instance_finishes_cleanup(manager):
     serve, clientset = manager
     old, replacement = _instance(1), _instance(2)

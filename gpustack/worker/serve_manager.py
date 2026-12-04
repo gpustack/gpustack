@@ -3587,15 +3587,12 @@ class ServeManager(ContainerLogPersister):
         is_main_worker = mi.worker_id == self._worker_id
 
         if is_main_worker:
-            with self._model_instance_start_lock:
-                local = self._model_instance_by_instance_id.get(mi.id)
-                if (
-                    mi.role == RoleNameEnum.ROUTER.value
-                    and local is not None
-                    and (local.restart_count or 0) > (mi.restart_count or 0)
-                ):
+            if mi.role == RoleNameEnum.ROUTER.value:
+                if not self._track_router_assignment(mi):
                     return
-                self._model_instance_by_instance_id[mi.id] = mi
+            else:
+                with self._model_instance_start_lock:
+                    self._model_instance_by_instance_id[mi.id] = mi
             # Return if all subordinate workers aren't running.
             if (
                 mi.distributed_servers
@@ -3724,6 +3721,33 @@ class ServeManager(ContainerLogPersister):
                 return
             self._start_model_instance(mi)
             logger.trace(f"CREATED event: started created model instance {mi.name}.")
+
+    @_model_lifecycle
+    def _track_router_assignment(self, mi: ModelInstance) -> bool:
+        with self._model_instance_start_lock:
+            local = self._model_instance_by_instance_id.get(mi.id)
+        if local is not None:
+            generation = mi.restart_count or 0
+            local_generation = local.restart_count or 0
+            if local_generation > generation:
+                return False
+            if local_generation < generation and local.name != mi.name:
+                try:
+                    current = self._clientset.model_instances.get(
+                        id=mi.id, use_cache=False
+                    )
+                except NotFoundException:
+                    return False
+                if (
+                    not _same_readiness_assignment(mi, current)
+                    or mi.name != current.name
+                ):
+                    return False
+                # Release the retiring workload before replacing its local snapshot.
+                self._stop_model_instance(local, clear_restart_backoff=False)
+        with self._model_instance_start_lock:
+            self._model_instance_by_instance_id[mi.id] = mi
+        return True
 
     def _start_or_restart_subordinate(self, mi: ModelInstance) -> None:
         """Start a follower, respecting the deployment's recovery policy."""
