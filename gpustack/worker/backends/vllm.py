@@ -3,7 +3,7 @@ import logging
 import os
 from pathlib import Path
 from dataclasses import dataclass
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 from gpustack_runtime.deployer import (
     Container,
@@ -27,7 +27,6 @@ from gpustack.observability.tracing import (
 from gpustack.schemas.models import (
     BackendEnum,
     ModelInstance,
-    SpeculativeAlgorithmEnum,
     SpeculativeConfig,
     ModelInstanceDeploymentMetadata,
     get_backend,
@@ -55,6 +54,10 @@ from gpustack.utils.command import (
 from gpustack.utils.envs import sanitize_env
 from gpustack.utils.unit import byte_to_gib
 from gpustack.utils.vllm_kv_cache import ascend_local_kv_cache_unsupported_reason
+from gpustack.worker.speculative import (
+    compose_speculative_config,
+    without_speculative_config,
+)
 from gpustack.utils.vllm_topology import (
     MultinodeShape,
     MultinodeUserParallelism,
@@ -1418,41 +1421,44 @@ class VLLMServer(InferenceServer):
 
         super()._set_distributed_env(env)
 
+    def _speculative_config(self) -> Optional[Dict[str, Any]]:
+        """The speculative config the deployment's speculative_config sets,
+        as vLLM's --speculative-config holds it; None without one."""
+        speculative_config: SpeculativeConfig = self._model.speculative_config
+        if not speculative_config or not speculative_config.enabled:
+            return None
+
+        # GPUStack's names are vLLM's; any other is vLLM's own method name.
+        method = speculative_config.algorithm
+        draft_model = speculative_config.draft_model and self._draft_model_path
+        # Without a method, vLLM takes it from the draft model's config.
+        if not method and not draft_model:
+            return None
+
+        sp_dict: Dict[str, Any] = {}
+        if method:
+            sp_dict["method"] = method
+        if speculative_config.num_draft_tokens:
+            sp_dict["num_speculative_tokens"] = speculative_config.num_draft_tokens
+        if speculative_config.ngram_max_match_length:
+            sp_dict["prompt_lookup_max"] = speculative_config.ngram_max_match_length
+        if speculative_config.ngram_min_match_length:
+            sp_dict["prompt_lookup_min"] = speculative_config.ngram_min_match_length
+        if draft_model:
+            sp_dict["model"] = draft_model
+        return sp_dict
+
     def _get_speculative_arguments(self) -> List[str]:
         """
         Get speculative arguments for vLLM.
         """
-
-        speculative_config: SpeculativeConfig = self._model.speculative_config
-        if not speculative_config or not speculative_config.enabled:
+        sp_dict = self._speculative_config()
+        if sp_dict is None:
             return []
-
-        vllm_speculative_algorithm_mapping = {
-            SpeculativeAlgorithmEnum.EAGLE3: "eagle3",
-            SpeculativeAlgorithmEnum.MTP: "mtp",
-            SpeculativeAlgorithmEnum.NGRAM: "ngram",
-        }
-
-        method = vllm_speculative_algorithm_mapping.get(
-            speculative_config.algorithm, None
-        )
-        if method:
-            sp_dict = {
-                "method": method,
-            }
-            if speculative_config.num_draft_tokens:
-                sp_dict["num_speculative_tokens"] = speculative_config.num_draft_tokens
-            if speculative_config.ngram_max_match_length:
-                sp_dict["prompt_lookup_max"] = speculative_config.ngram_max_match_length
-            if speculative_config.ngram_min_match_length:
-                sp_dict["prompt_lookup_min"] = speculative_config.ngram_min_match_length
-            if speculative_config.draft_model and self._draft_model_path:
-                sp_dict["model"] = self._draft_model_path
-            return [
-                "--speculative-config",
-                json.dumps(sp_dict),
-            ]
-        return []
+        return [
+            "--speculative-config",
+            json.dumps(sp_dict),
+        ]
 
     def _get_total_vram_claim(self) -> int:
         """
@@ -1577,6 +1583,16 @@ class VLLMServer(InferenceServer):
                 self._model, backend_family=self._backend_family
             ),
         )
+        # Likewise one --speculative-config: the deployment's, with what the
+        # user's parameters add to or set otherwise in it. The user's own
+        # flags are then in it, no longer among the parameters told apart
+        # below.
+        composed = compose_speculative_config(arguments, self._speculative_config())
+        if composed is not arguments:
+            user_backend_parameters = without_speculative_config(
+                user_backend_parameters
+            )
+        arguments = composed
 
         injected = self._get_injected_backend_parameters(
             arguments, user_backend_parameters, entrypoint

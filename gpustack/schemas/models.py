@@ -462,12 +462,22 @@ class ModelSource(BaseModel):
 
 
 class SpeculativeConfig(BaseModel):
-    """Configuration for speculative decoding."""
+    """Configuration for speculative decoding.
+
+    Further options are backend parameters, e.g. vLLM's
+    --speculative-config.draft_sample_method=probabilistic, which the worker
+    merges with these fields; the parameters win where both set a key.
+    """
 
     enabled: bool = False
     """Whether speculative decoding is enabled."""
-    algorithm: Optional[SpeculativeAlgorithmEnum] = None
-    """The algorithm to use for speculative decoding."""
+    algorithm: Optional[str] = None
+    """The algorithm to use for speculative decoding, lower-cased.
+
+    eagle3, mtp and ngram are mapped to each backend's own name for them; any
+    other is passed on as the backend names it, e.g. dflash, as vLLM's method
+    and, upper-cased, as SGLang's algorithm. Unset with a draft model, vLLM
+    takes the method from the draft model's config."""
     draft_model: Optional[str] = None
     """The draft model to use for speculative decoding.
 
@@ -479,6 +489,15 @@ class SpeculativeConfig(BaseModel):
     """Minimum length of the n-gram to match."""
     ngram_max_match_length: Optional[int] = None
     """Maximum length of the n-gram to match."""
+
+    @field_validator("algorithm", mode="before")
+    @classmethod
+    def _lower_algorithm(cls, value):
+        if isinstance(value, Enum):
+            value = value.value
+        if isinstance(value, str):
+            value = value.strip().lower()
+        return value or None
 
 
 # Prefill/decode disaggregation. A Model with `roles` set is a *group*: one

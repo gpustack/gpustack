@@ -5,6 +5,7 @@ from gpustack.utils.recipes import (
     declares_quantization,
     model_fingerprint,
     quantization_key,
+    split_speculative,
 )
 
 QWEN_8B = {
@@ -137,3 +138,119 @@ def test_a_config_naming_its_quantization_is_taken_over_a_description():
     assert declares_quantization(config)
     assert not declares_quantization(QWEN_8B)
     assert quantization_key(config, {"model_quant_type": "W8A8"}) == "fp8"
+
+
+@pytest.mark.parametrize(
+    "backend, params, rest, spec",
+    [
+        pytest.param(
+            "vLLM",
+            [
+                "--tensor-parallel-size=8",
+                '--speculative-config={"method":"dflash","model":"org/Draft",'
+                '"num_speculative_tokens":7,"attention_backend":"FLASH_ATTN"}',
+            ],
+            [
+                "--tensor-parallel-size=8",
+                "--speculative-config.attention_backend=FLASH_ATTN",
+            ],
+            {
+                "enabled": True,
+                "algorithm": "dflash",
+                "draft_model": "org/Draft",
+                "num_draft_tokens": 7,
+            },
+            id="vllm-json-other-keys-stay-flags",
+        ),
+        pytest.param(
+            "vLLM",
+            [
+                "--speculative-config.method=mtp",
+                "--speculative-config.num_speculative_tokens=3",
+            ],
+            [],
+            {"enabled": True, "algorithm": "mtp", "num_draft_tokens": 3},
+            id="vllm-dotted-flags",
+        ),
+        pytest.param(
+            "vLLM",
+            ['--speculative-config={"model":"RedHatAI/X-speculator.eagle3"}'],
+            [],
+            {"enabled": True, "draft_model": "RedHatAI/X-speculator.eagle3"},
+            id="vllm-method-from-draft-config",
+        ),
+        pytest.param(
+            "SGLang",
+            [
+                "--speculative-algorithm=DFLASH",
+                "--speculative-draft-model-path=org/Draft",
+                "--speculative-num-draft-tokens=8",
+                "--speculative-num-steps=3",
+            ],
+            ["--speculative-num-steps=3"],
+            {
+                "enabled": True,
+                "algorithm": "dflash",
+                "draft_model": "org/Draft",
+                "num_draft_tokens": 8,
+            },
+            id="sglang-tuning-stays",
+        ),
+        pytest.param(
+            "SGLang",
+            ["--speculative-algorithm=EAGLE", "--speculative-eagle-topk=1"],
+            ["--speculative-eagle-topk=1"],
+            {"enabled": True, "algorithm": "mtp"},
+            id="sglang-eagle-without-draft-is-mtp",
+        ),
+    ],
+)
+def test_split_speculative_takes_the_speculative_decoding_parameters_set(
+    backend, params, rest, spec
+):
+    assert split_speculative(backend, params) == (rest, spec)
+
+
+@pytest.mark.parametrize(
+    "backend, params",
+    [
+        pytest.param("vLLM", ["--tensor-parallel-size=8"], id="none-set"),
+        pytest.param(
+            "vLLM",
+            ['--speculative-config={"method":"dflash","model":"$DFLASH_DIR"}'],
+            id="draft-placeholder",
+        ),
+        pytest.param("vLLM", ["--speculative-config={not json"], id="not-json"),
+        pytest.param(
+            "vLLM",
+            ["--speculative-config.num_speculative_tokens=3"],
+            id="nothing-to-run",
+        ),
+        pytest.param(
+            "SGLang", ["--speculative-draft-model-path=org/Draft"], id="no-algorithm"
+        ),
+        pytest.param(
+            "llama-box", ['--speculative-config={"method":"mtp"}'], id="other-backend"
+        ),
+    ],
+)
+def test_split_speculative_leaves_what_the_config_cannot_hold(backend, params):
+    assert split_speculative(backend, params) == (params, None)
+
+
+def test_split_speculative_writes_other_keys_as_they_read_back():
+    rest, _ = split_speculative(
+        "vLLM",
+        [
+            '--speculative-config={"method":"dspark","enforce_eager":true,'
+            '"draft_sample_method":"probabilistic","max_model_len":"65536",'
+            '"rejection":{"method":"block"}}'
+        ],
+    )
+
+    assert rest == [
+        "--speculative-config.enforce_eager=true",
+        "--speculative-config.draft_sample_method=probabilistic",
+        '--speculative-config.max_model_len="65536"',
+        '--speculative-config.rejection={"method":"block"}',
+    ]

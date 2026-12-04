@@ -64,7 +64,7 @@ from gpustack.schemas.recipes import (
 )
 from gpustack.schemas.runner_source import RunnerOverrideEntry, merged_runners
 from gpustack.schemas.source import SourceTypeEnum
-from gpustack.server.catalog import sort_model_sets
+from gpustack.server.catalog import only_modelscope, sort_model_sets
 from gpustack.server.recipe_titles import title_variants
 from gpustack.schemas.workers import GPUDeviceStatus, Worker, WorkerStateEnum
 from gpustack.utils.model_catalog import filter_specs_by_gpu
@@ -74,7 +74,9 @@ from gpustack.utils.recipes import (
     declares_quantization,
     external_repos,
     model_fingerprint,
+    names_repo,
     quantization_key,
+    split_speculative,
 )
 
 logger = logging.getLogger(__name__)
@@ -163,7 +165,7 @@ class RecipeIndex:
         # A catalog of ModelScope ids marks a deployment that cannot reach
         # Hugging Face: the upstream recipes are offered as deployed from
         # ModelScope, and what ModelScope has no copy of is left out.
-        modelscope = bool(catalog) and _only_modelscope([m for m, _, _ in catalog])
+        modelscope = bool(catalog) and only_modelscope([m for m, _, _ in catalog])
         if modelscope:
             upstream = [r for r in map(on_modelscope, upstream) if r is not None]
         by_repo: Dict[str, List[Recipe]] = {}
@@ -177,7 +179,7 @@ class RecipeIndex:
             recipe = catalog_recipe(model_set, source_type, source_name)
             # A set of ModelScope ids among Hugging Face ones deploys the
             # upstream recipes from ModelScope too.
-            from_modelscope = not modelscope and _only_modelscope([model_set])
+            from_modelscope = not modelscope and only_modelscope([model_set])
             for candidate in _set_upstream(model_set, by_repo, by_name):
                 if candidate.name in joined:
                     continue
@@ -250,11 +252,6 @@ def _set_repos(model_set: ModelSet) -> List[str]:
     return _unique(
         spec.model_source_key for spec in model_set.specs if spec.model_source_key
     )
-
-
-def _only_modelscope(model_sets: List[ModelSet]) -> bool:
-    specs = [spec for model_set in model_sets for spec in model_set.specs]
-    return bool(specs) and all(spec.source == SourceEnum.MODEL_SCOPE for spec in specs)
 
 
 # The env that makes a backend download the repositories its arguments name
@@ -1506,18 +1503,48 @@ def _feature_choice(
     return enabled, mode
 
 
+def _speculative(
+    recipe: Recipe,
+    backend: str,
+    params: List[str],
+    source: Optional[SourceEnum],
+) -> Tuple[List[str], Optional[Dict[str, Any]]]:
+    """``params`` without the speculative decoding they set, and that as a
+    deployment's ``speculative_config``, whose draft model GPUStack downloads
+    from the deployment's source: by its ModelScope id deploying from
+    ModelScope, ``ValueError`` where ModelScope has no copy of it. Deploying
+    from a local path, it comes from the hub the catalog deploys from, which
+    the recipe already names it on.
+    """
+    rest, spec = split_speculative(backend, params)
+    if spec is None:
+        return params, None
+    draft = spec.get("draft_model")
+    if draft and names_repo(draft):
+        if source == SourceEnum.MODEL_SCOPE:
+            ids = _modelscope_lookup(recipe)
+            if draft.lower() not in ids:
+                raise ValueError(
+                    f"ModelScope has no copy of {draft}, which this "
+                    "configuration downloads"
+                )
+            spec["draft_model"] = ids[draft.lower()]
+    return rest, spec
+
+
 def _disaggregated_roles(
     recipe: Recipe,
     variant: RecipeVariant,
     params: List[str],
     env: Dict[str, str],
-    on_modelscope: bool,
+    source: Optional[SourceEnum],
 ) -> List[Dict[str, Any]]:
     """The roles of a disaggregated variant, as a deployment's ``roles``: each
     runs the variant's parameters and env, with the chosen features, and its
     own beside them, written out whole because a role's parameters replace
-    the model's. The router GPUStack manages for the PD mode closes the group,
-    with what the variant adds to it.
+    the model's, its speculative decoding taken out as its own. The router
+    GPUStack manages for the PD mode closes the group, with what the variant
+    adds to it.
     """
     if not variant.disaggregation:
         return []
@@ -1525,18 +1552,22 @@ def _disaggregated_roles(
     for role in variant.disaggregation.members:
         role_params = params + [p for p in role.backend_parameters if p not in params]
         role_env = {**env, **role.env}
-        if on_modelscope:
+        role_params, speculative = _speculative(
+            recipe, variant.backend, role_params, source
+        )
+        if source == SourceEnum.MODEL_SCOPE:
             role_params, role_env = launch_on_modelscope(
                 recipe, variant.backend, role_params, role_env
             )
-        roles.append(
-            {
-                "name": role.name,
-                "replicas": 1,
-                "backend_parameters": role_params,
-                "env": role_env,
-            }
-        )
+        rendered: Dict[str, Any] = {
+            "name": role.name,
+            "replicas": 1,
+            "backend_parameters": role_params,
+            "env": role_env,
+        }
+        if speculative:
+            rendered["speculative_config"] = speculative
+        roles.append(rendered)
     router: Dict[str, Any] = {"name": ROUTER_ROLE, "replicas": 1}
     extra = variant.disaggregation.router
     if extra and (extra.backend_parameters or extra.env):
@@ -1564,6 +1595,10 @@ def render_variant(
     Deployed from ModelScope — the form's model there, or the variant's own
     checkpoint — whatever its parameters make the backend download comes from
     ModelScope too; ``ValueError`` when ModelScope has no copy of it.
+
+    The speculative decoding the parameters set is rendered as the
+    deployment's ``speculative_config``, so GPUStack downloads its draft
+    model; see ``_speculative``.
     """
     features = {f.name: f for f in recipe.features if f.backend == variant.backend}
     params = list(variant.backend_parameters)
@@ -1588,12 +1623,15 @@ def render_variant(
         env.update(mode.env if mode else {})
         needs_hub = needs_hub or feature.requires_hf_access
 
-    on_modelscope = (source or variant.source) == SourceEnum.MODEL_SCOPE
-    roles = _disaggregated_roles(recipe, variant, params, env, on_modelscope)
-    if on_modelscope:
+    deployed_from = source or variant.source
+    roles = _disaggregated_roles(recipe, variant, params, env, deployed_from)
+    params, speculative = _speculative(recipe, variant.backend, params, deployed_from)
+    if deployed_from == SourceEnum.MODEL_SCOPE:
         params, env = launch_on_modelscope(recipe, variant.backend, params, env)
 
     fields = dict(variant.deployment)
+    if speculative:
+        fields["speculative_config"] = speculative
     checkpoint = {k: fields.pop(k) for k in list(fields) if k in _SOURCE_FIELDS}
     if recipe.generic:
         if model is None:
