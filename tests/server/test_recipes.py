@@ -1113,6 +1113,120 @@ def test_a_disaggregated_variant_adds_its_own_to_the_managed_router():
     }
 
 
+def test_each_disaggregated_role_runs_its_own_speculative_decoding():
+    variant = disaggregated_variant(
+        backend_parameters=[
+            '--speculative-config={"method":"mtp","num_speculative_tokens":3}'
+        ]
+    )
+    variant.disaggregation.roles[0].backend_parameters.append(
+        "--speculative-config.num_speculative_tokens=1"
+    )
+
+    rendered = service.render_variant(RECIPE, variant, {}, "0.33.0")
+    roles = {role["name"]: role for role in rendered.fields["roles"]}
+
+    assert rendered.fields["speculative_config"]["num_draft_tokens"] == 3
+    assert roles["prefill"]["speculative_config"] == {
+        "enabled": True,
+        "algorithm": "mtp",
+        "num_draft_tokens": 1,
+    }
+    assert roles["decode"]["speculative_config"]["num_draft_tokens"] == 3
+    for role in ("prefill", "decode"):
+        assert not any(
+            p.startswith("--speculative") for p in roles[role]["backend_parameters"]
+        )
+
+
+def drafting(draft):
+    return RecipeVariant(
+        **variant(
+            "vllm:new-8b-fp8:h200:eagle3",
+            repo="org/New-8B-FP8",
+            backend_parameters=[
+                "--tp=8",
+                '--speculative-config={"method":"eagle3","model":"%s"}' % draft,
+            ],
+            features=[],
+            default_features=[],
+        )
+    )
+
+
+@pytest.mark.parametrize(
+    "source, draft_model",
+    [
+        (None, "org/New-Draft"),
+        (SourceEnum.HUGGING_FACE, "org/New-Draft"),
+        (SourceEnum.MODEL_SCOPE, "OrgCN/New-Draft"),
+    ],
+)
+def test_a_draft_model_is_downloaded_by_gpustack_from_the_deployment_source(
+    source, draft_model
+):
+    rendered = service.render_variant(
+        ON_MODELSCOPE, drafting("org/New-Draft"), {}, "0.33.0", source=source
+    )
+
+    assert rendered.backend_parameters == ["--tp=8"]
+    assert rendered.fields["speculative_config"]["draft_model"] == draft_model
+    # GPUStack downloads it; the backend downloads nothing itself.
+    assert "VLLM_USE_MODELSCOPE" not in rendered.env
+
+
+def test_a_draft_model_modelscope_has_no_copy_of_is_not_deployed_from_there():
+    with pytest.raises(ValueError, match="org/Gone"):
+        service.render_variant(
+            ON_MODELSCOPE,
+            drafting("org/Gone"),
+            {},
+            "0.33.0",
+            source=SourceEnum.MODEL_SCOPE,
+        )
+
+
+def test_a_variant_is_evaluated_as_it_deploys_from_the_forms_source():
+    spec = service.evaluation_spec(
+        ON_MODELSCOPE,
+        drafting("org/New-Draft"),
+        ModelSource(source=SourceEnum.MODEL_SCOPE, model_scope_model_id="OrgCN/Mine"),
+        "0.33.0",
+        None,
+        1,
+    )
+
+    assert spec.speculative_config.draft_model == "OrgCN/New-Draft"
+
+
+def test_a_variant_modelscope_cannot_serve_is_not_evaluated_from_there():
+    with pytest.raises(ValueError, match="org/Gone"):
+        service.evaluation_spec(
+            ON_MODELSCOPE,
+            drafting("org/Gone"),
+            ModelSource(
+                source=SourceEnum.MODEL_SCOPE, model_scope_model_id="OrgCN/Mine"
+            ),
+            "0.33.0",
+            None,
+            1,
+        )
+
+
+def test_a_draft_model_deploying_a_local_path_is_downloaded_by_gpustack():
+    rendered = service.render_variant(
+        ON_MODELSCOPE,
+        drafting("org/New-Draft"),
+        {},
+        "0.33.0",
+        source=SourceEnum.LOCAL_PATH,
+    )
+
+    # The catalog's hub, which the recipe already names it on, supplies it.
+    assert rendered.backend_parameters == ["--tp=8"]
+    assert rendered.fields["speculative_config"]["draft_model"] == "org/New-Draft"
+
+
 def test_a_disaggregated_member_spanning_workers_deploys_distributed():
     rendered = service.render_variant(
         RECIPE, disaggregated_variant(prefill_workers=2), {}, "0.33.0"
@@ -1697,17 +1811,18 @@ def test_a_feature_can_be_turned_off_and_another_on_in_a_mode():
         }
     )
 
-    assert rendered.backend_parameters == [
-        "--tensor-parallel-size=8",
-        '--speculative-config={"method":"e3"}',
-    ]
-    # The draft model is downloaded by the backend, not by GPUStack.
+    assert rendered.backend_parameters == ["--tensor-parallel-size=8"]
+    assert rendered.fields["speculative_config"] == {
+        "enabled": True,
+        "algorithm": "e3",
+    }
+    # Its draft model comes from Hugging Face, which the workers need.
     assert rendered.requires_hf_access is True
 
 
 def test_a_moded_feature_turned_on_without_a_mode_takes_the_default_mode():
     rendered = render({"spec_decoding": RecipeFeatureChoice(enabled=True)})
-    assert '--speculative-config={"method":"mtp"}' in rendered.backend_parameters
+    assert rendered.fields["speculative_config"]["algorithm"] == "mtp"
 
 
 def test_a_catalog_spec_renders_its_own_checkpoint_and_deployment_fields():

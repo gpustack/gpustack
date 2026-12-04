@@ -11,12 +11,14 @@ ModelSlim quantized for Ascend says so in ``quant_model_description.json``
 beside a ``config.json`` that reads as unquantized, so that file is read too.
 ``external_repos`` finds the other repositories a recipe's parameters download,
 which the server points at ModelScope where Hugging Face is out of reach.
+``split_speculative`` takes the speculative decoding a recipe's parameters set
+out of them, as a deployment's ``speculative_config``.
 """
 
 import hashlib
 import json
 import re
-from typing import Any, Callable, Dict, Iterable, List, Optional
+from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 from gpustack.utils.command import is_parameter_key, safe_split
 
@@ -221,3 +223,142 @@ def external_repos(params: Iterable[str]) -> List[str]:
             found.append(value)
         repos.extend(r for r in found if r not in repos)
     return repos
+
+
+# vLLM's speculative config keys GPUStack's speculative_config has fields for.
+_VLLM_SPECULATIVE_FIELDS = {
+    "method": "algorithm",
+    "num_speculative_tokens": "num_draft_tokens",
+    "model": "draft_model",
+    "prompt_lookup_min": "ngram_min_match_length",
+    "prompt_lookup_max": "ngram_max_match_length",
+}
+_VLLM_SPECULATIVE = "--speculative-config"
+# SGLang's flags GPUStack's speculative_config has fields for; its tuning,
+# such as --speculative-num-steps, stays among the parameters.
+_SGLANG_SPECULATIVE = {
+    "--speculative-algorithm": "algorithm",
+    "--speculative-draft-model-path": "draft_model",
+    "--speculative-draft-model": "draft_model",
+    "--speculative-num-draft-tokens": "num_draft_tokens",
+}
+_SPECULATIVE_COUNTS = (
+    "num_draft_tokens",
+    "ngram_min_match_length",
+    "ngram_max_match_length",
+)
+
+
+def _flag_value(value: str) -> Any:
+    """A ``--speculative-config.<key>=`` value as the JSON form would hold it."""
+    try:
+        return json.loads(value)
+    except ValueError:
+        return value
+
+
+def _flag_text(value: Any) -> str:
+    """A value as ``--speculative-config.<key>=`` writes it: a string as it
+    is, unless it would read back as another JSON value."""
+    if isinstance(value, str) and _flag_value(value) == value:
+        return value
+    return json.dumps(value, separators=(",", ":"))
+
+
+def _vllm_speculative(params: List[str]) -> Tuple[List[str], Dict[str, Any]]:
+    rest: List[str] = []
+    config: Dict[str, Any] = {}
+    position: Optional[int] = None
+    flags = _joined(
+        params,
+        lambda name: name == _VLLM_SPECULATIVE
+        or name.startswith(_VLLM_SPECULATIVE + "."),
+    )
+    for param in flags:
+        name, _, value = str(param).partition("=")
+        if name == _VLLM_SPECULATIVE:
+            parsed = json.loads(value)
+            if not isinstance(parsed, dict):
+                raise ValueError(value)
+            config.update(parsed)
+        elif name.startswith(_VLLM_SPECULATIVE + "."):
+            config[name[len(_VLLM_SPECULATIVE) + 1 :]] = _flag_value(value)
+        else:
+            rest.append(param)
+            continue
+        position = len(rest) if position is None else position
+    spec: Dict[str, Any] = {}
+    options: List[str] = []
+    for key, value in config.items():
+        if key in _VLLM_SPECULATIVE_FIELDS:
+            spec[_VLLM_SPECULATIVE_FIELDS[key]] = value
+        else:
+            options.append(f"{_VLLM_SPECULATIVE}.{key}={_flag_text(value)}")
+    if position is not None:
+        rest[position:position] = options
+    return rest, spec
+
+
+def _sglang_speculative(params: List[str]) -> Tuple[List[str], Dict[str, Any]]:
+    rest: List[str] = []
+    spec: Dict[str, Any] = {}
+    for param in _joined(params, lambda name: name in _SGLANG_SPECULATIVE):
+        name, _, value = str(param).partition("=")
+        if name in _SGLANG_SPECULATIVE and value:
+            spec[_SGLANG_SPECULATIVE[name]] = value
+        else:
+            rest.append(param)
+    if "algorithm" not in spec:
+        return params, {}
+    # SGLang runs MTP as EAGLE on the model's own draft heads.
+    if spec["algorithm"].upper() == "EAGLE" and "draft_model" not in spec:
+        spec["algorithm"] = "mtp"
+    return rest, spec
+
+
+def split_speculative(
+    backend: str, params: List[str]
+) -> Tuple[List[str], Optional[Dict[str, Any]]]:
+    """``params`` without the speculative decoding they set, and that as a
+    deployment's ``speculative_config``.
+
+    vLLM's ``--speculative-config``, as JSON or as ``.<key>=`` flags, gives
+    its method, token count, draft model and n-gram bounds the config's own
+    fields; its other keys stay among the parameters as ``.<key>=`` flags,
+    which the worker merges back in. SGLang's algorithm, draft model and
+    draft token count are taken; its tuning stays among the parameters. ``params``
+    are returned as they are, with None, where they set none, or set it in a
+    way the config cannot hold: a draft model that is a placeholder, or a
+    config that is not JSON.
+    """
+    try:
+        if backend == "vLLM":
+            rest, spec = _vllm_speculative(params)
+        elif backend == "SGLang":
+            rest, spec = _sglang_speculative(params)
+        else:
+            return params, None
+    except ValueError:
+        return params, None
+    # Neither names what to run: the config would write nothing of its own.
+    if "algorithm" not in spec and "draft_model" not in spec:
+        return params, None
+    draft = spec.get("draft_model")
+    if draft is not None and (
+        not isinstance(draft, str) or not draft or "$" in draft or "/path/to" in draft
+    ):
+        return params, None
+    for field in _SPECULATIVE_COUNTS:
+        if field in spec:
+            try:
+                spec[field] = int(spec[field])
+            except (TypeError, ValueError):
+                return params, None
+    if "algorithm" in spec:
+        spec["algorithm"] = str(spec["algorithm"]).lower()
+    return rest, {"enabled": True, **spec}
+
+
+def names_repo(value: str) -> bool:
+    """Whether ``value`` is a hub repository id, e.g. a draft model's."""
+    return bool(_REPO_ID.match(value))

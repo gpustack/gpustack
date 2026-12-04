@@ -6,6 +6,7 @@ from gpustack.utils.recipes import (
     external_repos,
     model_fingerprint,
     quantization_key,
+    split_speculative,
 )
 
 QWEN_8B = {
@@ -159,3 +160,175 @@ def test_what_a_command_downloads_is_read_however_it_is_written(params):
 
 def test_a_command_with_an_unclosed_quote_downloads_nothing_it_can_name():
     assert external_repos(['--speculative-draft-model "unterminated']) == []
+
+
+@pytest.mark.parametrize(
+    "params",
+    [
+        pytest.param(
+            ["--speculative-config", '{"method":"mtp","num_speculative_tokens":3}'],
+            id="vllm-json-apart",
+        ),
+        pytest.param(
+            [
+                "--speculative-config '{\"method\":\"mtp\",\"num_speculative_tokens\":3}'"
+            ],
+            id="vllm-json-spaced",
+        ),
+        pytest.param(
+            [
+                "--speculative_config.method",
+                "mtp",
+                "--speculative-config.num_speculative_tokens 3",
+            ],
+            id="vllm-dotted-apart-and-underscored",
+        ),
+    ],
+)
+def test_split_speculative_reads_a_flag_however_it_is_written(params):
+    assert split_speculative("vLLM", ["--tp", "8", *params]) == (
+        ["--tp", "8"],
+        {"enabled": True, "algorithm": "mtp", "num_draft_tokens": 3},
+    )
+
+
+def test_split_speculative_keeps_a_value_written_after_its_flag_whole():
+    _, spec = split_speculative(
+        "SGLang",
+        [
+            "--speculative-algorithm=EAGLE3",
+            "--speculative-draft-model-path=/my models/draft",
+        ],
+    )
+    assert spec["draft_model"] == "/my models/draft"
+
+
+def test_split_speculative_reads_sglang_flags_written_apart():
+    rest, spec = split_speculative(
+        "SGLang",
+        [
+            "--speculative-algorithm",
+            "EAGLE3",
+            "--speculative_draft_model_path org/Draft",
+            "--speculative-num-steps",
+            "3",
+        ],
+    )
+    assert rest == ["--speculative-num-steps", "3"]
+    assert spec == {"enabled": True, "algorithm": "eagle3", "draft_model": "org/Draft"}
+
+
+@pytest.mark.parametrize(
+    "backend, params, rest, spec",
+    [
+        pytest.param(
+            "vLLM",
+            [
+                "--tensor-parallel-size=8",
+                '--speculative-config={"method":"dflash","model":"org/Draft",'
+                '"num_speculative_tokens":7,"attention_backend":"FLASH_ATTN"}',
+            ],
+            [
+                "--tensor-parallel-size=8",
+                "--speculative-config.attention_backend=FLASH_ATTN",
+            ],
+            {
+                "enabled": True,
+                "algorithm": "dflash",
+                "draft_model": "org/Draft",
+                "num_draft_tokens": 7,
+            },
+            id="vllm-json-other-keys-stay-flags",
+        ),
+        pytest.param(
+            "vLLM",
+            [
+                "--speculative-config.method=mtp",
+                "--speculative-config.num_speculative_tokens=3",
+            ],
+            [],
+            {"enabled": True, "algorithm": "mtp", "num_draft_tokens": 3},
+            id="vllm-dotted-flags",
+        ),
+        pytest.param(
+            "vLLM",
+            ['--speculative-config={"model":"RedHatAI/X-speculator.eagle3"}'],
+            [],
+            {"enabled": True, "draft_model": "RedHatAI/X-speculator.eagle3"},
+            id="vllm-method-from-draft-config",
+        ),
+        pytest.param(
+            "SGLang",
+            [
+                "--speculative-algorithm=DFLASH",
+                "--speculative-draft-model-path=org/Draft",
+                "--speculative-num-draft-tokens=8",
+                "--speculative-num-steps=3",
+            ],
+            ["--speculative-num-steps=3"],
+            {
+                "enabled": True,
+                "algorithm": "dflash",
+                "draft_model": "org/Draft",
+                "num_draft_tokens": 8,
+            },
+            id="sglang-tuning-stays",
+        ),
+        pytest.param(
+            "SGLang",
+            ["--speculative-algorithm=EAGLE", "--speculative-eagle-topk=1"],
+            ["--speculative-eagle-topk=1"],
+            {"enabled": True, "algorithm": "mtp"},
+            id="sglang-eagle-without-draft-is-mtp",
+        ),
+    ],
+)
+def test_split_speculative_takes_the_speculative_decoding_parameters_set(
+    backend, params, rest, spec
+):
+    assert split_speculative(backend, params) == (rest, spec)
+
+
+@pytest.mark.parametrize(
+    "backend, params",
+    [
+        pytest.param("vLLM", ["--tensor-parallel-size=8"], id="none-set"),
+        pytest.param(
+            "vLLM",
+            ['--speculative-config={"method":"dflash","model":"$DFLASH_DIR"}'],
+            id="draft-placeholder",
+        ),
+        pytest.param("vLLM", ["--speculative-config={not json"], id="not-json"),
+        pytest.param(
+            "vLLM",
+            ["--speculative-config.num_speculative_tokens=3"],
+            id="nothing-to-run",
+        ),
+        pytest.param(
+            "SGLang", ["--speculative-draft-model-path=org/Draft"], id="no-algorithm"
+        ),
+        pytest.param(
+            "llama-box", ['--speculative-config={"method":"mtp"}'], id="other-backend"
+        ),
+    ],
+)
+def test_split_speculative_leaves_what_the_config_cannot_hold(backend, params):
+    assert split_speculative(backend, params) == (params, None)
+
+
+def test_split_speculative_writes_other_keys_as_they_read_back():
+    rest, _ = split_speculative(
+        "vLLM",
+        [
+            '--speculative-config={"method":"dspark","enforce_eager":true,'
+            '"draft_sample_method":"probabilistic","max_model_len":"65536",'
+            '"rejection":{"method":"block"}}'
+        ],
+    )
+
+    assert rest == [
+        "--speculative-config.enforce_eager=true",
+        "--speculative-config.draft_sample_method=probabilistic",
+        '--speculative-config.max_model_len="65536"',
+        '--speculative-config.rejection={"method":"block"}',
+    ]
