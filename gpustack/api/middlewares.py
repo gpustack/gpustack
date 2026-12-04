@@ -303,19 +303,13 @@ async def process_request(
         try:
             usage = None
             generated_image_count = None
-            if (
-                response.headers.get("content-type")
-                .lower()
-                .startswith("application/json")
-            ):
+            content_type = (response.headers.get("content-type") or "").lower()
+            if content_type.startswith("application/json"):
                 response_dict = json.loads(response_body)
                 _capture_pd_coordinator_id(request, response_dict)
-                response_instance = response_class(**response_dict)
-                if hasattr(response_instance, "usage"):
-                    usage = response_instance.usage
-                if isinstance(response_instance, ImagesResponse):
-                    if response_instance.data is not None:
-                        generated_image_count = len(response_instance.data)
+                usage, generated_image_count = _parse_json_response_metrics(
+                    request, response_class, response_dict
+                )
 
             await record_model_usage(
                 request,
@@ -333,6 +327,46 @@ async def process_request(
         )
 
     return response
+
+
+def _parse_json_response_metrics(request: Request, response_class, response_dict):
+    if getattr(request.state, "provider_id", None) is not None:
+        usage = _extract_response_usage(response_class, response_dict)
+        generated_image_count = (
+            len(response_dict["data"])
+            if response_class == ImagesResponse
+            and isinstance(response_dict, dict)
+            and isinstance(response_dict.get("data"), list)
+            else None
+        )
+        return usage, generated_image_count
+
+    response_instance = response_class(**response_dict)
+    usage = response_instance.usage if hasattr(response_instance, "usage") else None
+    generated_image_count = (
+        len(response_instance.data)
+        if isinstance(response_instance, ImagesResponse)
+        and response_instance.data is not None
+        else None
+    )
+    return usage, generated_image_count
+
+
+def _extract_response_usage(response_class, response_dict):
+    try:
+        response_instance = response_class(**response_dict)
+        if hasattr(response_instance, "usage"):
+            return response_instance.usage
+    except Exception:
+        raw_usage = (
+            response_dict.get("usage") if isinstance(response_dict, dict) else None
+        )
+        if isinstance(raw_usage, dict):
+            try:
+                return CompletionUsage.model_validate(raw_usage)
+            except Exception:
+                pass
+    return None
 
 
 async def _resolve_direct_consumer_org(
@@ -406,7 +440,12 @@ async def record_model_usage(
             input_cached_tokens = getattr(prompt_token_details, "cached_tokens", 0) or 0
 
     user: User = request.state.user
-    model: Model = request.state.model
+    model: Optional[Model] = getattr(request.state, "model", None)
+    resolved_model_name = (
+        model.name
+        if model is not None
+        else getattr(request.state, "model_name", "unknown")
+    )
     api_key: ApiKey | None = getattr(request.state, "api_key", None)
 
     # Active tenant of this call. An api_key pins the consumer to its owner
@@ -445,7 +484,7 @@ async def record_model_usage(
         _warn_about_missing_start_time()
         started_at = now
     metric = ModelUsageMetrics(
-        model=model.name,
+        model=resolved_model_name,
         input_token=prompt_tokens,
         output_token=completion_tokens,
         total_token=total_tokens,
@@ -467,12 +506,15 @@ async def record_model_usage(
             request.method.upper() if getattr(request, "method", None) else None
         ),
         user_id=user.id if user is not None else None,
-        model_id=model.id,
+        model_id=model.id if model is not None else None,
         model_route_id=getattr(request.state, "model_route_id", None),
         # Capture cluster_id at request time so it survives a later model
         # delete; the unified flusher prefers this over re-reading the
         # live model row.
-        cluster_id=getattr(model, "cluster_id", None),
+        cluster_id=getattr(model, "cluster_id", None) if model is not None else None,
+        provider_id=getattr(request.state, "provider_id", None),
+        provider_name=getattr(request.state, "provider_name", None),
+        provider_type=getattr(request.state, "provider_type", None),
         access_key=api_key.access_key if api_key is not None else None,
         operation=operation,
         organization_id=organization_id,
