@@ -494,14 +494,16 @@ for admin_router in admin_routers:
 
 # Shared routes authenticate users and service accounts through get_current_user.
 # The management-level gate applies SYSTEM_ROUTES to the dispatched endpoint;
-# worker-only paths additionally require get_worker_principal.
-management_router.include_router(
-    v1_base_router, dependencies=[Depends(get_current_user)], prefix=versioned_prefix
-)
+# worker-only paths additionally require get_worker_principal. Register
+# worker_client_router ahead of v1_base_router so frequent worker heartbeats
+# and status reports match early in Starlette's linear route scan.
 management_router.include_router(
     worker_client_router,
     dependencies=[Depends(get_worker_principal)],
     prefix=versioned_prefix,
+)
+management_router.include_router(
+    v1_base_router, dependencies=[Depends(get_current_user)], prefix=versioned_prefix
 )
 management_router.include_router(
     cluster_client_router,
@@ -607,12 +609,19 @@ benchmark_proxy_router.include_router(
     tags=["Benchmark inference proxy"],
 )
 
+# Mount high-frequency internal gateway and probe routes first so Starlette's
+# linear route scan matches them before traversing management and inference
+# routes. These routes do not check api scope.
 api_router.include_router(
-    benchmark_proxy_router,
-    prefix=f"{versioned_prefix}/benchmark-proxy",
+    gateway_metrics_router,
+    prefix=f"{versioned_prefix}/usage",
+    include_in_schema=False,
 )
-
-# Following routes should not check api scope as it is publicly accessible and used for authentication by external services.
+api_router.include_router(
+    router=token.router,
+    prefix="/token-auth",
+    include_in_schema=False,
+)
 api_router.include_router(probes.router, tags=["Probes"])
 # Workers retrieve this public-key material before they can authenticate. The
 # registration command's checksum gates what an unverified download may install.
@@ -621,19 +630,13 @@ api_router.include_router(
 )
 api_router.include_router(auth.router, prefix="/auth", tags=["Auth"])
 api_router.include_router(
-    router=token.router,
-    prefix="/token-auth",
-    include_in_schema=False,
+    benchmark_proxy_router,
+    prefix=f"{versioned_prefix}/benchmark-proxy",
 )
 
 api_router.include_router(management_router)
 api_router.include_router(inference_router)
 api_router.include_router(higress_plugins_router, include_in_schema=False)
-api_router.include_router(
-    gateway_metrics_router,
-    prefix=f"{versioned_prefix}/usage",
-    include_in_schema=False,
-)
 api_router.include_router(
     message_server_router,
     tags=["WebSocket Proxy"],

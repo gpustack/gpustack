@@ -1,23 +1,22 @@
 from datetime import datetime, timezone
 import functools
+import http.cookies
 import json
 import logging
 import re
 import time
-from typing import Set, Type, Union
+from typing import Optional, Set, Union
 from uuid import uuid4
-from fastapi import Request, Response, status
+from fastapi import Request, status
 from fastapi.responses import (
     FileResponse,
-    StreamingResponse,
     JSONResponse,
     PlainTextResponse,
 )
-from jwt import DecodeError, ExpiredSignatureError
+from jwt import InvalidTokenError
 from starlette._utils import get_route_path
-from starlette.datastructures import MutableHeaders
-from starlette.middleware.base import BaseHTTPMiddleware
-from starlette.requests import ClientDisconnect
+from starlette.datastructures import Headers, MutableHeaders
+from starlette.requests import ClientDisconnect, cookie_parser
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from openai.types.chat import ChatCompletion, ChatCompletionChunk
 from openai.types import CompletionUsage
@@ -154,12 +153,61 @@ def _warn_about_missing_start_time() -> None:
     )
 
 
-class RequestTimeMiddleware(BaseHTTPMiddleware):
-    async def dispatch(self, request: Request, call_next):
-        request.state.start_time = datetime.now(timezone.utc)
+_SESSION_COOKIE_PREFIX = f"{SESSION_COOKIE_NAME}="
+# Shared state key between outer ModelUsageMiddleware (which buffers
+# non-streaming 200 responses) and inner RequestTimeMiddleware (which stays
+# inside ModelUsageMiddleware so unhandled middleware errors still reach
+# InferenceAccessMiddleware and registered exception handlers).
+_USAGE_RESPONSE_BUFFERED_KEY = "_usage_response_buffered"
+
+_MODEL_USAGE_PATHS = {
+    "/v1-openai/chat/completions": (ChatCompletion, OperationEnum.CHAT_COMPLETION),
+    "/v1/chat/completions": (ChatCompletion, OperationEnum.CHAT_COMPLETION),
+    "/v1-openai/completions": (CompletionExt, OperationEnum.COMPLETION),
+    "/v1/completions": (CompletionExt, OperationEnum.COMPLETION),
+    "/v1-openai/embeddings": (CreateEmbeddingResponseExt, OperationEnum.EMBEDDING),
+    "/v1/embeddings": (CreateEmbeddingResponseExt, OperationEnum.EMBEDDING),
+    "/v1-openai/images/generations": (ImagesResponse, OperationEnum.IMAGE_GENERATION),
+    "/v1/images/generations": (ImagesResponse, OperationEnum.IMAGE_GENERATION),
+    "/v1-openai/images/edits": (ImagesResponse, OperationEnum.IMAGE_GENERATION),
+    "/v1/images/edits": (ImagesResponse, OperationEnum.IMAGE_GENERATION),
+    "/v1-openai/audio/speech": (FileResponse, OperationEnum.AUDIO_SPEECH),
+    "/v1/audio/speech": (FileResponse, OperationEnum.AUDIO_SPEECH),
+    "/v1-openai/audio/transcriptions": (
+        Transcription,
+        OperationEnum.AUDIO_TRANSCRIPTION,
+    ),
+    "/v1/audio/transcriptions": (Transcription, OperationEnum.AUDIO_TRANSCRIPTION),
+    "/v1/rerank": (RerankResponse, OperationEnum.RERANK),
+}
+
+
+class RequestTimeMiddleware:
+    def __init__(self, app: ASGIApp):
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        scope.setdefault("state", {})["start_time"] = datetime.now(timezone.utc)
+        response_started = False
+
+        async def send_wrapper(message: Message) -> None:
+            nonlocal response_started
+            if message["type"] == "http.response.start":
+                response_started = True
+            await send(message)
+
         try:
-            response = await call_next(request)
+            await self.app(scope, receive, send_wrapper)
         except Exception as e:
+            if response_started and not scope.get("state", {}).get(
+                _USAGE_RESPONSE_BUFFERED_KEY
+            ):
+                raise
+            request = Request(scope)
             # Log the full traceback so unexpected errors don't disappear
             # behind the generic 500 response. The exception is otherwise
             # serialized only via str(e), which often hides the real cause
@@ -177,67 +225,189 @@ class RequestTimeMiddleware(BaseHTTPMiddleware):
                     message=f"Unexpected error occurred: {e}",
                 ).model_dump(),
             )
-        return response
+            await response(scope, receive, send)
 
 
-class ModelUsageMiddleware(BaseHTTPMiddleware):
-    async def dispatch(self, request: Request, call_next):
-        response = await call_next(request)
-        if response.status_code == 200:
-            path = request.url.path
-            if path == "/v1-openai/chat/completions" or path == "/v1/chat/completions":
-                return await process_request(
-                    request, response, ChatCompletion, OperationEnum.CHAT_COMPLETION
-                )
-            elif path == "/v1-openai/completions" or path == "/v1/completions":
-                return await process_request(
-                    request, response, CompletionExt, OperationEnum.COMPLETION
-                )
-            elif path == "/v1-openai/embeddings" or path == "/v1/embeddings":
-                return await process_request(
-                    request,
-                    response,
-                    CreateEmbeddingResponseExt,
-                    OperationEnum.EMBEDDING,
-                )
-            elif (
-                path == "/v1-openai/images/generations"
-                or path == "/v1/images/generations"
-                or path == "/v1-openai/images/edits"
-                or path == "/v1/images/edits"
-            ):
-                return await process_request(
-                    request,
-                    response,
-                    ImagesResponse,
-                    OperationEnum.IMAGE_GENERATION,
-                )
-            elif path == "/v1-openai/audio/speech" or path == "/v1/audio/speech":
-                return await process_request(
-                    request,
-                    response,
-                    FileResponse,
-                    OperationEnum.AUDIO_SPEECH,
-                )
-            elif (
-                path == "/v1-openai/audio/transcriptions"
-                or path == "/v1/audio/transcriptions"
-            ):
-                return await process_request(
-                    request,
-                    response,
-                    Transcription,
-                    OperationEnum.AUDIO_TRANSCRIPTION,
-                )
-            elif request.url.path == "/v1/rerank":
-                return await process_request(
-                    request,
-                    response,
-                    RerankResponse,
-                    OperationEnum.RERANK,
-                )
+async def _record_non_streaming_usage(
+    request: Request,
+    response_body: bytes,
+    content_type: Optional[str],
+    response_class,
+    operation: OperationEnum,
+) -> None:
+    if not content_type:
+        return
+    try:
+        usage = None
+        if content_type.lower().startswith("application/json"):
+            response_dict = json.loads(response_body)
+            _capture_pd_coordinator_id(request, response_dict)
+            response_instance = response_class(**response_dict)
+            if hasattr(response_instance, "usage"):
+                usage = response_instance.usage
 
-        return response
+        await record_model_usage(request, usage, operation)
+    except Exception as e:
+        # Parser and validation errors can include the model response.
+        logger.error("Error processing model usage (%s)", type(e).__name__)
+
+
+async def _process_streaming_chunk_bytes(
+    chunk: bytes,
+    request: Request,
+    response_class,
+    operation: OperationEnum,
+) -> bytes:
+    try:
+        parts = [
+            processed_chunk
+            async for processed_chunk in process_chunk(
+                chunk, request, response_class, operation
+            )
+        ]
+        return b"".join(parts)
+    except Exception as e:
+        logger.error("Error processing streaming response (%s)", type(e).__name__)
+        return chunk
+
+
+def _stream_response_class_for(response_class):
+    if response_class is ChatCompletion:
+        return ChatCompletionChunk
+    if response_class is ImagesResponse:
+        return ImageGenerationChunk
+    return response_class
+
+
+class _ModelUsageResponder:
+    """Intercept ASGI response messages on tracked inference routes."""
+
+    def __init__(
+        self,
+        scope: Scope,
+        send: Send,
+        response_class,
+        operation: OperationEnum,
+    ):
+        self._scope = scope
+        self._send = send
+        self._response_class = response_class
+        self._operation = operation
+        self._request: Optional[Request] = None
+        self._passthrough = False
+        self._is_stream = False
+        self._stream_response_class = response_class
+        self._start_message: Optional[Message] = None
+        self._body_chunks: list[bytes] = []
+
+    async def __call__(self, message: Message) -> None:
+        if self._passthrough:
+            await self._send(message)
+            return
+
+        msg_type = message["type"]
+        if msg_type == "http.response.start":
+            await self._handle_start(message)
+        elif msg_type == "http.response.body":
+            await self._handle_body(message)
+        else:
+            if self._start_message is not None:
+                # ASGI extensions such as http.response.pathsend replace the
+                # response body; flush start headers first without emitting
+                # body frames beforehand.
+                await self._finish_non_streaming(send_body=False)
+                self._passthrough = True
+            await self._send(message)
+
+    def _clear_buffered_state(self) -> None:
+        self._start_message = None
+        self._body_chunks.clear()
+        state = self._scope.get("state")
+        if state is not None:
+            state.pop(_USAGE_RESPONSE_BUFFERED_KEY, None)
+
+    async def _finish_non_streaming(self, *, send_body: bool) -> None:
+        start_message = self._start_message
+        response_body = b"".join(self._body_chunks)
+        self._clear_buffered_state()
+        content_type = Headers(raw=start_message.get("headers", ())).get("content-type")
+        await _record_non_streaming_usage(
+            self._request,
+            response_body,
+            content_type,
+            self._response_class,
+            self._operation,
+        )
+        await self._send(start_message)
+        if send_body:
+            await self._send(
+                {
+                    "type": "http.response.body",
+                    "body": response_body,
+                    "more_body": False,
+                }
+            )
+
+    async def _handle_start(self, message: Message) -> None:
+        if message["status"] != 200:
+            self._clear_buffered_state()
+            self._passthrough = True
+            await self._send(message)
+            return
+
+        self._request = Request(self._scope)
+        self._is_stream = bool(getattr(self._request.state, "stream", False))
+        if self._is_stream:
+            self._stream_response_class = _stream_response_class_for(
+                self._response_class
+            )
+            await self._send(message)
+        else:
+            self._start_message = message
+            self._scope.setdefault("state", {})[_USAGE_RESPONSE_BUFFERED_KEY] = True
+
+    async def _handle_body(self, message: Message) -> None:
+        chunk = message.get("body", b"")
+        more_body = message.get("more_body", False)
+        if self._is_stream:
+            if not chunk:
+                await self._send(message)
+                return
+            out = await _process_streaming_chunk_bytes(
+                chunk, self._request, self._stream_response_class, self._operation
+            )
+            await self._send(
+                {
+                    "type": "http.response.body",
+                    "body": out,
+                    "more_body": more_body,
+                }
+            )
+            return
+
+        if chunk:
+            self._body_chunks.append(chunk)
+        if not more_body:
+            await self._finish_non_streaming(send_body=True)
+
+
+class ModelUsageMiddleware:
+    def __init__(self, app: ASGIApp):
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        route_info = _MODEL_USAGE_PATHS.get(get_route_path(scope))
+        if route_info is None:
+            await self.app(scope, receive, send)
+            return
+
+        response_class, operation = route_info
+        responder = _ModelUsageResponder(scope, send, response_class, operation)
+        await self.app(scope, receive, responder)
 
 
 def _capture_pd_coordinator_id(request: Request, response: Union[dict, str]) -> None:
@@ -260,59 +430,6 @@ def _capture_pd_coordinator_id(request: Request, response: Union[dict, str]) -> 
     match = _VLLM_PD_RESPONSE_ID.fullmatch(response_id)
     if match:
         access["pd_coordinator_id"] = match[1]
-
-
-async def process_request(
-    request: Request,
-    response: StreamingResponse,
-    response_class: Type[
-        Union[
-            ChatCompletion,
-            CompletionExt,
-            CreateEmbeddingResponseExt,
-            RerankResponse,
-            ImagesResponse,
-            FileResponse,
-            Transcription,
-        ]
-    ],
-    operation: OperationEnum,
-):
-    stream: bool = getattr(request.state, "stream", False)
-    if stream:
-        if response_class == ChatCompletion:
-            response_class = ChatCompletionChunk
-        if response_class == ImagesResponse:
-            response_class = ImageGenerationChunk
-        return await handle_streaming_response(
-            request, response, response_class, operation
-        )
-    else:
-        response_body = b"".join([chunk async for chunk in response.body_iterator])
-        try:
-            usage = None
-            if (
-                response.headers.get("content-type")
-                .lower()
-                .startswith("application/json")
-            ):
-                response_dict = json.loads(response_body)
-                _capture_pd_coordinator_id(request, response_dict)
-                response_instance = response_class(**response_dict)
-                if hasattr(response_instance, "usage"):
-                    usage = response_instance.usage
-
-            await record_model_usage(request, usage, operation)
-        except Exception as e:
-            # Parser and validation errors can include the model response.
-            logger.error("Error processing model usage (%s)", type(e).__name__)
-        response = Response(
-            content=response_body,
-            status_code=response.status_code,
-            headers=dict(response.headers),
-        )
-
-    return response
 
 
 async def _resolve_direct_consumer_org(
@@ -436,30 +553,6 @@ async def record_model_usage(
     await accumulate_gateway_metrics([metric])
 
 
-async def handle_streaming_response(
-    request: Request,
-    response: StreamingResponse,
-    response_class: Type[
-        Union[ChatCompletionChunk, CompletionExt, ImageGenerationChunk]
-    ],
-    operation: OperationEnum,
-):
-    async def streaming_generator():
-        async for chunk in response.body_iterator:
-            try:
-                async for processed_chunk in process_chunk(
-                    chunk, request, response_class, operation
-                ):
-                    yield processed_chunk
-            except Exception as e:
-                logger.error(
-                    "Error processing streaming response (%s)", type(e).__name__
-                )
-                yield chunk
-
-    return StreamingResponse(streaming_generator(), headers=response.headers)
-
-
 async def process_chunk(
     chunk,
     request,
@@ -539,33 +632,86 @@ def add_metrics(response_dict, request, response_chunk):
     )
 
 
-class RefreshTokenMiddleware(BaseHTTPMiddleware):
-    async def dispatch(self, request: Request, call_next):
-        response = await call_next(request)
+def _build_session_cookie_header(value: str, *, secure: bool = False) -> bytes:
+    cookie: http.cookies.SimpleCookie = http.cookies.SimpleCookie()
+    cookie[SESSION_COOKIE_NAME] = value
+    max_age = envs.JWT_TOKEN_EXPIRE_MINUTES * 60
+    cookie[SESSION_COOKIE_NAME]["max-age"] = max_age
+    cookie[SESSION_COOKIE_NAME]["expires"] = max_age
+    cookie[SESSION_COOKIE_NAME]["path"] = "/"
+    cookie[SESSION_COOKIE_NAME]["httponly"] = True
+    cookie[SESSION_COOKIE_NAME]["samesite"] = "lax"
+    if secure:
+        cookie[SESSION_COOKIE_NAME]["secure"] = True
+    return cookie.output(header="").strip().encode("latin-1")
 
-        jwt_manager: JWTManager = request.app.state.jwt_manager
-        token = request.cookies.get(SESSION_COOKIE_NAME)
 
-        if token:
-            try:
-                payload = jwt_manager.decode_jwt_token(token)
-                if payload:
-                    # Check if the token is about to expire (less than 15 minutes left)
-                    if payload['exp'] - time.time() < 15 * 60:
-                        new_token = jwt_manager.create_jwt_token(
-                            username=payload['sub']
-                        )
-                        response.set_cookie(
-                            key=SESSION_COOKIE_NAME,
-                            value=new_token,
-                            httponly=True,
-                            max_age=envs.JWT_TOKEN_EXPIRE_MINUTES * 60,
-                            expires=envs.JWT_TOKEN_EXPIRE_MINUTES * 60,
-                        )
-            except (ExpiredSignatureError, DecodeError):
-                pass
+def _response_sets_session_cookie(raw_headers) -> bool:
+    for value in Headers(raw=raw_headers).getlist("set-cookie"):
+        if value.lstrip().startswith(_SESSION_COOKIE_PREFIX):
+            return True
+    return False
 
-        return response
+
+def _maybe_refresh_session_cookie(scope: Scope, token: str) -> Optional[bytes]:
+    app = scope.get("app")
+    jwt_manager: Optional[JWTManager] = (
+        getattr(app.state, "jwt_manager", None) if app is not None else None
+    )
+    if jwt_manager is None:
+        return None
+    try:
+        payload = jwt_manager.decode_jwt_token(token)
+        if payload['exp'] - time.time() < 15 * 60:
+            new_token = jwt_manager.create_jwt_token(username=payload['sub'])
+            return _build_session_cookie_header(
+                new_token, secure=scope.get("scheme") == "https"
+            )
+    except (InvalidTokenError, KeyError):
+        pass
+    return None
+
+
+class RefreshTokenMiddleware:
+    def __init__(self, app: ASGIApp):
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        cookie_values = Headers(scope=scope).getlist("cookie")
+        if not cookie_values:
+            await self.app(scope, receive, send)
+            return
+        cookie_header = (
+            cookie_values[0] if len(cookie_values) == 1 else "; ".join(cookie_values)
+        )
+        if SESSION_COOKIE_NAME not in cookie_header:
+            await self.app(scope, receive, send)
+            return
+
+        token = cookie_parser(cookie_header).get(SESSION_COOKIE_NAME)
+        if not token:
+            await self.app(scope, receive, send)
+            return
+
+        set_cookie_bytes = _maybe_refresh_session_cookie(scope, token)
+        if set_cookie_bytes is None:
+            await self.app(scope, receive, send)
+            return
+
+        async def send_with_refreshed_cookie(message: Message) -> None:
+            if message["type"] == "http.response.start":
+                raw_headers = message.get("headers", ())
+                if not _response_sets_session_cookie(raw_headers):
+                    headers = list(raw_headers)
+                    headers.append((b"set-cookie", set_cookie_bytes))
+                    message = {**message, "headers": headers}
+            await send(message)
+
+        await self.app(scope, receive, send_with_refreshed_cookie)
 
 
 def is_usage_chunk(
