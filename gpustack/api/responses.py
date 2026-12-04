@@ -19,6 +19,38 @@ class StreamingResponseWithStatusCode(StreamingResponse):
     The parameter status_code in the constructor is ignored, but kept for compatibility with StreamingResponse.
     '''
 
+    async def __call__(self, scope, receive, send) -> None:
+        if scope["type"] != "http":
+            await super().__call__(scope, receive, send)
+            return
+
+        started = False
+
+        async def send_with_state(message) -> None:
+            nonlocal started
+            if message["type"] == "http.response.start":
+                started = True
+            await send(message)
+
+        await super().__call__(scope, receive, send_with_state)
+        if started:
+            return
+        # The status is only known once the first chunk arrives, so the response
+        # has sent nothing while it waits for that chunk. If the client goes
+        # away during the wait, Starlette cancels the streaming task and returns
+        # without sending any ASGI message; a BaseHTTPMiddleware that buffers
+        # the response then has nothing to forward and reports "No response
+        # returned." as a server error. Close the response here, where the
+        # missing start is known, with nginx's client-closed status.
+        await send(
+            {
+                "type": "http.response.start",
+                "status": 499,
+                "headers": [(b"content-length", b"0")],
+            }
+        )
+        await send({"type": "http.response.body", "body": b"", "more_body": False})
+
     async def stream_response(self, send: Send) -> None:
         started = False
         try:
