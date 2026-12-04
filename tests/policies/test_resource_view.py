@@ -23,7 +23,13 @@ from gpustack.schemas.models import (
     SourceEnum,
     PlacementStrategyEnum,
 )
-from gpustack.schemas.workers import MemoryInfo, SystemReserved, Worker, WorkerStatus
+from gpustack.schemas.workers import (
+    GPUDeviceStatus,
+    MemoryInfo,
+    SystemReserved,
+    Worker,
+    WorkerStatus,
+)
 
 
 def _instance(instance_id, ram=10, vram=20):
@@ -313,3 +319,60 @@ def test_gpu_type_filter_preserves_host_ram(
     assert allocated.ram == expected_ram
     assert allocated.vram == ({0: expected_vram} if gpu_type != "rocm" else {})
     assert view.allocatable(_worker(), gpu_type).ram == 90 - expected_ram
+
+
+def _gpu_worker(used):
+    """A one-card worker whose card reports ``used`` bytes in use."""
+    worker = _worker()
+    worker.status = WorkerStatus(
+        memory=MemoryInfo(total=100),
+        gpu_devices=[
+            GPUDeviceStatus(
+                index=0,
+                type="cuda",
+                memory=MemoryInfo(total=100, used=used),
+            )
+        ],
+    )
+    return worker
+
+
+def test_allocatable_never_exceeds_the_memory_a_card_reports_free():
+    """A card held by a process no claim covers is not offered out again.
+
+    Nothing in the ledger accounts for that process, so the ledger alone would
+    report the whole card as free and schedule onto memory already taken.
+    """
+    view = ResourceView([]).with_observed_usage()
+
+    assert view.allocatable(_gpu_worker(80)).vram[0] == 20
+
+
+def test_a_card_reporting_no_usage_keeps_the_ledger_figure():
+    """Silence about usage is not evidence of an empty card."""
+    view = ResourceView([]).with_observed_usage()
+
+    assert view.allocatable(_gpu_worker(0)).vram[0] == 100
+
+
+def test_the_ledger_holds_when_it_is_the_tighter_bound():
+    """A claim whose container has not started exists only in the ledger."""
+    view = ResourceView([_instance(1, vram=70)]).with_observed_usage()
+
+    # The ledger leaves 30; the card reports 10 in use, so 90 looks free.
+    assert view.allocatable(_gpu_worker(10)).vram[0] == 30
+
+
+def test_reported_usage_is_ignored_until_a_view_asks_for_it():
+    """Every other cluster keeps pricing a card from the ledger alone."""
+    view = ResourceView([])
+
+    assert view.allocatable(_gpu_worker(80)).vram[0] == 100
+
+
+def test_a_derived_view_keeps_the_reported_usage_setting():
+    view = ResourceView([]).with_observed_usage()
+
+    derived = view.with_model_instances([])
+
+    assert derived.allocatable(_gpu_worker(80)).vram[0] == 20
