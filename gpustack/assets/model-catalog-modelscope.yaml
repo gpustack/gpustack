@@ -513,6 +513,108 @@ model_sets:
         SGLANG_USE_AITER_LINEAR_ATTN: '1'
         GLOO_SOCKET_IFNAME: lo
       model_scope_model_id: Qwen/Qwen3.8-27B
+    # Requires a BW1100 worker labelled accelerator=hygon-bw1100 and NUMA nodes 0-7.
+    # Custom preserves the supplied numactl wrapper around SGLang.
+    # The TunableOp table and device-0 alias are bundled in this image.
+    - mode: Hygon-BW1100-TP1
+      quantization: BF16
+      gpu_filters:
+        vendor: hygon
+      worker_selector:
+        accelerator: hygon-bw1100
+      source: model_scope
+      model_scope_model_id: Qwen/Qwen3.8-27B
+      backend: Custom
+      distributed_inference_across_workers: false
+      gpu_selector:
+        gpus_per_replica: 1
+      backend_parameters:
+      - --trust-remote-code
+      - --dtype
+      - bfloat16
+      - --tp-size
+      - '1'
+      - --pp-size
+      - '1'
+      - --attention-backend
+      - fa3
+      - --mm-attention-backend
+      - fa3
+      - --mamba-scheduler-strategy
+      - extra_buffer
+      - --cuda-graph-bs
+      - '1'
+      - '2'
+      - '3'
+      - '4'
+      - '5'
+      - --kv-cache-dtype
+      - fp8_e4m3
+      - --page-size
+      - '64'
+      - --context-length
+      - '229376'
+      - --mem-fraction-static
+      - '0.90'
+      - --max-running-requests
+      - '6'
+      - --pp-max-micro-batch-size
+      - '6'
+      - --max-mamba-cache-size
+      - '32'
+      - --max-total-tokens
+      - '1005000'
+      - --reasoning-parser
+      - qwen3
+      - --tool-call-parser
+      - qwen3_coder
+      - --speculative-algorithm
+      - EAGLE
+      - --speculative-num-steps
+      - '5'
+      - --speculative-eagle-topk
+      - '1'
+      - --speculative-num-draft-tokens
+      - '6'
+      - --disable-custom-all-reduce
+      - --chunked-prefill-size
+      - '32768'
+      - --max-prefill-tokens
+      - '131072'
+      - --mm-feature-transport
+      - cpu
+      - --enable-hierarchical-cache
+      - --hicache-ratio
+      - '1.1'
+      - --hicache-size
+      - '0'
+      - --hicache-io-backend
+      - kernel
+      - --hicache-mem-layout
+      - layout_hcu
+      - --hicache-write-policy
+      - write_through
+      - --enable-cache-report
+      env:
+        PYTHONDONTWRITEBYTECODE: '1'
+        HSA_OVERRIDE_CPU_AFFINITY_DEBUG: '0'
+        HSA_FORCE_FINE_GRAIN_PCIE: '1'
+        SGLANG_AUTO_NUMA_BIND: '0'
+        SGLANG_NUMA_BIND_V2: '0'
+        SGLANG_KV_LAYOUT_HCU_FA: '1'
+        SGLANG_USE_AITER_LINEAR_ATTN: '1'
+        SGLANG_USE_CAUSAL_CONV1D: '1'
+        NCCL_MIN_NCHANNELS: '16'
+        NCCL_MAX_NCHANNELS: '16'
+        ALLREDUCE_STREAM_WITH_COMPUTE: '1'
+        PYTORCH_TUNABLEOP_ENABLED: '1'
+        PYTORCH_TUNABLEOP_TUNING: '0'
+        PYTORCH_TUNABLEOP_RECORD_UNTUNED: '0'
+        PYTORCH_TUNABLEOP_ROCBLAS_ENABLED: '1'
+        PYTORCH_TUNABLEOP_HIPBLASLT_ENABLED: '1'
+        PYTORCH_TUNABLEOP_FILENAME: /home/qwen38_27b/tuning/final_results.csv
+      image_name: nas.lvjianjin.cn:8500/yangkun/qwen38-27b@sha256:d0787ed0dd3502cc71c6a25f28d58742810a2b0a7c25b548357a88bbcde55615
+      run_command: numactl --cpunodebind=0 --interleave=0,1,2,3,4,5,6,7 sglang serve --model-path {{model_path}} --host 0.0.0.0 --port {{port}} --served-model-name {{model_name}}
     - mode: standard
       quantization: BF16
       gpu_filters:
