@@ -254,7 +254,9 @@ class CustomServer(InferenceServer):
             name=deployment_metadata.name,
             labels=labels,
             host_network=True,
-            host_ipc=self._host_ipc_enabled(),
+            host_ipc=(
+                env.get("GPUSTACK_MODEL_RUNTIME_HOST_IPC", "false").lower() == "true"
+            ),
             shm_size=int(container_config.shm_size_gib * (1 << 30)),
             containers=[run_container],
             run_as_user=container_config.user,
