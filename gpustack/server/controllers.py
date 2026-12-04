@@ -106,6 +106,7 @@ from gpustack.utils.model_instance_workers import (
     requires_model_instance_stop_barrier,
     model_instance_legacy_stop,
     model_instance_workloads_stopped,
+    router_cpu_rejection,
     requires_group_recovery_for_model,
 )
 from gpustack.utils.inference_backend import (
@@ -656,13 +657,18 @@ class ModelController:
         for instance in instances:
             workloads = get_model_instance_workloads(instance)
             if workloads is None:
-                if not await requires_group_recovery_for_model(
-                    session, instance, model
+                recovering_router = (
+                    router_cpu_rejection(instance) is not None
+                    and model_instance_legacy_stop(instance) is not None
+                )
+                if not (
+                    recovering_router
+                    or await requires_group_recovery_for_model(session, instance, model)
                 ) or not (
                     instance.state == ModelInstanceStateEnum.ERROR
                     or any(
                         w.state == ModelInstanceStateEnum.ERROR
-                        for w in instance.distributed_servers.subordinate_workers
+                        for w in instance.distributed_servers.subordinate_workers or []
                     )
                 ):
                     continue

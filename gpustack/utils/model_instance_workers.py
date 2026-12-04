@@ -26,10 +26,11 @@ from gpustack.schemas.models import (
     get_backend,
     get_engine_version,
     is_image_or_video_model,
+    RoleNameEnum,
+    RouterCPURejection,
     member_worker_ids,
     role_effective_model,
     require_backend_family,
-    RoleNameEnum,
 )
 from gpustack.utils.command import (
     find_bool_parameter,
@@ -43,6 +44,8 @@ from gpustack.utils.vllm_topology import (
 )
 from gpustack.schemas.config import ModelInstanceProxyModeEnum
 from gpustack.schemas.workers import Worker, WorkerStateEnum
+
+WORKLOAD_RESTART_COUNT_LABEL = "gpustack.ai/restart-count"
 
 
 def maintenance_inference_path_unavailable(
@@ -425,6 +428,29 @@ def model_instance_legacy_stop(
 ) -> Optional[ModelInstanceLegacyStop]:
     servers = getattr(instance, "distributed_servers", None)
     return getattr(servers, "legacy_stop", None)
+
+
+def router_cpu_rejection(
+    instance: Optional[ModelInstanceBase],
+) -> Optional[RouterCPURejection]:
+    if getattr(instance, "role", None) != RoleNameEnum.ROUTER.value:
+        return None
+    return getattr(
+        getattr(instance, "distributed_servers", None), "router_cpu_rejection", None
+    )
+
+
+def router_cpu_rejection_message(message: Optional[str]) -> Optional[str]:
+    """Recognize kubelet CPU admission failures in a runtime state message."""
+    if not message:
+        return None
+    if message == "OutOfcpu" or message.startswith("OutOfcpu:"):
+        return message
+    # The Kubernetes runtime exposes the Pod's message, not its reason field.
+    detail = message.removeprefix("Pod was rejected: ")
+    if detail.startswith("Node didn't have enough resource: cpu,"):
+        return f"OutOfcpu: {message}"
+    return None
 
 
 def has_model_instance_stop_barrier(instance: ModelInstanceBase) -> bool:

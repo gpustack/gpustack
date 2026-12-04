@@ -1,13 +1,41 @@
 """Resource accounting for one scheduling view, independent of workload storage."""
 
 import logging
-from typing import Dict, List, Optional
+from typing import Dict, Iterable, List, Optional
 
 from gpustack.policies.base import Allocated, Allocatable
-from gpustack.schemas.models import ModelInstance
+from gpustack.schemas.models import ModelInstance, RoleNameEnum
 from gpustack.schemas.workers import Worker
 
 logger = logging.getLogger(__name__)
+
+
+def worker_cpu_millicores(worker: Worker) -> Optional[int]:
+    """Use the reported logical CPU capacity, not transient CPU utilization."""
+    cpu = getattr(worker.status, "cpu", None)
+    total = cpu.total if cpu else None
+    return total * 1000 if total and total > 0 else None
+
+
+def _model_cpu_millicores(instance: ModelInstance) -> int:
+    # Simulated placements carry the candidate's claim without a role field.
+    if (
+        getattr(instance, "deleted_at", None) is not None
+        or getattr(instance, "role", RoleNameEnum.ROUTER.value)
+        != RoleNameEnum.ROUTER.value
+    ):
+        return 0
+    return getattr(instance.computed_resource_claim, "cpu_millicores", None) or 0
+
+
+def cpu_allocated_by_worker(instances: Iterable[ModelInstance]) -> Dict[int, int]:
+    """Sum committed CPU claims on their primary Workers (PD Routers only)."""
+    allocated: Dict[int, int] = {}
+    for instance in instances:
+        worker_id = instance.worker_id
+        if worker_id is not None and (cpu := _model_cpu_millicores(instance)):
+            allocated[worker_id] = allocated.get(worker_id, 0) + cpu
+    return allocated
 
 
 def compute_worker_allocated(
@@ -15,37 +43,48 @@ def compute_worker_allocated(
     worker_id: int,
     gpu_type: Optional[str] = None,
 ) -> Allocated:
-    """Aggregate (ram, {gpu_index: vram}) for ``worker_id`` from current
-    ModelInstance assignments — main worker + distributed subordinates.
+    """Aggregate current ModelInstance assignments for one Worker."""
+    return compute_workers_allocated(all_model_instances, (worker_id,), gpu_type)[
+        worker_id
+    ]
+
+
+def compute_workers_allocated(
+    all_model_instances: Iterable[ModelInstance],
+    worker_ids: Iterable[int],
+    gpu_type: Optional[str] = None,
+) -> Dict[int, Allocated]:
+    """Aggregate CPU, RAM and VRAM for the selected Workers in one pass.
 
     Both main and subordinate workers reserve their declared RAM and VRAM.
     Host RAM is shared across GPU types; only VRAM is filtered by GPU type.
     Backends whose subordinate processes need no host RAM declare zero.
     """
-    allocated = Allocated(ram=0, vram={})
+    allocated = {worker_id: Allocated(ram=0, vram={}) for worker_id in worker_ids}
 
-    def add_vram(claim):
+    def add_vram(worker: Allocated, claim):
         for gpu_index, vram in (claim.vram or {}).items():
-            allocated.vram[gpu_index] = allocated.vram.get(gpu_index, 0) + vram
+            worker.vram[gpu_index] = worker.vram.get(gpu_index, 0) + vram
 
     for mi in all_model_instances:
-        if mi.worker_id == worker_id:
+        primary = allocated.get(mi.worker_id)
+        if primary is not None:
             claim = mi.computed_resource_claim
             if claim is not None:
-                allocated.ram += claim.ram or 0
+                primary.ram += claim.ram or 0
+                primary.cpu_millicores += _model_cpu_millicores(mi)
                 if mi.gpu_indexes and (
                     gpu_type is None or mi.gpu_type is None or mi.gpu_type == gpu_type
                 ):
-                    add_vram(claim)
+                    add_vram(primary, claim)
 
         if mi.distributed_servers and mi.distributed_servers.subordinate_workers:
             for sw in mi.distributed_servers.subordinate_workers:
-                if sw.worker_id != worker_id:
-                    continue
-                if sw.computed_resource_claim:
-                    allocated.ram += sw.computed_resource_claim.ram or 0
+                follower = allocated.get(sw.worker_id)
+                if follower is not None and sw.computed_resource_claim:
+                    follower.ram += sw.computed_resource_claim.ram or 0
                     if gpu_type is None or mi.gpu_type == gpu_type:
-                        add_vram(sw.computed_resource_claim)
+                        add_vram(follower, sw.computed_resource_claim)
 
     return allocated
 
@@ -66,7 +105,11 @@ class ResourceView:
     ) -> None:
         self._model_instances = model_instances
         self._reservations = {
-            worker_id: Allocated(ram=claim.ram, vram=dict(claim.vram))
+            worker_id: Allocated(
+                ram=claim.ram,
+                vram=dict(claim.vram),
+                cpu_millicores=claim.cpu_millicores,
+            )
             for worker_id, claim in (reservations or {}).items()
         }
 
@@ -77,12 +120,18 @@ class ResourceView:
     def has_reservation(self, worker_id: int) -> bool:
         """Whether this worker has a non-model resource reservation."""
         claim = self._reservations.get(worker_id)
-        return bool(claim and (claim.ram or any(claim.vram.values())))
+        return bool(
+            claim and (claim.ram or claim.cpu_millicores or any(claim.vram.values()))
+        )
 
     def reservation_key(self) -> Dict[int, dict]:
         """Return the external reservations that affect an evaluation cache key."""
         return {
-            worker_id: {"ram": claim.ram, "vram": dict(claim.vram)}
+            worker_id: {
+                "ram": claim.ram,
+                "vram": dict(claim.vram),
+                "cpu_millicores": claim.cpu_millicores,
+            }
             for worker_id, claim in self._reservations.items()
         }
 
@@ -92,6 +141,7 @@ class ResourceView:
         reservation = self._reservations.get(worker_id)
         if reservation:
             allocated.ram += reservation.ram
+            allocated.cpu_millicores += reservation.cpu_millicores
             for index, vram in reservation.vram.items():
                 allocated.vram[index] = allocated.vram.get(index, 0) + vram
         return allocated
@@ -104,6 +154,9 @@ class ResourceView:
         allocated = self.allocated(worker.id, gpu_type)
 
         allocatable = Allocatable(ram=0, vram={})
+        cpu = worker_cpu_millicores(worker)
+        if cpu is not None:
+            allocatable.cpu_millicores = max(cpu - allocated.cpu_millicores, 0)
         if worker.status.gpu_devices:
             for _, gpu in enumerate(worker.status.gpu_devices):
                 gpu_index = gpu.index

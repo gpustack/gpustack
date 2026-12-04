@@ -6,10 +6,15 @@ import os
 import queue
 from typing import Dict, List, Sequence, Tuple, Optional, Union, Mapping
 from weakref import WeakValueDictionary
+from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
+from sqlalchemy.exc import DBAPIError
+from sqlalchemy.exc import TimeoutError as SQLAlchemyTimeoutError
 from sqlalchemy.orm import selectinload
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.interval import IntervalTrigger
+from asyncmy.constants.ER import LOCK_WAIT_TIMEOUT
+from asyncmy.errors import OperationalError as MySQLOperationalError
 
 from gpustack.validation.pd.common import pairing_metadata_model
 from gpustack.policies.candidate_selectors.base_candidate_selector import (
@@ -18,7 +23,11 @@ from gpustack.policies.candidate_selectors.base_candidate_selector import (
 from gpustack.policies.scorers.pairing_affinity_scorer import PairingAffinityScorer
 from gpustack.policies.scorers.placement_scorer import PlacementScorer
 from gpustack.server.cache_service_resources import load_resource_view
-from gpustack.policies.resource_view import ResourceView
+from gpustack.policies.resource_view import (
+    ResourceView,
+    cpu_allocated_by_worker,
+    worker_cpu_millicores,
+)
 from gpustack.policies.scorers.topology_proximity_scorer import (
     TopologyProximityScorer,
 )
@@ -72,6 +81,7 @@ from gpustack.schemas.models import (
     Model,
     ModelInstance,
     ModelInstanceStateEnum,
+    RoleNameEnum,
     apply_decision_image_input_meta,
     get_backend_family,
     get_backend,
@@ -88,16 +98,17 @@ from gpustack.schemas.models import (
 )
 from gpustack.schemas.model_files import ModelFileStateEnum
 from gpustack.schemas.model_sets import ModelSpec
-from gpustack.utils.unit import byte_to_gib
+from gpustack.utils.unit import byte_to_gib, cores_to_millicores
 from gpustack.utils.model_instance_workers import (
     get_model_instance_workloads,
     model_instance_legacy_stop,
     model_requires_managed_worker_binding,
+    router_cpu_rejection,
     sglang_smg_mode,
     worker_supports_model_instance_workloads,
 )
 
-from gpustack.server.bus import EventType
+from gpustack.server.bus import Event, EventType
 from gpustack.server.db import async_session
 from gpustack.scheduler.group_schedule import (
     is_group_forming,
@@ -135,6 +146,7 @@ from gpustack.utils.inference_backend import (
 )
 from gpustack.utils.math import largest_power_of_2_leq
 from gpustack.utils.model_source import get_draft_model_source
+from gpustack.utils.name import router_recovery_workload_name
 from gpustack.utils.vllm_topology import manual_dp_enabled, vllm_lb_mode
 from gpustack.scheduler.calculator import get_pretrained_config_with_workers
 from sqlalchemy.orm.attributes import flag_modified
@@ -198,18 +210,14 @@ class Scheduler:
         # of every existing instance which would flood the queue (#4794).
         await self._enqueue_pending_instances()
 
-        # Live trigger. event_types/replay_existing keep this subscription
-        # cheap so UPDATED/HEARTBEAT bursts don't fill the queue.
+        # Only creations and committed Router recovery handoffs use the fast path.
         async for event in ModelInstance.subscribe(
             source="scheduler",
-            event_types={EventType.CREATED},
+            event_types={EventType.CREATED, EventType.UPDATED},
             replay_existing=False,
+            event_filter=_scheduler_instance_event,
         ):
-            # The bus filter only blocks events from publishers; the
-            # subscribe() generator still yields HEARTBEAT events on its
-            # own to keep the stream alive (active_record.py). Skip those
-            # and any other non-CREATED events that may surface in future.
-            if event.type != EventType.CREATED:
+            if event.type == EventType.HEARTBEAT:
                 continue
             # Single-instance path; the IntervalTrigger above is still the
             # full-scan fallback for anything missed here.
@@ -259,25 +267,58 @@ class Scheduler:
         """
         Evaluate the model instance's metadata.
         """
+        instance_id = instance.id
+        is_router = getattr(instance, 'role', None) == RoleNameEnum.ROUTER.value
+        recovering_router = _is_unassigned_recovering_router(instance)
+        bound_router_retry = (
+            is_router and instance.state == ModelInstanceStateEnum.SCHEDULED
+        )
+        evaluation_identity = None
         async with async_session() as session:
             try:
-                instance = await ModelInstance.one_by_id(session, instance.id)
+                if is_router:
+                    instance = await ModelInstance.one_by_id(
+                        session, instance.id, for_update=True, refresh=True
+                    )
+                else:
+                    instance = await ModelInstance.one_by_id(session, instance.id)
                 # Re-check against the freshly-fetched row: the caller's
                 # snapshot may be stale (event payload, last full scan, etc.)
                 # and the user may have deleted or transitioned the instance
                 # between dispatch and now.
                 if instance is None or not self._should_schedule(instance):
                     return
+                recovering_router = _is_unassigned_recovering_router(instance)
+                bound_router_retry = (
+                    is_router and instance.state == ModelInstanceStateEnum.SCHEDULED
+                )
 
                 model = await Model.one_by_id(session, instance.model_id)
                 if model is None:
                     raise Exception("Model not found.")
                 backend_families = await load_model_backend_families(session, model)
 
-                if instance.state != ModelInstanceStateEnum.ANALYZING:
+                if bound_router_retry:
+                    # Preserve the binding and its retryable state until placement decides.
+                    await session.commit()
+                elif instance.state != ModelInstanceStateEnum.ANALYZING:
                     instance.state = ModelInstanceStateEnum.ANALYZING
-                    instance.state_message = "Evaluating resource requirements"
+                    rejection = router_cpu_rejection(instance)
+                    if rejection is None:
+                        instance.state_message = "Evaluating resource requirements"
+                    elif rejection.retry_pending:
+                        servers = instance.distributed_servers.model_copy()
+                        servers.router_cpu_rejection = rejection.model_copy(
+                            update={"retry_pending": False}
+                        )
+                        instance.distributed_servers = servers
                     await ModelInstanceService(session).update(instance)
+                elif is_router:
+                    # The retry is already claimed. Release its row lock before
+                    # querying Workers or parsing remote model metadata.
+                    await session.commit()
+                if is_router:
+                    evaluation_identity = _scheduling_identity(instance)
 
                 # Get available workers for potential remote parsing
                 workers = await Worker.all(session)
@@ -294,7 +335,7 @@ class Scheduler:
                             backend_family=get_backend_family(model, backend_families),
                         )
                         if await self.check_model_distributability(
-                            session, model, instance
+                            session, model, instance, evaluation_identity
                         ):
                             return
                     else:
@@ -325,17 +366,54 @@ class Scheduler:
 
                 await self._queue.put(instance)
             except Exception as e:
+                if (
+                    recovering_router or bound_router_retry
+                ) and _is_transient_evaluation_error(e):
+                    # The periodic scan can retry the persisted pending or analyzing row.
+                    logger.warning(
+                        "Deferring evaluation of recovering Router %s (%s)",
+                        instance_id,
+                        type(e).__name__,
+                    )
+                    return
+                logger.error("Failed to evaluate instance %s: %s", instance_id, e)
                 try:
-                    instance.state = ModelInstanceStateEnum.ERROR
-                    instance.state_message = str(e)
-                    await ModelInstanceService(session).update(instance)
+                    rejection = router_cpu_rejection(instance)
+                    await self._record_evaluation_error(
+                        session,
+                        instance,
+                        f"{rejection.message}\n{e}" if rejection else str(e),
+                        evaluation_identity,
+                    )
                 except Exception as ue:
                     logger.error(
                         f"Failed to update model instance: {ue}. Original error: {e}"
                     )
 
+    async def _record_evaluation_error(self, session, instance, message, identity):
+        if identity is not None:
+            current = await ModelInstance.one_by_id(
+                session, instance.id, for_update=True, refresh=True
+            )
+            if (
+                current is None
+                or current.deleted_at is not None
+                or _scheduling_identity(current) != identity
+                or current.draining_since is not None
+                or model_instance_legacy_stop(current) is not None
+            ):
+                return
+            instance = current
+        instance.state = ModelInstanceStateEnum.ERROR
+        instance.state_message = message
+        await ModelInstanceService(session).update(instance)
+
     async def check_model_distributability(
-        self, session: AsyncSession, model: Model, instance: ModelInstance
+        self,
+        session: AsyncSession,
+        model: Model,
+        instance: ModelInstance,
+        evaluation_identity=None,
     ):
         if (
             not model.distributable
@@ -344,11 +422,12 @@ class Scheduler:
         ):
             worker_gpu_ids = group_gpu_ids_by_worker(model.gpu_selector.gpu_ids)
             if len(worker_gpu_ids) > 1:
-                instance.state = ModelInstanceStateEnum.ERROR
-                instance.state_message = (
-                    "The model is not distributable to multiple workers."
+                await self._record_evaluation_error(
+                    session,
+                    instance,
+                    "The model is not distributable to multiple workers.",
+                    evaluation_identity,
                 )
-                await ModelInstanceService(session).update(instance)
                 return True
         return False
 
@@ -372,14 +451,15 @@ class Scheduler:
         )
         return (
             (
-                # When enqueueing pending state model instances, handle two cases:
-                # 1. Newly created model instances (updated_at - created_at < 1 second),
-                #    which will be updated to ANALYZING in _evaluate.
-                # 2. Existing PENDING model instances periodically enqueued by the scheduler job.
-                #    In this case, update_delta is longer than 90s, as the scheduler runs every 180s.
+                # Creations and Router recovery handoffs can run immediately.
+                # Other pending instances wait for the periodic retry window.
                 instance.worker_id is None
                 and instance.state == ModelInstanceStateEnum.PENDING
-                and (newly_created or update_delta > timedelta(seconds=90))
+                and (
+                    newly_created
+                    or _router_cpu_retry_pending(instance)
+                    or update_delta > timedelta(seconds=90)
+                )
             )
             or (
                 # Reschedule while it stays in anayzing state for too long,
@@ -444,6 +524,7 @@ class Scheduler:
         if not is_group_forming(model, group_instances):
             return False
 
+        all_workers = workers
         if families_by_owner is None:
             families_by_owner = await resolve_scheduling_backend_families(
                 session, model_instances, target=model
@@ -491,18 +572,17 @@ class Scheduler:
         group_instances = locked
         model_instance = next(row for row in locked if row.id == model_instance.id)
         if by_instance is None:
+            if not _retry_failed_placement(model_instance, all_workers):
+                logger.debug(
+                    "Group %s not placeable: %s", model.name, "".join(messages)
+                )
+                return True
             # All-or-nothing: not one member is placed, and the reason
             # is put on the instance that triggered the solve so it surfaces
             # somewhere rather than only in the log.
-            model_instance.state = ModelInstanceStateEnum.PENDING
             model_instance.state_message = (
                 "The group could not be placed.\nDetails:\n" + "".join(messages)
             )
-            # Nothing is placed, so nothing is claimed. A claim left on a row
-            # that is back in the queue is counted against its own worker by
-            # `compute_worker_allocated`, and the next attempt is then weighed
-            # against memory only this instance's last attempt is holding.
-            model_instance.computed_resource_claim = None
             await ModelInstanceService(session).update(model_instance)
             logger.debug("Group %s not placeable: %s", model.name, "".join(messages))
             return True
@@ -573,6 +653,14 @@ class Scheduler:
                     f"Model instance(ID: {instance.id}) was deleted before scheduling due"
                 )
                 return
+            if getattr(
+                instance, 'role', None
+            ) == RoleNameEnum.ROUTER.value and _scheduling_identity(
+                model_instance
+            ) != _scheduling_identity(
+                instance
+            ):
+                return
 
             model_instances = await ModelInstance.all(
                 session, options=[selectinload(ModelInstance.model)]
@@ -625,15 +713,16 @@ class Scheduler:
                     ModelInstanceStateEnum.SCHEDULED,
                     ModelInstanceStateEnum.ANALYZING,
                 ):
-                    model_instance.state = ModelInstanceStateEnum.PENDING
+                    if not _retry_failed_placement(model_instance, workers):
+                        logger.debug(
+                            "Router %s placement is still pending: %s",
+                            model_instance.name,
+                            state_message or "".join(messages),
+                        )
+                        return
                     model_instance.state_message = (
                         "No suitable workers.\nDetails:\n" + "".join(messages)
                     )
-                    # Back in the queue means holding nothing. The exclusion a
-                    # few lines down only drops the claim of the instance being
-                    # placed; a sibling that came back here keeps its own, and
-                    # every later attempt is measured against it.
-                    model_instance.computed_resource_claim = None
                 if messages and model_requires_managed_worker_binding(
                     _model_cohort(model_instances, model.id), model.id
                 ):
@@ -642,6 +731,11 @@ class Scheduler:
                     )
                 if state_message != "":
                     model_instance.state_message = state_message
+                if rejection := router_cpu_rejection(model_instance):
+                    detail = (
+                        state_message or "".join(messages) or "No suitable workers."
+                    )
+                    model_instance.state_message = f"{rejection.message}\n{detail}"
 
                 await ModelInstanceService(session).update(model_instance)
                 logger.debug(
@@ -714,6 +808,76 @@ _MANAGED_WORKER_MESSAGE = (
 )
 
 
+def _router_cpu_retry_pending(instance: Optional[ModelInstance]) -> bool:
+    rejection = router_cpu_rejection(instance)
+    return (
+        rejection is not None
+        and rejection.retry_pending
+        and instance.state == ModelInstanceStateEnum.PENDING
+        and instance.worker_id is None
+    )
+
+
+def _is_unassigned_recovering_router(instance: ModelInstance) -> bool:
+    return router_cpu_rejection(instance) is not None and instance.worker_id is None
+
+
+def _retry_failed_placement(instance: ModelInstance, workers: List[Worker]) -> bool:
+    """Keep failed placements eligible for the periodic scheduler scan."""
+    if instance.role == RoleNameEnum.ROUTER.value and instance.worker_id is not None:
+        worker = next((w for w in workers if w.id == instance.worker_id), None)
+        if (
+            instance.state == ModelInstanceStateEnum.SCHEDULED
+            and worker is not None
+            and not getattr(worker.status, "supports_router_cpu_recovery", False)
+        ):
+            # Keep the legacy binding without emitting an update that starts it.
+            return False
+        _advance_router_workload_generation(instance)
+    instance.state = ModelInstanceStateEnum.PENDING
+    instance.computed_resource_claim = None
+    instance.worker_id = None
+    instance.worker_name = None
+    instance.worker_advertise_address = None
+    instance.worker_ip = None
+    instance.worker_ifname = None
+    instance.pid = None
+    instance.port = None
+    instance.ports = None
+    instance.named_ports = None
+    instance.router_peer_snapshot = None
+    instance.model_config_snapshot = None
+    instance.gpu_type = None
+    instance.gpu_indexes = None
+    instance.gpu_addresses = None
+    return True
+
+
+def _advance_router_workload_generation(instance: ModelInstance) -> None:
+    # Late cleanup on the old Worker must never address the new workload.
+    instance.restart_count = (instance.restart_count or 0) + 1
+    instance.name = router_recovery_workload_name(instance.id, instance.restart_count)
+
+
+def _is_transient_evaluation_error(exc: Exception) -> bool:
+    if isinstance(exc, DBAPIError):
+        return (
+            exc.connection_invalidated
+            or isinstance(exc.orig, (TimeoutError, ConnectionError))
+            or (
+                isinstance(exc.orig, MySQLOperationalError)
+                and exc.orig.args[:1] == (LOCK_WAIT_TIMEOUT,)
+            )
+        )
+    return isinstance(exc, (TimeoutError, ConnectionError, SQLAlchemyTimeoutError))
+
+
+def _scheduler_instance_event(event: Event) -> bool:
+    return event.type == EventType.CREATED or (
+        event.type == EventType.UPDATED and _router_cpu_retry_pending(event.data)
+    )
+
+
 def _model_cohort(instances, model_id):
     return [row for row in instances if getattr(row, 'model_id', None) == model_id]
 
@@ -770,6 +934,43 @@ def _incompatible_cohort_message(model, workers, instances, required):
     return None
 
 
+async def _lock_scheduling_rows(session, model, cpu_worker_ids):
+    if not cpu_worker_ids:
+        return await ModelInstance.all_by_field(
+            session, 'model_id', model.id, for_update=True, refresh=True
+        )
+
+    # A locking read sees placements committed while we waited for the Worker
+    # lock, even under repeatable read. Take the instance locks in one order.
+    statement = (
+        select(ModelInstance)
+        .where(
+            (ModelInstance.model_id == model.id)
+            | (
+                (ModelInstance.role == RoleNameEnum.ROUTER.value)
+                & (ModelInstance.cluster_id == model.cluster_id)
+                & ModelInstance.worker_id.in_(cpu_worker_ids)
+                & ModelInstance.deleted_at.is_(None)
+            )
+        )
+        .order_by(ModelInstance.id)
+        .with_for_update()
+        .execution_options(populate_existing=True, autoflush=False)
+    )
+    return (await session.exec(statement)).all()
+
+
+def _cpu_reservations_fit(workers, requested, current, replaced):
+    allocated = cpu_allocated_by_worker(
+        row for row in current if row.id not in replaced
+    )
+    for worker_id, cpu in requested.items():
+        total = worker_cpu_millicores(workers[worker_id])
+        if total is None or allocated.get(worker_id, 0) + cpu > total:
+            return False
+    return True
+
+
 async def _lock_scheduling_admission(
     session, model, expected, candidates, instances=None
 ):
@@ -798,9 +999,18 @@ async def _lock_scheduling_admission(
     ):
         await session.rollback()
         return None
-    current = await ModelInstance.all_by_field(
-        session, 'model_id', model.id, for_update=True, refresh=True
-    )
+    requested_cpu = {}
+    for candidate in candidates.values():
+        if cpu := getattr(candidate.computed_resource_claim, 'cpu_millicores', None):
+            wid = candidate.worker.id
+            requested_cpu[wid] = requested_cpu.get(wid, 0) + cpu
+    locked = await _lock_scheduling_rows(session, model, set(requested_cpu))
+    current = _model_cohort(locked, model.id)
+    if requested_cpu and not _cpu_reservations_fit(
+        indexed, requested_cpu, locked, candidates
+    ):
+        await session.rollback()
+        return None
     required = model_requires_managed_worker_binding(current, model.id)
     rows = {row.id: row for row in current}
     if (
@@ -895,6 +1105,18 @@ async def apply_candidate_to_instance(
         return False
     model_instance.state = ModelInstanceStateEnum.SCHEDULED
     model_instance.state_message = ""
+    if (
+        model_instance.role == RoleNameEnum.ROUTER.value
+        and model_instance.worker_id is not None
+        and model_instance.worker_id != candidate.worker.id
+    ):
+        _advance_router_workload_generation(model_instance)
+        model_instance.pid = None
+        model_instance.port = None
+        model_instance.ports = None
+        model_instance.named_ports = None
+        model_instance.router_peer_snapshot = None
+        model_instance.model_config_snapshot = None
     model_instance.worker_id = candidate.worker.id
     model_instance.worker_name = candidate.worker.name
     model_instance.worker_ip = candidate.worker.ip
@@ -904,8 +1126,13 @@ async def apply_candidate_to_instance(
     model_instance.gpu_type = candidate.gpu_type
     model_instance.gpu_indexes = candidate.gpu_indexes
     model_instance.gpu_addresses = candidate.gpu_addresses
+    rejection = router_cpu_rejection(model_instance)
+    if rejection is not None and candidate.worker.id in rejection.worker_ids:
+        # Placement fell back to a tried Worker after exhausting eligible ones.
+        rejection = None
     model_instance.distributed_servers = DistributedServers(
         subordinate_workers=candidate.subordinate_workers,
+        router_cpu_rejection=rejection,
         workloads=(
             model_instance.distributed_servers.workloads
             if model_instance.distributed_servers is not None
@@ -994,6 +1221,7 @@ def build_candidate_selector(
     resource_view: ResourceView,
     managed_sglang: bool = False,
     families_by_owner: Optional[ScopedBackendFamilies] = None,
+    cpu_millicores: Optional[int] = None,
 ) -> ScheduleCandidatesSelector:
     """Which resource-fit selector answers "does one more member fit here".
 
@@ -1009,10 +1237,8 @@ def build_candidate_selector(
     every branch here reads Model-level fields and none of them knows about
     roles.
 
-    `ram_claim` is the accelerator-free role's declared memory, resolved by the
-    caller before projection because `resources` is a role-OWN field. Only the
-    `cpu_only` branch reads it — every other selector derives RAM from the
-    weights it just sized.
+    The CPU and RAM requests are resolved before projection because `resources`
+    belongs to the role. Only the `cpu_only` branch uses them.
     """
     family = require_backend_family(get_backend(model), backend_family)
     if cpu_only:
@@ -1027,6 +1253,7 @@ def build_candidate_selector(
             model_instances,
             cpu_only=True,
             ram_claim=ram_claim,
+            cpu_millicores=cpu_millicores,
             resource_view=resource_view,
             backend_family=family,
             families_by_owner=families_by_owner,
@@ -1277,6 +1504,16 @@ def _instance_scheduling_model(
     )
 
 
+def _prefer_cpu_retry_candidates(
+    candidates: List[ModelInstanceScheduleCandidate], instance: Optional[ModelInstance]
+) -> List[ModelInstanceScheduleCandidate]:
+    rejection = router_cpu_rejection(instance)
+    if rejection is None:
+        return candidates
+    tried = set(rejection.worker_ids)
+    return [c for c in candidates if c.worker.id not in tried] or candidates
+
+
 async def find_candidate(
     session: AsyncSession,
     config: Config,
@@ -1353,7 +1590,7 @@ async def find_candidate(
     cpu_only = role_takes_no_accelerator(model, role)
     # Same reason, same moment: `resources` is role-OWN too, and only the
     # accelerator-free branch consumes it.
-    ram_claim = role_container_resources(model, role).memory if cpu_only else None
+    role_resources = role_container_resources(model, role) if cpu_only else None
     # Read here too, and for the third time for the same reason: both of these
     # are properties of the MODEL and its ROLES, and the projection below
     # flattens the roles away.
@@ -1419,7 +1656,12 @@ async def find_candidate(
             model,
             model_instances,
             cpu_only=cpu_only,
-            ram_claim=ram_claim,
+            ram_claim=role_resources.memory if role_resources is not None else None,
+            cpu_millicores=(
+                cores_to_millicores(role_resources.cpu)
+                if role_resources is not None
+                else None
+            ),
             resource_view=resource_view,
             managed_sglang=managed_sglang,
             backend_family=backend_family,
@@ -1476,6 +1718,7 @@ async def find_candidate(
         backend_family=backend_family,
     )
     messages.extend(port_messages)
+    candidates = _prefer_cpu_retry_candidates(candidates, instance)
     candidate_scorers = [
         PlacementScorer(model, model_instances, resource_view=resource_view),
     ]
@@ -1517,7 +1760,7 @@ async def find_candidate(
             "No workers meet the resource requirements."
         ]
         messages.extend(resource_fit_messages)
-    elif candidate and candidate.overcommit:
+    elif candidate and (candidate.overcommit or cpu_only):
         messages.extend(candidates_selector.get_messages())
 
     # Return the candidate and messages.

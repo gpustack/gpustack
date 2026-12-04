@@ -1,6 +1,7 @@
 """Validate PD role graphs and mode-specific deployment constraints."""
 
-from typing import List, Optional, Union, Mapping
+from math import isfinite
+from typing import List, Mapping, Optional, Union
 
 from gpustack.api.exceptions import BadRequestException
 from gpustack.schemas.models import (
@@ -170,9 +171,10 @@ def validate_roles(  # noqa: C901
                 )
             )
         if role.resources is not None:
-            if role.resources.cpu is not None and role.resources.cpu <= 0:
+            cpu = role.resources.cpu
+            if cpu is not None and (not isfinite(cpu) or cpu <= 0):
                 raise BadRequestException(
-                    message="The router's CPU request must be greater than zero."
+                    message="The router's CPU request must be finite and greater than zero."
                 )
             if role.resources.memory is not None and role.resources.memory <= 0:
                 raise BadRequestException(

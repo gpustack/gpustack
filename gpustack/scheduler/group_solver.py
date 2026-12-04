@@ -288,7 +288,7 @@ async def solve_group_placement(
       gather grounds.
     """
     total = sum(r.replicas for r in roles)
-    if total <= 0:
+    if total <= 0 and not attendants:
         return GroupPlacement(layer=NODE_LAYER, assignments={})
 
     if scopes and isinstance(scopes[0], str):
@@ -303,6 +303,10 @@ async def solve_group_placement(
     # honoured the unknown layer by standing down, while the fallback still saw
     # `must` set and stayed switched off.
     enforced = _enforced_gather(names, gather)
+    if total <= 0:
+        return await _fit_attendant_only_group(
+            root, scopes, enforced, capacity, attendants, preference
+        )
     ceiling = names.index(enforced.layer) if enforced.layer else len(scopes) - 1
     best: Optional[GroupInfeasible] = None
 
@@ -433,6 +437,40 @@ async def solve_group_placement(
             role=ordered_roles[0].role,
         )
     return _describe(best, enforced, attendants)
+
+
+async def _fit_attendant_only_group(
+    root: TopologyNode,
+    scopes: Sequence[GatherScope],
+    enforced: GatherRequest,
+    capacity: CapacityFn,
+    attendants: Sequence[RoleDemand],
+    preference: Optional[Dict[int, int]],
+) -> object:
+    if not enforced.must:
+        return await _fit_in_domain(
+            root,
+            root.layer,
+            (),
+            capacity,
+            attendants,
+            attendant_worker_ids=root.descendant_worker_ids(),
+            preference=preference,
+        )
+    # With no accelerator-bearing members, any classified domain at the
+    # required layer can host the Router.
+    scope = next(scope for scope in scopes if scope.name == enforced.layer)
+    for domain in _gatherable_domains(scope.domains):
+        placement = await _fit_in_domain(
+            domain, scope.name, (), capacity, attendants, preference=preference
+        )
+        if isinstance(placement, GroupPlacement):
+            return placement
+    return GroupInfeasible(
+        reason=f"No {scope.name!r} domain has room for the {attendants[0].role!r} role.",
+        layer=scope.name,
+        role=attendants[0].role,
+    )
 
 
 async def _size_domains(
@@ -721,7 +759,7 @@ async def _fit_in_domain(
             # filters' own lines, which do say. First in the order the caller
             # sorted them: the hungriest role, the same one the sizing pass
             # swept, so its filter chain has already run.
-            role=roles[0].role if roles else None,
+            role=next((role.role for role in (*roles, *attendants)), None),
         )
 
     placement = GroupPlacement(layer=layer, path=domain.path())
@@ -780,10 +818,14 @@ async def _fit_in_domain(
             scope = (
                 f"{' / '.join(domain.path())!r}" if scoped_to_domain else "this cluster"
             )
+            prefix = (
+                "The group's accelerator-bearing members fit, but nothing"
+                if total
+                else "Nothing"
+            )
             return GroupInfeasible(
                 reason=(
-                    f"The group's accelerator-bearing members fit, but nothing "
-                    f"in {scope} has room for the {attendant.role!r} role"
+                    f"{prefix} in {scope} has room for the {attendant.role!r} role"
                     + (
                         "."
                         if not unmeasured

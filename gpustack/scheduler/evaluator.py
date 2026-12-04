@@ -10,6 +10,7 @@ from typing import Any, Iterator, List, Tuple, Optional, Dict, Mapping
 from gpustack_runtime.detector import ManufacturerEnum
 from sqlalchemy.orm import selectinload
 from sqlmodel.ext.asyncio.session import AsyncSession
+from sqlmodel.sql.expression import SelectOfScalar
 from cachetools import TTLCache
 from aiolimiter import AsyncLimiter
 
@@ -59,7 +60,7 @@ from gpustack.schemas.principals import _platform_principal_id
 from gpustack.server.cache_service_resources import (
     cache_resource_reservations,
 )
-from gpustack.policies.resource_view import ResourceView
+from gpustack.policies.resource_view import ResourceView, compute_workers_allocated
 from gpustack.scheduler.group_capacity import (
     GroupCapacity,
     attendant_demands,
@@ -151,6 +152,7 @@ async def evaluate_models(
     session: AsyncSession,
     model_specs: List[ModelSpec],
     cluster_id: Optional[int] = None,
+    visible_clusters: Optional[SelectOfScalar[int]] = None,
 ) -> List[ModelEvaluationResult]:
     """
     Evaluate the compatibility of a list of model specs with the available workers.
@@ -171,12 +173,20 @@ async def evaluate_models(
             )
         )
     ]
+    instance_conditions = []
+    if visible_clusters is not None:
+        extra_conditions.append(Worker.cluster_id.in_(visible_clusters))
+        # A shared cluster's other reservations still consume capacity.
+        instance_conditions.append(ModelInstance.cluster_id.in_(visible_clusters))
     workers = await Worker.all_by_fields(
         session, fields=fields, extra_conditions=extra_conditions
     )
 
     model_instances = await ModelInstance.all_by_fields(
-        session, fields=fields, options=[selectinload(ModelInstance.model)]
+        session,
+        fields=fields,
+        extra_conditions=instance_conditions,
+        options=[selectinload(ModelInstance.model)],
     )
     families_by_owner = await scheduler.resolve_scheduling_backend_families(
         session, model_instances, targets=model_specs
@@ -204,6 +214,10 @@ async def evaluate_models(
     return results
 
 
+def _has_router(model: ModelSpec) -> bool:
+    return any(role_takes_no_accelerator(model, r.name) for r in (model.roles or []))
+
+
 def make_hashable_key(
     model: ModelSpec,
     workers: List[Worker],
@@ -211,6 +225,7 @@ def make_hashable_key(
     *,
     backend_families: Optional[Mapping[str, str]] = None,
 ) -> str:
+    has_router = _has_router(model)
     key_data = json.dumps(
         {
             "model": model.model_dump(mode="json"),
@@ -232,7 +247,7 @@ def make_hashable_key(
                     mode="json",
                     exclude={
                         "status": {
-                            "cpu": True,
+                            "cpu": {"utilization_rate"} if has_router else True,
                             "swap": True,
                             "filesystem": True,
                             "os": True,
@@ -358,6 +373,23 @@ def cache_service_verdict_key(service: Optional[CacheService]) -> Optional[str]:
     )
 
 
+def _model_allocations_key(
+    workers: List[Worker], model_instances: List[ModelInstance], *, include_cpu: bool
+) -> Dict[int, Dict[str, int]]:
+    allocated = compute_workers_allocated(model_instances, (w.id for w in workers))
+    key = {}
+    for worker in workers:
+        claim = allocated[worker.id]
+        fields = {"ram": claim.ram}
+        memory = getattr(getattr(worker, "status", None), "memory", None)
+        if getattr(memory, "is_unified_memory", False):
+            fields["unified_vram"] = sum(claim.vram.values())
+        if include_cpu:
+            fields["cpu_millicores"] = claim.cpu_millicores
+        key[worker.id] = fields
+    return key
+
+
 async def evaluate_model_with_cache(
     config: Config,
     session: AsyncSession,
@@ -414,6 +446,9 @@ async def evaluate_model_with_cache(
                     and instance.distributed_servers.subordinate_workers
                     and instance.model is not None
                 },
+                "model_allocations": _model_allocations_key(
+                    workers, model_instances, include_cpu=_has_router(model)
+                ),
             },
             backend_families=backend_families,
         )
@@ -698,10 +733,8 @@ async def evaluate_group(
         return GroupEvaluation(messages=[f"Invalid role specification: {e}"])
 
     free_claims = _accelerator_free_claims(group_model)
-    if not demands:
-        # Nothing in this group occupies an accelerator. There is no placement
-        # to solve, but the group still has an honest footprint -- a router's
-        # container memory -- and reporting it beats reporting nothing.
+    attendants = [RoleDemand(**d) for d in attendant_demands(group_model)]
+    if not demands and not attendants:
         if not free_claims:
             return GroupEvaluation(
                 messages=["The group has no member that occupies an accelerator."]
@@ -738,9 +771,9 @@ async def evaluate_group(
         view.root,
         demands,
         capacity,
-        view.scopes(),
+        view.scopes() if demands else view.layers,
         gather_request(group_model),
-        attendants=[RoleDemand(**d) for d in attendant_demands(group_model)],
+        attendants=attendants,
     )
     if not isinstance(placement, GroupPlacement):
         reason = getattr(placement, "reason", "The group does not fit.")
