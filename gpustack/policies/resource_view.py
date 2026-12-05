@@ -83,7 +83,11 @@ def compute_workers_allocated(
                 follower = allocated.get(sw.worker_id)
                 if follower is not None and sw.computed_resource_claim:
                     follower.ram += sw.computed_resource_claim.ram or 0
-                    if gpu_type is None or mi.gpu_type == gpu_type:
+                    if (
+                        gpu_type is None
+                        or mi.gpu_type is None
+                        or mi.gpu_type == gpu_type
+                    ):
                         add_vram(follower, sw.computed_resource_claim)
 
     return allocated
