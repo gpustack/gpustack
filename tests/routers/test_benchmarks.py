@@ -616,8 +616,21 @@ class TestBenchmarkEnvSchemaAndValidation:
         row = Benchmark(**created.model_dump())
         assert row.env == created.env
 
-    @pytest.mark.parametrize("bad_key", ["", " ", "   \t"])
-    def test_validate_env_rejects_empty_or_whitespace_keys(self, bad_key):
+    @pytest.mark.parametrize(
+        "bad_key",
+        [
+            "",
+            " ",
+            "   \t",
+            "FOO=BAR",
+            "1ABC",
+            "A B",
+            "FOO\x00BAR",
+            "FOO-BAR",
+            "FOO\n",
+        ],
+    )
+    def test_validate_env_rejects_invalid_posix_keys(self, bad_key):
         with pytest.raises(InvalidException) as exc:
             _validate_env({bad_key: "val"})
         assert "key" in str(exc.value.message).lower()
@@ -627,7 +640,12 @@ class TestBenchmarkEnvSchemaAndValidation:
         assert _validate_env(None) is None
 
     def test_validate_env_keeps_valid_dict(self):
-        env = {"PYPI_PACKAGES_INSTALL": "transformers==4.51.0", "EMPTY_VAL": ""}
+        env = {
+            "A_1": "1",
+            "_FOO": "bar",
+            "PYPI_PACKAGES_INSTALL": "transformers==4.51.0",
+            "EMPTY_VAL": "",
+        }
         assert _validate_env(env) == env
 
     @pytest.mark.asyncio

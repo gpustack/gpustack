@@ -775,36 +775,45 @@ def resolve_executor_backend(
     return "ray" if should_default_to_ray(backend_version, image_name) else "mp"
 
 
-def build_pypi_packages_install_script() -> str:
+def build_pypi_packages_install_script(fail_fast: bool = False) -> str:
     """Return the POSIX shell snippet that installs `PYPI_PACKAGES_INSTALL` packages.
 
     Uses `uv pip install --system` when `uv` is available (bridging `PIP_INDEX_URL`
     and `PIP_EXTRA_INDEX_URL` into `UV_*`), falling back to `pip install`, and
     unsets `PYPI_PACKAGES_INSTALL` afterward.
+
+    When `fail_fast` is True, exits non-zero if neither `uv` nor `pip` is found
+    on `PATH`.
     """
-    return """if [ -n "${PYPI_PACKAGES_INSTALL:-}" ]; then
+    missing_tool_msg = (
+        "Warning: neither uv nor pip found; cannot install PYPI_PACKAGES_INSTALL"
+    )
+    missing_tool_exit = "\n        exit 1" if fail_fast else ""
+    return f"""if [ -n "${{PYPI_PACKAGES_INSTALL:-}}" ]; then
     if command -v uv >/dev/null 2>&1; then
-        echo "Installing additional PyPi packages: ${PYPI_PACKAGES_INSTALL}"
+        echo "Installing additional PyPI packages..."
         export UV_HTTP_TIMEOUT=500
         export UV_NO_CACHE=1
-        if [ -n "${PIP_INDEX_URL:-}" ]; then
-            export UV_DEFAULT_INDEX="${PIP_INDEX_URL}"
-            export UV_INDEX_URL="${PIP_INDEX_URL}"
+        if [ -n "${{PIP_INDEX_URL:-}}" ]; then
+            export UV_DEFAULT_INDEX="${{PIP_INDEX_URL}}"
+            export UV_INDEX_URL="${{PIP_INDEX_URL}}"
         fi
-        if [ -n "${PIP_EXTRA_INDEX_URL:-}" ]; then
-            export UV_INDEX="${PIP_EXTRA_INDEX_URL}"
-            export UV_EXTRA_INDEX_URL="${PIP_EXTRA_INDEX_URL}"
+        if [ -n "${{PIP_EXTRA_INDEX_URL:-}}" ]; then
+            export UV_INDEX="${{PIP_EXTRA_INDEX_URL}}"
+            export UV_EXTRA_INDEX_URL="${{PIP_EXTRA_INDEX_URL}}"
         fi
-        uv pip install --system ${PYPI_PACKAGES_INSTALL}
-        uv pip tree --system
+        uv pip install --system ${{PYPI_PACKAGES_INSTALL}}
+        uv pip tree --system || true
     elif command -v pip >/dev/null 2>&1; then
-        echo "Installing additional PyPi packages: ${PYPI_PACKAGES_INSTALL}"
+        echo "Installing additional PyPI packages..."
         export PIP_DISABLE_PIP_VERSION_CHECK=1
         export PIP_ROOT_USER_ACTION=ignore
         export PIP_TIMEOUT=500
         export PIP_NO_CACHE_DIR=1
-        pip install ${PYPI_PACKAGES_INSTALL}
-        pip freeze
+        pip install ${{PYPI_PACKAGES_INSTALL}}
+        pip freeze || true
+    else
+        echo "{missing_tool_msg}" >&2{missing_tool_exit}
     fi
     unset PYPI_PACKAGES_INSTALL
 fi

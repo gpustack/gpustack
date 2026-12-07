@@ -1,4 +1,5 @@
 import shutil
+import subprocess
 import pytest
 
 from gpustack.utils.command import (
@@ -874,10 +875,33 @@ def test_independent_image_with_unknown_version_defaults_to_mp():
     )
 
 
-def test_build_pypi_packages_install_script():
-    script = build_pypi_packages_install_script()
+@pytest.mark.parametrize("fail_fast", [False, True])
+def test_build_pypi_packages_install_script(fail_fast):
+    script = build_pypi_packages_install_script(fail_fast=fail_fast)
     assert 'if [ -n "${PYPI_PACKAGES_INSTALL:-}" ]; then' in script
+    assert 'echo "Installing additional PyPI packages..."' in script
+    assert (
+        'echo "Installing additional PyPi packages: ${PYPI_PACKAGES_INSTALL}"'
+        not in script
+    )
+    for line in script.splitlines():
+        if line.strip().startswith("echo "):
+            assert "${PYPI_PACKAGES_INSTALL}" not in line
     assert "uv pip install --system ${PYPI_PACKAGES_INSTALL}" in script
+    assert "uv pip tree --system || true" in script
     assert "pip install ${PYPI_PACKAGES_INSTALL}" in script
+    assert "pip freeze || true" in script
+    assert (
+        'echo "Warning: neither uv nor pip found; cannot install PYPI_PACKAGES_INSTALL" >&2'
+        in script
+    )
+    if fail_fast:
+        assert "        exit 1\n" in script
+    else:
+        assert "exit 1" not in script
     assert "unset PYPI_PACKAGES_INSTALL" in script
     assert script.endswith("fi\n")
+
+    sh = shutil.which("sh")
+    if sh:
+        subprocess.run([sh, "-n"], input=script, text=True, check=True)

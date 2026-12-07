@@ -493,7 +493,7 @@ class BenchmarkBase(SQLModel):
     stop_on_saturation: Optional[bool] = Field(default=None)
 
     # Custom environment variables passed to the benchmark container (e.g.
-    # PYPI_PACKAGES_INSTALL, PIP_INDEX_URL, HF_TOKEN, GUIDELLM__*).
+    # PYPI_PACKAGES_INSTALL, PIP_INDEX_URL, GUIDELLM__*).
     env: Optional[Dict[str, str]] = Field(sa_type=JSON, default=None)
 
     # Server-derived from the target model instance on create (see
