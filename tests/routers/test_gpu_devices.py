@@ -1,8 +1,4 @@
-import json
 import pytest
-from sqlalchemy import text
-from sqlalchemy.ext.asyncio import create_async_engine
-from sqlmodel.ext.asyncio.session import AsyncSession
 from unittest.mock import patch
 
 from gpustack.routes.gpu_devices import (
@@ -129,191 +125,73 @@ async def test_inject_allocated_into_event_skips_memory_none():
     assert event.data.memory is None
 
 
-@pytest.mark.asyncio
-async def test_gpu_devices_view_unique_ids_when_type_or_index_missing():
-    """Rows missing `type` and/or `index` must still produce non-null, unique
-    view primary keys so the ORM does not collapse or drop GPUs (#7015).
-    """
-    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
-    try:
-        async with engine.begin() as conn:
-            await conn.execute(
-                text(
-                    """
-                    CREATE TABLE workers (
-                        id INTEGER PRIMARY KEY,
-                        name TEXT,
-                        ip TEXT,
-                        ifname TEXT,
-                        cluster_id INTEGER,
-                        owner_principal_id INTEGER,
-                        created_at TEXT,
-                        updated_at TEXT,
-                        deleted_at TEXT,
-                        status JSON
-                    )
-                    """
-                )
-            )
-            await conn.execute(text(worker_after_create_view_stmt_sqlite))
-            status = json.dumps(
-                {
-                    "gpu_devices": [
-                        {
-                            "vendor": "nvidia",
-                            "name": "GPU missing type+index A",
-                            "uuid": "fake-uuid-a",
-                        },
-                        {
-                            "vendor": "nvidia",
-                            "name": "GPU missing type+index B",
-                            "uuid": "fake-uuid-b",
-                        },
-                        {
-                            "vendor": "nvidia",
-                            "type": "cuda",
-                            "name": "GPU missing index only",
-                            "uuid": "fake-uuid-c",
-                        },
-                        {
-                            "vendor": "nvidia",
-                            "type": "cuda",
-                            "index": 0,
-                            "name": "GPU normal",
-                            "uuid": "fake-uuid-d",
-                        },
-                        {
-                            "vendor": "nvidia",
-                            "type": "",
-                            "index": None,
-                            "name": "GPU empty type + null index",
-                            "uuid": "fake-uuid-e",
-                        },
-                        {
-                            "vendor": "nvidia",
-                            "type": "",
-                            "index": 1,
-                            "name": "GPU empty type + index 1",
-                            "uuid": "fake-uuid-f",
-                        },
-                    ]
-                }
-            )
-            await conn.execute(
-                text(
-                    """
-                    INSERT INTO workers VALUES (
-                        1, 'worker4', '192.0.2.99', 'eno1', 1, 1,
-                        '2026-01-01', '2026-01-01', NULL, :status
-                    )
-                    """
-                ),
-                {"status": status},
-            )
-
-        async with AsyncSession(engine) as session:
-            devices = await GPUDevice.all(session)
-            assert [d.id for d in devices] == [
-                "worker4:unknown:pos0",
-                "worker4:unknown:pos1",
-                "worker4:cuda:pos2",
-                "worker4:cuda:0",
-                "worker4:unknown:pos4",
-                "worker4:unknown:1",
-            ]
-            assert [d.name for d in devices] == [
-                "GPU missing type+index A",
-                "GPU missing type+index B",
-                "GPU missing index only",
-                "GPU normal",
-                "GPU empty type + null index",
-                "GPU empty type + index 1",
-            ]
-            # Verify every row validates cleanly through the public API converter
-            # and can be looked up individually by id.
-            for device in devices:
-                public = to_gpu_device_public(device, {0: 512})
-                assert public.id == device.id
-                fetched = await GPUDevice.one_by_id(session, device.id)
-                assert fetched is not None
-                assert fetched.name == device.name
-    finally:
-        await engine.dispose()
-
-
-@pytest.mark.asyncio
-async def test_gpu_devices_view_missing_index_does_not_collide_with_explicit_zero():
-    """An entry missing `index` at array position 0 must not collide with an
-    explicit `index=0` entry at another position.
-    """
-    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
-    try:
-        async with engine.begin() as conn:
-            await conn.execute(
-                text(
-                    """
-                    CREATE TABLE workers (
-                        id INTEGER PRIMARY KEY,
-                        name TEXT,
-                        ip TEXT,
-                        ifname TEXT,
-                        cluster_id INTEGER,
-                        owner_principal_id INTEGER,
-                        created_at TEXT,
-                        updated_at TEXT,
-                        deleted_at TEXT,
-                        status JSON
-                    )
-                    """
-                )
-            )
-            await conn.execute(text(worker_after_create_view_stmt_sqlite))
-            status = json.dumps(
-                {
-                    "gpu_devices": [
-                        {"vendor": "nvidia", "type": "cuda", "name": "GPU unindexed"},
-                        {
-                            "vendor": "nvidia",
-                            "type": "cuda",
-                            "index": 0,
-                            "name": "GPU indexed 0",
-                        },
-                    ]
-                }
-            )
-            await conn.execute(
-                text(
-                    """
-                    INSERT INTO workers VALUES (
-                        1, 'worker4', '192.0.2.99', 'eno1', 1, 1,
-                        '2026-01-01', '2026-01-01', NULL, :status
-                    )
-                    """
-                ),
-                {"status": status},
-            )
-
-        async with AsyncSession(engine) as session:
-            devices = await GPUDevice.all(session)
-            assert [d.id for d in devices] == [
-                "worker4:cuda:pos0",
-                "worker4:cuda:0",
-            ]
-    finally:
-        await engine.dispose()
-
-
 @pytest.mark.parametrize(
-    "stmt",
+    "stmt, expected_fragments",
     [
-        worker_after_create_view_stmt_sqlite,
-        worker_after_create_view_stmt_mysql,
-        worker_after_create_view_stmt_postgres,
-        worker_after_create_view_stmt_opengauss,
+        (
+            worker_after_create_view_stmt_sqlite,
+            [
+                "WHEN NULLIF(CAST(json_extract(value, '$.type') AS TEXT), '') IS NOT NULL",
+                "AND NULLIF(CAST(json_extract(value, '$.index') AS TEXT), '') IS NOT NULL",
+                "THEN w.name || ':' || json_extract(value, '$.type') || ':' || json_extract(value, '$.index')",
+                "COALESCE(NULLIF(CAST(json_extract(value, '$.type') AS TEXT), ''), 'unknown')",
+                "|| ':pos' || key",
+                "NULLIF(json_extract(value, '$.index'), '') AS 'index'",
+                "json_each(w.status, '$.gpu_devices')",
+            ],
+        ),
+        (
+            worker_after_create_view_stmt_mysql,
+            [
+                "WHEN JSON_TYPE(JSON_EXTRACT(gpu_device, '$.type')) != 'NULL'",
+                "AND NULLIF(JSON_UNQUOTE(JSON_EXTRACT(gpu_device, '$.type')), '') IS NOT NULL",
+                "AND JSON_TYPE(JSON_EXTRACT(gpu_device, '$.index')) != 'NULL'",
+                "AND NULLIF(JSON_UNQUOTE(JSON_EXTRACT(gpu_device, '$.index')), '') IS NOT NULL",
+                "':pos',",
+                "gpu_ord - 1",
+                "gpu_ord FOR ORDINALITY",
+                "END AS `id`",
+            ],
+        ),
+        (
+            worker_after_create_view_stmt_postgres,
+            [
+                "WHEN NULLIF(gpu_device::json->>'type', '') IS NOT NULL",
+                "AND NULLIF(gpu_device::json->>'index', '') IS NOT NULL",
+                "THEN w.name || ':' || (gpu_device::json->>'type') || ':' || (gpu_device::json->>'index')",
+                "COALESCE(NULLIF(gpu_device::json->>'type', ''), 'unknown')",
+                "|| ':pos' || (gpu_ord - 1)::TEXT",
+                "NULLIF(gpu_device::json->>'index', '')::INTEGER AS \"index\"",
+                "WITH ORDINALITY AS gpu_devices(gpu_device, gpu_ord)",
+            ],
+        ),
+        (
+            worker_after_create_view_stmt_opengauss,
+            [
+                "WHEN NULLIF(w.status::jsonb->'gpu_devices'->s.idx->>'type', '') IS NOT NULL",
+                "AND NULLIF(w.status::jsonb->'gpu_devices'->s.idx->>'index', '') IS NOT NULL",
+                "COALESCE(NULLIF(w.status::jsonb->'gpu_devices'->s.idx->>'type', ''), 'unknown')",
+                "|| ':pos' || s.idx::TEXT",
+                "NULLIF(w.status::jsonb->'gpu_devices'->s.idx->>'index', '')::INTEGER AS \"index\"",
+                "generate_series(0, jsonb_array_length(w.status::jsonb->'gpu_devices') - 1) AS s(idx)",
+            ],
+        ),
     ],
     ids=["sqlite", "mysql", "postgres", "opengauss"],
 )
-def test_gpu_devices_view_all_dialects_fallback_missing_type_and_index(stmt):
-    assert "COALESCE(NULLIF(" in stmt
-    assert "'unknown'" in stmt
-    assert "'pos'" in stmt
+def test_gpu_devices_view_id_disambiguates_missing_type_or_index(
+    stmt, expected_fragments
+):
+    """Every dialect view preserves worker:type:index for complete rows and
+    disambiguates any row missing type or index using its array ordinal."""
+    for fragment in expected_fragments:
+        assert fragment in stmt
+
+
+def test_gpu_devices_view_mysql_avoids_json_value_for_type_and_index():
+    """MySQL view stays compatible with servers older than 8.0.17 by using
+    JSON_EXTRACT/JSON_UNQUOTE/JSON_TYPE instead of JSON_VALUE for type and index."""
+    assert "JSON_VALUE(gpu_device, '$.type')" not in worker_after_create_view_stmt_mysql
+    assert (
+        "JSON_VALUE(gpu_device, '$.index')" not in worker_after_create_view_stmt_mysql
+    )

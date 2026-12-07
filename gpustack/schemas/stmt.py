@@ -2,9 +2,14 @@ worker_after_drop_view_stmt_sqlite = "DROP VIEW IF EXISTS gpu_devices_view"
 worker_after_create_view_stmt_sqlite = """
 CREATE VIEW IF NOT EXISTS gpu_devices_view AS
 SELECT
-    w.name
-    || ':' || COALESCE(NULLIF(CAST(json_extract(value, '$.type') AS TEXT), ''), 'unknown')
-    || ':' || COALESCE(NULLIF(CAST(json_extract(value, '$.index') AS TEXT), ''), 'pos' || key) AS 'id',
+    CASE
+        WHEN NULLIF(CAST(json_extract(value, '$.type') AS TEXT), '') IS NOT NULL
+         AND NULLIF(CAST(json_extract(value, '$.index') AS TEXT), '') IS NOT NULL
+        THEN w.name || ':' || json_extract(value, '$.type') || ':' || json_extract(value, '$.index')
+        ELSE w.name
+             || ':' || COALESCE(NULLIF(CAST(json_extract(value, '$.type') AS TEXT), ''), 'unknown')
+             || ':pos' || key
+    END AS 'id',
     w.id AS 'worker_id',
     w.name AS 'worker_name',
     w.ip AS 'worker_ip',
@@ -43,13 +48,32 @@ worker_after_drop_view_stmt_mysql = "DROP VIEW IF EXISTS gpu_devices_view"
 worker_after_create_view_stmt_mysql = """
 CREATE VIEW gpu_devices_view AS
 SELECT
-    CONCAT(
-        w.name,
-        ':',
-        COALESCE(NULLIF(JSON_VALUE(gpu_device, '$.type'), ''), 'unknown'),
-        ':',
-        COALESCE(NULLIF(JSON_VALUE(gpu_device, '$.index'), ''), CONCAT('pos', gpu_ord - 1))
-    ) AS `id`,
+    CASE
+        WHEN JSON_TYPE(JSON_EXTRACT(gpu_device, '$.type')) != 'NULL'
+         AND NULLIF(JSON_UNQUOTE(JSON_EXTRACT(gpu_device, '$.type')), '') IS NOT NULL
+         AND JSON_TYPE(JSON_EXTRACT(gpu_device, '$.index')) != 'NULL'
+         AND NULLIF(JSON_UNQUOTE(JSON_EXTRACT(gpu_device, '$.index')), '') IS NOT NULL
+        THEN CONCAT(
+            w.name,
+            ':',
+            JSON_UNQUOTE(JSON_EXTRACT(gpu_device, '$.type')),
+            ':',
+            JSON_UNQUOTE(JSON_EXTRACT(gpu_device, '$.index'))
+        )
+        ELSE CONCAT(
+            w.name,
+            ':',
+            COALESCE(
+                CASE
+                    WHEN JSON_TYPE(JSON_EXTRACT(gpu_device, '$.type')) != 'NULL'
+                    THEN NULLIF(JSON_UNQUOTE(JSON_EXTRACT(gpu_device, '$.type')), '')
+                END,
+                'unknown'
+            ),
+            ':pos',
+            gpu_ord - 1
+        )
+    END AS `id`,
     w.id AS `worker_id`,
     w.name AS `worker_name`,
     w.ip AS `worker_ip`,
@@ -60,8 +84,16 @@ SELECT
     w.updated_at,
     w.deleted_at,
     JSON_UNQUOTE(JSON_EXTRACT(gpu_device, '$.vendor')) AS `vendor`,
-    JSON_VALUE(gpu_device, '$.type') AS `type`,
-    CAST(NULLIF(JSON_VALUE(gpu_device, '$.index'), '') AS UNSIGNED) AS `index`,
+    CASE
+        WHEN JSON_TYPE(JSON_EXTRACT(gpu_device, '$.type')) != 'NULL'
+        THEN JSON_UNQUOTE(JSON_EXTRACT(gpu_device, '$.type'))
+    END AS `type`,
+    CAST(
+        CASE
+            WHEN JSON_TYPE(JSON_EXTRACT(gpu_device, '$.index')) != 'NULL'
+            THEN NULLIF(JSON_UNQUOTE(JSON_EXTRACT(gpu_device, '$.index')), '')
+        END AS UNSIGNED
+    ) AS `index`,
     CAST(JSON_UNQUOTE(JSON_EXTRACT(gpu_device, '$.device_index')) AS UNSIGNED) AS `device_index`,
     CAST(JSON_UNQUOTE(JSON_EXTRACT(gpu_device, '$.device_chip_index')) AS UNSIGNED) AS `device_chip_index`,
     JSON_UNQUOTE(JSON_EXTRACT(gpu_device, '$.arch_family')) AS `arch_family`,
@@ -92,9 +124,14 @@ worker_after_drop_view_stmt_postgres = "DROP VIEW IF EXISTS gpu_devices_view CAS
 worker_after_create_view_stmt_postgres = """
 CREATE VIEW gpu_devices_view AS
 SELECT
-    w.name
-    || ':' || COALESCE(NULLIF(gpu_device::json->>'type', ''), 'unknown')
-    || ':' || COALESCE(NULLIF(gpu_device::json->>'index', ''), 'pos' || (gpu_ord - 1)::TEXT) AS "id",
+    CASE
+        WHEN NULLIF(gpu_device::json->>'type', '') IS NOT NULL
+         AND NULLIF(gpu_device::json->>'index', '') IS NOT NULL
+        THEN w.name || ':' || (gpu_device::json->>'type') || ':' || (gpu_device::json->>'index')
+        ELSE w.name
+             || ':' || COALESCE(NULLIF(gpu_device::json->>'type', ''), 'unknown')
+             || ':pos' || (gpu_ord - 1)::TEXT
+    END AS "id",
     w.id AS "worker_id",
     w.name AS "worker_name",
     w.ip AS "worker_ip",
@@ -134,9 +171,16 @@ WHERE
 worker_after_create_view_stmt_opengauss = """
 CREATE VIEW gpu_devices_view AS
 SELECT
-    w.name
-    || ':' || COALESCE(NULLIF(w.status::jsonb->'gpu_devices'->s.idx->>'type', ''), 'unknown')
-    || ':' || COALESCE(NULLIF(w.status::jsonb->'gpu_devices'->s.idx->>'index', ''), 'pos' || s.idx::TEXT) AS "id",
+    CASE
+        WHEN NULLIF(w.status::jsonb->'gpu_devices'->s.idx->>'type', '') IS NOT NULL
+         AND NULLIF(w.status::jsonb->'gpu_devices'->s.idx->>'index', '') IS NOT NULL
+        THEN w.name
+             || ':' || (w.status::jsonb->'gpu_devices'->s.idx->>'type')
+             || ':' || (w.status::jsonb->'gpu_devices'->s.idx->>'index')
+        ELSE w.name
+             || ':' || COALESCE(NULLIF(w.status::jsonb->'gpu_devices'->s.idx->>'type', ''), 'unknown')
+             || ':pos' || s.idx::TEXT
+    END AS "id",
     w.id AS "worker_id",
     w.name AS "worker_name",
     w.ip AS "worker_ip",
