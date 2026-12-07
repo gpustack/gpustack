@@ -15,7 +15,7 @@ def migration(monkeypatch):
     path = (
         Path(__file__).resolve().parents[2]
         / "gpustack/migrations/versions"
-        / "2026_10_30_1600-c8d3e6f1a902_v2_3_1_database_changes.py"
+        / "2026_11_26_1000-b6e37a509d24_v2_4_0_database_changes.py"
     )
     spec = importlib.util.spec_from_file_location("image_usage_migration", path)
     module = importlib.util.module_from_spec(spec)
