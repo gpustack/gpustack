@@ -93,6 +93,39 @@ def test_nixl_matches_effective_raw_mtp(parameters):
         )
 
 
+@pytest.mark.parametrize("mode", [PDModeEnum.VLLM_NIXL, PDModeEnum.VLLM_MOONCAKE])
+@pytest.mark.parametrize("algorithm", ["eagle3", "ngram"])
+@pytest.mark.parametrize("mtp_index", [0, 1])
+def test_managed_pd_mtp_with_another_speculative_method(mode, algorithm, mtp_index):
+    roles = _roles()
+    mtp = roles[mtp_index]
+    mtp.speculative_config = SpeculativeConfig(enabled=True, algorithm="mtp")
+    roles[1 - mtp_index].speculative_config = SpeculativeConfig(
+        enabled=True, algorithm=algorithm
+    )
+    model = _model_in(roles, mode=mode)
+    if mode == PDModeEnum.VLLM_NIXL:
+        with rejects(f"{mtp.name} with MTP enabled"):
+            validate_role_pairing(model, pretrained_config=QWEN_GDN)
+    else:
+        validate_role_pairing(model, pretrained_config=QWEN_GDN)
+
+
+@pytest.mark.parametrize("flag", ["--speculative-config", "--speculative_config"])
+@pytest.mark.parametrize("inline", [False, True])
+@pytest.mark.parametrize("object_first", [False, True])
+def test_nixl_leaves_mixed_speculative_overrides_unverified(flag, inline, object_first):
+    config = '{"method":"ngram"}'
+    whole = [f"{flag}={config}"] if inline else [flag, config]
+    dotted = [f"{flag}.method=mtp"]
+    parameters = whole + dotted if object_first else dotted + whole
+    model = _model_in(_roles(prefill_params=parameters))
+    model.roles[1].speculative_config = SpeculativeConfig(enabled=True, algorithm="mtp")
+    validate_role_pairing(model, pretrained_config=QWEN_GDN)
+    model.roles[1].speculative_config = SpeculativeConfig(enabled=False)
+    validate_role_pairing(model, pretrained_config=QWEN_GDN)
+
+
 def test_nixl_mtp_inheritance_and_recovery():
     model = _model_in(_roles())
     model.speculative_config = SpeculativeConfig(enabled=True, algorithm="mtp")
