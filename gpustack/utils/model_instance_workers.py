@@ -28,6 +28,7 @@ from gpustack.schemas.models import (
     is_image_or_video_model,
     RoleNameEnum,
     RouterCPURejection,
+    SpeculativeAlgorithmEnum,
     member_worker_ids,
     role_effective_model,
     require_backend_family,
@@ -1046,6 +1047,32 @@ def sglang_parallelism(parameters: Optional[List[str]]) -> tuple[int, int, bool]
         values['ep'],
         attention or values['attention_dp'] > 1,
     )
+
+
+SGLANG_SPECULATIVE_ALGORITHM_MAPPING = {
+    SpeculativeAlgorithmEnum.EAGLE3: "EAGLE3",
+    SpeculativeAlgorithmEnum.MTP: "EAGLE",  # SGLang uses "EAGLE" for MTP
+    SpeculativeAlgorithmEnum.NGRAM: "NGRAM",
+}
+
+
+def sglang_speculative_algorithm(model: ModelBase) -> Optional[str]:
+    """Resolve the effective SGLang speculative algorithm name.
+
+    User ``--speculative-algorithm`` flags in ``backend_parameters`` take
+    precedence over ``speculative_config``, matching launch-time argv ordering
+    where user parameters are appended last. Returns an uppercased algorithm
+    name, or ``None`` when speculative decoding is not enabled.
+    """
+    from gpustack.utils.command import find_last_parameter
+
+    algorithm = find_last_parameter(model.backend_parameters, ["speculative-algorithm"])
+    if algorithm:
+        return algorithm.upper()
+    speculative_config = getattr(model, "speculative_config", None)
+    if not speculative_config or not speculative_config.enabled:
+        return None
+    return SGLANG_SPECULATIVE_ALGORITHM_MAPPING.get(speculative_config.algorithm)
 
 
 def validate_sglang_dpa_version(
