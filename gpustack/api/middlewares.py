@@ -539,17 +539,19 @@ def _track_streamed_images(request: Request, data: str) -> None:
         return
     if "error" in payload:
         request.state.image_stream_failed = True
-    if "data" not in payload:
+    # No set until an image finishes, so a clean stream can fall back to ``n``.
+    finished_indexes = finished_image_indexes(payload)
+    if not finished_indexes:
         return
     finished = getattr(request.state, "streamed_images_finished", None)
     if finished is None:
         finished = set()
         request.state.streamed_images_finished = finished
-    finished.update(finished_image_indexes(payload))
+    finished.update(finished_indexes)
 
 
 def _streamed_image_count(request: Request) -> Optional[int]:
-    """Images an image stream finished, or ``None`` when it carried no image chunks.
+    """Images an image stream finished, or ``None`` when it finished none.
 
     ``None`` lets the metering of a clean stream fall back to the requested ``n``.
     """
@@ -579,7 +581,10 @@ async def process_chunk(
             yield "data: [DONE]\n\n".encode("utf-8")
             continue
 
-        if operation == OperationEnum.IMAGE_GENERATION:
+        # Skip parsing base64 chunks that cannot finish an image or fail.
+        if operation == OperationEnum.IMAGE_GENERATION and (
+            '"finish_reason"' in data or '"error"' in data
+        ):
             _track_streamed_images(request, data)
 
         if '"usage":' in data:

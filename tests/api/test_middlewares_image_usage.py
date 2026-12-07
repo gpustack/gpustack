@@ -301,3 +301,46 @@ async def test_clean_image_stream_without_image_chunks_meters_requested_n(
     (metric,) = captured_metrics
     assert metric.image_count == 2
     assert metric.image_pixel_count == 2 * 512 * 512
+
+
+@pytest.mark.asyncio
+async def test_clean_progress_only_image_stream_meters_requested_n(captured_metrics):
+    request = _streaming_request(ImageRequestParams(n=2, size="512x512"))
+    upstream = _SSEStream([_image_event(0), _image_event(1), "[DONE]"])
+
+    response = await middlewares.process_request(
+        request, upstream, ImagesResponse, OperationEnum.IMAGE_GENERATION
+    )
+    await _drain(response)
+
+    (metric,) = captured_metrics
+    assert metric.image_count == 2
+    assert metric.image_pixel_count == 2 * 512 * 512
+
+
+@pytest.mark.asyncio
+async def test_progress_only_image_chunks_are_not_parsed(captured_metrics, monkeypatch):
+    parsed = []
+    track = middlewares._track_streamed_images
+
+    def _spy(request, data):
+        parsed.append(data)
+        track(request, data)
+
+    monkeypatch.setattr(middlewares, "_track_streamed_images", _spy)
+    request = _streaming_request(ImageRequestParams(n=1, size="512x512"))
+    progress = {
+        "created": 1,
+        "object": "image.chunk",
+        "data": [{"index": 0, "object": "image", "progress": 50.0}],
+    }
+    upstream = _SSEStream([progress, _image_event(0, "stop", 100.0), "[DONE]"])
+
+    response = await middlewares.process_request(
+        request, upstream, ImagesResponse, OperationEnum.IMAGE_GENERATION
+    )
+    await _drain(response)
+
+    assert len(parsed) == 1
+    (metric,) = captured_metrics
+    assert metric.image_count == 1
