@@ -99,9 +99,9 @@ async def test_text_operations_carry_no_image_units(captured_metrics):
 class _SSEStream:
     """Stands in for a downstream SSE ``StreamingResponse``."""
 
-    def __init__(self, events):
+    def __init__(self, events, status_code=200):
         self.headers = {"content-type": "text/event-stream"}
-        self.status_code = 200
+        self.status_code = status_code
 
         async def _iter():
             for event in events:
@@ -210,3 +210,94 @@ async def test_abandoned_image_stream_is_not_metered(captured_metrics):
     await body.aclose()
 
     assert captured_metrics == []
+
+
+class _RawStream:
+    """Stands in for a streaming response whose body is not SSE, as when the
+    worker fails before the first chunk and the proxy returns a JSON error."""
+
+    def __init__(self, body, status_code):
+        self.headers = {"content-type": "text/event-stream"}
+        self.status_code = status_code
+
+        async def _iter():
+            yield body.encode()
+
+        self.body_iterator = _iter()
+
+
+_STREAM_ERROR = {
+    "error": {
+        "message": "Service unavailable.",
+        "code": 503,
+        "type": "ServiceUnavailable",
+    }
+}
+
+
+@pytest.mark.parametrize(
+    "upstream",
+    [
+        pytest.param(lambda: _SSEStream([_STREAM_ERROR]), id="error-event"),
+        pytest.param(
+            lambda: _SSEStream([_image_event(0), _STREAM_ERROR]),
+            id="error-after-progress",
+        ),
+        pytest.param(
+            lambda: _RawStream(json.dumps(_STREAM_ERROR), 503), id="non-2xx-body"
+        ),
+        pytest.param(lambda: _SSEStream(["[DONE]"], 500), id="non-2xx-sse"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_failed_image_stream_without_finished_images_is_not_metered(
+    captured_metrics, upstream
+):
+    request = _streaming_request(ImageRequestParams(n=4, size="1024x1024"))
+
+    response = await middlewares.process_request(
+        request, upstream(), ImagesResponse, OperationEnum.IMAGE_GENERATION
+    )
+    await _drain(response)
+
+    assert captured_metrics == []
+
+
+@pytest.mark.asyncio
+async def test_failed_image_stream_meters_only_finished_images(captured_metrics):
+    request = _streaming_request(ImageRequestParams(n=4, size="1024x1024"))
+    upstream = _SSEStream(
+        [
+            _image_event(0),
+            _image_event(0, "stop", 100.0),
+            _image_event(1),
+            _STREAM_ERROR,
+        ]
+    )
+
+    response = await middlewares.process_request(
+        request, upstream, ImagesResponse, OperationEnum.IMAGE_GENERATION
+    )
+    await _drain(response)
+
+    (metric,) = captured_metrics
+    assert metric.image_count == 1
+    assert metric.image_pixel_count == 1024 * 1024
+
+
+@pytest.mark.asyncio
+async def test_clean_image_stream_without_image_chunks_meters_requested_n(
+    captured_metrics,
+):
+    request = _streaming_request(ImageRequestParams(n=2, size="512x512"))
+    usage_event = {"created": 1, "usage": {"total_tokens": 0}}
+    upstream = _SSEStream([usage_event, "[DONE]"])
+
+    response = await middlewares.process_request(
+        request, upstream, ImagesResponse, OperationEnum.IMAGE_GENERATION
+    )
+    await _drain(response)
+
+    (metric,) = captured_metrics
+    assert metric.image_count == 2
+    assert metric.image_pixel_count == 2 * 512 * 512

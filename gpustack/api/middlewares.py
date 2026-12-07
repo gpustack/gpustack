@@ -493,28 +493,53 @@ async def handle_streaming_response(
         # here, exactly once, whether or not the backend sent a usage event:
         # the images are the billable unit.
         if operation == OperationEnum.IMAGE_GENERATION:
-            try:
-                await record_model_usage(
-                    request,
-                    getattr(request.state, "image_stream_usage", None),
-                    operation,
-                    generated_image_count=_streamed_image_count(request),
-                )
-            except Exception as e:
-                logger.error(
-                    "Error recording streamed image usage (%s)", type(e).__name__
-                )
+            await _record_streamed_image_usage(request, response.status_code)
 
     return StreamingResponse(streaming_generator(), headers=response.headers)
 
 
+async def _record_streamed_image_usage(request: Request, status_code: int) -> None:
+    """Meter an image generation stream that reached its end.
+
+    A stream that failed, by a non-2xx status or an ``error`` event, is
+    metered only for the images it finished before failing, and not at all
+    when it finished none. The requested ``n`` is used only for a stream
+    that completed cleanly without per-image chunks.
+
+    Args:
+        request: The inference request; ``request.state`` carries what the
+            stream reported.
+        status_code: The HTTP status of the upstream response.
+    """
+    failed = not 200 <= status_code < 300 or getattr(
+        request.state, "image_stream_failed", False
+    )
+    generated_image_count = _streamed_image_count(request)
+    if failed and not generated_image_count:
+        return
+    try:
+        await record_model_usage(
+            request,
+            getattr(request.state, "image_stream_usage", None),
+            OperationEnum.IMAGE_GENERATION,
+            generated_image_count=generated_image_count,
+        )
+    except Exception as e:
+        logger.error("Error recording streamed image usage (%s)", type(e).__name__)
+
+
 def _track_streamed_images(request: Request, data: str) -> None:
-    """Remember which images an image generation stream has finished."""
+    """Remember which images an image generation stream has finished, and
+    whether it reported an error."""
     try:
         payload = json.loads(data.strip())
     except ValueError:
         return
-    if not isinstance(payload, dict) or "data" not in payload:
+    if not isinstance(payload, dict):
+        return
+    if "error" in payload:
+        request.state.image_stream_failed = True
+    if "data" not in payload:
         return
     finished = getattr(request.state, "streamed_images_finished", None)
     if finished is None:
@@ -526,7 +551,7 @@ def _track_streamed_images(request: Request, data: str) -> None:
 def _streamed_image_count(request: Request) -> Optional[int]:
     """Images an image stream finished, or ``None`` when it carried no image chunks.
 
-    ``None`` lets the metering fall back to the requested ``n``.
+    ``None`` lets the metering of a clean stream fall back to the requested ``n``.
     """
     finished = getattr(request.state, "streamed_images_finished", None)
     return None if finished is None else len(finished)
