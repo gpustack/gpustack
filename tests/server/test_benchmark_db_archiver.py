@@ -282,7 +282,12 @@ def test_max_scopes_accommodates_max_benchmark_result_points():
 
 
 @pytest.mark.asyncio
-async def test_archive_scope_budget_exceeded_fails_without_infinite_retry(monkeypatch):
+@pytest.mark.parametrize(
+    'reason', ('archive_scope_budget_exceeded', 'archive_payload_too_large')
+)
+async def test_archive_scope_budget_exceeded_fails_without_infinite_retry(
+    monkeypatch, reason
+):
     job = worker.BenchmarkMonitoringArchiver(SimpleNamespace())
     lease = SimpleNamespace(
         benchmark_id=1,
@@ -295,18 +300,18 @@ async def test_archive_scope_budget_exceeded_fails_without_infinite_retry(monkey
         finalize_requested_at=1000,
     )
 
-    async def mock_capture_scope_failure(_lease):
-        raise worker.BenchmarkPayloadError('archive_scope_budget_exceeded')
+    async def mock_capture_failure(_lease):
+        raise worker.BenchmarkPayloadError(reason)
 
     fail_mock = AsyncMock(return_value=True)
     monkeypatch.setattr(job.store, 'claim', AsyncMock(return_value=lease))
-    monkeypatch.setattr(job, '_capture', mock_capture_scope_failure)
+    monkeypatch.setattr(job, '_capture', mock_capture_failure)
     monkeypatch.setattr(job.store, 'fail', fail_mock)
 
     await job._execute(1)
 
     fail_mock.assert_awaited_once()
-    assert fail_mock.await_args.args[1] == 'archive_scope_budget_exceeded'
+    assert fail_mock.await_args.args[1] == reason
     assert fail_mock.await_args.kwargs.get('retry_seconds') is None
 
 
