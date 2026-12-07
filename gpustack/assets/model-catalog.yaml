@@ -1932,6 +1932,7 @@ model_sets:
         - --max-model-len=65536
         - --mm-encoder-tp-mode=data
         - --tool-call-parser=kimi_k2
+        - --enable-auto-tool-choice
         - --reasoning-parser=kimi_k2
         - --trust-remote-code
 - name: Kimi-K2.6
@@ -1963,6 +1964,7 @@ model_sets:
       backend_parameters:
         - --mm-encoder-tp-mode=data
         - --tool-call-parser=kimi_k2
+        - --enable-auto-tool-choice
         - --reasoning-parser=kimi_k2
         - --trust-remote-code
         - --max-model-len=65536
@@ -1989,6 +1991,7 @@ model_sets:
         - --max-model-len=65536
         - --mm-encoder-tp-mode=data
         - --tool-call-parser=kimi_k2
+        - --enable-auto-tool-choice
         - --reasoning-parser=kimi_k2
         - --trust-remote-code
 - name: Kimi-K2.7-Code
