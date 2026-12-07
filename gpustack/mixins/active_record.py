@@ -653,12 +653,15 @@ class ActiveRecordMixin(ImmutableFieldsMixin):
                     f"COALESCE(jsonb_array_length(({column_name}->{json_path_str})::jsonb), 0)"
                 )
             else:
-                # Build PGSQL JSON path like '(status#>>'{"memory","utilization_rate"}')::numeric'
+                # Build PGSQL JSON path like
+                # '(status #>> '{"memory","utilization_rate"}')::numeric'.
+                # Keep the spaces around #>>: openGauss accepts '#' in
+                # identifiers and would read 'status#' as a column name.
                 json_path_str = ",".join([f'"{part}"' for part in json_path_parts])
                 if not cast_type:
                     cast_type = "numeric"
                 json_expr = text(
-                    f"({column_name}#>>'{{{json_path_str}}}')::{cast_type}"
+                    f"({column_name} #>> '{{{json_path_str}}}')::{cast_type}"
                 )
 
         elif dialect == 'mysql':
