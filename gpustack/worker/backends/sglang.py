@@ -36,7 +36,6 @@ from gpustack.schemas.models import (
     ModelInstanceWorkloadStateEnum,
     ROUTER_DEFAULT_CPU,
     ROUTER_DEFAULT_MEMORY,
-    SpeculativeAlgorithmEnum,
     is_image_or_video_model,
     ModelInstanceDeploymentMetadata,
 )
@@ -64,6 +63,7 @@ from gpustack.worker.backends.base import (
 )
 
 from gpustack.utils.model_instance_workers import (
+    SGLANG_SPECULATIVE_ALGORITHM_MAPPING,
     get_model_instance_workloads,
     sglang_policy_parameters,
     sglang_smg_mode,
@@ -936,14 +936,8 @@ class SGLangServer(InferenceServer):
         if not speculative_config or not speculative_config.enabled:
             return []
 
-        sglang_speculative_algorithm_mapping = {
-            SpeculativeAlgorithmEnum.EAGLE3: "EAGLE3",
-            SpeculativeAlgorithmEnum.MTP: "EAGLE",  # SGLang uses "EAGLE" for MTP
-            SpeculativeAlgorithmEnum.NGRAM: "NGRAM",
-        }
-
         arguments = []
-        method = sglang_speculative_algorithm_mapping.get(
+        method = SGLANG_SPECULATIVE_ALGORITHM_MAPPING.get(
             speculative_config.algorithm, None
         )
         if method:

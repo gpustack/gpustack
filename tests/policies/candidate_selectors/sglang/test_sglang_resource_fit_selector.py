@@ -6,6 +6,9 @@ from tests.utils.mock import mock_async_session
 
 from tests.utils.model import make_model, new_model, new_model_instance
 from gpustack.policies.candidate_selectors import SGLangResourceFitSelector
+from gpustack.policies.candidate_selectors.base_candidate_selector import (
+    ModelParameters,
+)
 from gpustack.policies.candidate_selectors.sglang_resource_fit_selector import (
     MemFractionStaticCalculator,
 )
@@ -24,6 +27,8 @@ from gpustack.schemas.models import (
     ModelInstanceSubordinateWorker,
     BackendEnum,
     SourceEnum,
+    SpeculativeAlgorithmEnum,
+    SpeculativeConfig,
 )
 from tests.fixtures.workers.fixtures import (
     linux_mix_1_nvidia_4080_16gx1_rocm_7800_16gx1,
@@ -2472,3 +2477,151 @@ def test_sglang_distributed_limit_message_uses_family_name(config):
         f"Each worker can run only one distributed SGLang instance. Worker '{worker.name}' already has 'existing-sglang-inst'."
         in selector.get_messages()[0]
     )
+
+
+@pytest.mark.parametrize(
+    ("backend_parameters", "speculative_config", "expected_pp"),
+    [
+        (
+            [
+                "--tp-size=4",
+                "--pp-size=2",
+                "--speculative-algorithm=EAGLE",
+                "--disable-overlap-schedule",
+            ],
+            None,
+            2,
+        ),
+        (
+            ["--tp-size=4", "--pp-size=2", "--disable-overlap-schedule"],
+            SpeculativeConfig(enabled=True, algorithm=SpeculativeAlgorithmEnum.MTP),
+            2,
+        ),
+        (
+            ["--tp-size=4", "--pp-size=2", "--enable-mixed-chunk=true"],
+            None,
+            2,
+        ),
+        (
+            [
+                "--tp-size=4",
+                "--speculative-algorithm=EAGLE",
+                "--enable-mixed-chunk=true",
+            ],
+            None,
+            1,
+        ),
+    ],
+)
+def test_sglang_selector_delegates_engine_feature_compatibility(
+    config, backend_parameters, speculative_config, expected_pp
+):
+    model = new_model(
+        1,
+        "sglang-pp-spec",
+        huggingface_repo_id="org/model",
+        backend=BackendEnum.SGLANG,
+        backend_parameters=backend_parameters,
+    )
+    model.speculative_config = speculative_config
+    selector = SGLangResourceFitSelector(
+        config, model, [], resource_view=ResourceView([])
+    )
+    selector._model_params = ModelParameters(num_attention_heads=32)
+
+    selector._validate_and_set_arguments()
+
+    assert selector._tp_size == 4
+    assert selector._pp_size == expected_pp
+
+
+@pytest.mark.parametrize(
+    (
+        "backend_parameters",
+        "speculative_config",
+        "expected_algorithm",
+        "expected_extra_reserved_gib",
+    ),
+    [
+        (
+            None,
+            SpeculativeConfig(enabled=True, algorithm=SpeculativeAlgorithmEnum.MTP),
+            "EAGLE",
+            2,
+        ),
+        (
+            None,
+            SpeculativeConfig(enabled=True, algorithm=SpeculativeAlgorithmEnum.EAGLE3),
+            "EAGLE3",
+            2,
+        ),
+        (
+            None,
+            SpeculativeConfig(enabled=True, algorithm=SpeculativeAlgorithmEnum.NGRAM),
+            "NGRAM",
+            0,
+        ),
+        (
+            None,
+            SpeculativeConfig(enabled=False, algorithm=SpeculativeAlgorithmEnum.MTP),
+            None,
+            0,
+        ),
+        (
+            ["--speculative-algorithm=eagle"],
+            None,
+            "EAGLE",
+            2,
+        ),
+        (
+            ["--speculative-algorithm=standalone"],
+            None,
+            "STANDALONE",
+            6,
+        ),
+        (
+            ["--speculative-algorithm=ngram"],
+            SpeculativeConfig(enabled=True, algorithm=SpeculativeAlgorithmEnum.MTP),
+            "NGRAM",
+            0,
+        ),
+        (
+            ["--speculative-algorithm=NGRAM", "--speculative-algorithm=EAGLE"],
+            None,
+            "EAGLE",
+            2,
+        ),
+    ],
+)
+def test_sglang_mem_fraction_static_speculative_algorithm(
+    backend_parameters,
+    speculative_config,
+    expected_algorithm,
+    expected_extra_reserved_gib,
+):
+    gpu_gib = 80
+    worker = _worker_with("cuda", "NVIDIA", gpu_gib * 1024**3)
+    baseline_model = new_model(
+        1,
+        "sglang-base",
+        huggingface_repo_id="org/model",
+        backend=BackendEnum.SGLANG,
+    )
+    baseline_fraction = _calculator(baseline_model)._cal_mem_fraction_static([worker])
+
+    model = new_model(
+        1,
+        "sglang-spec",
+        huggingface_repo_id="org/model",
+        backend=BackendEnum.SGLANG,
+        backend_parameters=backend_parameters,
+    )
+    model.speculative_config = speculative_config
+    calculator = _calculator(model)
+
+    assert calculator._speculative_algorithm == expected_algorithm
+    fraction = calculator._cal_mem_fraction_static([worker])
+    expected_fraction = round(
+        baseline_fraction - expected_extra_reserved_gib / gpu_gib, 3
+    )
+    assert fraction == expected_fraction
