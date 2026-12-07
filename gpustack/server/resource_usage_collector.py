@@ -48,7 +48,7 @@ import logging
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from decimal import Decimal
-from typing import Any, Dict, Optional
+from typing import Any, Collection, Dict, Optional
 from sqlalchemy import func
 from sqlmodel import select
 
@@ -114,6 +114,15 @@ SKU_SOURCE_TYPE_NAME = "type_name"
 # number therefore only has to be long enough that a slow-but-working backfill is
 # not reported as a fault: 20 ticks is ~100 minutes at the default tick.
 _TYPE_LOOKUP_MAX_ATTEMPTS = 20
+
+# A closed window whose tail keeps failing to settle on the periodic tick is
+# dropped (with an ERROR) after this many failed ticks, so a permanent failure
+# is not retried and logged forever. That is about a day at the default 300 s
+# tick (less if the interval is lowered), so a tail outlasts a long database
+# outage. The resource's buckets are left out of sealing while the window is
+# pending, so the hour is still open when the retry succeeds; they are sealed
+# on the first sealing pass after the window settles or is dropped.
+_CLOSE_SETTLE_MAX_ATTEMPTS = 288
 
 
 def _utc_now() -> datetime:
@@ -209,6 +218,8 @@ class _OpenWindow:
     deferral_logged: bool = field(default=False)
 
     settled_through: Optional[datetime] = field(default=None)
+    closed_at: Optional[datetime] = field(default=None)
+    close_settle_failures: int = field(default=0)
 
 
 def _clamped_seconds(
@@ -879,6 +890,24 @@ class ResourceUsageCollector:
     async def _handle_event(self, evt: ResourceEvent) -> None:
         async with self._lock:
             if evt.event_type == EVENT_TYPE_PHASE_TO_METERED:
+                # A window whose close could not be settled yet still holds its
+                # tail. Settle it before the new window replaces it: the per-row
+                # settled_until is a high-water mark, so hours must be written in
+                # time order. The new window is tracked even if this fails.
+                existing = self._open.get(evt.resource_id)
+                if existing is not None and existing.closed_at is not None:
+                    try:
+                        await self._settle_locked(existing, existing.closed_at)
+                        self._open.pop(existing.resource_id, None)
+                    except Exception:
+                        logger.exception(
+                            "resource_usage_collector: failed to settle pending "
+                            "closed window before reopening resource_id=%s; its tail "
+                            "from %s to %s is not billed",
+                            existing.resource_id,
+                            existing.settled_through or existing.window_start,
+                            existing.closed_at,
+                        )
                 window = _open_window_from_event(evt)
                 if window is not None:
                     # Resolve the instance type (sku facets + the billed share)
@@ -898,10 +927,16 @@ class ResourceUsageCollector:
             if evt.event_type in (EVENT_TYPE_PHASE_LEFT_METERED, EVENT_TYPE_DELETED):
                 if evt.resource_id is None:
                     return
-                window = self._open.pop(evt.resource_id, None)
+                window = self._open.get(evt.resource_id)
                 if window is None:
                     return
-                await self._settle_locked(window, _naive_utc(evt.occurred_at))
+                close_ts = _naive_utc(evt.occurred_at)
+                if window.closed_at is None or close_ts < window.closed_at:
+                    window.closed_at = close_ts
+                # The periodic tick retries a failed tail settlement; a repeated
+                # close event also retries it, at the earliest close time seen.
+                await self._settle_locked(window, window.closed_at)
+                self._open.pop(evt.resource_id, None)
 
     # ------------------------------------------------------------------
     # Periodic tick
@@ -922,15 +957,49 @@ class ResourceUsageCollector:
             await self._retry_type_lookups()
             for resource_id, window in list(self._open.items()):
                 try:
-                    await self._settle_locked(window, now)
+                    # A closed window is never billed past its close time.
+                    closed_at = window.closed_at
+                    end_ts = now if closed_at is None else closed_at
+                    await self._settle_locked(window, end_ts)
+                    if closed_at is not None:
+                        self._open.pop(resource_id, None)
                 except Exception:
-                    logger.exception(
-                        "resource_usage_collector: tick settle failed id=%s",
-                        resource_id,
-                    )
-        # Seal fully-elapsed buckets *after* settling, so a still-running
-        # instance's current hour is written before it becomes eligible.
-        await self._seal_due(now)
+                    if closed_at is not None and self._note_close_settle_failure(
+                        window
+                    ):
+                        self._drop_closed_window(resource_id, window)
+                    else:
+                        logger.exception(
+                            "resource_usage_collector: tick settle failed id=%s",
+                            resource_id,
+                        )
+            pending_ids = [
+                resource_id
+                for resource_id, window in self._open.items()
+                if window.closed_at is not None
+            ]
+            # Seal fully-elapsed buckets *after* settling, so a still-running
+            # instance's current hour is written before it becomes eligible.
+            # Instances with a pending closed window stay open for their retry;
+            # sealing under the lock keeps a close that fails meanwhile from
+            # being sealed before it is excluded.
+            await self._seal_due(now, pending_ids)
+
+    @staticmethod
+    def _note_close_settle_failure(window: _OpenWindow) -> bool:
+        window.close_settle_failures += 1
+        return window.close_settle_failures >= _CLOSE_SETTLE_MAX_ATTEMPTS
+
+    def _drop_closed_window(self, resource_id: int, window: _OpenWindow) -> None:
+        self._open.pop(resource_id, None)
+        logger.error(
+            "resource_usage_collector: dropping closed window after settlement "
+            "retries id=%s close_time=%s unsettled_range_start=%s",
+            resource_id,
+            window.closed_at,
+            window.settled_through or window.window_start,
+            exc_info=True,
+        )
 
     async def _retry_type_lookups(self) -> None:
         """Re-resolve windows whose instance type was not fully readable yet.
@@ -958,7 +1027,9 @@ class ResourceUsageCollector:
         except Exception:
             logger.exception("resource_usage_collector: type lookup retry failed")
 
-    async def _seal_due(self, now: datetime) -> None:
+    async def _seal_due(
+        self, now: datetime, exclude_resource_ids: Collection[int] = ()
+    ) -> None:
         try:
             async with async_session() as session:
                 await MeteredUsage.seal_due(
@@ -966,6 +1037,7 @@ class ResourceUsageCollector:
                     METER_INSTANCE_UPTIME,
                     now,
                     envs.METERED_USAGE_SEAL_GRACE_SECONDS,
+                    exclude_resource_ids=exclude_resource_ids,
                 )
         except Exception:
             logger.exception("resource_usage_collector: seal failed")
