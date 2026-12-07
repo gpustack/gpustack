@@ -4,6 +4,7 @@ import pytest
 from gpustack.utils.command import (
     REDACTED,
     backend_version_in_range,
+    build_pypi_packages_install_script,
     is_command_available,
     drop_empty_flag_values,
     extract_flag_arguments,
@@ -871,3 +872,12 @@ def test_independent_image_with_unknown_version_defaults_to_mp():
         resolve_executor_backend(["--distributed-executor-backend=ray"], version, image)
         == "ray"
     )
+
+
+def test_build_pypi_packages_install_script():
+    script = build_pypi_packages_install_script()
+    assert 'if [ -n "${PYPI_PACKAGES_INSTALL:-}" ]; then' in script
+    assert "uv pip install --system ${PYPI_PACKAGES_INSTALL}" in script
+    assert "pip install ${PYPI_PACKAGES_INSTALL}" in script
+    assert "unset PYPI_PACKAGES_INSTALL" in script
+    assert script.endswith("fi\n")

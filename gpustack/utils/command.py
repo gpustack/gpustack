@@ -773,3 +773,39 @@ def resolve_executor_backend(
         return "mp" if user_value == "mp" else "ray"
 
     return "ray" if should_default_to_ray(backend_version, image_name) else "mp"
+
+
+def build_pypi_packages_install_script() -> str:
+    """Return the POSIX shell snippet that installs `PYPI_PACKAGES_INSTALL` packages.
+
+    Uses `uv pip install --system` when `uv` is available (bridging `PIP_INDEX_URL`
+    and `PIP_EXTRA_INDEX_URL` into `UV_*`), falling back to `pip install`, and
+    unsets `PYPI_PACKAGES_INSTALL` afterward.
+    """
+    return """if [ -n "${PYPI_PACKAGES_INSTALL:-}" ]; then
+    if command -v uv >/dev/null 2>&1; then
+        echo "Installing additional PyPi packages: ${PYPI_PACKAGES_INSTALL}"
+        export UV_HTTP_TIMEOUT=500
+        export UV_NO_CACHE=1
+        if [ -n "${PIP_INDEX_URL:-}" ]; then
+            export UV_DEFAULT_INDEX="${PIP_INDEX_URL}"
+            export UV_INDEX_URL="${PIP_INDEX_URL}"
+        fi
+        if [ -n "${PIP_EXTRA_INDEX_URL:-}" ]; then
+            export UV_INDEX="${PIP_EXTRA_INDEX_URL}"
+            export UV_EXTRA_INDEX_URL="${PIP_EXTRA_INDEX_URL}"
+        fi
+        uv pip install --system ${PYPI_PACKAGES_INSTALL}
+        uv pip tree --system
+    elif command -v pip >/dev/null 2>&1; then
+        echo "Installing additional PyPi packages: ${PYPI_PACKAGES_INSTALL}"
+        export PIP_DISABLE_PIP_VERSION_CHECK=1
+        export PIP_ROOT_USER_ACTION=ignore
+        export PIP_TIMEOUT=500
+        export PIP_NO_CACHE_DIR=1
+        pip install ${PYPI_PACKAGES_INSTALL}
+        pip freeze
+    fi
+    unset PYPI_PACKAGES_INSTALL
+fi
+"""
