@@ -998,6 +998,20 @@ class TestServerOnly:
         assert "registration-token" not in names(render(), "Secret")
 
 
+def _cpu_millis(quantity: str) -> int:
+    """Whole millicores in a Kubernetes CPU quantity, e.g. "2" or "500m"."""
+    if quantity.endswith("m"):
+        return int(quantity[:-1])
+    return round(float(quantity) * 1000)
+
+
+def _memory_mi(quantity: str) -> int:
+    """Whole mebibytes in a Kubernetes memory quantity, e.g. "1024Mi" or "1Gi"."""
+    if quantity.endswith("Gi"):
+        return int(quantity[:-2]) * 1024
+    return int(quantity.removesuffix("Mi"))
+
+
 class TestHigressPlugins:
     """The plugin-server Deployment rides the server image by default.
 
@@ -1041,6 +1055,39 @@ class TestHigressPlugins:
         )
         container = self._deployment(docs)["spec"]["template"]["spec"]["containers"][0]
         assert container["image"] == "docker.io/gpustack/higress-plugins:0.5.0.post2"
+
+    def test_default_limits_carry_the_gateway_start_up_burst(self):
+        """The default limits absorb every gateway replica's start-up downloads.
+
+        Each gateway replica downloads each wasm module it references from
+        the plugin server when it starts, one request per reference, all at
+        once -- and the agent abandons a fetch after 15s without retrying, so
+        a plugin server throttled below the burst leaves that gateway pod
+        unready until it is restarted. The defaults must clear the burst of
+        the default gateway (`higress-core.gateway.replicas: 2`).
+        """
+        resources = self._deployment(render())["spec"]["template"]["spec"][
+            "containers"
+        ][0]["resources"]
+        assert _cpu_millis(resources["limits"]["cpu"]) >= 2000
+        assert _memory_mi(resources["limits"]["memory"]) >= 1024
+
+    def test_resources_follow_the_configured_values(self):
+        docs = render(
+            "--set-string",
+            "higressPlugins.resources.requests.cpu=500m",
+            "--set-string",
+            "higressPlugins.resources.requests.memory=256Mi",
+            "--set-string",
+            "higressPlugins.resources.limits.cpu=4",
+            "--set-string",
+            "higressPlugins.resources.limits.memory=2Gi",
+        )
+        container = self._deployment(docs)["spec"]["template"]["spec"]["containers"][0]
+        assert container["resources"] == {
+            "requests": {"cpu": "500m", "memory": "256Mi"},
+            "limits": {"cpu": "4", "memory": "2Gi"},
+        }
 
 
 class TestServerAndWorker:
