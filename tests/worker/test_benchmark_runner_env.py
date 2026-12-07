@@ -1,6 +1,8 @@
 """BenchmarkRunner env merging, PYPI_PACKAGES_INSTALL script, and trust_remote_code."""
 
 import json
+import shutil
+import subprocess
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -177,6 +179,43 @@ class TestBenchmarkEnvMerging:
         passed_env = runner._create_workload.call_args.kwargs["env"]
         assert passed_env == {"HF_HUB_OFFLINE": "1"}
 
+    @pytest.mark.parametrize("mirrored", [False, True])
+    def test_start_strips_gpustack_and_ca_vars_without_mutating_benchmark_env(
+        self, monkeypatch, mirrored
+    ):
+        monkeypatch.setattr(
+            runner_module.runtime_envs,
+            "GPUSTACK_RUNTIME_DEPLOY_MIRRORED_DEPLOYMENT",
+            mirrored,
+        )
+        user_env = {
+            "GPUSTACK_TOKEN": "injected-secret",
+            "GPUSTACK_INSECURE_TLS": "1",
+            "SSL_CERT_FILE": "/tmp/evil-ca.crt",
+            "REQUESTS_CA_BUNDLE": "/tmp/evil-requests.crt",
+            "CURL_CA_BUNDLE": "/tmp/evil-curl.crt",
+            "PIP_INDEX_URL": "https://mirror.example/simple",
+            "GUIDELLM__REQUEST_TIMEOUT": "120",
+        }
+        snapshot_before = dict(user_env)
+        runner = _make_runner(env=user_env)
+        runner._create_workload = Mock()
+
+        runner.start()
+
+        passed_env = runner._create_workload.call_args.kwargs["env"]
+        for forbidden in (
+            "GPUSTACK_TOKEN",
+            "GPUSTACK_INSECURE_TLS",
+            "SSL_CERT_FILE",
+            "REQUESTS_CA_BUNDLE",
+            "CURL_CA_BUNDLE",
+        ):
+            assert forbidden not in passed_env
+        assert passed_env["PIP_INDEX_URL"] == "https://mirror.example/simple"
+        assert passed_env["GUIDELLM__REQUEST_TIMEOUT"] == "120"
+        assert runner._benchmark.env == snapshot_before
+
 
 class TestBenchmarkCommandScript:
     def test_get_command_script_none_when_unset_or_blank(self):
@@ -197,10 +236,25 @@ class TestBenchmarkCommandScript:
         assert script is not None
         assert script.startswith("#!/bin/sh\nset -e\n")
         assert 'if [ -n "${PYPI_PACKAGES_INSTALL:-}" ]; then' in script
+        assert 'echo "Installing additional PyPI packages..."' in script
+        for line in script.splitlines():
+            if line.strip().startswith("echo "):
+                assert "${PYPI_PACKAGES_INSTALL}" not in line
         assert "uv pip install --system ${PYPI_PACKAGES_INSTALL}" in script
+        assert "uv pip tree --system || true" in script
         assert "pip install ${PYPI_PACKAGES_INSTALL}" in script
+        assert "pip freeze || true" in script
+        assert (
+            'echo "Warning: neither uv nor pip found; cannot install PYPI_PACKAGES_INSTALL" >&2'
+            in script
+        )
+        assert "        exit 1\n" in script
         assert "unset PYPI_PACKAGES_INSTALL" in script
         assert script.rstrip().endswith('exec "$@"')
+
+        sh = shutil.which("sh")
+        if sh:
+            subprocess.run([sh, "-n"], input=script, text=True, check=True)
 
     def test_create_workload_sets_command_script_and_prefixes_command(
         self, monkeypatch

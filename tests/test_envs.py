@@ -9,6 +9,7 @@ import importlib
 import pytest
 
 from gpustack import envs
+from gpustack.utils.envs import sanitize_env
 
 
 @pytest.fixture
@@ -119,3 +120,32 @@ def test_gpu_instance_finalizing_unreachable_tolerance(envs_with):
         ).GPU_INSTANCE_FINALIZING_UNREACHABLE_TOLERANCE
         == 0
     )
+
+
+def test_sanitize_env_redacts_url_credentials_and_preserves_plain_urls():
+    env = {
+        "GPUSTACK_TOKEN": "worker-token",
+        "HF_TOKEN": "hf_secret",
+        "OTEL_EXPORTER_OTLP_HEADERS": "Authorization=Bearer secret",
+        "PIP_INDEX_URL": "https://user:pass@private.pypi.local/simple",
+        "PIP_EXTRA_INDEX_URL": "https://token@extra.pypi.local:8443/simple",
+        "PYPI_PACKAGES_INSTALL": (
+            "--index-url https://u:p@repo.local/simple transformers==4.51.0"
+        ),
+        "PUBLIC_INDEX_URL": "https://pypi.org/simple",
+        "GIT_PUBLIC_PKG": "git+https://github.com/org/repo.git@main",
+        "GIT_PRIVATE_PKG": "git+https://u:p@github.com/org/repo.git@main",
+        "QUERY_WITH_AT": "https://example.com/search?email=alice@example.com",
+    }
+
+    assert sanitize_env(env) == {
+        "PIP_INDEX_URL": "https://***@private.pypi.local/simple",
+        "PIP_EXTRA_INDEX_URL": "https://***@extra.pypi.local:8443/simple",
+        "PYPI_PACKAGES_INSTALL": (
+            "--index-url https://***@repo.local/simple transformers==4.51.0"
+        ),
+        "PUBLIC_INDEX_URL": "https://pypi.org/simple",
+        "GIT_PUBLIC_PKG": "git+https://github.com/org/repo.git@main",
+        "GIT_PRIVATE_PKG": "git+https://***@github.com/org/repo.git@main",
+        "QUERY_WITH_AT": "https://example.com/search?email=alice@example.com",
+    }

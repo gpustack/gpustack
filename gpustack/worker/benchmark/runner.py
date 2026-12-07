@@ -299,11 +299,17 @@ class BenchmarkRunner:
         env = {}
         if not runtime_envs.GPUSTACK_RUNTIME_DEPLOY_MIRRORED_DEPLOYMENT:
             env = filter_env_vars(os.environ)
-            self._drop_worker_ca_env(env)
 
         benchmark_env = getattr(self._benchmark, "env", None)
         if benchmark_env:
-            env.update(benchmark_env)
+            env.update(
+                {
+                    k: v
+                    for k, v in benchmark_env.items()
+                    if not k.startswith("GPUSTACK_")
+                }
+            )
+        self._drop_worker_ca_env(env)
 
         inference_https = (
             getattr(self._benchmark, "target_mode", None)
@@ -416,7 +422,7 @@ class BenchmarkRunner:
             "set -e\n\n"
             "#\n"
             "# Prepare\n"
-            "#\n\n" + build_pypi_packages_install_script() + "\n#\n"
+            "#\n\n" + build_pypi_packages_install_script(fail_fast=True) + "\n#\n"
             "# Execute\n"
             "#\n\n"
             'exec "$@"\n'

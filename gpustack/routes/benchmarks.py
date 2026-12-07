@@ -93,6 +93,7 @@ from gpustack.server.services import (
     WorkerService,
 )
 from gpustack.server.worker_request import stream_to_worker, request_to_worker
+from gpustack.utils.envs import sanitize_env
 from gpustack.utils.gpu import summary_gpu_snapshots
 from gpustack.utils.grafana import (
     build_model_dashboard_url,
@@ -833,17 +834,21 @@ def apply_progress_invariant(
         state_update.progress = benchmark.progress
 
 
+_ENV_KEY_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+
+
 def _validate_env(env: Optional[Dict[str, str]]) -> Optional[Dict[str, str]]:
     """Validate benchmark environment variables and normalize empty dicts to None."""
-    if env is None:
-        return None
-    for key in env:
-        if not key or not key.strip():
-            raise InvalidException(
-                message="Environment variable key must not be empty or whitespace-only"
-            )
     if not env:
         return None
+    for key in env:
+        if not _ENV_KEY_RE.fullmatch(key):
+            raise InvalidException(
+                message=(
+                    f"Invalid environment variable key {key!r}: "
+                    "must match ^[A-Za-z_][A-Za-z0-9_]*$"
+                )
+            )
     return env
 
 
@@ -1981,6 +1986,8 @@ async def export_benchmarks(
         eb = b.model_dump(mode="json", exclude=set(exclude_fields))
         if isinstance(eb.get('snapshot'), dict):
             eb['snapshot'].pop('monitoring', None)
+        if isinstance(eb.get('env'), dict):
+            eb['env'] = sanitize_env(eb['env']) or None
         exported_benchmarks.append(order_benchmark_export_fields(eb))
 
     export_data = {"benchmarks": exported_benchmarks}
