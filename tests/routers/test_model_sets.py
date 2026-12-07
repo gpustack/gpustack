@@ -1,3 +1,4 @@
+from unittest.mock import MagicMock
 import pytest
 from gpustack.routes.draft_models import get_draft_models
 from gpustack.routes.model_sets import filter_specs_by_gpu, get_model_sets
@@ -227,8 +228,16 @@ def stub_catalog(monkeypatch):
     async def draft_models(_session):
         return DRAFT_MODELS
 
+    async def without_recipes(_session, sets, _org=None):
+        return sets
+
     monkeypatch.setattr(
         "gpustack.routes.model_sets.list_catalog_model_sets", model_sets
+    )
+    # Search and category filters are what these tests read; the recipe links
+    # and upstream-only cards are covered in tests/server/test_recipes.py.
+    monkeypatch.setattr(
+        "gpustack.routes.model_sets.catalog_with_recipes", without_recipes
     )
     monkeypatch.setattr(
         "gpustack.routes.draft_models.get_catalog_draft_models", draft_models
@@ -242,6 +251,7 @@ def params(page=1, perPage=100):
 async def call(**kwargs):
     kwargs.setdefault("params", params())
     kwargs.setdefault("session", None)
+    kwargs.setdefault("ctx", MagicMock(current_principal_id=None, user=None))
     # Both are declared with FastAPI defaults, which are marker objects rather
     # than None when the handler is called directly.
     kwargs.setdefault("search", None)

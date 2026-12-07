@@ -937,15 +937,15 @@ class SGLangServer(InferenceServer):
             return []
 
         sglang_speculative_algorithm_mapping = {
-            SpeculativeAlgorithmEnum.EAGLE3: "EAGLE3",
-            SpeculativeAlgorithmEnum.MTP: "EAGLE",  # SGLang uses "EAGLE" for MTP
-            SpeculativeAlgorithmEnum.NGRAM: "NGRAM",
+            SpeculativeAlgorithmEnum.EAGLE3.value: "EAGLE3",
+            SpeculativeAlgorithmEnum.MTP.value: "EAGLE",  # SGLang uses "EAGLE" for MTP
+            SpeculativeAlgorithmEnum.NGRAM.value: "NGRAM",
         }
 
         arguments = []
-        method = sglang_speculative_algorithm_mapping.get(
-            speculative_config.algorithm, None
-        )
+        algorithm = speculative_config.algorithm or ""
+        # Any other is SGLang's own algorithm, e.g. DFLASH.
+        method = sglang_speculative_algorithm_mapping.get(algorithm, algorithm.upper())
         if method:
             arguments.extend(
                 [
@@ -1008,7 +1008,13 @@ class SGLangServer(InferenceServer):
             topk = find_parameter(
                 self._model.backend_parameters, ["speculative-eagle-topk"]
             )
-            if num_steps is None and topk is None:
+            # The defaults are the EAGLE family's; another algorithm, e.g.
+            # DFLASH, takes SGLang's own or what the parameters set.
+            if (
+                num_steps is None
+                and topk is None
+                and method in _SPECULATIVE_STEP_ALGORITHMS
+            ):
                 default_steps, default_topk = self._get_default_speculative_steps_topk()
                 arguments.extend(
                     [
@@ -1040,6 +1046,11 @@ class SGLangServer(InferenceServer):
         else:
             # The default value for all other models
             return (5, 4)
+
+
+# The algorithms GPUStack gives SGLang's default steps and top-k when the
+# parameters set neither.
+_SPECULATIVE_STEP_ALGORITHMS = ("EAGLE", "EAGLE3", "NGRAM")
 
 
 def _supports_ngram_match_window(backend_version: Optional[str]) -> bool:

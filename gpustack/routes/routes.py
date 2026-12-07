@@ -33,7 +33,9 @@ from gpustack.routes import (
     pd_modes,
     probes,
     proxy,
+    recipes,
     request_traces,
+    custom_recipes,
     source_probe,
     update,
     user_groups,
@@ -398,6 +400,23 @@ tenant_routers = model_routers + [
         "prefix": "/model-evaluations",
         "tags": ["Model Evaluations"],
         "dependencies": _org_owner_only,
+    },
+    # Deployment recipes are platform content, but only someone who can deploy
+    # a model has a use for them; evaluation reads the caller's cluster.
+    {
+        "router": recipes.router,
+        "prefix": "/recipes",
+        "tags": ["Recipes"],
+        "dependencies": _org_owner_only,
+    },
+    # Recipes managed in the UI. An Org owner manages the Org's own, which no
+    # other Org sees; an admin acting in no Org manages the platform's, which
+    # every Org sees, and sees every Org's.
+    {
+        "router": custom_recipes.router,
+        "prefix": "/custom-recipes",
+        "tags": ["Custom Recipes"],
+        "dependencies": _org_management_only,
     },
     # Read-only platform catalogs (no tenant data) — every logged-in user
     # needs them to deploy models, including Org owners/managers.
