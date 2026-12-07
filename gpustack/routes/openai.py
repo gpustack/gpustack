@@ -197,6 +197,27 @@ async def _prefetch_owner_principals(
     return {p.id: p for p in rows}
 
 
+async def _capture_image_request_params(
+    request: Request, endpoint: str, body_json: Optional[Dict[str, Any]]
+) -> None:
+    """Keep the ``n`` and ``size`` of an image generation request for metering.
+
+    Image usage is metered per image, which the response alone cannot always
+    tell (streamed responses, ``size`` is only on the request).
+    ``request.form()`` is cached by Starlette, so this re-read is free.
+
+    Args:
+        request: The inference request.
+        endpoint: The OpenAI endpoint path after the ``v1`` prefix.
+        body_json: The parsed JSON body, or ``None`` for a multipart request.
+    """
+    if endpoint not in IMAGE_GENERATION_ENDPOINTS:
+        return
+    request.state.image_request_params = ImageRequestParams.from_mapping(
+        body_json if body_json is not None else await request.form()
+    )
+
+
 async def proxy_request_by_model(
     request: Request,
     user: CurrentUserDep,
@@ -211,13 +232,7 @@ async def proxy_request_by_model(
     """
     endpoint = re.sub(r"^.*/(?:v1|v1-openai)/", "", request.url.path)
     model_name, stream, body_json, form_data = await parse_request_body(request)
-    if endpoint in IMAGE_GENERATION_ENDPOINTS:
-        # Image usage is metered per image, which the response alone cannot
-        # always tell (streamed responses, ``size`` is only on the request).
-        # ``request.form()`` is cached by Starlette, so this re-read is free.
-        request.state.image_request_params = ImageRequestParams.from_mapping(
-            body_json if body_json is not None else await request.form()
-        )
+    await _capture_image_request_params(request, endpoint, body_json)
 
     async with async_session() as session:
         # The per-user access list is a USER question, and one caller is not a
