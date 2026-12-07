@@ -69,7 +69,11 @@ from gpustack.schemas.models import (
 from gpustack.schemas.cache_providers import CACHE_ENV_RUNTIME_VARIABLES
 from gpustack.schemas.workers import GPUDevicesStatus
 from gpustack.server.bus import Event
-from gpustack.utils.command import flatten_to_argv, is_parameter_key
+from gpustack.utils.command import (
+    build_pypi_packages_install_script,
+    flatten_to_argv,
+    is_parameter_key,
+)
 from gpustack.utils.model_instance_workers import (
     get_model_instance_workloads,
     managed_instance_update,
@@ -1791,33 +1795,8 @@ fi
 """
             + cache_files_step
             + cuda_compat_step
-            + """if [ -n "${PYPI_PACKAGES_INSTALL:-}" ]; then
-    if command -v uv >/dev/null 2>&1; then
-        echo "Installing additional PyPi packages: ${PYPI_PACKAGES_INSTALL}"
-        export UV_HTTP_TIMEOUT=500
-        export UV_NO_CACHE=1
-        if [ -n "${PIP_INDEX_URL:-}" ]; then
-            export UV_DEFAULT_INDEX="${PIP_INDEX_URL}"
-            export UV_INDEX_URL="${PIP_INDEX_URL}"
-        fi
-        if [ -n "${PIP_EXTRA_INDEX_URL:-}" ]; then
-            export UV_INDEX="${PIP_EXTRA_INDEX_URL}"
-            export UV_EXTRA_INDEX_URL="${PIP_EXTRA_INDEX_URL}"
-        fi
-        uv pip install --system ${PYPI_PACKAGES_INSTALL}
-        uv pip tree --system
-    elif command -v pip >/dev/null 2>&1; then
-        echo "Installing additional PyPi packages: ${PYPI_PACKAGES_INSTALL}"
-        export PIP_DISABLE_PIP_VERSION_CHECK=1
-        export PIP_ROOT_USER_ACTION=ignore
-        export PIP_TIMEOUT=500
-        export PIP_NO_CACHE_DIR=1
-        pip install ${PYPI_PACKAGES_INSTALL}
-        pip freeze
-    fi
-    unset PYPI_PACKAGES_INSTALL
-fi
-
+            + build_pypi_packages_install_script()
+            + """
 #
 # Execute
 #
