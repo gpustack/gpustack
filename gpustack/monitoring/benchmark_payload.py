@@ -20,6 +20,12 @@ DEFAULT_MAX_ARCHIVE_BYTES = 256 * 1024 * 1024
 ARCHIVE_FORMAT_VERSION = 1
 # Year 3000 sentinel for disabled retries (MySQL DOUBLE compatible)
 _TERMINAL_RETRY_AT = 32503680000.0
+NON_AUTO_RETRYABLE_ERRORS = frozenset(
+    {
+        'archive_scope_budget_exceeded',
+        'archive_payload_too_large',
+    }
+)
 
 
 class BenchmarkPayloadError(RuntimeError):
@@ -269,7 +275,12 @@ class BenchmarkPayloadStore:
             return True
 
     async def fail(
-        self, lease, reason: str, *, retry_seconds: float | None = 60
+        self,
+        lease,
+        reason: str,
+        *,
+        retry_seconds: float | None = 60,
+        retention_days: int | None = None,
     ) -> bool:
         """Record a writer failure without replacing data or unsealing an archive."""
         async with self.sessions() as session, session.begin():
@@ -284,8 +295,17 @@ class BenchmarkPayloadStore:
             record.lease_owner, record.lease_until = None, 0
             if retry_seconds is None:
                 record.retry_at = _TERMINAL_RETRY_AT
-                if lease.finalize_requested_at is not None:
-                    record.sealed = True
+                record.repair_requested = False
+                record.sealed = True
+                if record.payload_sha256:
+                    record.state = 'partial'
+                    record.data_coverage = 'partial'
+                else:
+                    record.state = 'failed'
+                    record.data_coverage = 'none'
+                record.capture_complete = False
+                if retention_days and record.expires_at is None:
+                    record.expires_at = now + retention_days * 86400
             else:
                 record.retry_at = now + retry_seconds
             return True
@@ -356,7 +376,7 @@ class BenchmarkPayloadStore:
         if not record.sealed and not record.last_error:
             return False
         record.repair_requested = record.sealed
-        if not record.sealed:
+        if not record.sealed or record.retry_at >= _TERMINAL_RETRY_AT:
             record.retry_at = 0
         record.last_error = None
         record.lease_owner, record.lease_until = None, 0

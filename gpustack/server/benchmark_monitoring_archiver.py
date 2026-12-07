@@ -15,6 +15,7 @@ from sqlmodel import select
 
 from gpustack.monitoring import benchmarks as collectors
 from gpustack.monitoring.benchmark_payload import (
+    NON_AUTO_RETRYABLE_ERRORS,
     BenchmarkPayloadError,
     BenchmarkPayloadStore,
     database_now,
@@ -499,12 +500,17 @@ class BenchmarkMonitoringArchiver:
                 reason,
             )
             try:
-                retry_seconds = (
-                    None
-                    if reason == 'archive_scope_budget_exceeded'
-                    else self.flush_interval
-                )
-                await self.store.fail(lease, reason, retry_seconds=retry_seconds)
+                if reason in NON_AUTO_RETRYABLE_ERRORS:
+                    await self.store.fail(
+                        lease,
+                        reason,
+                        retry_seconds=None,
+                        retention_days=self.retention_days,
+                    )
+                else:
+                    await self.store.fail(
+                        lease, reason, retry_seconds=self.flush_interval
+                    )
             except Exception as exc:
                 logger.warning(
                     'Benchmark monitoring failure could not be recorded for %s (%s)',

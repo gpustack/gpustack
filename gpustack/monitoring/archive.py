@@ -21,6 +21,7 @@ from gpustack.monitoring.benchmark_access import (
 )
 from gpustack.monitoring.benchmark_payload import (
     ARCHIVE_FORMAT_VERSION,
+    NON_AUTO_RETRYABLE_ERRORS,
     BenchmarkPayloadError,
     BenchmarkPayloadStore,
     database_now,
@@ -561,7 +562,12 @@ async def update_archive_snapshot(session, benchmark, *, results=None):
     if not benchmark.run_id:
         return
     row = await locked_payload(session, benchmark.id)
-    if row is None or row.run_id != benchmark.run_id or row.sealed:
+    if (
+        row is None
+        or row.run_id != benchmark.run_id
+        or row.sealed
+        or row.last_error in NON_AUTO_RETRYABLE_ERRORS
+    ):
         return
     monitoring = getattr(benchmark.snapshot, 'monitoring', None)
     if monitoring is None:
