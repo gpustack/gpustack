@@ -7,15 +7,13 @@ from datetime import datetime, timedelta, timezone
 from typing import Annotated, Dict, List, Optional, Sequence
 from urllib.parse import urlparse
 from uuid import uuid4
-import aiohttp
-from fastapi import APIRouter, Depends, Query, Request, status
+from fastapi import APIRouter, Depends, Query, Request
 from fastapi.responses import (
     PlainTextResponse,
     RedirectResponse,
     StreamingResponse,
 )
 from sqlmodel import func, or_
-from gpustack import envs
 from gpustack.api.streaming import tenant_streaming
 from gpustack.api.exceptions import (
     AlreadyExistsException,
@@ -92,7 +90,12 @@ from gpustack.schemas.benchmark import (
 from gpustack.server.services import (
     WorkerService,
 )
-from gpustack.server.worker_request import stream_to_worker, request_to_worker
+from gpustack.server.worker_request import (
+    build_log_stream_timeout,
+    format_log_stream_exception,
+    request_to_worker,
+    stream_to_worker,
+)
 from gpustack.utils.envs import is_reserved_benchmark_env_key, sanitize_env
 from gpustack.utils.gpu import summary_gpu_snapshots
 from gpustack.utils.grafana import (
@@ -1909,18 +1912,15 @@ async def get_benchmark_logs(  # noqa: C901
         ]:
             log_options.follow = False
 
-    timeout = aiohttp.ClientTimeout(total=envs.PROXY_TIMEOUT, sock_connect=5)
-
+    timeout = build_log_stream_timeout(
+        follow=log_options.follow,
+        timeout_seconds=(
+            request.app.state.server_config.log_stream_timeout_seconds
+            if log_options.follow
+            else None
+        ),
+    )
     if log_options.follow:
-
-        def on_exception(e: Exception, t: aiohttp.ClientTimeout) -> tuple[str, int]:
-            msg = (
-                str(e)
-                if not isinstance(e, TimeoutError)
-                else f"Log stream timed out ({t.total} seconds). Please reopen the log page."
-            )
-            return f"\x1b[999;1H{msg}\n", status.HTTP_500_INTERNAL_SERVER_ERROR
-
         return StreamingResponseWithStatusCode(
             stream_to_worker(
                 worker=worker,
@@ -1934,7 +1934,7 @@ async def get_benchmark_logs(  # noqa: C901
                     "benchmark_name": benchmark.name,
                 },
                 timeout=timeout,
-                on_exception=on_exception,
+                on_exception=format_log_stream_exception,
                 raw=True,
             ),
             media_type="application/octet-stream",
