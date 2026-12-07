@@ -1,0 +1,921 @@
+import json
+from pathlib import Path
+from types import SimpleNamespace
+import pytest
+
+from gpustack.policies.base import ModelInstanceScheduleCandidate
+from gpustack.schemas.models import (
+    BackendEnum,
+    CategoryEnum,
+    ComputedResourceClaim,
+    Model,
+    ModelInstanceSubordinateWorker,
+    SourceEnum,
+)
+from gpustack.utils.context_length import (
+    DEFAULT_MAX_CONTEXT_LENGTH,
+    FALLBACK_CONTEXT_LENGTH,
+    estimate_available_kv_bytes_per_gpu,
+    estimate_request_kv_cache_bytes_per_gpu,
+    estimate_weight_bytes_from_vram_claim,
+    has_explicit_context_length,
+    is_context_length_applicable,
+    recommend_context_length,
+    resolve_kv_cache_dtype_from_parameters,
+)
+from gpustack.utils.model_config import safe_pretrained_config_from_dict
+
+GIB = 1024**3
+
+
+def _cfg(**kwargs):
+    return SimpleNamespace(**kwargs)
+
+
+def _candidate(vram_per_gpu: list[int], estimated_vram_claim: int):
+    primary = {i: v for i, v in enumerate(vram_per_gpu)}
+    return ModelInstanceScheduleCandidate(
+        worker=SimpleNamespace(id=1, name="w1"),
+        gpu_indexes=list(range(len(vram_per_gpu))),
+        computed_resource_claim=ComputedResourceClaim(vram=primary),
+        estimated_vram_claim=estimated_vram_claim,
+    )
+
+
+@pytest.mark.parametrize(
+    "backend,family,categories,params,expected",
+    [
+        (BackendEnum.VLLM, BackendEnum.VLLM, [CategoryEnum.LLM], None, True),
+        (BackendEnum.SGLANG, BackendEnum.SGLANG, [CategoryEnum.LLM], None, True),
+        (
+            BackendEnum.ASCEND_MINDIE,
+            BackendEnum.ASCEND_MINDIE,
+            [CategoryEnum.LLM],
+            None,
+            False,
+        ),
+        (BackendEnum.VLLM, BackendEnum.VLLM, [CategoryEnum.EMBEDDING], None, False),
+        (
+            BackendEnum.VLLM,
+            BackendEnum.VLLM,
+            [CategoryEnum.SPEECH_TO_TEXT],
+            None,
+            False,
+        ),
+        (BackendEnum.VLLM, BackendEnum.VLLM, [CategoryEnum.LLM], ["--omni"], False),
+        (BackendEnum.SGLANG, BackendEnum.SGLANG, [CategoryEnum.IMAGE], None, False),
+    ],
+)
+def test_is_context_length_applicable(backend, family, categories, params, expected):
+    model = Model(
+        name="m",
+        source=SourceEnum.HUGGING_FACE,
+        huggingface_repo_id="org/m",
+        backend=backend,
+        categories=categories,
+        backend_parameters=params,
+    )
+    assert is_context_length_applicable(model, family) is expected
+
+
+def test_kv_cache_gqa_and_tp_replication():
+    # 32 layers, 4 KV heads, 128 head_dim, BF16 -> 65536 bytes/tok at TP1.
+    cfg = _cfg(
+        num_hidden_layers=32,
+        num_attention_heads=32,
+        num_key_value_heads=4,
+        head_dim=128,
+        torch_dtype="bfloat16",
+    )
+    tp1 = estimate_request_kv_cache_bytes_per_gpu(cfg, 1024, tp_size=1)
+    tp4 = estimate_request_kv_cache_bytes_per_gpu(cfg, 1024, tp_size=4)
+    tp8 = estimate_request_kv_cache_bytes_per_gpu(cfg, 1024, tp_size=8)
+
+    assert tp1 == 32 * 4 * (128 + 128) * 2 * 1024
+    assert tp4 == tp1 // 4
+    # TP > num_kv_heads replicates KV heads rather than dropping below 1 head per rank.
+    assert tp8 == tp4
+
+
+def test_kv_cache_mla_replicated_across_tp_and_sharded_across_pp():
+    # DeepSeek-V3/R1 MLA: 61 layers, kv_lora_rank=512, qk_rope_head_dim=64, BF16.
+    cfg = _cfg(
+        num_hidden_layers=61,
+        num_attention_heads=128,
+        num_key_value_heads=128,
+        kv_lora_rank=512,
+        qk_rope_head_dim=64,
+        torch_dtype="bfloat16",
+    )
+    tp1 = estimate_request_kv_cache_bytes_per_gpu(cfg, 131072, tp_size=1, pp_size=1)
+    tp8 = estimate_request_kv_cache_bytes_per_gpu(cfg, 131072, tp_size=8, pp_size=1)
+    pp2 = estimate_request_kv_cache_bytes_per_gpu(cfg, 131072, tp_size=8, pp_size=2)
+
+    expected = 61 * (512 + 64) * 2 * 131072
+    assert tp1 == expected
+    # MLA stores a single compressed latent per rank; TP does not shard it.
+    assert tp8 == expected
+    assert pp2 == expected // 2
+
+
+def test_kv_cache_fp8_dtype_halves_memory():
+    cfg = _cfg(
+        num_hidden_layers=32,
+        num_attention_heads=32,
+        num_key_value_heads=8,
+        head_dim=128,
+        torch_dtype="bfloat16",
+    )
+    bf16 = estimate_request_kv_cache_bytes_per_gpu(cfg, 8192)
+    fp8 = estimate_request_kv_cache_bytes_per_gpu(cfg, 8192, kv_cache_dtype="fp8_e4m3")
+    assert fp8 == bf16 // 2
+
+
+def test_kv_cache_hybrid_and_sliding_window_layers():
+    # 16 layers: 4 full_attention, 4 sliding_attention (window=4096), 8 linear_attention.
+    layer_types = (
+        ["full_attention"] * 4 + ["sliding_attention"] * 4 + ["linear_attention"] * 8
+    )
+    cfg = _cfg(
+        num_hidden_layers=16,
+        num_attention_heads=16,
+        num_key_value_heads=4,
+        head_dim=128,
+        sliding_window=4096,
+        layer_types=layer_types,
+        torch_dtype="bfloat16",
+    )
+    # 4 full layers * 65536 + 4 sliding layers * min(4095 + 8192, 65536)
+    expected_tokens = 4 * 65536 + 4 * (4095 + 8192)
+    per_layer_tok = 4 * 256 * 2
+    assert (
+        estimate_request_kv_cache_bytes_per_gpu(cfg, 65536, max_in_flight_tokens=8192)
+        == expected_tokens * per_layer_tok
+    )
+
+
+def test_kv_cache_qwen2_max_window_layers_partition():
+    # Qwen2Config uses full attention for layers < max_window_layers and sliding
+    # attention for layers >= max_window_layers.
+    cfg = _cfg(
+        num_hidden_layers=32,
+        num_attention_heads=16,
+        num_key_value_heads=4,
+        head_dim=128,
+        use_sliding_window=True,
+        sliding_window=4096,
+        max_window_layers=28,
+        torch_dtype="bfloat16",
+    )
+    expected_tokens = 28 * 65536 + 4 * (4095 + 8192)
+    per_layer_tok = 4 * 256 * 2
+    assert (
+        estimate_request_kv_cache_bytes_per_gpu(cfg, 65536, max_in_flight_tokens=8192)
+        == expected_tokens * per_layer_tok
+    )
+
+
+def test_kv_cache_attention_free_ssm_returns_zero():
+    cfg = _cfg(
+        model_type="mamba2", num_hidden_layers=48, max_position_embeddings=262144
+    )
+    assert estimate_request_kv_cache_bytes_per_gpu(cfg, 131072) == 0
+    assert (
+        recommend_context_length(cfg, available_kv_bytes_per_gpu=4 * GIB)
+        == DEFAULT_MAX_CONTEXT_LENGTH
+    )
+
+
+@pytest.mark.parametrize(
+    "cfg_kwargs,available_kv_gib,tp_size,expected",
+    [
+        # DeepSeek-R1 MLA on 8xH200 (~35 GiB available KV per GPU) -> 128K
+        (
+            dict(
+                num_hidden_layers=61,
+                num_attention_heads=128,
+                num_key_value_heads=128,
+                kv_lora_rank=512,
+                qk_rope_head_dim=64,
+                max_position_embeddings=163840,
+            ),
+            35.0,
+            8,
+            131072,
+        ),
+        # Qwen3-30B-A3B FP8 on 1x80G (~37.5 GiB available KV) -> 128K
+        (
+            dict(
+                num_hidden_layers=48,
+                num_attention_heads=32,
+                num_key_value_heads=4,
+                head_dim=128,
+                max_position_embeddings=262144,
+            ),
+            37.5,
+            1,
+            131072,
+        ),
+        # Qwen2.5-32B FP8 on 1x80G (~35 GiB available KV) -> 64K
+        (
+            dict(
+                num_hidden_layers=64,
+                num_attention_heads=40,
+                num_key_value_heads=8,
+                head_dim=128,
+                max_position_embeddings=131072,
+            ),
+            35.0,
+            1,
+            65536,
+        ),
+        # Llama-3.1-8B FP8 on 1x24G (~10.7 GiB available KV) -> 32K
+        (
+            dict(
+                num_hidden_layers=32,
+                num_attention_heads=32,
+                num_key_value_heads=8,
+                head_dim=128,
+                max_position_embeddings=131072,
+            ),
+            10.7,
+            1,
+            32768,
+        ),
+        # Qwen2.5-14B BF16 on 1x48G (~10.2 GiB available KV) -> 16K
+        (
+            dict(
+                num_hidden_layers=48,
+                num_attention_heads=40,
+                num_key_value_heads=8,
+                head_dim=128,
+                max_position_embeddings=131072,
+            ),
+            10.2,
+            1,
+            16384,
+        ),
+        # Llama-3.1-8B BF16 on 1x24G (~2.8 GiB available KV) -> 8K
+        (
+            dict(
+                num_hidden_layers=32,
+                num_attention_heads=32,
+                num_key_value_heads=8,
+                head_dim=128,
+                max_position_embeddings=131072,
+            ),
+            2.8,
+            1,
+            8192,
+        ),
+        # Native 40960 model with plenty of VRAM -> preserves native 40960
+        (
+            dict(
+                num_hidden_layers=36,
+                num_attention_heads=32,
+                num_key_value_heads=8,
+                head_dim=128,
+                max_position_embeddings=40960,
+            ),
+            40.0,
+            1,
+            40960,
+        ),
+        # Native 128000 model with plenty of VRAM -> preserves native 128000
+        (
+            dict(
+                num_hidden_layers=32,
+                num_attention_heads=32,
+                num_key_value_heads=4,
+                head_dim=128,
+                max_position_embeddings=128000,
+            ),
+            40.0,
+            1,
+            128000,
+        ),
+        # Native 128000 model on tighter GPU -> steps down to 64K standard tier
+        (
+            dict(
+                num_hidden_layers=32,
+                num_attention_heads=32,
+                num_key_value_heads=4,
+                head_dim=128,
+                max_position_embeddings=128000,
+            ),
+            12.0,
+            1,
+            65536,
+        ),
+        # Native <= 8K model -> None (no override needed)
+        (
+            dict(
+                num_hidden_layers=32,
+                num_attention_heads=32,
+                num_key_value_heads=8,
+                head_dim=128,
+                max_position_embeddings=4096,
+            ),
+            40.0,
+            1,
+            None,
+        ),
+        # Unknown VRAM budget -> conservative 8K fallback
+        (
+            dict(
+                num_hidden_layers=32,
+                num_attention_heads=32,
+                num_key_value_heads=8,
+                head_dim=128,
+                max_position_embeddings=131072,
+            ),
+            None,
+            1,
+            FALLBACK_CONTEXT_LENGTH,
+        ),
+        # Missing attention metadata -> conservative 8K fallback
+        (
+            dict(max_position_embeddings=131072),
+            40.0,
+            1,
+            FALLBACK_CONTEXT_LENGTH,
+        ),
+    ],
+)
+def test_recommend_context_length_tiers(
+    cfg_kwargs, available_kv_gib, tp_size, expected
+):
+    cfg = _cfg(**cfg_kwargs)
+    avail = int(available_kv_gib * GIB) if available_kv_gib is not None else None
+    assert (
+        recommend_context_length(cfg, available_kv_bytes_per_gpu=avail, tp_size=tp_size)
+        == expected
+    )
+
+
+def test_estimate_available_kv_bytes_per_gpu_uses_tightest_card_and_dp_weight_copies():
+    # Multi-worker candidate: 2 GPUs on primary + 2 on subordinate, DP=2 -> TP=2.
+    # Weight = 32 GiB (vram_claim = 32 * 1.2 + 2 = 40.4 GiB) -> 16 GiB/GPU with TP=2.
+    vram_claim = int(32 * GIB * 1.2) + 2 * GIB
+    cand = ModelInstanceScheduleCandidate(
+        worker=SimpleNamespace(id=1, name="w1"),
+        gpu_indexes=[0, 1],
+        computed_resource_claim=ComputedResourceClaim(
+            vram={0: int(80 * GIB * 0.9), 1: int(80 * GIB * 0.9)}
+        ),
+        subordinate_workers=[
+            ModelInstanceSubordinateWorker(
+                worker_id=2,
+                gpu_indexes=[0, 1],
+                computed_resource_claim=ComputedResourceClaim(
+                    vram={0: int(48 * GIB * 0.9), 1: int(48 * GIB * 0.9)}
+                ),
+            )
+        ],
+        estimated_vram_claim=vram_claim,
+    )
+    avail, tp, pp = estimate_available_kv_bytes_per_gpu(
+        cand,
+        ["--distributed-executor-backend=mp", "--data-parallel-size=2"],
+        BackendEnum.VLLM,
+    )
+    assert (tp, pp) == (2, 1)
+    # Limiting GPU is 48G * 0.9 = 43.2 GiB; weight/GPU is 32/2 = 16 GiB -> non-KV ~18.8 GiB.
+    expected = int(48 * GIB * 0.9) - int(16 * GIB * 1.05 + 2 * GIB)
+    assert abs(avail - expected) < 1024
+
+
+def test_has_explicit_context_length_vllm_and_sglang():
+    assert has_explicit_context_length(["--max-model-len=64K"], BackendEnum.VLLM)
+    assert has_explicit_context_length(
+        ["--context-length", "32768"], BackendEnum.SGLANG
+    )
+    assert has_explicit_context_length(["--max-model-len=auto"], BackendEnum.VLLM)
+    assert not has_explicit_context_length(["--tp=2"], BackendEnum.VLLM)
+
+
+def test_estimate_available_kv_sglang_ep_size_not_treated_as_tp():
+    # SGLang --ep-size is expert parallelism, not tensor parallelism.
+    vram_claim = int(32 * GIB * 1.2) + 2 * GIB
+    cand = _candidate([int(80 * GIB * 0.9)] * 4, estimated_vram_claim=vram_claim)
+
+    _, tp_default, pp_default = estimate_available_kv_bytes_per_gpu(
+        cand, ["--ep-size=8"], BackendEnum.SGLANG
+    )
+    assert (tp_default, pp_default) == (4, 1)
+
+    _, tp_explicit, pp_explicit = estimate_available_kv_bytes_per_gpu(
+        cand, ["--tp-size=2", "--ep-size=8", "--dp-size=2"], BackendEnum.SGLANG
+    )
+    assert (tp_explicit, pp_explicit) == (2, 1)
+
+
+def test_estimate_available_kv_deducts_env_vram_claim_directly():
+    # GPUSTACK_MODEL_VRAM_CLAIM already represents total non-KV model VRAM;
+    # deduct it per model-parallel rank without inverting (x - 2 GiB) / 1.2.
+    claim = 30 * GIB
+    cand = _candidate(
+        [int(80 * GIB * 0.9), int(80 * GIB * 0.9)], estimated_vram_claim=claim
+    )
+    avail, tp, pp = estimate_available_kv_bytes_per_gpu(
+        cand,
+        [],
+        BackendEnum.VLLM,
+        env={"GPUSTACK_MODEL_VRAM_CLAIM": str(claim)},
+    )
+    assert (tp, pp) == (2, 1)
+    assert avail == int(80 * GIB * 0.9) - 15 * GIB
+
+
+def test_estimate_available_kv_sglang_dp_attention_and_tp_alias():
+    # With --enable-dp-attention, DP reuses TP GPUs (weights sharded across all
+    # 8 GPUs) while non-MLA attention KV heads are sharded by tp // dp.
+    weight = 160 * GIB
+    vram_claim = int(weight * 1.2) + 2 * GIB
+    cand = _candidate([int(80 * GIB * 0.9)] * 8, estimated_vram_claim=vram_claim)
+
+    avail, attn_tp, pp = estimate_available_kv_bytes_per_gpu(
+        cand,
+        ["--tp-size=8", "--dp-size=8", "--enable-dp-attention"],
+        BackendEnum.SGLANG,
+    )
+    assert (attn_tp, pp) == (1, 1)
+    expected = int(80 * GIB * 0.9) - int((weight / 8) * 1.05 + 2 * GIB)
+    assert abs(avail - expected) < 1024
+
+    avail_partial, attn_tp_partial, pp_partial = estimate_available_kv_bytes_per_gpu(
+        cand,
+        ["--tp=8", "--attn-dp-size=2"],
+        BackendEnum.SGLANG,
+    )
+    assert (attn_tp_partial, pp_partial) == (4, 1)
+    assert abs(avail_partial - expected) < 1024
+
+    # Combined outer DP + attention DP: --dp-size=2 replicates weights across
+    # two 4-GPU groups while --attn-dp-size=2 halves attention TP within each.
+    avail_combined, attn_tp_combined, pp_combined = estimate_available_kv_bytes_per_gpu(
+        cand,
+        ["--tp-size=4", "--dp-size=2", "--attn-dp-size=2"],
+        BackendEnum.SGLANG,
+    )
+    assert (attn_tp_combined, pp_combined) == (2, 1)
+    expected_combined = int(80 * GIB * 0.9) - int((weight / 4) * 1.05 + 2 * GIB)
+    assert abs(avail_combined - expected_combined) < 1024
+
+
+def test_estimate_available_kv_vllm_pcp_scales_tp_and_weight_replicas():
+    # vLLM constraint: tp * pp * pcp * dp == total_gpus; weights are replicated
+    # across pcp ranks just like dp.
+    weight = 64 * GIB
+    vram_claim = int(weight * 1.2) + 2 * GIB
+    cand = _candidate([int(80 * GIB * 0.9)] * 8, estimated_vram_claim=vram_claim)
+
+    avail, tp, pp = estimate_available_kv_bytes_per_gpu(
+        cand,
+        ["--prefill-context-parallel-size=2"],
+        BackendEnum.VLLM,
+    )
+    assert (tp, pp) == (4, 1)
+    # 8 GPUs with pcp=2 -> model_parallel_size = 4 -> 16 GiB weight per GPU.
+    expected = int(80 * GIB * 0.9) - int((weight / 4) * 1.05 + 2 * GIB)
+    assert abs(avail - expected) < 1024
+
+
+def test_estimate_weight_bytes_overhead_only_returns_none():
+    # A 2 GiB-only VRAM claim indicates weight size estimation failed; do not
+    # treat the model as 0-byte weights.
+    assert estimate_weight_bytes_from_vram_claim(2 * GIB) is None
+    cand = _candidate([int(80 * GIB * 0.9)], estimated_vram_claim=2 * GIB)
+    avail, tp, pp = estimate_available_kv_bytes_per_gpu(cand, [], BackendEnum.VLLM)
+    assert avail is None
+    assert (tp, pp) == (1, 1)
+
+
+def test_kv_cache_mla_with_zero_qk_rope_head_dim():
+    cfg = _cfg(
+        num_hidden_layers=10,
+        num_attention_heads=64,
+        num_key_value_heads=64,
+        head_dim=0,
+        kv_lora_rank=512,
+        qk_rope_head_dim=0,
+        layer_types=["linear_attention"] * 6 + ["indexed_attention"] * 4,
+        torch_dtype="bfloat16",
+    )
+    expected = 4 * 512 * 2 * 65536
+    assert estimate_request_kv_cache_bytes_per_gpu(cfg, 65536) == expected
+
+
+def test_kv_cache_unrecognized_layer_types_counted_conservatively():
+    cfg = _cfg(
+        num_hidden_layers=12,
+        num_attention_heads=16,
+        num_key_value_heads=4,
+        head_dim=128,
+        layer_types=["conv"] * 4 + ["minimax_m3_sparse"] * 8,
+        torch_dtype="bfloat16",
+    )
+    # 4 conv layers -> 0 KV bytes; 8 unrecognized attention layers -> full seq_len.
+    expected = 8 * 4 * 256 * 2 * 32768
+    assert estimate_request_kv_cache_bytes_per_gpu(cfg, 32768) == expected
+
+
+def test_kv_cache_gemma4_full_layers_ignore_inherited_sliding_window():
+    fixture = (
+        Path(__file__).resolve().parents[1]
+        / "fixtures"
+        / "model_configs"
+        / "catalog"
+        / "Gemma-4-E2B-it.json"
+    )
+    cfg = safe_pretrained_config_from_dict(json.loads(fixture.read_text()))
+    # Gemma-4-E2B has 28 sliding layers (head_dim=256, sw=512) and 7 full layers
+    # (head_dim=512, full seq_len), 1 KV head, BF16.
+    seq_len = 131072
+    sw_tokens = 512 - 1 + 8192
+    expected = (28 * 1 * 512 * 2 * sw_tokens) + (7 * 1 * 1024 * 2 * seq_len)
+    assert estimate_request_kv_cache_bytes_per_gpu(cfg, seq_len) == expected
+
+
+def test_kv_cache_all_catalog_fixtures_never_crash_or_return_zero():
+    fixtures_dir = (
+        Path(__file__).resolve().parents[1] / "fixtures" / "model_configs" / "catalog"
+    )
+    manifest = json.loads((fixtures_dir / "manifest.json").read_text())
+    skip_categories = {"speech_to_text", "text_to_speech", "image", "video"}
+
+    for case in manifest["models"]:
+        cfg = safe_pretrained_config_from_dict(
+            json.loads((fixtures_dir / case["file"]).read_text())
+        )
+        kv = estimate_request_kv_cache_bytes_per_gpu(cfg, DEFAULT_MAX_CONTEXT_LENGTH)
+        if not skip_categories.intersection(case.get("categories") or []):
+            assert kv is not None and kv > 0, f"{case['file']} returned {kv}"
+
+
+def test_kv_cache_per_layer_ambiguous_sliding_window_attribute():
+    from transformers.integrations.heterogeneity.configuration_utils import (
+        AmbiguousGlobalPerLayerAttributeError,
+    )
+
+    class _PerLayerView:
+        def __init__(self, layers):
+            self._layers = layers
+
+        def __len__(self):
+            return len(self._layers)
+
+        def __iter__(self):
+            return iter(self._layers)
+
+    class _HeterogeneousConfig:
+        per_layer_attributes = {"sliding_window"}
+        layer_types = ["sliding_attention", "full_attention"]
+        torch_dtype = "bfloat16"
+
+        def __init__(self):
+            self.per_layer_config = _PerLayerView(
+                [
+                    _cfg(
+                        num_attention_heads=8,
+                        num_key_value_heads=2,
+                        head_dim=128,
+                        sliding_window=1024,
+                    ),
+                    _cfg(
+                        num_attention_heads=8,
+                        num_key_value_heads=2,
+                        head_dim=128,
+                        sliding_window=None,
+                    ),
+                ]
+            )
+
+        @property
+        def sliding_window(self):
+            raise AmbiguousGlobalPerLayerAttributeError("sliding_window")
+
+    seq_len = 65536
+    sw_tokens = 1024 - 1 + 8192
+    expected = (2 * 256 * 2 * sw_tokens) + (2 * 256 * 2 * seq_len)
+    assert (
+        estimate_request_kv_cache_bytes_per_gpu(_HeterogeneousConfig(), seq_len)
+        == expected
+    )
+
+
+def test_kv_cache_max_window_layers_ge_num_layers_uses_full_attention():
+    # When max_window_layers >= num_hidden_layers (even with use_sliding_window=True),
+    # all layers 0..num_hidden_layers-1 use full attention, not sliding window.
+    cfg = _cfg(
+        num_hidden_layers=28,
+        num_attention_heads=16,
+        num_key_value_heads=4,
+        head_dim=128,
+        use_sliding_window=True,
+        sliding_window=4096,
+        max_window_layers=28,
+        torch_dtype="bfloat16",
+    )
+    seq_len = 65536
+    expected = 28 * 4 * 256 * 2 * seq_len
+    assert estimate_request_kv_cache_bytes_per_gpu(cfg, seq_len) == expected
+
+
+def test_estimate_available_kv_multinode_vllm_mp_ray_and_sglang():
+    weight = 64 * GIB
+    vram_claim = int(weight * 1.2) + 2 * GIB
+
+    def _multinode_cand(node_gpu_counts):
+        primary_vram = {i: int(80 * GIB * 0.9) for i in range(node_gpu_counts[0])}
+        subs = [
+            ModelInstanceSubordinateWorker(
+                worker_id=idx + 2,
+                gpu_indexes=list(range(count)),
+                computed_resource_claim=ComputedResourceClaim(
+                    vram={i: int(80 * GIB * 0.9) for i in range(count)}
+                ),
+            )
+            for idx, count in enumerate(node_gpu_counts[1:])
+        ]
+        return ModelInstanceScheduleCandidate(
+            worker=SimpleNamespace(id=1, name="w1"),
+            gpu_indexes=list(range(node_gpu_counts[0])),
+            computed_resource_claim=ComputedResourceClaim(vram=primary_vram),
+            subordinate_workers=subs,
+            estimated_vram_claim=vram_claim,
+        )
+
+    # vLLM MP multi-node on [4, 4] derives tp=4, pp=1, dp=2 (2 weight replicas).
+    avail_mp, tp_mp, pp_mp = estimate_available_kv_bytes_per_gpu(
+        _multinode_cand([4, 4]),
+        ["--distributed-executor-backend=ray", "--distributed_executor_backend=mp"],
+        BackendEnum.VLLM,
+    )
+    assert (tp_mp, pp_mp) == (4, 1)
+    expected_mp = int(80 * GIB * 0.9) - int((weight / 4) * 1.05 + 2 * GIB)
+    assert abs(avail_mp - expected_mp) < 1024
+
+    # Independent vLLM-family custom backend defaults to MP on multi-node.
+    avail_custom_mp, tp_custom_mp, pp_custom_mp = estimate_available_kv_bytes_per_gpu(
+        _multinode_cand([4, 4]),
+        [],
+        BackendEnum.VLLM,
+        backend="custom-vllm",
+    )
+    assert (tp_custom_mp, pp_custom_mp) == (4, 1)
+    assert abs(avail_custom_mp - expected_mp) < 1024
+
+    # vLLM Ray multi-node on [8, 8] derives tp=8, pp=2, dp=1 (sharded across 16 GPUs).
+    avail_ray, tp_ray, pp_ray = estimate_available_kv_bytes_per_gpu(
+        _multinode_cand([8, 8]), [], BackendEnum.VLLM
+    )
+    assert (tp_ray, pp_ray) == (8, 2)
+    expected_ray = int(80 * GIB * 0.9) - int((weight / 16) * 1.05 + 2 * GIB)
+    assert abs(avail_ray - expected_ray) < 1024
+
+    # SGLang even multi-node [8, 8] -> tp=8, pp=2; uneven [4, 2] -> tp=1, pp=6.
+    _, tp_sg_even, pp_sg_even = estimate_available_kv_bytes_per_gpu(
+        _multinode_cand([8, 8]), [], BackendEnum.SGLANG
+    )
+    assert (tp_sg_even, pp_sg_even) == (8, 2)
+
+    _, tp_sg_uneven, pp_sg_uneven = estimate_available_kv_bytes_per_gpu(
+        _multinode_cand([4, 2]), [], BackendEnum.SGLANG
+    )
+    assert (tp_sg_uneven, pp_sg_uneven) == (1, 6)
+
+
+def test_estimate_available_kv_vgpu_slice_applies_memory_utilization():
+    weight = 8 * GIB
+    vram_claim = int(weight * 1.2) + 2 * GIB
+    # vGPU slice candidate records raw slice VRAM with gpu_indexes=None.
+    cand = ModelInstanceScheduleCandidate(
+        worker=SimpleNamespace(id=1, name="w1"),
+        gpu_indexes=None,
+        computed_resource_claim=ComputedResourceClaim(vram={0: 24 * GIB}),
+        estimated_vram_claim=vram_claim,
+    )
+    avail_default, tp, pp = estimate_available_kv_bytes_per_gpu(
+        cand, [], BackendEnum.VLLM
+    )
+    assert (tp, pp) == (1, 1)
+    expected_default = int(24 * GIB * 0.9) - int(weight * 1.05 + 2 * GIB)
+    assert abs(avail_default - expected_default) < 1024
+
+    avail_custom, _, _ = estimate_available_kv_bytes_per_gpu(
+        cand, ["--mem-fraction-static=0.8"], BackendEnum.SGLANG
+    )
+    expected_custom = int(24 * GIB * 0.8) - int(weight * 1.05 + 2 * GIB)
+    assert abs(avail_custom - expected_custom) < 1024
+
+
+def test_last_wins_parameter_parsing():
+    assert (
+        resolve_kv_cache_dtype_from_parameters(
+            ["--kv-cache-dtype=fp8", "--kv-cache-dtype=auto"]
+        )
+        == "auto"
+    )
+    vram_claim = int(16 * GIB * 1.2) + 2 * GIB
+    cand = _candidate([int(80 * GIB * 0.9)] * 4, estimated_vram_claim=vram_claim)
+    _, tp, pp = estimate_available_kv_bytes_per_gpu(
+        cand,
+        ["--tp-size=4", "--tp-size=2", "--pp-size=1", "--pp-size=2"],
+        BackendEnum.SGLANG,
+    )
+    assert (tp, pp) == (2, 2)
+
+
+def test_kv_cache_mimo_hybrid_layer_pattern_and_deepseek_v41_conservative_fallback():
+    fixtures_dir = (
+        Path(__file__).resolve().parents[1] / "fixtures" / "model_configs" / "catalog"
+    )
+    seq_len = DEFAULT_MAX_CONTEXT_LENGTH
+
+    # MiMo-V2.6-Pro: 10 full-attention (0) + 60 SWA-128 (1) layers via hybrid_layer_pattern.
+    mimo_cfg = safe_pretrained_config_from_dict(
+        json.loads((fixtures_dir / "MiMo-V2.6-Pro-MOPD.json").read_text())
+    )
+    mimo_kv = estimate_request_kv_cache_bytes_per_gpu(mimo_cfg, seq_len)
+    sw_tokens = 128 - 1 + 8192
+    expected_mimo = (10 * seq_len + 60 * sw_tokens) * (8 * (192 + 128) * 2)
+    assert mimo_kv == expected_mimo
+
+    # DeepSeek-V4.1-Flash: bare sliding_window=128 without layer_types or
+    # use_sliding_window=True falls back conservatively to full attention.
+    ds_cfg = safe_pretrained_config_from_dict(
+        json.loads((fixtures_dir / "DeepSeek-V4.1-Flash-1017.json").read_text())
+    )
+    ds_kv = estimate_request_kv_cache_bytes_per_gpu(ds_cfg, seq_len)
+    assert ds_kv == 10 * GIB
+
+
+def test_kv_cache_per_layer_config_respects_use_sliding_window_false():
+    cfg = _cfg(
+        use_sliding_window=False,
+        torch_dtype="bfloat16",
+        per_layer_config=[
+            _cfg(
+                num_attention_heads=8,
+                num_key_value_heads=2,
+                head_dim=128,
+                sliding_window=1024,
+                use_sliding_window=None,
+            ),
+            _cfg(
+                num_attention_heads=8,
+                num_key_value_heads=2,
+                head_dim=128,
+                sliding_window=1024,
+            ),
+        ],
+    )
+    seq_len = 65536
+    assert estimate_request_kv_cache_bytes_per_gpu(cfg, seq_len) == (
+        2 * 2 * 256 * 2 * seq_len
+    )
+
+    # Without layer_types or explicit use_sliding_window=True, bare sliding_window
+    # stays conservatively full attention.
+    bare_cfg = _cfg(
+        dtype="bfloat16",
+        per_layer_config=[
+            _cfg(
+                num_attention_heads=8,
+                num_key_value_heads=2,
+                head_dim=128,
+                sliding_window=1024,
+            ),
+        ],
+    )
+    assert estimate_request_kv_cache_bytes_per_gpu(bare_cfg, seq_len) == (
+        1 * 2 * 256 * 2 * seq_len
+    )
+
+
+def test_kv_cache_max_window_layers_requires_use_sliding_window_true():
+    # max_window_layers is only active when use_sliding_window is explicitly True.
+    cfg = _cfg(
+        num_hidden_layers=32,
+        num_attention_heads=16,
+        num_key_value_heads=4,
+        head_dim=128,
+        use_sliding_window=None,
+        sliding_window=4096,
+        max_window_layers=8,
+        dtype="bfloat16",
+    )
+    seq_len = 65536
+    assert estimate_request_kv_cache_bytes_per_gpu(cfg, seq_len) == (
+        32 * 4 * 256 * 2 * seq_len
+    )
+
+    # Explicit use_sliding_window=False overrides all-sliding model types too.
+    mistral_no_sw = _cfg(
+        model_type="mistral",
+        num_hidden_layers=32,
+        num_attention_heads=32,
+        num_key_value_heads=8,
+        head_dim=128,
+        use_sliding_window=False,
+        sliding_window=4096,
+        dtype="bfloat16",
+    )
+    assert estimate_request_kv_cache_bytes_per_gpu(mistral_no_sw, seq_len) == (
+        32 * 8 * 256 * 2 * seq_len
+    )
+
+
+def test_estimate_available_kv_narrow_explicit_tp_on_manual_gpus():
+    # Explicit --tp=2 on 4 manually selected GPUs shards weights across 2 GPUs, not 4.
+    weight = 32 * GIB
+    vram_claim = int(weight * 1.2) + 2 * GIB
+    cand = _candidate([int(80 * GIB * 0.9)] * 4, estimated_vram_claim=vram_claim)
+
+    avail, tp, pp = estimate_available_kv_bytes_per_gpu(
+        cand, ["--tp=2"], BackendEnum.VLLM
+    )
+    assert (tp, pp) == (2, 1)
+    expected = int(80 * GIB * 0.9) - int((weight / 2) * 1.05 + 2 * GIB)
+    assert abs(avail - expected) < 1024
+
+
+def test_is_context_length_applicable_tolerates_none_categories():
+    model = SimpleNamespace(
+        backend=BackendEnum.VLLM, categories=None, backend_parameters=None
+    )
+    assert is_context_length_applicable(model, BackendEnum.VLLM) is True
+    omni_model = SimpleNamespace(
+        backend=BackendEnum.VLLM, categories=None, backend_parameters=["--omni"]
+    )
+    assert is_context_length_applicable(omni_model, BackendEnum.VLLM) is False
+
+
+def test_sglang_multinode_dpa_without_explicit_tp_pp_dp():
+    # SGLang multi-node [8, 8] with --attn-dp-size=2 (no tp/pp/dp) launches
+    # tp=8, pp=2 (weight_mp_size=16) and attention TP = 8 // 2 = 4.
+    weight = 160 * GIB
+    vram_claim = int(weight * 1.2) + 2 * GIB
+    cand = ModelInstanceScheduleCandidate(
+        worker=SimpleNamespace(id=1, name="w1"),
+        gpu_indexes=list(range(8)),
+        computed_resource_claim=ComputedResourceClaim(
+            vram={i: int(80 * GIB * 0.9) for i in range(8)}
+        ),
+        subordinate_workers=[
+            ModelInstanceSubordinateWorker(
+                worker_id=2,
+                gpu_indexes=list(range(8)),
+                computed_resource_claim=ComputedResourceClaim(
+                    vram={i: int(80 * GIB * 0.9) for i in range(8)}
+                ),
+            )
+        ],
+        estimated_vram_claim=vram_claim,
+    )
+    avail, attn_tp, pp = estimate_available_kv_bytes_per_gpu(
+        cand, ["--attn-dp-size=2"], BackendEnum.SGLANG
+    )
+    assert (attn_tp, pp) == (4, 2)
+    expected = int(80 * GIB * 0.9) - int((weight / 16) * 1.05 + 2 * GIB)
+    assert abs(avail - expected) < 1024
+
+
+def test_single_node_explicit_dp_without_tp_uses_tp_1():
+    # On single-node / Ray, explicit --dp without --tp suppresses auto-TP -> tp=1.
+    weight = 16 * GIB
+    vram_claim = int(weight * 1.2) + 2 * GIB
+    cand = _candidate([int(80 * GIB * 0.9)] * 4, estimated_vram_claim=vram_claim)
+
+    avail_vllm, tp_vllm, pp_vllm = estimate_available_kv_bytes_per_gpu(
+        cand, ["--data-parallel-size=2"], BackendEnum.VLLM
+    )
+    assert (tp_vllm, pp_vllm) == (1, 1)
+    expected = int(80 * GIB * 0.9) - int(weight * 1.05 + 2 * GIB)
+    assert abs(avail_vllm - expected) < 1024
+
+    avail_sg, tp_sg, pp_sg = estimate_available_kv_bytes_per_gpu(
+        cand, ["--dp-size=2"], BackendEnum.SGLANG
+    )
+    assert (tp_sg, pp_sg) == (1, 1)
+    assert abs(avail_sg - expected) < 1024
+
+
+def test_kv_dtype_root_config_fallback_and_float8_spelling():
+    # Root config declares float32 while text_config omits dtype.
+    cfg = _cfg(
+        dtype="float32",
+        text_config=_cfg(
+            num_hidden_layers=16,
+            num_attention_heads=16,
+            num_key_value_heads=4,
+            head_dim=128,
+        ),
+    )
+    f32 = estimate_request_kv_cache_bytes_per_gpu(cfg, 8192)
+    fp8 = estimate_request_kv_cache_bytes_per_gpu(
+        cfg, 8192, kv_cache_dtype="float8_e4m3fn"
+    )
+    assert f32 == 16 * 4 * 256 * 4 * 8192
+    assert fp8 == f32 // 4

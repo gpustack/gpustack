@@ -414,6 +414,9 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
                 self._set_messages()
 
             if candidates:
+                for candidate in candidates:
+                    candidate.estimated_vram_claim = self._vram_claim
+                    candidate.pretrained_config = self._pretrained_config
                 return candidates
 
         self._set_messages()

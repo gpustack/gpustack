@@ -234,7 +234,6 @@ def _dp_only_mp_arguments(backend_parameters, is_follower=True):
         executor_backend="mp",
         topology=topology,
         is_omni=False,
-        is_audio=False,
         entrypoint=None,
         deployment_metadata=None,
     )
