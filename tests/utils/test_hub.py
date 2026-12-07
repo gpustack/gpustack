@@ -3,7 +3,6 @@ import json
 from pathlib import Path
 from types import SimpleNamespace
 
-import httpx2
 import pytest
 import requests
 from transformers import PretrainedConfig
@@ -366,58 +365,131 @@ SHARDS = {
     "model-2.safetensors": {"__metadata__": {}, "model.layers.2.mlp.weight": TABLE},
     "consolidated.safetensors": {"model.layers.3.engram.embed.weight": TABLE},
 }
+INDEX = {
+    "weight_map": {
+        "model.layers.1.engram.embed.weight": "model-1.safetensors",
+        "model.layers.2.mlp.weight": "model-2.safetensors",
+    }
+}
+ENGRAM = {"model.layers.1.engram.embed.weight": TABLE}
 
 
-def shard_range(name, start, end):
-    raw = json.dumps(SHARDS[name]).encode()
-    return (len(raw).to_bytes(8, "little") + raw)[start:end]
+def safetensors_bytes(header, length=None):
+    raw = json.dumps(header).encode()
+    return (len(raw) if length is None else length).to_bytes(8, "little") + raw
+
+
+def range_session(reads, files, status=206):
+    class RangeSession(requests.Session):
+        def get(self, url, headers=None, **_):
+            start, end = map(int, headers["Range"].removeprefix("bytes=").split("-"))
+            reads.append(url)
+            response = requests.Response()
+            response.status_code = status
+            data = files[url.split("FilePath=")[1]]
+            response.raw = HTTPResponse(
+                io.BytesIO(data[start : end + 1]), preload_content=False
+            )
+            return response
+
+    return RangeSession
+
+
+def write_shards(path, shards):
+    for name, data in shards.items():
+        (path / name).write_bytes(data)
+
+
+@pytest.mark.parametrize("indexed", [False, True], ids=["shards", "index"])
+@pytest.mark.parametrize(
+    "source",
+    [SourceEnum.HUGGING_FACE, SourceEnum.MODEL_SCOPE, SourceEnum.LOCAL_PATH],
+)
+def test_read_safetensors_tensors(config, monkeypatch, tmp_path, source, indexed):
+    """Root shard headers, pruned by the index, are read and cached by listing."""
+    reads = []
+    files = {name: safetensors_bytes(header) for name, header in SHARDS.items()}
+    if indexed:
+        files["model.safetensors.index.json"] = json.dumps(INDEX).encode()
+
+    def parse_metadata(repo_id, name):
+        reads.append(name)
+        return SimpleNamespace(
+            tensors={
+                tensor: SimpleNamespace(**info)
+                for tensor, info in SHARDS[name].items()
+                if tensor != "__metadata__"
+            }
+        )
+
+    monkeypatch.setattr(
+        hub,
+        "HfApi",
+        lambda token: SimpleNamespace(parse_safetensors_file_metadata=parse_metadata),
+    )
+    monkeypatch.setattr(hub, "HubApi", lambda: SimpleNamespace(get_cookies=dict))
+    monkeypatch.setattr(hub.requests, "Session", range_session(reads, files))
+    monkeypatch.setattr(
+        hub, "list_repo", lambda *_, **__: [{"name": n, "size": 1} for n in files]
+    )
+    monkeypatch.setattr(hub, "read_repo_file_content", lambda *_: INDEX)
+    repo_id = f"org/{source}-{indexed}"
+    if source == SourceEnum.LOCAL_PATH:
+        write_shards(tmp_path, files)
+        model = Model(source=source, local_path=str(tmp_path))
+    elif source == SourceEnum.MODEL_SCOPE:
+        model = Model(source=source, model_scope_model_id=repo_id)
+    else:
+        model = Model(source=source, huggingface_repo_id=repo_id)
+    assert read_safetensors_tensors(model, ".engram.embed.") == ENGRAM
+    # Local reads are not recorded; remote ones skip consolidated.safetensors.
+    shard_reads = 0 if source == SourceEnum.LOCAL_PATH else 1 if indexed else 2
+    assert len(reads) == shard_reads
+    assert not any("consolidated" in read for read in reads)
+    assert read_safetensors_tensors(model, ".engram.embed.") == ENGRAM
+    assert len(reads) == shard_reads
 
 
 @pytest.mark.parametrize(
-    "source", [SourceEnum.HUGGING_FACE, SourceEnum.MODEL_SCOPE, "offline"]
+    "data, error",
+    [
+        (safetensors_bytes(SHARDS["consolidated.safetensors"]), None),
+        (safetensors_bytes({}, 0), "Invalid safetensors header"),
+        (safetensors_bytes({}, 100 * 1024**2 + 1), "Invalid safetensors header"),
+        (safetensors_bytes({}, 1000), "Short read"),
+        (safetensors_bytes({"t": {"dtype": "I8"}}), "Invalid tensor"),
+        (safetensors_bytes({"t": [0, 8]}), "Invalid tensor"),
+    ],
+    ids=["consolidated_only", "empty", "too_large", "short", "no_offsets", "entry"],
 )
-def test_read_safetensors_tensors(config, monkeypatch, source):
-    """Root shard headers are read by byte range and cached by file listing."""
-    reads = []
-
-    def cat_file(path, start, end, cache_type):
-        if source == "offline":
-            raise httpx2.ConnectError("unreachable")
-        reads.append(path)
-        return shard_range(path.split("/")[-1], start, end)
-
-    def get(url, headers, **_):
-        start, end = map(int, headers["Range"].removeprefix("bytes=").split("-"))
-        reads.append(url)
-        response = requests.Response()
-        response.status_code = 206
-        response.raw = HTTPResponse(
-            io.BytesIO(shard_range(url.split("FilePath=")[1], start, end + 1)),
-            preload_content=False,
-        )
-        return response
-
-    monkeypatch.setattr(
-        hub, "HfFileSystem", lambda token: SimpleNamespace(cat_file=cat_file)
-    )
-    monkeypatch.setattr(hub, "HubApi", lambda: SimpleNamespace(get_cookies=dict))
-    monkeypatch.setattr(hub.requests, "get", get)
-    monkeypatch.setattr(
-        hub, "list_repo", lambda *_, **__: [{"name": n, "size": 1} for n in SHARDS]
-    )
-    if source == SourceEnum.MODEL_SCOPE:
-        model = Model(source=source, model_scope_model_id="org/ms")
-    else:
-        model = Model(
-            source=SourceEnum.HUGGING_FACE, huggingface_repo_id=f"org/{source}"
-        )
-    if source == "offline":
-        with pytest.raises(ConnectionError, match="unreachable"):
-            read_safetensors_tensors(model, ".engram.embed.")
+def test_read_safetensors_local_headers(tmp_path, data, error):
+    """A lone consolidated file is read and malformed headers raise ValueError."""
+    write_shards(tmp_path, {"consolidated.safetensors": data})
+    model = Model(source=SourceEnum.LOCAL_PATH, local_path=str(tmp_path))
+    if error is None:
+        expected = {"model.layers.3.engram.embed.weight": TABLE}
+        assert read_safetensors_tensors(model, ".engram.embed.") == expected
         return
-    expected = {"model.layers.1.engram.embed.weight": TABLE}
-    assert read_safetensors_tensors(model, ".engram.embed.") == expected
-    assert len(reads) == 4
-    assert not any("consolidated" in read for read in reads)
-    assert read_safetensors_tensors(model, ".engram.embed.") == expected
-    assert len(reads) == 4
+    with pytest.raises(ValueError, match=error):
+        read_safetensors_tensors(model, ".engram.embed.")
+
+
+@pytest.mark.parametrize(
+    "status, data, error",
+    [
+        (200, safetensors_bytes(ENGRAM), "Range requests are not supported"),
+        (206, safetensors_bytes(ENGRAM, 1000), "Short read"),
+    ],
+    ids=["full_response", "short_read"],
+)
+def test_read_safetensors_model_scope_ranges(config, monkeypatch, status, data, error):
+    """ModelScope header reads need partial responses that cover the header."""
+    files = {"model-1.safetensors": data}
+    monkeypatch.setattr(hub, "HubApi", lambda: SimpleNamespace(get_cookies=dict))
+    monkeypatch.setattr(hub.requests, "Session", range_session([], files, status))
+    monkeypatch.setattr(
+        hub, "list_repo", lambda *_, **__: [{"name": n, "size": 1} for n in files]
+    )
+    model = Model(source=SourceEnum.MODEL_SCOPE, model_scope_model_id=f"org/{status}")
+    with pytest.raises(ValueError, match=error):
+        read_safetensors_tensors(model, ".engram.embed.")

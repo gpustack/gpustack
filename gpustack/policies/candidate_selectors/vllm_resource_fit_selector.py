@@ -324,6 +324,7 @@ class VLLMResourceFitSelector(ScheduleCandidatesSelector):
             self._model,
             self._pretrained_config,
             self._config.huggingface_token,
+            workers,
             backend_family=self._backend_family,
         )
         estimate_kwargs = (

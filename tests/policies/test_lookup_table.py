@@ -2635,10 +2635,10 @@ QWEN_ARGS = ["--quantization=ascend"]
     [
         (BackendEnum.VLLM, DEEPSEEK_ASCEND, VLLM_DEEPSEEK, ENGRAM, 188),
         (BackendEnum.VLLM, QWEN_ASCEND, QWEN_ARGS, PLE, 95),
-        (BackendEnum.VLLM, QWEN_ASCEND, [*QWEN_ARGS, "--dtype=float32"], PLE, 190),
+        (BackendEnum.VLLM, QWEN_ASCEND, [*QWEN_ARGS, "--dtype=bfloat16"], PLE, 95),
         (BackendEnum.SGLANG, QWEN_ASCEND, QWEN_ARGS, PLE, 95),
     ],
-    ids=["vllm_deepseek_w4a8", "vllm_qwen", "vllm_qwen_float32", "sglang_qwen"],
+    ids=["vllm_deepseek_w4a8", "vllm_qwen", "vllm_qwen_bfloat16", "sglang_qwen"],
 )
 async def test_ascend_lookup_tables_move_from_vram_to_ram(
     config, backend, checkpoint, args, tensors, table_gib, caplog
@@ -2711,23 +2711,67 @@ def slow_read(*_):
     return {}
 
 
+BAD_OFFSETS = {
+    "model.layers.1.engram.embed.weight": {"dtype": "I8", "data_offsets": [9, 1]}
+}
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "read, logged",
+    "checkpoint, args, read, logged",
     [
-        (FileNotFoundError("no weights"), "FileNotFoundError"),
-        (slow_read, "TimeoutError"),
+        (DEEPSEEK_ASCEND, VLLM_DEEPSEEK, FileNotFoundError("no"), "FileNotFoundError"),
+        (DEEPSEEK_ASCEND, VLLM_DEEPSEEK, RuntimeError("hub"), "RuntimeError"),
+        (DEEPSEEK_ASCEND, VLLM_DEEPSEEK, slow_read, "TimeoutError"),
+        (
+            DEEPSEEK_ASCEND,
+            VLLM_DEEPSEEK,
+            lambda *_: BAD_OFFSETS,
+            "Invalid lookup table data offsets",
+        ),
+        (
+            QWEN_ASCEND,
+            [*QWEN_ARGS, "--dtype=float32"],
+            lambda *_: PLE,
+            "Runtime table precision differs",
+        ),
+        (DEEPSEEK_ASCEND, VLLM_DEEPSEEK, lambda *_: {}, "No lookup table tensors"),
     ],
-    ids=["io", "timeout"],
+    ids=["io", "hub", "timeout", "offsets", "runtime_dtype", "no_tables"],
 )
-async def test_unreadable_weight_headers_keep_full_weight_size(caplog, read, logged):
-    """Failed or timed-out header reads keep the full weight size and say why."""
-    m = model(backend_version="0.30.0", backend_parameters=VLLM_DEEPSEEK)
+async def test_unreadable_weight_headers_keep_full_weight_size(
+    caplog, checkpoint, args, read, logged
+):
+    """Failed, timed-out or unusable header reads keep the full weight size."""
+    m = model(backend_version="0.30.0", backend_parameters=args)
     with (
         patch.object(lookup_table, "WEIGHT_HEADER_TIMEOUT", 0.01),
         patch.object(lookup_table, "read_safetensors_tensors", side_effect=read),
     ):
-        assert (
-            await estimate_offloaded_lookup_bytes_from_weights(m, DEEPSEEK_ASCEND) == 0
+        assert await estimate_offloaded_lookup_bytes_from_weights(m, checkpoint) == 0
+    assert logged in caplog.text
+    assert "GPUSTACK_MODEL_RAM_CLAIM" in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("worker_reads", [[ENGRAM], [OSError("404"), ENGRAM], []])
+async def test_local_weights_on_workers_read_headers_there(tmp_path, worker_reads):
+    """Local weights missing on the server are read on the first worker with them."""
+    m = model(backend_version="0.30.0", backend_parameters=VLLM_DEEPSEEK)
+    m.source = SourceEnum.LOCAL_PATH
+    m.local_path = str(tmp_path / "missing")
+    workers = [SimpleNamespace(id=i) for i in range(len(worker_reads))]
+    with (
+        patch.object(
+            lookup_table.WorkerFilesystemClient,
+            "read_safetensors_tensors",
+            new=AsyncMock(side_effect=worker_reads),
+        ) as read,
+        patch.object(lookup_table, "read_safetensors_tensors") as read_server,
+    ):
+        size = await estimate_offloaded_lookup_bytes_from_weights(
+            m, DEEPSEEK_ASCEND, workers=workers
         )
-    assert f"weights of lookup: {logged}" in caplog.text
+    assert size == (188 if worker_reads else 0)
+    assert read.await_count == len(worker_reads)
+    assert read_server.called is not bool(worker_reads)
