@@ -298,6 +298,29 @@ def _assert_satisfiable_cron(expr: str) -> None:
         raise ValueError(f"Invalid cron expression: {expr!r} ({e})")
 
 
+def assert_five_field_crons(
+    schedule: Optional["ScalingSchedule"],
+    previous: Optional["ScalingSchedule"] = None,
+) -> None:
+    """Reject rule crons written with more than five fields.
+
+    croniter reads a sixth field as seconds after day-of-week, so the
+    Quartz-style ``0 0 8 * * *`` (08:00 daily) parses as 00:00 on the 8th of
+    every month and the window opens on a different calendar from the one
+    written. The check runs at the write boundary only, and a cron already on
+    ``previous`` passes, so a stored schedule keeps loading and round-tripping.
+    """
+    if not schedule:
+        return
+    kept = {rule.start_cron for rule in previous.rules} if previous else set()
+    for rule in schedule.rules:
+        if rule.start_cron not in kept and len(rule.start_cron.split()) > 5:
+            raise ValueError(
+                f"Invalid cron expression: {rule.start_cron!r} (use five fields: "
+                "minute hour day-of-month month day-of-week)"
+            )
+
+
 class ScalingScheduleRule(BaseModel):
     """
     One scheduled-scaling window (GCP scaling-schedule / KEDA Cron scaler
@@ -1320,6 +1343,12 @@ class ModelWriteBase(ModelBase):
 
 class ModelCreate(ModelWriteBase):
     enable_model_route: Optional[bool] = Field(default=None)
+
+    @field_validator("scaling_schedule")
+    @classmethod
+    def _crons_have_five_fields(cls, v):
+        assert_five_field_crons(v)
+        return v
 
     @model_validator(mode="after")
     def validate_auto_route_name(self):
