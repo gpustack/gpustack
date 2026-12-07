@@ -380,6 +380,8 @@ class VLLMResourceFitSelector(ScheduleCandidatesSelector):
                 candidates = self._validate_managed_candidates(candidates)
             for candidate in candidates:
                 self._finalize_candidate_ram(candidate)
+                candidate.estimated_vram_claim = self._vram_claim
+                candidate.pretrained_config = self._pretrained_config
 
             if len(candidates) >= 1 and candidates[0].overcommit:
                 # Manually selected candidate with overcommit. Also add the message.

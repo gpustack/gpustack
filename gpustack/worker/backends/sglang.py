@@ -556,15 +556,6 @@ class SGLangServer(InferenceServer):
             default_arguments
         )
 
-        specified_max_model_len = find_parameter(
-            self._model.backend_parameters,
-            ["context-length"],
-        )
-        if specified_max_model_len is None:
-            derived_max_model_len = self._derive_max_model_len()
-            if derived_max_model_len and derived_max_model_len > 8192:
-                arguments.extend(["--context-length", "8192"])
-
         # Add auto parallelism arguments if needed
         auto_parallelism_arguments = get_auto_parallelism_arguments(
             self._model.backend_parameters, self._model_instance, is_distributed

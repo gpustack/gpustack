@@ -1,7 +1,7 @@
 from abc import ABC, abstractmethod
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import logging
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 from gpustack.schemas.models import (
     ComputedResourceClaim,
     ModelInstance,
@@ -30,6 +30,12 @@ class ModelInstanceScheduleCandidate:
 
     # for multi-worker distributed scheduling
     subordinate_workers: Optional[List[ModelInstanceSubordinateWorker]] = None
+
+    # Internal model VRAM claim and pretrained config from the resource-fit
+    # selector. Used by evaluation/defaulting to derive remaining per-GPU KV
+    # cache budget without re-fetching metadata or model weight sizes.
+    estimated_vram_claim: Optional[int] = field(default=None, compare=False, repr=False)
+    pretrained_config: Optional[Any] = field(default=None, compare=False, repr=False)
 
     def to_log_string(self) -> str:
         log_entries = [

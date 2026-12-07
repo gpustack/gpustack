@@ -2331,15 +2331,15 @@ def test_sglang_local_kv_cache_has_no_accelerator_gate():
 @pytest.mark.parametrize(
     "parameters,category,model_flags",
     [
-        ([], CategoryEnum.LLM, ["--max-model-len", "8192"]),
+        ([], CategoryEnum.LLM, []),
         (["--omni"], CategoryEnum.LLM, []),
-        (["--omni=0"], CategoryEnum.LLM, ["--max-model-len", "8192"]),
+        (["--omni=0"], CategoryEnum.LLM, []),
         ([], CategoryEnum.IMAGE, ["--omni"]),
         ([], CategoryEnum.TEXT_TO_SPEECH, ["--omni"]),
         ([], CategoryEnum.SPEECH_TO_TEXT, []),
     ],
 )
-def test_vllm_command_args_inject_omni_or_model_length_and_late_flags(
+def test_vllm_command_args_inject_omni_and_late_flags_without_implicit_max_model_len(
     backend_name, family, parameters, category, model_flags
 ):
     backend = VLLMServer.__new__(VLLMServer)
@@ -2487,6 +2487,45 @@ def test_sglang_command_args_include_model_and_late_system_flags_as_injected(
 
     assert arguments == expected
     assert injected == expected
+
+
+def test_sglang_command_args_do_not_implicitly_inject_context_length():
+    backend = SGLangServer.__new__(SGLangServer)
+    backend.inference_backend = InferenceBackend(
+        backend_name=BackendEnum.SGLANG,
+        default_version="0.5.21",
+        version_configs={},
+    )
+    backend._model_path = "/models/llm"
+    backend._worker = types.SimpleNamespace(ip="192.168.50.10")
+    backend._model_instance = new_model_instance(1, "llm-instance", 1, gpu_indexes=[])
+    backend._model_instance.model_name = "llm-deployment"
+    backend._model_instance.port = 4000
+    backend._model_instance.ports = [4000]
+    backend._model = new_model(
+        1,
+        "llm-deployment",
+        huggingface_repo_id="org/llm",
+        backend=BackendEnum.SGLANG,
+        categories=[CategoryEnum.LLM],
+        env={"GPUSTACK_DISABLE_METRICS": "1"},
+    )
+    backend._derive_max_model_len = lambda: 131_072
+    backend._get_model_architecture = lambda: []
+    backend._get_speculative_arguments = lambda: []
+    backend._get_hicache_arguments = lambda: []
+    backend._get_selected_gpu_devices = lambda: [
+        types.SimpleNamespace(index=0, vendor="NVIDIA", arch_family=None)
+    ]
+
+    arguments, injected = backend._build_command_args(
+        port=4000,
+        is_distributed=False,
+        is_distributed_leader=False,
+    )
+
+    assert "--context-length" not in arguments
+    assert "--context-length" not in injected
 
 
 @pytest.mark.parametrize("alias", ["tp", "dp"])

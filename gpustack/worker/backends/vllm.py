@@ -33,7 +33,6 @@ from gpustack.schemas.models import (
     ModelInstanceDeploymentMetadata,
     get_backend,
     get_engine_version,
-    is_audio_model,
     is_omni_model,
     DPRankPlacement,
     ModelInstanceWorkload,
@@ -238,7 +237,6 @@ class _VLLMArgsContext:
     executor_backend: ExecutorBackend
     topology: Optional["MultinodeTopology"]
     is_omni: bool
-    is_audio: bool
     entrypoint: Optional[List[str]]
     deployment_metadata: Optional[ModelInstanceDeploymentMetadata]
 
@@ -1588,7 +1586,6 @@ class VLLMServer(InferenceServer):
                 [*(entrypoint or []), *arguments, *(parallelism_parameters or [])]
             )
         arguments.extend(self._build_omni_arguments(ctx))
-        arguments.extend(self._build_max_model_len_arguments(ctx))
         arguments.extend(
             get_auto_parallelism_arguments(
                 parallelism_parameters,
@@ -1750,7 +1747,6 @@ class VLLMServer(InferenceServer):
             executor_backend=executor_backend,
             topology=topology,
             is_omni=is_omni_model(self._model, backend_family=self._backend_family),
-            is_audio=is_audio_model(self._model),
             entrypoint=entrypoint,
             deployment_metadata=deployment_metadata,
         )
@@ -1764,19 +1760,6 @@ class VLLMServer(InferenceServer):
         if find_bool_parameter(self._model.backend_parameters, ["omni"]):
             return []
         return ["--omni"]
-
-    def _build_max_model_len_arguments(self, ctx: _VLLMArgsContext) -> List[str]:
-        if ctx.is_omni or ctx.is_audio:
-            return []
-        if (
-            find_parameter(self._model.backend_parameters, ["max-model-len"])
-            is not None
-        ):
-            return []
-        derived_max_model_len = self._derive_max_model_len()
-        if derived_max_model_len and derived_max_model_len > 8192:
-            return ["--max-model-len", "8192"]
-        return []
 
     def _build_ray_distributed_arguments(self, ctx: _VLLMArgsContext) -> List[str]:
         """

@@ -1,4 +1,5 @@
 import asyncio
+from contextvars import ContextVar
 import hashlib
 import json
 import logging
@@ -89,6 +90,14 @@ from gpustack.utils.gpu import (
     compare_compute_capability,
 )
 from gpustack.utils.command import flatten_to_argv
+from gpustack.utils.context_length import (
+    estimate_available_kv_bytes_per_gpu,
+    get_context_length_param_name,
+    has_explicit_context_length,
+    is_context_length_applicable,
+    recommend_context_length,
+    resolve_kv_cache_dtype_from_parameters,
+)
 from gpustack.utils.envs import should_skip_model_evaluation
 from gpustack.utils.hybrid_attention import (
     HYBRID_MODEL_DOC_URL,
@@ -103,6 +112,12 @@ from gpustack.utils.hub import (
 )
 from gpustack.utils.task import run_in_thread
 from gpustack.utils.profiling import time_decorator
+
+# Tracks whether the incoming evaluation spec already carried backend_parameters
+# before set_default_spec ran, without changing evaluate_model's signature.
+_EVAL_USER_SUPPLIED_BACKEND_PARAMS: ContextVar[Optional[bool]] = ContextVar(
+    "_eval_user_supplied_backend_params", default=None
+)
 
 logger = logging.getLogger(__name__)
 
@@ -216,6 +231,16 @@ async def evaluate_models(
 
 def _has_router(model: ModelSpec) -> bool:
     return any(role_takes_no_accelerator(model, r.name) for r in (model.roles or []))
+
+
+def _has_user_supplied_backend_parameters(model: ModelSpecBase) -> bool:
+    if model.backend_parameters is not None:
+        return True
+    return any(
+        role.backend_parameters is not None
+        for role in (model.roles or [])
+        if not role_takes_no_accelerator(model, role.name)
+    )
 
 
 def make_hashable_key(
@@ -461,24 +486,29 @@ async def evaluate_model_with_cache(
             return evaluate_cache[cache_key]
 
         async with evaluate_model_limiter:
+            user_supplied = _has_user_supplied_backend_parameters(model)
             prepared = model.model_copy(deep=True)
             defaults_applied = await set_default_spec(
                 session, prepared, workers, backend_families=backend_families
             )
-            result = await evaluate_model(
-                config,
-                session,
-                prepared,
-                workers,
-                model_instances,
-                cluster_id=cluster_id,
-                cache_services=cache_services,
-                resource_view=resource_view,
-                cache_instances=cache_instances,
-                defaults_applied=defaults_applied,
-                backend_families=backend_families,
-                families_by_owner=families_by_owner,
-            )
+            token = _EVAL_USER_SUPPLIED_BACKEND_PARAMS.set(user_supplied)
+            try:
+                result = await evaluate_model(
+                    config,
+                    session,
+                    prepared,
+                    workers,
+                    model_instances,
+                    cluster_id=cluster_id,
+                    cache_services=cache_services,
+                    resource_view=resource_view,
+                    cache_instances=cache_instances,
+                    defaults_applied=defaults_applied,
+                    backend_families=backend_families,
+                    families_by_owner=families_by_owner,
+                )
+            finally:
+                _EVAL_USER_SUPPLIED_BACKEND_PARAMS.reset(token)
             evaluate_cache[cache_key] = result
     except Exception as e:
         logger.exception(
@@ -508,6 +538,10 @@ async def evaluate_model(
     families_by_owner: Optional[ScopedBackendFamilies] = None,
 ) -> ModelEvaluationResult:
     result = ModelEvaluationResult()
+
+    user_supplied_backend_parameters = _EVAL_USER_SUPPLIED_BACKEND_PARAMS.get()
+    if user_supplied_backend_parameters is None:
+        user_supplied_backend_parameters = _has_user_supplied_backend_parameters(model)
 
     families_by_owner, families = await scheduler.scheduling_backend_context(
         session, model, model_instances, families_by_owner, backend_families
@@ -545,10 +579,86 @@ async def evaluate_model(
     for worker in workers:
         workers_by_cluster[worker.cluster_id].append(worker)
 
-    overcommit_clusters = []
+    (
+        role_claims_by_cluster_id,
+        role_demands_by_cluster_id,
+        candidate_by_cluster_id,
+        group_candidates_by_cluster_id,
+    ) = await _evaluate_cluster_placements(
+        config=config,
+        session=session,
+        model=model,
+        result=result,
+        workers_by_cluster=workers_by_cluster,
+        model_instances=model_instances,
+        resource_view=resource_view,
+        cache_instances=cache_instances,
+        backend_families=backend_families,
+        families_by_owner=families_by_owner,
+    )
+
+    if result.resource_claim_by_cluster_id:
+        first_cluster_id = next(iter(result.resource_claim_by_cluster_id))
+        result.resource_claim = result.resource_claim_by_cluster_id[first_cluster_id]
+        if role_claims_by_cluster_id:
+            # Kept in step with `resource_claim` above rather than derived
+            # separately: the two describe the same cluster's placement, and a
+            # reader that took the total from one cluster and the breakdown
+            # from another would show a breakdown that does not add up.
+            result.role_resource_claims_by_cluster_id = role_claims_by_cluster_id
+            result.role_resource_claims = role_claims_by_cluster_id.get(
+                first_cluster_id
+            )
+        await _apply_context_length_evaluation(
+            model=model,
+            result=result,
+            candidate=candidate_by_cluster_id.get(first_cluster_id),
+            candidates_by_role=group_candidates_by_cluster_id.get(first_cluster_id),
+            user_supplied_backend_parameters=user_supplied_backend_parameters,
+            backend_families=backend_families,
+            workers=workers_by_cluster.get(first_cluster_id),
+        )
+    else:
+        result.resource_claim = None
+        result.compatible = False
+        result.compatibility_messages.append(
+            "Unable to find a schedulable worker for the model."
+        )
+        if role_demands_by_cluster_id:
+            # Only when nothing fit anywhere. A cluster that refused the group
+            # while another accepted it is not the deployment's problem, and a
+            # breakdown of the refusing one beside a claim for the accepting
+            # one would be two answers to one question.
+            result.role_resource_demands_by_cluster_id = role_demands_by_cluster_id
+    return result
+
+
+async def _evaluate_cluster_placements(
+    *,
+    config: Config,
+    session: AsyncSession,
+    model: ModelSpec,
+    result: ModelEvaluationResult,
+    workers_by_cluster: Dict[int, List[Worker]],
+    model_instances: List[ModelInstance],
+    resource_view: Optional[ResourceView],
+    cache_instances: Optional[List[CacheServiceInstance]],
+    backend_families: Dict[str, str],
+    families_by_owner: ScopedBackendFamilies,
+) -> Tuple[
+    Dict[int, List[RoleResourceClaim]],
+    Dict[int, List[RoleResourceDemand]],
+    Dict[int, ModelInstanceScheduleCandidate],
+    Dict[int, Dict[str, List[ModelInstanceScheduleCandidate]]],
+]:
+    """Run candidate/group placement across each cluster and record resource claims."""
     result.resource_claim_by_cluster_id = {}
     role_claims_by_cluster_id: Dict[int, List[RoleResourceClaim]] = {}
     role_demands_by_cluster_id: Dict[int, List[RoleResourceDemand]] = {}
+    candidate_by_cluster_id: Dict[int, ModelInstanceScheduleCandidate] = {}
+    group_candidates_by_cluster_id: Dict[
+        int, Dict[str, List[ModelInstanceScheduleCandidate]]
+    ] = {}
 
     for cluster_id, cluster_workers in workers_by_cluster.items():
         cluster_model_instances = [
@@ -586,6 +696,7 @@ async def evaluate_model(
                 continue
             result.resource_claim_by_cluster_id[cluster_id] = group.total
             role_claims_by_cluster_id[cluster_id] = group.claims
+            group_candidates_by_cluster_id[cluster_id] = group.candidates_by_role
             continue
 
         candidate, schedule_messages = await scheduler.find_candidate(
@@ -602,38 +713,19 @@ async def evaluate_model(
             result.scheduling_messages.extend(schedule_messages)
             continue
         if candidate.overcommit:
-            overcommit_clusters.append(cluster_id)
             result.scheduling_messages.extend(schedule_messages)
             continue
+        candidate_by_cluster_id[cluster_id] = candidate
         result.resource_claim_by_cluster_id[cluster_id] = (
             summarize_candidate_resource_claim(candidate)
         )
 
-    if result.resource_claim_by_cluster_id:
-        first_cluster_id = next(iter(result.resource_claim_by_cluster_id))
-        result.resource_claim = result.resource_claim_by_cluster_id[first_cluster_id]
-        if role_claims_by_cluster_id:
-            # Kept in step with `resource_claim` above rather than derived
-            # separately: the two describe the same cluster's placement, and a
-            # reader that took the total from one cluster and the breakdown
-            # from another would show a breakdown that does not add up.
-            result.role_resource_claims_by_cluster_id = role_claims_by_cluster_id
-            result.role_resource_claims = role_claims_by_cluster_id.get(
-                first_cluster_id
-            )
-    else:
-        result.resource_claim = None
-        result.compatible = False
-        result.compatibility_messages.append(
-            "Unable to find a schedulable worker for the model."
-        )
-        if role_demands_by_cluster_id:
-            # Only when nothing fit anywhere. A cluster that refused the group
-            # while another accepted it is not the deployment's problem, and a
-            # breakdown of the refusing one beside a claim for the accepting
-            # one would be two answers to one question.
-            result.role_resource_demands_by_cluster_id = role_demands_by_cluster_id
-    return result
+    return (
+        role_claims_by_cluster_id,
+        role_demands_by_cluster_id,
+        candidate_by_cluster_id,
+        group_candidates_by_cluster_id,
+    )
 
 
 @dataclass
@@ -651,6 +743,9 @@ class GroupEvaluation:
     claims: List[RoleResourceClaim] = field(default_factory=list)
     messages: List[str] = field(default_factory=list)
     demands: List[RoleResourceDemand] = field(default_factory=list)
+    candidates_by_role: Dict[str, List[ModelInstanceScheduleCandidate]] = field(
+        default_factory=dict
+    )
 
 
 async def evaluate_group(
@@ -819,6 +914,7 @@ async def evaluate_group(
     # priced against the same free cards.
     already: List[object] = []
     claims: List[RoleResourceClaim] = []
+    candidates_by_role: Dict[str, List[ModelInstanceScheduleCandidate]] = {}
     for role, worker_ids in placement.assignments.items():
         candidates = await capacity.commit(role, worker_ids, already)
         if len(candidates) != len(worker_ids):
@@ -828,6 +924,7 @@ async def evaluate_group(
                     f"assignments for role '{role}'."
                 ]
             )
+        candidates_by_role[role] = candidates
         claims.append(
             _role_claim(
                 role, [summarize_candidate_resource_claim(c) for c in candidates]
@@ -846,7 +943,11 @@ async def evaluate_group(
 
     claims.extend(free_claims)
     claims.sort(key=lambda claim: order.get(claim.role, len(order)))
-    return GroupEvaluation(total=_total_claim(claims), claims=claims)
+    return GroupEvaluation(
+        total=_total_claim(claims),
+        claims=claims,
+        candidates_by_role=candidates_by_role,
+    )
 
 
 async def _role_asks(
@@ -1532,3 +1633,177 @@ async def set_default_spec(
         model, backend_family=family
     )
     return modified or gpus_per_replica_modified
+
+
+def _collect_context_length_entries(
+    model: ModelSpecBase,
+    candidate: Optional[ModelInstanceScheduleCandidate],
+    candidates_by_role: Optional[Dict[str, List[ModelInstanceScheduleCandidate]]],
+    backend_families: Optional[Mapping[str, str]],
+) -> Tuple[
+    Optional[str],
+    List[
+        Tuple[
+            ModelSpecBase,
+            Optional[str],
+            Optional[ModelInstanceScheduleCandidate],
+        ]
+    ],
+    bool,
+]:
+    """Collect (effective_spec, backend_family, candidate) tuples for context sizing."""
+    if model.roles:
+        group_model = model.model_copy(
+            update={
+                "name": model.name or "model-evaluation",
+                "owner_principal_id": (
+                    model.owner_principal_id or _platform_principal_id()
+                ),
+            }
+        )
+        entries: List[
+            Tuple[
+                ModelSpecBase,
+                Optional[str],
+                Optional[ModelInstanceScheduleCandidate],
+            ]
+        ] = []
+        param_name: Optional[str] = None
+        any_explicit = False
+        for role in group_model.roles:
+            if role_takes_no_accelerator(group_model, role.name):
+                continue
+            if int(role.replicas or 0) <= 0:
+                continue
+            effective = role_effective_model(group_model, role.name)
+            role_family = get_backend_family(group_model, backend_families, role)
+            if not is_context_length_applicable(effective, role_family):
+                return None, [], False
+            role_param = get_context_length_param_name(role_family)
+            if param_name is None:
+                param_name = role_param
+            elif param_name != role_param:
+                return None, [], False
+            if has_explicit_context_length(effective.backend_parameters, role_family):
+                any_explicit = True
+            if candidates_by_role is None:
+                role_candidates: List[Optional[ModelInstanceScheduleCandidate]] = [None]
+            else:
+                role_candidates = list(candidates_by_role.get(role.name) or [])
+                if not role_candidates:
+                    continue
+            for role_candidate in role_candidates:
+                entries.append((effective, role_family, role_candidate))
+        return param_name, entries, any_explicit
+
+    family = get_backend_family(model, backend_families)
+    if not is_context_length_applicable(model, family):
+        return None, [], False
+    param_name = get_context_length_param_name(family)
+    explicit = has_explicit_context_length(model.backend_parameters, family)
+    return param_name, [(model, family, candidate)], explicit
+
+
+def _recommend_from_entries(
+    shared_pretrained_config: Any,
+    entries: List[
+        Tuple[
+            ModelSpecBase,
+            Optional[str],
+            Optional[ModelInstanceScheduleCandidate],
+        ]
+    ],
+) -> Optional[int]:
+    """Return the tightest recommended context length across all candidate entries."""
+    recommended: Optional[int] = None
+    for spec, family, cand in entries:
+        entry_config = (
+            getattr(cand, "pretrained_config", None) if cand is not None else None
+        )
+        cfg = entry_config if entry_config is not None else shared_pretrained_config
+        if cand is not None:
+            avail_kv, tp, pp = estimate_available_kv_bytes_per_gpu(
+                cand,
+                spec.backend_parameters,
+                family,
+                env=spec.env,
+                backend=getattr(spec, "backend", None),
+                backend_version=getattr(spec, "backend_version", None),
+                image_name=getattr(spec, "image_name", None),
+            )
+        else:
+            avail_kv, tp, pp = None, 1, 1
+        kv_dtype = resolve_kv_cache_dtype_from_parameters(spec.backend_parameters)
+        value = recommend_context_length(
+            cfg,
+            available_kv_bytes_per_gpu=avail_kv,
+            tp_size=tp,
+            pp_size=pp,
+            kv_cache_dtype=kv_dtype,
+        )
+        if value is None:
+            return None
+        recommended = value if recommended is None else min(recommended, value)
+    return recommended
+
+
+async def _apply_context_length_evaluation(
+    *,
+    model: ModelSpec,
+    result: ModelEvaluationResult,
+    candidate: Optional[ModelInstanceScheduleCandidate],
+    candidates_by_role: Optional[Dict[str, List[ModelInstanceScheduleCandidate]]],
+    user_supplied_backend_parameters: bool,
+    backend_families: Optional[Mapping[str, str]],
+    workers: Optional[List[Worker]] = None,
+) -> None:
+    """Populate default context length in ``result.default_spec`` when omitted."""
+    if user_supplied_backend_parameters or should_skip_model_evaluation(model.env):
+        return
+
+    param_name, entries, any_explicit = _collect_context_length_entries(
+        model, candidate, candidates_by_role, backend_families
+    )
+    if not param_name or any_explicit or not entries:
+        return
+
+    pretrained_config = next(
+        (
+            getattr(cand, "pretrained_config", None)
+            for _, _, cand in entries
+            if cand is not None and getattr(cand, "pretrained_config", None) is not None
+        ),
+        None,
+    )
+    if (
+        pretrained_config is None
+        and workers
+        and any(
+            cand is not None and getattr(cand, "gpu_indexes", None) is None
+            for _, _, cand in entries
+        )
+    ):
+        # vGPU and GPU Instance Type selectors skip config fetching during
+        # scheduling; load it lazily here for evaluation defaulting.
+        try:
+            pretrained_config = await get_pretrained_config_with_workers(
+                model,
+                workers=workers,
+                backend_family=entries[0][1],
+            )
+        except Exception as e:
+            logger.debug(
+                f"Skipping default context length evaluation for "
+                f"{model.name or model.readable_source}: {e}"
+            )
+            return
+    if pretrained_config is None:
+        return
+
+    recommended = _recommend_from_entries(pretrained_config, entries)
+    if recommended is not None:
+        default_spec = result.default_spec or model.model_copy(deep=True)
+        params = list(default_spec.backend_parameters or [])
+        params.append(f"--{param_name}={recommended}")
+        default_spec.backend_parameters = params
+        result.default_spec = default_spec

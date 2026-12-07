@@ -464,4 +464,5 @@ class VGPUResourceFitSelector(ScheduleCandidatesSelector):
             gpu_type=gpu_type,
             computed_resource_claim=self._create_slice_claim(),
             subordinate_workers=subordinates or None,
+            estimated_vram_claim=getattr(self, "_vram_claim", None) or None,
         )
