@@ -1424,6 +1424,11 @@ class ModelPublic(
     # Populated only by the detail endpoint; None on list responses.
     has_stale_lora_instances: Optional[bool] = None
 
+    @field_validator("categories", mode="before")
+    @classmethod
+    def _normalize_categories(cls, v):
+        return [] if v is None else v
+
     deleted_at: Optional[datetime] = PydanticField(
         default=None, json_schema_extra={"readOnly": True}
     )
