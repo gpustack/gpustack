@@ -111,46 +111,36 @@ class UsageIdentityCurrent(BaseModel):
 
 
 class UsageIdentity(BaseModel):
-    value: Optional[UsageIdentityValue] = Field(default_factory=UsageIdentityValue)
+    value: UsageIdentityValue = Field(default_factory=UsageIdentityValue)
     current: Optional[UsageIdentityCurrent] = None
 
     @model_validator(mode="before")
     @classmethod
     def _normalize_identity(cls, data):
         if isinstance(data, dict):
-            current_keys = {
-                "user_id",
-                "api_key_id",
-                "route_id",
-                "organization_id",
-                "group_id",
-            }
-            value_keys = {
-                "user_name",
-                "api_key_name",
-                "access_key",
-                "api_key_is_custom",
-                "route_name",
-                "organization_name",
-                "organization_kind",
-                "group_name",
-            }
+            current_keys = set(UsageIdentityCurrent.model_fields.keys())
+            value_keys = set(UsageIdentityValue.model_fields.keys())
             data = dict(data)
             if "current" not in data and any(k in data for k in current_keys):
                 data["current"] = {k: data[k] for k in current_keys if k in data}
-            if "value" not in data:
+            if "value" not in data or data["value"] is None:
                 data["value"] = {k: data[k] for k in value_keys if k in data}
         return data
 
 
 class UsageFilterItem(BaseModel):
-    identity: UsageIdentity = Field(default_factory=UsageIdentity)
+    identity: UsageIdentity
 
     @model_validator(mode="before")
     @classmethod
     def _normalize_filter_item(cls, data):
-        if isinstance(data, dict):
-            if "identity" not in data:
+        if isinstance(data, dict) and "identity" not in data:
+            recognized_keys = (
+                {"current", "value"}
+                | set(UsageIdentityCurrent.model_fields.keys())
+                | set(UsageIdentityValue.model_fields.keys())
+            )
+            if any(k in recognized_keys for k in data):
                 return {"identity": data}
         return data
 
