@@ -324,6 +324,13 @@ def test_v24_bundle_adds_only_missing_nullable_columns(monkeypatch, dialect):
             "model_usage_details_archive",
         )
         for column in ("image_count", "image_pixel_count")
+    } | {
+        ("model_usages", "cluster_id"),
+        *(
+            (table, column)
+            for table in ("model_usage_details", "model_usage_details_archive")
+            for column in ("consumer_name", "consumer_principal_kind", "request_count")
+        ),
     }
     assert columns == existing_columns | set(expected) | usage_columns
 

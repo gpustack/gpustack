@@ -42,7 +42,8 @@ FLUSH_INTERVAL_SECONDS = 10
 
 # Buffer to accumulate pushed gateway metrics: {key: ModelUsageMetrics}.
 # Key format (see ``_make_buffer_key``):
-#   "{model_id}.{provider_id}.{model}.{user_id}.{access_key}.{operation}.{date}"
+#   "{model_id}.{provider_id}.{model}.{user_id}.{access_key}.{organization_id}."
+#   "{model_route_id}.{cluster_id}.{operation}.{date}"
 # ``operation`` and ``date`` are part of the key so per-operation rollups
 # stay separate and a stream that crosses midnight lands in the period
 # it ends in (anchored on completed_at). ``date`` is computed in the
@@ -295,11 +296,11 @@ def _unixmilli_to_naive_utc(ms: Optional[int]) -> Optional[datetime]:
     return datetime.fromtimestamp(ms / 1000.0, tz=timezone.utc).replace(tzinfo=None)
 
 
-# Shared with the metered_usage read API so the daily token rollup and the
-# GPU/storage views share one timezone (see ``gpustack.utils.rollup_tz``).
-# Resolved once at import time; tests monkeypatch this attribute to pin a
-# deterministic timezone independent of the host's ``TZ``.
-_ROLLUP_TZ: tzinfo = resolve_rollup_tz()
+# Shared with the dashboard and metered_usage read APIs so daily rollups and
+# reads follow the same DST-aware timezone (see ``gpustack.utils.rollup_tz``).
+# ``None`` resolves dynamically on every call; tests may monkeypatch this
+# attribute to pin a deterministic timezone independent of the host's ``TZ``.
+_ROLLUP_TZ: Optional[tzinfo] = None
 
 
 def _resolve_metric_datetime(
@@ -311,8 +312,8 @@ def _resolve_metric_datetime(
     lands in the period it ends in (per the proxy contract). Falls back to
     ``started_at`` and finally to server ``now`` if both are absent.
 
-    The returned ``date`` is bucketed in ``_ROLLUP_TZ`` — **not** UTC — so a
-    request completing at e.g. ``2026-05-27T16:30Z`` (= ``2026-05-28 00:30``
+    The returned ``date`` is bucketed in the rollup timezone — **not** UTC — so
+    a request completing at e.g. ``2026-05-27T16:30Z`` (= ``2026-05-28 00:30``
     in Asia/Shanghai) lands in the May-28 bucket instead of being attributed
     to the previous UTC day. The returned ``datetime`` stays naive UTC so
     downstream audit / lifecycle stamps keep matching ``UTCDateTime``.
@@ -322,7 +323,8 @@ def _resolve_metric_datetime(
         or _unixmilli_to_naive_utc(metric.started_at)
         or datetime.now(timezone.utc).replace(tzinfo=None)
     )
-    bucket_date = dt.replace(tzinfo=timezone.utc).astimezone(_ROLLUP_TZ).date()
+    tz = _ROLLUP_TZ if _ROLLUP_TZ is not None else resolve_rollup_tz()
+    bucket_date = dt.replace(tzinfo=timezone.utc).astimezone(tz).date()
     return bucket_date, dt
 
 
@@ -346,6 +348,7 @@ def _make_buffer_key(metric: ModelUsageMetrics) -> str:
             metric.access_key,
             metric.organization_id,
             metric.model_route_id,
+            metric.cluster_id,
             operation,
             metric_date.isoformat(),
         ]
@@ -615,6 +618,7 @@ async def create_or_update_model_usage(
             "access_key": metric.access_key,
             "operation": metric.operation,
             "consumer_principal_id": metric.consumer_principal_id,
+            "cluster_id": metric.cluster_id,
             "date": metric.date,
         },
     )
@@ -1003,8 +1007,8 @@ async def store_usage_metrics(
                     metric, model_by_id.get(metric.model_id)
                 )
                 metric_date, _ = _resolve_metric_datetime(metric)
-                # Consumer display-name + kind snapshot (ModelUsage-only; kept
-                # out of the shared snapshot so the detail table isn't touched).
+                # Capture consumer display attributes alongside the stable
+                # principal ID for historical organization labels.
                 consumer_id = snapshot.get("consumer_principal_id")
                 consumer_info = (
                     consumer_info_by_id.get(consumer_id)
@@ -1013,6 +1017,13 @@ async def store_usage_metrics(
                 )
                 model_usage = ModelUsage(
                     date=metric_date,
+                    cluster_id=(
+                        metric.cluster_id
+                        if metric.cluster_id is not None
+                        else getattr(
+                            model_by_id.get(metric.model_id), "cluster_id", None
+                        )
+                    ),
                     prompt_token_count=prompt_tokens,
                     completion_token_count=completion_tokens,
                     prompt_cached_token_count=metric.input_cached_token,
@@ -1053,10 +1064,8 @@ async def store_usage_metrics(
                 prompt_tokens, completion_tokens = _resolve_usage_tokens(
                     metric, model_by_id.get(metric.model_id)
                 )
-                # cluster_id only lives on the audit/details rows, not on
-                # the dashboard rollup (ModelUsage). Prefer the metric's
-                # own cluster_id (captured at request time, survives model
-                # deletes); fall back to the live model only when the
+                # Prefer the request-time cluster snapshot, which survives model
+                # deletion; fall back to the live model only when the
                 # ingest source didn't carry one (older gateway clients).
                 cluster_id = metric.cluster_id
                 if cluster_id is None:
@@ -1069,7 +1078,14 @@ async def store_usage_metrics(
                 session.add(
                     ModelUsageDetails(
                         date=metric_date,
+                        consumer_name=consumer_info_by_id.get(
+                            snapshot.get('consumer_principal_id'), (None, None)
+                        )[0],
+                        consumer_principal_kind=consumer_info_by_id.get(
+                            snapshot.get('consumer_principal_id'), (None, None)
+                        )[1],
                         cluster_id=cluster_id,
+                        request_count=metric.request_count,
                         prompt_token_count=prompt_tokens,
                         completion_token_count=completion_tokens,
                         prompt_cached_token_count=metric.input_cached_token,
