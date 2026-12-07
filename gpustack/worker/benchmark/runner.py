@@ -1,6 +1,7 @@
 import json
 import logging
 import os
+import shlex
 import sys
 from typing import Dict, List, Optional
 from urllib.parse import urlencode, urlparse
@@ -26,7 +27,12 @@ from gpustack.schemas.benchmark import (
     benchmark_load_mode,
     generate_dataset_seed,
 )
-from gpustack.utils.command import find_bool_parameter, sanitize_args
+from gpustack.utils.command import (
+    build_pypi_packages_install_script,
+    find_bool_parameter,
+    safe_split,
+    sanitize_args,
+)
 from gpustack.utils.config import apply_registry_override_to_image
 from gpustack.utils.envs import filter_env_vars, sanitize_env
 from gpustack_runtime.logging import setup_logging as setup_runtime_logging
@@ -52,6 +58,48 @@ logger = logging.getLogger(__name__)
 # file content by the runtime (see BenchmarkRunner._progress_ca_file), so this
 # path only has to make sense in the container -- nothing is written on the host.
 PROGRESS_CA_BUNDLE_PATH = "/etc/gpustack/progress-ca-bundle.crt"
+
+_TRUST_REMOTE_CODE_PARAMS = ["trust-remote-code", "trust_remote_code"]
+
+
+def _run_command_trust_remote_code(run_command: Optional[str]) -> bool:
+    """Return whether a model's run_command enables trust-remote-code."""
+    if not run_command or not run_command.strip():
+        return False
+    try:
+        tokens = safe_split(run_command)
+    except ValueError:
+        try:
+            tokens = shlex.split(run_command)
+        except ValueError:
+            tokens = run_command.split()
+    return find_bool_parameter(tokens, _TRUST_REMOTE_CODE_PARAMS, tokenized=True)
+
+
+def _snapshot_trust_remote_code(
+    *snapshots: Optional[ModelInstanceSnapshot],
+) -> bool:
+    """Return whether any inspected snapshot enables trust_remote_code.
+
+    Inspects `backend_parameters`, `injected_backend_parameters`, and
+    `run_command` across the supplied snapshots (e.g. both the local
+    weight-holding member under PD and the endpoint snapshot), supporting both
+    `--trust-remote-code` and `--trust_remote_code`.
+    """
+    seen_ids = set()
+    for snap in snapshots:
+        if snap is None or id(snap) in seen_ids:
+            continue
+        seen_ids.add(id(snap))
+        for params in (
+            getattr(snap, "backend_parameters", None),
+            getattr(snap, "injected_backend_parameters", None),
+        ):
+            if params and find_bool_parameter(params, _TRUST_REMOTE_CODE_PARAMS):
+                return True
+        if _run_command_trust_remote_code(getattr(snap, "run_command", None)):
+            return True
+    return False
 
 
 def resolve_progress_insecure_tls() -> bool:
@@ -129,6 +177,7 @@ class BenchmarkRunner:
     _model_path: str
     _model_endpoint: str
     _model_backend_parameters: Optional[List[str]]
+    _trust_remote_code: Optional[bool] = None
     _model_name: Optional[str] = None
     _api_url: str
     _api_key: str
@@ -197,6 +246,9 @@ class BenchmarkRunner:
             self._model_path = local_snapshot.resolved_path
             self._model_endpoint = f"http://{instance_snapshot.worker_ip}:{instance_snapshot.ports[0] if instance_snapshot.ports else ''}"
             self._model_backend_parameters = instance_snapshot.backend_parameters
+            self._trust_remote_code = _snapshot_trust_remote_code(
+                local_snapshot, instance_snapshot
+            )
             self._model_name = instance_snapshot.model_name
             # `route` mode aims at the deployment instead of the member: the
             # load enters where client traffic does, so a plain model's
@@ -248,6 +300,10 @@ class BenchmarkRunner:
         if not runtime_envs.GPUSTACK_RUNTIME_DEPLOY_MIRRORED_DEPLOYMENT:
             env = filter_env_vars(os.environ)
             self._drop_worker_ca_env(env)
+
+        benchmark_env = getattr(self._benchmark, "env", None)
+        if benchmark_env:
+            env.update(benchmark_env)
 
         inference_https = (
             getattr(self._benchmark, "target_mode", None)
@@ -349,6 +405,23 @@ class BenchmarkRunner:
             mode=0o644,
         )
 
+    @staticmethod
+    def _get_command_script(env: Optional[Dict[str, str]]) -> Optional[str]:
+        """Build a startup wrapper script when benchmark env requests PyPI packages."""
+        if not env or not (env.get("PYPI_PACKAGES_INSTALL") or "").strip():
+            return None
+
+        return (
+            "#!/bin/sh\n"
+            "set -e\n\n"
+            "#\n"
+            "# Prepare\n"
+            "#\n\n" + build_pypi_packages_install_script() + "\n#\n"
+            "# Execute\n"
+            "#\n\n"
+            'exec "$@"\n'
+        )
+
     def _create_workload(
         self,
         deployment_metadata: BenchmarkDeploymentMetadata,
@@ -364,16 +437,25 @@ class BenchmarkRunner:
             raise ValueError("Failed to get image for benchmark runner workload")
 
         mounts = self._get_configured_mounts()
+        command_script = self._get_command_script(env)
+        if command_script:
+            execution = ContainerExecution(
+                privileged=False,
+                command_script=command_script,
+                args=(command or []) + command_args,
+            )
+        else:
+            execution = ContainerExecution(
+                privileged=False,
+                args=command_args,
+            )
 
         run_container = Container(
             image=image,
             name="default",
             profile=ContainerProfileEnum.RUN,
             restart_policy=ContainerRestartPolicyEnum.NEVER,
-            execution=ContainerExecution(
-                privileged=False,
-                args=command_args,
-            ),
+            execution=execution,
             envs=[
                 ContainerEnv(
                     name=name,
@@ -585,7 +667,12 @@ class BenchmarkRunner:
             )
             command_args.append("--progress-insecure-skip-tls-verify")
 
-        if find_bool_parameter(self._model_backend_parameters, ["trust-remote-code"]):
+        trust_remote_code = getattr(self, "_trust_remote_code", None)
+        if trust_remote_code is None:
+            trust_remote_code = find_bool_parameter(
+                self._model_backend_parameters, _TRUST_REMOTE_CODE_PARAMS
+            )
+        if trust_remote_code:
             command_args.extend(
                 [
                     "--processor-args",

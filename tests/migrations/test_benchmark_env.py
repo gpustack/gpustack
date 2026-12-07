@@ -1,0 +1,88 @@
+"""Idempotent migration adding the `env` JSON column to `benchmarks`."""
+
+import importlib.util
+import sqlite3
+from pathlib import Path
+
+import pytest
+import sqlalchemy as sa
+from alembic.migration import MigrationContext
+from alembic.operations import Operations
+
+# Match by revision id rather than file name so timestamp renames do not break the test.
+_PATH = next(
+    (Path(__file__).resolve().parents[2] / "gpustack/migrations/versions").glob(
+        "*d4e8f2a19c6b*.py"
+    )
+)
+_spec = importlib.util.spec_from_file_location("add_benchmark_env", _PATH)
+migration = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(migration)
+
+
+@pytest.fixture
+def db(tmp_path, monkeypatch):
+    """A `benchmarks` table with one pre-existing run, wired to alembic's `op`."""
+    path = tmp_path / "gpustack.db"
+    engine = sa.create_engine(f"sqlite:///{path}")
+    with engine.begin() as conn:
+        conn.execute(sa.text("CREATE TABLE benchmarks (id INTEGER PRIMARY KEY)"))
+        conn.execute(sa.text("INSERT INTO benchmarks (id) VALUES (1)"))
+
+    connection = engine.connect()
+    ctx = MigrationContext.configure(connection)
+    ops = Operations(ctx)
+    monkeypatch.setattr(migration, "op", ops)
+    monkeypatch.setattr(migration, "table_exists", lambda name: name == "benchmarks")
+    monkeypatch.setattr(
+        migration,
+        "column_exists",
+        lambda table, column: column
+        in {c["name"] for c in sa.inspect(connection).get_columns(table)},
+    )
+    yield connection, path
+    connection.close()
+
+
+def _columns(path):
+    con = sqlite3.connect(path)
+    try:
+        return {c[1] for c in con.execute("PRAGMA table_info(benchmarks)")}
+    finally:
+        con.close()
+
+
+def test_upgrade_adds_nullable_env_column(db):
+    connection, path = db
+    migration.upgrade()
+    connection.commit()
+
+    assert "env" in _columns(path)
+    con = sqlite3.connect(path)
+    try:
+        assert con.execute("SELECT env FROM benchmarks").fetchall() == [(None,)]
+    finally:
+        con.close()
+
+
+def test_upgrade_twice_is_idempotent(db):
+    connection, path = db
+    migration.upgrade()
+    connection.commit()
+    migration.upgrade()
+    connection.commit()
+
+    assert "env" in _columns(path)
+
+
+def test_downgrade_drops_env_column_and_is_idempotent(db):
+    connection, path = db
+    migration.upgrade()
+    connection.commit()
+    migration.downgrade()
+    connection.commit()
+    assert "env" not in _columns(path)
+
+    migration.downgrade()
+    connection.commit()
+    assert "env" not in _columns(path)

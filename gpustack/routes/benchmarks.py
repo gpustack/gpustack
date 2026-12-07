@@ -20,6 +20,7 @@ from gpustack.api.streaming import tenant_streaming
 from gpustack.api.exceptions import (
     AlreadyExistsException,
     InternalServerErrorException,
+    InvalidException,
     NotFoundException,
     BadRequestException,
     ConflictException,
@@ -832,6 +833,20 @@ def apply_progress_invariant(
         state_update.progress = benchmark.progress
 
 
+def _validate_env(env: Optional[Dict[str, str]]) -> Optional[Dict[str, str]]:
+    """Validate benchmark environment variables and normalize empty dicts to None."""
+    if env is None:
+        return None
+    for key in env:
+        if not key or not key.strip():
+            raise InvalidException(
+                message="Environment variable key must not be empty or whitespace-only"
+            )
+    if not env:
+        return None
+    return env
+
+
 def _validate_load_config(benchmark_in: BenchmarkCreate) -> None:
     """Reject load configurations the runner cannot act on.
 
@@ -1349,6 +1364,7 @@ async def validate_and_mutate_benchmark_in(  # noqa: C901
 ) -> Benchmark:
 
     mutated = Benchmark(**benchmark_in.model_dump())
+    mutated.env = _validate_env(benchmark_in.env)
     model = await _resolve_target_model(session, benchmark_in)
     assert_resource_visible(ctx, model, not_found_message="Model not found")
     instance = await _resolve_target_endpoint(
