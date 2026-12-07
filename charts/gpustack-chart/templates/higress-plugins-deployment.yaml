@@ -49,13 +49,13 @@ spec:
             - name: http
               containerPort: 8080
               protocol: TCP
+          # Sized for the gateway start-up burst, not for idle file serving:
+          # every gateway replica downloads each wasm module it references
+          # from this server at start, one request per reference, and the
+          # agent abandons a fetch after 15s without retrying -- leaving that
+          # gateway pod unready until it is restarted.
           resources:
-            requests:
-              cpu: 50m
-              memory: 64Mi
-            limits:
-              cpu: 200m
-              memory: 128Mi
+            {{- toYaml .Values.higressPlugins.resources | nindent 12 }}
           readinessProbe:
             httpGet:
               path: /

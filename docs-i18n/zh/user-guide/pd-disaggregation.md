@@ -67,7 +67,13 @@ Prefill、Decode、Router 可以分别使用不同的后端、版本和镜像。
 这两项与后端、版本、镜像、命令分开配置：
 
 - **后端参数**：Prefill 或 Decode 有自己的参数列表时，用这份列表替代上层列表。Router 使用自己的参数列表，追加到 Router 命令后。选择后端时，页面会带入该后端的默认参数，启动时以角色保存的列表为准。
-- **环境变量**：角色有自己的环境变量时，用这一整组替代上层环境变量。Prefill、Decode 从后端默认值带入页面的变量，会成为角色保存配置的一部分。Router 启动时还会读取默认环境变量；同名变量的优先级是：角色配置（角色未配置时用上层配置）→ 所选后端版本的环境变量 → 后端默认环境变量 → 适用的 PD 方案默认环境变量。
+- **环境变量**。部署级配置了环境变量时，可以为每个角色选择环境变量模式。新角色默认选择**继承并覆盖**。
+    - **继承并覆盖**（`env_mode: merge`）合并部署级和角色级变量。同名变量以角色配置为准。
+    - **只用本角色变量**（`env_mode: replace`）使用角色自己的变量表。角色变量表为空时，该角色的用户变量也为空。
+
+    部署级变量为空、选择控件隐藏时，已选模式仍会保存。省略 `env_mode` 或设为 `null` 时，角色的 `env: null` 继承部署级变量。显式设置的字典（包括 `{}`）会整表替换部署级变量。
+
+    Prefill 和 Decode 从后端默认值带入表单的变量会保存为角色变量。Router 按顺序从角色的生效环境变量、所选后端版本、后端默认配置及适用的 PD 方案默认值中取值。同名变量使用排在最前面的值。
 
 Prefill 和 Decode 使用的后端和版本需要满足所选 PD 方案的要求。自行指定的镜像需要包含对应的启动程序，并支持匹配的连接器协议。
 
@@ -103,7 +109,7 @@ my-router --listen {{worker_ip}} --listen-port {{port}}
 
 仅支持变量取值、端点或 URL 列表的单层循环，以及使用固定分隔符连接 URL 列表。未知变量和不支持的语法会在保存时拒绝；启动时缺少命名端口会报错。不支持任意函数调用、导入、条件、嵌套循环或其他过滤器。换行分隔参数；这是 argv 模板，不会隐式执行 shell。替换值包含空格或引号时仍保持为一个参数。
 
-模板也可引用已配置的环境变量，例如 `{{ROUTER_CONFIG}}`。角色提供环境变量映射时使用该映射，否则继承部署级环境变量；方案中的环境变量作为默认值合并。模板中同名的运行时变量优先。
+模板也可引用已配置的环境变量，例如 `{{ROUTER_CONFIG}}`。Router 使用其环境变量模式确定的生效变量，方案中的默认值优先级更低。模板中同名的运行时变量优先。
 
 Router 继承上层配置时复用镜像和版本，但在任何 PD 模式下都不继承上层推理命令。独立选择后端时，使用其版本级 `run_command` 或 `default_run_command`，并保留后端定义中 entrypoint 与命令参数的正常组合语义。角色填写的 `run_command` 是完整启动命令，会覆盖该 entrypoint。没有任何可用命令来源（包括 `custom` PD 模式）时，提交会因缺少 Router 命令而被拒绝。
 
@@ -126,6 +132,12 @@ my-router --regex '\d+\s+' --config 'C:\models\router.json' --port {{port}}
 3. Router 启动后注册组端点。只注册 router；prefill 和 decode 成员虽在各自端口提供 OpenAI 形式的 API，但都无法独立完成整个请求。
 
 因此，组在开始服务之前会短暂报告 `Partially ready`，这是正常流程，而非故障。
+
+### Router CPU 调度 { #router-cpu-placement }
+
+GPUStack 用 Worker 上报的 CPU 总量减去其他 PD Router 的预留量，再检查是否满足当前 Router 的请求（默认 2 核）。预留在放置时生效，不需要等容器创建。没有上报 CPU 容量的 Worker 不参与选址；旧版本未记录 CPU 预留的实例在重新放置后才开始计入。
+
+这是 GPUStack 内部的计账，不代表 Kubernetes 节点的剩余配额。如果 kubelet 拒绝 Pod 并报告 `OutOfcpu`，GPUStack 会保留原因。启用**出错时重启**且 Worker 支持停止确认时，GPUStack 等待旧 Pod 清理后，优先尝试在本轮恢复中未拒绝过该 Router 的合格 Worker。所有合格 Worker 都试过后，退避后可开始新一轮。滚动升级期间，不支持停止确认的 Worker 仍在本机重试。
 
 ## 理解组状态 { #reading-a-groups-state }
 
@@ -198,14 +210,20 @@ NVIDIA Mooncake 要求推理镜像中包含其 transfer-engine 运行时和 RDMA
 
 ### KV 传输接口 { #the-kv-transfer-interface }
 
-每个请求都要通过网络传输 KV 缓存，所用接口至关重要。未干预时，传输层可能选择容器网桥（`docker0`、`br-*`、`flannel.1`），并公布对端无法访问的地址，最终在握手时表现为连接器错误，而非配置错误。
+在内置的 vLLM NIXL 和 SGLang NIXL 部署中，UCX 可能选择容器网桥，例如 `docker0`、`br-*` 或 `flannel.1`。如果 UCX 公布了对端无法访问的地址，握手就会失败。GPUStack 按以下优先级为每个 Worker 选择 KV 传输接口。
 
-GPUStack 按 Worker 推导接口：
+1. **编辑节点**中的 **KV 传输网卡**。
+2. Worker 启动配置（`--kv-transfer-ifname`、`GPUSTACK_KV_TRANSFER_IFNAME` 或 Worker 本地 YAML 中的 `kv_transfer_ifname`）。
+3. 集群 **Worker Configuration** YAML 中的 `kv_transfer_ifname`。
+4. 自动检测。存在多个候选接口时，实例错误信息会列出这些接口，请据此指定传输设备。
 
-- **只有一个可路由接口**——直接使用，无需配置。
-- **有多个可路由接口**——GPUStack 不会猜测。请在该 Worker 上设置 `--kv-transfer-ifname`（或 Worker 配置键 `kv_transfer_ifname`，或 `GPUSTACK_KV_TRANSFER_IFNAME`），指定承载 KV 流量的接口。Worker 日志会列出发现的候选接口。
+仅包含空白字符的值视为未设置。实例启动时，GPUStack 去除每个逗号分隔条目首尾的空白字符，再通过 `UCX_NET_DEVICES` 按指定顺序将设备名和端口传给 UCX。示例包括 Linux 接口 `ens5f0`、本机 RDMA HCA 端口 `mlx5_2:1`，以及以逗号分隔的设备列表 `ens5f0,ens6f0`。
 
-对于具有多个网络互连的机器，请显式设置。常见情况是一块管理网卡加一块 RDMA 网卡，管理网卡几乎从来都不是正确选择。
+每次 Prefill 或 Decode 实例启动时，包括扩容和故障恢复时，都会读取最新的节点覆盖值和集群默认值。运行中的实例会继续使用启动时选定的设备。重启 PD 部署即可将更改应用到所有实例。
+
+### Ascend Mooncake 网络配置 { #ascend-mooncake-networking }
+
+在 `vllm-ascend-mooncake` 中，宿主机侧的握手使用 Worker 的注册 IP（`worker_ip`）和承载该地址的宿主机接口（`Worker.ifname`）。KV 数据通过 NPU 侧的 RoCE 端口传输。GPUStack 将本机的 `/etc/hccn.conf` 挂载到 Prefill 和 Decode 容器中。
 
 ### 端口 { #ports }
 
@@ -231,10 +249,15 @@ GPUStack 按 Worker 推导接口：
 
 ## 约束 { #constraints }
 
-可能导致组返回错误答案的配置，会在保存时被拒绝，而非等到运行时：
+推理引擎版本、模型和 KV connector 决定支持哪些张量并行拓扑。不兼容的配置可能在启动时或传输 KV 时出错。两侧启动后，发起推理请求并确认 Decode 收到了远端 KV。
+
+在部署顶层 `env` 中将 `GPUSTACK_SKIP_MODEL_EVALUATION` 设置为非空值（例如 `1`），模型元数据评估出错时仍可继续预检。模型目录的规格可以提供该变量的默认值。预检照常校验输入、报告必须跨主机部署的角色，并在条件允许时估算资源需求。
+
+对于 PD，此设置会跳过早期卡型检查，以及预检、保存和调度分析时的 P/D 配对检查。GPUStack 照常校验部署结构，在实际调度时检查 Worker 是否符合要求并分配资源和端口。
+
+默认情况下，GPUStack 会在保存部署时检查以下设置。
 
 - **Prefill 和 decode 必须声明相同的上下文长度。** 没有引擎会检查这一点，不匹配在长提示词到来之前不可见。
-- **Decode 的张量并行大小必须至少等于 prefill。** 引擎确实会对此进行断言，但报告的是 decode 内部错误，而非配置问题。
 - 两侧的**数据类型、KV 缓存数据类型、块大小和 KV 缓存布局必须一致**。
 - **角色引擎必须是所选模式能够配置的引擎。** 跨角色混用引擎需要 `custom` 模式，并由你提供连接参数。
 - **使用 `custom` 模式的分离部署不能同时使用扩展 KV 缓存。** 其他模式都会自动组合两者（参见[结合共享 KV 缓存使用](#using-a-shared-kv-cache-with-it)）；`custom` 完全不注入连接器配置，因此没有可以组合缓存的配置，需要自行编写组合配置。
@@ -242,7 +265,7 @@ GPUStack 按 Worker 推导接口：
 
 对于 `vllm-nixl`，兼容性检查包括角色专用环境变量。`VLLM_KV_CACHE_LAYOUT` 接受等价别名（`NHD`/`LBNHC` 和 `HND`/`LBHNC`）。对于 MLA 模型，`VLLM_MLA_DISABLE` 必须产生兼容的潜在 KV 表示。在支持的运行时中，NIXL 循环状态传输要求 `VLLM_SSM_CONV_STATE_LAYOUT=DS`。对于分块局部注意力，会结合 HMA 参数检查 `VLLM_ALLOW_CHUNKED_LOCAL_ATTN_WITH_HYBRID_KV_CACHE`。显式选择的注意力后端也会比较。
 
-角色未设置环境时，继承部署环境；显式字典会替换它，空字典也不例外。依赖模型的检查使用源配置和角色覆盖值。未知配置、运行时版本和传输布局通过 `pairing_unverified` 报告。角色之间的网络地址、端口、设备名称和性能设置可以不同。实验性的布局置换仍受引擎传输方向和 HMA 限制约束。
+这些检查使用每个角色按其模式解析后的环境变量。依赖模型的检查也会读取源配置。未知配置、运行时版本和传输布局通过 `pairing_unverified` 报告。角色之间的网络地址、端口、设备名称和性能设置可以不同。实验性的布局置换仍受引擎传输方向和 HMA 限制约束。
 
 ## 限制 { #limitations }
 

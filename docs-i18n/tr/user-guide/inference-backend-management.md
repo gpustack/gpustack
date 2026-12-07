@@ -25,8 +25,9 @@ Yerleşik ve Topluluk listeleri GPUStack'i yükseltmeden kablosuz olarak güncel
 | Parametre Adı | Açıklama | Gerekli |
 | ----------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | -------- |
 | Ad | Çıkarım arka uç adı | Evet |
-| Durum Denetimi Yolu | Arka ucun çalışır durumda olduğunu ve yanıt verdiğini doğrulamak için kullanılan durum denetimi yolu. Varsayılan: /v1/models (OpenAI uyumlu).                                                                                                                                                                                                                                                                                                                                                                                      | Hayır |
-| Varsayılan Yürütme Komutu | Konteyner başlatma komutu/args. Örneğin (vLLM): `vllm serve {{model_path}} --port {{port}} --served-model-name {{model_name}} --host {{worker_ip}}`. `{{model_path}}`, `{{model_name}}`, `{{port}}`, `{{worker_ip}}`, `{{gpu_count}}`, `{{gpu_ids}}` ve `{{VAR_NAME}}` (ortam değişkenleri için) yer tutucuları, dağıtım bir çalışan için planlandığında otomatik olarak değiştirilir; yer tutucu değişikliğinden sonra argümanlar POSIX stili kullanılarak bölünür. `{{gpu_count}}` ve `{{gpu_ids}}`, zamanlanmış tek çalışana atanan GPU'ları yansıtır (özel arka uçlar, çoklu çalışan çıkarımını desteklemez). Değerleri boşluklarla alıntılayın ve kabuk operatörlerinden kaçının. | Hayır |
+| Uyumlu Motor | Özel arka uçlar ve topluluk arka uçları için isteğe bağlı uyumluluk bildirimi. Bkz. [Uyumlu Motor](#compatible-engine). | Hayır |
+| Durum Denetimi Yolu | Hazır olma durumunu denetlemek için isteğe bağlı yol. Belirtilmezse GPUStack ilgili motorun hazır olma denetimi kurallarını kullanır. | Hayır |
+| Varsayılan Yürütme Komutu | Konteyner başlatma komutu/args. Örneğin (vLLM): `vllm serve {{model_path}} --port {{port}} --served-model-name {{model_name}} --host {{worker_ip}}`. `{{model_path}}`, `{{model_name}}`, `{{port}}`, `{{worker_ip}}`, `{{gpu_count}}`, `{{gpu_ids}}` ve `{{VAR_NAME}}` (ortam değişkenleri için) yer tutucuları, dağıtım bir çalışan için planlandığında otomatik olarak değiştirilir; yer tutucu değişikliğinden sonra argümanlar POSIX stili kullanılarak bölünür. `{{gpu_count}}` ve `{{gpu_ids}}`, komutu çalıştıran Worker'a atanan GPU'ları gösterir. Değerleri boşluklarla alıntılayın ve kabuk operatörlerinden kaçının. | Hayır |
 | Varsayılan Giriş Noktası | Konteyner giriş noktası geçersiz kılma. Ayarlanırsa bu arka uç için görüntü giriş noktasının yerini alır. Argümanlar POSIX stili kullanılarak bölünür.                                                                                                                                                                                                                                                                                                                                                                 | Hayır |
 | Varsayılan Ortam Değişkenleri | Bu arka ucun tüm sürümleri için ayarlanacak ortam değişkenleri. `{{VAR_NAME}}` söz dizimi kullanılarak komutlarda başvurulabilir. Sürüme özgü ortam değişkenleri önceliklidir.                                                                                                                                                                                                                                                                                                                | Hayır |
 | Varsayılan Arka Uç Parametreleri | Dağıtım sırasında Gelişmiş Arka Uç Parametreleri bölümünü önceden doldurun; başlatmadan önce bunları ayarlayabilirsiniz | Hayır |
@@ -35,6 +36,18 @@ Yerleşik ve Topluluk listeleri GPUStack'i yükseltmeden kablosuz olarak güncel
 | Açıklama | Açıklama | Hayır |
 | Sürüm Yapılandırmaları | Bu arka ucun mevcut sürümlerini yapılandırın | Evet |
 | Varsayılan Sürüm | Dağıtım sırasında önceden seçilir. Sürüm seçmezseniz görseli kullanılır | Hayır |
+
+## Uyumlu Motor { #compatible-engine }
+
+Özel veya topluluk arka ucunda **Uyumlu Motor** alanını (YAML ve JSON'da `backend_family`) ayarlayarak ilgili yerleşik motorun uyumluluk denetimlerini, zamanlama ve başlatma kurallarını kullanabilirsiniz. Büyük ve küçük harfe duyarlı `vLLM` veya `SGLang` değerini seçin ya da alanı belirtilmemiş (`null`) bırakın. Bu bildirim arka ucun tüm sürümlerine uygulanır. GPUStack arka ucu kendi adıyla seçmeye ve onun yapılandırılmış sürümlerini, imajlarını, komutlarını ve ortam değişkenlerini kullanmaya devam eder. Yerleşik arka uçların uyumlu motoru sabittir.
+
+Yapılandırılan her imaj motorun başlatma argümanlarını, dağıtık çalışma biçimini ve hazır olma denetimlerini desteklemelidir. Tek başına OpenAI API uyumluluğu yeterli değildir. Uyumlu motor bildirimi, imajın Ray, SGLang Model Gateway (SMG) veya bir KV önbellek bağlayıcısı içerdiğini göstermez. Bu özelliği etkinleştirirken uyumlu Server, Worker ve UI sürümlerini kullanın.
+
+Özel ve topluluk arka uçlarının sürümleri, sürüm numarası gibi görünseler bile, üst kaynak motor sürümleri değil imaj ve komut seçme anahtarlarıdır. GPUStack bu anahtarlarla motor sürümü karşılaştırmaz ve sürüme bağlı isteğe bağlı argümanları otomatik eklemez. İmaj yazarları desteklenen argümanları `default_backend_param` içinde yapılandırabilir. Yerel veya paylaşılan KV önbelleği açıkça etkinleştirildiğinde GPUStack motor sürümü kısıtı olmadan istenen entegrasyonu dener; donanım, sağlayıcı, framework, rol ve yerleşim denetimlerini korur. İmaj bağlayıcıyı içermiyorsa veya gerekli argümanları desteklemiyorsa motor başlatılamayabilir. Prefill/decode (PD) dağıtımlarındaki tavsiye niteliğindeki sürüm aralıkları dahil, yerleşik arka uçların sürüm kuralları değişmez.
+
+Topluluk kaynağı yazarları arka uç YAML dosyasında `backend_family` bildirebilir. GPUStack mevcut arka uç adlarından uyumlu motoru çıkarmaz. Aynı adlı bir arka uçta Org değeri `null` değilse Platform değerini geçersiz kılar. Org değeri `null` ise Platform değeri devralınır.
+
+[vLLM örneğine](../tutorials/using-custom-backends.md#example-independent-vllm-backend) ve [SGLang örneğine](../tutorials/using-custom-backends.md#example-independent-sglang-backend) bakın.
 
 ## Ortam Değişkenleri { #environment-variables }
 
@@ -140,6 +153,8 @@ Bunlar aslında "topluluk" kaynak etiketine sahip özel arka uçlardır ve manue
 3. Yerleşik arka uçlar için özel sürümlerin "-custom" (formda önceden doldurulmuş) ile bitmesi gerekir.
 4. Göndermek için "Kaydet"e tıklayın.
 
+Kullanımdaki bağımsız bir arka ucun da **Uyumlu Motor** alanını düzenleyebilirsiniz. Arka uç düzenlendiğinde veya topluluk kaynağı yenilendiğinde Worker önbelleğindeki yapılandırma güncellenir. Sonraki uyumluluk denetimleri, zamanlama ve başlatma işlemleri güncel yapılandırmayı kullanır. Güncelleme, örnekleri otomatik olarak yeniden başlatmaz. Çalışan konteynerler başlangıçtaki imaj ve komutu kullanmaya devam eder, ancak çalışma zamanı denetimleri güncel yapılandırmayı okuyabilir. Uyumlu motoru değiştirdikten sonra etkilenen örnekleri yeniden başlatın veya tekrar dağıtın.
+
 ### Örnek: Yerleşik vLLM Çıkarımı Arka Ucuna Özel Bir Sürüm Ekleme { #example-add-a-custom-version-to-the-built-in-vllm-inference-backend }
 
 1. Çıkarım Arka Uç sayfasında vLLM çıkarım arka ucunu bulun. Kartın sağ üstteki açılır menüsünden "Düzenle"yi seçin.
@@ -195,4 +210,4 @@ Arka uç tanımını düzenlemeden görüntüyü ve başlatma komutunu hızlı b
 
 ## Özel Çıkarım Arka Uçlarının Sınırlamaları { #limitations-of-custom-inference-backends }
 
-Özel çıkarım arka uçları, birden fazla çalışan arasında dağıtılmış çıkarımı desteklemez.
+Geçerli uyumlu motoru `vLLM` veya `SGLang` olan özel arka uçlar ve topluluk arka uçları, motorun desteklediği dağıtımlarda birden fazla Worker üzerinde otomatik zamanlama ve elle GPU seçimi kullanabilir. Topoloji, donanım, sürüm ve bağımlılık gereksinimleri geçerliliğini korur. **Allow Distributed Inference Across Workers** kapatılırsa örnek tek bir Worker üzerinde çalışır. Geçerli bir uyumlu motoru olmayan arka uçlarda her örnek tek bir Worker ile sınırlıdır.

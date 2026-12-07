@@ -1784,3 +1784,167 @@ async def test_delete_target_recounts_route_counters(monkeypatch):
     )
 
     assert committed == {"targets": 1, "ready_targets": 0}
+
+
+class TestValidateTargetsDecisionProvider:
+    """A gpustack-lb-typesafe (Jev decision service) provider is a valid
+    inference route target: the decision contract is served through the
+    route as a passthrough provider, so only the ordinary checks (model
+    name, tenant alignment) apply."""
+
+    def _provider(self):
+        from gpustack.schemas.model_provider import (
+            ModelProvider,
+            ModelProviderTypeEnum,
+            ProviderModel,
+            TypesafeConfig,
+        )
+
+        return ModelProvider(
+            id=2,
+            name="jev",
+            owner_principal_id=None,
+            config=TypesafeConfig.model_validate(
+                {"type": ModelProviderTypeEnum.GPUSTACK_LB_TYPESAFE.value}
+            ),
+            models=[ProviderModel(name="jev-latest", category="decision")],
+        )
+
+    @pytest.mark.asyncio
+    async def test_decision_provider_target_passes_validation(self, monkeypatch):
+        provider = self._provider()
+
+        async def fake_one_by_id(session=None, id=None, **kw):
+            return provider
+
+        monkeypatch.setattr(model_routes.ModelProvider, "one_by_id", fake_one_by_id)
+
+        fallback = await model_routes.validate_targets(
+            session=MagicMock(),
+            targets=[
+                ModelRouteTargetUpdateItem(
+                    provider_id=2,
+                    overridden_model_name="jev-latest",
+                    weight=1,
+                )
+            ],
+        )
+
+        assert fallback is None
+
+    @pytest.mark.asyncio
+    async def test_decision_provider_target_still_checks_model_name(self, monkeypatch):
+        provider = self._provider()
+
+        async def fake_one_by_id(session=None, id=None, **kw):
+            return provider
+
+        monkeypatch.setattr(model_routes.ModelProvider, "one_by_id", fake_one_by_id)
+
+        with pytest.raises(InvalidException, match="not supported by provider"):
+            await model_routes.validate_targets(
+                session=MagicMock(),
+                targets=[
+                    ModelRouteTargetUpdateItem(
+                        provider_id=2,
+                        overridden_model_name="jev-unknown",
+                        weight=1,
+                    )
+                ],
+            )
+
+    @staticmethod
+    def _vllm_decision_model():
+        from gpustack.schemas.models import Model
+
+        return Model(
+            id=5,
+            name="jev-vllm",
+            replicas=1,
+            categories=["decision"],
+            meta={"decision_image_input": "images"},
+        )
+
+    @staticmethod
+    def _backend_only_decision_model(backend):
+        """A decision deployment whose row predates the declaration: no
+        meta key, the backend alone decides what it accepts."""
+        from gpustack.schemas.models import Model
+
+        return Model(
+            id=5,
+            name="jev-legacy",
+            replicas=1,
+            categories=["decision"],
+            meta={},
+            backend=backend,
+        )
+
+    @pytest.mark.asyncio
+    async def test_decision_provider_cannot_join_an_images_only_deployment(
+        self, monkeypatch
+    ):
+        # assets-only (hosted TypeSafe) and images-only (vLLM) cannot be
+        # served by one request shape: the route is refused up front rather
+        # than publishing a contract that fails one side.
+        provider = self._provider()
+        model = self._vllm_decision_model()
+
+        async def fake_provider(session=None, id=None, **kw):
+            return provider
+
+        async def fake_model(session=None, id=None, **kw):
+            return model
+
+        monkeypatch.setattr(model_routes.ModelProvider, "one_by_id", fake_provider)
+        monkeypatch.setattr(model_routes.Model, "one_by_id", fake_model)
+
+        with pytest.raises(InvalidException, match="cannot mix"):
+            await model_routes.validate_targets(
+                session=MagicMock(),
+                targets=[
+                    ModelRouteTargetUpdateItem(
+                        provider_id=2, overridden_model_name="jev-latest", weight=1
+                    ),
+                    ModelRouteTargetUpdateItem(model_id=5, weight=1),
+                ],
+            )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "backend,refused",
+        [("vllm", True), ("some-engine", False)],
+    )
+    async def test_a_declaration_less_row_falls_back_to_its_backend(
+        self, monkeypatch, backend, refused
+    ):
+        # A row created before the declaration existed carries no key: a
+        # vLLM backend still means images-only, so the provider cannot join
+        # it; a backend outside the declared map accepts both and may.
+        provider = self._provider()
+        model = self._backend_only_decision_model(backend)
+
+        async def fake_provider(session=None, id=None, **kw):
+            return provider
+
+        async def fake_model(session=None, id=None, **kw):
+            return model
+
+        monkeypatch.setattr(model_routes.ModelProvider, "one_by_id", fake_provider)
+        monkeypatch.setattr(model_routes.Model, "one_by_id", fake_model)
+        targets = [
+            ModelRouteTargetUpdateItem(
+                provider_id=2, overridden_model_name="jev-latest", weight=1
+            ),
+            ModelRouteTargetUpdateItem(model_id=5, weight=1),
+        ]
+        if refused:
+            with pytest.raises(InvalidException, match="cannot mix"):
+                await model_routes.validate_targets(
+                    session=MagicMock(), targets=targets
+                )
+            return
+        fallback = await model_routes.validate_targets(
+            session=MagicMock(), targets=targets
+        )
+        assert fallback is None

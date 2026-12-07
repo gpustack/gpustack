@@ -37,6 +37,158 @@ class RegistryResponse:
         return False
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'parameters,persisted_policy,requires_stop',
+    [
+        (['--tp-size=2'], None, True),
+        (['--elastic-ep-backend=mooncake'], None, False),
+        (['--elastic-ep-backend=mooncake'], True, True),
+    ],
+)
+async def test_controller_recovers_legacy_role_with_scoped_family(
+    monkeypatch, parameters, persisted_policy, requires_stop
+):
+    from gpustack.schemas.inference_backend import InferenceBackend
+    from gpustack.schemas.models import DistributedServers, ModelInstance
+    from gpustack.schemas.workers import Worker
+    from gpustack.server.services import ModelInstanceService
+    from tests.utils.model import make_model, new_model_instance
+
+    backend = 'decode-nightly'
+    model = make_model(
+        backend='vLLM',
+        owner_principal_id=17,
+        roles=[RoleSpec(name='decode', backend=backend, backend_parameters=parameters)],
+    )
+    model.id = 26
+    instance = new_model_instance(1, 'decode', model.id, worker_id=1)
+    instance.role = 'decode'
+    instance.backend = backend
+    instance.state = ModelInstanceStateEnum.RUNNING
+    instance.distributed_servers = DistributedServers.model_validate(
+        {
+            'mode': 'initialize_later',
+            'group_recovery': persisted_policy,
+            'subordinate_workers': [{'worker_id': 2, 'state': 'error'}],
+        }
+    )
+    session = AsyncMock()
+    definitions = {
+        owner: InferenceBackend(
+            backend_name=backend, owner_principal_id=owner, backend_family=family
+        )
+        for owner, family in ((18, 'vLLM'), (17, 'SGLang'))
+    }
+    monkeypatch.setattr(
+        InferenceBackend,
+        'cached_all',
+        AsyncMock(return_value=list(definitions.values())),
+    )
+    monkeypatch.setattr(
+        InferenceBackend,
+        'one_by_fields',
+        AsyncMock(
+            side_effect=lambda session, fields: definitions.get(
+                fields['owner_principal_id']
+            )
+        ),
+    )
+    monkeypatch.setattr(
+        ModelInstance, 'all_by_field', AsyncMock(return_value=[instance])
+    )
+    monkeypatch.setattr(ModelInstance, 'one_by_id', AsyncMock(return_value=instance))
+    monkeypatch.setattr(
+        Model, 'one_by_id', AsyncMock(side_effect=lambda *a, **k: model.model_copy())
+    )
+    monkeypatch.setattr(
+        Worker,
+        'one_by_id',
+        AsyncMock(
+            side_effect=lambda session, id, **k: SimpleNamespace(
+                system_principal_id=id + 10
+            )
+        ),
+    )
+    update = AsyncMock()
+    monkeypatch.setattr(ModelInstanceService, 'update', update)
+
+    controller = object.__new__(controllers.ModelController)
+    due = await controller._sync_managed_model_instances(session, model)
+
+    assert due is None
+    if requires_stop:
+        update.assert_awaited_once()
+        source = update.await_args.args[1]
+        assert source['state'] == ModelInstanceStateEnum.ERROR
+        assert source['distributed_servers'].legacy_stop is not None
+        assert instance.backend == backend
+    else:
+        update.assert_not_awaited()
+    if persisted_policy is not None:
+        InferenceBackend.cached_all.assert_not_awaited()
+        InferenceBackend.one_by_fields.assert_not_awaited()
+    else:
+        InferenceBackend.cached_all.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('family', ['vLLM', 'SGLang'])
+async def test_managed_restart_resolves_family_before_rebinding_launch_inputs(
+    monkeypatch, family
+):
+    from gpustack.schemas.inference_backend import InferenceBackend
+    from gpustack.schemas.models import DistributedServers
+    from gpustack.server.services import ModelInstanceService
+    from tests.utils.model import (
+        make_model,
+        new_model_instance,
+        new_model_instance_workload,
+    )
+
+    backend = 'vendor-engine'
+    model = make_model(
+        backend=backend, backend_version='release-key', owner_principal_id=17
+    )
+    model.id = 26
+    instance = new_model_instance(99, 'engine', model.id, worker_id=1)
+    instance.backend = backend
+    instance.backend_version = 'old-key'
+    instance.api_detected_backend_version = '0.27.1'
+    instance.spec_digest = 'old'
+    instance.distributed_servers = DistributedServers.model_validate(
+        {'workloads': [new_model_instance_workload(state='stopped')]}
+    )
+    definition = InferenceBackend(
+        backend_name=backend, owner_principal_id=17, backend_family=family
+    )
+    monkeypatch.setattr(Model, 'one_by_id', AsyncMock(return_value=model))
+    monkeypatch.setattr(controllers, 'model_spec_digest', AsyncMock(return_value='new'))
+    monkeypatch.setattr(
+        InferenceBackend, 'one_by_fields', AsyncMock(side_effect=[None, definition])
+    )
+    service = ModelInstanceService(AsyncMock())
+
+    async def rebind(current, launch_model, *, backend_family):
+        assert current is instance
+        assert backend_family == family
+        assert launch_model.backend == backend
+        return {'model_config_snapshot': None}
+
+    monkeypatch.setattr(service, '_managed_restart_configuration', rebind)
+
+    source, due = await service._managed_restart(
+        instance, instance.distributed_servers.workloads
+    )
+
+    assert due is None
+    assert source['state'] == ModelInstanceStateEnum.SCHEDULED
+    assert source['restart_count'] == 1
+    assert source['backend'] == backend
+    assert source['backend_version'] == 'release-key'
+    assert source['api_detected_backend_version'] is None
+
+
 @pytest.fixture
 def recovery(monkeypatch, config):
     model = Model(

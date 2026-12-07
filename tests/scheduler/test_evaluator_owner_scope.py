@@ -86,3 +86,146 @@ async def test_input_revalidation_uses_the_model_owner_without_an_explicit_scope
         None,
         42,
     ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("catalog_default", [False, True])
+async def test_evaluation_cache_tracks_resolved_family_changes(
+    monkeypatch, catalog_default
+):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from gpustack.api.tenant import TenantContext
+    from gpustack.schemas.catalog_source import CatalogModelEntry, reconcile_catalog
+    from gpustack.routes.model_evaluations import create_model_evaluation
+    from gpustack.scheduler import evaluator
+    from gpustack.schemas.inference_backend import InferenceBackend
+    from gpustack.schemas.model_evaluations import ModelEvaluationRequest
+    from gpustack.schemas.models import BackendEnum, get_backend_family
+
+    owner = InferenceBackend(
+        backend_name="vendor-vllm",
+        owner_principal_id=42,
+        backend_family=BackendEnum.VLLM,
+    )
+    foreign = InferenceBackend(
+        backend_name="vendor-vllm",
+        owner_principal_id=7,
+        backend_family=BackendEnum.SGLANG,
+    )
+    monkeypatch.setattr(
+        InferenceBackend, "cached_all", AsyncMock(return_value=[owner, foreign])
+    )
+    monkeypatch.setattr(evaluator, "evaluate_cache", {})
+    monkeypatch.setattr(evaluator, "evaluate_model_limiter", evaluator.AsyncLimiter(50))
+    monkeypatch.setattr(evaluator, "cache_instances_in", AsyncMock(return_value=[]))
+    recipe = make_spec().model_copy(update={"backend": "vendor-vllm"})
+    monkeypatch.setattr(
+        evaluator,
+        "get_catalog_spec_by_source_key",
+        AsyncMock(return_value=recipe if catalog_default else None),
+    )
+    monkeypatch.setattr(evaluator.Worker, "all_by_fields", AsyncMock(return_value=[]))
+    monkeypatch.setattr(
+        evaluator.ModelInstance, "all_by_fields", AsyncMock(return_value=[])
+    )
+    families = []
+
+    async def evaluate(_config, _session, spec, *_args, **_kwargs):
+        families.append(get_backend_family(spec, _kwargs["backend_families"]))
+        return evaluator.ModelEvaluationResult()
+
+    monkeypatch.setattr(evaluator, "evaluate_model", evaluate)
+
+    async def run():
+        model = make_spec(owner_principal_id=7).model_copy(
+            update={"backend": None if catalog_default else "vendor-vllm"}
+        )
+        response = await create_model_evaluation(
+            SimpleNamespace(
+                app=SimpleNamespace(state=SimpleNamespace(server_config=None))
+            ),
+            None,
+            TenantContext(
+                user=None,
+                is_platform_admin=False,
+                current_principal_id=42,
+                org_role=None,
+            ),
+            ModelEvaluationRequest(model_specs=[model]),
+        )
+        assert model.owner_principal_id == 42
+        return response.results[0]
+
+    first = await run()
+    assert await run() is first
+    assert evaluator.get_catalog_spec_by_source_key.await_count == 1
+    owner.backend_family = None
+    await InferenceBackend._invalidate_cached_all()
+    assert await run() is not first
+    if catalog_default:
+        recipe.backend = BackendEnum.VLLM
+
+        monkeypatch.setattr(CatalogModelEntry, "all", AsyncMock(return_value=[]))
+        await reconcile_catalog(AsyncMock(), [])
+        await run()
+    assert families == [BackendEnum.VLLM, "vendor-vllm"] + (
+        [BackendEnum.VLLM] if catalog_default else []
+    )
+
+
+@pytest.mark.asyncio
+async def test_evaluation_binds_existing_distributed_allocation_in_its_own_org(
+    monkeypatch,
+):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    from gpustack.scheduler import evaluator
+    from gpustack.schemas.inference_backend import InferenceBackend
+    from gpustack.schemas.models import BackendEnum, Model, get_backend_family
+
+    existing = Model.model_validate(
+        make_spec().model_dump(),
+        update={"id": 11, "name": "existing", "owner_principal_id": 7},
+    )
+    existing.owner_principal_id = 7
+    existing.backend = "vendor"
+    instance = SimpleNamespace(
+        id=23,
+        worker_id=None,
+        role=None,
+        model=existing,
+        distributed_servers=SimpleNamespace(
+            subordinate_workers=[SimpleNamespace(worker_id=2)]
+        ),
+    )
+    definition = InferenceBackend(
+        backend_name="vendor", owner_principal_id=7, backend_family=BackendEnum.VLLM
+    )
+    monkeypatch.setattr(
+        InferenceBackend, "cached_all", AsyncMock(return_value=[definition])
+    )
+    monkeypatch.setattr(evaluator.Worker, "all_by_fields", AsyncMock(return_value=[]))
+    monkeypatch.setattr(
+        evaluator.ModelInstance, "all_by_fields", AsyncMock(return_value=[instance])
+    )
+    monkeypatch.setattr(
+        evaluator.scheduler,
+        "prioritize_workers_with_model_files",
+        AsyncMock(return_value=[]),
+    )
+    monkeypatch.setattr(evaluator, "evaluate_cache", {})
+    monkeypatch.setattr(evaluator, "cache_instances_in", AsyncMock(return_value=[]))
+    monkeypatch.setattr(evaluator, "set_default_spec", AsyncMock(return_value=False))
+    evaluate = AsyncMock(return_value=evaluator.ModelEvaluationResult())
+    monkeypatch.setattr(evaluator, "evaluate_model", evaluate)
+    for family in [BackendEnum.VLLM, BackendEnum.SGLANG]:
+        definition.backend_family = family
+        await evaluator.evaluate_models(None, None, [make_spec(owner_principal_id=42)])
+        scoped = evaluate.await_args.kwargs["families_by_owner"]
+        assert (
+            get_backend_family(existing, scoped[existing.owner_principal_id]) == family
+        )
+        assert get_backend_family(existing, {}) == existing.backend
+    assert evaluate.await_count == 2

@@ -17,7 +17,7 @@ import tenacity
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from gpustack.gpu_instances import sync_builtin_templates_to_db
-from gpustack.logging import setup_logging
+from gpustack.logging import setup_logging, uvicorn_log_config
 from gpustack.schemas.users import (
     User,
     get_default_cluster_principal,
@@ -79,6 +79,7 @@ from gpustack.schemas.catalog_source import normalize_catalog_yaml
 from gpustack.server.catalog import read_builtin_catalog_text
 from gpustack.server.db import async_session
 from gpustack.server.gateway_auth_reconciler import GatewayAuthReconciler
+from gpustack.server.video_model_categories import VideoCategoryReconciler
 from gpustack.server.lora_model_routes import (
     cleanup_orphan_lora_routes,
     create_lora_model_routes,
@@ -353,6 +354,7 @@ class Server:
             port=self._config.get_api_port(),
             access_log=False,
             log_level="error",
+            log_config=uvicorn_log_config(),
         )
 
         setup_logging()
@@ -539,6 +541,8 @@ class Server:
 
         cache_service_controller = CacheServiceController(self._config)
         tasks.append(asyncio.create_task(cache_service_controller.start()))
+
+        tasks.append(asyncio.create_task(VideoCategoryReconciler().start()))
 
         logger.debug("Controllers started.")
         return tasks
@@ -1578,6 +1582,10 @@ class Server:
             "worker",
             "model",
             "modelinstance",
+            "cacheservice",
+            "cacheserviceinstance",
+            "gpuinstance",
+            "gpuinstancepersistentvolume",
             "modelroute",
             "modelroutetarget",
             "workerpool",

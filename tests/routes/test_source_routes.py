@@ -17,6 +17,7 @@ import httpx
 import pytest
 import pytest_asyncio
 import yaml
+from fastapi import FastAPI
 from gpustack_runner.runner import Runner
 from pydantic import ValidationError
 from sqlalchemy import event as sa_event, select
@@ -57,6 +58,7 @@ from gpustack.schemas.runner_source import (
     reconcile_runner_overrides,
 )
 from gpustack.server import controllers
+from gpustack.server.db import get_session
 from gpustack.server.sources import core as core_module
 from gpustack.server.sources import probe as probe_module
 from gpustack.server.sources import routes as routes_module
@@ -281,6 +283,62 @@ class TestCatalogSourceConfig:
     async def session(self):
         async with _make_source_session(CatalogSource, CatalogModelEntry) as session:
             yield session
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("source_type", [SourceTypeEnum.FILE, SourceTypeEnum.URL])
+    async def test_experimental_marker_round_trips_with_stable_id(
+        self, session, monkeypatch, source_type
+    ):
+        document = yaml.safe_load(_catalog("Example"))
+        model_set = document["model_sets"][0]
+        legacy_entry = await CatalogModelEntry.create(
+            session,
+            CatalogModelEntry(kind="model_set", name="Example", payload=model_set),
+        )
+        entry_id = legacy_entry.id
+
+        app = FastAPI()
+        app.include_router(model_sets.router, prefix="/v2/model-sets")
+        app.dependency_overrides[get_session] = lambda: session
+        if source_type == SourceTypeEnum.URL:
+            _install_fake_url_fetch(monkeypatch)
+
+        async with _REAL_ASYNC_CLIENT(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+
+            async def assert_marker(expected):
+                response = await client.get("/v2/model-sets")
+                assert response.status_code == 200
+                (item,) = response.json()["items"]
+                assert item["id"] == entry_id
+                assert item["experimental"] is expected
+
+            await assert_marker(None)
+            for fields, expected in [
+                ({"experimental": True}, True),
+                ({"experimental": False}, False),
+                ({}, None),
+                ({"experimental": None}, None),
+            ]:
+                document["model_sets"] = [{**model_set, **fields}]
+                content = yaml.safe_dump(document)
+                if source_type == SourceTypeEnum.FILE:
+                    upsert = _upsert(source_type=source_type, content=content)
+                else:
+                    monkeypatch.setitem(_REMOTE, "doc", content)
+                    upsert = _upsert(
+                        source_type=source_type, url="https://example.com/c.yaml"
+                    )
+                config = await update_source_config(session, _CATALOG_SPEC, upsert)
+                (stored_set,) = yaml.safe_load(config.custom.content)["model_sets"]
+                assert stored_set.get("experimental") is expected
+                await _catalog_materialized(session)
+                entry = await CatalogModelEntry.one_by_id(session, entry_id)
+                assert entry is not None
+                assert entry.payload["experimental"] is expected
+                assert "experimental" not in entry.payload["specs"][0]
+                await assert_marker(expected)
 
     @pytest.mark.asyncio
     async def test_a_record_this_version_cannot_read_is_named_on_the_way_in(
@@ -923,6 +981,56 @@ class TestBackendSourceConfig:
     @pytest.fixture(autouse=True)
     def _fake_fetch(self, monkeypatch):
         _install_fake_url_fetch(monkeypatch)
+
+    @pytest.mark.asyncio
+    async def test_family_refresh_preserves_deployed_backend_identity(self, session):
+        document = yaml.safe_load(_backends("my-community", "v1"))
+        document[0]["backend_family"] = "vLLM"
+        await _configure_community(session, yaml.safe_dump(document))
+        await _materialize_backends(session)
+        backend = await InferenceBackend.one_by_field(
+            session, "backend_name", "my-community"
+        )
+        assert backend.backend_family is BackendEnum.VLLM
+        backend_id = backend.id
+        await _deploy(session, "model-a", "my-community", "v1")
+
+        del document[0]["backend_family"]
+        for fields, expected in [
+            ({}, None),
+            ({"backend_family": "SGLang"}, BackendEnum.SGLANG),
+            ({"backend_family": None}, None),
+        ]:
+            document[0].update(fields)
+            _REMOTE["doc"] = yaml.safe_dump(document)
+            await reload_source_config(session, _COMMUNITY_BACKEND_SPEC, None)
+            assert yaml.safe_load(await _configured_content(session)) == document
+            await _materialize_backends(session)
+            backend = await InferenceBackend.one_by_id(session, backend_id)
+            assert backend.backend_family is expected
+            assert backend.backend_name == "my-community"
+            assert backend.backend_source is BackendSourceEnum.COMMUNITY
+            assert backend.version_configs.root["v1"].image_name == "img:v1"
+
+    @pytest.mark.asyncio
+    async def test_url_source_skips_only_the_card_with_an_unknown_family(self, session):
+        document = yaml.safe_load(_backends("my-community", "v1"))
+        document.extend(yaml.safe_load(_backends("future", "v2")))
+        document[0]["backend_family"] = "vLLM"
+        document[1]["backend_family"] = "TensorRT-LLM"
+
+        await _configure_community(session, yaml.safe_dump(document))
+        assert yaml.safe_load(await _configured_content(session)) == document
+        await _materialize_backends(session)
+
+        valid = await InferenceBackend.one_by_field(
+            session, "backend_name", "my-community"
+        )
+        assert valid.backend_family is BackendEnum.VLLM
+        assert (
+            await InferenceBackend.one_by_field(session, "backend_name", "future")
+            is None
+        )
 
     @pytest.mark.asyncio
     async def test_a_source_write_that_would_take_away_a_version_in_use_is_rejected(

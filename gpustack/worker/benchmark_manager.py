@@ -32,6 +32,10 @@ from gpustack.utils.process import (
 )
 from gpustack.worker.benchmark import analysis, artifacts
 from gpustack.worker.benchmark.runner import BenchmarkRunner
+from gpustack.worker.benchmark.request_stats import (
+    cancelled_at_boundary,
+    unplanned_incomplete,
+)
 from gpustack.client import ClientSet
 from gpustack.server.bus import Event, EventType
 from gpustack.worker.schemas.benchmark_runner import (
@@ -1151,7 +1155,7 @@ class BenchmarkManager:
             loaded += 1
             errs = 0
             if m:
-                errs = (m.request_errored or 0) + (m.request_incomplete or 0)
+                errs = (m.request_errored or 0) + unplanned_incomplete(m)
                 if best is None or (m.tokens_per_second_mean or 0) > (
                     best.tokens_per_second_mean or 0
                 ):
@@ -1166,12 +1170,12 @@ class BenchmarkManager:
                             if key in point and key != "raw_metrics"
                         }
                         raw = point.get("raw_metrics")
-                        metrics = BenchmarkMetrics(
-                            **values,
-                            raw_metrics=(
-                                {"benchmarks": [raw]} if raw is not None else None
-                            ),
-                        )
+                        raw_metrics = None
+                        if raw is not None:
+                            raw_metrics = {"benchmarks": [raw]}
+                            if (termination := raw.get("termination")) is not None:
+                                raw_metrics["termination"] = termination
+                        metrics = BenchmarkMetrics(**values, raw_metrics=raw_metrics)
                         metric_points.append((point, metrics))
             # Keep the report with the MOST failed requests for error-sample
             # extraction: failures concentrate at the high-load points, so the
@@ -1340,12 +1344,15 @@ class BenchmarkManager:
             total = sum(r.get("request_total") or 0 for r in measured)
             successful = sum(r.get("request_successful") or 0 for r in measured)
             errored = sum(r.get("request_errored") or 0 for r in measured)
-            incomplete = sum(r.get("request_incomplete") or 0 for r in measured)
+            incomplete = sum(max(0, r.get("request_incomplete") or 0) for r in measured)
+            cancelled = sum(cancelled_at_boundary(r) for r in measured)
         else:
             total = metrics.request_total or 0
             successful = metrics.request_successful or 0
             errored = metrics.request_errored or 0
-            incomplete = metrics.request_incomplete or 0
+            incomplete = max(0, metrics.request_incomplete or 0)
+            cancelled = cancelled_at_boundary(metrics)
+        incomplete -= cancelled
 
         try:
             errored_samples, incomplete_samples = self._load_request_samples(
@@ -1364,6 +1371,7 @@ class BenchmarkManager:
             successful=successful,
             errored=errored,
             incomplete=incomplete,
+            cancelled_at_boundary=cancelled,
             errored_samples=errored_samples,
             incomplete_samples=incomplete_samples,
         )
@@ -1671,6 +1679,7 @@ class BenchmarkManager:
         errored_samples: List[GenerativeRequestStats],
         incomplete_samples: List[GenerativeRequestStats],
         limit: int = 5,
+        cancelled_at_boundary: int = 0,
     ) -> None:
         if errored <= 0 and incomplete <= 0:
             return
@@ -1688,6 +1697,7 @@ class BenchmarkManager:
             f"benchmark={benchmark.name}(id={benchmark.id}) "
             f"total={total} successful={successful} "
             f"errored={errored} incomplete={incomplete} "
+            f"cancelled_at_boundary={cancelled_at_boundary} "
             f"showing_up_to={limit}",
         ]
 
@@ -1715,9 +1725,16 @@ class BenchmarkManager:
         ):
             return [], []
 
-        requests = report.benchmarks[0].requests_truncated
+        point = report.benchmarks[0]
+        requests = point.requests_truncated
         errored = requests.errored or []
         incomplete = requests.incomplete or []
+        if point.sampling_termination() is not None:
+            incomplete = [
+                sample
+                for sample in incomplete
+                if not sample.sampling_boundary_cancelled
+            ]
 
         if limit is None:
             return errored, incomplete

@@ -61,6 +61,8 @@ GPUStack 支持通过多种环境变量进行配置。
 | `GPUSTACK_DB_MAX_OVERFLOW` | 数据库连接池最大溢出连接数。       | `20`    | Server     |
 | `GPUSTACK_DB_POOL_TIMEOUT` | 数据库连接池超时时间，单位为秒。 | `30`    | Server     |
 | `GPUSTACK_DB_POOL_RECYCLE` | 数据库连接回收时间，单位为秒。 | `1800`  | Server     |
+| `GPUSTACK_DB_IDLE_IN_TRANSACTION_SESSION_TIMEOUT_SECONDS` | PostgreSQL 的 `idle_in_transaction_session_timeout`（秒）。终止开启事务后长时间空闲的会话，防止泄漏的会话耗尽连接池；正在执行的查询不受影响。`0` 表示禁用。非 PostgreSQL 数据库忽略此项。 | `28800` | Server |
+| `GPUSTACK_DATA_MIGRATION` | 设为 `true` 时，启动时迁移数据目录中旧版内置 SQLite 数据库。参见[迁移](migration.md)。 | `false` | Server |
 
 ### 网络配置 { #network-configuration }
 
@@ -71,6 +73,7 @@ GPUStack 支持通过多种环境变量进行配置。
 | `GPUSTACK_PROXY_STREAM_IDLE_TIMEOUT_SECONDS`   | 流式响应开始后，数据块之间允许的最长间隔，单位为秒。不适用于非流式响应，因为其响应体仅在结束时返回。 | `60`    | Server & Worker |
 | `GPUSTACK_PROXY_UPSTREAM_IDLE_TIMEOUT_SECONDS` | Higress 上游连接池的空闲超时时间，单位为秒。与请求持续时间无关：它回收空闲连接，不限制单个请求的时长。        | `3`     | Server          |
 | `GPUSTACK_TCP_CONNECTOR_LIMIT`                 | HTTP 客户端 TCP 连接器的连接数限制。                                                                                                                             | `1000`  | Server & Worker |
+| `GPUSTACK_SKIP_RESERVE_EPHEMERAL_PORTS` | 启动时不再将 GPUStack 配置的端口范围写入 `/proc/sys/net/ipv4/ip_local_reserved_ports`。适用于主机已自行管理端口保留，或保留这些范围会耗尽临时端口池的情况。 | `false` | Worker |
 
 ### Server 缓存配置 { #server-cache-configuration }
 
@@ -109,6 +112,24 @@ TLS 协议版本配置会写入 `GPUSTACK_GATEWAY_MIRROR_INGRESS_NAME` 指定的
 | `GPUSTACK_HIGRESS_EXT_AUTH_TIMEOUT_MS`                | 网关身份认证调用超时时间，单位为毫秒。    | `gateway_plugin.gpustack-ext-auth.config.authz.timeout`    | `30000`                              | Server     |
 | `GPUSTACK_GATEWAY_AI_STATISTICS_PLUGIN_CONTENT_TYPES` | 纳入 token 用量计量的内容类型，以逗号分隔。   | `gateway_plugin.ai-statistics.config.enable_content_types` | `application/json,text/event-stream` | Server     |
 
+### 推理可观测性配置 { #inference-observability-configuration }
+
+| 变量 | 描述 | 默认值 | 作用范围 |
+| --- | --- | --- | --- |
+| `GPUSTACK_DISABLE_TRACING` | 禁用 GPUStack 管理的追踪上报和内置 Tempo。 | `false` | Server & Worker |
+| `GPUSTACK_TRACE_OTLP_ENDPOINT` | 外部追踪接收端的 OTLP/gRPC `host:port`。配置后替代默认的内置 Tempo 接收端。 | — | Server & Worker |
+| `GPUSTACK_TRACE_ADVERTISE_ENDPOINT` | 新生成的 Worker 注册命令中使用的外部 OTLP/gRPC 接收端地址，格式为 `host:port`。启用 Server 追踪写入 API 时（包括使用内置 Tempo 时），GPUStack 会忽略此设置。 | — | Server |
+| `GPUSTACK_TRACE_QUERY_URL` | 部署详情查询 Trace 使用的 Tempo HTTP(S) 基础 URL。 | — | Server |
+| `GPUSTACK_LOG_OTLP_ENDPOINT` | 完整的 OTLP/HTTP 日志写入 URL，例如 `http://<collector-host>:4318/v1/logs`。设置后启用结构化日志上报。 | — | Server & Worker |
+| `GPUSTACK_LOG_REDACT_PATTERNS` | 由非空 RE2 正则表达式组成的 JSON 数组，用于掩码上报日志中的匹配内容。参见[对上报日志脱敏](user-guide/observability.md#redact-exported-logs)。 | `[]` | Server & Worker |
+
+### 追踪存储配置 { #trace-storage-configuration }
+
+| 变量 | 描述 | 默认值 | 作用范围 |
+| --- | --- | --- | --- |
+| `GPUSTACK_BUILTIN_TEMPO_OTLP_LISTEN_ADDRESS` | Docker 内置 Tempo 的 OTLP/gRPC 接收端监听的 IP 地址（默认端口为 `4317`）。使用远程 Worker 时保留默认回环地址。Worker 的本地追踪代理通过需要认证的 Server API 转发 Span，Tempo 客户端证书保留在 Server 上。 | `127.0.0.1` | Server |
+| `GPUSTACK_BUILTIN_TEMPO_RETENTION` | Docker 内置 Tempo 的块保留时间。请使用正数的 Go 时长，例如 `72h`。值无效时会记录警告并采用 `168h`。参见[推理日志和追踪](user-guide/observability.md#inference-logs-and-traces)。 | `168h` | Server |
+
 ### 用量跟踪配置 { #usage-tracking-configuration }
 
 | 变量                                           | 说明                                                                                                                                                                                                                                        | 默认值      | 适用对象 |
@@ -130,6 +151,8 @@ TLS 协议版本配置会写入 `GPUSTACK_GATEWAY_MIRROR_INGRESS_NAME` 指定的
 | `GPUSTACK_USAGE_EVENTS_ARCHIVE_CRON`               | 资源事件归档器定期扫描使用的 Cron 表达式（UTC）。无论此计划如何设置，归档器也会在 Server 启动时执行一次。                                                                                               | `30 3 * * *` | Server     |
 | `GPUSTACK_USAGE_EVENTS_ARCHIVE_BATCH_SIZE`         | 资源事件每批归档迁移的行数。                                                                                                                                                                                            | `5000`       | Server     |
 | `GPUSTACK_USAGE_BREAKDOWN_MAX_NO_PAGINATION_ROWS`  | 不分页（`page=-1`）的明细分组查询最多可返回的桶数；趋势图和导出会一次获取完整序列。超出限制的请求会被拒绝（HTTP 400），不会静默截断。调高可支持更宽范围的仪表盘，调低可限制内存使用。       | `50000`      | Server     |
+| `GPUSTACK_USAGE_EXPORT_MAX_ROWS` | 用量导出中单个工作表的最大行数，各工作表分别计算。超出时导出会被拒绝；若请求设置了 `split: auto`，则拆分为多个文件打包为一个归档返回，归档总行数可以超过此值。数据库仍需先计算每个完整结果，调大时请谨慎。 | `100000` | Server |
+| `GPUSTACK_USAGE_EXPORT_SOFT_ROWS` | 最大工作表的行数超过此值时，UI 提示用量导出可能耗时较长，导出仍会执行。 | `10000` | Server |
 
 !!! note "`GPUSTACK_TIMEZONE` 的适用范围与夏令时"
 
@@ -190,6 +213,7 @@ TLS 协议版本配置会写入 `GPUSTACK_GATEWAY_MIRROR_INGRESS_NAME` 指定的
 |------------------------------------------------------------------|---------------------------------------------------------------------------------------------------------------------------------|---------|----------------|
 | `GPUSTACK_WORKER_HEARTBEAT_INTERVAL`                             | Worker 心跳间隔，单位为秒。                                                                                           | `30`    | Worker         |
 | `GPUSTACK_WORKER_STATUS_SYNC_INTERVAL`                           | Worker 状态同步间隔，单位为秒。                                                                              | `30`    | Worker         |
+| `GPUSTACK_KV_TRANSFER_IFNAME`                                    | Worker 启动时读取此变量，用来指定内置 vLLM NIXL 和 SGLang NIXL 部署的 KV 传输接口。示例包括 Linux 接口 `ens5f0`、RDMA HCA 端口 `mlx5_2:1`，以及以逗号分隔的设备列表 `ens5f0,ens6f0`。参见 [KV 传输接口](user-guide/pd-disaggregation.md#the-kv-transfer-interface)。 | (empty) | Worker         |
 | `GPUSTACK_WORKER_UNREACHABLE_CHECK_MODE`                         | Worker 不可达检测模式。可选值：`auto`、`enabled`、`disabled`。`auto` 在 Worker 数量 > 50 时禁用检测。            | `auto`  | Server         |
 | `GPUSTACK_WORKER_HEARTBEAT_GRACE_PERIOD`                         | Worker 心跳宽限期，单位为秒。                                                                                       | `150`   | Server         |
 | `GPUSTACK_MODEL_INSTANCE_RESCHEDULE_GRACE_PERIOD`                | 模型实例重新调度宽限期，单位为秒。                                                                              | `300`   | Server         |
@@ -201,6 +225,7 @@ TLS 协议版本配置会写入 `GPUSTACK_GATEWAY_MIRROR_INGRESS_NAME` 指定的
 | `GPUSTACK_MODEL_INSTANCE_HEALTH_CHECK_INTERVAL`                  | 模型实例健康检查间隔，单位为秒。                                                                                | `3`     | Worker         |
 | `GPUSTACK_DISABLE_OS_FILELOCK`                                   | 禁用操作系统文件锁。                                                                                                           | `false` | Worker         |
 | `GPUSTACK_ENABLE_CUDA_MINOR_VERSION_COMPATIBILITY`               | 允许较低 CUDA 次版本的设备运行较高次版本的镜像。可在 Worker 上全局设置，或针对单个模型设置；模型级设置优先。 | `false` | Worker & 模型 |
+| `GPUSTACK_HOST_IPC` | 推理容器是否加入宿主机 IPC 命名空间。未设置时，仅挂载了[缓存服务](user-guide/cache-service-management.md)的部署使用 host IPC（其 CUDA-IPC 零拷贝传输需要）。可在 Worker 全局或单个模型上设置 `true`/`false` 覆盖默认行为（模型级优先），例如在 PodSecurity 策略拒绝 `hostIPC` Pod 的 Kubernetes 集群上设为 `false`，此时缓存回退为主机内存拷贝。使用 host IPC 时 Docker 会忽略 `shm_size`。也可通过缓存服务的 env 作用于缓存服务容器。 | (empty) | Worker & 模型 |
 | `GPUSTACK_RESTART_IN_FLIGHT_LAPSE_SECONDS`                       | 首次重启仍在重建期间，`POST /models/{id}/restart` 持续以 HTTP 409 拒绝第二次请求的时长。没有此保护时，第二次拆除会删除首次重启刚创建的替代实例。保护会自动失效，使始终无法达到 `running` 状态的部署仍可再次重启；此值应长于需要拉取镜像并从磁盘读取权重的冷启动时间。 | `900`   | Server         |
 | `GPUSTACK_SERVE_LOG_MAX_BYTES`                                   | 单个推理服务日志在一次重启期间的字节预算。超出后保留头部，轮转尾部，并在两者之间插入标记。`0` 表示取消限制。 | `67108864` | Worker |
 | `GPUSTACK_SERVE_LOG_HEAD_BYTES`                                  | 上述预算中为日志头部保留的字节数，头部只写入一次，不再改写。最大为总预算的一半；`0` 表示仅保留第一行。 | `8388608` | Worker |
@@ -225,7 +250,7 @@ TLS 协议版本配置会写入 `GPUSTACK_GATEWAY_MIRROR_INGRESS_NAME` 指定的
 | `GPUSTACK_MODEL_RAM_CLAIM`                                | 用户声明的模型 RAM 需求（单位为 Byte），供调度器进行容量规划。                                                                                                                                                                                                                         | (empty) | 模型          |
 | `GPUSTACK_MODEL_VRAM_CLAIM`                               | 用户声明的模型 VRAM 需求（单位为 Byte），供调度器进行容量规划。                                                                                                                                                                                                                        | (empty) | 模型          |
 | `GPUSTACK_APPLY_QWEN3_RERANKER_TEMPLATES`                 | 向请求体应用 Qwen3 reranker 模板。使用方法请参阅 https://huggingface.co/Qwen/Qwen3-Reranker-0.6B。                                                                                                                                                                                                    | (empty) | 模型          |
-| `GPUSTACK_SKIP_MODEL_EVALUATION`                          | 在部署时跳过模型评估或验证步骤。                                                                                                                                                                                                                                                            | (empty) | 模型          |
+| `GPUSTACK_SKIP_MODEL_EVALUATION`                          | 在部署顶层 `env` 中设置非空值（例如 `1`），模型元数据评估出错时仍可继续预检。模型目录的规格可以提供该变量的默认值。预检照常校验输入，并在条件允许时估算资源需求。对于 PD，此设置还会跳过 P/D 配对检查和早期卡型检查。实际调度和启动时的检查照常执行。 | (empty) | 模型          |
 | `GPUSTACK_MANUAL_DP` | GPUStack 2.3.1 之后新增。设为 `1`，可在新版 vLLM MP 部署中保留通过多个独立部署手动部署 DP 的方式。 | `0` | 模型 |
 | `GPUSTACK_SKIP_GPU_COUNT_CHECK`                           | 跳过“手动选择的 GPU 数量必须等于并行 world size（tp×pp×dp）”的验证。仅在手动选择 GPU 时生效，不影响自动调度。适用于并行参数有意不同于所选 GPU 数量的手动单节点部署。 | (empty) | 模型          |
 | `GPUSTACK_DISABLE_METRICS`                                | 禁用模型指标的暴露和采集。                                                                                                                                                                                                                                                                        | (empty) | 模型          |

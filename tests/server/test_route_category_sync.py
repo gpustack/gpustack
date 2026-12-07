@@ -30,6 +30,11 @@ from sqlalchemy.ext.asyncio import create_async_engine
 from sqlalchemy.orm import selectinload
 from sqlmodel.ext.asyncio.session import AsyncSession
 
+from gpustack.schemas.model_provider import (
+    ModelProvider,
+    ModelProviderTypeEnum,
+    TypesafeConfig,
+)
 from gpustack.schemas.model_routes import ModelRoute, ModelRouteTarget
 from gpustack.schemas.models import Model, SourceEnum
 from gpustack.schemas.principals import Principal, PrincipalType
@@ -58,6 +63,7 @@ async def db():
         await conn.run_sync(Model.__table__.create)
         await conn.run_sync(ModelRoute.__table__.create)
         await conn.run_sync(ModelRouteTarget.__table__.create)
+        await conn.run_sync(ModelProvider.__table__.create)
 
     async def seed(*rows):
         async with AsyncSession(engine) as writer:
@@ -296,6 +302,65 @@ async def test_model_meta_cannot_forge_a_derived_key(db):
     assert (await ModelRoute.one_by_id(db, 1)).meta["lb_mode"] == "weighted"
 
 
+def _typesafe_provider() -> ModelProvider:
+    return ModelProvider(
+        id=2,
+        name="jev",
+        owner_principal_id=1,
+        config=TypesafeConfig.model_validate(
+            {"type": ModelProviderTypeEnum.GPUSTACK_LB_TYPESAFE.value}
+        ),
+    )
+
+
+@pytest.mark.asyncio
+async def test_decision_image_declaration_follows_the_live_targets(db):
+    """The spelling is a property of the route's live targets, not of the
+    creator model alone: once the creator no longer targets its own route and
+    a typesafe provider does, the replace must publish ``assets`` instead of
+    copying the creator's stale ``images`` over it."""
+    gone = _target()
+    gone.deleted_at = datetime.now(timezone.utc).replace(tzinfo=None)
+    await db.seed(
+        _model(meta={"decision_image_input": "images"}),
+        _route(meta={"decision_image_input": "images"}),
+        gone,
+        ModelRouteTarget(
+            id=2,
+            name="m-jev",
+            route_name="m",
+            route_id=1,
+            provider_id=2,
+            weight=100,
+        ),
+        _typesafe_provider(),
+    )
+
+    model = await _as_reconcile_does(db, 1)
+    await sync_categories_and_meta(db, model, _updated(model))
+
+    assert (await ModelRoute.one_by_id(db, 1)).meta["decision_image_input"] == "assets"
+
+
+@pytest.mark.asyncio
+async def test_a_cleared_declaration_is_removed_with_its_target(db):
+    """A deployment that stops declaring a spelling must not leave the route
+    publishing the value it used to: nothing on the route declares one, so
+    the key goes."""
+    await db.seed(
+        _model(meta={"max_model_len": 8192}),
+        _route(meta={"decision_image_input": "assets", "keep": 1}),
+        _target(),
+    )
+
+    model = await _as_reconcile_does(db, 1)
+    await sync_categories_and_meta(db, model, _updated(model))
+
+    meta = (await ModelRoute.one_by_id(db, 1)).meta
+    assert "decision_image_input" not in meta
+    assert meta["max_model_len"] == 8192
+
+
 @pytest.mark.asyncio
 async def test_a_deletion_syncs_nothing(db):
     """The model row may already be gone; writing its categories anywhere would
@@ -345,3 +410,22 @@ async def test_a_soft_deleted_route_is_not_resurrected(db):
     await sync_categories_and_meta(db, model, _updated(model))
 
     assert (await ModelRoute.one_by_id(db, 1)).categories == []
+
+
+@pytest.mark.asyncio
+async def test_video_category_updates_only_automatically_created_route(db):
+    await db.seed(
+        _model(categories=["video"]),
+        _route(categories=["image"]),
+        _route(id=2, name="manual", created_model_id=None, categories=["image"]),
+        _target(),
+        _target(id=2, route_id=2),
+    )
+    model = await _as_reconcile_does(db, 1)
+    with patch(
+        "gpustack.server.controllers.ModelRouteService.update", new_callable=AsyncMock
+    ) as update:
+        await sync_categories_and_meta(db, model, _updated(model))
+    update.assert_awaited_once()
+    assert update.call_args.kwargs["model_route"].id == 1
+    assert update.call_args.kwargs["source"]["categories"] == ["video"]

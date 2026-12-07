@@ -1,4 +1,4 @@
-"""Model create and sparse update validate Router definitions in the owning Org."""
+"""Model create and update validate Router configuration in the owning Org."""
 
 from datetime import datetime, timezone
 from types import SimpleNamespace
@@ -11,16 +11,25 @@ from httpx import ASGITransport, AsyncClient
 from gpustack.api.exceptions import register_handlers
 from gpustack.routes import models
 from gpustack.schemas.inference_backend import InferenceBackend
-from gpustack.schemas.models import Model, RoleSpec, DisaggregationSpec
+from gpustack.schemas.models import BackendEnum, Model, RoleSpec, DisaggregationSpec
 from gpustack.schemas.principals import PrincipalType
 from gpustack.server.deps import get_session, get_tenant_context
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('operation', ['create', 'update'])
-@pytest.mark.parametrize('valid_org_command', [True, False])
-async def test_pd_model_routes_validate_the_owning_org_backend(
-    monkeypatch, operation, valid_org_command
+@pytest.mark.parametrize('independent_engines', [False, True])
+@pytest.mark.parametrize(
+    'valid_org_command, cpu, error',
+    [
+        pytest.param(True, None, None, id='valid'),
+        pytest.param(False, None, 'ORG_UNDECLARED', id='invalid-command'),
+        pytest.param(True, 'inf', 'CPU request must be finite', id='infinite-cpu'),
+        pytest.param(True, 'nan', 'CPU request must be finite', id='nan-cpu'),
+    ],
+)
+async def test_pd_model_routes_validate_router_configuration(
+    monkeypatch, operation, independent_engines, valid_org_command, cpu, error
 ):
     payload = {
         'name': 'pd',
@@ -38,6 +47,15 @@ async def test_pd_model_routes_validate_the_owning_org_backend(
         'disaggregation': {'mode': 'custom'},
         'enable_model_route': False,
     }
+    engines = {}
+    if independent_engines:
+        payload.update(
+            backend='org-prefill',
+            image_name=None,
+            run_command=None,
+        )
+        payload['roles'][1]['backend'] = 'org-decode'
+        engines = {'org-prefill': BackendEnum.VLLM, 'org-decode': BackendEnum.SGLANG}
     stored = Model(
         id=7,
         owner_principal_id=42,
@@ -51,6 +69,8 @@ async def test_pd_model_routes_validate_the_owning_org_backend(
         roles=[RoleSpec.model_validate(role) for role in payload['roles']],
         disaggregation=DisaggregationSpec.model_validate(payload['disaggregation']),
     )
+    if cpu is not None:
+        payload['roles'][-1]['resources'] = {'cpu': cpu}
     platform = InferenceBackend(
         backend_name='router-custom', default_run_command='router {{PLATFORM_ONLY}}'
     )
@@ -63,11 +83,18 @@ async def test_pd_model_routes_validate_the_owning_org_backend(
             else 'router {{ORG_UNDECLARED}}'
         ),
     )
-    lookup = AsyncMock(
-        side_effect=lambda session, fields: (
-            owner if fields['owner_principal_id'] == 42 else platform
+
+    def lookup_definition(session, fields):
+        name, owner_id = fields['backend_name'], fields['owner_principal_id']
+        if name == 'router-custom':
+            return owner if owner_id == 42 else platform
+        return InferenceBackend(
+            backend_name=name,
+            owner_principal_id=owner_id,
+            backend_family=engines[name] if owner_id == 42 else None,
         )
-    )
+
+    lookup = AsyncMock(side_effect=lookup_definition)
     monkeypatch.setattr(InferenceBackend, 'one_by_fields', lookup)
     session = MagicMock(commit=AsyncMock(), rollback=AsyncMock())
     ctx = SimpleNamespace(
@@ -101,26 +128,29 @@ async def test_pd_model_routes_validate_the_owning_org_backend(
         if operation == 'create':
             response = await client.post('/v2/models', json=payload)
         else:
-            response = await client.put(
-                '/v2/models/7',
-                json={
-                    'name': 'pd',
-                    'source': 'local_path',
-                    'local_path': '/model',
-                    'description': 'edited',
-                },
-            )
-    assert response.status_code == (200 if valid_org_command else 400), response.text
-    assert [call.args[1]['owner_principal_id'] for call in lookup.call_args_list] == [
-        None,
-        42,
+            update = {
+                'name': 'pd',
+                'source': 'local_path',
+                'local_path': '/model',
+                'description': 'edited',
+            }
+            if cpu is not None:
+                update['roles'] = payload['roles']
+            response = await client.put('/v2/models/7', json=update)
+    assert response.status_code == (400 if error else 200), response.text
+    assert [call.args[1] for call in lookup.call_args_list] == [
+        {'backend_name': backend, 'owner_principal_id': scope}
+        for backend in [*engines, 'router-custom']
+        for scope in (None, 42)
     ]
-    if valid_org_command:
+    if error is None:
         assert response.json()['owner_principal_id'] == 42
+        assert response.json()['backend'] == payload['backend']
         (persist if operation == 'create' else save).assert_awaited_once()
         session.commit.assert_awaited_once()
     else:
-        assert 'ORG_UNDECLARED' in response.text
+        assert response.json()['reason'] == 'BadRequest'
+        assert error in response.json()['message']
         assert 'PLATFORM_ONLY' not in response.text
         persist.assert_not_awaited()
         save.assert_not_awaited()

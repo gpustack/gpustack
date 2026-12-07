@@ -14,13 +14,11 @@ it and do not use these.
 
 import asyncio
 import http
-import json
 import logging
 from contextlib import aclosing, asynccontextmanager, suppress
 from typing import Any, AsyncIterator, Callable, List, Optional, Tuple
 
 from fastapi import Request
-from fastapi.encoders import jsonable_encoder
 from kubernetes_asyncio import client
 from sqlalchemy import func
 from sqlmodel.ext.asyncio.session import AsyncSession
@@ -43,6 +41,7 @@ from gpustack.gpu_instances.cluster_apis_util import principal_namespace_identif
 from gpustack.schemas import Cluster
 from gpustack.schemas.clusters import is_gpu_service_cluster
 from gpustack.schemas.principals import PLATFORM_PRINCIPAL_NAME, Principal
+from gpustack.server.coordinator.base import encode_watch_event
 from gpustack.server.bus import Event, EventType
 
 logger = logging.getLogger(__name__)
@@ -287,7 +286,7 @@ async def watch_event_stream(
             if mapped is None:
                 continue
             event = Event(type=mapped, data=to_public(obj))
-            yield json.dumps(jsonable_encoder(event), separators=(",", ":")) + "\n\n"
+            yield encode_watch_event(event)
     finally:
         producer.cancel()
         with suppress(asyncio.CancelledError):

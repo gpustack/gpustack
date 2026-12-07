@@ -23,13 +23,15 @@
 # - HIGRESS_APISERVER_VERSION: Version of Higress API server to use.
 ARG PYTHON_VERSION=3.11
 ARG GPUSTACK_BASE_IMAGE=base
-ARG GPUSTACK_OPERATOR_VERSION=v0.11.2
+ARG GPUSTACK_OPERATOR_VERSION=v0.12.2
 ARG GPUSTACK_RUNTIME_ROCM_VERSION=7.0.2
 ARG GPUSTACK_RUNTIME_DOCKER_MIRRORED_NAME_FILTER_LABELS
 ARG HIGRESS_VERSION=2.1.9
 ARG HIGRESS_APISERVER_VERSION=0.0.26
 ARG PROMETHEUS_VERSION=3.5.1
 ARG GRAFANA_VERSION=12.2.4
+ARG ALLOY_VERSION=v1.22.0
+ARG TEMPO_VERSION=2.10.10
 
 # Stage Base
 #
@@ -42,6 +44,9 @@ FROM gpustack/mirrored-higress-api-server:${HIGRESS_APISERVER_VERSION} AS apiser
 FROM gpustack/mirrored-higress-higress:${HIGRESS_VERSION} AS controller
 FROM gpustack/mirrored-higress-pilot:${HIGRESS_VERSION} AS pilot
 FROM gpustack/mirrored-higress-gateway:${HIGRESS_VERSION} AS gateway
+FROM grafana/alloy:${ALLOY_VERSION} AS alloy
+FROM grafana/tempo:${TEMPO_VERSION} AS tempo
+
 FROM ubuntu:24.04@sha256:d1e2e92c075e5ca139d51a140fff46f84315c0fdce203eab2807c7e495eff4f9 AS base
 SHELL ["/bin/bash", "-eo", "pipefail", "-c"]
 
@@ -441,6 +446,9 @@ RUN --mount=type=bind,from=apiserver,source=/apiserver,dst=/mnt/apiserver,rw \
 EOF
 # Initialize configurations
 COPY pack/rootfs/ /
+COPY charts/gpustack-chart/files/alloy/common.alloy /etc/gpustack/logging/common.alloy
+COPY --from=alloy /bin/alloy /usr/local/bin/alloy
+COPY --from=tempo /tempo /usr/local/bin/tempo
 COPY docker-compose/grafana/grafana_dashboards/ /etc/dashboards/
 ## END Install Higress standalone components
 
@@ -798,6 +806,8 @@ ARG GPUSTACK_RUNTIME_DOCKER_MIRRORED_NAME_FILTER_LABELS
 ## GPUSTACK_RUNTIME_DOCKER_IMAGE_NO_PULL_VISUALIZATION=true: Disable visualizating image pull progress, instead using simple logs.
 ## GPUSTACK_RUNTIME_DOCKER_MIRRORED_NAME_FILTER_LABELS: Configure filter labels for mirrored deployment.
 ## GPUSTACK_RUNTIME_DEPLOY_MIRRORED_DEPLOYMENT_IGNORE_VOLUMES: Declare volumes to be ignored during mirrored deployment.
+##     /host is the worker's read-only host-root mount; mirroring it into model
+##     pods would hand them the whole host filesystem.
 ## GPUSTACK_RUNTIME_DEPLOY_MIRRORED_DEPLOYMENT_IGNORE_ENVIRONMENTS: Declare environments to be ignored during mirrored deployment.
 ##     NVIDIA_MIG_CONFIG_DEVICES/NVIDIA_MIG_MONITOR_DEVICES are MIG capability declarations
 ##     set on the worker for MIG visibility; they are only legal in a privileged container,
@@ -805,7 +815,7 @@ ARG GPUSTACK_RUNTIME_DOCKER_MIRRORED_NAME_FILTER_LABELS
 ENV GPUSTACK_RUNTIME_LOG_EXCEPTION="false" \
     GPUSTACK_RUNTIME_DEPLOY_CDI_SPECS_DIRECTORY="/var/run/cdi" \
     GPUSTACK_RUNTIME_DEPLOY_MIRRORED_DEPLOYMENT="true" \
-    GPUSTACK_RUNTIME_DEPLOY_MIRRORED_DEPLOYMENT_IGNORE_VOLUMES="/var/run/cdi;${GPUSTACK_RUNTIME_DEPLOY_MIRRORED_DEPLOYMENT_IGNORE_VOLUMES}" \
+    GPUSTACK_RUNTIME_DEPLOY_MIRRORED_DEPLOYMENT_IGNORE_VOLUMES="/host;/var/run/cdi;${GPUSTACK_RUNTIME_DEPLOY_MIRRORED_DEPLOYMENT_IGNORE_VOLUMES}" \
     GPUSTACK_RUNTIME_DEPLOY_MIRRORED_DEPLOYMENT_IGNORE_ENVIRONMENTS="NVIDIA_MIG_CONFIG_DEVICES;NVIDIA_MIG_MONITOR_DEVICES" \
     GPUSTACK_RUNTIME_DEPLOY_CORRECT_RUNNER_IMAGE="false" \
     GPUSTACK_RUNTIME_DOCKER_IMAGE_NO_PULL_VISUALIZATION="true" \

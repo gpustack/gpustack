@@ -22,6 +22,7 @@ from gpustack.policies.utils import (
     estimate_model_vram,
     get_computed_ram_claim,
     get_model_ram_claim,
+    should_skip_gpu_count_check,
 )
 from gpustack.schemas.models import (
     BackendEnum,
@@ -351,6 +352,38 @@ async def test_backend_version_estimates_qwen_ple_resources(version, image):
     assert get_model_ram_claim(m, offloaded) == 51200000000
     # Estimation preserves the runtime version selection, including Auto.
     assert m.backend_version == version
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "family, parameters, expected_ram",
+    [
+        (BackendEnum.VLLM, ["--quantization=FP8"], 2 * TABLE_BYTES),
+        (BackendEnum.SGLANG, [], TABLE_BYTES),
+        (None, [], 0),
+    ],
+)
+@pytest.mark.parametrize("version", [None, "0.20.0", "26.0.0", "nightly"])
+async def test_community_lookup_ram_and_vram_estimates(
+    family, parameters, expected_ram, version
+):
+    metadata = lookup_config("Qwen4ExpForCausalLM")
+    metadata.quantization_config["ignored_layers"] = [
+        "model.layers.1.ple.ple_embedding.ngram_embedding"
+    ]
+    m = model(backend_parameters=parameters)
+    m.backend = "community-ple"
+    m.backend_version = version
+
+    offloaded = estimate_offloaded_lookup_bytes(
+        m, metadata, backend_family=family or m.backend
+    )
+    with patch("gpustack.policies.utils.get_model_weight_size", return_value=30 * GIB):
+        vram = await estimate_model_vram(m, offloaded_weights=offloaded)
+
+    assert get_model_ram_claim(m, offloaded) == expected_ram
+    assert vram == int((30 * GIB - expected_ram) * 1.2) + 2 * GIB
+    assert m.backend == "community-ple"
 
 
 @pytest.mark.parametrize("nested", [False, True])
@@ -943,6 +976,32 @@ async def test_multinode_reserves_ram_on_every_worker(config, manual, ram):
     for worker in workers:
         assert resources.allocated(worker.id).ram == TABLE_RAM
         assert resources.allocatable(worker).ram == max(0, ram * GIB - TABLE_RAM)
+
+
+@pytest.mark.parametrize(
+    "family, manual_select, env, expected",
+    [
+        (BackendEnum.VLLM, True, {"GPUSTACK_MANUAL_DP": "1"}, True),
+        (BackendEnum.VLLM, True, {"GPUSTACK_MANUAL_DP": "false"}, False),
+        (BackendEnum.VLLM, False, {"GPUSTACK_MANUAL_DP": "1"}, False),
+        (BackendEnum.SGLANG, True, {"GPUSTACK_MANUAL_DP": "1"}, False),
+        (None, True, {"GPUSTACK_MANUAL_DP": "1"}, False),
+        (None, True, {"GPUSTACK_SKIP_GPU_COUNT_CHECK": " Yes "}, True),
+        (None, False, {"GPUSTACK_SKIP_GPU_COUNT_CHECK": "on"}, False),
+    ],
+)
+def test_manual_gpu_count_bypass_uses_bound_family(
+    family, manual_select, env, expected
+):
+    m = model(
+        gpu_selector=GPUSelector(gpu_ids=["worker:cuda:0"]) if manual_select else None,
+        env=env,
+    )
+    m.backend = "community-engine"
+
+    assert (
+        should_skip_gpu_count_check(m, backend_family=family or m.backend) is expected
+    )
 
 
 @pytest.mark.asyncio
@@ -2376,12 +2435,20 @@ def test_sglang_model_overrides_preserve_checkpoint_lookup_deduction(
     assert estimate_offloaded_lookup_bytes(m, lookup_config(architecture)) == expected
 
 
-def test_sglang_engram_precision_must_match_runtime_storage():
+@pytest.mark.parametrize("backend", [BackendEnum.SGLANG, "community-sglang"])
+def test_sglang_engram_precision_must_match_runtime_storage(backend):
     m = model(backend_parameters=['--engram-config={"placement":"cpu"}'])
-    m.backend = BackendEnum.SGLANG
+    m.backend = backend
     metadata = lookup_config()
+    assert (
+        estimate_offloaded_lookup_bytes(m, metadata, backend_family=BackendEnum.SGLANG)
+        == TABLE_BYTES
+    )
     metadata.quantization_config["engram_embed_quant"] = "mxfp4"
-    assert estimate_offloaded_lookup_bytes(m, metadata) == 0
+    assert (
+        estimate_offloaded_lookup_bytes(m, metadata, backend_family=BackendEnum.SGLANG)
+        == 0
+    )
 
 
 @pytest.mark.parametrize(

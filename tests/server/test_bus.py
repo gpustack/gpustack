@@ -1,5 +1,8 @@
+import ast
 import asyncio
 import logging
+from dataclasses import replace
+from pathlib import Path
 from typing import Optional
 from unittest.mock import patch
 
@@ -7,8 +10,43 @@ import pytest
 from sqlmodel import SQLModel
 from sqlalchemy.orm import Session
 
-from gpustack.mixins.active_record import CommitEvent, send_post_commit_events
+from gpustack.mixins.active_record import (
+    ActiveRecordMixin,
+    CommitEvent,
+    send_post_commit_events,
+)
 
+from gpustack.schemas.cache_services import (
+    CacheService,
+    CacheServiceInstance,
+    CacheServiceStateEnum,
+)
+from gpustack.schemas.gpu_instance_persistent_volume_types import (
+    GPUInstancePersistentVolumeType,
+    GPUInstancePersistentVolumeTypeSpec,
+)
+from gpustack.schemas.gpu_instance_persistent_volumes import (
+    GPUInstancePersistentVolume,
+    GPUInstancePersistentVolumePhase,
+    GPUInstancePersistentVolumeSpec,
+    GPUInstancePersistentVolumeStatus,
+)
+from gpustack.schemas.gpu_instance_ssh_public_keys import (
+    GPUInstanceSSHPublicKey,
+    GPUInstanceSSHPublicKeySpec,
+)
+from gpustack.schemas.gpu_instance_templates import (
+    GPUInstanceSpecTemplate,
+    GPUInstanceTemplate,
+)
+from gpustack.schemas.gpu_instance_types import (
+    GPUInstanceType,
+    GPUInstanceTypeSpec,
+)
+from gpustack.schemas.gpu_instances import (
+    GPUInstance,
+    GPUInstanceSpec,
+)
 from gpustack.server.bus import (
     Event,
     EventBus,
@@ -17,7 +55,11 @@ from gpustack.server.bus import (
     event_field,
     resolve_event_id,
 )
-from gpustack.server.coordinator.cache import clear_all_caches, get_change_detector
+from gpustack.server.coordinator.cache import (
+    EventCacheManager,
+    clear_all_caches,
+    get_change_detector,
+)
 
 
 @pytest.mark.asyncio
@@ -326,6 +368,15 @@ def _crossed_instances(event: Event) -> Event:
     return Event.from_dict(event.to_dict())
 
 
+def test_unknown_diff_is_preserved_by_replace_and_stays_local():
+    event = Event(type=EventType.UPDATED, data={"id": 17}, changes_unknown=True)
+
+    assert replace(event).changes_unknown
+    assert event == replace(event, changes_unknown=False)
+    assert "changes_unknown" not in event.to_dict()
+    assert not _crossed_instances(event).changes_unknown
+
+
 def test_cross_instance_delete_payload_is_id_only():
     """The shape every consumer has to tolerate, pinned.
 
@@ -467,6 +518,489 @@ def test_every_configurable_content_source_is_registered():
     ):
         topic = model.__name__.lower()
         assert get_model_for_topic(topic) is model, topic
+
+
+def test_every_gpu_service_model_is_registered():
+    """Every GPU service resource has leader controllers, metering subscribers,
+    or watch streams, while writes can land on any server replica."""
+    from gpustack.server.coordinator.models import get_model_for_topic
+
+    for model in (
+        GPUInstance,
+        GPUInstancePersistentVolume,
+        GPUInstancePersistentVolumeType,
+        GPUInstanceSSHPublicKey,
+        GPUInstanceTemplate,
+        GPUInstanceType,
+    ):
+        topic = model.__name__.lower()
+        assert get_model_for_topic(topic) is model, topic
+
+
+def _is_model_name(name: str) -> bool:
+    return bool(name) and name[0].isupper() and not name.isupper()
+
+
+def _direct_subscribed_model(call: ast.Call) -> Optional[str]:
+    if (
+        isinstance(call.func, ast.Attribute)
+        and call.func.attr in ("subscribe", "streaming")
+        and isinstance(call.func.value, ast.Name)
+    ):
+        return call.func.value.id
+    if isinstance(call.func, ast.Name) and call.func.id == "tenant_streaming":
+        model_arg = call.args[0] if call.args else None
+        if model_arg is None:
+            model_arg = next(
+                (kw.value for kw in call.keywords if kw.arg == "model"), None
+            )
+        if isinstance(model_arg, ast.Name):
+            return model_arg.id
+    return None
+
+
+def _indirect_subscribed_attrs(class_node: ast.ClassDef) -> set:
+    attrs = set()
+    for node in ast.walk(class_node):
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr in ("subscribe", "streaming")
+            and isinstance(node.func.value, ast.Attribute)
+            and isinstance(node.func.value.value, ast.Name)
+            and node.func.value.value.id in ("self", "cls")
+        ):
+            attrs.add(node.func.value.attr)
+    return attrs
+
+
+def _class_attr_model(class_node: ast.ClassDef, attr: str) -> Optional[str]:
+    for stmt in class_node.body:
+        if isinstance(stmt, ast.Assign):
+            targets = [t.id for t in stmt.targets if isinstance(t, ast.Name)]
+            value = stmt.value
+        elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
+            targets = [stmt.target.id]
+            value = stmt.value
+        else:
+            continue
+        if attr in targets and isinstance(value, ast.Name) and _is_model_name(value.id):
+            return value.id
+    return None
+
+
+def _inherits_from(classes_by_name: dict, class_name: str, ancestor: str) -> bool:
+    seen = set()
+    stack = [class_name]
+    while stack:
+        current = stack.pop()
+        if current == ancestor:
+            return True
+        if current in seen:
+            continue
+        seen.add(current)
+        for cls_node in classes_by_name.get(current, ()):
+            for base in cls_node.bases:
+                if isinstance(base, ast.Name):
+                    stack.append(base.id)
+                elif isinstance(base, ast.Attribute):
+                    stack.append(base.attr)
+    return False
+
+
+def _collect_subscribed_topics(root: Path) -> set:
+    topics = set()
+    classes_by_name: dict = {}
+    indirect_bases = set()
+
+    for path in root.rglob("*.py"):
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ClassDef):
+                classes_by_name.setdefault(node.name, []).append(node)
+                for attr in _indirect_subscribed_attrs(node):
+                    indirect_bases.add((node.name, attr))
+            elif isinstance(node, ast.Call):
+                model_name = _direct_subscribed_model(node)
+                if model_name and _is_model_name(model_name):
+                    topics.add(model_name.lower())
+
+    for base_name, attr in indirect_bases:
+        for class_name, class_nodes in classes_by_name.items():
+            if not _inherits_from(classes_by_name, class_name, base_name):
+                continue
+            for class_node in class_nodes:
+                model_name = _class_attr_model(class_node, attr)
+                if model_name:
+                    topics.add(model_name.lower())
+
+    return topics
+
+
+def test_every_subscribed_model_is_registered():
+    """Guard against adding a .subscribe() / .streaming() / tenant_streaming()
+    caller (direct or via self.MODEL class attributes) without registering the
+    model's topic in _ModelRegistry."""
+    from gpustack.server.coordinator.models import get_model_for_topic
+
+    # Models that intentionally do not cross server instances via _ModelRegistry:
+    # - GPUDevice: read-only SQL view over workers, not published on 'gpudevice'.
+    # - ResourceEvent: produced and consumed exclusively on the leader process.
+    exempt = {"gpudevice", "resourceevent"}
+
+    root = Path(__file__).resolve().parents[2] / "gpustack"
+    subscribed_topics = _collect_subscribed_topics(root)
+
+    missing = sorted(
+        topic
+        for topic in subscribed_topics - exempt
+        if get_model_for_topic(topic) is None
+    )
+    assert missing == [], f"Subscribed topics missing from _ModelRegistry: {missing}"
+
+
+def test_subscribed_topic_collector_resolves_subclass_model_attr(tmp_path):
+    """Ensure base-class ``self.MODEL.subscribe(...)`` and keyword-arg
+    ``tenant_streaming(model=...)`` both resolve their model topics."""
+    (tmp_path / "controllers.py").write_text(
+        "class BaseController:\n"
+        "    MODEL = None\n"
+        "    async def start(self):\n"
+        "        async for _ in self.MODEL.subscribe(source='test'):\n"
+        "            pass\n\n"
+        "class WidgetController(BaseController):\n"
+        "    MODEL = UnregisteredWidget\n\n"
+        "def route(ctx):\n"
+        "    return tenant_streaming(model=KeywordWidget, ctx=ctx)\n",
+        encoding="utf-8",
+    )
+
+    assert _collect_subscribed_topics(tmp_path) == {
+        "unregisteredwidget",
+        "keywordwidget",
+    }
+
+
+@pytest.fixture(
+    params=[
+        (
+            GPUInstance,
+            {
+                "id": 101,
+                "name": "gi-1",
+                "owner_principal_id": 1,
+                "spec": GPUInstanceSpec(type_="gpu", image="busybox"),
+            },
+        ),
+        (
+            GPUInstancePersistentVolume,
+            {
+                "id": 102,
+                "name": "pv-1",
+                "owner_principal_id": 1,
+                "spec": GPUInstancePersistentVolumeSpec(type_="pvt-1", capacity="10Gi"),
+            },
+        ),
+        (
+            GPUInstancePersistentVolumeType,
+            {
+                "id": 103,
+                "name": "pvt-1",
+                "owner_principal_id": 1,
+                "spec": GPUInstancePersistentVolumeTypeSpec(),
+            },
+        ),
+        (
+            GPUInstanceSSHPublicKey,
+            {
+                "id": 104,
+                "name": "key-1",
+                "owner_principal_id": 1,
+                "spec": GPUInstanceSSHPublicKeySpec(data="ssh-ed25519 AAAA"),
+            },
+        ),
+        (
+            GPUInstanceTemplate,
+            {
+                "id": 105,
+                "name": "tpl-1",
+                "owner_principal_id": 1,
+                "spec": GPUInstanceSpecTemplate(image="busybox"),
+            },
+        ),
+        (
+            GPUInstanceType,
+            {
+                "id": 106,
+                "cluster_id": 1,
+                "name": "type-1",
+                "spec": GPUInstanceTypeSpec(),
+            },
+        ),
+    ],
+    ids=[
+        "gpuinstance",
+        "gpuinstancepersistentvolume",
+        "gpuinstancepersistentvolumetype",
+        "gpuinstancesshpublickey",
+        "gpuinstancetemplate",
+        "gpuinstancetype",
+    ],
+)
+def gpu_service_row(request):
+    model, fields = request.param
+    return model(**fields)
+
+
+@pytest.mark.asyncio
+async def test_cross_instance_gpu_service_creation_reaches_subscriber(gpu_service_row):
+    row = gpu_service_row
+    model = type(row)
+    topic = model.__name__.lower()
+    bus = EventBus()
+    subscriber = bus.subscribe(topic, source="test")
+
+    with (
+        patch("gpustack.server.coordinator.cache._cache_manager", EventCacheManager()),
+        patch("gpustack.server.db.async_session", _FakeSession),
+        patch.object(model, "one_by_id", return_value=row),
+    ):
+        await bus._process_coordinator_event(
+            Event(type=EventType.CREATED, data={"id": row.id}), topic
+        )
+        delivered = await asyncio.wait_for(subscriber.receive(), timeout=1)
+
+    assert delivered.type == EventType.CREATED
+    assert delivered.data is row
+
+
+@pytest.mark.parametrize(
+    "model, fields",
+    [
+        (
+            GPUInstance,
+            {
+                "id": 101,
+                "name": "gi-1",
+                "owner_principal_id": 1,
+                "spec": GPUInstanceSpec(type_="gpu", image="busybox"),
+            },
+        ),
+        (
+            GPUInstancePersistentVolume,
+            {
+                "id": 102,
+                "name": "pv-1",
+                "owner_principal_id": 1,
+                "spec": GPUInstancePersistentVolumeSpec(type_="pvt-1", capacity="10Gi"),
+            },
+        ),
+    ],
+    ids=["gpuinstance", "gpuinstancepersistentvolume"],
+)
+@pytest.mark.asyncio
+async def test_remote_gpu_service_delete_after_preload_delivers_cached_row(
+    model, fields
+):
+    from gpustack.server.server import Server
+
+    row = model(**fields)
+    topic = model.__name__.lower()
+    server = Server(config=None, worker_process=None)
+    server._coordinator = _FakeDistributedCoordinator()
+    bus = EventBus()
+    subscriber = bus.subscribe(topic, source="test")
+
+    with (
+        patch("gpustack.server.coordinator.cache._cache_manager", EventCacheManager()),
+        patch("gpustack.server.server.async_session", _FakeSession),
+        patch.object(ActiveRecordMixin, "all", return_value=[]),
+        patch.object(model, "all", return_value=[row]),
+        patch("gpustack.server.db.async_session", _FakeSession),
+        patch.object(model, "one_by_id", return_value=None),
+    ):
+        await server._preload_change_detector_cache()
+        await bus._process_coordinator_event(
+            Event(type=EventType.DELETED, data={"id": row.id}), topic
+        )
+        delivered = await asyncio.wait_for(subscriber.receive(), timeout=1)
+
+    assert delivered.type == EventType.DELETED
+    assert delivered.data is row
+
+
+@pytest.mark.parametrize(
+    "model, before_fields, after_fields, expected_field",
+    [
+        (
+            GPUInstance,
+            {
+                "id": 201,
+                "name": "gi-1",
+                "owner_principal_id": 1,
+                "spec": GPUInstanceSpec(type_="gpu", image="busybox"),
+            },
+            {
+                "id": 201,
+                "name": "gi-1",
+                "owner_principal_id": 1,
+                "spec": GPUInstanceSpec(
+                    type_="gpu",
+                    image="busybox",
+                    ssh_public_keys=[{"name": "k1"}],
+                ),
+            },
+            "spec",
+        ),
+        (
+            GPUInstancePersistentVolume,
+            {
+                "id": 202,
+                "name": "pv-1",
+                "owner_principal_id": 1,
+                "spec": GPUInstancePersistentVolumeSpec(type_="pvt-1", capacity="10Gi"),
+                "status": GPUInstancePersistentVolumeStatus(
+                    phase=GPUInstancePersistentVolumePhase.READY
+                ),
+            },
+            {
+                "id": 202,
+                "name": "pv-1",
+                "owner_principal_id": 1,
+                "spec": GPUInstancePersistentVolumeSpec(type_="pvt-1", capacity="10Gi"),
+                "status": GPUInstancePersistentVolumeStatus(
+                    phase=GPUInstancePersistentVolumePhase.DELETING
+                ),
+            },
+            "status",
+        ),
+    ],
+    ids=["gpuinstance-spec", "pv-deleting"],
+)
+@pytest.mark.asyncio
+async def test_first_remote_gpu_service_update_after_preload_reports_changes(
+    model, before_fields, after_fields, expected_field
+):
+    from gpustack.server.server import Server
+
+    before = model(**before_fields)
+    after = model(**after_fields)
+    topic = model.__name__.lower()
+    server = Server(config=None, worker_process=None)
+    server._coordinator = _FakeDistributedCoordinator()
+    bus = EventBus()
+    subscriber = bus.subscribe(topic, source="test")
+
+    with (
+        patch("gpustack.server.coordinator.cache._cache_manager", EventCacheManager()),
+        patch("gpustack.server.server.async_session", _FakeSession),
+        patch.object(ActiveRecordMixin, "all", return_value=[]),
+        patch.object(model, "all", return_value=[before]),
+        patch("gpustack.server.db.async_session", _FakeSession),
+        patch.object(model, "one_by_id", return_value=after),
+    ):
+        await server._preload_change_detector_cache()
+        await bus._process_coordinator_event(
+            Event(type=EventType.UPDATED, data={"id": before.id}), topic
+        )
+        delivered = await asyncio.wait_for(subscriber.receive(), timeout=1)
+
+    assert delivered.type == EventType.UPDATED
+    assert delivered.data is after
+    assert delivered.changed_fields[expected_field] == (
+        getattr(before, expected_field),
+        getattr(after, expected_field),
+    )
+
+
+@pytest.fixture(
+    params=[
+        (CacheService, {"provider_name": "LMCache"}),
+        (CacheServiceInstance, {"cache_service_id": 7, "worker_id": 3}),
+    ],
+    ids=["service", "instance"],
+)
+def cache_row(request):
+    model, fields = request.param
+    return model.model_validate({"id": 17, "name": "cache", "cluster_id": 1, **fields})
+
+
+@pytest.mark.asyncio
+async def test_cross_instance_cache_creation_reaches_subscriber(cache_row):
+    row = cache_row
+    model = type(row)
+    topic = model.__name__.lower()
+    bus = EventBus()
+    subscriber = bus.subscribe(topic, source="test")
+
+    with (
+        patch("gpustack.server.coordinator.cache._cache_manager", EventCacheManager()),
+        patch("gpustack.server.db.async_session", _FakeSession),
+        patch.object(model, "one_by_id", return_value=row),
+    ):
+        await bus._process_coordinator_event(
+            Event(type=EventType.CREATED, data={"id": row.id}), topic
+        )
+        delivered = await asyncio.wait_for(subscriber.receive(), timeout=1)
+
+    assert delivered.type == EventType.CREATED
+    assert delivered.data is row
+
+
+@pytest.mark.asyncio
+async def test_first_remote_cache_update_after_preload_reports_changes(cache_row):
+    from gpustack.server.server import Server
+
+    model = type(cache_row)
+    topic = model.__name__.lower()
+    changes = {"state": CacheServiceStateEnum.RUNNING}
+    if isinstance(cache_row, CacheServiceInstance):
+        changes["port"] = 5000
+    updated = model.model_validate({**cache_row.model_dump(), **changes})
+    server = Server(config=None, worker_process=None)
+    server._coordinator = _FakeDistributedCoordinator()
+    bus = EventBus()
+    subscriber = bus.subscribe(topic, source="test")
+
+    with (
+        patch("gpustack.server.coordinator.cache._cache_manager", EventCacheManager()),
+        patch("gpustack.server.server.async_session", _FakeSession),
+        patch.object(ActiveRecordMixin, "all", return_value=[]),
+        patch.object(model, "all", return_value=[cache_row]),
+        patch("gpustack.server.db.async_session", _FakeSession),
+        patch.object(model, "one_by_id", return_value=updated),
+    ):
+        await server._preload_change_detector_cache()
+        await bus._process_coordinator_event(
+            Event(type=EventType.UPDATED, data={"id": cache_row.id}), topic
+        )
+        delivered = await asyncio.wait_for(subscriber.receive(), timeout=1)
+
+    for field, value in changes.items():
+        assert delivered.changed_fields[field] == (getattr(cache_row, field), value)
+
+
+@pytest.mark.asyncio
+async def test_coalescing_preserves_an_unknown_remote_diff(cache_row):
+    model = type(cache_row)
+    topic = model.__name__.lower()
+    bus = EventBus()
+    subscriber = bus.subscribe(topic, source="test")
+    observer = bus.subscribe(topic, source="test")
+    with (
+        patch("gpustack.server.coordinator.cache._cache_manager", EventCacheManager()),
+        patch("gpustack.server.db.async_session", _FakeSession),
+        patch.object(model, "one_by_id", return_value=cache_row),
+    ):
+        for first in (True, False):
+            await bus._process_coordinator_event(
+                Event(type=EventType.UPDATED, data={"id": cache_row.id}), topic
+            )
+            observed = await asyncio.wait_for(observer.receive(), timeout=1)
+            assert observed.changes_unknown is first
+        delivered = await asyncio.wait_for(subscriber.receive(), timeout=1)
+        assert delivered.changes_unknown
+        assert delivered.changed_fields == {}
 
 
 async def _deliver(event_type, warm_cache):
@@ -721,3 +1255,133 @@ async def test_local_write_sharpens_changed_fields_of_a_later_remote_event():
 
     delivered = subscriber.queue.get_nowait()
     assert delivered.changed_fields.get("state") == ("READY", "NOT_READY")
+
+
+@pytest.mark.asyncio
+async def test_coalesced_diff_spans_only_updates_queued_for_this_subscriber():
+    slow, fast = Subscriber(), Subscriber()
+    changes = [
+        {"state": ("pending", "running")},
+        {"port": (None, 123)},
+        {"state": ("running", "pending")},
+    ]
+    for diff in changes:
+        event = Event(type=EventType.UPDATED, data={"id": 9}, changed_fields=diff)
+        await slow.enqueue(event)
+        await fast.enqueue(event)
+        assert (await fast.receive()).changed_fields == diff
+    assert (await slow.receive()).changed_fields == {
+        "state": (["pending"], ["pending"]),
+        "port": (None, 123),
+    }
+
+
+@pytest.mark.asyncio
+async def test_coalesced_relationship_deltas_keep_additions_and_removals():
+    from types import SimpleNamespace
+    from gpustack.schemas.model_routes import ModelRoute
+
+    subscriber = Subscriber()
+    route = ModelRoute.model_construct(id=3)
+    a, b, c = (SimpleNamespace(id=i) for i in (1, 2, 3))
+    x = SimpleNamespace(id=None, name="x")
+    y = SimpleNamespace(id=None, name="y")
+    for delta in [([a], [b, x, y]), ([b], [c])]:
+        await subscriber.enqueue(
+            Event(
+                type=EventType.UPDATED,
+                id=3,
+                data=route,
+                changed_fields={"route_targets": delta},
+            )
+        )
+    assert subscriber.queue.qsize() == 1
+    assert (await subscriber.receive()).changed_fields["route_targets"] == (
+        [a],
+        [x, y, c],
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mixed", [False, True])
+async def test_list_column_membership_merges_remote_and_local_history(mixed):
+    from pydantic import BaseModel
+
+    from gpustack.server.coordinator.cache import ChangeDetector
+
+    class Row(BaseModel):
+        id: int
+        members: list
+
+    detector = ChangeDetector("sample")
+    a, b, c, d = ({"id": i} for i in range(4))
+    rows = [Row(id=7, members=members) for members in ([a, d], [b], [a, c])]
+    first = detector.detect_changes(rows[0], rows[1])
+    second = (
+        {"members": ([rows[1].members], [rows[2].members])}
+        if mixed
+        else detector.detect_changes(rows[1], rows[2])
+    )
+    subscriber = Subscriber()
+    for row, changes in zip(rows[1:], (first, second)):
+        await subscriber.enqueue(
+            Event(type=EventType.UPDATED, data=row, changed_fields=changes)
+        )
+    assert (await subscriber.receive()).changed_fields["members"] == ([d], [c])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bare_first", [False, True])
+@pytest.mark.parametrize("remote_unknown", [False, True])
+async def test_coalescing_with_bare_update_keeps_latest_diff(
+    bare_first, remote_unknown
+):
+    subscriber = Subscriber()
+    bare = Event(type=EventType.UPDATED, data={"id": 9}, changes_unknown=remote_unknown)
+    detailed = Event(
+        type=EventType.UPDATED,
+        data={"id": 9},
+        changed_fields={"state_message": ("old", "new")},
+    )
+    for event in (bare, detailed) if bare_first else (detailed, bare):
+        await subscriber.enqueue(event)
+    merged = await subscriber.receive()
+    assert merged.changed_fields == (detailed.changed_fields if bare_first else {})
+    assert merged.changes_unknown == (remote_unknown or not bare_first)
+
+
+@pytest.mark.asyncio
+async def test_coalesced_known_empty_updates_keep_their_known_diff():
+    subscriber = Subscriber()
+    for _ in range(2):
+        await subscriber.enqueue(Event(type=EventType.UPDATED, data={"id": 9}))
+    merged = await subscriber.receive()
+    assert merged.changed_fields == {}
+    assert not merged.changes_unknown
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("remote_first", [False, True])
+@pytest.mark.parametrize(
+    ("old", "new"),
+    [({"a": 1}, {"b": 2}), (None, None), (None, {"b": 2}), ({"a": 1}, None)],
+)
+async def test_coalesced_scalar_has_local_history_shape(remote_first, old, new):
+    subscriber = Subscriber()
+    middle = {"a": 2}
+    before = [] if old is None else [old]
+    after = [] if new is None else [new]
+    changes = (
+        ((old, middle), ([middle], after))
+        if remote_first
+        else ((before, [middle]), (middle, new))
+    )
+    for change in changes:
+        await subscriber.enqueue(
+            Event(
+                type=EventType.UPDATED,
+                data={"id": 9},
+                changed_fields={"config": change},
+            )
+        )
+    assert (await subscriber.receive()).changed_fields["config"] == (before, after)

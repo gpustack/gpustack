@@ -17,6 +17,11 @@ from gpustack.utils.envs import get_gpustack_env
 # The higress version should be sync with HIGRESS_VERSION in pack/Dockerfile.
 higress_version = "2.1.9"
 
+# Keep in sync with ALLOY_VERSION / TEMPO_VERSION in pack/Dockerfile and
+# charts/gpustack-chart/templates/{alloy,tempo}.yaml.
+alloy_version = "v1.22.0"
+tempo_version = "2.10.10"
+
 ssh_server_version = "v1.4.0"
 kueue_version = "v0.18.11"
 node_feature_discovery_version = "v0.19.0-gpustack1"
@@ -29,11 +34,11 @@ csi_livenessprobe_version = "v2.19.0"
 csi_node_driver_registrar_version = "v2.17.0"
 topograph_version = "v1.0.0"
 mooncake_version = "0.3.13.post1-cpu"
-model_transfer_version = "v0.1.0"
-modelexpress_server_version = "v0.7.0"
-llm_router_version = "v0.4.0"
+model_transfer_version = "v0.1.1"
+modelexpress_server_version = "v0.8.0"
+llm_router_version = "v0.6.1"
 envoy_version = "distroless-v1.33.2"
-llm_d_router_disagg_sidecar_version = "v0.11.0"
+llm_d_router_disagg_sidecar_version = "v1.0.0"
 python_version = "3.12-alpine"
 
 # Append images used by GPUStack here. The GPUStack image itself is appended
@@ -43,6 +48,8 @@ append_images(
     f"gpustack/mirrored-higress-higress:{higress_version}",
     f"gpustack/mirrored-higress-pilot:{higress_version}",
     f"gpustack/mirrored-higress-gateway:{higress_version}",
+    f"grafana/alloy:{alloy_version}",
+    f"grafana/tempo:{tempo_version}",
     # GPUStack Operator and its workload dependencies.
     # Includes SSH instances, Kueue, node discovery, and CSI storage.
     # Optional workloads use Topograph, Mooncake, model delivery, routers,

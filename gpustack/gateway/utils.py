@@ -51,6 +51,7 @@ from gpustack.schemas.models import (
 from gpustack.utils.model_instance_workers import (
     ModelInstanceEndpoint,
     get_model_instance_workloads,
+    maintenance_inference_path_unavailable,
     model_instance_endpoints,
     parse_model_instance_target,
     resolve_model_instance_endpoint,
@@ -228,14 +229,28 @@ openai_model_prefixes: List[RoutePrefix] = [
         ]
     ),
     RoutePrefix(["/rerank"], additional_versions=["/v2"]),
-    # Synchronous video generation (vLLM-Omni / SGLang diffusion,
-    # multipart in, raw video bytes out). The gateway treats it as an
-    # OpenAI-style model route: the request body carries ``model``, so
-    # model-name resolution and mapping apply, while ai-proxy passes it
-    # through untouched (no ApiName is registered for it upstream, which
-    # also means neither the multipart body nor the binary response is
-    # ever buffered by the gateway).
-    RoutePrefix(["/videos/sync"]),
+    # Video generation (vLLM-Omni / SGLang Diffusion), synchronous and
+    # asynchronous alike. The gateway treats the whole family as an
+    # OpenAI-style model route: the request body of either create carries
+    # ``model``, so model-name resolution and mapping apply.
+    #
+    # ``/videos/sync`` (multipart in, raw video bytes out) is passed through
+    # by ai-proxy untouched -- no ApiName is registered for it upstream,
+    # which also means neither the multipart body nor the binary response is
+    # ever buffered by the gateway. ``/videos`` is the asynchronous protocol:
+    # POST creates a job whose id only means something on the instance that
+    # created it, and the follow-ups (GET /videos/{id}, GET
+    # /videos/{id}/content, DELETE /videos/{id}) carry nothing but that id.
+    # generic-proxy-router makes the id self-routing (``async_video_regexes``)
+    # and gpustack-lb pins the follow-ups to the creating instance.
+    #
+    # Both spellings are listed, as ``anthropic_model_exact`` lists
+    # ``/messages`` and ``/messages/count_tokens``: the plugins'
+    # ``enableOnPathSuffix`` lists are exact-suffix matches, where
+    # ``/v1/videos/sync`` is not ``/v1/videos``. On the Server the two split
+    # the other way: ``/videos`` has its own router, ``/videos/sync`` rides
+    # the generic model proxy (``routes/openai.py``).
+    RoutePrefix(["/videos", "/videos/sync"]),
     # The Jev/System One decision API (decision-category deployments:
     # vLLM's /v1/systemone or any Jev-compatible server). Same dispatch
     # shape as the video route: the body carries ``model`` (the route
@@ -248,6 +263,78 @@ openai_model_prefixes: List[RoutePrefix] = [
 anthropic_model_exact: List[RoutePrefix] = [
     RoutePrefix(["/messages", "/messages/count_tokens", "/complete"]),
 ]
+
+
+# Self-routing asynchronous video job IDs, rendered into
+# generic-proxy-router's ``defaultConfig`` (``videoRegexes`` and
+# ``videoIdRewriteOnRouteNamePrefix``). Deployment-level like the plugin's
+# ``aliasNameMapping``: nothing here is per route. Which routes take part is
+# decided by that mapping -- a route id resolves to a model name only for a
+# route that has an entry (``route_alias_enabled``) -- and by the route name
+# check below, which limits the response rewrite to GPUStack model routes.
+#
+# A job's native id only exists on the instance that created it, and the
+# OpenAI SDK's follow-ups carry nothing but the id: no model, no header. So
+# the gateway makes the id self-describing when the create response passes
+# through,
+#
+#     gpustack_<route-id>-<instance-id>_<native-id>
+#     gpustack_<route-id>-provider-<id>_<native-id>
+#
+# The route id is the ``aliasNameMapping`` key -- the same one
+# ``/model/proxy/{id}`` resolves through -- and the target is what the
+# plugin's ``targetPatterns`` make of the serving cluster's service name. The
+# pattern defaults are GPUStack's own registry naming (``model-<model>-
+# <instance>`` -> the instance id, ``provider-<id>`` kept whole), shared with
+# gpustack-lb, which reads every candidate through the same rules to match
+# the pin a follow-up carries; nothing is rendered while the naming holds.
+#
+# On the way back in, a regex below extracts the two halves: the route id
+# selects the model (for the route match and for ext-auth), the path is
+# rewritten to the native id for the upstream, and the target is published
+# for gpustack-lb as a pin onto the one instance that can answer. GET and
+# DELETE only: the create is body-driven (``model`` is in the body) and
+# needs no regex. The named groups ``target`` and ``origin`` and the
+# ``{origin}`` placeholder are the plugin's contract.
+async_video_regexes: List[Dict[str, str]] = [
+    {
+        "regex": r"^/v1/videos/gpustack_(?P<target>[^_]+)_(?P<origin>[^/]+)$",
+        "path": "/v1/videos/{origin}",
+    },
+    {
+        "regex": r"^/v1/videos/gpustack_(?P<target>[^_]+)_(?P<origin>[^/]+)/content$",
+        "path": "/v1/videos/{origin}/content",
+    },
+]
+
+# The model category of a deployment that serves the OpenAI video protocol
+# (SGLang Diffusion, vLLM-Omni). A route of such a deployment takes part in
+# self-routing video job IDs whether or not generic proxy is on: a follow-up
+# carries no model name, so the route id inside the id has to resolve
+# through ``aliasNameMapping`` or the request has no route to match.
+video_category = "video"
+
+
+def is_video_route(model_route: Optional[ModelRoute]) -> bool:
+    """Whether the route serves a video-generation deployment. ``None`` (the
+    row is gone by the time the reconcile reads it) is not one."""
+    if model_route is None:
+        return False
+    return video_category in (getattr(model_route, "categories", None) or [])
+
+
+def route_alias_enabled(model_route: Optional[ModelRoute]) -> bool:
+    """Whether the route needs an ``aliasNameMapping`` entry.
+
+    Generic proxy makes ``/model/proxy/{route_id}/...`` addressable by route
+    id. A video route needs the same entry for its job follow-ups, whose
+    self-routing id names the route by id (``async_video_regexes``).
+    """
+    if model_route is None:
+        return False
+    return bool(getattr(model_route, "generic_proxy", False)) or is_video_route(
+        model_route
+    )
 
 
 def get_default_mcpbridge_ref(
@@ -382,6 +469,15 @@ def model_instance_prefix(
     return f"{model_prefix(model_instance.model_id)}{model_instance.id}"
 
 
+def _owns_endpoint(worker, instance, endpoint) -> bool:
+    return (
+        worker is not None
+        and worker.id == endpoint.worker_id
+        and worker.deleted_at is None
+        and (instance.cluster_id is None or worker.cluster_id == instance.cluster_id)
+    )
+
+
 def model_instance_registry(
     model_instance: Union[ModelInstance, ModelInstancePublic],
     worker: Optional[Worker] = None,
@@ -391,16 +487,7 @@ def model_instance_registry(
         model_instance.distributed_servers
         and model_instance.distributed_servers.workloads is not None
     ):
-        if (
-            endpoint is None
-            or worker is None
-            or worker.id != endpoint.worker_id
-            or worker.deleted_at is not None
-            or (
-                model_instance.cluster_id is not None
-                and worker.cluster_id != model_instance.cluster_id
-            )
-        ):
+        if endpoint is None or not _owns_endpoint(worker, model_instance, endpoint):
             return None
         if endpoint not in model_instance_endpoints(model_instance):
             return None
@@ -411,6 +498,8 @@ def model_instance_registry(
                 "port": endpoint.port,
             }
         )
+    if worker is not None and maintenance_inference_path_unavailable(worker):
+        return None
     name = model_instance_prefix(model_instance)
     if endpoint is not None:
         name = endpoint.registry_name
@@ -581,16 +670,52 @@ def provider_proxy_plugin_spec(
             is_decision_config,
         )
 
-        if is_decision_config(provider.config):
-            # A Jev decision service feeds the gpustack-lb-decision-service
-            # plugin's providers catalogue, not the inference proxy;
-            # riding the ai-proxy catalogue would deploy an unreachable
-            # provider and a matchRule on a service nobody selects.
-            continue
+        is_decision = is_decision_config(provider.config)
         registry = provider_registry(provider)
         if registry is None:
             continue
         service_name = registry.get_service_name()
+        if is_decision:
+            # A Jev decision service may also serve as an inference route
+            # target. ai-proxy's systemone provider carries the decision
+            # contract natively: the Host header pinned to the provider's
+            # own endpoint (or the hosted TypeSafe default) so a
+            # Cloudflare-fronted upstream never sees a mismatched
+            # authority, the bearer credential from the static apiTokens,
+            # and the both-fields image fallback normalized to the
+            # assets-only spelling the hosted schema accepts. protocol
+            # "original" keeps the paths exactly as the client sent them.
+            dumped = ai_proxy_types.AIProxyDefaultConfig(
+                id=provider_registry_name(provider.id),
+                type=ModelProviderTypeEnum.OPENAI,
+                apiTokens=provider.api_tokens or None,
+                protocol="original",
+                failover=ai_proxy_types.FailoverConfig(enabled=False),
+                retryOnFailure=ai_proxy_types.EnableState(enabled=False),
+            ).model_dump(exclude_none=True, exclude_unset=True)
+            # The ModelProviderTypeEnum has no plugin-side systemone value;
+            # the entry ships the plugin's own provider type name. The
+            # endpoint/model ride the systemone provider's own keys
+            # (systemoneEndpoint / systemoneModel): its Host header is
+            # pinned to the endpoint's authority, so a self-hosted Jev
+            # endpoint must land under the key the provider actually reads,
+            # or the request goes out with the hosted default's Host. An
+            # unset endpoint is omitted and the plugin's hosted TypeSafe
+            # default applies.
+            dumped["type"] = "systemone"
+            if provider.config.endpoint:
+                dumped["systemoneEndpoint"] = provider.config.endpoint
+            if provider.config.model:
+                dumped["systemoneModel"] = provider.config.model
+            provider_list.append(dumped)
+            match_rules.append(
+                WasmPluginMatchRule(
+                    config={"activeProviderId": provider_registry_name(provider.id)},
+                    configDisable=False,
+                    service=[service_name],
+                )
+            )
+            continue
         default_config_data = {
             "id": provider_registry_name(provider.id),
             "apiTokens": provider.api_tokens,
@@ -1075,15 +1200,20 @@ def model_instances_registry_list(
     for model_instance in model_instances:
         if get_model_instance_workloads(model_instance) is not None:
             endpoints = model_instance_endpoints(model_instance)
-            instance_registries = [
-                model_instance_registry(
-                    model_instance,
-                    worker=(workers or {}).get(endpoint.worker_id),
-                    endpoint=endpoint,
+            instance_registries = []
+            for endpoint in endpoints:
+                worker = (workers or {}).get(endpoint.worker_id)
+                if _owns_endpoint(
+                    worker, model_instance, endpoint
+                ) and maintenance_inference_path_unavailable(worker):
+                    continue
+                instance_registries.append(
+                    model_instance_registry(
+                        model_instance, worker=worker, endpoint=endpoint
+                    )
                 )
-                for endpoint in endpoints
-            ]
-            # A missing owner or tunnel address withdraws the whole instance.
+            # Maintenance withdraws only its API; invalid ownership or runtime
+            # facts still withdraw the complete generation.
             if any(registry is None for registry in instance_registries):
                 continue
         else:
@@ -2001,8 +2131,12 @@ def generic_proxy_router_diff_spec(
     Other entries stay untouched. Returns None if the plugin doesn't exist yet
     — init handles that.
 
-    Pass ``route_name=None`` to remove the alias for this route (e.g. when
-    generic_proxy is toggled off or the route is deleted).
+    The entry serves two callers of the plugin's path-driven mode: the
+    ``/model/proxy/{route_id}/...`` spelling of generic proxy, and the
+    route-id half of a self-routing video job id (``async_video_regexes``).
+    Pass ``route_name=None`` to remove the alias for this route (neither
+    applies any more: generic proxy is off and the route is not a video
+    route, or the route is deleted).
 
     Do NOT touch defaultConfigDisable here — flipping it rewrites Envoy's
     filter chain and tears down every live connection. Only the mapping
@@ -2050,14 +2184,13 @@ async def cleanup_generic_proxy_router(
     namespace: str,
     api: Optional[ExtensionsHigressIoV1Api] = None,
 ):
-    """Prune generic-proxy router entries to those for existing generic_proxy routes.
+    """Prune generic-proxy router entries to those of the routes that need one:
+    generic_proxy routes and video routes (``route_alias_enabled``).
 
     Pass ``api`` from a periodic caller to reuse its client; the ad-hoc
     one built from ``k8s_config`` is scoped to the call.
     """
-    expected_route_ids = {
-        route.id for route in routes if getattr(route, "generic_proxy", False)
-    }
+    expected_route_ids = {route.id for route in routes if route_alias_enabled(route)}
     if api is not None:
         await ensure_wasm_plugin(
             api=api,
@@ -2208,6 +2341,7 @@ async def resolve_instance_address_from_model_header(
                 and worker.cluster_id != instance.cluster_id
             )
             or not worker.ip
+            or maintenance_inference_path_unavailable(worker)
         ):
             raise HTTPException(
                 status_code=404, detail="Destination Worker is unavailable"

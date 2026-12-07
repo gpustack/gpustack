@@ -1,6 +1,7 @@
 import ipaddress
 import logging
 import os
+import re
 import secrets
 import socket
 import uuid
@@ -21,6 +22,8 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    SecretStr,
+    ValidationInfo,
     field_validator,
     model_validator,
 )
@@ -120,22 +123,12 @@ class WorkerConfig(PredefinedConfig):
     server_url: Optional[str] = None
     worker_ip: Optional[str] = None
     worker_name: Optional[str] = None
-    # Escape hatch for the KV transfer plane of disaggregated serving. Only the
-    # management-plane NIC is auto-detected (``worker_ifname``), and on a
-    # multi-NIC host -- or when KV traffic belongs on a dedicated fabric -- that
-    # is not the answer, so this is the only way to say which NIC is. Left
-    # unset, the derivation falls back to the management NIC on a host with a
-    # single candidate interface and otherwise refuses outright: never a guess,
-    # since UCX guessing wrong yields an unroutable address in the NIXL metadata
-    # rather than a clean failure.
+    worker_trace_proxy_port: Optional[int] = Field(default=None, gt=0, le=65535)
+    # Local startup setting for the NIXL KV transfer interface. With no
+    # explicit device from Worker, startup, or cluster settings, the worker
+    # interface is the fallback on a host with a single candidate interface.
     #
-    # Lives on ``WorkerConfig`` and not on ``PredefinedConfig`` on purpose.
-    # ``PredefinedConfig`` is the *cluster-wide* channel (``Cluster.worker_config``
-    # -> registration env -> every worker in the cluster), and a NIC name is a
-    # property of one machine. Broadcasting one value would set ``ib0`` on hosts
-    # that have no ``ib0``, converting a single-host ambiguity into a
-    # cluster-wide misconfiguration whose failure mode is the very
-    # ``NIXL_ERR_BACKEND`` this field exists to avoid.
+    # P/D instances read the cluster default separately at deployment time.
     kv_transfer_ifname: Optional[str] = None
 
 
@@ -180,9 +173,8 @@ class Config(WorkerConfig, BaseSettings):
         worker_ip: IP address of the worker node. Auto-detected by default.
         worker_ifname: Network interface name of the worker node. Auto-detected by default.
         worker_name: Name of the worker node. Use the hostname by default.
-        kv_transfer_ifname: Network interface name carrying the KV transfer plane of disaggregated serving.
-                   Falls back to worker_ifname when unset and this host has a single candidate
-                   interface; required on a multi-NIC host.
+        kv_transfer_ifname: Worker startup setting for KV transfer in built-in vLLM NIXL and
+                   SGLang NIXL. Passed to UCX_NET_DEVICES as a device or device list.
         disable_worker_metrics: Disable worker metrics.
         worker_metrics_port: Port to expose metrics on.
         worker_port: Port to bind the worker to.
@@ -217,6 +209,11 @@ class Config(WorkerConfig, BaseSettings):
                              entry the gateway appended is trusted, so forwarded headers cannot spoof
                              the source address.
         disable_builtin_observability: Disable embedded Grafana and Prometheus services.
+        log_otlp_endpoint: Full OTLP/HTTP logs URL to enable structured log collection and export.
+        disable_tracing: Disable GPUStack-managed trace export and embedded Tempo.
+        trace_otlp_endpoint: OTLP/gRPC host:port for exporting traces to an external receiver.
+        trace_advertise_endpoint: OTLP/gRPC host:port to include in Worker registration when the default address is unreachable from Workers.
+        trace_query_url: Base HTTP URL for querying traces from Tempo.
         prometheus_url: Base URL of an external Prometheus to query. When unset, the embedded one is used if it is enabled. Set this to keep the server's own metric queries working on a deployment that delegates observability to its own stack.
         grafana_url: Base URL for Grafana UI used by redirects and proxying. When unset, defaults to the embedded Grafana URL unless builtin observability is disabled.
         grafana_worker_dashboard_uid: Grafana dashboard UID for worker dashboard.
@@ -374,6 +371,22 @@ class Config(WorkerConfig, BaseSettings):
     shuihua_api_base_url: str = "https://hub.do.top"
 
     disable_builtin_observability: bool = False
+    log_otlp_endpoint: Optional[str] = Field(default=None, repr=False)
+    log_otlp_authorization: Optional[SecretStr] = Field(default=None, repr=False)
+    log_otlp_ca_file: Optional[str] = None
+    log_pod_release: Optional[str] = None
+    disable_tracing: bool = False
+    trace_otlp_endpoint: Optional[str] = None
+    trace_advertise_endpoint: Optional[str] = None
+    trace_query_url: Optional[str] = None
+    trace_query_tls_dir: Optional[str] = None
+    trace_otlp_tls_dir: Optional[str] = None
+    trace_ingest_url: Optional[str] = None
+    builtin_tempo_otlp_listen_address: str = "127.0.0.1"
+    builtin_tempo_otlp_port: int = Field(default=4317, gt=0, le=65535)
+    builtin_tempo_otlp_http_port: int = Field(default=4318, gt=0, le=65535)
+    builtin_tempo_http_port: int = Field(default=3200, gt=0, le=65535)
+    builtin_tempo_grpc_port: int = Field(default=9095, gt=0, le=65535)
     builtin_prometheus_port: int = 19090
     prometheus_url: Optional[str] = None
     builtin_grafana_port: int = 13000
@@ -414,6 +427,7 @@ class Config(WorkerConfig, BaseSettings):
     _derive_auth_cache_key = None
     _jwt_secret_key_user_provided = False
     _data_dir_was_fresh = False
+    _local_trace_proxy_endpoint: Optional[str] = None
 
     model_config = SettingsConfigDict(
         env_prefix="GPUSTACK_",
@@ -518,6 +532,56 @@ class Config(WorkerConfig, BaseSettings):
         self._derive_auth_cache_key = hmac.new(
             self.jwt_secret_key.encode(), b"gateway-auth-cache", hashlib.sha256
         ).hexdigest()
+
+    @field_validator("trace_otlp_endpoint", "trace_advertise_endpoint")
+    @classmethod
+    def _validate_trace_otlp_endpoint(
+        cls, value: Optional[str], info: ValidationInfo
+    ) -> Optional[str]:
+        value = (value or "").strip()
+        if not value:
+            return None
+
+        if re.fullmatch(r"(?:[A-Za-z0-9_.-]+|\[[0-9A-Fa-f:.]+\]):[0-9]{1,5}", value):
+            try:
+                if urlparse(f"//{value}").port:
+                    return value
+            except ValueError:
+                pass
+
+        raise ValueError(f"{info.field_name} must be an OTLP/gRPC host:port address")
+
+    @field_validator("builtin_tempo_otlp_listen_address")
+    @classmethod
+    def _validate_builtin_tempo_otlp_listen_address(cls, value: Optional[str]) -> str:
+        value = (value or "").strip()
+        if not value:
+            return "127.0.0.1"
+        if value.startswith("[") and value.endswith("]"):
+            value = value[1:-1]
+        try:
+            return str(ipaddress.ip_address(value))
+        except ValueError:
+            raise ValueError(
+                "builtin_tempo_otlp_listen_address must be an IP address"
+            ) from None
+
+    @field_validator("trace_query_url")
+    @classmethod
+    def _validate_trace_query_url(cls, value: Optional[str]) -> Optional[str]:
+        value = (value or "").strip().rstrip("/")
+        if not value:
+            return None
+        parsed = urlparse(value)
+        if (
+            parsed.scheme not in ("http", "https")
+            or not parsed.hostname
+            or parsed.username is not None
+            or parsed.query
+            or parsed.fragment
+        ):
+            raise ValueError("trace_query_url must be an HTTP(S) base URL")
+        return value
 
     @field_validator("trusted_proxy_cidrs")
     @classmethod
@@ -1044,6 +1108,58 @@ class Config(WorkerConfig, BaseSettings):
         else:
             return self.ServerRole.SERVER
 
+    def use_builtin_tempo(self) -> bool:
+        """Return whether the Docker entrypoint should start its local Tempo."""
+        return (
+            bool(os.getenv("GPUSTACK_RUN_DIR"))
+            and "KUBERNETES_SERVICE_HOST" not in os.environ
+            and not self._is_worker()
+            and not self.disable_tracing
+            and not self.trace_otlp_endpoint
+        )
+
+    def get_trace_tls_dir(self) -> Optional[str]:
+        if self.use_builtin_tempo():
+            return os.path.join(self.data_dir, "tempo", "tls")
+        return self.trace_otlp_tls_dir
+
+    def get_trace_query_url(self) -> Optional[str]:
+        if self.disable_tracing:
+            return None
+        if self.trace_query_url:
+            return self.trace_query_url
+        if self.use_builtin_tempo():
+            return f"https://127.0.0.1:{self.builtin_tempo_http_port}"
+        return None
+
+    def get_trace_ingest_url(self) -> Optional[str]:
+        """Return the platform OTLP/HTTP receiver used by authenticated Worker ingest."""
+        if self.disable_tracing:
+            return None
+        if self.trace_ingest_url:
+            return self.trace_ingest_url
+        if self.use_builtin_tempo():
+            return f"https://127.0.0.1:{self.builtin_tempo_otlp_http_port}/v1/traces"
+        return None
+
+    @property
+    def effective_trace_otlp_endpoint(self) -> Optional[str]:
+        """Resolve the receiver for span producers in this deployment."""
+        if self.disable_tracing:
+            return None
+        if self._local_trace_proxy_endpoint:
+            return self._local_trace_proxy_endpoint
+        if self.use_builtin_tempo():
+            listen_ip = ipaddress.ip_address(self.builtin_tempo_otlp_listen_address)
+            if listen_ip.is_unspecified:
+                host = "::1" if listen_ip.version == 6 else "127.0.0.1"
+            else:
+                host = str(listen_ip)
+            if ":" in host:
+                host = f"[{host}]"
+            return f"{host}:{self.builtin_tempo_otlp_port}"
+        return self.trace_otlp_endpoint
+
     def _is_both_role(self) -> bool:
         """
         Determine if the server is running in both server and worker mode. If the
@@ -1166,8 +1282,11 @@ class Config(WorkerConfig, BaseSettings):
     def reload_worker_config(self, worker_config: Optional[PredefinedConfigNoDefaults]):
         if worker_config is None:
             return
+        # Apply the settings that are shared with the local startup schema.
         updated = {
-            **worker_config.model_dump(exclude_none=True),
+            **worker_config.model_dump(
+                include=set(PredefinedConfig.model_fields), exclude_none=True
+            ),
             **self._set_worker_fields,
         }
         for key, value in updated.items():
@@ -1245,6 +1364,15 @@ def get_image_name(
     prefix = f"{registry}/" if registry else ""
     image_repo = apply_container_namespace_to_image(image_repo, container_namespace)
     return f"{prefix}{image_repo}:{version}"
+
+
+def worker_trace_endpoint(cfg: Optional[Config]) -> Optional[str]:
+    """Advertise external receivers; bundled Tempo is reached through the Server API."""
+    if cfg is None or not (endpoint := cfg.effective_trace_otlp_endpoint):
+        return None
+    if cfg.get_trace_ingest_url():
+        return None
+    return cfg.trace_advertise_endpoint or endpoint
 
 
 def get_cluster_image_name(

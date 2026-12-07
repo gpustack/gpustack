@@ -12,6 +12,7 @@ from prometheus_client.core import (  # noqa: F401
     UnknownMetricFamily,
 )
 from prometheus_client import CollectorRegistry
+from gpustack.utils.inference_backend import backend_family_from_definition
 from gpustack.client.generated_clientset import ClientSet
 from gpustack.utils.command import find_parameter
 from gpustack.utils.metrics import (
@@ -24,6 +25,8 @@ from gpustack.utils.model_instance_workers import (
     get_model_instance_workloads,
     model_instance_metrics_sources,
 )
+from gpustack.schemas.inference_backend import is_built_in_backend
+from gpustack.worker.inference_backend_manager import InferenceBackendManager
 from gpustack.worker.runtime_metrics_client import (
     Config as RunTimeMetricsClientConfig,
 )
@@ -35,7 +38,8 @@ from gpustack.schemas.models import (
     ModelInstanceUpdate,
     get_backend,
     is_audio_model,
-    is_image_model,
+    is_image_or_video_model,
+    role_effective_model,
 )
 import logging
 import uuid
@@ -59,6 +63,8 @@ class _RuntimeMetricsEndpoint:
     source: ModelInstanceMetricsSource
     host: str
     worker_name: str
+    runtime: str
+    runtime_family: str
     worker_identity: tuple = ()
 
     def same_owner(self, other) -> bool:
@@ -66,6 +72,8 @@ class _RuntimeMetricsEndpoint:
             self.source == other.source
             and self.host == other.host
             and self.worker_identity == other.worker_identity
+            and self.runtime == other.runtime
+            and self.runtime_family == other.runtime_family
         )
 
 
@@ -116,6 +124,7 @@ class RuntimeMetricsAggregator:
         cache: dict = None,
         worker_id_getter=Callable[[], int],
         clientset: ClientSet = None,
+        inference_backend_manager: Optional[InferenceBackendManager] = None,
     ):
         self._cache = cache
         self._metrics_client_config = RunTimeMetricsClientConfig(
@@ -124,6 +133,7 @@ class RuntimeMetricsAggregator:
         self._metrics_client = RuntimeMetricsClient(self._metrics_client_config)
         self._worker_id_getter = worker_id_getter
         self._clientset = clientset
+        self._inference_backend_manager = inference_backend_manager
 
         self._runtime_version_cache = TTLCache(maxsize=1024, ttl=300)
 
@@ -211,9 +221,8 @@ class RuntimeMetricsAggregator:
             try:
                 mi = current.instance
                 m = instance_id_to_model.get(mi.id)
-                runtime = get_backend(m)
                 runtime_version = runtime_versions.get(mi.id)
-                base_labels = self._build_base_labels(mi, m, runtime, current)
+                base_labels = self._build_base_labels(mi, m, current.runtime, current)
                 self._add_scrape_status(
                     unified_metrics, raw_metrics, base_labels, metrics
                 )
@@ -222,7 +231,7 @@ class RuntimeMetricsAggregator:
                 self._process_endpoint_metrics(
                     metrics,
                     base_labels,
-                    runtime,
+                    current.runtime_family,
                     runtime_version,
                     unified_metrics,
                     raw_metrics,
@@ -258,17 +267,24 @@ class RuntimeMetricsAggregator:
                 # PD routers expose metrics but do not serve engine version APIs.
                 versions[mi.id] = mi.backend_version
                 continue
-            key = (mi.id, source, context.host, context.worker_identity, mi.backend)
+            key = (
+                mi.id,
+                source,
+                context.host,
+                context.worker_identity,
+                context.runtime,
+                context.runtime_family,
+            )
             if key in self._runtime_version_cache:
                 versions[mi.id] = self._runtime_version_cache[key]
             else:
                 versions[mi.id] = mi.backend_version
                 api = f"{context.host}:{source.api_port}"
-                pending.setdefault(mi.backend, {})[api] = (mi, key)
+                pending.setdefault(context.runtime_family, {})[api] = (mi, key)
         # Probe each runtime concurrently within one shared batch deadline.
         probes = {api: runtime for runtime, items in pending.items() for api in items}
         detected = self._metrics_client.fetch_runtime_versions(probes) if probes else {}
-        for runtime, items in pending.items():
+        for items in pending.values():
             for api, (mi, key) in items.items():
                 detected_version = detected.get(api)
                 value = detected_version or mi.backend_version
@@ -317,7 +333,10 @@ class RuntimeMetricsAggregator:
                 f"probing the API port {api_endpoint} for its runtime version."
             )
         version = self._metrics_client.fetch_runtime_version_from_endpoint(
-            api_endpoint, model_instance.backend
+            api_endpoint,
+            self._runtime_family(
+                model_instance.backend, model_id=model_instance.model_id
+            ),
         )
         if version is not None:
             fence = (
@@ -331,6 +350,37 @@ class RuntimeMetricsAggregator:
             return version
 
         return model_instance.backend_version
+
+    def _runtime_family(
+        self,
+        backend: Optional[str],
+        *,
+        model: Optional[Model] = None,
+        model_id: Optional[int] = None,
+    ) -> Optional[str]:
+        """Read the backend declaration in the deployment owner's scope."""
+        if (
+            not backend
+            or self._inference_backend_manager is None
+            or is_built_in_backend(backend)
+        ):
+            return backend
+        if model is None:
+            try:
+                model = self._clientset.models.get(model_id)
+            except Exception as e:
+                logger.warning(
+                    "Cannot resolve backend family owner for model %s: %s",
+                    model_id,
+                    e,
+                )
+                return backend
+        if model is None:
+            return backend
+        definition = self._inference_backend_manager.get_backend_by_name(
+            backend, model.owner_principal_id
+        )
+        return backend_family_from_definition(backend, definition)
 
     def _find_active_model_endpoints(
         self, worker_id: int, metrics_config: dict
@@ -349,11 +399,20 @@ class RuntimeMetricsAggregator:
         conflicting = set()
         for mi in model_instances.items:
             model = model_id_to_model.get(mi.model_id)
-            if mi.cluster_id != self._worker.cluster_id or self._should_skip_endpoint(
-                model=model,
-                model_instance=mi,
-                metrics_config=metrics_config,
-            ):
+            if model is None or mi.cluster_id != self._worker.cluster_id:
+                continue
+            # PD routers expose metrics in the deployment's mapping domain.
+            # The router's launch backend does not select an engine probe.
+            effective = role_effective_model(
+                model, mi.role if mi.role != 'router' else None
+            )
+            runtime = (
+                mi.backend
+                if mi.role != 'router' and mi.backend
+                else get_backend(effective)
+            )
+            runtime_family = self._runtime_family(runtime, model=model)
+            if self._should_skip_endpoint(effective, runtime_family, metrics_config):
                 logger.trace(f"Skipping model instance {mi.id} in metrics aggregation.")
                 continue
 
@@ -368,6 +427,8 @@ class RuntimeMetricsAggregator:
                     source,
                     self._worker.ip,
                     self._worker.name,
+                    runtime,
+                    runtime_family,
                     (
                         self._worker.cluster_id,
                         getattr(self._worker, "system_principal_id", None),
@@ -607,18 +668,14 @@ class RuntimeMetricsAggregator:
         return labels, owns_engine
 
     def _should_skip_endpoint(
-        self, model: Model, model_instance: ModelInstance, metrics_config: dict
+        self, model: Model, runtime: str, metrics_config: dict
     ) -> bool:
         # model and model instance must be valid
         if not model:
             return True
 
-        # skip image and audio models
-        if is_image_model(model) or is_audio_model(model):
-            return True
-
-        runtime = model.backend
-        if not runtime:
+        # Skip image, video, and audio generation models.
+        if is_image_or_video_model(model) or is_audio_model(model):
             return True
 
         # check runtime metrics config

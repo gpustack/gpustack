@@ -16,7 +16,7 @@ import pytest
 from gpustack_runtime.deployer import WorkloadPlan
 
 import gpustack.worker.backends.base as base_module
-from gpustack.schemas.models import GPUTypeSelector
+from gpustack.schemas.models import GPUTypeSelector, ModelInstance, SourceEnum
 from gpustack.worker.backends.custom import CustomServer
 
 # An operator-style InstanceType name (see docs/user-guide/gpuservice-instance-types.md).
@@ -40,11 +40,15 @@ def _backend(
 ):
     backend = CustomServer.__new__(CustomServer)
     backend._model = types.SimpleNamespace(gpu_type_selector=gpu_type_selector)
-    backend._model_instance = types.SimpleNamespace(
+    backend._model_instance = ModelInstance(
+        name="instance",
+        model_id=1,
+        model_name="model",
+        source=SourceEnum.HUGGING_FACE,
+        huggingface_repo_id="org/repo",
         worker_id=1,
         gpu_indexes=gpu_indexes if gpu_indexes is not None else [0],
         gpu_type=gpu_type,
-        distributed_servers=None,
     )
     if gpu_devices is None:
         gpu_devices = [_gpu_device(device_type=gpu_type or "cuda")]
@@ -284,7 +288,8 @@ def test_non_vgpu_workload_instance_type_untouched(passthrough_transform):
     assert plan.labels is None
 
 
-def test_a_role_that_takes_no_accelerator_claims_no_slice():
+@pytest.mark.parametrize("cpu_millicores", [None, 1250])
+def test_a_role_that_takes_no_accelerator_claims_no_slice(cpu_millicores):
     """`gpu_type_selector` is a Model-level field every role inherits by
     projection, so a managed router asked the device plugin for a slice of the
     very card its own prefill and decode were sharing. Measured on a live
@@ -294,6 +299,7 @@ def test_a_role_that_takes_no_accelerator_claims_no_slice():
     from types import SimpleNamespace
 
     from gpustack.schemas.models import (
+        ComputedResourceClaim,
         DisaggregationSpec,
         GPUTypeSelector,
         Model,
@@ -322,7 +328,12 @@ def test_a_role_that_takes_no_accelerator_claims_no_slice():
         fake = SimpleNamespace(
             _model=model,
             _model_spec=model,
-            _model_instance=SimpleNamespace(role=role),
+            _model_instance=SimpleNamespace(
+                role=role,
+                computed_resource_claim=ComputedResourceClaim(
+                    cpu_millicores=cpu_millicores
+                ),
+            ),
             _get_vgpu_configured_resources=lambda r: "asked-for-a-slice",
         )
         # The real one, bound: what the router asks for *instead* of a slice is
@@ -340,5 +351,5 @@ def test_a_role_that_takes_no_accelerator_claims_no_slice():
     # kubelet admission, so the router declares the floor it actually needs.
     from gpustack.schemas.models import ROUTER_DEFAULT_CPU, ROUTER_DEFAULT_MEMORY
 
-    assert router["cpu"] == ROUTER_DEFAULT_CPU
+    assert router["cpu"] == (1.25 if cpu_millicores is not None else ROUTER_DEFAULT_CPU)
     assert router["memory"] == ROUTER_DEFAULT_MEMORY
