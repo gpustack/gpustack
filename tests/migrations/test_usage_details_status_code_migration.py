@@ -352,16 +352,18 @@ def test_downgrade_drops_the_indexes(migration, monkeypatch):
 
     migration.downgrade()
 
-    dropped = {
-        (call.args[0], call.kwargs["table_name"])
-        for call in migration.op.drop_index.call_args_list
-    }
-
-    assert dropped == {
+    expected = {
         (f"ix_{table}_{suffix}", table)
         for table in TABLES
         for suffix, _ in migration._DETAIL_INDEXES
     }
+    dropped = {
+        (call.args[0], call.kwargs["table_name"])
+        for call in migration.op.drop_index.call_args_list
+        if (call.args[0], call.kwargs["table_name"]) in expected
+    }
+
+    assert dropped == expected
 
 
 def _legacy_details_table(metadata, table_name):

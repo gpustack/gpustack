@@ -28,7 +28,12 @@ def migration(monkeypatch):
 
 
 def _usage_calls(op_method):
-    return [c for c in op_method.call_args_list if c.args[0] in USAGE_TABLES]
+    return [
+        c
+        for c in op_method.call_args_list
+        if c.args[0] in USAGE_TABLES
+        and getattr(c.args[1], "name", c.args[1]) in IMAGE_COLUMNS
+    ]
 
 
 @pytest.mark.parametrize("dialect", [postgresql.dialect(), mysql.dialect()])

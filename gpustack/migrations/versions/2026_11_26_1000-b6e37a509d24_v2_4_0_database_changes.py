@@ -133,6 +133,154 @@ _RUNNER_LEGACY_COLUMNS = (
 _BATCH_SIZE = 500
 
 
+def _backfill_model_usage_cluster_id() -> None:
+    if not (
+        table_exists('model_usages')
+        and column_exists('model_usages', 'cluster_id')
+        and column_exists('model_usages', 'model_id')
+        and column_exists('model_usages', 'request_count')
+    ):
+        return
+    detail_tables = [
+        name
+        for name in ('model_usage_details', 'model_usage_details_archive')
+        if (
+            table_exists(name)
+            and column_exists(name, 'cluster_id')
+            and column_exists(name, 'model_id')
+            and column_exists(name, 'request_count')
+        )
+    ]
+    if not detail_tables:
+        return
+    conn = op.get_bind()
+    if conn is None or not hasattr(conn, 'execute'):
+        return
+
+    unassigned_rows = conn.execute(
+        sa.text(
+            """
+            SELECT date, model_id, COALESCE(SUM(request_count), 0)
+            FROM model_usages
+            WHERE cluster_id IS NULL
+              AND model_id IS NOT NULL
+            GROUP BY date, model_id
+            """
+        )
+    ).fetchall()
+    unassigned_keys = {
+        (row[0], int(row[1]))
+        for row in unassigned_rows
+        if row[0] is not None and row[1] is not None and int(row[2] or 0) > 0
+    }
+    if not unassigned_keys:
+        return
+
+    all_rollup_rows = conn.execute(
+        sa.text(
+            """
+            SELECT date, model_id, COALESCE(SUM(request_count), 0)
+            FROM model_usages
+            WHERE model_id IS NOT NULL
+            GROUP BY date, model_id
+            """
+        )
+    ).fetchall()
+    rollup_totals = {
+        (row[0], int(row[1])): int(row[2] or 0)
+        for row in all_rollup_rows
+        if row[0] is not None and row[1] is not None
+    }
+
+    clusters_by_key = {}
+    detail_reqs_by_key = {}
+    for name in detail_tables:
+        rows = conn.execute(
+            sa.text(
+                f"""
+                SELECT date, model_id, cluster_id, COALESCE(SUM(request_count), 0)
+                FROM {name}
+                WHERE model_id IS NOT NULL
+                  AND cluster_id IS NOT NULL
+                GROUP BY date, model_id, cluster_id
+                """
+            )
+        ).fetchall()
+        for row in rows:
+            if row[0] is None or row[1] is None or row[2] is None:
+                continue
+            key = (row[0], int(row[1]))
+            if key not in unassigned_keys:
+                continue
+            clusters_by_key.setdefault(key, set()).add(int(row[2]))
+            detail_reqs_by_key[key] = detail_reqs_by_key.get(key, 0) + int(row[3] or 0)
+
+    for key in unassigned_keys:
+        rollup_total = rollup_totals.get(key, 0)
+        clusters = clusters_by_key.get(key)
+        if (
+            rollup_total <= 0
+            or not clusters
+            or len(clusters) != 1
+            or detail_reqs_by_key.get(key, 0) < rollup_total
+        ):
+            continue
+        conn.execute(
+            sa.text(
+                """
+                UPDATE model_usages
+                SET cluster_id = :cluster_id
+                WHERE date = :usage_date
+                  AND model_id = :model_id
+                  AND cluster_id IS NULL
+                """
+            ),
+            {
+                'cluster_id': next(iter(clusters)),
+                'usage_date': key[0],
+                'model_id': key[1],
+            },
+        )
+
+
+def _upgrade_dashboard_usage() -> None:
+    if table_exists('model_usages') and not column_exists('model_usages', 'cluster_id'):
+        op.add_column('model_usages', sa.Column('cluster_id', sa.Integer(), nullable=True))
+    for name in ('model_usage_details', 'model_usage_details_archive'):
+        for column in ('consumer_name', 'consumer_principal_kind'):
+            if table_exists(name) and not column_exists(name, column):
+                op.add_column(name, sa.Column(column, sqlmodel.sql.sqltypes.AutoString(), nullable=True))
+        if table_exists(name) and not column_exists(name, 'request_count'):
+            op.add_column(name, sa.Column('request_count', sa.BigInteger(), nullable=False, server_default='1'))
+    _backfill_model_usage_cluster_id()
+    for name in ('model_usages', 'model_usage_details', 'model_usage_details_archive'):
+        index = f'ix_{name}_dashboard_scope_date'
+        if (
+            table_exists(name)
+            and not index_exists(name, index)
+            and all(
+                column_exists(name, col)
+                for col in ('consumer_principal_id', 'date', 'cluster_id')
+            )
+        ):
+            op.create_index(index, name, ['consumer_principal_id', 'date', 'cluster_id'])
+
+
+def _downgrade_dashboard_usage() -> None:
+    for name in ('model_usages', 'model_usage_details', 'model_usage_details_archive'):
+        index = f'ix_{name}_dashboard_scope_date'
+        if table_exists(name) and index_exists(name, index):
+            op.drop_index(index, table_name=name)
+    for name in ('model_usage_details', 'model_usage_details_archive'):
+        for column in ('consumer_name', 'consumer_principal_kind'):
+            if table_exists(name) and column_exists(name, column):
+                op.drop_column(name, column)
+        if table_exists(name) and column_exists(name, 'request_count'):
+            op.drop_column(name, 'request_count')
+    if table_exists('model_usages') and column_exists('model_usages', 'cluster_id'):
+        op.drop_column('model_usages', 'cluster_id')
+
+
 def upgrade() -> None:
     """Every step checks for its own objects first.
 
@@ -141,6 +289,7 @@ def upgrade() -> None:
     Skipping what is present lets such a database be stamped back to the
     previous revision and migrated forward instead of rebuilt.
     """
+    _upgrade_dashboard_usage()
     if table_exists('inference_backends') and not column_exists('inference_backends', 'backend_family'):
         op.add_column('inference_backends', sa.Column('backend_family', sa.String(255), nullable=True))
     if table_exists('benchmarks') and not column_exists('benchmarks', 'env'):
@@ -174,6 +323,7 @@ def downgrade() -> None:
         op.drop_column('benchmarks', 'env')
     if table_exists('inference_backends') and column_exists('inference_backends', 'backend_family'):
         op.drop_column('inference_backends', 'backend_family')
+    _downgrade_dashboard_usage()
 
 
 def _upgrade_image_usage_columns() -> None:
