@@ -1,7 +1,7 @@
 """Resolve model metadata and validate accelerator eligibility for PD modes."""
 
 import logging
-from typing import Any, Optional, Union
+from typing import Any, Optional, Union, Mapping
 
 from sqlmodel.ext.asyncio.session import AsyncSession
 
@@ -12,11 +12,17 @@ from gpustack.schemas.models import (
     ModelCreate,
     ModelSpecBase,
     ModelUpdate,
+    get_backend_family,
+    find_role,
 )
 from gpustack.server.cluster_accelerators import cluster_vendors
 from gpustack.server.pd_mode_catalog import get_pd_mode
 from gpustack.server.pd_mode_resolver import resolve_pd_mode
-from gpustack.validation.pd.common import model_field
+from gpustack.validation.pd.common import (
+    effective_model_spec,
+    model_field,
+    pairing_metadata_model,
+)
 from gpustack.validation.pd.environment import environment_pairing_needs_config
 
 logger = logging.getLogger(__name__)
@@ -25,6 +31,8 @@ logger = logging.getLogger(__name__)
 async def resolve_pairing_model_config(
     model_in: Union[ModelCreate, ModelUpdate, ModelSpecBase],
     stored: Optional[Model] = None,
+    *,
+    backend_families: Optional[Mapping[str, str]] = None,
 ) -> Optional[Any]:
     """Resolve model-dependent NIXL factors only when the spec needs metadata.
 
@@ -35,20 +43,22 @@ async def resolve_pairing_model_config(
     Returns:
         The source configuration, or None when it is unavailable or unnecessary.
     """
-    if not environment_pairing_needs_config(model_in, stored=stored):
+    if not environment_pairing_needs_config(
+        model_in, stored=stored, backend_families=backend_families
+    ):
         return
     from gpustack.scheduler.calculator import get_pretrained_config_with_workers
 
     # A sparse update may inherit source, role and runtime fields from storage.
-    effective = (
-        stored.model_copy(
-            update={name: getattr(model_in, name) for name in model_in.model_fields_set}
-        )
-        if stored is not None
-        else model_in
+    effective = effective_model_spec(model_in, stored)
+    family = get_backend_family(
+        effective, backend_families, find_role(effective, "prefill")
     )
+    projected = pairing_metadata_model(effective)
     try:
-        config = await get_pretrained_config_with_workers(effective)
+        config = await get_pretrained_config_with_workers(
+            projected, backend_family=family
+        )
     except Exception:
         # An offline or worker-only source cannot justify a compatibility refusal.
         logger.debug("Model configuration unavailable for NIXL environment pairing")
@@ -60,6 +70,7 @@ async def validate_pd_mode_runtime(
     session: AsyncSession,
     model_in: Union[ModelCreate, ModelUpdate, ModelSpecBase],
     *,
+    backend_families: Optional[Mapping[str, str]] = None,
     cluster_id: Optional[int] = None,
     stored: Optional[Model] = None,
 ) -> None:
@@ -98,17 +109,35 @@ async def validate_pd_mode_runtime(
     if not vendors:
         return
 
-    backend = model_field(model_in, stored, "backend") or BackendEnum.VLLM.value
-    resolution = resolve_pd_mode(
-        backend, vendors, vendor=getattr(disaggregation, "vendor", None)
+    effective = effective_model_spec(model_in, stored)
+    engines = [
+        role
+        for role in (model_field(model_in, stored, "roles") or [])
+        if role.name in ("prefill", "decode")
+    ]
+    backends = (
+        {get_backend_family(effective, backend_families, role) for role in engines}
+        if engines
+        else {get_backend_family(effective, backend_families)}
     )
-    verdict = next(
-        (option for option in resolution.options if option.name == mode_name), None
-    )
-    if verdict is not None and not verdict.eligible:
-        raise BadRequestException(
-            message=(
-                f"pd mode '{mode_name}' cannot run here: "
-                f"{verdict.ineligible_reason}"
-            )
+    # Custom images retain the selected recipe's connector contract; only
+    # known engine identities can disprove that contract before launch.
+    backends.discard(BackendEnum.CUSTOM.value)
+    # With no known engine identity, validate the recipe's accelerator
+    # requirements without selecting an engine on the custom image's behalf.
+    for backend in sorted(backends) or [None]:
+        resolution = resolve_pd_mode(
+            backend.value if isinstance(backend, BackendEnum) else backend,
+            vendors,
+            vendor=getattr(disaggregation, "vendor", None),
         )
+        verdict = next(
+            (option for option in resolution.options if option.name == mode_name), None
+        )
+        if verdict is not None and not verdict.eligible:
+            raise BadRequestException(
+                message=(
+                    f"pd mode '{mode_name}' cannot run here: "
+                    f"{verdict.ineligible_reason}"
+                )
+            )

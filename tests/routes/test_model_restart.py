@@ -313,6 +313,89 @@ async def test_a_role_less_model_restarts_the_same_way():
     assert len(deleted) == 1
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize('family_retained', [False, True])
+async def test_independent_sglang_restart_rechecks_family_after_stop(
+    monkeypatch, family_retained
+):
+    from gpustack.schemas.inference_backend import InferenceBackend
+    from gpustack.schemas.models import (
+        BackendEnum,
+        ModelInstanceWorkload,
+        ModelInstanceWorkloadStateEnum,
+        PortBand,
+        ROUTER_DEFAULT_MEMORY,
+        ComputedResourceClaim,
+    )
+    from gpustack.server import controllers
+    from gpustack.server.services import ModelInstanceService
+
+    model = _model()
+    model.backend = 'vendor-sglang'
+    model.backend_parameters = ['--dp=2']
+    model.restart_on_error = True
+    instance = _instance(1)
+    instance.backend = model.backend
+    instance.port = 40000
+    instance.ports = [40000, 40001, 40002]
+    instance.named_ports = {'_sglang_engine_api': PortBand(base=40000)}
+    instance.computed_resource_claim = ComputedResourceClaim(
+        ram=ROUTER_DEFAULT_MEMORY + 1024
+    )
+    workloads = [
+        ModelInstanceWorkload(
+            name='engine',
+            worker_id=1,
+            state=ModelInstanceWorkloadStateEnum.STOPPED,
+            component={'kind': 'sglang_engine', 'api_port': 40000, 'dp_size': 2},
+        ),
+        ModelInstanceWorkload(
+            name='smg',
+            worker_id=1,
+            state=ModelInstanceWorkloadStateEnum.RUNNING,
+            component={'kind': 'sglang_smg', 'api_port': 40001, 'metrics_port': 40002},
+        ),
+    ]
+    instance.distributed_servers = DistributedServers(workloads=workloads)
+    lookup = AsyncMock(return_value=model)
+    monkeypatch.setattr(Model, 'one_by_id', lookup)
+    monkeypatch.setattr(
+        controllers, 'model_spec_digest', AsyncMock(return_value=instance.spec_digest)
+    )
+    monkeypatch.setattr(
+        InferenceBackend,
+        'one_by_fields',
+        AsyncMock(
+            side_effect=lambda _, fields: (
+                InferenceBackend(
+                    backend_name=model.backend,
+                    backend_family=BackendEnum.SGLANG if family_retained else None,
+                )
+                if fields['owner_principal_id'] == model.owner_principal_id
+                else None
+            )
+        ),
+    )
+    service = ModelInstanceService(MagicMock())
+    assert await service._managed_restart(instance, workloads) == ({}, None)
+    lookup.assert_not_awaited()
+
+    workloads[1].state = ModelInstanceWorkloadStateEnum.STOPPED
+    source, delay = await service._managed_restart(instance, workloads)
+    assert delay is None
+    assert source['restart_count'] == 1
+    assert source['spec_digest'] == instance.spec_digest
+    assert 'backend' not in source
+    if family_retained:
+        assert source['distributed_servers'].workloads == []
+        assert 'named_ports' not in source
+    else:
+        assert source['distributed_servers'].workloads is None
+        assert source['distributed_servers'].orchestration_mode == 'legacy'
+        assert source['port'] is source['ports'] is source['named_ports'] is None
+        assert source['computed_resource_claim'].ram == 1024
+
+
 def test_the_endpoint_takes_no_role_parameter():
     """ "Restart only the decodes" is precisely the request that produces the
     cross-generation window, and the strongest rejection is to have no way to

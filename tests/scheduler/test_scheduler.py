@@ -1,11 +1,14 @@
 import json
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from transformers import PretrainedConfig
-from gpustack.policies.candidate_selectors import VLLMResourceFitSelector
+from gpustack.policies.candidate_selectors import (
+    SGLangResourceFitSelector,
+    VLLMResourceFitSelector,
+)
 from gpustack.policies.utils import should_skip_gpu_count_check
 from gpustack.scheduler.evaluator import evaluate_model_metadata
 from gpustack.scheduler import evaluator, scheduler
@@ -105,7 +108,9 @@ async def test_unselected_backend_routes_gguf_to_gguf_evaluation(config, monkeyp
     evaluate_gguf = AsyncMock()
     monkeypatch.setattr(scheduler, "evaluate_gguf_model", evaluate_gguf)
     assert await evaluate_model_metadata(config, model, []) == (True, [])
-    evaluate_gguf.assert_awaited_once_with(model, workers=[])
+    evaluate_gguf.assert_awaited_once_with(
+        model, workers=[], backend_family=BackendEnum.CUSTOM
+    )
     assert model.backend is None
 
 
@@ -530,6 +535,7 @@ def _build_selector_for_set_gpu_count(model) -> VLLMResourceFitSelector:
     # Bypass __init__ to exercise _set_gpu_count in isolation.
     selector = VLLMResourceFitSelector.__new__(VLLMResourceFitSelector)
     selector._model = model
+    selector._backend_family = BackendEnum.VLLM
     selector._gpu_count = 0
     selector._selected_gpu_workers = []
     selector._selected_gpu_indexes_by_gpu_type_and_worker = {}
@@ -561,3 +567,239 @@ def test_set_gpu_count_mismatch_bypassed(flag):
     selector._set_gpu_count(world_size=16, strategies=["tp", "dp"])
     # Keeps the manual selection count instead of overwriting with world_size.
     assert selector._gpu_count == 8
+
+
+@pytest.mark.parametrize(
+    "backend,family",
+    [
+        (BackendEnum.VLLM, None),
+        ("vendor-vllm", BackendEnum.VLLM),
+        ("vendor-vllm", None),
+    ],
+)
+@pytest.mark.parametrize(
+    "parameters,categories,omni",
+    [
+        ([], [CategoryEnum.LLM], False),
+        (["--omni"], [CategoryEnum.LLM], True),
+        (["--omni=0"], [CategoryEnum.LLM], False),
+        ([], [CategoryEnum.IMAGE], True),
+        ([], [CategoryEnum.TEXT_TO_SPEECH], True),
+    ],
+)
+def test_vllm_family_uses_engine_selector_for_non_omni_models(
+    config, backend, family, parameters, categories, omni
+):
+    from gpustack.policies.candidate_selectors.custom_backend_resource_fit_selector import (
+        CustomBackendResourceFitSelector,
+    )
+    from gpustack.policies.resource_view import ResourceView
+
+    model = new_model(
+        1,
+        "model",
+        backend=backend,
+        backend_parameters=parameters,
+        categories=categories,
+        huggingface_repo_id="test/model",
+    )
+    selector = scheduler.build_candidate_selector(
+        config,
+        model,
+        [],
+        resource_view=ResourceView([]),
+        backend_family=family or backend,
+    )
+    vllm = backend == BackendEnum.VLLM or family == BackendEnum.VLLM
+    expected_selector = (
+        VLLMResourceFitSelector
+        if vllm and not omni
+        else CustomBackendResourceFitSelector
+    )
+    assert isinstance(selector, expected_selector)
+    assert model.backend == backend
+
+
+@pytest.mark.parametrize("sliced", [False, True])
+def test_independent_backend_gpu_type_selectors_receive_family(config, sliced):
+    from gpustack.policies.resource_view import ResourceView
+    from gpustack.schemas.models import GPUTypeSelector
+
+    model = new_model(
+        1,
+        "custom-vllm",
+        backend="vendor-vllm",
+        huggingface_repo_id="test/model",
+        owner_principal_id=42,
+        backend_parameters=["--tensor-parallel-size=2"],
+        gpu_type_selector=GPUTypeSelector(
+            type="pool-a100",
+            accelerator_sliced_cores_percentage=50 if sliced else 0,
+            accelerator_sliced_memory_percentage=50 if sliced else 0,
+        ),
+    )
+    families = {42: {"vendor-vllm": BackendEnum.VLLM}}
+    selector = scheduler.build_candidate_selector(
+        config,
+        model,
+        [],
+        resource_view=ResourceView([]),
+        backend_family=BackendEnum.VLLM,
+        families_by_owner=families,
+    )
+
+    assert selector._backend_family == BackendEnum.VLLM
+    assert selector._families_by_owner == families
+    if sliced:
+        assert type(selector) is scheduler.VGPUResourceFitSelector
+    else:
+        assert type(selector) is scheduler.InstanceTypeWholeCardSelector
+        assert selector._cards_per_member() == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("family", [None, BackendEnum.SGLANG])
+async def test_independent_sglang_environment_applies_engine_gpu_requirement(family):
+    from gpustack_runtime.detector import ManufacturerEnum
+
+    model = new_model(
+        1, "model", backend="vendor-sglang", huggingface_repo_id="test/model"
+    )
+    backend_families = {model.backend: family} if family else {}
+    gpu = SimpleNamespace(
+        vendor=ManufacturerEnum.NVIDIA.value,
+        name="T4",
+        compute_capability="7.5",
+    )
+    workers = [SimpleNamespace(status=SimpleNamespace(gpu_devices=[gpu]))]
+    compatible, messages = await evaluator.evaluate_environment(
+        model, workers, backend_families=backend_families
+    )
+    assert compatible is (family is None)
+    if family:
+        assert "compute capability 8.0 or higher" in messages[0]
+        gpu.compute_capability = "8.0"
+        assert await evaluator.evaluate_environment(
+            model, workers, backend_families=backend_families
+        ) == (True, [])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "case,has_roles,message",
+    [
+        ("fallthrough", True, "No suitable workers.\nDetails:\n"),
+        ("resolve", False, "Failed to find candidate: resolve"),
+        ("resolve", True, None),
+        ("group", True, None),
+        ("find", True, "Failed to find candidate: find"),
+        ("no-workers", True, "No available workers"),
+        ("no-model", True, "Model not found"),
+    ],
+)
+async def test_schedule_backend_resolution_preserves_placement_boundaries(
+    config, monkeypatch, case, has_roles, message
+):
+    from gpustack.schemas.models import (
+        Model,
+        ModelInstance,
+        ModelInstanceStateEnum,
+        RoleSpec,
+    )
+    from tests.utils.model import new_model_instance
+
+    model = new_model(
+        1, "model", backend="vendor-vllm", huggingface_repo_id="test/model"
+    )
+    if has_roles:
+        model.roles = [RoleSpec(name="decode")]
+    instance = new_model_instance(
+        1, "instance", model.id, state=ModelInstanceStateEnum.ANALYZING
+    )
+    instance.role = "decode" if has_roles else None
+    runner = scheduler.Scheduler(config)
+    runner._try_schedule_group = AsyncMock(
+        return_value=False, side_effect=RuntimeError(case) if case == "group" else None
+    )
+    resolve = AsyncMock(side_effect=RuntimeError(case) if case == "resolve" else None)
+    find = AsyncMock(
+        return_value=(None, []),
+        side_effect=RuntimeError(case) if case == "find" else None,
+    )
+    update = AsyncMock()
+    monkeypatch.setattr(scheduler, "async_session", MagicMock())
+    monkeypatch.setattr(
+        scheduler.Worker,
+        "all",
+        AsyncMock(return_value=[] if case == "no-workers" else [object()]),
+    )
+    monkeypatch.setattr(
+        Model,
+        "one_by_id",
+        AsyncMock(return_value=None if case == "no-model" else model),
+    )
+    monkeypatch.setattr(ModelInstance, "one_by_id", AsyncMock(return_value=instance))
+    monkeypatch.setattr(ModelInstance, "all", AsyncMock(return_value=[instance]))
+    monkeypatch.setattr(scheduler, "resolve_scheduling_backend_families", resolve)
+    monkeypatch.setattr(scheduler, "find_candidate", find)
+    monkeypatch.setattr(
+        scheduler, "_lock_scheduling_instances", AsyncMock(return_value=[instance])
+    )
+    monkeypatch.setattr(
+        scheduler,
+        "ModelInstanceService",
+        lambda _session: SimpleNamespace(update=update),
+    )
+
+    if message is None:
+        with pytest.raises(RuntimeError, match=case):
+            await runner._schedule_one(instance)
+        assert instance.state == ModelInstanceStateEnum.ANALYZING
+        update.assert_not_awaited()
+    else:
+        await runner._schedule_one(instance)
+        assert instance.state == ModelInstanceStateEnum.PENDING
+        assert instance.state_message == message
+        update.assert_awaited_once_with(instance)
+
+    assert resolve.await_count == (case not in ("no-workers", "no-model"))
+    assert runner._try_schedule_group.await_count == (
+        case in ("fallthrough", "group", "find")
+    )
+    assert find.await_count == (case in ("fallthrough", "find"))
+
+
+@pytest.mark.parametrize("category", [CategoryEnum.LLM, CategoryEnum.IMAGE])
+def test_independent_sglang_uses_engine_selector_and_world_size(config, category):
+    from gpustack.policies.resource_view import ResourceView
+
+    model = make_model(
+        backend="vendor-sglang",
+        categories=[category],
+        gpu_ids=["worker:cuda:0", "worker:cuda:1", "worker:cuda:2"],
+        gpus_per_replica=None,
+        backend_parameters=["--tp=3"],
+    )
+    assert set_model_gpus_per_replica(model, backend_family=BackendEnum.SGLANG)
+    assert model.gpu_selector.gpus_per_replica == 3
+    selector = scheduler.build_candidate_selector(
+        config,
+        model,
+        [],
+        resource_view=ResourceView([]),
+        backend_family=BackendEnum.SGLANG,
+    )
+    assert isinstance(selector, SGLangResourceFitSelector)
+    assert model.backend == "vendor-sglang"
+
+    model.gpu_selector = None
+    selector = scheduler.build_candidate_selector(
+        config,
+        model,
+        [],
+        resource_view=ResourceView([]),
+        backend_family=BackendEnum.SGLANG,
+    )
+    assert selector.should_skip_candidate_func(
+        selector.find_multi_worker_multi_gpu_candidates
+    ) is (category == CategoryEnum.IMAGE)

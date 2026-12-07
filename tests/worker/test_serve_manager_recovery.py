@@ -1,19 +1,24 @@
 from types import SimpleNamespace
 from datetime import datetime, timedelta, timezone
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
+import asyncio
 
 import httpx
 import pytest
 
-from gpustack.api.exceptions import NotFoundException
+from gpustack.api.exceptions import HTTPException, NotFoundException
 from gpustack.schemas.models import (
     BackendEnum,
     DistributedServerCoordinateModeEnum,
     DistributedServers,
     ModelInstance,
+    ModelInstancePublic,
     ModelInstanceStateEnum,
     ModelInstanceSubordinateWorker,
+    Model,
 )
+from gpustack.schemas.principals import PrincipalType
+from gpustack.server.services import ModelInstanceService
 from gpustack.schemas.workers import WorkerStateEnum
 from gpustack.server.bus import Event, EventType
 from gpustack.worker import serve_manager
@@ -40,6 +45,7 @@ def recovery(monkeypatch, config):
     instance.source = model.source
     instance.huggingface_repo_id = model.huggingface_repo_id
     instance.worker_ip = "10.0.0.1"
+    instance.created_at = instance.updated_at = datetime.now(timezone.utc)
     instance.port = 8000
     instance.state_message = "Distributed serving unreachable"
     instance.distributed_servers = DistributedServers(
@@ -73,10 +79,12 @@ def recovery(monkeypatch, config):
         client = MagicMock()
         # Each API read is a separate snapshot, not a shared mutable record.
         client.model_instances.list.side_effect = lambda **kwargs: SimpleNamespace(
-            items=[state.instance.model_copy(deep=True)]
+            items=[ModelInstancePublic.model_validate(state.instance.model_dump())]
         )
         client.model_instances.get.side_effect = (
-            lambda **kwargs: state.instance.model_copy(deep=True)
+            lambda **kwargs: ModelInstancePublic.model_validate(
+                state.instance.model_dump()
+            )
         )
         client.model_instances.update.side_effect = update_instance
         client.models.get.return_value = model
@@ -86,7 +94,7 @@ def recovery(monkeypatch, config):
         )
         manager._inference_backend_manager = MagicMock()
         manager._inference_backend_manager.get_backend_by_name.return_value = (
-            SimpleNamespace(health_check_path="/health")
+            SimpleNamespace(health_check_path="/health", backend_family=None)
         )
         monkeypatch.setattr(manager, "_ensure_container_log_persistence", MagicMock())
         state.managers.append(manager)
@@ -97,9 +105,230 @@ def recovery(monkeypatch, config):
     monkeypatch.setattr(serve_manager, "get_workload", state.get_workload)
     monkeypatch.setattr(serve_manager.requests, "get", state.health)
     monkeypatch.setattr(
-        serve_manager, "get_meta_from_running_instance", lambda *args: {}
+        serve_manager, "get_meta_from_running_instance", lambda *args, **kwargs: {}
     )
     return state
+
+
+def test_cached_role_resolves_family_without_changing_current_recovery_round(
+    recovery, monkeypatch
+):
+    from gpustack.schemas.models import RoleSpec
+
+    instance = recovery.instance
+    instance.role = 'decode'
+    instance.backend = 'decode-nightly'
+    instance.distributed_servers.group_recovery = True
+    manager = recovery.managers[0]
+    model = recovery.clients[0].models.get.return_value
+    model.owner_principal_id = 21
+    model.roles = [RoleSpec(name='decode', backend=instance.backend)]
+    backend = manager._inference_backend_manager.get_backend_by_name
+    stop = MagicMock()
+    start = MagicMock()
+    monkeypatch.setattr(manager, '_stop_model_instance', stop)
+    monkeypatch.setattr(manager, '_start_model_instance', start)
+
+    projected = manager._get_model(instance)
+    snapshot = dict(projected.__dict__)
+    backend.assert_not_called()
+    for family in (BackendEnum.VLLM, BackendEnum.SGLANG, None):
+        backend.return_value = SimpleNamespace(
+            backend_name=instance.backend, backend_family=family
+        )
+        assert manager._get_model(instance) is projected
+        assert manager._get_engine_family(instance, projected) == (
+            family or instance.backend
+        )
+        assert projected.__dict__ == snapshot
+        assert projected.backend == instance.backend
+    backend.assert_called_with(instance.backend, 21)
+    recovery.clients[0].models.get.assert_called_once_with(instance.model_id)
+    assert manager._uses_group_recovery(instance)
+    stop.assert_not_called()
+    start.assert_not_called()
+
+
+@pytest.mark.parametrize("index", [0, 9, 99, 100])
+def test_existing_follower_lookup_and_delete_keep_runtime_identity(
+    recovery, monkeypatch, index
+):
+    instance = recovery.instance
+    suffix = f"-f{index}"
+    instance.name = "m" * (63 - len(suffix) - 6) + "-abc12"
+    instance.distributed_servers.subordinate_workers = [
+        ModelInstanceSubordinateWorker(worker_id=i + 10) for i in range(index)
+    ] + [ModelInstanceSubordinateWorker(worker_id=2)]
+    follower = recovery.managers[1]
+    old_workload_name = instance.name + suffix
+    follower._start_or_restart_subordinate(instance)
+    recovery.get_workload.assert_called_once_with(old_workload_name)
+
+    delete = MagicMock()
+    monkeypatch.setattr(serve_manager, "delete_workload", delete)
+    monkeypatch.setattr(follower, "_stop_container_log_persistence", MagicMock())
+    monkeypatch.setattr(follower, "_forget_stopped_model_instance", MagicMock())
+    follower._stop_assigned_model_instance(
+        instance, clear_restart_backoff=False, delete_logs=False
+    )
+    delete.assert_called_once_with(old_workload_name)
+
+
+@pytest.mark.parametrize('failed_worker', [1, 2])
+@pytest.mark.parametrize('starting', [False, True])
+def test_legacy_group_failure_waits_for_real_stops_then_starts_one_round(
+    recovery, monkeypatch, failed_worker, starting
+):
+    from gpustack.routes.model_instances import (
+        _legacy_runtime_fields,
+        _merge_legacy_stop_report,
+    )
+    from gpustack.schemas.workers import Worker
+    from gpustack.server.bus import Event, EventType
+
+    s = recovery
+    s.instance.backend = BackendEnum.VLLM
+    s.instance.distributed_servers.group_recovery = True
+    s.instance.cluster_id = 1
+    s.instance.state = (
+        ModelInstanceStateEnum.STARTING if starting else ModelInstanceStateEnum.RUNNING
+    )
+    s.instance.state_message = ''
+    s.instance.distributed_servers.subordinate_workers[0].state = (
+        ModelInstanceStateEnum.RUNNING
+    )
+    model = s.clients[0].models.get.return_value
+    model.restart_on_error = True
+    monkeypatch.setattr(Model, 'one_by_id', AsyncMock(return_value=model))
+    monkeypatch.setattr(
+        ModelInstance, 'one_by_id', AsyncMock(side_effect=lambda *a, **k: s.instance)
+    )
+    workers = {
+        id: SimpleNamespace(
+            id=id,
+            cluster_id=1,
+            system_principal_id=id * 10,
+            deleted_at=None,
+            state='ready',
+            unreachable=False,
+        )
+        for id in (1, 2)
+    }
+    monkeypatch.setattr(
+        Worker,
+        'one_by_id',
+        AsyncMock(side_effect=lambda session, id, **kw: workers[id]),
+    )
+    session = AsyncMock()
+    service = ModelInstanceService(session)
+
+    async def persist(instance, source):
+        for name, value in source.items():
+            setattr(instance, name, value)
+
+    service.update = AsyncMock(side_effect=persist)
+    names = {id: s.instance.get_deployment_metadata(id).name for id in (1, 2)}
+    runtime = {
+        name: SimpleNamespace(name=name, state=WorkloadStatusStateEnum.RUNNING)
+        for name in names.values()
+    }
+    runtime.pop(names[failed_worker])
+    active = {'worker': failed_worker, 'blocked': 3 - failed_worker}
+    deletions, creations = [], []
+
+    def delete(name):
+        deletions.append(name)
+        if active['worker'] != active['blocked']:
+            runtime.pop(name, None)
+
+    monkeypatch.setattr(serve_manager, 'get_workload', lambda name: runtime.get(name))
+    monkeypatch.setattr(serve_manager, 'delete_workload', delete)
+    monkeypatch.setattr(
+        serve_manager,
+        'list_workloads',
+        lambda: [
+            item for name, item in runtime.items() if name == names[active['worker']]
+        ],
+    )
+    monkeypatch.setattr(serve_manager.psutil, 'process_iter', lambda *a, **k: [])
+    for id, (manager, client) in enumerate(zip(s.managers, s.clients), 1):
+        ctx = SimpleNamespace(
+            user=SimpleNamespace(
+                kind=PrincipalType.SYSTEM, id=id * 10, worker=workers[id]
+            )
+        )
+
+        def report(*, id, report, ctx=ctx):
+            source = asyncio.run(
+                _legacy_runtime_fields(
+                    session, s.instance, ctx, report, ctx.user.worker
+                )
+            )
+            asyncio.run(persist(s.instance, source))
+            return s.instance.model_copy(deep=True)
+
+        def confirm(*, id, report, ctx=ctx):
+            s.instance.distributed_servers = _merge_legacy_stop_report(
+                s.instance, ctx, report, workers[ctx.user.worker.id]
+            )
+            return s.instance.model_copy(deep=True)
+
+        client.model_instances.report_workloads.side_effect = report
+        client.model_instances.confirm_stop.side_effect = confirm
+        manager._model_instance_by_instance_id[s.instance.id] = s.instance.model_copy(
+            deep=True
+        )
+        monkeypatch.setattr(manager, '_stop_container_log_persistence', MagicMock())
+        monkeypatch.setattr(manager, '_release_distributed_ports', MagicMock())
+
+        def launch(mi, manager=manager, id=id):
+            creations.append((id, mi.restart_count))
+            runtime[names[id]] = SimpleNamespace(
+                name=names[id], state=WorkloadStatusStateEnum.RUNNING
+            )
+            manager._report_model_instance(
+                mi,
+                state=(
+                    ModelInstanceStateEnum.STARTING
+                    if id == 1
+                    else ModelInstanceStateEnum.RUNNING
+                ),
+                state_message='',
+            )
+
+        monkeypatch.setattr(manager, '_launch_model_instance', launch)
+
+    s.managers[failed_worker - 1].sync_model_instances_state()
+    asyncio.run(service.reconcile_managed_instance(s.instance.id, 0))
+    assert s.instance.state == ModelInstanceStateEnum.ERROR
+    old = s.instance.model_copy(deep=True)
+    for id, manager in enumerate(s.managers, 1):
+        active['worker'] = id
+        manager._stop_model_instance(old)
+    asyncio.run(service.reconcile_managed_instance(s.instance.id, 0))
+    assert s.instance.restart_count == 0
+    assert not creations
+    active['worker'] = active['blocked']
+    active['blocked'] = None
+    s.managers[active['worker'] - 1]._stop_model_instance(old)
+    assert not runtime
+    asyncio.run(service.reconcile_managed_instance(s.instance.id, 0))
+    assert s.instance.restart_count == 1
+    assert s.instance.state == ModelInstanceStateEnum.SCHEDULED
+    for manager in s.managers:
+        manager._stop_model_instance(old)
+    before = list(deletions)
+    for id, manager in enumerate(s.managers, 1):
+        active['worker'] = id
+        manager._dispatch_model_instance_event(
+            Event(type=EventType.UPDATED, data=s.instance.model_copy(deep=True))
+        )
+    assert creations == [(1, 1), (2, 1)]
+    assert deletions == before
+    active['worker'] = 1
+    s.managers[0].sync_model_instances_state()
+    assert s.instance.state == ModelInstanceStateEnum.RUNNING
+    assert s.instance.restart_count == 1
 
 
 @pytest.mark.parametrize(
@@ -137,6 +366,168 @@ def test_recovered_subordinate_unblocks_main_health_check(recovery, mode):
     for client in recovery.clients:
         client.model_instances.update.assert_not_called()
         client.workers.get.assert_not_called()
+
+
+@pytest.mark.parametrize("change", ["restart", "reassign"])
+def test_legacy_readiness_conflict_reobserves_assignment_without_blocking_peers(
+    recovery, monkeypatch, change
+):
+    manager = recovery.managers[0]
+    client = recovery.clients[0].model_instances
+    old = recovery.instance.model_copy(deep=True)
+    old.distributed_servers = None
+    old.worker_id = 1
+    old.restart_count = 0
+    second = old.model_copy(deep=True, update={"id": 9, "name": "peer"})
+    rows = {old.id: old, second.id: second}
+    stale = old.model_copy(deep=True)
+    changed_on_server = False
+    events = []
+    manager._model_instance_by_instance_id[old.id] = old
+    stop = MagicMock()
+    monkeypatch.setattr(manager, "_stop_model_instance", stop)
+
+    def listing(params=None, use_cache=True):
+        if not use_cache:
+            events.append("refresh")
+        return SimpleNamespace(
+            items=[
+                item.model_copy(deep=True)
+                for item in ([stale, rows[second.id]] if use_cache else rows.values())
+            ]
+        )
+
+    def get(id, use_cache=True):
+        if id == old.id and not use_cache:
+            events.append("refresh")
+        row = stale if id == old.id and use_cache else rows[id]
+        return row.model_copy(deep=True)
+
+    def ready(backend, mi, *args, **kwargs):
+        events.append(("probe", mi.id, mi.restart_count, mi.port))
+        return True
+
+    def update(id, model_update):
+        nonlocal changed_on_server
+        events.append(("put", id, model_update.restart_count, model_update.port))
+        if id == old.id and not changed_on_server:
+            changed_on_server = True
+            rows[id] = old.model_copy(
+                deep=True,
+                update={
+                    "worker_id": 2 if change == "reassign" else 1,
+                    "restart_count": 1,
+                    "port": 8001,
+                },
+            )
+        if (model_update.restart_count, model_update.worker_id) != (
+            rows[id].restart_count,
+            rows[id].worker_id,
+        ):
+            raise HTTPException(
+                409, "Conflict", "Readiness report does not match the active assignment"
+            )
+        rows[id].state = model_update.state
+        return rows[id]
+
+    client.list.side_effect = listing
+    client.get.side_effect = get
+    client.update.side_effect = update
+    monkeypatch.setattr(serve_manager, "is_ready", ready)
+    manager.sync_model_instances_state()
+    assert events == [
+        ("probe", old.id, 0, 8000),
+        ("put", old.id, 0, 8000),
+        ("probe", second.id, 0, 8000),
+        ("put", second.id, 0, 8000),
+    ]
+    events.clear()
+    manager.sync_model_instances_state()
+    assert events[0] == "refresh"
+    if change == "reassign":
+        stop.assert_called_once_with(old, delete_logs=True)
+    else:
+        stop.assert_not_called()
+    requests = [event for event in events if event != "refresh"]
+    assert requests == (
+        []
+        if change == "reassign"
+        else [("probe", old.id, 1, 8001), ("put", old.id, 1, 8001)]
+    )
+
+
+@pytest.mark.parametrize("follower", [False, True])
+def test_legacy_readiness_cannot_cross_a_reassignment_during_probe(
+    recovery, monkeypatch, follower
+):
+    old = recovery.instance.model_copy(deep=True)
+    if not follower:
+        old.distributed_servers = None
+    old.restart_count = 0
+    current = old.model_copy(
+        deep=True,
+        update={
+            "restart_count": 1,
+            "port": 8001,
+            "state": ModelInstanceStateEnum.RUNNING,
+        },
+    )
+    worker_index = int(follower)
+    client = recovery.clients[worker_index].model_instances
+    client.list.side_effect = lambda: SimpleNamespace(items=[old])
+    client.get.side_effect = lambda **kwargs: current
+    probes = []
+
+    def ready(backend, mi, *args, **kwargs):
+        probes.append((mi.id, mi.restart_count, mi.port))
+        return True
+
+    monkeypatch.setattr(serve_manager, "is_ready", ready)
+    recovery.managers[worker_index].sync_model_instances_state()
+
+    if follower:
+        recovery.get_workload.assert_called_once_with(old.name + "-f0")
+        recovery.clients[worker_index].workers.get.assert_called_once_with(
+            2, use_cache=False
+        )
+    else:
+        assert probes == [(old.id, 0, 8000)]
+    client.update.assert_not_called()
+
+
+@pytest.mark.parametrize("status", [409, 503])
+def test_only_readiness_conflicts_force_refresh_and_failed_refresh_is_retried(
+    recovery, status
+):
+    manager = recovery.managers[0]
+    client = recovery.clients[0].model_instances
+    mi = recovery.instance
+    mi.distributed_servers = None
+    error = HTTPException(
+        status, "Conflict" if status == 409 else "Unavailable", "rejected"
+    )
+    client.update.side_effect = error
+    with pytest.raises(HTTPException) as raised:
+        manager._report_model_instance(mi, state=ModelInstanceStateEnum.RUNNING)
+    assert raised.value is error
+
+    reads = []
+
+    def listing(params=None, use_cache=True):
+        reads.append(use_cache)
+        if not use_cache and reads.count(False) == 1:
+            raise httpx.ReadTimeout("server unavailable")
+        return SimpleNamespace(items=[])
+
+    client.list.side_effect = listing
+    if status == 409:
+        with pytest.raises(httpx.ReadTimeout):
+            manager.sync_model_instances_state()
+    manager.sync_model_instances_state()
+    manager.sync_model_instances_state()
+    assert reads == (
+        [True, False, True, False, True] if status == 409 else [True, True]
+    )
 
 
 @pytest.mark.parametrize("initially_ready", [True, False])
@@ -199,7 +590,6 @@ def test_recovery_shares_worker_read_only_within_one_sync(recovery, initially_re
     [
         (WorkerStateEnum.UNREACHABLE, True),
         (WorkerStateEnum.NOT_READY, False),
-        (WorkerStateEnum.MAINTENANCE, False),
         (WorkerStateEnum.READY, True),
     ],
 )
@@ -221,6 +611,19 @@ def test_subordinate_waits_for_server_confirmed_recovery(
         recovery.instance.distributed_servers.subordinate_workers[0].state
         == ModelInstanceStateEnum.RUNNING
     )
+
+
+@pytest.mark.parametrize("unreachable", [False, True])
+def test_maintenance_follower_can_report_local_runtime_recovery(recovery, unreachable):
+    recovery.worker.state = WorkerStateEnum.MAINTENANCE
+    recovery.worker.unreachable = unreachable
+    member = recovery.instance.distributed_servers.subordinate_workers[0]
+    member.state = ModelInstanceStateEnum.UNREACHABLE
+    recovery.managers[1].sync_model_instances_state()
+    assert recovery.instance.distributed_servers.subordinate_workers[0].state == (
+        ModelInstanceStateEnum.RUNNING
+    )
+    assert recovery.instance.state == ModelInstanceStateEnum.UNREACHABLE
 
 
 @pytest.mark.parametrize(
@@ -632,14 +1035,12 @@ def test_pd_recovery_polling_uses_watch_cache(recovery, worker_index):
 @pytest.mark.parametrize("deleted", [False, True])
 def test_recovery_requires_successful_worker_read(recovery, deleted):
     client = recovery.clients[1]
+    original = recovery.instance.model_dump()
     client.workers.get.side_effect = (
         NotFoundException() if deleted else httpx.ConnectError("API unavailable")
     )
-    if deleted:
-        recovery.managers[1].sync_model_instances_state()
-    else:
-        with pytest.raises(httpx.ConnectError, match="API unavailable"):
-            recovery.managers[1].sync_model_instances_state()
+    recovery.managers[1].sync_model_instances_state()
+    assert recovery.instance.model_dump() == original
     client.model_instances.update.assert_not_called()
     client.workers.get.side_effect = lambda *args, **kwargs: recovery.worker
     recovery.managers[1].sync_model_instances_state()
@@ -668,8 +1069,7 @@ def test_failed_recovery_write_does_not_mutate_watch_cache(recovery, subordinate
     )
     persist_update = client.model_instances.update.side_effect
     client.model_instances.update.side_effect = httpx.ConnectError("API unavailable")
-    with pytest.raises(httpx.ConnectError, match="API unavailable"):
-        recovery.managers[1].sync_model_instances_state()
+    recovery.managers[1].sync_model_instances_state()
     assert cached.distributed_servers.subordinate_workers[0].state == subordinate_state
     assert (
         recovery.instance.distributed_servers.subordinate_workers[0].state

@@ -20,6 +20,7 @@ from gpustack.routes.worker.logs import (
     merged_log_generator,
     resolve_restart_count,
 )
+from gpustack.schemas.inference_backend import InferenceBackend
 from gpustack.schemas.models import (
     BackendEnum,
     CategoryEnum,
@@ -27,10 +28,12 @@ from gpustack.schemas.models import (
     DistributedServers,
     ModelInstanceSubordinateWorker,
     ModelInstanceStateEnum,
+    ModelInstanceWorkload,
     SourceEnum,
 )
 from gpustack.server.bus import Event, EventType
 from gpustack.worker import log_sources
+from gpustack.worker.log_export import EngineLogExport
 from gpustack.worker.log_sources import (
     CappedLogWriter,
     ServeLogKind,
@@ -70,7 +73,7 @@ from gpustack.worker.serve_manager import (
     _LogPersistence,
 )
 from gpustack_runtime.deployer import WorkloadStatusStateEnum
-from tests.utils.model import new_model, new_model_instance
+from tests.utils.model import new_model, new_model_instance, new_model_instance_workload
 
 
 def _fake_stop_event(max_waits: int = 100):
@@ -93,6 +96,69 @@ def _fake_stop_event(max_waits: int = 100):
     stop_event.is_set.side_effect = is_set
     stop_event.wait.side_effect = wait
     return stop_event
+
+
+@pytest.mark.parametrize('existing_log', [False, True])
+@pytest.mark.parametrize('family', [None, BackendEnum.VLLM, BackendEnum.SGLANG])
+def test_new_round_keeps_main_logs_independent(tmp_path, existing_log, family):
+    manager, clients = _build_serve_manager()
+    manager._serve_log_dir = str(tmp_path)
+    manager._config = MagicMock()
+    instance = new_model_instance(42, 'model', 1, worker_id=1)
+    model = new_model(
+        1, 'model', huggingface_repo_id='test/model', backend='vendor-engine'
+    )
+    clients.models.get.return_value = model
+    definition = InferenceBackend(backend_name=model.backend, backend_family=family)
+    manager._inference_backend_manager.get_backend_by_name.return_value = definition
+    server = MagicMock()
+    server_class = MagicMock(return_value=server)
+    server.start.side_effect = lambda: print(
+        f'startup round {instance.restart_count}: command args'
+    )
+
+    def start_process(*, target, args):
+        process = MagicMock()
+        process.start.side_effect = lambda: target(*args)
+        return process
+
+    with (
+        patch.object(manager, '_is_provisioning', return_value=False),
+        patch.object(manager, '_assign_ports'),
+        patch.object(manager, '_start_container_log_persistence'),
+        patch.object(manager, '_report_model_instance'),
+        patch('gpustack.worker.serve_manager.multiprocessing.Process', start_process),
+        patch('gpustack.worker.serve_manager.setproctitle.setproctitle'),
+        patch('gpustack.worker.serve_manager.add_signal_handlers'),
+        patch('gpustack.worker.serve_manager.ClientSet'),
+        patch.dict(
+            'gpustack.worker.serve_manager._SERVER_CLASS_MAPPING',
+            {family: server_class} if family else {},
+        ),
+        patch(
+            'gpustack.worker.serve_manager.CustomServer',
+            server_class if not family else MagicMock(),
+        ),
+    ):
+        for count in range(3):
+            instance.restart_count = count
+            target = Path(manager._get_numbered_log_path(instance))
+            if existing_log:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text('stale startup\n')
+            manager._launch_model_instance(instance)
+            assert target.read_text() == f'startup round {count}: command args\n'
+            if count:
+                previous = main_log_path(
+                    tmp_path, instance.name, instance.id, count - 1
+                )
+                assert previous.read_text() == (
+                    f'startup round {count - 1}: command args\n'
+                )
+
+    assert sorted(p.name for p in target.parent.parent.iterdir()) == ['1', '2']
+    assert server.start.call_count == 3
+    assert server_class.call_args.args[4] is definition
 
 
 def _fake_thread(alive: bool, ends_on_join: bool = True):
@@ -127,6 +193,15 @@ def _get_workload_sequence(states):
         return remaining.pop(0) if len(remaining) > 1 else remaining[0]
 
     return next_state
+
+
+def test_invalid_log_endpoint_skips_engine_archives(tmp_path):
+    cfg = SimpleNamespace(
+        log_dir=str(tmp_path), log_otlp_endpoint="http://collector:4318"
+    )
+    manager = ServeManager(lambda: 1, MagicMock(), cfg)
+    assert manager._log_export is None
+    assert not (tmp_path / "engine-export").exists()
 
 
 def _build_serve_manager(worker_id: int = 1):
@@ -221,6 +296,7 @@ def test_sync_model_instances_state_marks_main_unreachable_when_subordinate_unre
         ),
         patch.object(manager, "_is_provisioning", return_value=False),
         patch.object(manager, "_get_model", return_value=model),
+        patch.object(manager, "_ensure_container_log_persistence"),
         patch.object(manager, "_update_model_instance") as update_model_instance,
     ):
         manager.sync_model_instances_state()
@@ -233,6 +309,7 @@ def test_sync_model_instances_state_marks_main_unreachable_when_subordinate_unre
             "10.0.0.2: Worker is unreachable from the server."
         ),
     )
+    assert manager._log_persistence == {}
 
 
 def test_restart_error_model_instance_uses_transient_backoff_count():
@@ -1684,6 +1761,58 @@ def test_cleanup_old_logs_keeps_only_current_and_previous_restart(tmp_path: Path
     ]
 
 
+@pytest.mark.parametrize("delete_instance", [False, True])
+def test_worker_registers_and_retires_managed_engine_archives(
+    tmp_path, delete_instance
+):
+    manager, _clients = _build_serve_manager(worker_id=1)
+    serve_dir = tmp_path / "serve"
+    manager._serve_log_dir = str(serve_dir)
+    manager._log_export = EngineLogExport(tmp_path)
+    instance = new_model_instance(19, "managed", 5, worker_id=1)
+    instance.cluster_id = 2
+    instance.restart_count = 4
+    instance.distributed_servers = DistributedServers(
+        orchestration_mode="managed", workloads=[]
+    )
+    manager._record_log_sources(instance)
+    aliases = tmp_path / "engine-export/archives"
+    assert not aliases.exists()
+
+    instance.distributed_servers.workloads = [
+        ModelInstanceWorkload(**new_model_instance_workload(name=name, dp_rank=rank))
+        for rank, name in enumerate(("engine-a", "engine-b"))
+    ]
+    manager._record_log_sources(instance)
+    alias = next(aliases.iterdir())
+    assert alias.name.startswith("2.1.5.19.4.engine.")
+    for name, archive in log_sources.engine_log_targets(instance, 1):
+        path = (
+            container_log_path(serve_dir, instance.name, instance.id, 4)
+            if archive is None
+            else sidecar_container_log_path(
+                serve_dir, instance.name, instance.id, archive, 4
+            )
+        )
+        path.write_text(name)
+        assert (alias / path.name).read_text() == name
+
+    manager._cleanup_old_logs(instance.id, 5)
+    assert 4 in restart_log_dirs(serve_dir, instance.id)
+    engine_log = container_log_path(serve_dir, instance.name, instance.id, 4)
+    with engine_log.open("a") as stream:
+        stream.write("\nERROR final engine error\n")
+    if delete_instance:
+        manager._purge_instance_logs(instance.id)
+    else:
+        manager._cleanup_old_logs(instance.id, 6)
+    assert not restart_log_dirs(serve_dir, instance.id)
+    assert not engine_log.exists()
+    assert (
+        alias / "container.log"
+    ).read_text() == "engine-a\nERROR final engine error\n"
+
+
 def test_cleanup_old_logs_restart_zero_purges_all(tmp_path: Path):
     """Fresh start (restart_count 0) removes every log for the id, incl. sidecar
     and {id}.log, but leaves other instances' and model-file download logs."""
@@ -2012,7 +2141,7 @@ def test_a_reconnect_resumes_at_the_cursor_and_drops_the_replay(tmp_path: Path):
 
     with (
         patch(
-            "gpustack.worker.container_logs.logs_workload",
+            "gpustack.worker.container_logs._read_runtime_logs",
             side_effect=fake_logs_workload,
         ),
         patch(
@@ -2050,7 +2179,7 @@ def test_a_runtime_that_stamps_nothing_does_not_pin_the_cursor(tmp_path: Path):
     with (
         patch("gpustack.worker.container_logs.time.time", lambda: now[0]),
         patch(
-            "gpustack.worker.container_logs.logs_workload",
+            "gpustack.worker.container_logs._read_runtime_logs",
             side_effect=fake_logs_workload,
         ),
         patch(
@@ -2079,7 +2208,7 @@ def test_output_still_short_of_a_newline_reaches_the_archive(tmp_path: Path):
 
     with (
         patch(
-            "gpustack.worker.container_logs.logs_workload",
+            "gpustack.worker.container_logs._read_runtime_logs",
             return_value=one_stream(),
         ),
         patch(
@@ -2117,7 +2246,7 @@ def test_one_uninterrupted_stream_neither_reconnects_nor_marks(tmp_path: Path):
 
     with (
         patch(
-            "gpustack.worker.container_logs.logs_workload",
+            "gpustack.worker.container_logs._read_runtime_logs",
             side_effect=fake_logs_workload,
         ),
         patch("gpustack.worker.container_logs.get_workload", return_value=None),
@@ -2142,7 +2271,7 @@ def test_persist_container_logs_exits_when_workload_gone(tmp_path: Path):
 
     with (
         patch(
-            "gpustack.worker.container_logs.logs_workload",
+            "gpustack.worker.container_logs._read_runtime_logs",
             side_effect=fake_logs_workload,
         ),
         patch("gpustack.worker.container_logs.get_workload", return_value=None),
@@ -2171,7 +2300,7 @@ def test_a_line_the_stream_cut_short_is_completed_by_the_reconnect(tmp_path: Pat
 
     with (
         patch(
-            "gpustack.worker.container_logs.logs_workload",
+            "gpustack.worker.container_logs._read_runtime_logs",
             side_effect=lambda **kwargs: iter(streams.pop(0)),
         ),
         patch(
@@ -2212,7 +2341,7 @@ def test_an_archive_with_content_is_never_truncated(tmp_path: Path, reconnects, 
 
     with (
         patch(
-            "gpustack.worker.container_logs.logs_workload",
+            "gpustack.worker.container_logs._read_runtime_logs",
             side_effect=lambda **kwargs: streams.pop(0),
         ),
         patch(
@@ -2256,7 +2385,7 @@ def test_a_cursor_invented_from_the_clock_always_marks_the_seam(
 
     with (
         patch(
-            "gpustack.worker.container_logs.logs_workload",
+            "gpustack.worker.container_logs._read_runtime_logs",
             return_value=iter(
                 _stamped((-3600, "long-before\n"), (-1800, "also-before\n"))
             ),
@@ -2305,7 +2434,8 @@ def test_only_the_replay_is_skipped(tmp_path: Path, replay, kept):
 
     with (
         patch(
-            "gpustack.worker.container_logs.logs_workload", return_value=iter(replay())
+            "gpustack.worker.container_logs._read_runtime_logs",
+            return_value=iter(replay()),
         ),
         patch("gpustack.worker.container_logs.get_workload", return_value=None),
     ):
@@ -2330,7 +2460,7 @@ def test_a_copier_stopped_while_connecting_writes_nothing(tmp_path: Path):
 
     with (
         patch(
-            "gpustack.worker.container_logs.logs_workload",
+            "gpustack.worker.container_logs._read_runtime_logs",
             side_effect=connect_after_the_stop,
         ),
         patch("gpustack.worker.container_logs.get_workload", return_value=None),
@@ -2394,7 +2524,7 @@ def test_a_reconnect_that_cannot_relocate_appends_behind_a_marker(tmp_path: Path
 
     with (
         patch(
-            "gpustack.worker.container_logs.logs_workload",
+            "gpustack.worker.container_logs._read_runtime_logs",
             side_effect=lambda **kwargs: iter(streams.pop(0)),
         ),
         patch(
@@ -2426,7 +2556,7 @@ def test_a_worker_restart_resumes_from_the_cursor_on_disk(tmp_path: Path, head_b
         patch("gpustack.worker.log_sources.envs.SERVE_LOG_MAX_BYTES", 1000),
         patch("gpustack.worker.log_sources.envs.SERVE_LOG_HEAD_BYTES", head_bytes),
         patch(
-            "gpustack.worker.container_logs.logs_workload",
+            "gpustack.worker.container_logs._read_runtime_logs",
             side_effect=[iter(_stamped(*history)), iter(replay)],
         ),
         patch("gpustack.worker.container_logs.get_workload", return_value=None),
@@ -2490,7 +2620,7 @@ def test_a_resumed_archive_keeps_the_runtime_line_framing(
 
     with (
         patch(
-            "gpustack.worker.container_logs.logs_workload",
+            "gpustack.worker.container_logs._read_runtime_logs",
             return_value=iter(replay),
         ) as logs_workload,
         patch("gpustack.worker.container_logs.get_workload", return_value=None),
@@ -2517,7 +2647,8 @@ def test_an_archive_of_nothing_but_a_fragment_is_replayed_in_full(tmp_path: Path
 
     with (
         patch(
-            "gpustack.worker.container_logs.logs_workload", return_value=iter(replay)
+            "gpustack.worker.container_logs._read_runtime_logs",
+            return_value=iter(replay),
         ) as logs_workload,
         patch("gpustack.worker.container_logs.get_workload", return_value=None),
     ):
@@ -2554,7 +2685,7 @@ def test_a_line_split_across_chunks_reaches_the_archive_whole(tmp_path: Path):
 
     with (
         patch(
-            "gpustack.worker.container_logs.logs_workload",
+            "gpustack.worker.container_logs._read_runtime_logs",
             return_value=stream(),
         ),
         patch("gpustack.worker.container_logs.get_workload", return_value=None),
@@ -2616,6 +2747,131 @@ def test_adoption_reattaches_container_log_persistence(tmp_path: Path):
     start_logs.assert_called_once_with(model_instance, resume=True)
 
 
+@pytest.mark.parametrize('chunks', [[], [b''], ['']])
+def test_empty_runtime_stream_does_not_create_an_engine_archive(tmp_path, chunks):
+    from gpustack.worker.container_logs import ContainerLogPersister, _LogCursor
+
+    path = tmp_path / 'container.log'
+    ContainerLogPersister()._copy_container_log_stream(
+        iter(chunks), str(path), _LogCursor(str(path)), threading.Event()
+    )
+    assert not path.exists()
+
+
+@pytest.mark.parametrize('runtime', ['urllib3', 'podman'])
+@pytest.mark.parametrize('phase', ['connecting', 'reading'])
+def test_blocked_runtime_stream_does_not_block_log_stop(tmp_path, runtime, phase):
+    from gpustack.worker.container_logs import ContainerLogPersister
+
+    entered, released = threading.Event(), threading.Event()
+    stop = threading.Event()
+
+    class BlockingInput(io.RawIOBase):
+        def readable(self):
+            return True
+
+        def readinto(self, buffer):
+            entered.set()
+            assert released.wait(3)
+            return 0
+
+    raw = io.BufferedReader(BlockingInput())
+    if runtime == 'urllib3':
+        from urllib3.response import HTTPResponse
+
+        stream = HTTPResponse(body=raw, preload_content=False)
+    else:
+        from podman.api.parse_utils import stream_frames
+
+        stream = stream_frames(SimpleNamespace(raw=raw))
+    thread = threading.Thread(
+        target=ContainerLogPersister()._persist_container_logs,
+        args=('engine', str(tmp_path / 'container.log'), stop),
+        daemon=True,
+    )
+    persistence = _LogPersistence(stop, thread, 0)
+
+    def logs(**kwargs):
+        if phase == 'connecting':
+            entered.set()
+            assert released.wait(3)
+        return stream
+
+    with patch('gpustack.worker.container_logs._read_runtime_logs', side_effect=logs):
+        thread.start()
+        try:
+            assert entered.wait(3)
+            before = time.monotonic()
+            assert not persistence.stop(1, 0.05)
+            assert time.monotonic() - before < 0.5
+            assert thread.is_alive()
+            # Runtime deletion can now proceed and end the blocking input.
+            released.set()
+            thread.join(timeout=3)
+            assert not thread.is_alive()
+        finally:
+            stop.set()
+            released.set()
+            thread.join(timeout=3)
+            stream.close()
+            raw.close()
+
+
+def test_parallel_log_reads_do_not_starve_nested_runtime_lookups(monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from gpustack_runtime.deployer import DockerDeployer
+    from gpustack.worker.container_logs import _read_runtime_logs
+
+    with patch.object(DockerDeployer, '_get_client', return_value=None):
+        deployer = DockerDeployer()
+    deployer._pool = ThreadPoolExecutor(max_workers=2)
+    callers = ThreadPoolExecutor(max_workers=2)
+    barrier = threading.Barrier(2)
+
+    def read(*args):
+        barrier.wait(timeout=2)
+        return deployer.get(name='engine')
+
+    monkeypatch.setattr(
+        'gpustack.worker.container_logs.supported_list', lambda: [deployer]
+    )
+    monkeypatch.setattr(deployer, '_logs', read)
+    monkeypatch.setattr(deployer, '_get', lambda *args: None)
+    try:
+        futures = [callers.submit(_read_runtime_logs, name='engine') for _ in range(2)]
+        assert [f.result(timeout=2) for f in futures] == [None, None]
+    finally:
+        deployer._pool.shutdown(wait=False, cancel_futures=True)
+        callers.shutdown(wait=True)
+        deployer.close()
+
+
+def test_persistent_runtime_log_errors_warn_without_stopping_retries(tmp_path, caplog):
+    from gpustack.worker.container_logs import ContainerLogPersister
+
+    stop = threading.Event()
+    attempts = []
+
+    def fail(**kwargs):
+        attempts.append(kwargs)
+        if len(attempts) == 7:
+            stop.set()
+        raise RuntimeError('runtime unavailable')
+
+    with (
+        patch('gpustack.worker.container_logs._read_runtime_logs', side_effect=fail),
+        patch.object(stop, 'wait'),
+        caplog.at_level('WARNING', logger='gpustack.worker.container_logs'),
+    ):
+        ContainerLogPersister()._persist_container_logs(
+            'engine-workload', str(tmp_path / 'container.log'), stop
+        )
+    assert len(attempts) == 7
+    assert len(caplog.records) == 1
+    assert 'engine-workload' in caplog.text
+    assert 'runtime unavailable' in caplog.text
+
+
 def test_stop_container_log_persistence_tears_down_the_whole_generation():
     """The main thread is tracked apart from the sidecar ones, but stopping still
     has to signal and join every one of them."""
@@ -2626,7 +2882,10 @@ def test_stop_container_log_persistence_tears_down_the_whole_generation():
     persistence.start_aux_thread(sidecar_thread, sidecar_stop_event)
     manager._log_persistence[1] = persistence
 
-    manager._stop_container_log_persistence(1)
+    with patch(
+        'gpustack.worker.serve_manager.time', SimpleNamespace(monotonic=lambda: 0)
+    ):
+        manager._stop_container_log_persistence(1)
 
     main_stop_event.set.assert_called_once()
     sidecar_stop_event.set.assert_called_once()
@@ -2639,6 +2898,29 @@ def test_stop_container_log_persistence_tears_down_the_whole_generation():
     late_thread = _fake_thread(False)
     assert persistence.start_aux_thread(late_thread, MagicMock()) is False
     late_thread.start.assert_not_called()
+
+
+def test_log_stop_uses_one_budget_for_all_threads():
+    clock = SimpleNamespace(now=0.0)
+    budgets = []
+
+    def join(timeout):
+        budgets.append(timeout)
+        clock.now += timeout
+
+    threads = [
+        SimpleNamespace(is_alive=lambda: True, join=join, name='reader')
+        for _ in range(3)
+    ]
+    persistence = _LogPersistence(threading.Event(), threads[0], 0)
+    persistence._aux_threads = threads[1:]
+    with patch(
+        'gpustack.worker.serve_manager.time',
+        SimpleNamespace(monotonic=lambda: clock.now),
+    ):
+        assert not persistence.stop(1, 2)
+        assert not persistence.stop(1, 2)
+    assert budgets == [2, 0, 0, 0, 0, 0]
 
 
 def test_starting_log_persistence_retires_the_previous_generation(tmp_path: Path):
@@ -2664,7 +2946,9 @@ def test_starting_log_persistence_retires_the_previous_generation(tmp_path: Path
         return retire(model_instance_id, timeout)
 
     with (
-        patch("gpustack.worker.container_logs.logs_workload", return_value=iter([])),
+        patch(
+            "gpustack.worker.container_logs._read_runtime_logs", return_value=iter([])
+        ),
         patch("gpustack.worker.container_logs.get_workload", return_value=None),
         patch("gpustack.worker.serve_manager.get_workload", return_value=None),
         patch.object(manager, "_retire_log_persistence", side_effect=probe_lock),
@@ -2802,6 +3086,8 @@ def _build_vgpu_manager(worker_id=1, device_index=1):
     cfg = SimpleNamespace(log_dir="/tmp")
     manager = ServeManager(lambda: worker_id, lambda: clientset, cfg)
     manager._inference_backend_manager = MagicMock()
+    # Allocation and failure reporting tests must not attach background log writers.
+    manager._ensure_container_log_persistence = MagicMock()
     return manager, clientset
 
 
@@ -2854,7 +3140,8 @@ def test_sync_vgpu_allocation_patches_main_addresses_and_rekeys_claim():
     assert kwargs["computed_resource_claim"].vram == {1: 42949672960}
 
 
-def test_sync_vgpu_allocation_patches_subordinate_worker():
+@pytest.mark.parametrize('coordinated', [False, True])
+def test_sync_vgpu_allocation_patches_subordinate_worker(coordinated):
     manager, clientset = _build_vgpu_manager(worker_id=2, device_index=3)
 
     sw = ModelInstanceSubordinateWorker(
@@ -2872,9 +3159,16 @@ def test_sync_vgpu_allocation_patches_subordinate_worker():
         state=ModelInstanceStateEnum.RUNNING,
     )
     model_instance.distributed_servers = DistributedServers(
-        mode=DistributedServerCoordinateModeEnum.RUN_FIRST,
+        mode=(
+            DistributedServerCoordinateModeEnum.INITIALIZE_LATER
+            if coordinated
+            else DistributedServerCoordinateModeEnum.RUN_FIRST
+        ),
         subordinate_workers=[sw],
     )
+    if coordinated:
+        model_instance.backend = BackendEnum.VLLM
+        model_instance.distributed_servers.group_recovery = True
     clientset.model_instances.list.return_value = SimpleNamespace(
         items=[model_instance]
     )
@@ -2892,6 +3186,12 @@ def test_sync_vgpu_allocation_patches_subordinate_worker():
     ):
         manager.sync_model_instances_state()
 
+    if coordinated:
+        report = clientset.model_instances.report_workloads.call_args.kwargs['report']
+        assert report.gpu_addresses == ['GPU-uuid-1']
+        assert report.gpu_indexes == [3]
+        assert report.computed_resource_claim.vram == {3: 42949672960}
+        return
     update_model_instance.assert_called_once()
     args, _ = update_model_instance.call_args
     assert args[0] == model_instance.id
@@ -2929,6 +3229,7 @@ def test_sync_vgpu_allocation_noop_without_annotation():
         manager.sync_model_instances_state()
 
     update_model_instance.assert_not_called()
+    assert manager._log_persistence == {}
 
 
 def test_error_state_surfaces_workload_state_message():
@@ -3313,11 +3614,12 @@ def test_an_engine_role_is_probed_but_not_with_a_real_request():
     with (
         patch(
             "gpustack.worker.serve_manager.is_inference_ready",
-            side_effect=lambda mi, m, timeout=15: inferred.append(mi.role) or True,
+            side_effect=lambda mi, m, timeout=15, **kwargs: inferred.append(mi.role)
+            or True,
         ),
         patch(
             "gpustack.worker.serve_manager.is_ready",
-            side_effect=lambda b, mi, p=None, m=None, timeout=1: (
+            side_effect=lambda b, mi, p=None, m=None, timeout=1, **kwargs: (
                 probed.append(mi.role) or True
             ),
         ),
@@ -3374,7 +3676,7 @@ def test_a_role_less_instance_is_still_probed():
     probed = []
     with patch(
         "gpustack.worker.serve_manager.is_inference_ready",
-        side_effect=lambda mi, m, timeout=15: probed.append(mi.name) or True,
+        side_effect=lambda mi, m, timeout=15, **kwargs: probed.append(mi.name) or True,
     ):
         manager.sync_model_instances_inference_health()
 
@@ -3403,7 +3705,8 @@ def test_the_managed_router_is_not_skipped_as_a_custom_backend():
     assert post.call_args[0][0].endswith("/v1/chat/completions")
 
 
-def test_a_genuinely_custom_backend_is_still_skipped():
+@pytest.mark.parametrize("backend", [BackendEnum.CUSTOM, "vendor-engine"])
+def test_a_genuinely_custom_backend_is_still_skipped(backend):
     """Nothing here claims to know what a user's own binary serves."""
     from gpustack.worker.serve_manager import is_inference_ready
 
@@ -3412,15 +3715,65 @@ def test_a_genuinely_custom_backend_is_still_skipped():
         "custom-thing",
         1,
         huggingface_repo_id="org/repo",
-        backend=BackendEnum.CUSTOM,
+        backend=backend,
+        categories=[CategoryEnum.LLM],
     )
     mi = new_model_instance(
         1, "custom-thing", 1, worker_id=1, state=ModelInstanceStateEnum.RUNNING
     )
+    mi.worker_ip, mi.port = "192.168.13.3", 40054
 
     with patch("gpustack.worker.serve_manager.requests.post") as post:
-        assert is_inference_ready(mi, model) is True
-    assert not post.called
+        assert is_inference_ready(mi, model, backend_family=backend) is True
+    post.assert_not_called()
+
+
+@pytest.mark.parametrize("family", [BackendEnum.VLLM, BackendEnum.SGLANG])
+@pytest.mark.parametrize("status, ready", [(200, True), (503, False)])
+def test_independent_backend_posts_inference_health_probe(family, status, ready):
+    from gpustack.worker.serve_manager import is_inference_ready
+
+    manager, clientset = _build_serve_manager()
+    model = new_model(
+        1,
+        "vendor-model",
+        huggingface_repo_id="org/repo",
+        backend="vendor-engine",
+        categories=[CategoryEnum.LLM],
+    )
+    clientset.models.get.return_value = model
+    manager._inference_backend_manager.get_backend_by_name.return_value = (
+        InferenceBackend(backend_name=model.backend, backend_family=family)
+    )
+    mi = new_model_instance(
+        1, model.name, model.id, worker_id=1, state=ModelInstanceStateEnum.RUNNING
+    )
+    mi.worker_ip, mi.port = "192.168.13.3", 40054
+
+    with patch("gpustack.worker.serve_manager.requests.post") as post:
+        post.return_value.status_code = status
+        assert (
+            is_inference_ready(
+                mi,
+                manager._get_model(mi),
+                timeout=23,
+                allow_redirects=False,
+                backend_family=family,
+            )
+            is ready
+        )
+
+    post.assert_called_once_with(
+        "http://192.168.13.3:40054/v1/chat/completions",
+        json={
+            "model": model.name,
+            "messages": [{"role": "user", "content": "ping"}],
+            "max_tokens": 1,
+            "max_completion_tokens": 1,
+        },
+        timeout=23,
+        allow_redirects=False,
+    )
 
 
 def test_the_probe_does_not_inherit_the_readiness_timeout():
@@ -3492,7 +3845,7 @@ def test_running_probe_continues_after_model_is_deleted():
     with patch.object(manager, "_probe_running_instance", return_value=True) as probe:
         manager.sync_model_instances_inference_health()
 
-    probe.assert_called_once_with(ready, model, 15)
+    probe.assert_called_once_with(ready, model, 15, backend_family=BackendEnum.VLLM)
 
 
 def test_readiness_keeps_its_own_fast_timeout():
@@ -3627,19 +3980,25 @@ def test_sglang_explicit_probe_timeout_is_preserved():
 
 
 @pytest.mark.parametrize(
-    "health_check_path, first_status_code",
-    [(None, 503), (None, 404), ("/ready", 404)],
+    "backend, health_check_path, first_status_code",
+    [
+        (BackendEnum.SGLANG, None, 503),
+        (BackendEnum.SGLANG, None, 404),
+        (BackendEnum.SGLANG, "/ready", 404),
+        ("vendor-sglang", None, 503),
+        ("vendor-sglang", "/ready", 404),
+    ],
 )
 def test_state_sync_waits_for_sglang_health_before_running(
-    health_check_path, first_status_code
+    backend, health_check_path, first_status_code
 ):
     manager, clientset = _build_serve_manager()
     model = new_model(
         1,
         "test",
         huggingface_repo_id="example/model",
-        backend=BackendEnum.SGLANG,
-        backend_version="0.5.18",
+        backend=backend,
+        backend_version="nightly" if backend == "vendor-sglang" else "0.5.18",
     )
     mi = new_model_instance(
         1, "test", 1, worker_id=1, state=ModelInstanceStateEnum.STARTING
@@ -3647,6 +4006,14 @@ def test_state_sync_waits_for_sglang_health_before_running(
     mi.worker_ip = "10.0.0.1"
     mi.port = 8000
     clientset.model_instances.list.return_value = SimpleNamespace(items=[mi])
+    clientset.models.get.return_value = model
+    manager._inference_backend_manager.get_backend_by_name.return_value = (
+        InferenceBackend(
+            backend_name=backend,
+            backend_family=BackendEnum.SGLANG if backend == "vendor-sglang" else None,
+            health_check_path=health_check_path,
+        )
+    )
 
     with (
         patch(
@@ -3655,9 +4022,8 @@ def test_state_sync_waits_for_sglang_health_before_running(
         ),
         patch.object(manager, "_is_provisioning", return_value=False),
         patch.object(manager, "_ensure_container_log_persistence"),
-        patch.object(manager, "_get_model", return_value=model),
         patch.object(manager, "_get_health_check_path", return_value=health_check_path),
-        patch.object(manager, "_update_model_instance") as update,
+        patch.object(manager, "_report_model_instance") as update,
         patch(
             "gpustack.worker.serve_manager.get_meta_from_running_instance",
             return_value={},
@@ -3673,7 +4039,7 @@ def test_state_sync_waits_for_sglang_health_before_running(
         manager.sync_model_instances_state()
 
     update.assert_called_once_with(
-        mi.id, state=ModelInstanceStateEnum.RUNNING, state_message=""
+        mi, state=ModelInstanceStateEnum.RUNNING, state_message=""
     )
     requested_path = health_check_path or "/health"
     assert [call.args[0] for call in get.call_args_list] == [
@@ -3722,7 +4088,7 @@ def test_state_sync_continues_after_model_is_deleted(cache_deleted_model):
         patch.object(manager, "_is_provisioning", return_value=False),
         patch.object(manager, "_ensure_container_log_persistence"),
         patch.object(manager, "_get_health_check_path", return_value=None),
-        patch.object(manager, "_update_model_instance") as update,
+        patch.object(manager, "_report_model_instance") as update,
         patch(
             "gpustack.worker.serve_manager.get_meta_from_running_instance",
             return_value={},
@@ -3733,7 +4099,7 @@ def test_state_sync_continues_after_model_is_deleted(cache_deleted_model):
         manager.sync_model_instances_state()
 
     update.assert_called_once_with(
-        ready.id, state=ModelInstanceStateEnum.RUNNING, state_message=""
+        ready, state=ModelInstanceStateEnum.RUNNING, state_message=""
     )
 
 
@@ -3802,6 +4168,35 @@ def test_sglang_diffusion_readiness_with_unknown_or_known_version(
         get.assert_called_once_with(f"http://10.0.0.1:8000{expected_path}", timeout=5)
     else:
         get.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "version,expected_path",
+    [
+        ("0.5.5.post2", None),
+        ("0.5.5.post3", "/health"),
+        ("0.5.8", "/health"),
+    ],
+)
+def test_auto_role_readiness_uses_the_resolved_instance_version(version, expected_path):
+    model = new_model(
+        1,
+        "diffusion",
+        huggingface_repo_id="example/diffusion",
+        backend=BackendEnum.SGLANG,
+        categories=[CategoryEnum.IMAGE],
+        backend_version=None,
+    )
+    mi = new_model_instance(1, "diffusion", 1, worker_id=1)
+    mi.worker_ip, mi.port, mi.backend_version = "10.0.0.1", 8000, version
+    with patch("gpustack.worker.serve_manager.requests.get") as get:
+        get.return_value = SimpleNamespace(status_code=200)
+        assert is_ready(BackendEnum.SGLANG, mi, None, model) is True
+    if expected_path:
+        get.assert_called_once_with("http://10.0.0.1:8000/health", timeout=5)
+    else:
+        get.assert_not_called()
+    assert model.backend_version is None
 
 
 @pytest.mark.parametrize("status_code, expected_ready", [(200, True), (404, False)])
@@ -3915,6 +4310,8 @@ def rank_health(monkeypatch):
     from tests.utils.model import new_model_instance_workload
 
     manager, client = _build_serve_manager(worker_id=2)
+    # Health checks exercise adoption without opening runtime log streams.
+    manager._start_container_log_persistence = MagicMock()
     mi = new_model_instance(
         7, 'external', 1, worker_id=1, state=ModelInstanceStateEnum.STARTING
     )
@@ -4984,7 +5381,7 @@ def test_smg_lineage_switch_appends_a_boundary_and_replays_new_runtime_from_star
             stopped.set()
 
         with patch(
-            'gpustack.worker.container_logs.logs_workload', return_value=stream()
+            'gpustack.worker.container_logs._read_runtime_logs', return_value=stream()
         ) as logs:
             manager._persist_container_logs(
                 lineage, path, stopped, resume=True, lineage=lineage
@@ -5155,13 +5552,19 @@ def test_new_generation_adopts_its_own_engine_and_smg_log_writers(tmp_path):
     mi.distributed_servers = DistributedServers(
         workloads=[
             ModelInstanceWorkload(
+                name='model-r4-engine',
+                worker_id=7,
+                state='running',
+                component=dict(kind='sglang_engine', api_port=8001, dp_size=1),
+            ),
+            ModelInstanceWorkload(
                 name='model-r4-smg-a0',
                 worker_id=7,
                 state='running',
                 component=dict(
                     kind='sglang_smg', api_port=8000, metrics_port=9000, attempt=0
                 ),
-            )
+            ),
         ]
     )
     with patch.object(threading.Thread, 'start') as start:
@@ -5236,3 +5639,159 @@ def test_component_health_waits_for_main_engine_manifest(component_health, caplo
     )
     state.sync()
     assert len(state.jobs) == 2
+
+
+@pytest.mark.parametrize(
+    'kind', ['missing_mode', 'no_router', 'missing_custom_command']
+)
+def test_router_without_a_resolved_launch_keeps_the_generic_probe(monkeypatch, kind):
+    from gpustack.schemas.models import DisaggregationSpec
+    from gpustack.schemas.pd_modes import PDMode
+    from gpustack.worker.serve_manager import is_inference_ready
+
+    model = _group_model()
+    model.backend = BackendEnum.CUSTOM
+    if kind == 'missing_custom_command':
+        model.disaggregation = DisaggregationSpec(mode='custom')
+    else:
+        monkeypatch.setattr(
+            'gpustack.server.pd_mode_catalog.get_pd_mode',
+            lambda name: None if kind == 'missing_mode' else PDMode(name='custom'),
+        )
+    router = _member(3, 'router')
+    router.worker_ip, router.port = '10.0.0.3', 9000
+    with patch('gpustack.worker.serve_manager.requests.post') as post:
+        post.return_value = SimpleNamespace(status_code=200)
+        assert is_inference_ready(router, model) is True
+    post.assert_not_called()
+
+
+def test_registered_backend_router_command_is_probed_through_the_manager():
+    from gpustack.schemas.models import DisaggregationSpec
+    from gpustack.schemas.inference_backend import InferenceBackend
+    from gpustack.worker.pd_router import apply_managed_router
+
+    manager, _ = _build_serve_manager()
+    model = _group_model()
+    model.disaggregation = DisaggregationSpec(mode='custom')
+    model.roles[-1].backend = 'router-custom'
+    definition = InferenceBackend(
+        backend_name='router-custom', default_run_command='router --port {{port}}'
+    )
+    projected = apply_managed_router(model, 'router', inference_backend=definition)
+    manager._router_backend = lambda model, role: definition
+    router = _member(3, 'router')
+    router.worker_ip, router.port = '10.0.0.3', 9000
+    with patch('gpustack.worker.serve_manager.requests.post') as post:
+        post.return_value = SimpleNamespace(status_code=200)
+        assert manager._probe_running_instance(router, projected, 15) is True
+    post.assert_called_once()
+
+
+@pytest.mark.parametrize('recipe_fallback', [True, False])
+@pytest.mark.parametrize(
+    'role_env,expected',
+    [
+        (None, True),
+        ({}, True),
+        ({'GPUSTACK_MODEL_INFERENCE_HEALTH_CHECK_ENABLED': 'false'}, False),
+    ],
+)
+def test_router_projection_keeps_backend_health_settings_in_manager_and_refresh(
+    recipe_fallback, role_env, expected
+):
+    from gpustack.schemas.inference_backend import InferenceBackend, VersionConfigDict
+    from gpustack.worker.serve_manager import _get_inference_health_check_config
+
+    manager, clientset = _build_serve_manager()
+    model = _group_model()
+    model.env = None
+    model.roles[-1].backend = 'router-custom'
+    model.roles[-1].env = role_env
+    definition = InferenceBackend(
+        backend_name='router-custom',
+        default_version='1',
+        default_env={
+            'GPUSTACK_MODEL_INFERENCE_HEALTH_CHECK_ENABLED': 'true',
+            'ADVERTISE_HOST': '{{worker_ip}}',
+        },
+        default_run_command=None if recipe_fallback else 'router --port {{port}}',
+        version_configs=VersionConfigDict(
+            root={
+                '1': {
+                    'image_name': 'router:1',
+                    'env': {'GPUSTACK_MODEL_INFERENCE_HEALTH_CHECK_INTERVAL': '42'},
+                }
+            }
+        ),
+    )
+    clientset.models.get.return_value = model
+    manager._inference_backend_manager.get_backend_by_name.return_value = definition
+    router = _member(3, 'router')
+    for projection in [manager._get_model(router), manager._refresh_model(router)]:
+        settings = _get_inference_health_check_config(projection, 'router')
+        assert settings['enabled'] is expected
+        assert settings['interval'] == 42
+        assert projection.env['ADVERTISE_HOST'] == '{{worker_ip}}'
+    assert model.roles[-1].env == role_env
+    assert model.env is None
+
+
+@pytest.mark.parametrize("status, ready", [(503, False), (404, True), (200, True)])
+@pytest.mark.parametrize(
+    "family, categories, path, timeout",
+    [
+        (BackendEnum.VLLM, [CategoryEnum.LLM], None, 1),
+        (BackendEnum.SGLANG, [CategoryEnum.LLM], None, 5),
+        (BackendEnum.SGLANG, [CategoryEnum.IMAGE], None, 5),
+        (BackendEnum.SGLANG, [CategoryEnum.IMAGE], "/ready", 1),
+    ],
+)
+def test_independent_backend_readiness_uses_the_engine_route(
+    status, ready, family, categories, path, timeout
+):
+    manager, clientset = _build_serve_manager()
+    model = new_model(
+        1,
+        "model",
+        backend="vendor-engine",
+        categories=categories,
+        huggingface_repo_id="test/model",
+        backend_version="nightly",
+    )
+    clientset.models.get.return_value = model
+    manager._inference_backend_manager.get_backend_by_name.return_value = (
+        InferenceBackend(backend_name=model.backend, backend_family=family)
+    )
+    instance = new_model_instance(1, "model", 1, worker_id=1)
+    instance.port = 8000
+    instance.worker_ip = "10.0.0.1"
+
+    projected = manager._get_model(instance)
+    with patch("gpustack.worker.serve_manager.requests.get") as request:
+        request.return_value.status_code = status
+        expected = ready and not (path and status == 404)
+        assert (
+            is_ready(
+                model.backend,
+                instance,
+                path,
+                model=projected,
+                backend_family=manager._get_engine_family(instance, projected),
+            )
+            is expected
+        )
+        request.assert_called_once_with(
+            f"http://10.0.0.1:8000{path or '/health'}", timeout=timeout
+        )
+    manager._inference_backend_manager.get_backend_by_name.assert_called_once_with(
+        model.backend, model.owner_principal_id
+    )
+    manager._inference_backend_manager.get_backend_by_name.return_value = None
+    projected = manager._get_model(instance)
+    assert is_ready(
+        model.backend,
+        instance,
+        model=projected,
+        backend_family=manager._get_engine_family(instance, projected),
+    )

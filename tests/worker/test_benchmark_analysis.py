@@ -191,11 +191,11 @@ def test_plateau_stop_does_not_override_a_measured_slo_boundary(with_bracket):
     assert validity["sufficient"] is True
 
 
-def test_fixed_rate_shortfall_does_not_invalidate_a_located_slo_boundary():
+def test_fixed_rate_shortfall_does_not_establish_a_latency_boundary():
     rows = [
-        point(64, 5000, ttft=200, requests_per_second_mean=23.6),
-        point(128, 4900, ttft=450, sequence=1, requests_per_second_mean=23.6),
-        point(256, 4800, ttft=600, sequence=2, requests_per_second_mean=23.6),
+        point(10, 100, requests_per_second_mean=10),
+        point(100, 110, sequence=1, requests_per_second_mean=10),
+        point(200, 90, ttft=600, sequence=2, requests_per_second_mean=10),
     ]
     benchmark = slo_benchmark(load_type="fixed_rate")
     best = analysis.compute_best_points(benchmark, rows)
@@ -203,13 +203,85 @@ def test_fixed_rate_shortfall_does_not_invalidate_a_located_slo_boundary():
         benchmark,
         rows,
         best,
-        {"stop_reason": "converged", "bracket_reason": "slo_failed"},
+        {
+            "stop_reason": "converged",
+            "bracket_reason": "slo_failed",
+            "slo_bracket": [100.0, 200.0],
+        },
     )
 
-    assert best["recommended_rate"] == 128
-    assert validity["primary_point"] == coordinates(rows[1])
-    assert validity["slo_boundary_located"] is True
-    assert validity["warnings"] == []
+    assert best == {"peak_rate": 100, "recommended_rate": 10, "slo_met_rate": 10}
+    assert validity["primary_point"] == coordinates(rows[0])
+    assert validity["slo_boundary_located"] is False
+    assert validity["warnings"] == [
+        {"code": "slo_rate_not_sustained", "params": {"offered": 100, "achieved": 10}}
+    ]
+
+
+def test_fixed_rate_shortfall_blocks_capacity_without_reclassifying_success():
+    benchmark = slo_benchmark(load_type="fixed_rate")
+    rows = [point(100, 110, requests_per_second_mean=10)]
+
+    best = analysis.compute_best_points(benchmark, rows)
+    validity = analysis.compute_validity(
+        benchmark,
+        rows,
+        best,
+        {"stop_reason": "upper_bound", "bracket_reason": "upper_bound"},
+    )
+
+    assert analysis.success_ok(rows[0])
+    assert analysis.meets_slo(benchmark, rows[0])
+    assert best == {"peak_rate": 100}
+    assert validity["primary_point"] is None
+    assert validity["warnings"] == [
+        {"code": "slo_rate_not_sustained", "params": {"offered": 100, "achieved": 10}}
+    ]
+
+
+def test_fixed_rate_shortfall_suppresses_advice_to_raise_the_search_range():
+    benchmark = slo_benchmark(load_type="fixed_rate")
+    rows = [
+        point(10, 100, requests_per_second_mean=10),
+        point(100, 110, sequence=1, requests_per_second_mean=10),
+    ]
+    best = analysis.compute_best_points(benchmark, rows)
+    validity = analysis.compute_validity(
+        benchmark,
+        rows,
+        best,
+        {"stop_reason": "upper_bound", "bracket_reason": "upper_bound"},
+    )
+
+    assert best["recommended_rate"] == 10
+    assert [warning["code"] for warning in validity["warnings"]] == [
+        "slo_rate_not_sustained"
+    ]
+
+
+@pytest.mark.parametrize(
+    "load_type,auto_tune,achieved",
+    [
+        ("fixed_rate", True, 80),
+        ("fixed_rate", True, None),
+        ("concurrency", True, 10),
+        ("fixed_rate", False, 10),
+    ],
+)
+def test_slo_capacity_preserves_other_load_modes_and_legacy_missing_rates(
+    load_type, auto_tune, achieved
+):
+    benchmark = SimpleNamespace(
+        load_type=load_type, auto_tune=auto_tune, slo_avg_ttft_ms=500
+    )
+    rows = [point(100, 110, requests_per_second_mean=achieved)]
+    best = analysis.compute_best_points(benchmark, rows)
+    validity = analysis.compute_validity(benchmark, rows, best)
+
+    assert best["recommended_rate"] == 100
+    assert all(
+        warning["code"] != "slo_rate_not_sustained" for warning in validity["warnings"]
+    )
 
 
 def test_no_passing_point_clears_primary_selection_but_preserves_peak():
@@ -298,15 +370,20 @@ def test_single_run_with_unmet_slo_keeps_empty_parent_metrics(monkeypatch, tmp_p
     assert len(collected.results) == collected.loaded == 1
 
 
-def test_slo_rate_answer_is_not_cleared_by_an_offered_rate_shortfall():
+def test_slo_rate_shortfall_retains_stage_metrics_but_clears_parent(monkeypatch):
     row = point(64, 5000, requests_per_second_mean=23.6)
-    benchmark = slo_benchmark(load_type="fixed_rate")
-    best = analysis.compute_best_points(benchmark, [row])
-    validity = analysis.compute_validity(benchmark, [row], best)
+    report = PointReport(row)
+    monkeypatch.setattr(
+        "gpustack.worker.benchmark_manager.GenerativeBenchmarksReport.load_file",
+        lambda _path: report,
+    )
+    benchmark = slo_benchmark(load_type="fixed_rate", dataset_input_tokens=128)
 
-    assert best["recommended_rate"] == 64
-    assert validity["primary_point"] == coordinates(row)
-    assert "saturated_at_lower_bound" not in [w["code"] for w in validity["warnings"]]
+    collected = object.__new__(BenchmarkManager)._aggregate_points(benchmark, ["p0"])
+
+    assert len(collected.results) == 1
+    assert collected.results[0]["requests_per_second_mean"] == 23.6
+    assert all(value is None for value in collected.metrics.model_dump().values())
 
 
 def test_unmet_slo_result_sync_preserves_grid_without_failing(monkeypatch):

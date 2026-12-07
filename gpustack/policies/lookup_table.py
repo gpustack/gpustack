@@ -6,7 +6,13 @@ from typing import Any, Dict, List, Literal, Optional
 
 from packaging.version import InvalidVersion, Version
 
-from gpustack.schemas.models import BackendEnum, Model, get_backend
+from gpustack.schemas.models import (
+    BackendEnum,
+    Model,
+    get_backend,
+    get_engine_version,
+    require_backend_family,
+)
 from gpustack.policies.utils import (
     get_ram_claim_from_model_env,
     get_vram_claim_from_model_env,
@@ -26,47 +32,52 @@ _LOOKUP_ARCHITECTURES = {
 }
 
 
-# Offload defaults are verified against these upstream release families.
-_VERIFIED_VLLM_LOOKUP_VERSIONS = {(0, 30), (0, 31), (0, 32)}
-
-
 def _backend_version(model: Model) -> Optional[Version]:
     """Resolve the version whose lookup defaults are used for estimation.
 
-    Auto without a custom image uses the newest verified release family. This
-    is an estimation assumption, not a constraint on the worker's runner choice.
+    Auto without a custom image assumes EngramConfig's default CPU offload,
+    available from v0.31. This does not constrain the worker's runner choice.
     Explicit invalid versions and custom images without a version return None.
     """
-    if not model.backend_version and not model.image_name:
-        return Version(".".join(map(str, max(_VERIFIED_VLLM_LOOKUP_VERSIONS))))
+    if (
+        not model.backend_version
+        and not model.image_name
+        and get_backend(model) == BackendEnum.VLLM
+    ):
+        return Version("0.31.0")
+    version = get_engine_version(model)
     try:
-        return Version(model.backend_version) if model.backend_version else None
+        return Version(version) if version else None
     except InvalidVersion:
         return None
 
 
-def _verified_lookup_version(model: Model) -> bool:
-    """Check whether verified offload defaults apply.
+def _uses_vllm_lookup_defaults(model: Model) -> bool:
+    """Apply CPU offload defaults to stable releases and custom backends.
 
-    Custom images, prereleases, and unlisted release families are excluded
-    because their lookup table behavior may differ from the verified releases.
+    Custom images and unparseable versions are assumed to enable CPU offload.
+    Recognized versions use the default for stable releases from v0.30 onward.
     """
     version = _backend_version(model)
+    if model.image_name or version is None:
+        return True
     return bool(
-        not model.image_name
-        and version
-        and not version.is_prerelease
+        not version.is_prerelease
         and not version.is_devrelease
-        and version.release[:2] in _VERIFIED_VLLM_LOOKUP_VERSIONS
+        and version >= Version("0.30.0")
     )
 
 
 def get_offloaded_lookup_table_kind(
-    model: Model, architectures: Optional[List[str]], config: Any = None
+    model: Model,
+    architectures: Optional[List[str]],
+    config: Any = None,
+    *,
+    backend_family: Optional[str] = None,
 ) -> Optional[LookupTableKind]:
-    """Resolve supported backend offload settings without guessing custom defaults."""
-    backend = get_backend(model)
-    if backend not in (BackendEnum.VLLM, BackendEnum.SGLANG):
+    """Resolve supported backend offload settings for resource estimation."""
+    family = require_backend_family(get_backend(model), backend_family)
+    if family not in (BackendEnum.VLLM, BackendEnum.SGLANG):
         return None
     kind = next(
         (
@@ -81,7 +92,7 @@ def get_offloaded_lookup_table_kind(
     try:
         enabled = (
             _sglang_cpu_offload_enabled(model, kind, config)
-            if backend == BackendEnum.SGLANG
+            if family == BackendEnum.SGLANG
             else _vllm_cpu_offload_enabled(model)
         )
     except (ValueError, TypeError):
@@ -186,25 +197,25 @@ def _vllm_cpu_offload_enabled(model: Model) -> bool:
     """Resolve whether the estimator should account for CPU-offloaded tables.
 
     Explicit configuration takes precedence over applicable legacy environment
-    settings, then verified version defaults. Unverified defaults return False
-    so the estimator does not deduct weights based on assumed backend behavior.
+    settings, then version defaults. Custom images and unparseable versions
+    assume CPU offload unless explicitly configured otherwise.
     """
     config = _engram_config(model)
     if "cpu_offload" in config:
         return config["cpu_offload"]
     version = _backend_version(model)
     env = model.env or {}
-    # v0.30 reads this environment variable; v0.31 and v0.32 default to True
-    # directly in EngramConfig. Explicit configuration takes precedence in both.
+    # v0.30 reads this environment variable; v0.31 and later use EngramConfig's
+    # True default. Explicit configuration takes precedence in both.
     # https://github.com/vllm-project/vllm/blob/v0.31.0/vllm/config/engram.py
     if "VLLM_PLE_CPU_OFFLOAD" in env and (
         version is None or version.release[:2] < (0, 31)
     ):
         return bool(int(env["VLLM_PLE_CPU_OFFLOAD"]))
-    if _verified_lookup_version(model):
+    if _uses_vllm_lookup_defaults(model):
         return True
     logger.debug(
-        "Lookup offload defaults are unverified for %s (version=%s, image=%s); "
+        "Lookup offload defaults do not apply to %s (version=%s, image=%s); "
         "use explicit Engram configuration or resource claims",
         model.name,
         model.backend_version,
@@ -213,11 +224,18 @@ def _vllm_cpu_offload_enabled(model: Model) -> bool:
     return False
 
 
-def estimate_offloaded_lookup_bytes(model: Model, config: Any) -> int:
+def estimate_offloaded_lookup_bytes(
+    model: Model, config: Any, *, backend_family: Optional[str] = None
+) -> int:
     """Estimate table bytes from already-loaded architecture and precision metadata.
 
     Unsupported formats or incomplete dimensions retain the full-weight VRAM
     estimate. No weight files or additional model metadata are requested.
+
+    Model configuration overrides are not applied to this estimate; lookup
+    table dimensions and storage precision come from checkpoint metadata.
+    Deployments whose overrides change these properties should set
+    GPUSTACK_MODEL_VRAM_CLAIM and GPUSTACK_MODEL_RAM_CLAIM explicitly.
 
     For vLLM, the estimate assumes the common CUDA/ROCm behavior in v0.32.0;
     it does not model older platform-specific storage paths. For example,
@@ -236,12 +254,15 @@ def estimate_offloaded_lookup_bytes(model: Model, config: Any) -> int:
         Zero when offload cannot be established, metadata is unsupported, or
         explicit RAM and VRAM claims make estimation unnecessary.
     """
+    family = require_backend_family(get_backend(model), backend_family)
     if (
         get_vram_claim_from_model_env(model) is not None
         and get_ram_claim_from_model_env(model) is not None
     ):
         return 0
-    kind = get_offloaded_lookup_table_kind(model, _get(config, "architectures"), config)
+    kind = get_offloaded_lookup_table_kind(
+        model, _get(config, "architectures"), config, backend_family=family
+    )
     if kind is None:
         return 0
     try:
@@ -251,16 +272,18 @@ def estimate_offloaded_lookup_bytes(model: Model, config: Any) -> int:
             quantization = _get(config, "quantization_config") or {}
         if not isinstance(quantization, dict):
             raise ValueError("Unsupported quantization metadata")
-        _validate_overrides(model, quantization)
+        _validate_runtime_quantization(model, quantization, backend_family=family)
         _validate_custom_table_format(model, config, text_config, quantization)
         if kind == "engram":
             if (
-                get_backend(model) == BackendEnum.SGLANG
+                family == BackendEnum.SGLANG
                 and quantization.get("engram_embed_quant", "fp8") != "fp8"
             ):
                 raise ValueError("Unsupported SGLang Engram precision")
             return _estimate_engram(text_config, quantization)
-        return _estimate_ple(model, config, text_config, quantization)
+        return _estimate_ple(
+            model, config, text_config, quantization, backend_family=family
+        )
     except (ValueError, TypeError, KeyError):
         logger.warning(
             "Cannot estimate offloaded lookup tables from the configuration for %s; "
@@ -293,22 +316,15 @@ def _layer_ids(config: Any, key: str) -> List[int]:
     return list(ids)
 
 
-def _validate_overrides(model: Model, quantization: Dict) -> None:
+def _validate_runtime_quantization(
+    model: Model, quantization: Dict, *, backend_family: Optional[str] = None
+) -> None:
+    family = require_backend_family(get_backend(model), backend_family)
     quant = find_last_parameter(model.backend_parameters, ["quantization", "q"])
+    if quant is not None and family == BackendEnum.VLLM:
+        quant = quant.lower()
     if quant is not None and quant != quantization.get("quant_method"):
         raise ValueError("Runtime quantization differs from checkpoint metadata")
-    # Normalize option names only; underscores inside JSON values are metadata.
-    names = (
-        arg.split("=", 1)[0].replace("_", "-")
-        for arg in flatten_to_argv(model.backend_parameters)
-        if arg.startswith("--")
-    )
-    if any(
-        name in ("--hf-overrides", "--json-model-override-args")
-        or name.startswith("--hf-overrides.")
-        for name in names
-    ):
-        raise ValueError("Architecture overrides require an explicit resource claim")
 
 
 def _estimate_engram(config: Any, quantization: Dict) -> int:
@@ -378,7 +394,14 @@ def _engram_row_bytes(quantization: Dict, layers: List[int], dim: int) -> int:
     return (dim // 2 if table_format == "mxfp4" else dim) + dim // 32
 
 
-def _estimate_ple(model: Model, root: Any, config: Any, quantization: Dict) -> int:
+def _estimate_ple(
+    model: Model,
+    root: Any,
+    config: Any,
+    quantization: Dict,
+    *,
+    backend_family: Optional[str] = None,
+) -> int:
     layers = _layer_ids(config, "ple_layer_ids")
     if not layers:
         return 0
@@ -396,7 +419,9 @@ def _estimate_ple(model: Model, root: Any, config: Any, quantization: Dict) -> i
         vocab
         * dim
         * sum(
-            _ple_bytes_per_parameter(model, root, config, quantization, layer)
+            _ple_bytes_per_parameter(
+                model, root, config, quantization, layer, backend_family=backend_family
+            )
             for layer in layers
         )
     )
@@ -416,7 +441,10 @@ def _ple_bytes_per_parameter(
     config: Any,
     quantization: Dict[str, Any],
     layer: int,
+    *,
+    backend_family: Optional[str] = None,
 ) -> int:
+    family = require_backend_family(get_backend(model), backend_family)
     embedding_dtype = _get(config, "ple_embedding_dtype")
     if embedding_dtype == "float8_e4m3fn":
         return 1
@@ -426,8 +454,7 @@ def _ple_bytes_per_parameter(
     if (quantization and method is None) or method not in (None, "fp8"):
         raise ValueError("Unsupported PLE quantization")
     if method == "fp8" and (
-        get_backend(model) == BackendEnum.SGLANG
-        or not _ple_excluded(quantization, layer)
+        family == BackendEnum.SGLANG or not _ple_excluded(quantization, layer)
     ):
         # The global FP8 scale remains on GPU and is not deducted here.
         return 1

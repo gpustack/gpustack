@@ -13,16 +13,25 @@ from datetime import datetime
 
 import pytest
 
+from gpustack.schemas.model_sets import ModelSpec
 from gpustack.schemas.models import (
+    BackendEnum,
+    CategoryEnum,
     role_takes_no_accelerator,
     ExtendedKVCacheConfig,
     GPUSelector,
     KVCacheModeEnum,
     Model,
+    ModelConfigSnapshot,
+    ModelCreate,
     ModelPublic,
+    ModelUpdate,
     RoleEffectiveModel,
     RoleSpec,
+    SourceEnum,
     find_role,
+    get_backend,
+    is_omni_model,
     role_effective_model,
 )
 
@@ -131,6 +140,98 @@ def test_a_role_declaring_nothing_inherits_everything():
     assert router.backend_parameters == ["--model-level"]
     assert router.env == {"MODEL_LEVEL": "1"}
     assert router.image_name == "model/image"
+
+
+@pytest.mark.parametrize(
+    "mode,role_env,expected",
+    [
+        (None, None, {"COMMON": "1", "LOG_LEVEL": "warn"}),
+        (None, {}, {}),
+        (None, {"LOG_LEVEL": "info"}, {"LOG_LEVEL": "info"}),
+        ("merge", {}, {"COMMON": "1", "LOG_LEVEL": "warn"}),
+        ("merge", {"LOG_LEVEL": ""}, {"COMMON": "1", "LOG_LEVEL": ""}),
+        ("replace", None, {}),
+        ("replace", {"LOG_LEVEL": "info"}, {"LOG_LEVEL": "info"}),
+    ],
+)
+def test_role_environment_mode(mode, role_env, expected):
+    deployment_env = {"COMMON": "1", "LOG_LEVEL": "warn"}
+    model = _model(
+        env=deployment_env,
+        roles=[RoleSpec(name="decode", env=role_env, env_mode=mode)],
+    )
+
+    projected = role_effective_model(model, "decode")
+
+    assert projected.env == expected
+    assert model.env == deployment_env
+    assert model.roles[0].env == role_env
+
+
+@pytest.mark.parametrize("name", ["prefill", "decode", "router"])
+def test_an_independent_backend_owns_its_optional_launch_fields(name):
+    model = _model(
+        run_command="parent-command",
+        roles=[RoleSpec(name=name, backend="vLLM", backend_version=None)],
+    )
+    projected = role_effective_model(model, name)
+
+    assert projected.backend == "vLLM"
+    assert projected.backend_version is None
+    assert projected.image_name is None
+    assert projected.run_command is None
+    assert model.backend_version == "0.11.0"
+    assert model.image_name == "model/image"
+
+
+def test_an_independent_backend_version_does_not_use_the_parent_image():
+    model = _model(
+        roles=[RoleSpec(name="decode", backend="SGLang", backend_version="0.5.18")]
+    )
+    projected = role_effective_model(model, "decode")
+
+    assert projected.backend == "SGLang"
+    assert projected.backend_version == "0.5.18"
+    assert projected.image_name is None
+
+
+def test_an_inherited_backend_follows_parent_changes():
+    model = _model(roles=[RoleSpec(name="prefill")])
+    model.backend_version = "0.30.0"
+    model.image_name = "parent:new"
+
+    projected = role_effective_model(model, "prefill")
+    assert projected.backend_version == "0.30.0"
+    assert projected.image_name == "parent:new"
+
+
+def test_a_partial_image_override_preserves_legacy_field_inheritance():
+    model = _model(roles=[RoleSpec(name="router", image_name="router:custom")])
+    projected = role_effective_model(model, "router")
+
+    assert projected.backend == "vLLM"
+    assert projected.backend_version == "0.11.0"
+    assert projected.image_name == "router:custom"
+
+
+def test_an_explicit_empty_engine_command_does_not_inherit_parent_command():
+    model = _model(
+        run_command="parent-command",
+        roles=[RoleSpec(name="prefill", run_command="")],
+    )
+    assert role_effective_model(model, "prefill").run_command == ""
+
+
+@pytest.mark.parametrize("backend", ["", " ", "\t\n"])
+def test_empty_role_backends_use_deployment_defaults(backend):
+    role = RoleSpec(name="prefill", backend=backend)
+    assert role.backend is None
+    model = _model(roles=[role], run_command="parent-command")
+    effective = role_effective_model(model, "prefill")
+    assert effective.backend == model.backend
+    assert effective.backend_version == model.backend_version
+    assert effective.image_name == model.image_name
+    assert effective.run_command == model.run_command
 
 
 def test_replicas_is_projected_from_the_role():
@@ -259,6 +360,279 @@ def test_a_model_public_projects_the_same_way(role_name):
     assert projected.replicas == expected.replicas
 
 
+@pytest.mark.parametrize(
+    "role_name,identity,family",
+    [
+        (None, "vendor", BackendEnum.VLLM),
+        ("prefill", "vendor", BackendEnum.VLLM),
+        ("decode", "nightly", BackendEnum.SGLANG),
+        ("router", "router-private", "router-private"),
+    ],
+)
+def test_role_projection_resolves_its_own_backend_family(role_name, identity, family):
+    from gpustack.schemas.models import get_backend_family
+
+    model = _model(
+        backend="vendor",
+        distributed_inference_across_workers=False,
+        roles=[
+            RoleSpec(name="prefill"),
+            RoleSpec(name="decode", backend="nightly"),
+            RoleSpec(name="router", backend="router-private"),
+        ],
+    )
+    families = {"vendor": BackendEnum.VLLM, "nightly": BackendEnum.SGLANG}
+
+    projected = role_effective_model(model, role_name)
+
+    assert projected.backend == get_backend(projected) == identity
+    assert get_backend_family(projected, families) == family
+    assert projected.distributed_inference_across_workers is False
+    assert model.backend == "vendor"
+    assert get_backend_family(model, {}) == "vendor"
+
+
+def test_role_projection_keeps_deployment_distributed_setting():
+    model = _model(
+        backend="vendor",
+        distributed_inference_across_workers=True,
+        roles=[RoleSpec(name="decode", backend="standalone")],
+    )
+
+    projected = role_effective_model(model, "decode")
+
+    assert projected.backend == "standalone"
+    assert projected.distributed_inference_across_workers is True
+    assert model.distributed_inference_across_workers is True
+
+
+@pytest.mark.parametrize("backend", [None, "vendor"])
+def test_router_projection_does_not_inherit_engine_family(backend):
+    from gpustack.schemas.models import get_backend_family
+
+    model = _model(
+        backend="vendor",
+        backend_parameters=["--omni"],
+        roles=[RoleSpec(name="router", backend=backend)],
+    )
+    families = {"vendor": BackendEnum.VLLM}
+    projected = role_effective_model(model, "router")
+
+    assert get_backend_family(model, families, model.roles[0]) == "vendor"
+    assert get_backend_family(projected, {}) == get_backend(projected) == "vendor"
+    assert get_backend_family(model, families) == BackendEnum.VLLM
+    assert is_omni_model(model, backend_family=get_backend_family(model, families))
+    assert not is_omni_model(projected, backend_family=get_backend(projected))
+
+
+@pytest.mark.parametrize(
+    "backend,family",
+    [
+        (None, BackendEnum.VLLM),
+        ("vLLM", BackendEnum.VLLM),
+        ("vllm", "vllm"),
+        ("SGLang", BackendEnum.SGLANG),
+        ("MindIE", BackendEnum.ASCEND_MINDIE),
+        ("Custom", BackendEnum.CUSTOM),
+        ("standalone", "standalone"),
+    ],
+)
+def test_backend_family_falls_back_to_backend_identity(backend, family):
+    from gpustack.schemas.models import get_backend_family
+
+    model = _model(backend=backend)
+    families = {"vLLM": BackendEnum.SGLANG, "vllm": BackendEnum.SGLANG}
+    assert get_backend_family(model, families) == family
+    assert model.backend == backend
+
+
+def test_custom_backend_requires_resolved_family_context():
+    from gpustack.schemas.models import get_backend_family, require_backend_family
+
+    model = _model(
+        backend="my-custom",
+        backend_parameters=["--omni"],
+        roles=[RoleSpec(name="router", backend="my-router")],
+    )
+    with pytest.raises(ValueError, match="backend_families is required.*my-custom"):
+        get_backend_family(model, None)
+    with pytest.raises(ValueError, match="backend_family is required.*my-custom"):
+        is_omni_model(model)
+
+    assert get_backend_family(model, {}) == "my-custom"
+    assert get_backend_family(model, None, model.roles[0]) == "my-router"
+    assert (
+        get_backend_family(_model(backend=BackendEnum.VLLM), None) == BackendEnum.VLLM
+    )
+    assert require_backend_family("my-router", None, role="router") == "my-router"
+    assert require_backend_family(BackendEnum.VLLM, None) == BackendEnum.VLLM
+    assert not is_omni_model(model, backend_family="my-custom")
+    assert is_omni_model(model, backend_family=BackendEnum.VLLM)
+
+
+@pytest.mark.parametrize(
+    "backend,family,parameters,categories,omni",
+    [
+        (BackendEnum.VLLM, None, ["--omni"], [], True),
+        (None, None, ["--omni"], [], True),
+        ("vendor", BackendEnum.VLLM, ["--omni=yes"], [], True),
+        ("vendor", BackendEnum.VLLM, ["--omni false", "--omni"], [], False),
+        ("vendor", BackendEnum.VLLM, ["--omni", "--omni=false"], [], True),
+        ("vendor", BackendEnum.VLLM, [], [CategoryEnum.LLM], False),
+        ("vendor", BackendEnum.SGLANG, ["--omni"], [], False),
+        ("vendor", None, ["--omni"], [], False),
+        ("vendor", None, [], [CategoryEnum.IMAGE], True),
+        ("vendor", None, [], [CategoryEnum.TEXT_TO_SPEECH], True),
+        ("vendor", BackendEnum.VLLM, [], [CategoryEnum.SPEECH_TO_TEXT], False),
+    ],
+)
+def test_is_omni_model_uses_backend_family_and_categories(
+    backend, family, parameters, categories, omni
+):
+    model = _model(
+        backend=backend, backend_parameters=parameters, categories=categories
+    )
+    assert is_omni_model(model, backend_family=family or backend) is omni
+
+
+@pytest.mark.parametrize(
+    "settings,expected",
+    [
+        ({}, True),
+        ({"distributed_inference_across_workers": None}, True),
+        ({"distributed_inference_across_workers": False}, False),
+    ],
+)
+@pytest.mark.parametrize("family", [BackendEnum.VLLM, BackendEnum.SGLANG])
+def test_fresh_model_defaults_after_family_resolution(settings, expected, family):
+    spec = ModelCreate(
+        name="test-model",
+        source="local_path",
+        local_path="/model",
+        backend="vendor",
+        **settings,
+    )
+    from gpustack.routes.models import _default_distributed_inference
+
+    _default_distributed_inference(spec, spec, family)
+    row = Model.model_validate(spec.model_dump())
+
+    assert row.distributed_inference_across_workers is expected
+    assert row.backend == "vendor"
+
+
+@pytest.mark.parametrize(
+    "settings,expected",
+    [
+        ({}, True),
+        ({"distributed_inference_across_workers": None}, True),
+        ({"distributed_inference_across_workers": False}, False),
+    ],
+)
+def test_catalog_spec_default_round_trips_and_can_be_recalculated(settings, expected):
+    spec = ModelSpec(
+        name="test-model",
+        source="local_path",
+        local_path="/model",
+        backend="vendor",
+        **settings,
+    )
+    config = spec.model_dump(mode="json", exclude_none=True)
+    assert config.get("distributed_inference_across_workers") is (
+        None
+        if settings.get("distributed_inference_across_workers", False) is None
+        else False
+    )
+    round_trip = ModelSpec.model_validate(config)
+    assert round_trip.backend == spec.backend
+
+    resolved = spec.model_copy()
+    from gpustack.routes.models import _default_distributed_inference
+
+    _default_distributed_inference(resolved, resolved, BackendEnum.VLLM)
+    assert resolved.backend == spec.backend == "vendor"
+    assert resolved.distributed_inference_across_workers is expected
+    assert spec.distributed_inference_across_workers is config.get(
+        "distributed_inference_across_workers"
+    )
+
+
+@pytest.mark.parametrize(
+    "settings,expected",
+    [
+        ({}, False),
+        ({"distributed_inference_across_workers": False}, False),
+        ({"distributed_inference_across_workers": None}, True),
+    ],
+)
+def test_sparse_update_uses_stored_backend_and_preserves_explicit_false(
+    settings, expected
+):
+    from gpustack.schemas.models import get_backend_family
+    from gpustack.validation.pd.common import effective_model_spec
+
+    stored = _model(backend="vendor", distributed_inference_across_workers=False)
+    patch = ModelUpdate(
+        name=stored.name, source=stored.source, local_path=stored.local_path, **settings
+    )
+    assert patch.model_dump(exclude_unset=True).keys() == {
+        "name",
+        "source",
+        "local_path",
+        *settings,
+    }
+    effective = effective_model_spec(patch, stored)
+    from gpustack.routes.models import _default_distributed_inference
+
+    family = get_backend_family(effective, {"vendor": BackendEnum.VLLM})
+    _default_distributed_inference(patch, effective, family, stored)
+
+    assert family == BackendEnum.VLLM
+    assert effective.distributed_inference_across_workers is expected
+    assert patch.backend is None
+    assert stored.backend == "vendor"
+    assert stored.distributed_inference_across_workers is False
+
+
+def test_backend_family_context_stays_out_of_orm_api_and_snapshot():
+    from sqlalchemy import inspect
+    from sqlmodel import Session, create_engine
+
+    from gpustack.schemas.models import get_backend_family
+
+    engine = create_engine("sqlite://")
+    Model.__table__.create(engine)
+    with Session(engine) as session:
+        row = _model(
+            backend="nightly",
+            source=SourceEnum.LOCAL_PATH,
+            local_path="/model",
+            roles=[RoleSpec(name="decode", backend="vendor-decode")],
+        )
+        session.add(row)
+        session.commit()
+        model_id = row.id
+    with Session(engine) as session:
+        loaded = session.get(Model, model_id)
+        assert loaded.__pydantic_private__ is None
+        projected = role_effective_model(loaded, "decode")
+        families = {"nightly": BackendEnum.SGLANG, "vendor-decode": BackendEnum.VLLM}
+        assert get_backend_family(loaded, families) == BackendEnum.SGLANG
+        assert get_backend_family(projected, families) == BackendEnum.VLLM
+        assert not inspect(loaded).modified
+        assert loaded.__pydantic_private__ is None
+
+        public = ModelPublic.model_validate(loaded)
+        snapshot = ModelConfigSnapshot.model_validate(loaded, from_attributes=True)
+        patch = ModelUpdate.model_validate(public.model_dump())
+        for obj in (loaded, public, snapshot, patch):
+            assert "backend_family" not in obj.model_dump()
+        assert "backend_family" not in Model.__table__.columns
+        assert (
+            get_backend_family(public, {}) == get_backend_family(patch, {}) == "nightly"
+        )
+
+
 def test_the_projection_is_unhashable_just_like_a_model():
     # Not an oversight: SQLModel sets __hash__ = None on a table class, so
     # `Model` is unhashable too (ModelInstance overrides it to go into a
@@ -337,3 +711,42 @@ def test_a_role_less_model_takes_accelerators():
     model = _model()
     assert role_takes_no_accelerator(model, None) is False
     assert role_takes_no_accelerator(model, "router") is False
+
+
+@pytest.mark.parametrize("version", [None, "nightly", "0.23.0-custom", "26.0.0"])
+def test_engine_version_does_not_interpret_independent_backend_keys(version):
+    from gpustack.schemas.models import get_engine_version
+
+    model = _model(backend="vendor-vllm", backend_version=version)
+    assert get_engine_version(model) is None
+    assert model.backend_version == version
+
+
+@pytest.mark.parametrize("backend", [None, BackendEnum.VLLM, BackendEnum.SGLANG])
+@pytest.mark.parametrize("version", [None, "0.20.0", "0.20.0-custom"])
+def test_engine_version_preserves_builtin_versions(backend, version):
+    from gpustack.schemas.models import get_engine_version
+
+    assert (
+        get_engine_version(_model(backend=backend, backend_version=version)) == version
+    )
+
+
+@pytest.mark.parametrize(
+    "role,expected",
+    [
+        (RoleSpec(name="decode"), "0.23.0"),
+        (RoleSpec(name="decode", backend=BackendEnum.SGLANG), None),
+        (
+            RoleSpec(name="decode", backend="vendor-vllm", backend_version="26.0.0"),
+            None,
+        ),
+        (RoleSpec(name="decode", backend_version="0.24.0"), "0.24.0"),
+    ],
+)
+def test_engine_version_respects_role_backend_ownership(role, expected):
+    from gpustack.schemas.models import get_engine_version
+
+    model = _model(backend_version="0.23.0", roles=[role])
+    assert get_engine_version(model, role) == expected
+    assert get_engine_version(role_effective_model(model, "decode")) == expected

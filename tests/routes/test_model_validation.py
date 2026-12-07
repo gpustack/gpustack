@@ -437,3 +437,97 @@ def test_sglang_new_dpa_component_report_matches_effective_rank_count(alias, rep
     else:
         with pytest.raises(BadRequestException):
             _validate_sglang_component_layout(instance, model, [workload])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'parameters',
+    [['-ngl -1'], ['--gpu-layers=-2'], ['--gpu-layers', '0'], ['-ngl 999']],
+)
+async def test_gpu_layers_accepts_counts_and_the_llama_cpp_modes(
+    monkeypatch, parameters
+):
+    monkeypatch.setattr(models, 'validate_pd_config', AsyncMock())
+    model = ModelCreate(
+        name='gguf',
+        source=SourceEnum.HUGGING_FACE,
+        huggingface_repo_id='org/gguf',
+        huggingface_filename='*Q4_K_M*.gguf',
+        backend_parameters=parameters,
+    )
+    await models.validate_model_in(MagicMock(), model)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'parameters', [['--gpu-layers=-3'], ['-ngl 1000'], ['-ngl all'], ['-ngl 1.5']]
+)
+async def test_gpu_layers_rejects_other_values(monkeypatch, parameters):
+    monkeypatch.setattr(models, 'validate_pd_config', AsyncMock())
+    model = ModelCreate(
+        name='gguf',
+        source=SourceEnum.HUGGING_FACE,
+        huggingface_repo_id='org/gguf',
+        huggingface_filename='*Q4_K_M*.gguf',
+        backend_parameters=parameters,
+    )
+    with pytest.raises(BadRequestException) as error:
+        await models.validate_model_in(MagicMock(), model)
+    assert 'Invalid backend parameter --gpu-layers' in error.value.message
+
+
+def _schedule_payload(*crons) -> dict:
+    return {
+        "name": "m",
+        "source": "huggingface",
+        "huggingface_repo_id": "x/y",
+        "scaling_schedule": {
+            "enabled": True,
+            "baseline_replicas": 0,
+            "rules": [
+                {"start_cron": cron, "duration_seconds": 3600, "replicas": 1}
+                for cron in crons
+            ],
+        },
+    }
+
+
+def _stored_schedule(*crons) -> Model:
+    return Model(
+        id=1,
+        name="m",
+        scaling_schedule=ModelUpdate.model_validate(
+            _schedule_payload(*crons)
+        ).scaling_schedule,
+    )
+
+
+def test_create_schema_rejects_a_six_field_cron():
+    # croniter reads a sixth field as seconds after day-of-week, so the
+    # Quartz-style "0 0 8 * * *" (08:00 daily) would open the window at 00:00
+    # on the 8th of each month.
+    with pytest.raises(ValidationError, match="five fields"):
+        ModelCreate.model_validate(_schedule_payload("0 0 8 * * *"))
+    ModelCreate.model_validate(_schedule_payload("0 8 * * *"))
+
+
+def test_update_rejects_a_new_six_field_cron():
+    with pytest.raises(BadRequestException) as exc_info:
+        models_routes._validate_scaling_schedule_update(
+            ModelUpdate.model_validate(_schedule_payload("0 0 8 * * *")),
+            _stored_schedule("0 8 * * *"),
+        )
+    assert "five fields" in exc_info.value.message
+
+
+def test_update_keeps_a_stored_six_field_cron_round_tripping():
+    # Whole-object PUTs echo the stored schedule; a stored six-field rule must
+    # not block the row's other updates.
+    stored = _stored_schedule("0 0 8 * * *")
+    models_routes._validate_scaling_schedule_update(
+        ModelUpdate.model_validate(_schedule_payload("0 0 8 * * *")), stored
+    )
+    models_routes._validate_scaling_schedule_update(
+        ModelUpdate.model_validate(_schedule_payload("0 0 8 * * *", "0 20 * * *")),
+        stored,
+    )

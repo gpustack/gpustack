@@ -745,6 +745,26 @@ async def test_must_gather_keeps_the_router_inside_the_floor():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('must, fits', [(True, False), (False, True)])
+async def test_router_only_must_gather_excludes_unclassified_workers(must, fits):
+    root, layers = tree([worker(1, 'w1', 'rack-a'), worker(2, 'w2')])
+
+    result = await solve_group_placement(
+        root,
+        [],
+        _capacity_with_router(0, router_on={2}),
+        layers,
+        GatherRequest(layer='RackLayer', must=must),
+        attendants=_router(),
+    )
+
+    assert isinstance(result, GroupPlacement) is fits
+    if not fits:
+        assert result.role == 'router'
+        assert result.layer == 'RackLayer'
+
+
+@pytest.mark.asyncio
 async def test_a_group_with_no_router_is_unaffected():
     """Every pre-PD deployment and every group whose router role is absent
     takes exactly the path it took before."""

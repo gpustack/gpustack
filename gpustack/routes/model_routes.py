@@ -35,7 +35,7 @@ from gpustack.schemas.links import ModelRoutePrincipalLink
 from gpustack.schemas.principals import platform_principal_id
 from gpustack.schemas.principals import Principal, PrincipalType
 from gpustack.schemas.model_provider import ModelProvider
-from gpustack.schemas.models import Model
+from gpustack.schemas.models import DECISION_IMAGE_INPUT_ASSETS, Model
 from gpustack.server.controllers import notify_model_ai_proxy_change
 from gpustack.server.db import async_session
 from gpustack.server.deps import SessionDep, TenantContextDep
@@ -565,8 +565,85 @@ async def _notify_ai_proxy_models(session: AsyncSession, model_ids: set) -> None
         )
 
 
+async def _assert_single_decision_image_contract(
+    session: AsyncSession,
+    sibling_targets: Optional[List[ModelRouteTarget]] = None,
+    decision_provider_present: bool = False,
+    declared_by_models: Optional[set] = None,
+) -> None:
+    """Refuse a route whose live targets spell decision images two ways.
+
+    A gpustack-lb-typesafe provider target serves the hosted TypeSafe
+    spelling (images through ``assets`` only) while a vLLM decision
+    deployment accepts ``images`` only: one request cannot satisfy both, so
+    load balancing across them fails whichever side is picked, and the
+    route could publish only one of the spellings. The route is refused up
+    front instead of publishing a contract that misleads one side.
+
+    Args:
+        session: Database session.
+        sibling_targets: The route's other live targets, for the
+            single-target write paths that validate one item at a time.
+        decision_provider_present: Set by the caller when ``targets`` already
+            holds a typesafe provider target (``validate_targets`` has the
+            provider rows in hand and reports it rather than re-reading).
+        declared_by_models: The ``decision_image_input`` values the caller
+            already read off the model rows of ``targets``.
+    """
+    from gpustack.routes.plugins.decision_service.providers import (
+        is_decision_config,
+        model_decision_image_input,
+    )
+
+    declared = set(declared_by_models or ())
+    sibling_model_ids = set()
+    sibling_provider_ids = set()
+    for sibling in sibling_targets or []:
+        if sibling.deleted_at is not None:
+            continue
+        if sibling.model_id is not None:
+            sibling_model_ids.add(sibling.model_id)
+        if sibling.provider_id is not None:
+            sibling_provider_ids.add(sibling.provider_id)
+    if not decision_provider_present and not sibling_provider_ids:
+        return
+    if sibling_model_ids:
+        models = await Model.all_by_fields(
+            session=session,
+            fields={},
+            extra_conditions=[Model.id.in_(sibling_model_ids)],
+        )
+        declared.update(
+            model_decision_image_input(model)
+            for model in models
+            if model.deleted_at is None
+        )
+    declared.discard(None)
+    declared.discard(DECISION_IMAGE_INPUT_ASSETS)
+    if not declared:
+        return
+    if not decision_provider_present:
+        providers = await ModelProvider.all_by_fields(
+            session=session,
+            fields={},
+            extra_conditions=[ModelProvider.id.in_(sibling_provider_ids)],
+        )
+        if not any(
+            provider.deleted_at is None and is_decision_config(provider.config)
+            for provider in providers
+        ):
+            return
+    raise InvalidException(
+        "A route cannot mix a gpustack-lb-typesafe provider target (images "
+        "via 'assets') with a decision deployment that accepts images via "
+        + ", ".join(sorted(declared))
+        + "; split them into separate routes."
+    )
+
+
 async def _refresh_route_lb_mode(session: AsyncSession, route_id: int) -> None:
-    """Synchronously re-derive ``meta["lb_mode"]`` after a write
+    """Synchronously re-derive ``meta["lb_mode"]`` (and the decision image
+    contract, ``meta["decision_image_input"]``) after a write
     commits. The API write path is the primary refresh point — the
     response of the save and the watch events it emits should carry the
     mode the edit produced, not the previous one. The reconcile-side
@@ -577,10 +654,20 @@ async def _refresh_route_lb_mode(session: AsyncSession, route_id: int) -> None:
     save."""
     from gpustack.routes.plugins.lb.plugin import lb_plugin
 
+    from gpustack.routes.plugins.decision_service.providers import (
+        refresh_decision_image_input,
+    )
+
     try:
         route = await ModelRoute.one_by_id(session=session, id=route_id)
         if route is not None:
             await lb_plugin.refresh_lb_mode(route, session)
+            # The same post-write refresh point carries the decision-image
+            # contract: the route row a save's response (and the watch event
+            # it emits) publishes must already declare how decision requests
+            # with images are spelled, or Playground clients compose them
+            # against the wrong contract.
+            await refresh_decision_image_input(session, route.id)
     except Exception:
         # A DB error mid-refresh leaves the session in a failed state;
         # without the rollback every subsequent use of the same session
@@ -591,12 +678,13 @@ async def _refresh_route_lb_mode(session: AsyncSession, route_id: int) -> None:
             await session.rollback()
         except Exception:
             logger.exception(
-                "Rollback failed while recovering the lb_mode refresh for " "route %s",
+                "Rollback failed while recovering the route meta refresh for "
+                "route %s",
                 route_id,
             )
         logger.exception(
-            "Failed to refresh lb_mode for route %s after write; "
-            "the reconcile will retry",
+            "Failed to refresh route meta (lb_mode / decision_image_input) "
+            "for route %s after write; the reconcile will retry",
             route_id,
         )
 
@@ -1378,8 +1466,16 @@ async def validate_targets(
     session: SessionDep,
     targets: List[ModelRouteTargetUpdateItem],
     route_owner_principal_id: Optional[int] = None,
+    sibling_targets: Optional[List[ModelRouteTarget]] = None,
 ) -> Optional[int]:
+    from gpustack.routes.plugins.decision_service.providers import (
+        is_decision_config,
+        model_decision_image_input,
+    )
+
     fallback_index: Optional[int] = None
+    decision_provider_present = False
+    declared_by_models: set = set()
     for index, target in enumerate(targets):
         if (
             target.fallback_status_codes is not None
@@ -1391,6 +1487,10 @@ async def validate_targets(
                 )
             fallback_index = index
         if target.provider_id is not None:
+            # Read unlocked, deliberately: the provider PUT holds its own
+            # row while it cascades target deletions, so a provider lock
+            # here (taken after the route's target-row lock) would invert
+            # the order and deadlock against it.
             provider = await ModelProvider.one_by_id(
                 session=session, id=target.provider_id
             )
@@ -1398,18 +1498,12 @@ async def validate_targets(
                 raise NotFoundException(
                     f"ModelProvider with id '{target.provider_id}' not found."
                 )
-            from gpustack.routes.plugins.decision_service.providers import (
-                is_decision_config,
-            )
-
+            # A gpustack-lb-typesafe (Jev decision service) provider may be
+            # a route target too: the decision contract is served through
+            # the route as a passthrough provider, so the target validates
+            # like any other provider target.
             if is_decision_config(provider.config):
-                # A decision service feeds the route-selection plugin, not
-                # inference; UI filtering alone is not enforcement.
-                raise InvalidException(
-                    f"ModelProvider {target.provider_id} is a decision "
-                    "service (gpustack-lb-typesafe) and cannot serve as an "
-                    "inference target."
-                )
+                decision_provider_present = True
             validate_provider_model_name(provider, target.overridden_model_name)
             _assert_target_tenant_aligned(
                 route_owner_principal_id,
@@ -1421,12 +1515,19 @@ async def validate_targets(
             model = await Model.one_by_id(session=session, id=target.model_id)
             if model is None or model.deleted_at is not None:
                 raise NotFoundException(f"Model with id '{target.model_id}' not found.")
+            declared_by_models.add(model_decision_image_input(model))
             _assert_target_tenant_aligned(
                 route_owner_principal_id,
                 getattr(model, "owner_principal_id", None),
                 "Model",
                 target.model_id,
             )
+    await _assert_single_decision_image_contract(
+        session,
+        sibling_targets=sibling_targets,
+        decision_provider_present=decision_provider_present,
+        declared_by_models=declared_by_models,
+    )
     return fallback_index
 
 
@@ -1576,8 +1677,24 @@ async def update_model_route_target(
             }
         )
     ]
+    # The single target is validated against the route it joins, not in
+    # isolation: a contract check that only saw this one item would let a
+    # typesafe provider slip next to a vLLM decision deployment. The
+    # sibling rows are read under the route's target lock, the batch
+    # path's discipline, so two target writes cannot both validate
+    # against the pre-mix set.
+    siblings = [
+        target
+        for target in await ModelRouteTarget.all_by_field(
+            session, "route_id", existing.route_id, for_update=True
+        )
+        if target.id != id
+    ]
     await validate_targets(
-        session, targets, route_owner_principal_id=route_owner_principal_id
+        session,
+        targets,
+        route_owner_principal_id=route_owner_principal_id,
+        sibling_targets=siblings,
     )
     try:
         await update_model_route_targets(
@@ -1672,6 +1789,25 @@ async def set_fallback_target(
         if input.fallback_status_codes is not None:
             await unset_fallback_target(session, existing.route_id, auto_commit=False)
         existing.fallback_status_codes = input.fallback_status_codes
+        if input.fallback_status_codes is None and not (existing.weight or 0):
+            # Clearing the codes turns the row back into an LB candidate.
+            # A fallback-only row typically carries weight 0 (meaningless
+            # on the fallback path); kept as-is it would leave the route
+            # with a weighted/unweighted mix that LB cannot render, and
+            # the weight-consistency check below would reject the very
+            # update that turns the fallback off. Restore the default
+            # weight instead so the candidate classifies.
+            others = await ModelRouteTarget.all_by_field(
+                session, "route_id", existing.route_id
+            )
+            if any(
+                target.deleted_at is None
+                and target.id != existing.id
+                and not target.fallback_status_codes
+                and (target.weight or 0) > 0
+                for target in others
+            ):
+                existing.weight = 100
         await existing.update(session=session, auto_commit=False)
         # clearing the codes turns the target back into an LB candidate
         # — the post-write shape must still classify

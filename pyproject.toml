@@ -63,9 +63,9 @@ dependencies = [
     "kubernetes-asyncio>=33.1.0,<34.0.0",
     "msgpack>=1.1.2",
     "cachetools>=6.0.0",
-    "gpustack-runner==0.1.32.post4",
-    "gpustack-runtime==0.2.7.post1",
-    "gpustack-higress-plugins==0.5.1.post1",
+    "gpustack-runner==0.1.33.post1",
+    "gpustack-runtime==0.2.9.post2",
+    "gpustack-higress-plugins==0.5.5",
     "websockets==16.0",
     "py-radix>=1.1.0",
     # Usage export, xlsx path only (CSV needs nothing beyond the stdlib).
@@ -81,6 +81,11 @@ dependencies = [
     # ModelScope declares setuptools as a runtime dependency.
     "setuptools>=84.1.0",
     "urllib3>=2.8.0",
+    "opentelemetry-api>=1.45.2",
+    "opentelemetry-proto>=1.45.2",
+    "protobuf",
+    "opentelemetry-sdk>=1.45.2",
+    "opentelemetry-exporter-otlp-proto-grpc>=1.45.2",
 ]
 
 [dependency-groups]

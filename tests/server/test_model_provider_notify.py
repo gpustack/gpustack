@@ -18,6 +18,7 @@ from gpustack.schemas.model_provider import (
     ModelProviderTypeEnum,
     OpenAIConfig,
     QwenConfig,
+    TypesafeConfig,
 )
 from gpustack.server import controllers as controllers_module
 from gpustack.server.bus import Event, EventType
@@ -60,7 +61,24 @@ async def _looked_up_routes(monkeypatch, event: Event) -> bool:
     return lookup.await_count > 0
 
 
+def _typesafe(endpoint: str) -> TypesafeConfig:
+    return TypesafeConfig(
+        type=ModelProviderTypeEnum.GPUSTACK_LB_TYPESAFE, endpoint=endpoint
+    )
+
+
 class TestProviderRouteReannounce:
+    @pytest.mark.asyncio
+    async def test_a_typesafe_endpoint_move_reannounces(self, monkeypatch):
+        # A typesafe provider is an inference target too; moving its endpoint
+        # from a DNS name to an IP flips the registry from dns to static, and
+        # the routes' destinations must follow.
+        event = _config_change(
+            _typesafe("http://jev.example"), _typesafe("http://192.168.50.14:8010")
+        )
+
+        assert await _looked_up_routes(monkeypatch, event) is True
+
     @pytest.mark.asyncio
     async def test_a_new_claude_endpoint_reannounces(self, monkeypatch):
         # claudeCustomUrl decides the registry's domain, port, protocol and
@@ -126,3 +144,15 @@ class TestProviderRouteReannounce:
         )
 
         assert await _looked_up_routes(monkeypatch, event) is False
+
+
+@pytest.mark.asyncio
+async def test_remote_provider_config_change_notifies_routes(monkeypatch):
+    old = _claude(url="https://old.example")
+    new = _claude(url="https://new.example")
+    event = Event(
+        type=EventType.UPDATED,
+        data=_provider(new),
+        changed_fields={"config": (old, new)},
+    )
+    assert await _looked_up_routes(monkeypatch, event)

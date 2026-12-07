@@ -6,7 +6,7 @@ import json
 import uuid
 from pathlib import Path
 from typing import Any, Dict, Generic, Literal, Optional, Self, TypeVar
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from gpustack.schemas.benchmark import BenchmarkMetrics
 
@@ -469,6 +469,16 @@ class GenerativeRequestStats(BaseModel):
         description="Token usage statistics for the generated output"
     )
 
+    sampling_boundary_cancelled: bool = Field(
+        default=False,
+        description="The runner identified this request as sampling cleanup",
+    )
+
+    @field_validator("sampling_boundary_cancelled", mode="before")
+    @classmethod
+    def _read_sampling_boundary_cancelled(cls, value: Any) -> bool:
+        return value is True
+
 
 class BenchmarkStrategy(BaseModel):
     """Scheduling strategy of a single benchmark run (guidellm config.strategy)."""
@@ -535,11 +545,69 @@ class GenerativeBenchmark(BaseModel):
         default=None,
         description=(
             "Scheduler end-state. end_processing_constraints names the constraint "
-            "that actually stopped this point (max_requests = normal; "
-            "requests_exhausted = dataset ran out; max_seconds/max_errors = early "
+            "that actually stopped this point (max_requests/min_requests = sample target; "
+            "requests_exhausted = dataset ran out; duration/error constraints = early "
             "stop). Kept only to derive the termination reason, then dropped."
         ),
     )
+    termination: Optional[dict] = Field(
+        default=None,
+        exclude=True,
+        description="Completed-count sampling evidence reported by the runner",
+    )
+
+    @field_validator("termination", mode="before")
+    @classmethod
+    def _read_termination(cls, value: Any) -> Optional[dict]:
+        return value if isinstance(value, dict) else None
+
+    def sampling_termination(self) -> Optional[dict]:
+        """Accept the producer count only within the measured incomplete population."""
+        evidence = self.termination
+        if evidence is None or evidence.get("reason") != "min_requests":
+            return None
+        requested = evidence.get("requested")
+        processed = evidence.get("processed")
+        cancelled = evidence.get("cancelled_at_boundary")
+        if any(type(value) is not int for value in (requested, processed, cancelled)):
+            return None
+        if requested <= 0 or processed < requested or self.metrics is None:
+            return None
+        totals = self.metrics.request_totals
+        available = (totals.total or 0) - (
+            (totals.successful or 0) + (totals.errored or 0)
+        )
+        if not 0 <= cancelled <= min(totals.incomplete or 0, available):
+            return None
+        if self.scheduler_state is not None and not self._confirms_sampling_stop(
+            requested, processed
+        ):
+            return None
+        return {
+            "reason": "min_requests",
+            "requested": requested,
+            "processed": processed,
+            "cancelled_at_boundary": cancelled,
+        }
+
+    def _confirms_sampling_stop(self, requested: int, processed: int) -> bool:
+        constraints = self.scheduler_state.get("end_processing_constraints")
+        if not isinstance(constraints, dict) or constraints.keys() != {"min_requests"}:
+            return False
+        action = constraints["min_requests"]
+        if not isinstance(action, dict) or action.get("request_processing") not in (
+            "stop",
+            "stop_local",
+            "stop_all",
+        ):
+            return False
+        metadata = action.get("metadata")
+        return (
+            isinstance(metadata, dict)
+            and metadata.get("processed_exceeded") is True
+            and metadata.get("min_requests") == requested
+            and metadata.get("processed_requests") == processed
+        )
 
 
 class GenerativeBenchmarksReport(BaseModel):
@@ -565,11 +633,14 @@ class GenerativeBenchmarksReport(BaseModel):
         guidellm records the satisfied end constraints in
         ``scheduler_state.end_processing_constraints`` (keyed by constraint name).
         We pick the one that actually halted processing (request_processing in
-        stop/stop_local), falling back to the first. ``max_requests`` means the
-        point hit its target normally; anything else (``requests_exhausted`` =
-        dataset too small, ``max_seconds`` = timed out, ``max_errors*`` = too many
-        errors) is an early stop worth surfacing.
+        stop/stop_local), falling back to the first. ``max_requests`` and
+        ``min_requests`` are normal sample targets; other constraints such as
+        ``requests_exhausted`` (dataset exhausted), duration or error limits can
+        indicate an early stop.
         """
+        sampling = bm.sampling_termination()
+        if sampling is not None:
+            return sampling
         ss = bm.scheduler_state
         if not isinstance(ss, dict):
             return None
@@ -579,21 +650,29 @@ class GenerativeBenchmarksReport(BaseModel):
         name, item = None, None
         for k, v in end.items():
             rp = v.get("request_processing") if isinstance(v, dict) else None
-            if rp in ("stop", "stop_local"):
+            if rp in ("stop", "stop_local", "stop_all"):
                 name, item = k, v
                 break
         if name is None:
             name, item = next(iter(end.items()))
         meta = (item.get("metadata") if isinstance(item, dict) else {}) or {}
-        # Target = the max_requests constraint's configured value (this point's
-        # goal, e.g. 960), NOT the triggering constraint's own count (which for
-        # requests_exhausted is just the dataset size = processed).
+        # Sample targets come from configured request-count constraints, even
+        # when another constraint ended the measurement first.
         target = None
         sc = ss.get("scheduler_constraints")
-        if isinstance(sc, dict) and isinstance(sc.get("max_requests"), dict):
-            target = (sc["max_requests"].get("metadata") or {}).get("max_requests")
+        if isinstance(sc, dict):
+            for kind in ("max_requests", "min_requests"):
+                action = sc.get(kind)
+                if isinstance(action, dict):
+                    target = (action.get("metadata") or {}).get(kind)
+                    if target is not None:
+                        break
         if target is None:
-            target = meta.get("max_requests") or meta.get("num_requests")
+            target = (
+                meta.get("max_requests")
+                or meta.get("min_requests")
+                or meta.get("num_requests")
+            )
         return {
             "reason": name,
             "requested": target,
@@ -682,12 +761,17 @@ class GenerativeBenchmarksReport(BaseModel):
         bm = self._peak_benchmark()
         if bm is None:
             return None
-        # scheduler_state is bulky and only needed to derive per-point termination
-        # (done in to_results); strip it from the full report dump kept here.
+        # Preserve compact boundary evidence for every point and the
+        # representative metrics record before discarding scheduler internals.
         raw = self.model_dump()
-        for b in raw.get("benchmarks", []):
-            if isinstance(b, dict):
-                b.pop("scheduler_state", None)
+        for entry, benchmark in zip(raw["benchmarks"], self.benchmarks):
+            entry.pop("scheduler_state", None)
+            termination = self._termination_reason(benchmark)
+            if termination:
+                entry["termination"] = termination
+        termination = self._termination_reason(bm)
+        if termination:
+            raw["termination"] = termination
         return BenchmarkMetrics(
             raw_metrics=raw,
             **self._point_metrics_kwargs(bm),
@@ -740,13 +824,11 @@ class GenerativeBenchmarksReport(BaseModel):
         return results
 
     @classmethod
-    def load_file(cls, path: str) -> Self:
+    def load_file(cls, path: str | Path) -> Self:
         """
-        Load report from JSON or YAML file.
+        Load the JSON report.
 
-        :param path: File path or directory containing DEFAULT_FILE to load from
-        :param type_: File format override ('json' or 'yaml'), auto-detected from
-            extension if None
+        :param path: File path to the runner summary
         :return: Loaded report instance with benchmarks and configuration
         :raises ValueError: If file type is unsupported or cannot be determined
         :raises FileNotFoundError: If specified file does not exist
@@ -754,10 +836,7 @@ class GenerativeBenchmarksReport(BaseModel):
         file_path = Path(path)
         file_type = file_path.suffix.lower()[1:]
 
-        with open(file_path, "r", encoding="utf-8") as metrics_file:
-            if file_type == "json":
-                model_dict = json.loads(metrics_file.read())
-            else:
-                raise ValueError(f"Unsupported file type: {file_type} for {file_path}.")
-
-        return cls.model_validate(model_dict)
+        if file_type != "json":
+            raise ValueError(f"Unsupported file type: {file_type} for {file_path}.")
+        with file_path.open("r", encoding="utf-8") as metrics_file:
+            return cls.model_validate(json.load(metrics_file))

@@ -1,6 +1,10 @@
 import json
 import os
 import time
+from copy import deepcopy
+from functools import lru_cache
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 import pytest
 from tenacity import retry, stop_after_attempt, wait_fixed
 from gpustack.routes.model_sets import filter_specs_by_gpu
@@ -28,6 +32,12 @@ from modelscope.hub.api import HubApi
 
 
 def _packaged_model_sets(catalog_file=None):
+    # Each caller owns its models even though the packaged YAML is parsed once.
+    return deepcopy(_load_packaged_model_sets(catalog_file))
+
+
+@lru_cache(maxsize=None)
+def _load_packaged_model_sets(catalog_file):
     """Model set name -> model set, loaded from the packaged catalog via the source
     pipeline (no DB). Mirrors what CatalogSourceController materializes."""
     content = normalize_catalog_yaml(read_builtin_catalog_text(catalog_file))
@@ -41,11 +51,48 @@ def _packaged_model_sets(catalog_file=None):
     }
 
 
+@pytest.fixture(scope="module", autouse=True)
+def catalog_cache():
+    yield
+    _load_packaged_model_sets.cache_clear()
+
+
 def _packaged_model_set_specs(catalog_file=None):
     return {
         name: model_set.specs
         for name, model_set in _packaged_model_sets(catalog_file).items()
     }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "catalog_file", ["model-catalog.yaml", "model-catalog-modelscope.yaml"]
+)
+@pytest.mark.parametrize("backend", ["vLLM", "SGLang"])
+async def test_wan22_standard_recipe_matches_the_selected_backend(
+    monkeypatch, catalog_file, backend
+):
+    from gpustack.server import catalog
+
+    catalog_path = pkg_resources.files("gpustack.assets").joinpath(catalog_file)
+    model_set = _packaged_model_sets(str(catalog_path))["Wan2.2-TI2V-5B-Diffusers"]
+    assert {spec.mode for spec in model_set.specs} == {"standard"}
+    monkeypatch.setattr(
+        catalog,
+        "_model_set_entries",
+        AsyncMock(return_value=[SimpleNamespace(id=1, payload=model_set.model_dump())]),
+    )
+    selected = await catalog.get_catalog_spec_by_source_key(
+        None,
+        "Wan-AI/Wan2.2-TI2V-5B-Diffusers",
+        [GPUDevice(vendor="nvidia", compute_capability="8.6")],
+        backend,
+    )
+    assert selected is not None and selected.backend == backend
+    assert selected.mode == "standard"
+    assert selected.meta == {"default_width": 1280, "default_height": 704}
+    expected = "--omni" if backend == "vLLM" else "--dit-layerwise-offload=true"
+    assert expected in selected.backend_parameters
 
 
 @pytest.mark.parametrize(
@@ -87,39 +134,9 @@ def test_packaged_catalog_model_release_dates(catalog_file):
 @pytest.mark.parametrize(
     "catalog_file", ["model-catalog.yaml", "model-catalog-modelscope.yaml"]
 )
-@pytest.mark.parametrize(
-    "compute_capability,cache_dtype",
-    [
-        ("8.0", None),
-        ("9.0", "fp8"),
-        ("10.0", "nvfp4"),
-        ("10.3", "nvfp4"),
-        ("11.0", None),
-        ("12.0", "fp8"),
-        ("12.1", "fp8"),
-        ("13.0", None),
-    ],
-)
-def test_packaged_minimax31_hardware_recipe(
-    catalog_file, compute_capability, cache_dtype
-):
+def test_packaged_catalog_excludes_minimax31(catalog_file):
     catalog_path = pkg_resources.files("gpustack.assets").joinpath(catalog_file)
-    model_set = _packaged_model_sets(str(catalog_path))["MiniMax-M3.1-Flash"]
-    specs = filter_specs_by_gpu(
-        [GPUDevice(vendor="nvidia", compute_capability=compute_capability)],
-        model_set.specs,
-    )
-    if cache_dtype is None:
-        assert not specs
-        return
-    assert len(specs) == 1
-    parameters = specs[0].backend_parameters
-    assert find_parameter(parameters, ["kv-cache-dtype"]) == cache_dtype
-    attention = json.loads(find_parameter(parameters, ["attention-config"]))
-    assert attention["indexer_kv_dtype"] == "fp8"
-    if cache_dtype == "fp8":
-        assert "--moe-backend=marlin" in parameters
-        assert not attention.get("use_prefill_query_quantization", False)
+    assert "MiniMax-M3.1-Flash" not in _packaged_model_sets(str(catalog_path))
 
 
 @pytest.mark.parametrize(

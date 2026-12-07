@@ -26,7 +26,7 @@ from unittest.mock import AsyncMock, Mock, patch
 import pytest
 
 from gpustack.validation.pd.placement import roles_that_must_span
-from gpustack.schemas.models import Model, RoleSpec
+from gpustack.schemas.models import BackendEnum, Model, RoleSpec
 
 
 def _worker(gpus: int, vendor="nvidia"):
@@ -58,7 +58,7 @@ async def _ask(
         "gpustack.schemas.workers.Worker.all_by_field",
         new=AsyncMock(return_value=workers),
     ):
-        return await roles_that_must_span(None, model)
+        return await roles_that_must_span(None, model, backend_families={})
 
 
 @pytest.mark.asyncio
@@ -183,6 +183,32 @@ async def test_sglang_spells_the_width_differently():
     spanning, _ = await _ask(["--tp-size=16"], [_worker(8)], backend="SGLang")
 
     assert [name for name, _ in spanning] == ["prefill", "decode"]
+
+
+@pytest.mark.asyncio
+async def test_independent_role_width_uses_its_own_family():
+    model = Model(
+        name="mixed",
+        source="huggingface",
+        huggingface_repo_id="x/y",
+        cluster_id=1,
+        backend="vLLM",
+        roles=[
+            RoleSpec(name="prefill", backend_parameters=["--tp=4"]),
+            RoleSpec(
+                name="decode", backend="vendor", backend_parameters=["--tp-size=16"]
+            ),
+        ],
+    )
+    backend_families = {"vendor": BackendEnum.SGLANG}
+    with patch(
+        "gpustack.schemas.workers.Worker.all_by_field",
+        new=AsyncMock(return_value=[_worker(8)]),
+    ):
+        spanning, widest = await roles_that_must_span(
+            None, model, backend_families=backend_families
+        )
+    assert (spanning, widest) == ([("decode", 16)], 8)
 
 
 @pytest.mark.asyncio

@@ -1,3 +1,5 @@
+import pytest
+
 from gpustack.utils.version import major_version, pick_runtime_version
 
 
@@ -39,3 +41,23 @@ def test_pick_tolerates_non_pep440_versions():
     assert pick_runtime_version(candidates, "8.1.RC1.alpha003") == "8.1.RC1.alpha003"
     assert pick_runtime_version(candidates, "8.0.RC3") == "8.0.RC2"
     assert pick_runtime_version(candidates, None) == "8.1.RC1.alpha003"
+
+
+@pytest.mark.parametrize(
+    "value, expected",
+    [
+        ("0.17.0", True),
+        ("v0.17.0", True),
+        ("0.17.0rc1", False),
+        ("0.17.0.dev1", False),
+        ("0.17.0.post1", True),
+        ("0.17.0+cu124", True),
+        ("0.17.0-cu124", None),
+        ("latest", None),
+        ("", None),
+    ],
+)
+def test_feature_version_floor_uses_pep440(value, expected):
+    from gpustack.utils.version import version_in_range
+
+    assert version_in_range(value, ">=0.17.0") is expected

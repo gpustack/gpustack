@@ -235,8 +235,24 @@ hence the hard failure rather than a silently unreachable default.
 {{- end -}}
 {{- end -}}
 
+{{/*
+Resolve the higress-plugins container image.
+
+Empty `higressPlugins.image.repository` (the default) runs the plugin server on
+the gpustack server image, so both Deployments share one tag and a
+`helm upgrade --set image.tag=...` moves them together -- the plugin modules
+stay version-locked to the server that publishes their WasmPlugin URLs. Setting
+`repository` (with `tag`) pins a dedicated image, e.g. the historical
+`gpustack/higress-plugins`.
+*/}}
 {{ define "higressPlugins.image" -}}
-{{ printf "%s/%s:%s" (include "gpustack.hub" .) .Values.higressPlugins.image.repository (required "higressPlugins.image.tag is required" .Values.higressPlugins.image.tag) -}}
+{{- if and (not .Values.higressPlugins.image.repository) .Values.higressPlugins.image.tag -}}
+{{- fail "higressPlugins.image.tag is set but higressPlugins.image.repository is empty: the tag would be ignored because the server image is used. Set repository too, or clear the tag." -}}
+{{- else if .Values.higressPlugins.image.repository -}}
+{{ printf "%s/%s:%s" (include "gpustack.hub" .) .Values.higressPlugins.image.repository (required "higressPlugins.image.tag is required when higressPlugins.image.repository is set" .Values.higressPlugins.image.tag) -}}
+{{- else -}}
+{{ printf "%s:%s" (include "gpustack.image" .) (include "gpustack.imageTag" .) -}}
+{{- end -}}
 {{- end -}}
 
 {{ define "chart_labels" -}}
@@ -351,4 +367,89 @@ higress.io/tls-max-protocol-version: "{{ . }}"
 imagePullSecrets:
 {{- toYaml . | nindent 2 }}
 {{- end }}
+{{- end -}}
+
+{{- define "gpustack.tempoName" -}}
+{{- printf "%s-tempo" .Release.Name -}}
+{{- end -}}
+
+{{- define "gpustack.tempoHost" -}}
+{{- printf "%s.%s.svc.%s" (include "gpustack.tempoName" .) .Release.Namespace .Values.clusterDomain -}}
+{{- end -}}
+
+{{- define "gpustack.builtinTempoEnabled" -}}
+{{- if and .Values.tracing.enabled .Values.server.enabled (not .Values.tracing.endpoint) -}}
+true
+{{- end -}}
+{{- end -}}
+
+{{- define "gpustack.tempoQueryTLSSecretName" -}}
+{{- .Values.tracing.tempo.queryTLSSecretName | default (printf "%s-tempo-query-tls" .Release.Name) -}}
+{{- end -}}
+
+{{- define "gpustack.tracingEndpoint" -}}
+{{- if .Values.tracing.enabled -}}
+{{- if .Values.tracing.endpoint -}}
+{{- .Values.tracing.endpoint -}}
+{{- else if .Values.server.enabled -}}
+{{- printf "%s:4317" (include "gpustack.tempoHost" .) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "gpustack.observabilityEnv" -}}
+{{- with .Values.logging.endpoint }}
+- name: GPUSTACK_LOG_OTLP_ENDPOINT
+  value: {{ . | quote }}
+- name: GPUSTACK_LOG_POD_RELEASE
+  value: {{ $.Release.Name | quote }}
+{{- end }}
+{{- if not .Values.tracing.enabled }}
+- name: GPUSTACK_DISABLE_TRACING
+  value: "true"
+{{- else }}
+{{- if or (and .Values.server.enabled (not .isWorker)) .Values.tracing.endpoint }}
+{{- with (include "gpustack.tracingEndpoint" .) }}
+- name: GPUSTACK_TRACE_OTLP_ENDPOINT
+  value: {{ . | quote }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- end }}
+
+{{- define "gpustack.loggingAuthorizationEnv" -}}
+{{- with .Values.logging.authorizationSecret.name }}
+- name: GPUSTACK_LOG_OTLP_AUTHORIZATION
+  valueFrom:
+    secretKeyRef:
+      name: {{ . | quote }}
+      key: {{ $.Values.logging.authorizationSecret.key | quote }}
+{{- end }}
+{{- end }}
+
+{{- define "gpustack.loggingCaMount" -}}
+{{- if and .Values.logging.endpoint .Values.logging.caSecret.name }}
+- name: gpustack-otel-ca
+  mountPath: /etc/gpustack/otel-ca
+  readOnly: true
+{{- end }}
+{{- end }}
+
+{{- define "gpustack.loggingCaVolume" -}}
+{{- with .Values.logging.caSecret }}
+{{- if and $.Values.logging.endpoint .name }}
+- name: gpustack-otel-ca
+  secret:
+    secretName: {{ .name | quote }}
+    items:
+      - key: {{ .key | quote }}
+        path: ca.crt
+{{- end }}
+{{- end }}
+{{- end }}
+
+{{- define "gpustack.collectHigressLogs" -}}
+{{- if and .Values.logging.endpoint .Values.server.enabled (index .Values "higress-core" "enabled") (not (index .Values "higress-core" "global" "o11y" "enabled")) (dig "enabled" true (.Values.logging.higress | default dict)) -}}
+true
+{{- end -}}
 {{- end -}}

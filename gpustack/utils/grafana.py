@@ -1,6 +1,7 @@
-from typing import Dict, Optional
+from typing import Dict, List, Optional, Union
 from urllib.parse import urlencode
 import json
+import math
 import re
 
 from fastapi import Request
@@ -149,6 +150,13 @@ def model_dashboard_scope_params(
         )
     )
     params["var-scope_legacy_enabled"] = "0" if managed_target else "1"
+    for key, value in dict(
+        cluster_id=cluster_id,
+        model_id=model_id,
+        model_instance_id=model_instance_id,
+    ).items():
+        if value is not None:
+            params[f"var-selected_{key}"] = str(value)
     # Legend formats interpolate variables; rename transformations do not.
     params["var-legend_instance_prefix"] = (
         ""
@@ -171,7 +179,7 @@ def build_model_dashboard_url(
     grafana_base: str,
     model,
     cluster_name: Optional[str] = None,
-    extra_params: Optional[Dict[str, str]] = None,
+    extra_params: Optional[Dict[str, Union[str, List[str]]]] = None,
     request: Optional[Request] = None,
 ) -> Optional[str]:
     """The monitoring link for one deployment, PD-aware.
@@ -197,10 +205,7 @@ def build_model_dashboard_url(
     if not cfg.get_grafana_url() or not uid:
         return None
 
-    query_params: Dict[str, str] = {}
-    if cluster_name:
-        query_params["var-cluster_name"] = _re2_literal(cluster_name)
-    query_params["var-model_name"] = _re2_literal(model.name)
+    query_params: Dict[str, Union[str, List[str]]] = {}
     server_base = resolve_server_base_url(cfg, request)
     if server_base:
         query_params["var-gpustack_base_url"] = server_base
@@ -221,18 +226,84 @@ def build_model_dashboard_url(
         # if the series is not there yet.
         query_params["var-counted_role"] = counted_role(model)
     else:
-        query_params.update(
-            model_dashboard_scope_params(
-                cluster_id=getattr(model, "cluster_id", None),
-                model_id=getattr(model, "id", None),
-                cluster_name=cluster_name,
-                model_name=model.name,
-            )
-        )
+        # Browsable model and benchmark views preselect resources without
+        # pinning the hidden fences used by instance/component drilldowns.
+        # Name parameters also support external dashboards using name selectors.
+        query_params['var-scope_bound'] = '1'
+        query_params['var-model_name'] = _re2_literal(model.name)
+        if cluster_name:
+            query_params['var-cluster_name'] = _re2_literal(cluster_name)
+        for key, value in dict(
+            cluster_id=getattr(model, "cluster_id", None),
+            model_id=getattr(model, "id", None),
+        ).items():
+            if value is not None:
+                query_params[f"var-selected_{key}"] = str(value)
     query_params.update(extra_params or {})
 
     slug = "gpustack-pd" if pd else "gpustack-model"
     dashboard_url = f"{grafana_base}/d/{uid}/{slug}"
     if query_params:
-        dashboard_url = f"{dashboard_url}?{urlencode(query_params)}"
+        dashboard_url = f"{dashboard_url}?{urlencode(query_params, doseq=True)}"
     return dashboard_url
+
+
+def model_monitoring_dashboard_params(
+    model,
+    instances,
+    *,
+    window_seconds: int,
+    role: str,
+    restrict_instances: bool,
+    start: Optional[float] = None,
+    end: Optional[float] = None,
+) -> Dict[str, Union[str, List[str]]]:
+    """Bind a native monitoring selection after the route authorizes its population.
+
+    The PD dashboard supports role variables, but has no instance selector.
+    Its per-role panels therefore retain the roles represented by a selected
+    instance set; they do not claim to isolate those instances.
+    """
+    params: Dict[str, Union[str, List[str]]] = {
+        'from': f'now-{window_seconds}s',
+        'to': 'now',
+    }
+    if start is not None or end is not None:
+        if (
+            type(start) not in (int, float)
+            or type(end) not in (int, float)
+            or not math.isfinite(start)
+            or not math.isfinite(end)
+            or start != int(start)
+            or end != int(end)
+            or start < 0
+            or end <= start
+        ):
+            raise ValueError('Invalid dashboard time range')
+        params.update({'from': str(int(start) * 1000), 'to': str(int(end) * 1000)})
+    if getattr(model, 'disaggregation', None):
+        roles = ['prefill', 'decode', 'router']
+        if restrict_instances:
+            selected_roles = {instance.role for instance in instances}
+            params['var-role'] = [value for value in roles if value in selected_roles]
+        else:
+            params['var-role'] = [role] if role != 'all' else ['$__all']
+        return params
+
+    params.update(
+        model_dashboard_scope_params(
+            cluster_id=model.cluster_id,
+            model_id=model.id,
+            model_name=model.name,
+        )
+    )
+    if restrict_instances:
+        identities = sorted(instance.id for instance in instances)
+        params['var-scope_model_instance_id'] = json.dumps(
+            '^(' + '|'.join(str(identity) for identity in identities) + ')$'
+        )
+        params['var-selected_model_instance_id'] = '$__all'
+        params['var-display_model_instance_name'] = ', '.join(
+            instance.name for instance in instances
+        )
+    return params

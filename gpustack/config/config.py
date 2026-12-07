@@ -1,6 +1,7 @@
 import ipaddress
 import logging
 import os
+import re
 import secrets
 import socket
 import uuid
@@ -17,7 +18,15 @@ from gpustack_runtime.detector import (
     available_manufacturers,
     available_backends,
 )
-from pydantic import BaseModel, ConfigDict, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    SecretStr,
+    ValidationInfo,
+    field_validator,
+    model_validator,
+)
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from gpustack.utils import validators
 from gpustack.schemas.workers import (
@@ -114,22 +123,12 @@ class WorkerConfig(PredefinedConfig):
     server_url: Optional[str] = None
     worker_ip: Optional[str] = None
     worker_name: Optional[str] = None
-    # Escape hatch for the KV transfer plane of disaggregated serving. Only the
-    # management-plane NIC is auto-detected (``worker_ifname``), and on a
-    # multi-NIC host -- or when KV traffic belongs on a dedicated fabric -- that
-    # is not the answer, so this is the only way to say which NIC is. Left
-    # unset, the derivation falls back to the management NIC on a host with a
-    # single candidate interface and otherwise refuses outright: never a guess,
-    # since UCX guessing wrong yields an unroutable address in the NIXL metadata
-    # rather than a clean failure.
+    worker_trace_proxy_port: Optional[int] = Field(default=None, gt=0, le=65535)
+    # Local startup setting for the NIXL KV transfer interface. With no
+    # explicit device from Worker, startup, or cluster settings, the worker
+    # interface is the fallback on a host with a single candidate interface.
     #
-    # Lives on ``WorkerConfig`` and not on ``PredefinedConfig`` on purpose.
-    # ``PredefinedConfig`` is the *cluster-wide* channel (``Cluster.worker_config``
-    # -> registration env -> every worker in the cluster), and a NIC name is a
-    # property of one machine. Broadcasting one value would set ``ib0`` on hosts
-    # that have no ``ib0``, converting a single-host ambiguity into a
-    # cluster-wide misconfiguration whose failure mode is the very
-    # ``NIXL_ERR_BACKEND`` this field exists to avoid.
+    # P/D instances read the cluster default separately at deployment time.
     kv_transfer_ifname: Optional[str] = None
 
 
@@ -174,9 +173,8 @@ class Config(WorkerConfig, BaseSettings):
         worker_ip: IP address of the worker node. Auto-detected by default.
         worker_ifname: Network interface name of the worker node. Auto-detected by default.
         worker_name: Name of the worker node. Use the hostname by default.
-        kv_transfer_ifname: Network interface name carrying the KV transfer plane of disaggregated serving.
-                   Falls back to worker_ifname when unset and this host has a single candidate
-                   interface; required on a multi-NIC host.
+        kv_transfer_ifname: Worker startup setting for KV transfer in built-in vLLM NIXL and
+                   SGLang NIXL. Passed to UCX_NET_DEVICES as a device or device list.
         disable_worker_metrics: Disable worker metrics.
         worker_metrics_port: Port to expose metrics on.
         worker_port: Port to bind the worker to.
@@ -197,6 +195,7 @@ class Config(WorkerConfig, BaseSettings):
         allow_headers: A list of HTTP request headers that should be supported for cross-origin requests.
         server_external_url: Specified external URL for the server.
         system_default_container_registry: Default registry for container images (server and inference images). Images are expected under the 'gpustack' namespace; for multi-level namespaces keep 'gpustack' as the last level and set this to the parent path.
+        container_namespace: Namespace for default GPUStack container images, including worker, runner and runtime images. Explicit worker image overrides take precedence.
         image_name_override: Force override of the image name.
         image_repo: Repository for the container images. When the image lives outside the 'gpustack' namespace (e.g. 'gpustack-ai/gpustack'), point system_default_container_registry to the parent namespace path and set this to the remaining repository path.
         service_discovery_name: Name of the service discovery service in DNS. Only useful when deployed in Kubernetes with service discovery.
@@ -210,6 +209,11 @@ class Config(WorkerConfig, BaseSettings):
                              entry the gateway appended is trusted, so forwarded headers cannot spoof
                              the source address.
         disable_builtin_observability: Disable embedded Grafana and Prometheus services.
+        log_otlp_endpoint: Full OTLP/HTTP logs URL to enable structured log collection and export.
+        disable_tracing: Disable GPUStack-managed trace export and embedded Tempo.
+        trace_otlp_endpoint: OTLP/gRPC host:port for exporting traces to an external receiver.
+        trace_advertise_endpoint: OTLP/gRPC host:port to include in Worker registration when the default address is unreachable from Workers.
+        trace_query_url: Base HTTP URL for querying traces from Tempo.
         prometheus_url: Base URL of an external Prometheus to query. When unset, the embedded one is used if it is enabled. Set this to keep the server's own metric queries working on a deployment that delegates observability to its own stack.
         grafana_url: Base URL for Grafana UI used by redirects and proxying. When unset, defaults to the embedded Grafana URL unless builtin observability is disabled.
         grafana_worker_dashboard_uid: Grafana dashboard UID for worker dashboard.
@@ -367,6 +371,22 @@ class Config(WorkerConfig, BaseSettings):
     shuihua_api_base_url: str = "https://hub.do.top"
 
     disable_builtin_observability: bool = False
+    log_otlp_endpoint: Optional[str] = Field(default=None, repr=False)
+    log_otlp_authorization: Optional[SecretStr] = Field(default=None, repr=False)
+    log_otlp_ca_file: Optional[str] = None
+    log_pod_release: Optional[str] = None
+    disable_tracing: bool = False
+    trace_otlp_endpoint: Optional[str] = None
+    trace_advertise_endpoint: Optional[str] = None
+    trace_query_url: Optional[str] = None
+    trace_query_tls_dir: Optional[str] = None
+    trace_otlp_tls_dir: Optional[str] = None
+    trace_ingest_url: Optional[str] = None
+    builtin_tempo_otlp_listen_address: str = "127.0.0.1"
+    builtin_tempo_otlp_port: int = Field(default=4317, gt=0, le=65535)
+    builtin_tempo_otlp_http_port: int = Field(default=4318, gt=0, le=65535)
+    builtin_tempo_http_port: int = Field(default=3200, gt=0, le=65535)
+    builtin_tempo_grpc_port: int = Field(default=9095, gt=0, le=65535)
     builtin_prometheus_port: int = 19090
     prometheus_url: Optional[str] = None
     builtin_grafana_port: int = 13000
@@ -375,6 +395,19 @@ class Config(WorkerConfig, BaseSettings):
     grafana_model_dashboard_uid: Optional[str] = "gpustack-model"
     grafana_pd_dashboard_uid: Optional[str] = "gpustack-pd"
     grafana_cache_service_dashboard_uid: Optional[str] = "gpustack-cache-service"
+
+    # Seed the shared database policy once; administrators can change it online.
+    # Zero keeps the installation unlimited.
+    benchmark_archive_max_total_bytes: int = Field(default=0, ge=0, le=9007199254740991)
+
+    # Archive retention follows the Benchmark unless an administrator sets days.
+    benchmark_archive_retention_days: Optional[int] = Field(default=None, ge=1)
+    benchmark_archive_sample_step_seconds: int = Field(default=5, ge=1)
+    benchmark_archive_source_interval_seconds: Optional[int] = Field(default=None, ge=1)
+    benchmark_archive_flush_interval_seconds: int = Field(default=60, ge=1)
+    benchmark_archive_settle_seconds: int = Field(default=30, ge=0)
+    benchmark_archive_max_concurrency: int = Field(default=2, ge=1, le=32)
+    benchmark_archive_max_run_bytes: int = Field(default=256 * 1024 * 1024, ge=1)
 
     # Server-wide default for the GPUStack Operator image. Cluster-level
     # ``k8s_options.operator_image`` overrides this when set.
@@ -394,9 +427,13 @@ class Config(WorkerConfig, BaseSettings):
     _derive_auth_cache_key = None
     _jwt_secret_key_user_provided = False
     _data_dir_was_fresh = False
+    _local_trace_proxy_endpoint: Optional[str] = None
 
     model_config = SettingsConfigDict(
-        env_prefix="GPUSTACK_", protected_namespaces=('settings_',), extra="allow"
+        env_prefix="GPUSTACK_",
+        protected_namespaces=('settings_',),
+        extra="allow",
+        hide_input_in_errors=True,
     )
 
     def __init__(self, **values):
@@ -495,6 +532,56 @@ class Config(WorkerConfig, BaseSettings):
         self._derive_auth_cache_key = hmac.new(
             self.jwt_secret_key.encode(), b"gateway-auth-cache", hashlib.sha256
         ).hexdigest()
+
+    @field_validator("trace_otlp_endpoint", "trace_advertise_endpoint")
+    @classmethod
+    def _validate_trace_otlp_endpoint(
+        cls, value: Optional[str], info: ValidationInfo
+    ) -> Optional[str]:
+        value = (value or "").strip()
+        if not value:
+            return None
+
+        if re.fullmatch(r"(?:[A-Za-z0-9_.-]+|\[[0-9A-Fa-f:.]+\]):[0-9]{1,5}", value):
+            try:
+                if urlparse(f"//{value}").port:
+                    return value
+            except ValueError:
+                pass
+
+        raise ValueError(f"{info.field_name} must be an OTLP/gRPC host:port address")
+
+    @field_validator("builtin_tempo_otlp_listen_address")
+    @classmethod
+    def _validate_builtin_tempo_otlp_listen_address(cls, value: Optional[str]) -> str:
+        value = (value or "").strip()
+        if not value:
+            return "127.0.0.1"
+        if value.startswith("[") and value.endswith("]"):
+            value = value[1:-1]
+        try:
+            return str(ipaddress.ip_address(value))
+        except ValueError:
+            raise ValueError(
+                "builtin_tempo_otlp_listen_address must be an IP address"
+            ) from None
+
+    @field_validator("trace_query_url")
+    @classmethod
+    def _validate_trace_query_url(cls, value: Optional[str]) -> Optional[str]:
+        value = (value or "").strip().rstrip("/")
+        if not value:
+            return None
+        parsed = urlparse(value)
+        if (
+            parsed.scheme not in ("http", "https")
+            or not parsed.hostname
+            or parsed.username is not None
+            or parsed.query
+            or parsed.fragment
+        ):
+            raise ValueError("trace_query_url must be an HTTP(S) base URL")
+        return value
 
     @field_validator("trusted_proxy_cidrs")
     @classmethod
@@ -1021,6 +1108,58 @@ class Config(WorkerConfig, BaseSettings):
         else:
             return self.ServerRole.SERVER
 
+    def use_builtin_tempo(self) -> bool:
+        """Return whether the Docker entrypoint should start its local Tempo."""
+        return (
+            bool(os.getenv("GPUSTACK_RUN_DIR"))
+            and "KUBERNETES_SERVICE_HOST" not in os.environ
+            and not self._is_worker()
+            and not self.disable_tracing
+            and not self.trace_otlp_endpoint
+        )
+
+    def get_trace_tls_dir(self) -> Optional[str]:
+        if self.use_builtin_tempo():
+            return os.path.join(self.data_dir, "tempo", "tls")
+        return self.trace_otlp_tls_dir
+
+    def get_trace_query_url(self) -> Optional[str]:
+        if self.disable_tracing:
+            return None
+        if self.trace_query_url:
+            return self.trace_query_url
+        if self.use_builtin_tempo():
+            return f"https://127.0.0.1:{self.builtin_tempo_http_port}"
+        return None
+
+    def get_trace_ingest_url(self) -> Optional[str]:
+        """Return the platform OTLP/HTTP receiver used by authenticated Worker ingest."""
+        if self.disable_tracing:
+            return None
+        if self.trace_ingest_url:
+            return self.trace_ingest_url
+        if self.use_builtin_tempo():
+            return f"https://127.0.0.1:{self.builtin_tempo_otlp_http_port}/v1/traces"
+        return None
+
+    @property
+    def effective_trace_otlp_endpoint(self) -> Optional[str]:
+        """Resolve the receiver for span producers in this deployment."""
+        if self.disable_tracing:
+            return None
+        if self._local_trace_proxy_endpoint:
+            return self._local_trace_proxy_endpoint
+        if self.use_builtin_tempo():
+            listen_ip = ipaddress.ip_address(self.builtin_tempo_otlp_listen_address)
+            if listen_ip.is_unspecified:
+                host = "::1" if listen_ip.version == 6 else "127.0.0.1"
+            else:
+                host = str(listen_ip)
+            if ":" in host:
+                host = f"[{host}]"
+            return f"{host}:{self.builtin_tempo_otlp_port}"
+        return self.trace_otlp_endpoint
+
     def _is_both_role(self) -> bool:
         """
         Determine if the server is running in both server and worker mode. If the
@@ -1143,8 +1282,11 @@ class Config(WorkerConfig, BaseSettings):
     def reload_worker_config(self, worker_config: Optional[PredefinedConfigNoDefaults]):
         if worker_config is None:
             return
+        # Apply the settings that are shared with the local startup schema.
         updated = {
-            **worker_config.model_dump(exclude_none=True),
+            **worker_config.model_dump(
+                include=set(PredefinedConfig.model_fields), exclude_none=True
+            ),
             **self._set_worker_fields,
         }
         for key, value in updated.items():
@@ -1186,10 +1328,30 @@ class Config(WorkerConfig, BaseSettings):
         return self._derive_auth_cache_key
 
 
+def has_custom_container_namespace(container_namespace: Optional[str]) -> bool:
+    """Return whether the value changes the default ``gpustack`` namespace."""
+    return (container_namespace or "").strip().strip("/") not in ("", "gpustack")
+
+
+def apply_container_namespace_to_image(
+    image: str, container_namespace: Optional[str]
+) -> str:
+    """Replace the namespace of GPUStack's default image references.
+
+    References in another namespace already identify their repository and stay
+    unchanged. Full image overrides are returned before reaching this helper.
+    """
+    namespace = (container_namespace or "").strip().strip("/")
+    if namespace and image.startswith("gpustack/"):
+        return f"{namespace}/{image.removeprefix('gpustack/')}"
+    return image
+
+
 def get_image_name(
     image_name_override: Optional[str],
     registry: Optional[str] = None,
     image_repo: str = "gpustack/gpustack",
+    container_namespace: Optional[str] = None,
 ) -> str:
     if image_name_override:
         return image_name_override
@@ -1200,7 +1362,17 @@ def get_image_name(
     if version.removeprefix("v") == "0.0.0":
         version = "dev"
     prefix = f"{registry}/" if registry else ""
+    image_repo = apply_container_namespace_to_image(image_repo, container_namespace)
     return f"{prefix}{image_repo}:{version}"
+
+
+def worker_trace_endpoint(cfg: Optional[Config]) -> Optional[str]:
+    """Advertise external receivers; bundled Tempo is reached through the Server API."""
+    if cfg is None or not (endpoint := cfg.effective_trace_otlp_endpoint):
+        return None
+    if cfg.get_trace_ingest_url():
+        return None
+    return cfg.trace_advertise_endpoint or endpoint
 
 
 def get_cluster_image_name(
@@ -1213,20 +1385,30 @@ def get_cluster_image_name(
     )
     cluster_override = worker_config.image_name_override if worker_config else None
     cluster_repo = worker_config.image_repo if worker_config else None
+    cluster_namespace = worker_config.container_namespace if worker_config else None
     # The server-level override typically comes from the Helm chart and pins
     # the exact image the server runs. It is the default for a cluster that
     # pins nothing about where its own workers pull from — but a full
-    # reference, so once a cluster sets a registry or a repository those
-    # explicit settings decide the image instead of being swallowed whole.
+    # reference, so once a cluster sets a registry, repository or custom
+    # namespace those explicit settings decide the image instead of being
+    # swallowed whole.
     server_override = (
         cfg.image_name_override
-        if cluster_registry is None and cluster_repo is None
+        if cluster_registry is None
+        and cluster_repo is None
+        and not has_custom_container_namespace(cluster_namespace)
         else None
     )
+    container_namespace = (
+        cluster_namespace if cluster_namespace is not None else cfg.container_namespace
+    )
+    if cluster_repo is not None:
+        container_namespace = None
     return get_image_name(
         image_name_override=cluster_override or server_override,
         image_repo=cluster_repo or cfg.image_repo,
         registry=registry,
+        container_namespace=container_namespace,
     )
 
 

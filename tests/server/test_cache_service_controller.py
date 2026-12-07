@@ -27,6 +27,7 @@ from gpustack.schemas.models import (
 )
 from gpustack.schemas.workers import WorkerStateEnum
 from gpustack.server import controllers as cache_service_controller
+from gpustack.server.bus import Event, EventType
 from gpustack.server.controllers import CacheServiceController
 
 
@@ -166,8 +167,9 @@ def _patch_reconcile(
 
 
 @pytest.mark.asyncio
-async def test_replicas_pins_one_instance_on_picked_worker(monkeypatch):
-    service = _service(worker_id=5)
+@pytest.mark.parametrize("service_name", ["svc", "s" * 100])
+async def test_replicas_pins_one_instance_on_picked_worker(monkeypatch, service_name):
+    service = _service(worker_id=5, name=service_name)
     created_instance = _instance(worker_id=5)
     create = _patch_reconcile(
         monkeypatch,
@@ -187,8 +189,8 @@ async def test_replicas_pins_one_instance_on_picked_worker(monkeypatch):
     assert created.state == CacheServiceStateEnum.PENDING
     # Display name: parent service's name plus a short random suffix,
     # following the model-instance convention.
-    assert created.name.startswith("svc-")
-    assert len(created.name) == len("svc-") + 5
+    assert created.name.startswith(service_name[:53] + "-")
+    assert len(created.name) == min(len(service_name) + 6, 59)
     # The one PENDING instance keeps the aggregate at PENDING (no write:
     # the service already is PENDING).
     service.update.assert_not_called()
@@ -853,9 +855,11 @@ async def test_periodic_resync_corrects_offline_cache_without_worker_events(
     controller = CacheServiceController(MagicMock())
     refresh = AsyncMock()
     monkeypatch.setattr(controller, "_refresh_attached_snapshots", refresh)
-    with patch(
-        "gpustack.server.controllers.asyncio.sleep",
-        AsyncMock(side_effect=[None, None, asyncio.CancelledError]),
+    monkeypatch.setattr(controller, "MIN_RESYNC_INTERVAL_SECONDS", 0)
+    with patch.object(
+        controller._resync_requested,
+        "wait",
+        AsyncMock(side_effect=[asyncio.TimeoutError, True, asyncio.CancelledError]),
     ):
         with pytest.raises(asyncio.CancelledError):
             await controller._resync_loop()
@@ -877,6 +881,34 @@ async def test_periodic_resync_corrects_offline_cache_without_worker_events(
     assert service.healthy is False
     service.update.assert_awaited_once()
     assert refresh.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_resync_coalesces_requests_but_keeps_a_request_during_scan(monkeypatch):
+    controller = CacheServiceController(MagicMock())
+    monkeypatch.setattr(controller, "MIN_RESYNC_INTERVAL_SECONDS", 0.05)
+    clock = asyncio.get_running_loop().time
+    starts = []
+    calls = 0
+
+    async def scan(*args, **kwargs):
+        nonlocal calls
+        starts.append(clock())
+        calls += 1
+        if calls == 1:
+            assert not controller._resync_requested.is_set()
+            controller._resync_requested.set()
+            return []
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(cache_service_controller, "async_session", _FakeSessionCtx)
+    monkeypatch.setattr(cache_service_controller.CacheService, "all_by_fields", scan)
+    controller._resync_requested.set()
+    controller._resync_requested.set()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(controller._resync_loop(), timeout=1)
+    assert calls == 2
+    assert starts[1] - starts[0] >= controller.MIN_RESYNC_INTERVAL_SECONDS
 
 
 def _patch_aggregate_instances(monkeypatch, instances):
@@ -1212,8 +1244,8 @@ class _FakeSessionCtx:
         return False
 
 
-async def _run_instance_event(monkeypatch, service, event_type):
-    """Drive one instance event through the watch body by faking the
+async def _run_instance_events(monkeypatch, service, *events):
+    """Drive instance events through the watch body by faking the
     subscription stream; returns the (reconcile, aggregate) mocks."""
     monkeypatch.setattr(
         "gpustack.server.controllers.async_session", lambda: _FakeSessionCtx()
@@ -1228,10 +1260,9 @@ async def _run_instance_event(monkeypatch, service, event_type):
     monkeypatch.setattr(controller, "_reconcile_service", reconcile)
     monkeypatch.setattr(controller, "_sync_service_aggregate", aggregate)
 
-    from gpustack.server.bus import Event
-
     async def fake_subscribe(**kwargs):
-        yield Event(type=event_type, data=_instance())
+        for event in events:
+            yield event
 
     with patch(
         "gpustack.server.controllers.CacheServiceInstance.subscribe",
@@ -1239,21 +1270,41 @@ async def _run_instance_event(monkeypatch, service, event_type):
     ):
         await controller._watch_instances()
 
-    return reconcile, aggregate
+    return controller, reconcile, aggregate
 
 
 @pytest.mark.asyncio
-async def test_instance_update_event_only_syncs_aggregate(monkeypatch):
-    from gpustack.server.bus import EventType
-
+async def test_instance_update_after_id_only_delete_syncs_aggregate(monkeypatch):
     service = _service()
-    reconcile, aggregate = await _run_instance_event(
-        monkeypatch, service, EventType.UPDATED
+    controller, reconcile, aggregate = await _run_instance_events(
+        monkeypatch,
+        service,
+        Event(type=EventType.DELETED, data={"id": 42}),
+        Event(type=EventType.UPDATED, data=_instance()),
     )
 
     aggregate.assert_awaited_once()
     assert aggregate.await_args.args[1] is service
     reconcile.assert_not_called()
+    assert controller._resync_requested.is_set()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("unknown", [False, True])
+async def test_instance_update_with_empty_diff(monkeypatch, unknown):
+    event = Event(type=EventType.UPDATED, data=_instance(), changes_unknown=unknown)
+    provider = SimpleNamespace(components={"store": object()})
+    monkeypatch.setattr(
+        cache_service_controller, "get_cache_provider", _fake_lookup(provider)
+    )
+    reconcile = AsyncMock()
+    refresh = AsyncMock()
+    monkeypatch.setattr(CacheServiceController, "_reconcile_service_by_id", reconcile)
+    monkeypatch.setattr(CacheServiceController, "_refresh_attached_snapshots", refresh)
+    service = _service()
+    await _run_instance_events(monkeypatch, service, event)
+    assert reconcile.await_count == int(unknown)
+    assert refresh.await_count == int(unknown)
 
 
 @pytest.mark.asyncio
@@ -1261,13 +1312,12 @@ async def test_instance_delete_event_reconciles_parent_service(monkeypatch):
     """An instance deletion reconciles the whole parent service, so a
     deleted instance whose worker is still in the desired set is
     replaced with a fresh PENDING row right away."""
-    from gpustack.server.bus import EventType
-
     service = _service()
-    reconcile, aggregate = await _run_instance_event(
-        monkeypatch, service, EventType.DELETED
+    controller, reconcile, aggregate = await _run_instance_events(
+        monkeypatch, service, Event(type=EventType.DELETED, data=_instance())
     )
 
+    assert not controller._resync_requested.is_set()
     reconcile.assert_awaited_once()
     assert reconcile.await_args.args[1] is service
     aggregate.assert_not_called()
@@ -1817,3 +1867,39 @@ async def test_aggregate_reports_reservation_drift_without_rewriting_running_cla
     assert (
         "configuration changed" not in service.update.call_args.args[1]["state_message"]
     )
+
+
+@pytest.mark.asyncio
+async def test_worker_unknown_diff_rechecks_cache_placement(monkeypatch):
+    controller = CacheServiceController(MagicMock())
+    reconcile = AsyncMock()
+    monkeypatch.setattr(controller, "_reconcile_cluster_services", reconcile)
+
+    async def events(**kwargs):
+        for unknown in (False, True):
+            yield Event(
+                type=EventType.UPDATED,
+                data={"cluster_id": 3},
+                changed_fields={"heartbeat": (1, 2)},
+                changes_unknown=unknown,
+            )
+
+    monkeypatch.setattr(cache_service_controller.Worker, "subscribe", events)
+    await controller._watch_workers()
+    reconcile.assert_awaited_once_with(3)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", [EventType.DELETED, EventType.UPDATED])
+async def test_worker_without_cluster_wakes_resync_only_on_delete(monkeypatch, kind):
+    controller = CacheServiceController(MagicMock())
+    reconcile = AsyncMock()
+    monkeypatch.setattr(controller, "_reconcile_cluster_services", reconcile)
+
+    async def events(**kwargs):
+        yield Event(type=kind, data={"id": 3})
+
+    monkeypatch.setattr(cache_service_controller.Worker, "subscribe", events)
+    await controller._watch_workers()
+    assert controller._resync_requested.is_set() == (kind == EventType.DELETED)
+    reconcile.assert_not_awaited()

@@ -2,7 +2,11 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from gpustack.api.exceptions import BadRequestException, InternalServerErrorException
+from gpustack.api.exceptions import (
+    BadRequestException,
+    ForbiddenException,
+    InternalServerErrorException,
+)
 from gpustack.api.tenant import TenantContext
 from gpustack.routes import inference_backend as ib_route
 from gpustack.schemas import Worker
@@ -12,8 +16,8 @@ from gpustack.schemas.inference_backend import (
     VersionConfig,
     VersionConfigDict,
 )
-from gpustack.schemas.models import BackendSourceEnum, Model
-from gpustack.schemas.principals import Principal, PrincipalType
+from gpustack.schemas.models import BackendEnum, BackendSourceEnum, Model
+from gpustack.schemas.principals import OrgRole, Principal, PrincipalType
 from gpustack.schemas.runner_source import RunnerOverrideEntry
 
 
@@ -24,7 +28,7 @@ def _org_ctx(current_principal_id: int) -> TenantContext:
         user=user,
         is_platform_admin=False,
         current_principal_id=current_principal_id,
-        org_role=None,
+        org_role=OrgRole.OWNER,
         current_is_personal_scope=False,
     )
 
@@ -57,6 +61,7 @@ async def test_redirect_seeds_org_row_with_platform_versions_on_bare_enable(
     Platform catalog versions so its version isn't blank in the
     uncollapsed "All" view."""
     platform = _platform_community_backend()
+    platform.backend_family = BackendEnum.VLLM
     # A bare enable: the community catalog endpoint clears version_configs,
     # so the payload arrives with none.
     backend_in = InferenceBackendUpdate(
@@ -79,6 +84,7 @@ async def test_redirect_seeds_org_row_with_platform_versions_on_bare_enable(
 
     assert created.owner_principal_id == 42
     assert created.backend_source == BackendSourceEnum.COMMUNITY
+    assert created.backend_family is None
     assert set(created.version_configs.root.keys()) == {"v1", "v2"}
     assert created.version_configs.root["v1"].image_name == "img:v1"
 
@@ -95,6 +101,7 @@ async def test_redirect_payload_versions_override_platform_versions(monkeypatch)
     platform = _platform_community_backend()
     backend_in = InferenceBackendUpdate(
         backend_name="my-community",
+        backend_family="SGLang",
         backend_source=BackendSourceEnum.COMMUNITY,
         enabled=True,
         version_configs=VersionConfigDict(
@@ -117,8 +124,50 @@ async def test_redirect_payload_versions_override_platform_versions(monkeypatch)
     )
 
     assert set(created.version_configs.root.keys()) == {"v1", "v2", "v3"}
+    assert created.backend_family is BackendEnum.SGLANG
     assert created.version_configs.root["v1"].image_name == "org-override:v1"
     assert created.version_configs.root["v2"].image_name == "img:v2"
+
+
+@pytest.mark.asyncio
+async def test_backend_family_redirect_cannot_write_before_authorization(monkeypatch):
+    backend = _platform_community_backend()
+    ctx = _org_ctx(42)
+    ctx.org_role = OrgRole.MEMBER
+    monkeypatch.setattr(InferenceBackend, "one_by_id", AsyncMock(return_value=backend))
+    monkeypatch.setattr(InferenceBackend, "one_by_fields", AsyncMock(return_value=None))
+    create = AsyncMock()
+    monkeypatch.setattr(InferenceBackend, "create", create)
+    backend_in = InferenceBackendUpdate(
+        backend_name=backend.backend_name, backend_family="SGLang"
+    )
+
+    with pytest.raises(ForbiddenException):
+        await ib_route.update_inference_backend(None, ctx, backend.id, backend_in)
+    create.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_backend_family_redirect_cannot_rename_builtin_backend(monkeypatch):
+    backend = InferenceBackend(
+        id=1,
+        backend_name="vLLM",
+        is_built_in=True,
+        backend_source=BackendSourceEnum.BUILT_IN,
+    )
+    monkeypatch.setattr(InferenceBackend, "one_by_id", AsyncMock(return_value=backend))
+    monkeypatch.setattr(InferenceBackend, "one_by_fields", AsyncMock(return_value=None))
+    create = AsyncMock()
+    monkeypatch.setattr(InferenceBackend, "create", create)
+    backend_in = InferenceBackendUpdate(
+        backend_name="vendor-custom", backend_family="SGLang"
+    )
+
+    with pytest.raises(ForbiddenException):
+        await ib_route.update_inference_backend(
+            None, _org_ctx(42), backend.id, backend_in
+        )
+    create.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -369,3 +418,48 @@ async def test_remove_version_from_yaml_preserves_fail_closed_error(monkeypatch)
     )
     assert str(exc_info.value.__cause__) == db_error
     update_mock.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('owner_enabled', [None, False, True])
+async def test_backend_options_expose_the_same_command_defaults_as_worker_resolution(
+    monkeypatch,
+    owner_enabled,
+):
+    platform = _platform_community_backend()
+    platform.enabled = True
+    platform.default_run_command = 'default-router --port {{port}}'
+    platform.version_configs.root['v1'].run_command = (
+        '--workers {{decode_urls | join(",")}}'
+    )
+    owner = InferenceBackend(
+        id=11,
+        backend_name=platform.backend_name,
+        owner_principal_id=42,
+        enabled=owner_enabled,
+        default_run_command=None,
+        version_configs=VersionConfigDict(
+            root={'v2': VersionConfig(image_name='router:v2')}
+        ),
+    )
+    monkeypatch.setattr(
+        ib_route,
+        '_fetch_visible_backend_rows',
+        AsyncMock(return_value=[platform, owner]),
+    )
+    monkeypatch.setattr(Worker, 'all', AsyncMock(return_value=[]))
+    monkeypatch.setattr(RunnerOverrideEntry, 'all', AsyncMock(return_value=[]))
+    response = await ib_route.list_backend_configs(None, _org_ctx(42))
+    item = next(
+        item for item in response.items if item.backend_name == platform.backend_name
+    )
+    assert item.enabled is True
+    assert item.default_run_command == platform.default_run_command
+    assert item.default_command_version == 'v1'
+    assert (
+        next(
+            version for version in item.versions if version.version == 'v1'
+        ).run_command
+        == platform.version_configs.root['v1'].run_command
+    )
+    assert set(owner.version_configs.root) == {'v2'}

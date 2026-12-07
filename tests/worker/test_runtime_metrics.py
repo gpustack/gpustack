@@ -1,7 +1,6 @@
 import logging
 from types import SimpleNamespace
-from unittest.mock import patch
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from prometheus_client.core import GaugeMetricFamily
@@ -344,6 +343,8 @@ def _active_endpoints(instance, model):
                 ),
                 instance.worker_ip,
                 instance.worker_name,
+                model.backend,
+                model.backend,
             )
         },
         {instance.id: model},
@@ -373,11 +374,7 @@ def test_aggregate_fills_cache_for_an_active_instance():
     instance, model = _FakeModelInstance(), _FakeModel()
     aggregator = _cache_aggregator(cache, lambda: _active_endpoints(instance, model))
 
-    with patch(
-        "gpustack.worker.runtime_metrics_aggregator.get_backend",
-        return_value="SGLang",
-    ):
-        aggregator.aggregate()
+    aggregator.aggregate()
 
     assert _WAITING_METRIC in cache["unified"]
     exported = list(MetricExporter.collect_runtime_metrics(_ExporterProbe(cache)))
@@ -403,15 +400,11 @@ def test_aggregate_clears_cache_when_the_last_instance_is_removed():
 
     aggregator = _cache_aggregator(cache, endpoints_provider)
 
-    with patch(
-        "gpustack.worker.runtime_metrics_aggregator.get_backend",
-        return_value="SGLang",
-    ):
-        aggregator.aggregate()
-        assert _WAITING_METRIC in cache["unified"]
+    aggregator.aggregate()
+    assert _WAITING_METRIC in cache["unified"]
 
-        state["has_instance"] = False
-        aggregator.aggregate()
+    state["has_instance"] = False
+    aggregator.aggregate()
 
     assert cache["unified"] == {}
     assert cache["raw"] == {}
@@ -435,8 +428,7 @@ def test_runtime_cache_and_both_exporters_expire_when_aggregation_stops(
         endpoint: {_SOURCE_WAITING_METRIC: _gauge(_SOURCE_WAITING_METRIC, value)}
         for endpoint in endpoints
     }
-    with patch(f'{module.__name__}.get_backend', return_value='SGLang'):
-        aggregator.aggregate()
+    aggregator.aggregate()
 
     raw_registry = CollectorRegistry()
     raw_registry.register(RawCollector(cache))
@@ -482,8 +474,7 @@ def test_failed_aggregation_attempt_does_not_refresh_successful_cache(monkeypatc
         return _active_endpoints(instance, model)
 
     aggregator = _cache_aggregator(cache, endpoints)
-    with patch(f'{module.__name__}.get_backend', return_value='SGLang'):
-        aggregator.aggregate()
+    aggregator.aggregate()
     state['fail'] = True
     clock[0] += 29
     with pytest.raises(RuntimeError, match='listing unavailable'):
@@ -505,8 +496,7 @@ def test_failed_or_empty_runtime_scrape_drops_old_samples_without_zero(
     cache = {}
     instance, model = _FakeModelInstance(), _FakeModel()
     aggregator = _cache_aggregator(cache, lambda: _active_endpoints(instance, model))
-    with patch(f'{module.__name__}.get_backend', return_value='SGLang'):
-        aggregator.aggregate()
+    aggregator.aggregate()
     assert list(cache['raw'].values())
     aggregator._metrics_client.fetch_metrics_from_endpoints = lambda endpoints: {
         endpoint: result for endpoint in endpoints
@@ -622,6 +612,134 @@ def _source_aggregator(instance, *, worker_id=2, model=None):
     )
     aggregator._metrics_config_cache['config'] = get_builtin_metrics_config()
     return aggregator, client
+
+
+@pytest.mark.asyncio
+async def test_worker_shares_backend_watch_with_runtime_metrics(monkeypatch):
+    from gpustack.worker import worker
+
+    runtime = object.__new__(worker.Worker)
+    runtime._worker_manager = Mock(check_server_version=AsyncMock())
+    runtime._clientset = Mock()
+    runtime._default_config = Mock()
+    runtime._config = Mock(proxy_mode=None)
+    runtime._serve_manager = Mock()
+    runtime._benchmark_manager = Mock()
+    runtime._cache_service_manager = Mock()
+    runtime._workload_cleaner = Mock()
+    runtime._cache_provider_manager = Mock()
+    runtime._exporter_enabled = True
+    runtime._exporter = Mock()
+    runtime._runtime_metrics_cache = {}
+    runtime._async_tasks = []
+    runtime._register = AsyncMock()
+    runtime._start_trace_proxy_if_needed = Mock()
+    runtime._stop_trace_proxy = Mock()
+    runtime.log_worker_config = Mock()
+    runtime._create_async_task = Mock()
+    manager = Mock()
+    construct_manager = Mock(return_value=manager)
+    construct_aggregator = Mock()
+    monkeypatch.setattr(worker, 'InferenceBackendManager', construct_manager)
+    monkeypatch.setattr(worker, 'RuntimeMetricsAggregator', construct_aggregator)
+    monkeypatch.setattr(worker, 'add_signal_handlers_in_loop', Mock())
+    monkeypatch.setattr(worker, 'run_periodically_in_thread', Mock())
+    monkeypatch.setattr(worker, 'ModelFileManager', Mock())
+    monkeypatch.setattr(worker.registration, 'determine_default_registry', Mock())
+    monkeypatch.setattr(runtime, '_serve_apis', Mock())
+
+    await runtime.start_async()
+
+    construct_manager.assert_called_once_with(runtime._clientset)
+    construct_aggregator.assert_called_once_with(
+        cache=runtime._runtime_metrics_cache,
+        worker_id_getter=runtime.worker_id,
+        clientset=runtime._clientset,
+        inference_backend_manager=manager,
+    )
+    assert runtime._serve_manager._inference_backend_manager is manager
+    manager.start_listener.assert_called_once_with()
+    worker.run_periodically_in_thread.assert_any_call(
+        construct_aggregator.return_value.aggregate, 3, 30
+    )
+
+
+def test_independent_role_metrics_follow_scoped_backend_watch():
+    from gpustack.schemas.models import ModelInstanceStateEnum, RoleSpec
+    from gpustack.server.bus import Event, EventType
+    from gpustack.worker.inference_backend_manager import InferenceBackendManager
+    from tests.utils.model import make_model, new_model_instance
+
+    backend = 'nightly-inference'
+    model = make_model(
+        backend='vLLM',
+        owner_principal_id=17,
+        roles=[RoleSpec(name='decode', backend=backend, backend_version='release-key')],
+    )
+    instance = new_model_instance(
+        999, 'decode', 26, worker_id=1, state=ModelInstanceStateEnum.RUNNING
+    )
+    instance.role = 'decode'
+    instance.backend = backend
+    instance.backend_version = 'release-key'
+    instance.port = 40000
+    instance.ports = [40000]
+    instance.cluster_id = 4
+    instance.source = model.source
+    instance.huggingface_repo_id = model.huggingface_repo_id
+    aggregator, client = _source_aggregator(instance, worker_id=1, model=model)
+    client.model_instances.get = Mock(return_value=instance)
+    client.model_instances.update = Mock()
+    definitions = [
+        {'backend_name': backend, 'backend_family': 'SGLang'},
+        {'backend_name': backend, 'owner_principal_id': 17, 'backend_family': None},
+        {'backend_name': backend, 'owner_principal_id': 18, 'backend_family': 'vLLM'},
+    ]
+    response = Mock()
+    response.json.return_value = definitions
+    client.http_client = Mock()
+    client.http_client.get_httpx_client.return_value.get.return_value = response
+    aggregator._inference_backend_manager = InferenceBackendManager(client)
+
+    metrics = _families(
+        '# TYPE sglang:num_queue_reqs gauge\nsglang:num_queue_reqs 2\n'
+        '# TYPE vllm:num_requests_waiting gauge\nvllm:num_requests_waiting 3\n',
+        None,
+    )
+    aggregator._metrics_client.fetch_metrics_from_endpoints = Mock(
+        return_value={'10.0.0.1:40000': metrics}
+    )
+    probe = Mock(side_effect=['0.5.22', '0.33.0'])
+    aggregator._metrics_client.fetch_runtime_version_from_endpoint = probe
+
+    for family, value, version in [('SGLang', 2, '0.5.22'), ('vLLM', 3, '0.33.0')]:
+        if family == 'vLLM':
+            aggregator._inference_backend_manager._handle_event(
+                Event(
+                    type=EventType.UPDATED,
+                    data={**definitions[1], 'backend_family': family},
+                )
+            )
+        aggregator.aggregate()
+        probe.assert_called_with('10.0.0.1:40000', family)
+        samples = aggregator._cache['unified']['gpustack:num_requests_waiting'].samples
+        assert [(s.value, s.labels['runtime'], s.labels['role']) for s in samples] == [
+            (value, backend, 'decode')
+        ]
+        assert (
+            aggregator._cache['raw']['sglang:num_queue_reqs']
+            .samples[0]
+            .labels['runtime']
+            == backend
+        )
+        update = client.model_instances.update.call_args
+        assert update.kwargs['id'] == instance.id
+        assert update.kwargs['model_update'].backend_version == 'release-key'
+        assert update.kwargs['model_update'].api_detected_backend_version == version
+
+    assert probe.call_count == 2
+    assert model.backend == 'vLLM'
+    assert model.roles[0].backend_version == instance.backend_version == 'release-key'
 
 
 def test_managed_metrics_discovery_uses_cluster_all_rows_and_real_local_owner():
@@ -874,9 +992,81 @@ def test_smg_only_success_does_not_probe_an_engine_version():
     aggregator._metrics_client.fetch_runtime_version_from_endpoint.assert_not_called()
 
 
-def test_managed_version_probe_is_once_per_epoch_batch_and_never_persisted():
+@pytest.mark.parametrize(
+    'fallback,parent_backend,router_backend',
+    [(None, 'vLLM', 'vLLM'), ('0.27.1', 'inference-nightly', 'pd-custom-router')],
+)
+def test_pd_router_metrics_are_collected_without_version_probes(
+    fallback, parent_backend, router_backend
+):
+    from gpustack.schemas.models import RoleSpec
+    from tests.utils.model import make_model
+
     instance = _managed_instance(
-        [_rank_task(2, 0), _rank_task(2, 1)], api_detected_backend_version=None
+        role='router',
+        backend=router_backend,
+        port=40020,
+        ports=[40020, 40000],
+        named_ports={'prometheus': {'base': 40000}},
+        api_detected_backend_version=None,
+        backend_version=fallback,
+    )
+    model = make_model(
+        backend=parent_backend,
+        owner_principal_id=17,
+        roles=[RoleSpec(name='router', backend=router_backend)],
+    )
+    aggregator, client = _source_aggregator(instance, worker_id=1, model=model)
+    lookup = Mock(
+        side_effect=lambda backend, owner: SimpleNamespace(
+            backend_name=backend,
+            backend_family='vLLM' if backend == parent_backend else 'SGLang',
+        )
+    )
+    aggregator._inference_backend_manager = SimpleNamespace(get_backend_by_name=lookup)
+    payload = _families(
+        '# TYPE vllm_router_pd_requests_total counter\n'
+        'vllm_router_pd_requests_total 7\n',
+        None,
+    )
+    scrape = Mock(return_value={'10.0.0.1:40000': payload})
+    aggregator._metrics_client.fetch_metrics_from_endpoints = scrape
+    probe = Mock(return_value=None)
+    aggregator._metrics_client.fetch_runtime_version_from_endpoint = probe
+    client.model_instances.update = Mock()
+
+    for _ in range(3):
+        aggregator.aggregate()
+
+    assert scrape.call_count == 3
+    scrape.assert_called_with({'10.0.0.1:40000'})
+    probe.assert_not_called()
+    client.model_instances.update.assert_not_called()
+    for kind, name in (
+        ('raw', 'vllm_router_pd_requests'),
+        ('unified', 'gpustack:pd_router_requests'),
+    ):
+        samples = aggregator._cache[kind][name].samples
+        assert len(samples) == 1
+        assert samples[0].value == 7
+        assert samples[0].labels['role'] == 'router'
+        assert samples[0].labels['runtime'] == parent_backend
+    endpoints = aggregator._find_active_model_endpoints(
+        1, get_builtin_metrics_config()
+    )[1]
+    assert aggregator._fetch_source_versions(
+        endpoints, {'10.0.0.1:40000': payload}
+    ) == {instance.id: fallback}
+    if parent_backend != 'vLLM':
+        assert {call.args for call in lookup.call_args_list} == {(parent_backend, 17)}
+
+
+@pytest.mark.parametrize('role', [None, 'prefill', 'decode'])
+def test_managed_version_probe_is_once_per_epoch_batch_and_never_persisted(role):
+    instance = _managed_instance(
+        [_rank_task(2, 0), _rank_task(2, 1)],
+        api_detected_backend_version=None,
+        role=role,
     )
     aggregator, client = _source_aggregator(instance)
     payload = _families(PROMETHEUS_TEXT, None)

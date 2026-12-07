@@ -1,25 +1,33 @@
 import logging
 import requests
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 from gpustack.schemas.models import (
     BackendEnum,
     ModelInstance,
     Model,
-    CategoryEnum,
+    is_image_or_video_model,
+    require_backend_family,
 )
 
 logger = logging.getLogger(__name__)
 
 
 def get_meta_from_running_instance(
-    mi: ModelInstance, backend: str, model: Model
+    mi: ModelInstance,
+    backend: str,
+    model: Model,
+    *,
+    backend_family: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     Get the meta information from the running instance (synchronous version).
     """
 
-    if backend == BackendEnum.SGLANG and CategoryEnum.IMAGE in model.categories:
-        # SGLang Diffusion does not provide metadata endpoints at the moment.
+    family = require_backend_family(
+        backend, backend_family, role=getattr(mi, "role", None)
+    )
+    if family == BackendEnum.SGLANG and is_image_or_video_model(model):
+        # Diffusion metadata is not parsed as language-model metadata.
         return {}
 
     meta_path = "/v1/models"

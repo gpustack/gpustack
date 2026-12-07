@@ -13,7 +13,7 @@ from prometheus_client.core import (
 import uvicorn
 from gpustack.config.config import Config
 from gpustack.exporter.bus_metrics import BusMetricsCollector
-from gpustack.logging import setup_logging
+from gpustack.logging import setup_logging, uvicorn_log_config
 from gpustack.schemas.cache_providers import DEFAULT_METRICS_PORT_NAME
 from gpustack.schemas.cache_services import (
     CacheService,
@@ -137,7 +137,7 @@ class MetricExporter(Collector):
         model_instance_status = GaugeMetricFamily(
             metric_name("model_instance_status"),
             "Model instance status",
-            labels=model_instance_labels + ["state"],
+            labels=model_instance_labels + ["model_instance_id", "state"],
         )
         model_instance_restart_count = GaugeMetricFamily(
             metric_name("model_instance_restart_count"),
@@ -423,7 +423,7 @@ class MetricExporter(Collector):
                         mi.name,
                     ]
                     model_instance_status.add_metric(
-                        mi_label_values + [mi.state],
+                        mi_label_values + [str(mi.id), mi.state],
                         1,
                     )
                     model_instance_restart_count.add_metric(
@@ -540,6 +540,7 @@ class MetricExporter(Collector):
                 port=self._port,
                 access_log=False,
                 log_level="error",
+                log_config=uvicorn_log_config(),
             )
 
             setup_logging()

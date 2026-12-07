@@ -4,6 +4,7 @@ from typing import List, Optional
 from pydantic import (
     BaseModel,
     Field,
+    ValidationInfo,
     computed_field,
     field_validator,
     model_validator,
@@ -120,12 +121,38 @@ class UsageIdentityCurrent(BaseModel):
 
 
 class UsageIdentity(BaseModel):
-    value: UsageIdentityValue
+    value: UsageIdentityValue = Field(default_factory=UsageIdentityValue)
     current: Optional[UsageIdentityCurrent] = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _normalize_identity(cls, data):
+        if isinstance(data, dict):
+            current_keys = set(UsageIdentityCurrent.model_fields.keys())
+            value_keys = set(UsageIdentityValue.model_fields.keys())
+            data = dict(data)
+            if "current" not in data and any(k in data for k in current_keys):
+                data["current"] = {k: data[k] for k in current_keys if k in data}
+            if "value" not in data or data["value"] is None:
+                data["value"] = {k: data[k] for k in value_keys if k in data}
+        return data
 
 
 class UsageFilterItem(BaseModel):
     identity: UsageIdentity
+
+    @model_validator(mode="before")
+    @classmethod
+    def _normalize_filter_item(cls, data):
+        if isinstance(data, dict) and "identity" not in data:
+            recognized_keys = (
+                {"current", "value"}
+                | set(UsageIdentityCurrent.model_fields.keys())
+                | set(UsageIdentityValue.model_fields.keys())
+            )
+            if any(k in recognized_keys for k in data):
+                return {"identity": data}
+        return data
 
 
 class UsageFilterOption(UsageFilterItem):
@@ -169,6 +196,14 @@ class UsageFilterRequest(BaseModel):
     operations: List[OperationEnum] = Field(default_factory=list)
 
 
+def usage_date_range_error(
+    start_date: Optional[Date], end_date: Optional[Date]
+) -> Optional[str]:
+    if start_date is not None and end_date is not None and end_date < start_date:
+        return "end_date must be on or after start_date"
+    return None
+
+
 class UsageBaseRequest(BaseModel):
     start_date: Date
     end_date: Date
@@ -182,10 +217,9 @@ class UsageBaseRequest(BaseModel):
 
     @field_validator("end_date")
     @classmethod
-    def validate_date_range(cls, value: Date, info) -> Date:
-        start_date = info.data.get("start_date")
-        if start_date and value < start_date:
-            raise ValueError("end_date must be on or after start_date")
+    def validate_date_range(cls, value: Date, info: ValidationInfo) -> Date:
+        if error := usage_date_range_error(info.data.get("start_date"), value):
+            raise ValueError(error)
         return value
 
     @field_validator("scope")

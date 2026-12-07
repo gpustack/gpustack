@@ -4,6 +4,7 @@ from dataclasses import replace
 from typing import Dict, List, Optional, Tuple
 from transformers.utils import strtobool
 
+from gpustack.utils.inference_backend import ScopedBackendFamilies
 from gpustack.policies.base import ModelInstanceScheduleCandidate
 from gpustack.policies.resource_view import ResourceView
 from gpustack.policies.lookup_table import estimate_offloaded_lookup_bytes
@@ -36,7 +37,7 @@ from gpustack.schemas.models import (
     ComputedResourceClaim,
     Model,
     ModelInstanceSubordinateWorker,
-    CategoryEnum,
+    is_image_or_video_model,
     ROUTER_DEFAULT_MEMORY,
 )
 from gpustack.schemas.workers import Worker
@@ -83,10 +84,19 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
         model: Model,
         model_instances: List[ModelInstance],
         *,
+        backend_family: Optional[str] = None,
+        families_by_owner: Optional[ScopedBackendFamilies] = None,
         resource_view: ResourceView,
         managed_sglang: bool = False,
     ):
-        super().__init__(cfg, model, model_instances, resource_view=resource_view)
+        super().__init__(
+            cfg,
+            model,
+            model_instances,
+            resource_view=resource_view,
+            backend_family=backend_family,
+            families_by_owner=families_by_owner,
+        )
         self._managed_sglang = managed_sglang
 
         self._vram_claim = 0
@@ -122,7 +132,7 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
         # it needs this.
         self._reserved_vram: int = 0
         self._unsatisfied_gpu_messages: Dict[str, List[int]] = {}
-        self._is_diffusion = CategoryEnum.IMAGE in self._model.categories
+        self._is_diffusion = is_image_or_video_model(self._model)
 
         world_size, strategies = (
             SGLangResourceFitSelector.get_world_size_from_backend_parameters(model)
@@ -329,7 +339,9 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
         else:
             self.cal_mem_fraction_static(workers)
             self._offloaded_ram = estimate_offloaded_lookup_bytes(
-                self._model, self._pretrained_config
+                self._model,
+                self._pretrained_config,
+                backend_family=self._backend_family,
             )
             estimate_kwargs = (
                 {"offloaded_weights": self._offloaded_ram}
@@ -478,7 +490,7 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
 
         # SGLang Diffusion unsupported multi-worker
         if (
-            CategoryEnum.IMAGE in self._model.categories
+            is_image_or_video_model(self._model)
             and candidate_func == self.find_multi_worker_multi_gpu_candidates
         ):
             return True
@@ -492,13 +504,16 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
             ram=self._ram_claim,
             vram=self._vram_claim,
         )
+        multi_worker_block_reason = None
         if self._is_diffusion:
             request.vram = request.vram * self._gpu_count
+            multi_worker_block_reason = "SGLang Diffusion requires GPUs on one worker."
         return self._find_manual_gpu_selection_candidates(
             workers,
             self._mem_fraction_static_by_gpu_type,
             request,
             self._event_collector,
+            multi_worker_block_reason=multi_worker_block_reason,
         )
 
     def find_single_worker_single_gpu_full_offloading_candidates(
@@ -548,6 +563,9 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
         largest_single_gpu_utilization = 0
 
         for _, gpu in enumerate(worker.status.gpu_devices):
+            if not gpu.memory or not gpu.memory.total:
+                continue
+
             gpu_index = gpu.index
             allocatable_vram = allocatable.vram.get(gpu_index, 0)
             allocatable_gpu_utilization = allocatable_vram / gpu.memory.total
@@ -908,7 +926,9 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
                     continue
 
                 if not self._is_diffusion and any(
-                    allocatable.vram.get(gpu.index, 0) / gpu.memory.total
+                    not gpu.memory
+                    or not gpu.memory.total
+                    or allocatable.vram.get(gpu.index, 0) / gpu.memory.total
                     < self._mem_fraction_static_by_gpu_type.get(gpu_type)
                     for gpu in worker.status.gpu_devices
                 ):

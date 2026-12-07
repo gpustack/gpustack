@@ -37,6 +37,7 @@ from gpustack.schemas.benchmark import (
     benchmark_load_mode,
 )
 from gpustack.worker.benchmark.artifacts import ramp_facts_path
+from gpustack.worker.benchmark.request_stats import success_rate
 
 logger = logging.getLogger(__name__)
 
@@ -227,10 +228,28 @@ def slo_utilization(benchmark, r: dict) -> Optional[float]:
 
 
 def success_ok(r: dict) -> bool:
-    total = r.get("request_total") or 0
-    if total <= 0:
-        return False
-    return (r.get("request_successful") or 0) / total >= MIN_SUCCESS_RATE
+    rate = success_rate(r)
+    return rate is not None and rate >= MIN_SUCCESS_RATE
+
+
+def _is_fixed_rate_search(benchmark: BenchmarkBase) -> bool:
+    return (
+        benchmark_load_mode(benchmark) is BenchmarkLoadModeEnum.AUTO_TUNE
+        and getattr(benchmark, "load_type", None) == BenchmarkLoadTypeEnum.FIXED_RATE
+    )
+
+
+def _rate_shortfall(point: dict) -> Optional[float]:
+    """Return the achieved rate when it clearly falls short of the offered rate."""
+    offered = point.get("rate")
+    achieved = point.get("requests_per_second_mean")
+    if (
+        _positive_finite(offered)
+        and _positive_finite(achieved)
+        and achieved < offered * MIN_KEEPUP_RATIO
+    ):
+        return achieved
+    return None
 
 
 def slo_boundary_located(
@@ -251,21 +270,33 @@ def slo_boundary_located(
     With ramp facts this is a lookup: ``slo_bracket = (last_pass, first_fail)`` and
     ``first_fail is None`` IS "no boundary located". Without them, the same
     evidence is read off the grid — a measured point above the answer that fails it
-    — using the same pass definition :func:`compute_best_points` used to pick the
-    answer (SLO thresholds AND the success floor), so the two cannot drift.
+    — using the measured latency and the request-success floor. A fixed-rate
+    point with a delivery shortfall cannot locate a boundary at its target rate.
     """
     slo_rate = best_points.get("slo_met_rate")
     if slo_rate is None:
         return False
 
+    guard_delivery = _is_fixed_rate_search(benchmark)
     bracket = (ramp or {}).get("slo_bracket")
     if isinstance(bracket, (list, tuple)) and len(bracket) == 2:
-        return bracket[1] is not None
+        if bracket[1] is None:
+            return False
+        if guard_delivery:
+            # The Runner may have accepted a passing endpoint whose offered
+            # rate the host could not sustain.
+            return bracket[0] == slo_rate and not any(
+                r["rate"] == bracket[1] and _rate_shortfall(r) is not None
+                for r in measured_stages(rate_points)
+            )
+        return True
 
     # Reaching the top of the range with everything passing is deliberately NOT a
     # located boundary: the range ran out, so the edge is somewhere above it.
     return any(
-        r["rate"] > slo_rate and not (meets_slo(benchmark, r) and success_ok(r))
+        r["rate"] > slo_rate
+        and (not guard_delivery or _rate_shortfall(r) is None)
+        and not (meets_slo(benchmark, r) and success_ok(r))
         for r in measured_stages(rate_points)
     )
 
@@ -291,7 +322,8 @@ def select_result_points(
     """Select the primary result and the independently observed total-TPS peak.
 
     SLO tests answer the highest measured load satisfying all targets and the
-    request-success floor. Other tests summarize the total-throughput peak.
+    request-success floor. Fixed-rate searches also require no measured delivery
+    shortfall. Other tests summarize the total-throughput peak.
     Equal peaks prefer the lower load, then the earlier measured stage.
 
     Args:
@@ -313,8 +345,13 @@ def select_result_points(
     peak = max(measured, key=total_throughput, default=None)
     if not has_slo(benchmark):
         return peak, peak
+    guard_delivery = _is_fixed_rate_search(benchmark)
     passing = [
-        point for point in points if meets_slo(benchmark, point) and success_ok(point)
+        point
+        for point in points
+        if meets_slo(benchmark, point)
+        and success_ok(point)
+        and (not guard_delivery or _rate_shortfall(point) is None)
     ]
     primary = max(
         passing,
@@ -381,6 +418,8 @@ def compute_validity(
     Codes (rendered/localized by the UI):
     - ``slo_never_met``: SLO targets set but no measured point meets them -> the
       server is too slow for this SLO; no usable capacity.
+    - ``slo_rate_not_sustained``: a fixed-rate search point passed the latency
+      and success checks but could not deliver its offered rate.
     - ``not_saturated``: the best point is the highest one measured and the user's
       own search range is what stopped the sweep -> raise upper_bound.
     - ``budget_exhausted``: same situation, but the measurement budget ran out
@@ -425,10 +464,9 @@ def compute_validity(
     overloaded_any = False
     worst_ok = None
     for r in rate_points:
-        total = r.get("request_total") or 0
-        if total <= 0:
+        ok = success_rate(r)
+        if ok is None:
             continue
-        ok = (r.get("request_successful") or 0) / total
         worst_ok = ok if worst_ok is None else min(worst_ok, ok)
         if ok < MIN_SUCCESS_RATE:
             overloaded_any = True
@@ -439,7 +477,29 @@ def compute_validity(
             {"code": "point_high_error", "params": {"rate": round(worst_ok * 100)}}
         )
 
-    if slo_set and best_points.get("slo_met_rate") is None:
+    rate_shortfall = (
+        min(
+            (
+                (r["rate"], achieved)
+                for r in rate_points
+                if (achieved := _rate_shortfall(r)) is not None
+                and meets_slo(benchmark, r)
+                and success_ok(r)
+            ),
+            default=None,
+        )
+        if slo_set and _is_fixed_rate_search(benchmark)
+        else None
+    )
+    if rate_shortfall is not None:
+        offered, achieved = rate_shortfall
+        warnings.append(
+            {
+                "code": "slo_rate_not_sustained",
+                "params": {"offered": offered, "achieved": achieved},
+            }
+        )
+    elif slo_set and best_points.get("slo_met_rate") is None:
         # SLO set but nothing met it — even the lowest load is too slow.
         warnings.append({"code": "slo_never_met", "params": {}})
 
@@ -448,11 +508,18 @@ def compute_validity(
         # Point failures and unmet SLO targets remain useful measurements.
         return {"coverage_applicable": False, "warnings": warnings, **selection}
 
-    warnings.extend(
-        _edge_warnings(
-            benchmark, rate_points, best_points, overloaded_any, slo_set, ramp
-        )
+    edge_warnings = _edge_warnings(
+        benchmark, rate_points, best_points, overloaded_any, slo_set, ramp
     )
+    if rate_shortfall is not None:
+        # A tested point already failed to sustain its load. Advice to raise
+        # the range or infer capacity from the plateau would contradict it.
+        edge_warnings = [
+            warning
+            for warning in edge_warnings
+            if warning["code"] not in ("not_saturated", "slo_not_binding")
+        ]
+    warnings.extend(edge_warnings)
 
     # `few_points` is the weakest signal, so only surface it when there is nothing
     # more specific to say. A run that already reports e.g.

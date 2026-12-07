@@ -181,6 +181,32 @@ async def test_serving_logs_are_streamed_not_buffered(follow):
     assert response.media_type == "application/octet-stream"
 
 
+@pytest.mark.asyncio
+async def test_legacy_log_view_and_download_use_the_server_round_for_every_worker():
+    instance = _instance()
+    instance.restart_count = 8
+    _, _, fetched = await _serve_logs(instance, follow=False, chunks=[b'current\n'])
+    assert fetched[0]['current_restart_count'] == 8
+    calls = []
+    response, body = await _download(
+        instance,
+        [_target(1, 'main'), _target(2, 'follower')],
+        options={'main': ['default'], 'follower': ['default']},
+        logs={
+            ('main', 'default'): (200, [b'main round 8\n']),
+            ('follower', 'default'): (200, [b'follower round 8\n']),
+        },
+        calls=calls,
+    )
+    assert response.transfer_error is None
+    assert len(calls) == 2
+    assert all(call['params']['current_restart_count'] == 8 for call in calls)
+    with zipfile.ZipFile(io.BytesIO(body)) as archive:
+        content = b''.join(archive.read(name) for name in archive.namelist())
+    assert b'main round 8' in content
+    assert b'follower round 8' in content
+
+
 async def _send_asgi(response) -> Tuple[int, bytes]:
     """Drive the response through ASGI and return its status and body.
 
@@ -338,6 +364,114 @@ async def test_non_ascii_instance_name_stays_header_encodable():
         "attachment; filename=\"__-abc.log\"; filename*=UTF-8''%E6%A8%A1%E5%9E%8B-abc.log"
     )
     disposition.encode("latin-1")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'backend,role_parameters,family,display',
+    [
+        (
+            'vendor-vllm',
+            ['--distributed-executor-backend=ray'],
+            BackendEnum.VLLM,
+            'ray-worker',
+        ),
+        (
+            'vendor-vllm',
+            ['--distributed-executor-backend=mp'],
+            BackendEnum.VLLM,
+            'sub-vendor-vllm',
+        ),
+        (
+            'vendor-vllm',
+            ['--distributed-executor-backend=ray'],
+            None,
+            'sub-vendor-vllm',
+        ),
+        (BackendEnum.CUSTOM, [], None, 'sub-Custom'),
+    ],
+)
+async def test_legacy_subordinate_container_names_use_scoped_role_executor(
+    monkeypatch, backend, role_parameters, family, display
+):
+    from gpustack.routes import model_instances as routes
+    from gpustack.schemas.inference_backend import InferenceBackend
+    from gpustack.schemas.models import DistributedServers, RoleSpec
+    from tests.utils.model import new_model
+
+    instance = _instance()
+    instance.backend = backend
+    instance.role = 'decode'
+    instance.model = new_model(
+        17,
+        'model',
+        huggingface_repo_id='org/model',
+        backend=BackendEnum.VLLM,
+        backend_parameters=['--distributed-executor-backend=mp'],
+        owner_principal_id=41,
+        roles=[
+            RoleSpec(name='decode', backend=backend, backend_parameters=role_parameters)
+        ],
+    )
+    instance.distributed_servers = DistributedServers(
+        subordinate_workers=[dict(worker_id=2)]
+    )
+    targets = [_target(1, 'main'), _target(2, 'follower')]
+
+    async def definition(_session, fields):
+        assert fields['backend_name'] == backend
+        if fields['owner_principal_id'] == 41 and family:
+            return InferenceBackend(backend_name=backend, backend_family=family)
+
+    lookup = AsyncMock(side_effect=definition)
+    monkeypatch.setattr(InferenceBackend, 'one_by_fields', lookup)
+    monkeypatch.setattr(routes, 'async_session', _fake_async_session)
+    monkeypatch.setattr(
+        routes, 'fetch_model_instance', AsyncMock(return_value=instance)
+    )
+    monkeypatch.setattr(
+        routes, 'resolve_instance_log_worker_targets', AsyncMock(return_value=targets)
+    )
+    monkeypatch.setattr(routes, 'fetch_worker', AsyncMock(return_value=targets[1][2]))
+    monkeypatch.setattr(
+        routes,
+        'fetch_serve_log_options_from_worker',
+        AsyncMock(
+            side_effect=lambda *a, **kw: ServeLogOptionsResponse(
+                restarts=[ModelInstanceLogRestartEntry(containers=['default'])]
+            )
+        ),
+    )
+    stream = MagicMock(return_value=iter(()))
+    monkeypatch.setattr(routes, 'stream_to_worker', stream)
+    archive = MagicMock()
+    monkeypatch.setattr(routes, '_stream_zipped_worker_logs', archive)
+
+    options = await routes.get_model_instance_log_options(
+        MagicMock(), MagicMock(), instance.id
+    )
+    assert options.workers[0].restarts[0].containers == [backend]
+    assert options.workers[1].restarts[0].containers == [display]
+    await get_serving_logs(
+        MagicMock(),
+        MagicMock(),
+        instance.id,
+        LogOptions(),
+        worker_id=2,
+        container_name=display,
+    )
+    assert stream.call_args.kwargs['params']['container_name'] == 'default'
+    await download_serving_logs(MagicMock(), MagicMock(), instance.id)
+    assert [
+        (entry['container_internal'], entry['container_display'])
+        for entry in archive.call_args.args[2]
+    ] == [('default', backend), ('default', display)]
+    if backend == BackendEnum.CUSTOM:
+        lookup.assert_not_awaited()
+    else:
+        assert [
+            call.args[1]['owner_principal_id'] for call in lookup.await_args_list
+        ] == [None, 41] * 3
 
 
 @pytest.mark.asyncio
@@ -619,6 +753,268 @@ async def test_whole_download_uses_each_physical_source_not_rank_views():
     with zipfile.ZipFile(io.BytesIO(body)) as archive:
         contents = [archive.read(name) for name in archive.namelist()]
     assert contents == [b'engine-line\n', b'smg-line\n']
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('measured', [False, True])
+@pytest.mark.parametrize('multiple_streams', [False, True])
+@pytest.mark.parametrize('source_based', [False, True])
+async def test_download_labels_empty_engine_output(
+    measured, multiple_streams, source_based
+):
+    from gpustack.schemas.models import ModelInstanceLogSource
+
+    sources = [
+        ModelInstanceLogSource(
+            id='engine',
+            worker_id=1,
+            restart_count=0,
+            kind='workload',
+            label='Engine',
+            available=True,
+        )
+    ]
+    logs = {
+        ('worker', 'engine'): (
+            200,
+            [b''],
+            {'X-Log-Total-Bytes': '0'} if measured else {},
+        )
+    }
+    if multiple_streams:
+        sources.insert(
+            0,
+            ModelInstanceLogSource(
+                id='preparation',
+                worker_id=1,
+                restart_count=0,
+                kind='preparation',
+                label='Preparation',
+                available=True,
+            ),
+        )
+        logs[('worker', 'preparation')] = (200, [b'Starting model instance\n'])
+    options = ServeLogOptionsResponse(
+        restarts=[ModelInstanceLogRestartEntry(sources=sources)]
+    )
+    display = 'Engine'
+    additional = 'Preparation'
+    if not source_based:
+        options = ['default', 'sidecar'] if multiple_streams else ['default']
+        logs[('worker', 'default')] = logs.pop(('worker', 'engine'))
+        if multiple_streams:
+            logs[('worker', 'sidecar')] = logs.pop(('worker', 'preparation'))
+        display, additional = 'vLLM', 'sidecar'
+    response, body = await _download(
+        _instance(),
+        [_target(1, 'worker')],
+        options={'worker': options},
+        logs=logs,
+    )
+    if multiple_streams:
+        with zipfile.ZipFile(io.BytesIO(body)) as archive:
+            assert (
+                archive.read(f'worker.{additional}.log') == b'Starting model instance\n'
+            )
+            body = archive.read(f'worker.{display}.log')
+    else:
+        assert response.status_code == 200
+        if measured:
+            assert int(response.headers['content-length']) == len(body)
+    assert f'No output has been captured for {display}'.encode() in body
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('multiple_streams', [False, True])
+async def test_unavailable_source_download_does_not_fetch_worker(multiple_streams):
+    from gpustack.schemas.models import ModelInstanceLogSource
+
+    sources = [
+        ModelInstanceLogSource(
+            id='engine',
+            worker_id=1,
+            restart_count=0,
+            kind='workload',
+            label='Engine',
+            available=False,
+        )
+    ]
+    logs, calls = {}, []
+    if multiple_streams:
+        sources.insert(
+            0,
+            ModelInstanceLogSource(
+                id='preparation',
+                worker_id=1,
+                restart_count=0,
+                kind='preparation',
+                label='Preparation',
+                available=True,
+            ),
+        )
+        logs[('worker', 'preparation')] = (200, [b'preparation\n'])
+    _, body = await _download(
+        _instance(),
+        [_target(1, 'worker')],
+        options={
+            'worker': ServeLogOptionsResponse(
+                restarts=[ModelInstanceLogRestartEntry(sources=sources)]
+            )
+        },
+        logs=logs,
+        calls=calls,
+    )
+    if multiple_streams:
+        with zipfile.ZipFile(io.BytesIO(body)) as archive:
+            assert archive.read('worker.Preparation.log') == b'preparation\n'
+            body = archive.read('worker.Engine.log')
+    assert body == b'Failed to fetch logs: Log source is unavailable\n'
+    assert [call['params'].get('source') for call in calls] == (
+        ['preparation'] if multiple_streams else []
+    )
+
+
+@pytest.mark.asyncio
+async def test_preparation_only_download_reports_missing_engine():
+    from gpustack.schemas.models import ModelInstanceLogSource
+
+    preparation = ModelInstanceLogSource(
+        id='preparation',
+        worker_id=1,
+        restart_count=0,
+        kind='preparation',
+        label='Preparation',
+        available=True,
+    )
+    _, body = await _download(
+        _instance(),
+        [_target(1, 'worker')],
+        options={
+            'worker': ServeLogOptionsResponse(
+                restarts=[ModelInstanceLogRestartEntry(sources=[preparation])]
+            )
+        },
+        logs={('worker', 'preparation'): (200, [b'GPUStack startup\n'])},
+    )
+    with zipfile.ZipFile(io.BytesIO(body)) as archive:
+        assert archive.read('worker.Preparation.log') == b'GPUStack startup\n'
+        assert b'Engine log source is unavailable' in archive.read('worker.Engine.log')
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('missing_engine', [False, True])
+async def test_download_reads_each_managed_engine_archive(tmp_path, missing_engine):
+    from gpustack.routes.worker.logs import get_serve_logs
+    from gpustack.schemas.models import DistributedServers, ModelInstanceWorkload
+    from gpustack.worker.log_sources import (
+        container_log_path,
+        engine_log_targets,
+        list_log_sources,
+        sidecar_container_log_path,
+        write_log_sources,
+    )
+    from tests.utils.model import new_model_instance_workload
+
+    instance = _instance()
+    instance.distributed_servers = DistributedServers(
+        workloads=[
+            ModelInstanceWorkload.model_validate(
+                new_model_instance_workload(
+                    name=f'engine-rank-{rank}',
+                    dp_rank_placements=[
+                        dict(
+                            dp_rank=rank,
+                            node_rank=0,
+                            gpu_indexes=[rank],
+                            api_port=40000 + rank,
+                        )
+                    ],
+                )
+            )
+            for rank in range(2)
+        ]
+    )
+    directory = tmp_path / 'serve'
+    write_log_sources(directory, instance, 1)
+    for name, archive_name in engine_log_targets(instance, 1):
+        path = (
+            sidecar_container_log_path(directory, instance.name, 7, archive_name, 0)
+            if archive_name
+            else container_log_path(directory, instance.name, 7, 0)
+        )
+        path.write_bytes(f'{name}: backend output\n'.encode())
+    sources = [
+        s
+        for s in list_log_sources(directory, 7, 1, 0)
+        if s.descriptor.kind == 'workload'
+    ]
+    if missing_engine:
+        sources = sources[:1]
+    request = MagicMock()
+    request.app.state.config.log_dir = str(tmp_path)
+    request.app.state.serve_manager._worker_id = 1
+    logs = {}
+    for source in sources:
+        response = await get_serve_logs(
+            request,
+            7,
+            LogOptions(offset=0, limit=sys.maxsize),
+            container_name=None,
+            model_file_id=None,
+            source=source.descriptor.id,
+            current_restart_count=0,
+        )
+        logs[('worker', source.descriptor.id)] = (
+            200,
+            [chunk async for chunk in response.body_iterator],
+            response.headers,
+        )
+    _, body = await _download(
+        instance,
+        [_target(1, 'worker')],
+        options={
+            'worker': ServeLogOptionsResponse(
+                restarts=[
+                    ModelInstanceLogRestartEntry(
+                        sources=[s.descriptor for s in sources]
+                    )
+                ]
+            )
+        },
+        logs=logs,
+    )
+    with zipfile.ZipFile(io.BytesIO(body)) as archive:
+        contents = [archive.read(name) for name in archive.namelist()]
+        assert b'engine-rank-0: backend output\n' in contents
+        assert len(contents) == 2
+        if missing_engine:
+            assert any(
+                b'Engine log source is unavailable for engine-rank-1' in content
+                for content in contents
+            )
+        else:
+            assert b'engine-rank-1: backend output\n' in contents
+
+
+def test_missing_component_logs_keep_the_smg_label():
+    from gpustack.routes.model_instances import _missing_workload_log_streams
+    from gpustack.schemas.models import DistributedServers, ModelInstanceWorkload
+
+    instance = _instance()
+    instance.distributed_servers = DistributedServers(
+        workloads=[
+            ModelInstanceWorkload(
+                name='smg-attempt-1',
+                worker_id=1,
+                state='pending',
+                component=dict(kind='sglang_smg', api_port=40000, metrics_port=40001),
+            )
+        ]
+    )
+    streams = _missing_workload_log_streams(instance, 1, 'worker', [])
+    assert len(streams) == 1
+    assert streams[0]['container_display'] == 'SMG · smg-attempt-1'
+    assert streams[0]['error'] == 'SMG log source is unavailable for smg-attempt-1'
 
 
 @pytest.mark.asyncio

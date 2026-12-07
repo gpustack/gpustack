@@ -11,6 +11,7 @@ from gpustack.routes import models as model_routes
 from gpustack.validation.pd import validate_pd_config, placement, runtime
 from gpustack.scheduler import calculator
 from gpustack.schemas.models import (
+    BackendEnum,
     DisaggregationSpec,
     Model,
     ModelCreate,
@@ -40,6 +41,17 @@ def model_input(prefill_env=None, decode_env=None, model_env=None, **kwargs):
         ],
         disaggregation=DisaggregationSpec(mode=PDModeEnum.VLLM_NIXL),
     ).model_copy(update=kwargs)
+
+
+def test_an_independent_auto_role_has_no_inherited_version_or_image_for_pairing():
+    from gpustack.validation.pd.environment import _version
+
+    model = model_input(image_name='parent:custom')
+    role = RoleSpec(name='prefill', backend='vLLM', backend_version='0.30.0')
+    assert str(_version(role, model, None)) == '0.30.0'
+    role.backend_version = None
+    model.image_name = None
+    assert _version(role, model, None) is None
 
 
 def assert_rejected(model, fragment, **kwargs):
@@ -80,6 +92,17 @@ def test_role_environment_replaces_the_model_dictionary(role_env):
     model = model_input(decode_env=role_env, model_env={"VLLM_KV_CACHE_LAYOUT": "NHD"})
     validate_role_pairing(model)
     assert _pairing_unverified(model) is True
+
+
+def test_role_environment_can_keep_the_deployment_layout_with_overrides():
+    model = model_input(model_env={"VLLM_KV_CACHE_LAYOUT": "NHD"})
+    model.roles[1] = RoleSpec(
+        name="decode", env={"OMP_NUM_THREADS": "2"}, env_mode="merge"
+    )
+
+    validate_role_pairing(model)
+
+    assert _pairing_unverified(model) is False
 
 
 def test_an_unknown_layout_is_reported_instead_of_guessed():
@@ -517,3 +540,18 @@ def test_connector_json_may_contain_templated_numeric_values():
     ]
     validate_role_pairing(model, pretrained_config=_PLAIN_CONFIG)
     assert _pairing_unverified(model)
+
+
+@pytest.mark.parametrize("version", ["0.20.0", "0.29.0", "nightly", "26.0.0"])
+def test_pairing_version_reads_effective_sparse_update_identity(version):
+    from gpustack.validation.pd.environment import _version
+
+    stored = model_input(backend="vendor-vllm", backend_version=version)
+    patch = ModelUpdate(
+        name="renamed", source=SourceEnum.HUGGING_FACE, huggingface_repo_id="org/model"
+    )
+    role = RoleSpec(name="prefill")
+    assert _version(role, patch, stored) is None
+    role.backend = BackendEnum.VLLM
+    role.backend_version = "0.29.0"
+    assert str(_version(role, patch, stored)) == "0.29.0"

@@ -8,6 +8,8 @@ import shlex
 
 from gpustack_runtime.deployer.__utils__ import compare_versions
 
+from gpustack.utils.version import version_in_range
+
 _TRUTHY_VALUES = frozenset({"1", "true", "yes", "on", "t", "y"})
 _FALSY_VALUES = frozenset({"0", "false", "no", "off", "f", "n"})
 
@@ -704,6 +706,19 @@ ExecutorBackend = Literal["ray", "mp"]
 # vLLM v0.18.0 removed Ray from its default dependencies. Only relevant for
 # user-supplied custom images (see should_default_to_ray for the rationale).
 _VLLM_RAY_DROPPED_FROM_DEFAULTS = "0.18.0"
+
+
+def backend_version_in_range(
+    backend_version: Optional[str], version_range: str
+) -> bool:
+    """Check the engine version while keeping the backend's lookup key intact."""
+    version = (backend_version or "").lower()
+    if version.endswith("-custom"):
+        version = version.removesuffix("-custom")
+        if "+" not in version:
+            # A CUDA build tag such as 0.17.0-cu128 denotes the local build 0.17.0+cu128.
+            version = re.sub(r"-(cu[0-9]+)$", r"+\1", version)
+    return version_in_range(version, version_range) is True
 
 
 def should_default_to_ray(

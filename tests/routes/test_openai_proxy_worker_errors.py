@@ -11,19 +11,36 @@ that decides whether a non-2xx raises -- runs for real.
 """
 
 import asyncio
+import json
+import logging
 from types import SimpleNamespace
 from typing import Optional
 from unittest.mock import AsyncMock, MagicMock
 
 import aiohttp
 import pytest
+from fastapi import FastAPI, Request
+from fastapi.testclient import TestClient
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+from opentelemetry.trace import SpanKind
 
+from gpustack.api import middlewares
+from gpustack.api.auth import get_current_user
 from gpustack.api.exceptions import (
     GatewayTimeoutException,
     ServiceUnavailableException,
 )
+from gpustack.api.middlewares import (
+    ModelUsageMiddleware,
+    RefreshTokenMiddleware,
+    RequestTimeMiddleware,
+)
 from gpustack.routes import openai as openai_route
+from gpustack.schemas.config import GatewayModeEnum
 from gpustack.server import worker_request
+from gpustack.server.app import create_app
 from gpustack.server.services import RouteTargetResolution
 from tests.utils.mock import mock_async_session
 
@@ -35,6 +52,10 @@ class _FakeWorkerResponse:
         self.status = status_code
         self.headers = headers or {"content-type": "application/json"}
         self._body = body
+        self.content = SimpleNamespace(iter_chunked=self._iter_chunked)
+
+    async def _iter_chunked(self, _size):
+        yield self._body
 
     async def read(self) -> bytes:
         return self._body
@@ -51,6 +72,8 @@ def _request():
     request.url.path = "/v1/chat/completions"
     request.method = "POST"
     request.headers = {"content-type": "application/json"}
+    request.json = AsyncMock(return_value={"model": "qwen3", "stream": False})
+    request.receive = AsyncMock(side_effect=asyncio.Event().wait)
     return request
 
 
@@ -58,6 +81,7 @@ def _stub_pipeline(monkeypatch):
     """Stub every lookup that precedes the worker call, so only it remains."""
     instance = SimpleNamespace(
         id=11,
+        name="qwen3-instance",
         model_id=1,
         worker_id=1,
         port=9000,
@@ -75,11 +99,9 @@ def _stub_pipeline(monkeypatch):
     )
     monkeypatch.setattr(openai_route, "async_session", lambda: mock_async_session())
     monkeypatch.setattr(
-        openai_route,
-        "parse_request_body",
-        AsyncMock(
-            return_value=("qwen3", False, {"model": "qwen3", "stream": False}, None)
-        ),
+        openai_route.UserService,
+        "model_allowed_for_user",
+        AsyncMock(return_value=True),
     )
     monkeypatch.setattr(openai_route, "mutate_request", MagicMock())
     monkeypatch.setattr(
@@ -102,7 +124,7 @@ def _stub_pipeline(monkeypatch):
     monkeypatch.setattr(
         openai_route.ModelService,
         "get_by_id",
-        AsyncMock(return_value=SimpleNamespace(id=1)),
+        AsyncMock(return_value=SimpleNamespace(id=1, name="qwen3")),
     )
     monkeypatch.setattr(
         openai_route.WorkerService, "get_by_id", AsyncMock(return_value=worker)
@@ -120,6 +142,187 @@ def _patch_http_session(request, monkeypatch, *, response=None, error=None):
     )
     request.app.state.http_client = session
     request.app.state.http_client_no_proxy = session
+
+
+@pytest.mark.parametrize("status_code", [200, 400, None])
+@pytest.mark.parametrize("stream", [False, True])
+def test_native_request_id_matches_worker_and_access_log(
+    config, monkeypatch, caplog, status_code, stream
+):
+    app = create_app(
+        config.model_copy(
+            update={
+                "gateway_mode": GatewayModeEnum.disabled,
+                "log_otlp_endpoint": "http://collector:4318/v1/logs",
+                "trace_otlp_endpoint": "collector:4317",
+            }
+        )
+    )
+    app.dependency_overrides[get_current_user] = lambda: SimpleNamespace(id=1)
+    _stub_pipeline(monkeypatch)
+    returned_headers = {"x-gpustack-request-id": "upstream-id"}
+    body = b'data: [DONE]\n\n' if stream and status_code == 200 else b'{"id":"engine"}'
+    outbound = {}
+    error = (
+        aiohttp.ClientConnectionError("connection refused")
+        if status_code is None
+        else None
+    )
+    _patch_http_session(
+        SimpleNamespace(app=app),
+        monkeypatch,
+        response=_FakeWorkerResponse(status_code, body, headers=returned_headers),
+        error=error,
+    )
+
+    if stream:
+
+        async def stream_to_worker(**kwargs):
+            outbound.update(kwargs["headers"])
+            if error is not None:
+                raise error
+            yield body, returned_headers, status_code
+
+        monkeypatch.setattr(openai_route, "stream_to_worker", stream_to_worker)
+
+    with caplog.at_level(logging.INFO, logger="gpustack.inference.access"):
+        response = TestClient(app).post(
+            "/v1/chat/completions",
+            json={"model": "qwen3", "stream": stream},
+            headers={
+                "X-Request-Id": "client-id",
+                "X-GPUStack-Request-Id": "client-platform-id",
+            },
+        )
+    if not stream:
+        outbound.update(app.state.http_client.request.await_args.kwargs["headers"])
+
+    expected_status = status_code if status_code is not None else 503
+    assert response.status_code == expected_status
+    if error is None:
+        assert response.content == body
+    else:
+        assert response.json()["error"]["code"] == expected_status
+    (request_id,) = response.headers.get_list("X-GPUStack-Request-Id")
+    assert request_id not in {"client-id", "client-platform-id", "upstream-id"}
+    assert outbound["x-request-id"] == request_id
+    assert "x-gpustack-request-id" not in outbound
+    (record,) = (
+        record
+        for record in caplog.records
+        if record.name == "gpustack.inference.access"
+    )
+    assert record.request_id == request_id
+    assert record.model_route_id == 3
+    assert record.model_instance_id == 11
+    assert record.worker_id == 1
+    assert record.response_code == expected_status
+
+
+@pytest.mark.parametrize("trace_enabled", [False, True])
+@pytest.mark.parametrize("stream", [False, True])
+def test_public_worker_proxy_context_and_model_usage(
+    config, monkeypatch, trace_enabled, stream
+):
+    monkeypatch.delenv("GPUSTACK_RUN_DIR", raising=False)
+    app = create_app(
+        config.model_copy(
+            update={
+                "gateway_mode": GatewayModeEnum.disabled,
+                "trace_otlp_endpoint": "collector:4317" if trace_enabled else None,
+                "log_otlp_endpoint": None,
+            }
+        )
+    )
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider(shutdown_on_exit=False)
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    if trace_enabled:
+        app.state.inference_tracer = provider.get_tracer(__name__)
+
+    async def authenticate(request: Request):
+        user = SimpleNamespace(id=1)
+        request.state.user = user
+        return user
+
+    app.dependency_overrides[get_current_user] = authenticate
+    collect = AsyncMock()
+    monkeypatch.setattr(middlewares, "accumulate_gateway_metrics", collect)
+    _stub_pipeline(monkeypatch)
+    payload = {
+        "id": "engine",
+        "created": 0,
+        "model": "qwen3",
+        "object": "chat.completion.chunk" if stream else "chat.completion",
+        "choices": [],
+        "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+    }
+    body = json.dumps(payload)
+    if stream:
+        body = f"data: {body}\n\ndata: [DONE]\n\n"
+    content_type = "text/event-stream" if stream else "application/json"
+    _patch_http_session(
+        SimpleNamespace(app=app),
+        monkeypatch,
+        response=_FakeWorkerResponse(
+            200, body.encode(), {"content-type": content_type}
+        ),
+    )
+
+    caller_trace_id = "a" * 32
+    response = TestClient(app).post(
+        "/v1/chat/completions",
+        json={"model": "qwen3", "stream": stream},
+        headers={
+            "X-Request-Id": "client-id",
+            "X-GPUStack-Request-Id": "client-platform-id",
+            "traceparent": f"00-{caller_trace_id}-{'b' * 16}-01",
+            "tracestate": "vendor=client",
+        },
+    )
+    provider.shutdown()
+
+    assert response.status_code == 200
+    outbound = app.state.http_client.request.await_args.kwargs["headers"]
+    assert "x-gpustack-request-id" not in outbound
+    assert "tracestate" not in outbound
+    collect.assert_awaited_once()
+    (metric,) = collect.await_args.args[0]
+    assert (metric.input_token, metric.output_token) == (10, 5)
+    request_id = response.headers.get("X-GPUStack-Request-Id")
+    assert metric.request_id == request_id
+    if not trace_enabled:
+        assert request_id is None
+        assert outbound["x-request-id"] == "client-id"
+        assert "traceparent" not in outbound
+        assert not exporter.get_finished_spans()
+        return
+
+    assert request_id is not None
+    assert outbound["x-request-id"] == request_id
+    spans = {span.kind: span for span in exporter.get_finished_spans()}
+    entry, upstream = spans[SpanKind.SERVER], spans[SpanKind.CLIENT]
+    assert entry.parent is None
+    assert upstream.parent.span_id == entry.context.span_id
+    trace_id = f"{entry.context.trace_id:032x}"
+    assert trace_id != caller_trace_id
+    assert outbound["traceparent"].split("-")[1:3] == [
+        trace_id,
+        f"{upstream.context.span_id:016x}",
+    ]
+
+
+def test_internal_benchmark_proxy_keeps_trace_context():
+    request = _request()
+    request.state.internal_inference = True
+    request.headers = {
+        "Traceparent": "internal-parent",
+        "Tracestate": "vendor=internal",
+    }
+
+    headers, _ = openai_route._prepare_proxy_request(request, None, None)
+
+    assert headers == request.headers
 
 
 async def _proxy(monkeypatch, *, status_code=None, body=b"", error=None, headers=None):
@@ -209,3 +412,74 @@ async def test_worker_timeout_is_gateway_timeout(monkeypatch):
         await _proxy(monkeypatch, error=asyncio.TimeoutError())
 
     assert exc.value.status_code == 504
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("phase", ["headers", "body"])
+async def test_disconnect_cancels_non_streaming_worker_request(monkeypatch, phase):
+    _stub_pipeline(monkeypatch)
+    app = FastAPI()
+    app.include_router(openai_route.get_api_router(), prefix="/v1")
+    app.add_middleware(RequestTimeMiddleware)
+    app.add_middleware(ModelUsageMiddleware)
+    app.add_middleware(RefreshTokenMiddleware)
+    app.state.jwt_manager = None
+    app.dependency_overrides[get_current_user] = lambda: SimpleNamespace(id=1)
+    started = asyncio.Event()
+    cancelled = asyncio.Event()
+    disconnect = asyncio.Event()
+    closed = asyncio.Event()
+
+    async def wait_for_worker():
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+
+    async def request_worker(**kwargs):
+        if phase == "headers":
+            await wait_for_worker()
+        return SimpleNamespace(status=200, read=wait_for_worker, close=closed.set)
+
+    session = SimpleNamespace(request=request_worker)
+    app.state.http_client = app.state.http_client_no_proxy = session
+    sent = []
+    body_pending = True
+
+    async def receive():
+        nonlocal body_pending
+        if body_pending:
+            body_pending = False
+            return {"type": "http.request", "body": b'{"model":"qwen3"}'}
+        await disconnect.wait()
+        return {"type": "http.disconnect"}
+
+    async def send(message):
+        sent.append(message)
+
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0", "spec_version": "2.3"},
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": "/v1/chat/completions",
+        "query_string": b"",
+        "headers": [(b"content-type", b"application/json")],
+    }
+    task = asyncio.create_task(app(scope, receive, send))
+    try:
+        await asyncio.wait_for(started.wait(), 1)
+        disconnect.set()
+        await asyncio.wait_for(asyncio.shield(task), 1)
+        assert cancelled.is_set()
+        assert closed.is_set() == (phase == "body")
+        assert (
+            next(m["status"] for m in sent if m["type"] == "http.response.start") == 499
+        )
+    finally:
+        if not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)

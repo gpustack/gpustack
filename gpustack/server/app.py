@@ -2,6 +2,8 @@ from functools import partial
 from contextlib import asynccontextmanager
 import logging
 from pathlib import Path
+import ssl
+from typing import Optional
 import aiohttp
 from fastapi import FastAPI
 from fastapi_cdn_host import patch_docs
@@ -11,8 +13,12 @@ from gpustack.api import exceptions, middlewares
 from gpustack.api.auth import BearerTokenAuthenticator
 from gpustack.config.config import Config
 from gpustack import envs
+from gpustack.logging import log_export_configured
+from gpustack.observability.tracing import inference_tracing
+from gpustack.observability.request_traces import TempoQueryClient
 from gpustack.routes import ui
-from gpustack.routes.routes import api_router
+from gpustack.routes.routes import api_router, inference_router
+from gpustack.schemas.config import GatewayModeEnum
 from gpustack.utils.forwarded import ForwardedHostPortMiddleware
 from gpustack.security import JWTManager
 from gpustack.gateway.utils import worker_websocket_connect_callback
@@ -30,7 +36,22 @@ from gpustack.extension import (
 logger = logging.getLogger(__name__)
 
 
+def _tempo_http_client(directory: Optional[str] = None) -> aiohttp.ClientSession:
+    context: ssl.SSLContext | bool = True
+    if directory:
+        path = Path(directory)
+        context = ssl.create_default_context(cafile=str(path / "ca.crt"))
+        context.load_cert_chain(path / "client.crt", path / "client.key")
+    return aiohttp.ClientSession(connector=aiohttp.TCPConnector(ssl=context))
+
+
 def create_app(cfg: Config) -> FastAPI:
+    native_inference = cfg.gateway_mode == GatewayModeEnum.disabled
+    log_access = log_export_configured(cfg)
+    inference_access_enabled = native_inference and bool(
+        cfg.effective_trace_otlp_endpoint or log_access
+    )
+
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         app.state.server_config = cfg
@@ -42,9 +63,43 @@ def create_app(cfg: Config) -> FastAPI:
             connector=connector, trust_env=True
         )
         app.state.http_client_no_proxy = aiohttp.ClientSession(connector=connector)
-        yield
-        await app.state.http_client.close()
-        await app.state.http_client_no_proxy.close()
+        tempo_client = None
+        ingest_client = None
+        try:
+            if cfg.get_trace_query_url():
+                try:
+                    tempo_client = TempoQueryClient(
+                        _tempo_http_client(
+                            cfg.trace_query_tls_dir
+                            or (
+                                cfg.get_trace_tls_dir()
+                                if cfg.use_builtin_tempo() and not cfg.trace_query_url
+                                else None
+                            )
+                        )
+                    )
+                except OSError:
+                    logger.exception("Unable to load Tempo query client credentials")
+                app.state.tempo_query_client = tempo_client
+            if cfg.get_trace_ingest_url():
+                # Managed ingest must have valid credentials before serving requests.
+                ingest_client = _tempo_http_client(cfg.get_trace_tls_dir())
+                app.state.tempo_ingest_client = ingest_client
+            async with inference_tracing(
+                cfg.effective_trace_otlp_endpoint if native_inference else None,
+                "server",
+                tls_dir=cfg.get_trace_tls_dir(),
+            ) as tracer:
+                app.state.inference_tracer = tracer
+                yield
+        finally:
+            app.state.inference_tracer = None
+            if ingest_client is not None:
+                await ingest_client.close()
+            if tempo_client is not None:
+                await tempo_client.close()
+            await app.state.http_client.close()
+            await app.state.http_client_no_proxy.close()
 
     app = FastAPI(
         title="GPUStack",
@@ -76,6 +131,21 @@ def create_app(cfg: Config) -> FastAPI:
             allow_credentials=cfg.allow_credentials,
             allow_methods=cfg.allow_methods,
             allow_headers=cfg.allow_headers,
+            expose_headers=(
+                [middlewares.GPUSTACK_REQUEST_ID_HEADER]
+                if inference_access_enabled
+                else []
+            ),
+        )
+    if inference_access_enabled:
+        app.add_middleware(
+            middlewares.InferenceAccessMiddleware,
+            paths={
+                route.path
+                for route in inference_router.routes
+                if "POST" in route.methods
+            },
+            log_access=log_access,
         )
     app.include_router(api_router)
     _load_extension_plugins(app, cfg)

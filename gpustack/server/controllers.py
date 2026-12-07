@@ -8,6 +8,7 @@ from datetime import datetime, timezone
 from importlib.resources import files
 from functools import partial
 from typing import (
+    Mapping,
     Any,
     Dict,
     Iterable,
@@ -33,6 +34,7 @@ from gpustack.utils.vllm_topology import vllm_lb_mode, manual_dp_enabled
 from gpustack.config.config import (
     Config,
     get_cluster_image_name,
+    worker_trace_endpoint,
 )
 from gpustack.policies.scorers.offload_layer_scorer import OffloadLayerScorer
 from gpustack.policies.scorers.pairing_affinity_scorer import PairingRetentionScorer
@@ -61,26 +63,31 @@ from gpustack.schemas.principals import (
     PrincipalType,
     platform_principal_id,
 )
+from gpustack.utils.name import bounded_instance_name
 from gpustack.schemas.models import (
     servable_instances,
     BackendEnum,
     BackendSourceEnum,
+    DECISION_IMAGE_INPUT_META_KEY,
     DegradationReasonEnum,
     LoraListEntry,
     ModelSource,
     Model,
+    ROLE_BACKEND_FIELDS,
     ModelInstance,
     ModelInstanceCreate,
     ModelInstanceStateEnum,
     ModelInstanceSubordinateWorker,
     ModelInstanceWorkloadStateEnum,
     ModelSpecBase,
+    ModelBase,
     ModelStateEnum,
     RoleNameEnum,
     RoleSpec,
     RoleStatus,
     SourceEnum,
     get_backend,
+    get_backend_family,
     is_decision_model,
     member_worker_ids,
     role_effective_model,
@@ -89,11 +96,22 @@ from gpustack.schemas.models import (
 from gpustack.schemas.gpu_instance_types import GPUInstanceType
 from gpustack.utils.model_instance_workers import (
     get_model_instance_workloads,
+    inference_proxy_unavailable,
+    maintenance_inference_path_unavailable,
+    managed_worker_observed_ready,
+    managed_workload_serving_apis,
+    model_instance_endpoints,
     sglang_smg_mode,
     has_model_instance_stop_barrier,
     requires_model_instance_stop_barrier,
     model_instance_legacy_stop,
     model_instance_workloads_stopped,
+    router_cpu_rejection,
+    requires_group_recovery_for_model,
+)
+from gpustack.utils.inference_backend import (
+    load_model_backend_families,
+    resolve_backend_family_name,
 )
 from gpustack.utils.network import is_offline
 from gpustack.server.workqueue import WorkEvent, WorkEventType, WorkQueue
@@ -123,20 +141,14 @@ from gpustack.schemas.cache_providers import (
     render_optional_template,
     resolved_field_values,
 )
-from gpustack.schemas.pd_modes import PDTensorParallelPairingEnum
 from gpustack.server.cache_provider_catalog import (
     builtin_catalog_text,
     get_cache_provider,
 )
 from gpustack.validation.pd.pairing import undecidable_factors
-from gpustack.validation.pd.parameters import (
-    PAIRING_ANY_PARALLELISM,
-    PAIRING_TP,
-    role_parameters,
-    tensor_parallel_rule,
-    violates_tensor_parallel_direction,
-)
-from gpustack.utils.command import find_last_int_parameter, find_last_parameter
+from gpustack.utils.envs import should_skip_model_evaluation
+from gpustack.utils.pd_router_launch import router_backend_definition
+from gpustack.utils.hub import is_mmproj_file
 from gpustack.server import pd_membership
 from gpustack.server.pd_membership import outcome_for as membership_outcome_for
 from gpustack.server.cache_services import resolve_instance_cache_config_safe
@@ -188,7 +200,9 @@ from gpustack.server.sources.core import gather_and_merge, sha256_of
 from gpustack.server.bus import (
     Event,
     EventType,
+    changed_scalar,
     event_bus,
+    event_changed,
     event_field,
     resolve_event_id,
 )
@@ -231,6 +245,7 @@ from gpustack.gateway.client.extensions_higress_io_v1_api import (
 from gpustack.gateway.client.networking_istio_io_v1alpha3_api import (
     NetworkingIstioIoV1Alpha3Api,
 )
+from gpustack.envs import GATEWAY_ROUTE_RESYNC_INTERVAL_SECONDS
 from gpustack.gateway import utils as mcp_handler
 from gpustack.routes.plugins import (
     RouteArtifactCollector,
@@ -240,7 +255,9 @@ from gpustack.routes.plugins import (
 from gpustack.routes.plugins.decision_service.providers import (
     DECISION_PROVIDER_TYPES,
     decision_model_referencing_route_ids,
+    derive_decision_image_input,
     ensure_decision_model_entry,
+    refresh_decision_image_input,
     render_decision_model_entry,
     sync_decision_provider_entry,
 )
@@ -401,12 +418,17 @@ class ModelController:
 
         old_event: Event = existing.object
         new_event: Event = incoming.object
-        if (
-            old_event is None
-            or new_event is None
-            or not old_event.changed_fields
-            or new_event.changed_fields is None
-        ):
+        if old_event is None or new_event is None:
+            return incoming
+        # Bare is sticky, in either direction: consumers treat an
+        # empty/None field set as "unknown changes, act anyway" (the
+        # coordinator drops the wire field and the status change-gate
+        # absorbs the diff), so a coalesced pass that had any bare member
+        # must stay bare -- merging in the other side's field delta would
+        # narrow it back to "only these fields" and drop the
+        # notification the bare event was carrying.
+        if not old_event.changed_fields or not new_event.changed_fields:
+            new_event.changed_fields = None
             return incoming
 
         merged = dict(new_event.changed_fields)
@@ -432,12 +454,12 @@ class ModelController:
             async for event in Model.subscribe(source="model_controller"):
                 if event.type == EventType.HEARTBEAT:
                     continue
-                model = event.data
-                if model is None:
+                model_id = resolve_event_id(event)
+                if model_id is None:
                     continue
                 self._queue.add(
                     WorkEvent(
-                        keys=(model.id,),
+                        keys=(model_id,),
                         type=_WORK_EVENT_TYPE_BY_BUS.get(
                             event.type, WorkEventType.MODIFIED
                         ),
@@ -586,8 +608,13 @@ class ModelController:
                 # update this may publish converges after one round.
                 if attached is not None:
                     await sync_model_status(session, attached)
+                router_backend = (
+                    await router_backend_definition(session, model, cached=True)
+                    if attached is not None
+                    else None
+                )
                 membership_due = (
-                    pd_membership.reconcile_after(model)
+                    pd_membership.reconcile_after(model, router_backend)
                     if attached is not None
                     else None
                 )
@@ -619,7 +646,7 @@ class ModelController:
     async def _sync_managed_model_instances(
         self, session: AsyncSession, model: Model
     ) -> Optional[float]:
-        """Reconcile failed managed instances and retain the earliest retry deadline."""
+        """Reconcile failed model groups and retain the earliest retry deadline."""
         instances = await ModelInstance.all_by_field(session, "model_id", model.id)
         service = ModelInstanceService(session)
         terminal = {
@@ -630,8 +657,22 @@ class ModelController:
         for instance in instances:
             workloads = get_model_instance_workloads(instance)
             if workloads is None:
-                continue
-            if instance.state not in (
+                recovering_router = (
+                    router_cpu_rejection(instance) is not None
+                    and model_instance_legacy_stop(instance) is not None
+                )
+                if not (
+                    recovering_router
+                    or await requires_group_recovery_for_model(session, instance, model)
+                ) or not (
+                    instance.state == ModelInstanceStateEnum.ERROR
+                    or any(
+                        w.state == ModelInstanceStateEnum.ERROR
+                        for w in instance.distributed_servers.subordinate_workers or []
+                    )
+                ):
+                    continue
+            elif instance.state not in (
                 ModelInstanceStateEnum.ERROR,
                 ModelInstanceStateEnum.STARTING,
                 ModelInstanceStateEnum.UNREACHABLE,
@@ -683,7 +724,16 @@ class ModelController:
         covers both the entry's existence and its cluster target."""
         if is_decision_model(model):
             return True
-        changed = event.changed_fields or {}
+        if not event.changed_fields:
+            # A bare event (empty or None) is coalesced from a pass whose
+            # field deltas were lost -- the coordinator drops the wire
+            # field, and ``_merge_events`` collapses to bare when any
+            # member was bare. It may carry the categories removal that
+            # retired the entry's owner, so treat it as "may have moved":
+            # rebuilding is idempotent, while skipping leaves a stale
+            # entry nothing periodic rebuilds.
+            return True
+        changed = event.changed_fields
         if "categories" not in changed:
             return False
         categories_change = changed["categories"]
@@ -829,10 +879,19 @@ def _model_instance_runtime_changed(event: Event) -> bool:
 async def _notify_model_instance_endpoints(
     session: AsyncSession, model: Model, event: Event
 ) -> None:
-    """Refresh rank routing when identity/readiness changes without replica counts."""
-    if get_model_instance_workloads(
-        event.data
-    ) is None or not _model_instance_runtime_changed(event):
+    """Wake the route on instance identity/readiness changes.
+
+    Covers the swaps ``ready_replicas`` cannot see: a rolling replacement
+    keeps the count constant while the member address changes. Applies to
+    plain TP replicas too -- they carry no workloads, and skipping them
+    here left ordinary scale-outs dependent on the replica-count edge
+    alone.
+
+    UPDATED only: the subscription replays a CREATED event per existing
+    instance at startup, and that burst needs no per-target fan-out --
+    the route resync covers convergence.
+    """
+    if event.type != EventType.UPDATED or not _model_instance_runtime_changed(event):
         return
     await notify_model_route_target(
         session=session,
@@ -913,8 +972,13 @@ class ModelInstanceController:
                 model_deleting = model.deleted_at is not None
 
                 if event.type == EventType.DELETED or (
-                    has_model_instance_stop_barrier(model_instance)
-                    and _model_instance_runtime_changed(event)
+                    _model_instance_runtime_changed(event)
+                    and (
+                        has_model_instance_stop_barrier(model_instance)
+                        or await requires_group_recovery_for_model(
+                            session, model_instance, model
+                        )
+                    )
                 ):
                     # trigger model replica sync, but only if model is not deleted
                     if not model_deleting or has_model_instance_stop_barrier(
@@ -1013,6 +1077,7 @@ class CacheServiceController:
     """
 
     RESYNC_INTERVAL_SECONDS = 60
+    MIN_RESYNC_INTERVAL_SECONDS = 1
 
     def __init__(self, cfg: Config):
         self._config = cfg
@@ -1021,6 +1086,7 @@ class CacheServiceController:
         # the instance rows before deciding what is missing. Without a
         # turn each, two of them observe the same gap and both fill it.
         self._service_locks: Dict[int, asyncio.Lock] = {}
+        self._resync_requested = asyncio.Event()
 
     def _service_lock(self, cache_service_id: int) -> asyncio.Lock:
         lock = self._service_locks.get(cache_service_id)
@@ -1063,18 +1129,16 @@ class CacheServiceController:
                 EventType.DELETED,
             ):
                 continue
-            # An id-only DELETE payload (see Event) cannot tell us which
-            # cluster to reconcile, which reads the same as a worker with no
-            # cluster: nothing to do here, and the resync loop heals it.
             cluster_id = event_field(event.data, "cluster_id")
             if cluster_id is None:
+                if event.type == EventType.DELETED:
+                    self._resync_requested.set()
                 continue
             # Of the update stream, only (un)soft-deletion and label
             # changes (which move a worker in or out of per_node services'
             # selector scopes) change the desired instance set.
-            changed_fields = event.changed_fields or {}
-            if event.type == EventType.UPDATED and not (
-                "deleted_at" in changed_fields or "labels" in changed_fields
+            if event.type == EventType.UPDATED and not event_changed(
+                event, "deleted_at", "labels"
             ):
                 continue
             await self._reconcile_cluster_services(cluster_id)
@@ -1089,14 +1153,14 @@ class CacheServiceController:
                 EventType.DELETED,
             ):
                 continue
-            instance: CacheServiceInstance = event.data
-            if instance is None or instance.cache_service_id is None:
+            service_id = event_field(event.data, "cache_service_id")
+            if service_id is None:
+                if event.type == EventType.DELETED:
+                    self._resync_requested.set()
                 continue
             try:
                 async with async_session() as session:
-                    service = await CacheService.one_by_id(
-                        session, instance.cache_service_id
-                    )
+                    service = await CacheService.one_by_id(session, service_id)
                     if service is None or service.deleted_at is not None:
                         continue
                     if event.type == EventType.DELETED:
@@ -1114,13 +1178,12 @@ class CacheServiceController:
                             session, service.provider_name
                         )
                         await self._sync_service_aggregate(session, service, provider)
-                        changed = set(event.changed_fields or {})
                         # A component turning RUNNING may unblock a
                         # dependent component's creation (the stores
                         # wait for the master's address), so state flips
                         # re-run the reconcile for multi-component
                         # providers.
-                        if "state" in changed:
+                        if event_changed(event, "state"):
                             if provider and provider.components:
                                 # through the id, which is where the
                                 # per-service turn is taken: reconciling
@@ -1130,14 +1193,14 @@ class CacheServiceController:
                         # Both directions matter: turning RUNNING attaches
                         # waiting engines, leaving RUNNING (or moving
                         # ports) invalidates attached ones.
-                        if event.type == EventType.CREATED or (
-                            {"state", "port"} & changed
+                        if event.type == EventType.CREATED or event_changed(
+                            event, "state", "port"
                         ):
                             await self._refresh_attached_snapshots(session, service)
             except Exception as e:
                 logger.error(
                     f"Failed to reconcile cache service "
-                    f"{instance.cache_service_id} on instance event: {e}"
+                    f"{service_id} on instance event: {e}"
                 )
 
     _PRE_START_STATES = frozenset(
@@ -1267,8 +1330,19 @@ class CacheServiceController:
     async def _resync_loop(self):
         """Periodic full pass over managed services, catching drift the
         event paths missed (e.g. events dropped on a full queue)."""
+        loop = asyncio.get_running_loop()
+        next_allowed = loop.time()
         while True:
-            await asyncio.sleep(self.RESYNC_INTERVAL_SECONDS)
+            try:
+                await asyncio.wait_for(
+                    self._resync_requested.wait(), timeout=self.RESYNC_INTERVAL_SECONDS
+                )
+            except asyncio.TimeoutError:
+                pass
+            # Keep the first wakeup immediate and batch requests between scans.
+            if loop.time() < next_allowed:
+                await asyncio.sleep(next_allowed - loop.time())
+            self._resync_requested.clear()
             try:
                 async with async_session() as session:
                     services = await CacheService.all_by_fields(
@@ -1287,6 +1361,7 @@ class CacheServiceController:
                             await self._refresh_attached_snapshots(session, refreshed)
             except Exception as e:
                 logger.error(f"Failed to resync cache services: {e}")
+            next_allowed = loop.time() + self.MIN_RESYNC_INTERVAL_SECONDS
 
     async def _reconcile_cluster_services(self, cluster_id: int):
         try:
@@ -1455,13 +1530,10 @@ class CacheServiceController:
                 # parent's name (as of instance creation; a later service
                 # rename does not rename instances), the component role
                 # when there is one, and a short random suffix.
-                name_suffix = ''.join(
-                    random.choices(string.ascii_lowercase + string.digits, k=5)
-                )
                 name_role = f"-{component}" if component else ""
                 await CacheServiceInstanceService(session).create(
                     CacheServiceInstanceCreate(
-                        name=f"{service.name}{name_role}-{name_suffix}",
+                        name=bounded_instance_name(service.name, component),
                         cache_service_id=service.id,
                         worker_id=worker_id,
                         cluster_id=service.cluster_id,
@@ -1859,6 +1931,21 @@ class CacheServiceController:
         )
 
 
+def _replica_sync_intent(model: Model) -> dict:
+    return model.model_dump(
+        include=(set(ModelBase.model_fields) - {'ready_replicas'})
+        | {'deleted_at', 'restarting_since'}
+    )
+
+
+async def _lock_replica_sync_intent(
+    session: AsyncSession, model: Model, expected: dict
+) -> bool:
+    """Reacquire the parent lock after commits without reusing obsolete decisions."""
+    current = await Model.one_by_id(session, model.id, for_update=True, refresh=True)
+    return current is not None and _replica_sync_intent(current) == expected
+
+
 async def sync_replicas(session: AsyncSession, model: Model) -> Optional[float]:
     """
     Synchronize the replicas.
@@ -1880,12 +1967,15 @@ async def sync_replicas(session: AsyncSession, model: Model) -> Optional[float]:
       and the victims are whichever the scale-down scorer ranks lowest.
     """
 
-    # Re-fetch model from database to ensure we have latest state
-    # (event data may be from a different session or stale)
-    fresh_model = await Model.one_by_id(session, model.id)
+    # Serialize every replica decision with deployment edits, including rows
+    # already loaded in this session before a stop or restart was committed.
+    fresh_model = await Model.one_by_id(
+        session, model.id, for_update=True, refresh=True
+    )
     if not fresh_model:
         return None
     model = fresh_model
+    intent = _replica_sync_intent(model)
 
     if model.deleted_at is not None:
         await ModelService(session).delete(model)
@@ -1917,6 +2007,8 @@ async def sync_replicas(session: AsyncSession, model: Model) -> Optional[float]:
                 for instance in instances
             ):
                 await ModelService(session).stop_instances(model, instances)
+                if not await _lock_replica_sync_intent(session, model, intent):
+                    return 0
             if all(
                 model_instance_workloads_stopped(instance)
                 for instance in instances
@@ -1925,8 +2017,10 @@ async def sync_replicas(session: AsyncSession, model: Model) -> Optional[float]:
                 deleted = await _release_and_delete(
                     session, instances, require_all_stopped=True
                 )
-                return 0 if len(deleted) == len(instances) else None
-            return _next_drain_due(managed_draining)
+                return 0 if len(deleted) == len(instances) else 5
+            # Worker reports normally wake the controller. Periodically read
+            # the barrier again so a missed event cannot strand a restart.
+            return 5
         if any(
             instance.group_id for instance in managed_draining
         ) and await model_members_stale(session, model, instances):
@@ -1939,6 +2033,8 @@ async def sync_replicas(session: AsyncSession, model: Model) -> Optional[float]:
                 await ModelService(session).stop_instances(model, due)
             return _next_drain_due(managed_draining)
         if await _reap_managed_instances(session, managed_draining):
+            return 0
+        if not await _lock_replica_sync_intent(session, model, intent):
             return 0
 
     if model.roles:
@@ -1969,8 +2065,7 @@ async def sync_replicas(session: AsyncSession, model: Model) -> Optional[float]:
         await _release_and_delete(session, orphans)
         return None
 
-    await _sync_replicas_legacy(session, model)
-    return _next_drain_due(instances)
+    return await _sync_replicas_legacy(session, model)
 
 
 async def _reap_managed_instances(
@@ -1999,17 +2094,26 @@ async def _reap_managed_instances(
     return bool(await _release_and_delete(session, due))
 
 
-async def _sync_replicas_legacy(session: AsyncSession, model: Model):
+async def _sync_replicas_legacy(session: AsyncSession, model: Model) -> Optional[float]:
     """Converge ordinary replicas with event-driven task cleanup."""
 
+    intent = _replica_sync_intent(model)
     instances = await ModelInstance.all_by_field(session, "model_id", model.id)
     if len(instances) < model.replicas:
+        family = await resolve_backend_family_name(
+            session, get_backend(model), model.owner_principal_id
+        )
+        managed = (
+            family == BackendEnum.VLLM
+            and not manual_dp_enabled(model.env)
+            and vllm_lb_mode(model.backend_parameters)
+            in ("external", "multi_port_external", "hybrid")
+        ) or sglang_smg_mode(model, backend_family=family)
         for _ in range(model.replicas - len(instances)):
-            name_prefix = ''.join(
-                random.choices(string.ascii_lowercase + string.digits, k=5)
-            )
+            if not await _lock_replica_sync_intent(session, model, intent):
+                return 0
             instance = ModelInstanceCreate(
-                name=f"{model.name}-{name_prefix}",
+                name=bounded_instance_name(model.name),
                 model_id=model.id,
                 model_name=model.name,
                 source=model.source,
@@ -2029,12 +2133,7 @@ async def _sync_replicas_legacy(session: AsyncSession, model: Model):
                 backend_version=model.backend_version,
             )
 
-            if (
-                get_backend(model) == BackendEnum.VLLM
-                and not manual_dp_enabled(model.env)
-                and vllm_lb_mode(model.backend_parameters)
-                in ("external", "multi_port_external", "hybrid")
-            ) or sglang_smg_mode(model):
+            if managed:
                 instance.distributed_servers = DistributedServers(workloads=[])
                 instance.spec_digest = await model_spec_digest(session, model)
 
@@ -2060,6 +2159,8 @@ async def _sync_replicas_legacy(session: AsyncSession, model: Model):
             ).batch_delete(scale_down_instances)
             if scale_down_instance_names:
                 logger.debug(f"Deleted model instances: {scale_down_instance_names}")
+
+    return _next_drain_due(instances)
 
 
 # Spec fields that must NOT enter a generation's digest. Everything else on
@@ -2238,8 +2339,13 @@ async def model_spec_digest(
         return cached
 
     payload: Dict[str, Any] = {}
+    independent_backends = bool(model.roles) and all(
+        role.backend for role in model.roles
+    )
     for field in ModelSpecBase.model_fields:
         if field in _DIGEST_EXCLUDED_SPEC_FIELDS:
+            continue
+        if independent_backends and field in ROLE_BACKEND_FIELDS:
             continue
         value = getattr(model, field, None)
         if field == "backend_version" and backend_version is not _UNSET:
@@ -2419,6 +2525,8 @@ async def _build_instance_create(
     role: RoleSpec,
     group_id: str,
     digest: str,
+    *,
+    backend_families: Optional[Mapping[str, str]] = None,
 ) -> ModelInstanceCreate:
     """One member row of `role` in the generation `group_id`.
 
@@ -2433,7 +2541,6 @@ async def _build_instance_create(
     download. Those are resolved against the role-effective model here because
     there is nowhere later to do it.
     """
-    name_prefix = ''.join(random.choices(string.ascii_lowercase + string.digits, k=5))
     # Everything decided from a per-role override is decided from this, not
     # from `model`. Projecting only some of the overrides is what admits a
     # group that configures a draft model on decode alone: the engine argument
@@ -2446,11 +2553,11 @@ async def _build_instance_create(
 
         validate_external_pd_membership(
             model.disaggregation.mode.value,
-            get_backend(effective),
+            get_backend_family(model, backend_families, role),
             effective.backend_parameters,
         )
     return ModelInstanceCreate(
-        name=f"{model.name}-{role.name}-{name_prefix}",
+        name=bounded_instance_name(model.name, role.name),
         model_id=model.id,
         model_name=model.name,
         source=model.source,
@@ -2467,7 +2574,7 @@ async def _build_instance_create(
         # role-effective model rather than the Model — a `custom` group may
         # legitimately mix engines.
         backend=get_backend(effective),
-        backend_version=role.backend_version or model.backend_version,
+        backend_version=effective.backend_version,
         role=role.name,
         group_id=group_id,
         spec_digest=digest,
@@ -2475,7 +2582,7 @@ async def _build_instance_create(
             DistributedServers(workloads=[])
             if model.disaggregation is not None
             and role.name in ("prefill", "decode")
-            and get_backend(effective) == BackendEnum.VLLM
+            and get_backend_family(model, backend_families, role) == BackendEnum.VLLM
             and vllm_lb_mode(effective.backend_parameters)
             in ("external", "multi_port_external", "hybrid")
             else None
@@ -2529,7 +2636,10 @@ async def _refresh_static_routers(session, model, generation, spec_moved):
         router_refresh_ready,
     )
 
-    if spec_moved or membership_policy(model) != PDRouterMembershipUpdateEnum.RESTART:
+    if spec_moved:
+        return
+    backend = await router_backend_definition(session, model, cached=True)
+    if membership_policy(model, backend) != PDRouterMembershipUpdateEnum.RESTART:
         return
     routers = pd_membership.router_instances(generation)
     if not routers:
@@ -2551,6 +2661,43 @@ async def _refresh_static_routers(session, model, generation, spec_moved):
         await _release_and_delete(session, changed)
 
 
+async def _form_model_group(
+    session: AsyncSession,
+    model: Model,
+    group_id: str,
+    digest: str,
+    *,
+    backend_families: Optional[Mapping[str, str]] = None,
+) -> None:
+    """Create the initial GPU roles together while the caller holds the parent lock."""
+    pending = []
+    for role in _gpu_roles(model):
+        for _ in range(role.replicas):
+            pending.append(
+                await _build_instance_create(
+                    session,
+                    model,
+                    role,
+                    group_id,
+                    digest,
+                    backend_families=backend_families,
+                )
+            )
+    if not pending:
+        return
+    await ModelInstanceService(session).batch_create(pending)
+    # INFO rather than debug: a group forming is how a group also
+    # re-forms. Nothing on the model row records that its members were
+    # torn down and rebuilt elsewhere — not `stale`, which follows the
+    # spec digest, and not a degradation, which reads current state —
+    # so when an operator asks why a running group moved machines,
+    # this line is the only first-hand evidence there is.
+    logger.info(
+        f"Formed group {group_id} for model {model.name} "
+        f"with {len(pending)} members"
+    )
+
+
 async def _sync_replicas_per_role(
     session: AsyncSession, model: Model
 ) -> Optional[float]:
@@ -2564,6 +2711,7 @@ async def _sync_replicas_per_role(
     nothing is draining. The caller uses it to book the pass that reaps them:
     see `_next_drain_due`.
     """
+    intent = _replica_sync_intent(model)
     instances = await ModelInstance.all_by_field(session, "model_id", model.id)
 
     if model.replicas == 0:
@@ -2572,6 +2720,7 @@ async def _sync_replicas_per_role(
         await _release_and_delete(session, instances)
         return None
 
+    backend_families = await load_model_backend_families(session, model)
     digest = await model_spec_digest(session, model)
 
     # Turning disaggregation ON leaves the previous single-role deployment's
@@ -2593,6 +2742,8 @@ async def _sync_replicas_per_role(
             f"{len(orphans)} instance(s) that predate the group"
         )
         await _release_and_delete(session, orphans)
+        if not await _lock_replica_sync_intent(session, model, intent):
+            return 0
         if any(
             get_model_instance_workloads(instance) is not None for instance in orphans
         ):
@@ -2630,28 +2781,17 @@ async def _sync_replicas_per_role(
         # appear in batches is repeatedly judged incomplete; and the
         # router cannot be in this transaction at all, since it has no peers
         # to render yet (see `_role_dependencies`).
-        pending = []
-        for role in _gpu_roles(model):
-            for _ in range(role.replicas):
-                pending.append(
-                    await _build_instance_create(
-                        session, model, role, group_id, generation_digest
-                    )
-                )
-        if pending:
-            await ModelInstanceService(session).batch_create(pending)
-            # INFO rather than debug: a group forming is how a group also
-            # re-forms. Nothing on the model row records that its members were
-            # torn down and rebuilt elsewhere — not `stale`, which follows the
-            # spec digest, and not a degradation, which reads current state —
-            # so when an operator asks why a running group moved machines,
-            # this line is the only first-hand evidence there is.
-            logger.info(
-                f"Formed group {group_id} for model {model.name} "
-                f"with {len(pending)} members"
-            )
-            generation = await ModelInstance.all_by_field(session, "model_id", model.id)
-            generation = [i for i in generation if i.group_id == group_id]
+        await _form_model_group(
+            session,
+            model,
+            group_id,
+            generation_digest,
+            backend_families=backend_families,
+        )
+        if not await _lock_replica_sync_intent(session, model, intent):
+            return 0
+        generation = await ModelInstance.all_by_field(session, "model_id", model.id)
+        generation = [i for i in generation if i.group_id == group_id]
         # Deliberately no early return: the router still has to be considered
         # below, and it becomes creatable the moment its dependencies report
         # ready — which may already be true on a later pass.
@@ -2691,6 +2831,8 @@ async def _sync_replicas_per_role(
     spec_moved = bool(await model_members_stale(session, model, generation))
 
     for role in model.roles:
+        if not await _lock_replica_sync_intent(session, model, intent):
+            return 0
         have = [i for i in generation if i.role == role.name]
         if len(have) < role.replicas:
             if spec_moved:
@@ -2707,7 +2849,12 @@ async def _sync_replicas_per_role(
                 continue
             pending = [
                 await _build_instance_create(
-                    session, model, role, group_id, generation_digest
+                    session,
+                    model,
+                    role,
+                    group_id,
+                    generation_digest,
+                    backend_families=backend_families,
                 )
                 for _ in range(role.replicas - len(have))
             ]
@@ -2724,6 +2871,8 @@ async def _sync_replicas_per_role(
         elif len(have) > role.replicas:
             await _scale_down_role(session, model, role, have, generation)
 
+    if not await _lock_replica_sync_intent(session, model, intent):
+        return 0
     await _refresh_static_routers(session, model, generation, spec_moved)
     return _next_drain_due(generation)
 
@@ -2812,7 +2961,10 @@ async def _scale_down_role(
         return
 
     now = datetime.now(timezone.utc)
+    intent = _replica_sync_intent(model)
     for candidate in candidates[:excess]:
+        if not await _lock_replica_sync_intent(session, model, intent):
+            return
         instance = candidate.model_instance
         instance.draining_since = now
         await instance.update(session)
@@ -3927,7 +4079,11 @@ def _engine_version_below_recipe_floor(model: Model) -> bool:
     """
     from packaging.version import Version
 
-    from gpustack.schemas.models import role_takes_no_accelerator
+    from gpustack.schemas.models import (
+        role_takes_no_accelerator,
+        role_backend_field,
+        get_engine_version,
+    )
     from gpustack.server.pd_mode_catalog import get_pd_mode
     from gpustack.utils.version import version_in_range
 
@@ -3968,8 +4124,6 @@ def _engine_version_below_recipe_floor(model: Model) -> bool:
     disaggregation = getattr(model, "disaggregation", None)
     if disaggregation is None:
         return False
-    if getattr(model, "image_name", None):
-        return False
 
     mode_name = disaggregation.mode.value
     mode = get_pd_mode(mode_name)
@@ -3979,35 +4133,23 @@ def _engine_version_below_recipe_floor(model: Model) -> bool:
         # never "compatible".
         return False
 
-    # Per role, not per model, and the same expression `_build_instance_create`
-    # writes onto the member row -- `role.backend_version or
-    # model.backend_version` -- because that row is what actually starts. A
-    # group whose model-level pin is fine can still run one decode on a build
-    # that cannot be scaled down, and one is enough: that member is the one
-    # that keeps serving after GPUStack believes it removed it.
-    #
-    # Spelled out rather than taken from `role_effective_model`, which resolves
-    # the identical value: the projection validates a whole Model per role, and
-    # this runs on every reconcile of every PD deployment for one string.
-    #
-    # **Weight-bearing roles only, and the router is the reason that is not
-    # pedantry.** `backend_versions` describes the *engine* -- `>=0.5.7` is a
-    # statement about SGLang -- and the router is the one role whose engine is
-    # genuinely its own: the deploy form keeps an image-and-version section for
-    # it precisely because "a `vllm-router` is not the model's engine". The
-    # built-in recipes run it out of the model's own runner image, so its
-    # version is usually the engine's and comparing them is merely redundant;
-    # a hand-written router image is where it stops being redundant and starts
-    # being wrong, because that version number answers a different question and
-    # would condemn a deployment whose engine is perfectly in range.
-    pinned = {
-        getattr(role, "backend_version", None)
-        or getattr(model, "backend_version", None)
+    # Engine version ranges describe P/D only. Preserve the deployment
+    # baseline for legacy specs; independent engine roles own their version.
+    engine_roles = [
+        role
         for role in (model.roles or [])
         if not role_takes_no_accelerator(model, role.name)
-        and not getattr(role, "image_name", None)
+    ]
+    default_version = get_engine_version(model)
+    default_image = getattr(model, "image_name", None)
+    pinned = {
+        get_engine_version(model, role)
+        for role in engine_roles
+        if not role_backend_field(role, "image_name", default_image)
     }
-    pinned.add(getattr(model, "backend_version", None))
+    if not engine_roles or any(role.backend is None for role in engine_roles):
+        if not default_image:
+            pinned.add(default_version)
 
     return any(
         version_in_range(version, mode.backend_versions) is False
@@ -4028,23 +4170,12 @@ def _pd_pairing_roles(model: Model) -> Tuple[Optional[RoleSpec], Optional[RoleSp
     return prefill, decode
 
 
-def _pairing_unverified(model: Model) -> bool:
-    """Whether a pairing factor was declared on one role and left silent on the
-    other, so admission could not judge it.
-
-    Placement has nothing to do with this one: like
-    `_engine_version_below_recipe_floor` it is a property of the spec and is
-    true from the moment the group is created. What it buys is an honest answer
-    to a question the user believes was already settled -- the pairing
-    pre-check refuses mismatched context windows and tensor parallelisms, so a
-    group that was accepted reads as a group that was checked, and until now a
-    single silent role was enough to make that untrue.
-
-    Not "the pair is wrong". `validation.pd.parameters` spells out why the silent
-    side's value cannot be resolved here for any of these factors, and most
-    deployments this marks are correct. The claim is only that nothing verified
-    them.
-    """
+def _pairing_unverified(
+    model: Model, *, backend_families: Optional[Mapping[str, str]] = None
+) -> bool:
+    """Whether a pairing factor has an unresolved effective value."""
+    if should_skip_model_evaluation(getattr(model, "env", None)):
+        return False
     prefill, decode = _pd_pairing_roles(model)
     if prefill is None or decode is None:
         return False
@@ -4054,84 +4185,8 @@ def _pairing_unverified(model: Model) -> bool:
             decode,
             getattr(model, "backend_parameters", None),
             model=model,
+            backend_families=backend_families,
         )
-    )
-
-
-def _placed_tensor_parallelism(
-    model: Model, role: RoleSpec, instances: Sequence[ModelInstance]
-) -> List[int]:
-    """The tensor parallelism each placed member of this role actually runs.
-
-    A declared `--tensor-parallel-size` is the answer for every member of the
-    role. Absent one, a single-worker member runs the cards it was given --
-    that is `get_auto_parallelism_arguments` in both backends, not a guess --
-    which is precisely the number the spec could not supply at admission.
-
-    Two shapes contribute nothing rather than a number: a member spanning
-    workers, where `cal_distributed_parallelism_arguments` splits the world
-    size into tp and pp further down, and a role that writes dp or pp without
-    tp, which suppresses the injection entirely and falls back to the engine's
-    own default.
-    """
-    parameters = role_parameters(role, getattr(model, "backend_parameters", None))
-    declared = find_last_int_parameter(parameters, PAIRING_TP)
-    if declared is None and find_last_parameter(parameters, PAIRING_ANY_PARALLELISM):
-        return []
-
-    widths: List[int] = []
-    for instance in instances:
-        if instance.role != role.name or instance.worker_id is None:
-            continue
-        if declared is not None:
-            widths.append(declared)
-            continue
-        servers = getattr(instance, "distributed_servers", None)
-        if servers is not None and getattr(servers, "subordinate_workers", None):
-            continue
-        cards = len(getattr(instance, "gpu_indexes", None) or [])
-        if cards:
-            widths.append(cards)
-    return widths
-
-
-def _pairing_tp_misplaced(model: Model, instances: Sequence[ModelInstance]) -> bool:
-    """Whether the cards the members actually got break the recipe's
-    tensor-parallel direction.
-
-    The admission check reads the spec, and for this one factor the spec is
-    routinely silent: a role that writes no parallelism and pins no cards runs
-    whatever the scheduler hands it. That is the gap this closes -- the same
-    rule, applied where the number finally exists.
-
-    Compared at the extremes rather than pairwise, because the router pairs at
-    random: a group is only as good as its narrowest decode against its widest
-    prefill, and one member of each is enough for a transfer to land on the
-    shape the connector cannot serve.
-    """
-    from gpustack.server.pd_mode_catalog import get_pd_mode
-
-    prefill, decode = _pd_pairing_roles(model)
-    if prefill is None or decode is None:
-        return False
-
-    disaggregation = model.disaggregation
-    mode_name = disaggregation.mode.value
-    rule = tensor_parallel_rule(get_pd_mode(mode_name))
-    if rule == PDTensorParallelPairingEnum.ANY:
-        return False
-
-    prefill_widths = _placed_tensor_parallelism(model, prefill, instances)
-    decode_widths = _placed_tensor_parallelism(model, decode, instances)
-    if not prefill_widths or not decode_widths:
-        return False
-
-    if rule == PDTensorParallelPairingEnum.DECODE_GE_PREFILL:
-        return violates_tensor_parallel_direction(
-            rule, prefill_tp=max(prefill_widths), decode_tp=min(decode_widths)
-        )
-    return violates_tensor_parallel_direction(
-        rule, prefill_tp=min(prefill_widths), decode_tp=max(decode_widths)
     )
 
 
@@ -4237,7 +4292,14 @@ async def _degradation_reasons(
         # a routing bug and not as a version pin.
         reasons.append(DegradationReasonEnum.ENGINE_VERSION_BELOW_RECIPE_FLOOR.value)
 
-    if _pairing_unverified(model):
+    # Instance events can reach status sync without resolving the engine roles.
+    backend_families = (
+        await load_model_backend_families(session, model)
+        if model.disaggregation is not None
+        else {}
+    )
+
+    if _pairing_unverified(model, backend_families=backend_families):
         # Spec-only, like the floor above: true from the moment the group is
         # created. It reports an absence rather than a fault -- one role
         # declared a pairing factor, the other went silent, and the silent
@@ -4245,15 +4307,6 @@ async def _degradation_reasons(
         # placement. Worth saying because the pre-check refuses the mismatches
         # it CAN see, so acceptance reads as verification.
         reasons.append(DegradationReasonEnum.PAIRING_UNVERIFIED.value)
-
-    if _pairing_tp_misplaced(model, instances):
-        # The other half of the same gap, and the half that can be answered:
-        # once the members are placed their cards are the tensor parallelism,
-        # so the direction the recipe declares finally applies to a deployment
-        # rather than to a description. Marked and not enforced -- these
-        # members are already running, and taking them down to report their
-        # shape would cost more than the report is worth.
-        reasons.append(DegradationReasonEnum.PAIRING_TP_MISPLACED.value)
 
     return reasons, state_message
 
@@ -4520,7 +4573,8 @@ async def _reconcile_router_membership(
         router_worker_ips,
     )
 
-    policy = membership_policy(model)
+    backend = await router_backend_definition(session, model, cached=True)
+    policy = membership_policy(model, backend)
     if policy == PDRouterMembershipUpdateEnum.RESTART:
         await _record_static_router_membership(session, model, instances)
         return
@@ -4637,7 +4691,11 @@ async def _reconcile_router_membership(
 async def _persist_router_peer_snapshot(
     session, model_identity, router_identity, snapshot
 ):
-    """Write an HTTP observation only while its model, router and peers still match."""
+    """Write an HTTP observation only while its model, router and peers still match.
+
+    Replacement routers publish readiness before the deployment restart guard clears.
+    A stopping router is fenced by its drain marker and runtime identity.
+    """
     from gpustack.server.pd_router_membership import router_worker_ips
 
     try:
@@ -4654,7 +4712,6 @@ async def _persist_router_peer_snapshot(
             model is None
             or model.deleted_at is not None
             or model.updated_at != model_identity[1]
-            or model.restarting_since is not None
             or model.replicas == 0
             or current is None
             or current.deleted_at is not None
@@ -5001,19 +5058,22 @@ async def ensure_route_generic_proxy_router_config(
     model_route: ModelRoute,
     effective_name: str,
     extensions_api: ExtensionsHigressIoV1Api,
-    generic_proxy_enabled: bool,
+    alias_enabled: bool,
 ):
     """
-    Reconcile the single aliasNameMapping entry that maps /model/proxy/<route_id>/...
-    to this route's effective model name. When ``generic_proxy_enabled`` is False
-    (generic proxy disabled or route deleted), the entry is removed and other
-    routes are untouched.
+    Reconcile the single aliasNameMapping entry that maps this route's id to
+    its effective model name. The entry is what ``/model/proxy/<route_id>/...``
+    resolves through, and what the route-id half of a self-routing video job
+    id resolves through (``mcp_handler.async_video_regexes``); the caller
+    decides whether either applies (``mcp_handler.route_alias_enabled``).
+    When ``alias_enabled`` is False the entry is removed and other routes are
+    untouched.
 
     ``effective_name`` is the fully-qualified model name including the
     Org name prefix (e.g. ``org1/qwen3-0.6b``) for non-platform Orgs;
     platform Org keeps the unprefixed ``model_route.name``.
     """
-    route_name = effective_name if generic_proxy_enabled else None
+    route_name = effective_name if alias_enabled else None
     await mcp_handler.ensure_wasm_plugin(
         api=extensions_api,
         name=mcp_handler.gpustack_generic_proxy_router_name,
@@ -5112,6 +5172,13 @@ async def sync_gateway(
         model_route.id,
         options=[selectinload(ModelRoute.route_targets)],
     )
+    if model_route_from_db is not None and event.type != EventType.DELETED:
+        # The reconcile-side refresh of the decision image contract: the
+        # writes that have no route API path of their own (a provider
+        # deleted or retyped under its targets, a target cascading away)
+        # land here through the route event, and the periodic resync covers
+        # the rest. Write-on-difference, so a healthy route is left alone.
+        await refresh_decision_image_input(session, model_route.id)
     destinations = []
     fallback_destinations = []
     if not model_route_from_db:
@@ -5170,13 +5237,18 @@ async def sync_gateway(
     )
     # Generic-proxy router: inject x-higress-llm-model when /model/proxy/<id>/
     # is hit, so the existing main ingress header matcher + fallback chain apply.
+    # A video route needs the same entry for its job follow-ups, whose
+    # self-routing id names the route by id and carries no model of its own.
+    # Read off the fresh row: the category sync that makes a route a video
+    # route lands as a route update the event payload may predate.
     await ensure_route_generic_proxy_router_config(
         cfg=cfg,
         model_route=model_route,
         effective_name=effective_name,
         extensions_api=extensions_api,
-        generic_proxy_enabled=(
-            event_type != EventType.DELETED and bool(model_route.generic_proxy)
+        alias_enabled=(
+            event_type != EventType.DELETED
+            and mcp_handler.route_alias_enabled(model_route_from_db)
         ),
     )
 
@@ -5416,16 +5488,28 @@ class WorkerController:
             # Coalesced updates can hide availability fields behind a label edit.
             # Managed availability is rechecked against current persisted state.
             await self._reconcile_cache_instances(session, worker, event.type)
+            changed = (event.changed_fields or {}).keys()
             availability_changed = event.type == EventType.DELETED or (
                 event.type == EventType.UPDATED
-                and bool({"state", "unreachable"} & (event.changed_fields or {}).keys())
+                and bool({"state", "unreachable"} & changed)
             )
             unavailable = (
                 event.type == EventType.DELETED
                 or self._managed_worker_unavailable(worker)
             )
-            if not availability_changed and not unavailable:
+            maintenance = worker.state == WorkerStateEnum.MAINTENANCE
+            # A later update may replace the field delta for a reconnect.
+            if not (availability_changed or unavailable or maintenance):
                 return
+            legacy_unreachable = worker.unreachable or worker.state in (
+                WorkerStateEnum.UNREACHABLE,
+                WorkerStateEnum.NOT_READY,
+            )
+            reconcile_legacy = legacy_allowed and (
+                event.type == EventType.DELETED
+                or maintenance_inference_path_unavailable(worker)
+                or (not maintenance and availability_changed and legacy_unreachable)
+            )
 
             all_instances = await ModelInstance.all_by_field(
                 session, "cluster_id", worker.cluster_id
@@ -5459,7 +5543,7 @@ class WorkerController:
                                 instance.restart_count or 0,
                                 allow_restart=False,
                             )
-                    elif availability_changed and legacy_allowed:
+                    elif reconcile_legacy:
                         matched_instances.append((instance, match))
             if not matched_instances:
                 return
@@ -5475,26 +5559,19 @@ class WorkerController:
                     )
                 return
 
-            if (
-                worker.unreachable
-                or worker.state == WorkerStateEnum.UNREACHABLE
-                or worker.state == WorkerStateEnum.NOT_READY
-            ):
-                await self.update_impacted_instance_states_to_unreachable(
-                    session,
-                    matched_instances,
-                    worker.name,
-                )
-                return
+            await self.update_impacted_instance_states_to_unreachable(
+                session, matched_instances, worker
+            )
 
     @staticmethod
     def _managed_worker_unavailable(worker: Optional[Worker]) -> bool:
-        if worker is None:
+        if worker is None or worker.deleted_at is not None:
             return True
+        if worker.state == WorkerStateEnum.MAINTENANCE:
+            return maintenance_inference_path_unavailable(worker)
         return (
-            worker.deleted_at is not None
-            or worker.unreachable
-            or worker.state not in (WorkerStateEnum.READY, WorkerStateEnum.MAINTENANCE)
+            worker.unreachable
+            or worker.state != WorkerStateEnum.READY
             or is_offline(worker.heartbeat_time, envs.WORKER_HEARTBEAT_GRACE_PERIOD)[0]
         )
 
@@ -5523,12 +5600,21 @@ class WorkerController:
             await session.commit()
             return
         match = get_model_instance_worker_match(current, worker_id=worker.id)
-        if (
-            not match.matched
-            or (deleted and live_worker is not None and live_worker.deleted_at is None)
-            or (not deleted and not self._managed_worker_unavailable(live_worker))
+        if not match.matched or (
+            deleted and live_worker is not None and live_worker.deleted_at is None
         ):
             await session.commit()
+            return
+        if not deleted and not self._managed_worker_unavailable(live_worker):
+            await self._restore_observed_maintenance_path(session, current, live_worker)
+            return
+        if (
+            not deleted
+            and live_worker is not None
+            and live_worker.deleted_at is None
+            and live_worker.state == WorkerStateEnum.MAINTENANCE
+        ):
+            await self._check_managed_maintenance_paths(session, current, live_worker)
             return
         patch = {}
         message = f"Worker {worker.id} is unavailable."
@@ -5568,6 +5654,55 @@ class WorkerController:
         else:
             await session.commit()
 
+    @staticmethod
+    async def _restore_observed_maintenance_path(session, instance, worker):
+        # A fresh runtime observation and the restored connection can arrive
+        # in either order. Consume the stored observation under the same locks.
+        servers = instance.distributed_servers
+        if (
+            servers is not None
+            and servers.workloads
+            and worker.id in servers.maintenance_pending_worker_ids
+            and not inference_proxy_unavailable(worker)
+            and managed_worker_observed_ready(servers.workloads, worker.id)
+        ):
+            servers = servers.model_copy(deep=True)
+            servers.maintenance_pending_worker_ids.remove(worker.id)
+            await ModelInstanceService(session).update(
+                instance, {"distributed_servers": servers}
+            )
+        else:
+            await session.commit()
+
+    @staticmethod
+    async def _check_managed_maintenance_paths(session, instance, worker):
+        service = ModelInstanceService(session)
+        servers = instance.distributed_servers
+        owners = {endpoint.worker_id for endpoint in model_instance_endpoints(instance)}
+        if servers is None or not servers.workloads or worker.id not in owners:
+            await session.commit()
+            return
+
+        servers = servers.model_copy(deep=True)
+        patch = {"distributed_servers": servers}
+        lost = {worker.id}
+        if await service.managed_maintenance_paths_unavailable(instance, worker):
+            lost = owners
+            patch.update(
+                state=ModelInstanceStateEnum.UNREACHABLE,
+                state_message="No inference endpoint is reachable during worker maintenance",
+            )
+        # Preserve process and headless-member facts. Only the withdrawn API
+        # owners must confirm local readiness before those paths rejoin routing.
+        for workload in servers.workloads:
+            if workload.worker_id in lost:
+                for api in managed_workload_serving_apis(workload):
+                    api.ready = False
+        servers.maintenance_pending_worker_ids = sorted(
+            lost.union(servers.maintenance_pending_worker_ids)
+        )
+        await service.update(instance, patch)
+
     async def _reconcile_cache_instances(
         self, session: AsyncSession, worker: Worker, event_type: EventType
     ) -> None:
@@ -5584,11 +5719,43 @@ class WorkerController:
         self,
         session,
         matched_instances,
-        worker_name,
+        worker: Worker,
     ):
+        worker_name = worker.name
+        maintenance = worker.state == WorkerStateEnum.MAINTENANCE
         instance_names = set()
         subordinate_worker_names = set()
         for instance, match in matched_instances:
+            if maintenance:
+                if not match.is_main_worker:
+                    continue
+                # Each instance update commits and releases the worker lock.
+                # Recheck the shared path before writing the next instance.
+                current = await Worker.one_by_id(
+                    session, worker.id, for_update=True, refresh=True
+                )
+                if (
+                    current is None
+                    or current.deleted_at is not None
+                    or current.cluster_id != worker.cluster_id
+                    or not maintenance_inference_path_unavailable(current)
+                ):
+                    # This worker event no longer applies to any remaining instance.
+                    break
+                restart_count = instance.restart_count
+                instance = await ModelInstance.one_by_id(
+                    session, instance.id, for_update=True, refresh=True
+                )
+                if (
+                    instance is None
+                    or instance.deleted_at is not None
+                    or instance.cluster_id != current.cluster_id
+                    or instance.restart_count != restart_count
+                    or instance.worker_id != current.id
+                    or model_instance_legacy_stop(instance) is not None
+                    or get_model_instance_workloads(instance) is not None
+                ):
+                    continue
             patch = {}
             distributed_servers_changed = False
             if (
@@ -5635,11 +5802,16 @@ class WorkerController:
         if event.type not in (EventType.UPDATED, EventType.DELETED):
             return
         worker: Worker = event.data
-        changed_fields = event.changed_fields
-        if not worker or (not changed_fields and event.type != EventType.DELETED):
+        changed_fields = event.changed_fields or {}
+        if not worker:
             return
         state_changed: Optional[Tuple[Any, Any]] = (changed_fields or {}).get(
             "state", None
+        )
+        # Losing or restoring one serving path can leave the replica count
+        # unchanged. Rebuild from live workers even after coalesced updates.
+        maintenance_path = worker.state == WorkerStateEnum.MAINTENANCE or (
+            state_changed is not None and WorkerStateEnum.MAINTENANCE in state_changed
         )
         proxy_mode_changed: Optional[Tuple[Any, Any]] = (changed_fields or {}).get(
             "proxy_mode", None
@@ -5660,7 +5832,8 @@ class WorkerController:
         # Rank readiness can settle before Worker availability. Its recovery
         # event must wake the model even when no rank facts change afterward.
         should_notify_children = (
-            state_changed is not None
+            maintenance_path
+            or state_changed is not None
             or "unreachable" in (changed_fields or {})
             or proxy_address_changed is not None
             or proxy_mode_changed is not None
@@ -5738,6 +5911,11 @@ class WorkerController:
                 # ``ready_replicas`` has already settled has no other
                 # trigger left.
                 worker_changed_fields = {}
+                if maintenance_path:
+                    worker_changed_fields["worker_inference_path"] = (
+                        None,
+                        maintenance_inference_path_unavailable(worker),
+                    )
                 if address_changes or event.type == EventType.DELETED:
                     worker_changed_fields["worker_address"] = (None, address_changes)
                 if proxy_address_changed is not None:
@@ -5755,15 +5933,22 @@ class WorkerController:
                             data=copied_model,
                         ),
                     )
-                    await notify_model_route_target(
-                        session=session,
-                        model=copied_model,
-                        event=Event(
-                            type=EventType.UPDATED,
-                            data=copied_model,
-                            changed_fields=worker_changed_fields,
-                        ),
-                    )
+                    # The direct notification carries the synthetic
+                    # ``worker_*`` fields, which the bare model event
+                    # above cannot; without them (a plain state or
+                    # unreachable flip) the bare event already reaches
+                    # the route through the Model controller, so a
+                    # direct call here would only double the reconciles.
+                    if worker_changed_fields:
+                        await notify_model_route_target(
+                            session=session,
+                            model=copied_model,
+                            event=Event(
+                                type=EventType.UPDATED,
+                                data=copied_model,
+                                changed_fields=worker_changed_fields,
+                            ),
+                        )
 
 
 class InferenceBackendController:
@@ -6289,12 +6474,15 @@ def _first_resolved_path(
     files: Optional[List[ModelFile]], *, exclude_lora: bool = False
 ) -> Optional[str]:
     """Return the first resolved path among `files`, skipping LoRA files when
-    `exclude_lora` is set. None if no file carries a resolved path."""
+    `exclude_lora` is set. mmproj paths are skipped so a stale or reordered
+    resolved_paths list can never hand the projector to `-m`. None if no file
+    carries a non-mmproj resolved path."""
     for file in files or []:
         if exclude_lora and file.is_lora:
             continue
-        if file.resolved_paths:
-            return file.resolved_paths[0]
+        for path in file.resolved_paths or []:
+            if not is_mmproj_file(path):
+                return path
     return None
 
 
@@ -6382,9 +6570,15 @@ async def _sync_main_worker_ready(
             _is_primary_instance_model_file(file, instance, is_draft_model)
             and not instance.resolved_path
         ):
-            if file.resolved_paths:
-                instance.resolved_path = file.resolved_paths[0]
-            need_update = True
+            # _first_resolved_path skips projector files so a file list that
+            # arrives with the mmproj first cannot seed `-m` with CLIP weights.
+            # Guard on a non-None result: a projector-only file leaves
+            # resolved_path unset, and an unconditional need_update would
+            # re-run the DB update on every subsequent READY sync.
+            resolved = _first_resolved_path([file])
+            if resolved:
+                instance.resolved_path = resolved
+                need_update = True
         if _refresh_instance_download_progress(instance, file, file_ready=True):
             need_update = True
 
@@ -6846,8 +7040,9 @@ class WorkerProvisioningController:
         ssh_key = await Credential.one_by_id(session, worker.ssh_key_id)
         if ssh_key is None:
             raise ValueError(f"SSH key {worker.ssh_key_id} not found")
+        server_url = worker.cluster.server_url or cfg.server_external_url
         user_data = await client.construct_user_data(
-            server_url=worker.cluster.server_url or cfg.server_external_url,
+            server_url=server_url,
             token=worker.cluster.registration_token,
             image_name=get_cluster_image_name(
                 worker.cluster.worker_config,
@@ -6859,6 +7054,7 @@ class WorkerProvisioningController:
             # Providers with no SSH key API embed this in the cloud-config;
             # the ones that have one attach it by id instead and ignore it.
             ssh_public_key=ssh_key.public_key,
+            trace_otlp_endpoint=worker_trace_endpoint(cfg),
         )
         to_create = construct_cloud_instance(worker, ssh_key, user_data.format())
         logger.info(f"Creating cloud instance for worker {worker.name}")
@@ -7208,21 +7404,6 @@ class ClusterController:
             raise
 
 
-def _changed_scalar(value: Any) -> Any:
-    """Normalize a ``changed_fields`` scalar side to its plain value.
-
-    The two producers of change events store different shapes for a
-    scalar column: the local ``find_history`` path records
-    ``(hist.deleted, hist.added)`` — sequences that are empty on the
-    None side of a None↔value transition — while the cross-instance
-    ``detect_changes`` path records a flat ``(old, new)``. Both
-    collapse to the scalar (None included).
-    """
-    if isinstance(value, (tuple, list)):
-        return value[0] if value else None
-    return value
-
-
 async def notify_model_ai_proxy_change(
     session: AsyncSession, model_ids: "Set[int]"
 ) -> None:
@@ -7249,10 +7430,23 @@ async def notify_model_ai_proxy_change(
 
 
 async def notify_model_route_target(session: AsyncSession, model: Model, event: Event):
-    if event.type == EventType.DELETED:
+    # DELETED needs no route-target notification (the delete paths
+    # publish their own events), and CREATED is the subscription replay
+    # burst -- one per existing row at startup -- which the route resync
+    # covers without a per-target fan-out.
+    if event.type != EventType.UPDATED:
         return
-    should_notify = False
-    if event.changed_fields is not None:
+    # A bare event is not evidence that nothing changed. The coordinator
+    # drops ``changed_fields`` on the wire and ``Event`` defaults it to an
+    # empty dict, so a cross-instance arrival is None-or-empty; either
+    # way no field delta will ever appear again, because by the time this
+    # runs the status change-gate has usually absorbed the diff already
+    # -- ``sync_model_status`` wrote ``ready_replicas`` in an earlier
+    # pass. The downstream write is diff-gated (``sync_gateway`` compares
+    # against the live CR), so an extra notification costs one
+    # comparison, not a CR rewrite.
+    should_notify = not event.changed_fields
+    if event.changed_fields:
         # ``native_anthropic_api`` is read where the route's ai-proxy provider
         # entry is built, and that only runs off a route event -- so without it
         # here, flipping the selector would change nothing until the deployment
@@ -7262,14 +7456,9 @@ async def notify_model_route_target(session: AsyncSession, model: Model, event: 
         # has to reach the target even when the RUNNING count did not move
         # (a group whose upstream registration flips, for instance).
         #
-        # The ``worker_*`` fields are synthetic: no column of that name
-        # exists on Model. ``WorkerController._notify_relatives`` passes
-        # them when a TUNNEL worker's proxy address or mode changes,
-        # because the model's destinations are computed from the tunnel
-        # address -- and when the tunnel recovers after
-        # ``ready_replicas`` has already gone back up, the replica-count
-        # path never fires again, so this is the only trigger that
-        # rebuilds the gateway route.
+        # WorkerController._notify_relatives synthesizes the worker_* fields.
+        # In particular, worker_inference_path signals a change in serving
+        # reachability that can affect routing even with the same replica count.
         related_fields = [
             "state",
             "ready_replicas",
@@ -7278,12 +7467,15 @@ async def notify_model_route_target(session: AsyncSession, model: Model, event: 
             "worker_proxy_address",
             "worker_proxy_mode",
             "worker_address",
+            "worker_inference_path",
             "instance_endpoints",
         ]
         for field in related_fields:
             if field in event.changed_fields:
                 should_notify = True
                 break
+    if not should_notify:
+        return
     model: Model = await Model.one_by_id(
         session=session,
         id=model.id,
@@ -7375,6 +7567,16 @@ async def sync_categories_and_meta(session: AsyncSession, model: Model, event: E
             },
             **{k: v for k, v in (route.meta or {}).items() if k in plugin_meta_keys},
         }
+        # The decision image spelling is a property of the route's live
+        # targets, not of the creator model alone: a typesafe provider
+        # target publishes the hosted spelling (it has no Model row), and a
+        # creator that no longer targets its own route must not impose its
+        # spelling. Derived from the targets so the replace publishes what
+        # the route currently adds up to -- including nothing.
+        merged_meta.pop(DECISION_IMAGE_INPUT_META_KEY, None)
+        declared = await derive_decision_image_input(session, route.id)
+        if declared is not None:
+            merged_meta[DECISION_IMAGE_INPUT_META_KEY] = declared
         if route.categories != model.categories or route.meta != merged_meta:
             await ModelRouteService(session).update(
                 model_route=route,
@@ -7557,16 +7759,16 @@ class ModelProviderController:
                     return
         else:
             config_change = changed.get("config")
-            # _changed_scalar normalizes both producer shapes: the local
+            # changed_scalar normalizes both producer shapes: the local
             # find_history path stores ([old], [new]) and the cross-instance
             # detect_changes path stores a flat (old, new).
             old_value = (
-                _changed_scalar(config_change[0])
+                changed_scalar(config_change[0])
                 if config_change and len(config_change) > 0
                 else None
             )
             new_value = (
-                _changed_scalar(config_change[1])
+                changed_scalar(config_change[1])
                 if config_change and len(config_change) > 1
                 else None
             )
@@ -7631,15 +7833,19 @@ class ModelProviderController:
         if "config" not in changed_fields:
             return
 
-        # the changed field "config" must have old and new value, otherwise it's not a valid update event for config change.
-        # index 0 of the tuple is the old value, index 1 is the new value.
-        # each value must be a list with only 1 element as it is a norman field instead of relationship field.
-        old_config = changed_fields["config"][0][0]
-        if isinstance(changed_fields["config"][0][0], BaseModel):
-            old_config = changed_fields["config"][0][0].model_dump()
-        new_config = changed_fields["config"][1][0]
-        if isinstance(changed_fields["config"][1][0], BaseModel):
-            new_config = changed_fields["config"][1][0].model_dump()
+        old_config, new_config = (
+            changed_scalar(side) for side in changed_fields["config"]
+        )
+        old_config = (
+            old_config.model_dump()
+            if isinstance(old_config, BaseModel)
+            else old_config or {}
+        )
+        new_config = (
+            new_config.model_dump()
+            if isinstance(new_config, BaseModel)
+            else new_config or {}
+        )
 
         # use hardcoded fields to determine whether to notify.
         # For ProviderConfigType, including:
@@ -7656,6 +7862,8 @@ class ModelProviderController:
             "difyApiUrl",
             "claudeCustomUrl",
             "qwenDomain",
+            # a typesafe endpoint decides the same registry attributes
+            "endpoint",
         ]
         for field in related_fields:
             if old_config.get(field) != new_config.get(field):
@@ -7870,8 +8078,8 @@ class ModelRouteTargetController:
                     await notify_model_ai_proxy_change(
                         session,
                         {
-                            _changed_scalar(old_model_id),
-                            _changed_scalar(new_model_id),
+                            changed_scalar(old_model_id),
+                            changed_scalar(new_model_id),
                         },
                     )
         except Exception as e:
@@ -7999,6 +8207,12 @@ class ModelRouteController:
         self._gateway_namespace = cfg.gateway_namespace
         self._k8s_config = get_async_k8s_config(cfg=cfg)
         self._disable_gateway = cfg.gateway_mode == GatewayModeEnum.disabled
+        self._resync_task: Optional[asyncio.Task] = None
+        # One reconcile at a time: the resync task and the subscription
+        # loop below both drive ``_reconcile``, whose diff-gated writes
+        # are read-compare-write on the shared gateway CRs. Interleaving
+        # two passes lets a stale comparison clobber a fresher write.
+        self._reconcile_lock = asyncio.Lock()
 
     async def start(self):
         if not self._disable_gateway:
@@ -8006,12 +8220,135 @@ class ModelRouteController:
             self._networking_api = k8s_client.NetworkingV1Api(base_client)
             self._higress_extension_api = ExtensionsHigressIoV1Api(base_client)
             self._networking_istio_api = NetworkingIstioIoV1Alpha3Api(base_client)
+            # No synchronous first pass: the subscription below replays a
+            # CREATED event per existing route, and the server's startup
+            # cleanup retires orphaned artifacts -- only the periodic
+            # repair loop is added here.
+            self._resync_task = asyncio.create_task(self._resync_loop())
 
-        async for event in ModelRoute.subscribe(source="model_route_controller"):
+        try:
+            async for event in ModelRoute.subscribe(source="model_route_controller"):
+                try:
+                    async with self._reconcile_lock:
+                        await self._reconcile(event)
+                except Exception as e:
+                    logger.exception(f"Failed to reconcile model route: {e}")
+        finally:
+            if self._resync_task is not None:
+                self._resync_task.cancel()
+                await asyncio.gather(self._resync_task, return_exceptions=True)
+
+    async def _resync_loop(self):
+        interval = GATEWAY_ROUTE_RESYNC_INTERVAL_SECONDS
+        if interval <= 0:
+            return
+        while True:
+            await asyncio.sleep(interval)
             try:
-                await self._reconcile(event)
+                await self._resync_all_routes()
             except Exception as e:
-                logger.exception(f"Failed to reconcile model route: {e}")
+                logger.warning("Periodic gateway route resync failed: %s", e)
+
+    async def _resync_all_routes(self):
+        """Reconcile every live route once; the periodic loop drives it.
+
+        Write-on-difference like ``ModelRouteTargetController._resync_all_targets``:
+        each pass rides the ordinary ``_reconcile``, whose gateway writes
+        compare against the live CRs, so a healthy fleet reads and writes
+        nothing.
+        """
+        try:
+            # The id snapshot only seeds the sweep. Each row is re-read
+            # under the reconcile lock below, so a rename or a config
+            # edit that lands mid-sweep is written with its new values
+            # rather than the stale snapshot.
+            async with async_session() as session:
+                route_ids = [
+                    route.id
+                    for route in await ModelRoute.all_by_fields(
+                        session, fields={"deleted_at": None}
+                    )
+                ]
+            for route_id in route_ids:
+                try:
+                    async with self._reconcile_lock:
+                        async with async_session() as session:
+                            route = await ModelRoute.one_by_id(session, route_id)
+                        if route is None or route.deleted_at is not None:
+                            continue
+                        await self._reconcile(Event(type=EventType.UPDATED, data=route))
+                except Exception as e:
+                    logger.error(
+                        "Gateway route resync failed for route %s: %s",
+                        route_id,
+                        e,
+                    )
+            await self._cleanup_orphan_gateway_artifacts()
+        except Exception as e:
+            # Never fatal: the event-driven path keeps working regardless.
+            logger.warning("Gateway route resync failed: %s", e)
+
+    async def _cleanup_orphan_gateway_artifacts(self) -> None:
+        """Retire gateway artifacts whose route row no longer exists.
+
+        A DELETED event lost to a restart or a subscription gap leaves
+        the ingress, the fallback filter, the mapper match rules and the
+        generic-proxy entries behind with no row left for any sweep to
+        reference; enumerating what this controller manages on the
+        gateway retires them. The same set as the server's startup
+        cleanup, on an interval.
+        """
+        try:
+            async with self._reconcile_lock:
+                async with async_session() as session:
+                    routes = await ModelRoute.all_by_fields(
+                        session, fields={"deleted_at": None}
+                    )
+                live = [route for route in routes if route.deleted_at is None]
+                expected = [
+                    mcp_handler.model_route_ingress_name(route.id) for route in live
+                ]
+                # FallbackPlugin creates a companion "...fallback.internal"
+                # ingress per route that shares the route ingress prefix
+                # and the managed labels; keep it out of the orphan set
+                # the same way the startup cleanup does. Listing the
+                # fallback name for every live route is conservative: a
+                # name with no ingress behind it never matches.
+                expected += [mcp_handler.fallback_ingress_name(n) for n in expected]
+                await mcp_handler.cleanup_ingresses(
+                    namespace=self._config.get_namespace(),
+                    expected_names=expected,
+                    config=self._k8s_config,
+                    cleanup_prefix=mcp_handler.model_route_ingress_prefix,
+                    reason="orphaned",
+                    networking_api=self._networking_api,
+                )
+                await mcp_handler.cleanup_fallback_filters(
+                    namespace=self._config.get_namespace(),
+                    expected_names=expected,
+                    cleanup_prefix=mcp_handler.model_route_ingress_prefix,
+                    reason="orphaned",
+                    networking_istio_api=self._networking_istio_api,
+                )
+                await mcp_handler.cleanup_model_mapper(
+                    namespace=self._config.gateway_namespace,
+                    expected_ingresses=mcp_handler.route_rule_ingress_names(
+                        [route.id for route in live],
+                        resource_namespace=self._config.get_namespace(),
+                        gateway_namespace=self._config.gateway_namespace,
+                    ),
+                    config=self._k8s_config,
+                    api=self._higress_extension_api,
+                )
+                await mcp_handler.cleanup_generic_proxy_router(
+                    routes=live,
+                    k8s_config=self._k8s_config,
+                    namespace=self._config.gateway_namespace,
+                    api=self._higress_extension_api,
+                )
+        except Exception as e:
+            # Never fatal: the next interval retries.
+            logger.warning("Gateway orphan artifact cleanup failed: %s", e)
 
     async def _sync_targets(self, session: AsyncSession, event: Event) -> bool:
         if event.type == EventType.DELETED:

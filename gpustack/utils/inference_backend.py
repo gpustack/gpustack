@@ -1,0 +1,192 @@
+"""Resolve backend definitions within the deployment owner's scope."""
+
+from typing import Dict, Iterable, List, Mapping, Optional
+
+from sqlmodel.ext.asyncio.session import AsyncSession
+
+from gpustack.schemas.inference_backend import (
+    InferenceBackend,
+    VersionConfigDict,
+    is_built_in_backend,
+)
+from gpustack.schemas.models import (
+    BackendEnum,
+    ModelSpecBase,
+    RoleNameEnum,
+    get_backend,
+)
+
+ScopedBackendFamilies = Mapping[Optional[int], Mapping[str, str]]
+
+_IDENTITY_FIELDS = {
+    'backend_name',
+    'owner_principal_id',
+    'version_configs',
+    'id',
+    'created_at',
+    'updated_at',
+    'deleted_at',
+}
+
+
+def merge_backend_definitions(
+    platform: Optional[InferenceBackend], owner: Optional[InferenceBackend]
+) -> Optional[InferenceBackend]:
+    """Merge one owner's overrides over Platform defaults without mutating rows."""
+    if owner is None:
+        return platform
+    if platform is None:
+        return owner
+    # A pydantic copy of a table model shares its SQLAlchemy InstanceState.
+    # Revalidation creates a transient object that cannot dirty the source row.
+    merged = InferenceBackend.model_validate(owner.model_dump())
+    for name in type(owner).model_fields:
+        if name not in _IDENTITY_FIELDS and getattr(merged, name) is None:
+            setattr(merged, name, getattr(platform, name))
+    # Shared catalogs use union semantics: an Org's disabled override must not
+    # hide a Platform-enabled backend or its shared versions.
+    merged.enabled = bool(owner.enabled) or bool(platform.enabled)
+    merged.is_built_in = owner.is_built_in or platform.is_built_in
+    merged.version_configs = VersionConfigDict(
+        root={
+            **(platform.version_configs.root if platform.version_configs else {}),
+            **(owner.version_configs.root if owner.version_configs else {}),
+        }
+    )
+    return merged
+
+
+async def load_backend_definition(
+    session: AsyncSession,
+    backend_name: str,
+    owner_principal_id: Optional[int],
+    *,
+    cached: bool = False,
+) -> Optional[InferenceBackend]:
+    """Load a Platform definition and its override for the given owner."""
+    if cached:
+        scopes = {
+            backend.owner_principal_id: backend
+            for backend in await InferenceBackend.cached_all()
+            if backend.backend_name == backend_name
+            and backend.owner_principal_id in (None, owner_principal_id)
+        }
+        platform = scopes.get(None)
+        owner = (
+            scopes.get(owner_principal_id) if owner_principal_id is not None else None
+        )
+    else:
+        platform = await InferenceBackend.one_by_fields(
+            session, {'backend_name': backend_name, 'owner_principal_id': None}
+        )
+        owner = (
+            await InferenceBackend.one_by_fields(
+                session,
+                {
+                    'backend_name': backend_name,
+                    'owner_principal_id': owner_principal_id,
+                },
+            )
+            if owner_principal_id is not None
+            else None
+        )
+    return merge_backend_definitions(platform, owner)
+
+
+def independent_engine_backends(model: ModelSpecBase) -> List[str]:
+    """List distinct independent backend definitions used by the deployment."""
+    names = [get_backend(model)]
+    names.extend(
+        role.backend
+        for role in model.roles or []
+        if role.backend and role.name != RoleNameEnum.ROUTER.value
+    )
+    return [name for name in dict.fromkeys(names) if not is_built_in_backend(name)]
+
+
+async def load_model_backend_definitions(
+    session: AsyncSession,
+    model: ModelSpecBase,
+    owner_principal_id: Optional[int],
+    *,
+    cached: bool,
+) -> List[Optional[InferenceBackend]]:
+    """Load distinct independent engine definitions in the given owner scope."""
+    return [
+        await load_backend_definition(session, name, owner_principal_id, cached=cached)
+        for name in independent_engine_backends(model)
+    ]
+
+
+def backend_family_from_definition(
+    backend_name: str,
+    definition: Optional[InferenceBackend],
+    *,
+    role: Optional[str] = None,
+) -> str:
+    """Keep built-in and router identities independent of engine declarations."""
+    if not backend_name or is_built_in_backend(backend_name) or role == "router":
+        return backend_name
+    if definition is None or definition.backend_name != backend_name:
+        return backend_name
+    return definition.backend_family or backend_name
+
+
+async def resolve_backend_family_name(
+    session: AsyncSession,
+    backend_name: str,
+    owner_principal_id: Optional[int],
+    *,
+    cached: bool = True,
+) -> str:
+    """Resolve one engine family in the deployment owner's scope."""
+    if not backend_name or is_built_in_backend(backend_name):
+        return backend_name
+    definition = await load_backend_definition(
+        session, backend_name, owner_principal_id, cached=cached
+    )
+    return backend_family_from_definition(backend_name, definition)
+
+
+async def load_model_backend_families(
+    session: AsyncSession,
+    model: ModelSpecBase,
+    owner_principal_id: Optional[int] = None,
+    *,
+    cached: bool = True,
+) -> Dict[str, BackendEnum]:
+    """Return declared families for the deployment and its engine roles."""
+    owner = (
+        owner_principal_id
+        if owner_principal_id is not None
+        else getattr(model, "owner_principal_id", None)
+    )
+    definitions = await load_model_backend_definitions(
+        session, model, owner, cached=cached
+    )
+    return {
+        definition.backend_name: definition.backend_family
+        for definition in definitions
+        if definition is not None and definition.backend_family is not None
+    }
+
+
+async def load_scoped_backend_families(
+    session: AsyncSession, models: Iterable[ModelSpecBase]
+) -> Dict[Optional[int], Dict[str, BackendEnum]]:
+    """Resolve each backend once per owner for a batch of deployments."""
+    names_by_owner: Dict[Optional[int], set[str]] = {}
+    for model in models:
+        owner = getattr(model, "owner_principal_id", None)
+        names_by_owner.setdefault(owner, set()).update(
+            independent_engine_backends(model)
+        )
+    result = {}
+    for owner, names in names_by_owner.items():
+        families = {}
+        for name in sorted(names):
+            family = await resolve_backend_family_name(session, name, owner)
+            if family != name:
+                families[name] = BackendEnum(family)
+        result[owner] = families
+    return result

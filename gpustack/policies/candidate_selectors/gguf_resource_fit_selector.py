@@ -28,11 +28,14 @@ from gpustack.schemas.models import (
     Model,
     ModelInstanceSubordinateWorker,
     is_image_model,
+    get_backend,
+    require_backend_family,
 )
 from gpustack.schemas.workers import Worker
 from gpustack.utils.command import find_parameter
 from gpustack.utils.convert import safe_int
 from gpustack.utils.gpu import parse_gpu_id, group_gpu_ids_by_worker
+from gpustack.utils.inference_backend import ScopedBackendFamilies
 from gpustack.utils.unit import byte_to_gib
 
 logger = logging.getLogger(__name__)
@@ -79,10 +82,16 @@ class GGUFResourceFitSelector(ScheduleCandidatesSelector):
         cache_dir: Optional[str] = None,
         *,
         resource_view: ResourceView,
+        backend_family: Optional[str] = None,
+        families_by_owner: Optional[ScopedBackendFamilies] = None,
     ):
         self._initialize_basic_data(
             model, model_instances, cache_dir, resource_view=resource_view
         )
+        self._backend_family = require_backend_family(
+            get_backend(model), backend_family
+        )
+        self._families_by_owner = families_by_owner or {}
         self._initialize_cached_claim_data()
         self._initialize_model_parameters(model)
         self._initialize_selected_gpu_ids()
@@ -157,7 +166,12 @@ class GGUFResourceFitSelector(ScheduleCandidatesSelector):
                 model.backend_parameters, ["ngl", "gpu-layers", "n-gpu-layers"]
             )
             if _param_gpu_layers:
-                self._param_gpu_layers = safe_int(_param_gpu_layers, default=None)
+                gpu_layers = safe_int(_param_gpu_layers, default=None)
+                # llama.cpp reads -1 as "auto", which leaves the layer count to
+                # the estimate, and -2 as "all", which _set_model_parameters
+                # resolves to the model's layer count.
+                if gpu_layers is not None and (gpu_layers >= 0 or gpu_layers == -2):
+                    self._param_gpu_layers = gpu_layers
 
             _param_ctx_size = find_parameter(
                 self._model.backend_parameters, ["ctx-size", "c"]
@@ -352,7 +366,9 @@ class GGUFResourceFitSelector(ScheduleCandidatesSelector):
         return note
 
     def _set_model_parameters(self):
-        if self._param_gpu_layers and self._param_gpu_layers > self._total_layers:
+        if self._param_gpu_layers == -2 or (
+            self._param_gpu_layers and self._param_gpu_layers > self._total_layers
+        ):
             self._param_gpu_layers = self._total_layers
 
     def _set_messages(self, candidates: List[ModelInstanceScheduleCandidate]):
@@ -2276,6 +2292,7 @@ class GGUFResourceFitSelector(ScheduleCandidatesSelector):
             offload,
             workers=self._workers,
             cache_dir=self._cache_dir,
+            backend_family=self._backend_family,
             **kwargs,
         )
 

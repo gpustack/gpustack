@@ -28,11 +28,101 @@ Tek bir GPU veya istemleri ve nesilleri kısa olan bir iş yükü, onsuz genelli
 4. İki tarafın farklı olduğu rol başına ayarları geçersiz kılın. Miras olarak kalan her alan, dağıtım düzeyindeki değeri alır, dolayısıyla yalnızca farkların yazılması gerekir.
 5. Kaydet.
 
-Yönlendirici sizin için yönetilir: görüntüsü, komutu, eş adresleri ve sağlık yolu, hepsi modun tarifinden gelir, dolayısıyla form bunları istemez. İstediği şey, bir tarifin bilemeyeceği şeydir - yönlendiricinin kendi argümanları ve ortamı - ve platformun türettiği bağlantı argümanları aynı listeye eklenir, böylece ona güvenmek yerine neyin oluşturulduğunu görebilirsiniz. Dokunmadan bıraktığınız bir satır kaydetme sırasında tekrar bırakılır ve sunucu onu oluşturmaya devam eder.
+### Rollere özel bağımsız arka uçlar { #independent-role-backends }
 
-Yönlendirici yapısal olarak tek kopya olduğundan ayarlanacak bir sayı yoktur: bir saniye, önek önbelleğini böler ve gruba iki adres verir.
+Prefill, Decode ve Router farklı arka uçlar, sürümler ve imajlar kullanabilir.
+**Dağıtım varsayılanları**, dağıtım formunun üst kısmındaki arka uç ayarlarıdır.
 
-Kendi yönlendiricinizi kullanacaksanız `custom` modunu seçin; imajı ve çalıştırma komutunu yönlendirici rolünde değil **dağıtımda** ayarlayın. Rol ikisini de devralır. Tek imaj hem yönlendiriciyi hem motoru içerir ve role göre uygun bileşeni başlatır. Böylece imajı iki yerde belirtmekle aynı iş yapılır, ancak ikinci bir ayarı eşzamanlı tutmak gerekmez.
+**Ayarları devralma veya bir rolü ayrı yapılandırma**
+
+- Dağıtımın arka ucunu, sürümünü ve imajını kullanmak için **Dağıtım ayarlarını devral** seçeneğini koruyun.
+- Bir rolü ayrı yapılandırmak için o rolün ayarlarından bir arka uç seçin. Rolün arka ucu, sürümü, imajı ve komutu artık ayrı bir ayar kümesi oluşturur. Dağıtım varsayılanlarında sonradan yapılan değişiklikler bu kümeyi değiştirmez.
+
+Örneğin, Prefill ve Decode vLLM kullanmaya devam ederken Router, yönlendirme için kaydettiğiniz bir arka ucu kullanabilir.
+
+**Hangi ayar önceliklidir?**
+
+Bir rol için arka uç seçtikten sonra aşağıdaki kurallar uygulanır. Öncelik listelerinde kullanılabilir ilk değer esas alınır.
+
+| Ayar | Kural |
+| --- | --- |
+| Sürüm | Rol için seçilen sürüm kullanılır. **Auto**, bu rolün arka ucunun bir sürüm seçmesini sağlar; dağıtımın sürümünü kullanmaz. |
+| İmaj | Rol için girilen imaj → arka uç/sürüm yapılandırmasındaki imaj → uyumlu GPUStack runner imajı. Girdiğiniz imajı kendi tag veya digest değeri tanımlar. |
+| Prefill / Decode komutu | Rol için girilen komut önceliklidir. Girilmemişse GPUStack, seçilen çıkarım arka ucunun normal başlatma davranışını kullanır. |
+
+Doğrudan bir imaj belirtmek için **Custom** seçin. Prefill ve Decode için bir çalıştırma komutu da gerekir. Router, aşağıdaki komut önceliğini kullanır.
+
+**Router komut önceliği**
+
+GPUStack kaynakları aşağıdaki sırayla kontrol eder ve kullanılabilir ilk komutu kullanır:
+
+1. Router rolü için girilen çalıştırma komutu.
+2. Router için seçilen sürümün yapılandırmasında tanımlanan çalıştırma komutu.
+3. Router için seçilen arka ucun varsayılan çalıştırma komutu.
+4. PD tarifinin ürettiği Router komutu.
+
+Bu sıradaki ikinci ve üçüncü maddeler, Router rolünün kendisi için seçilen arka uçtan gelir. Yerleşik, topluluk tarafından sağlanan ve kullanıcı tarafından kaydedilen arka uçlarda aynı sıra geçerlidir. Yalnızca Router imajını değiştirmek bu komut önceliğini korur. Bu kaynakların hiçbiri bir komut sağlamıyorsa dağıtım kaydedilemez.
+
+**Arka uç parametreleri ve ortam değişkenleri**
+
+Bunlar arka uç, sürüm, imaj ve komuttan ayrı yapılandırılır:
+
+- **Parametreler:** Prefill veya Decode rolünün kendi listesi dağıtımın listesinin yerini alır. Router kendi parametre listesini kullanır ve bunu Router komutuna ekler. Bir arka uç seçildiğinde varsayılan parametreleri forma doldurulur; başlangıçta hangi parametrelerin aktarılacağını rolün kaydedilmiş listesi belirler.
+- **Ortam değişkenleri.** Dağıtım düzeyinde ortam değişkenleri tanımlandığında her rol için bir mod seçilebilir. Yeni rollerin varsayılanı **Devral ve geçersiz kıl** seçeneğidir.
+    - **Devral ve geçersiz kıl** (`env_mode: merge`), dağıtım ve rol değişkenlerini birleştirir. Aynı adlı değişkenler için rolün değeri kullanılır.
+    - **Yalnızca rol değişkenlerini kullan** (`env_mode: replace`), rolün kendi değişken haritasını kullanır. Boş bir harita, bu role kullanıcı tanımlı değişken aktarmaz.
+
+    Dağıtımda ortam değişkeni bulunmadığında ve mod seçici gizlendiğinde de seçilen mod kaydedilir. `env_mode` atlanırsa veya `null` ise rolün `env: null` değeri dağıtım değişkenlerini devralır. `{}` dahil açıkça belirtilmiş bir harita dağıtım değişkenlerinin tamamının yerini alır.
+
+    Prefill ve Decode formlarına yüklenen arka uç varsayılanları rol değerleri olarak kaydedilir. Router her değişken için sırasıyla rolün etkin ortamına, seçilen arka uç sürümüne, arka uç varsayılanlarına ve geçerliyse PD tarifi varsayılanlarına bakar. İlk kullanılabilir değer geçerlidir.
+
+Prefill ve Decode rollerinin kullandığı arka uçlar ve sürümler, seçilen PD tarifinin gereksinimlerini karşılamalıdır. Sağladığınız her imaj gerekli başlatma programını içermeli ve eşleşen konektör protokolünü desteklemelidir.
+
+### Router çalışma zamanı komut şablonları { #runtime-router-command-arguments }
+
+Rol veya arka uç komutu tüm bayrakları belirler. GPUStack P/D hazır olduğunda çalışma zamanı verilerini doldurur ve şema bayraklarını eklemez. İkisi de komut sağlamıyorsa PD şemasının varsayılan komutu ve üyelik politikası kullanılır. Şablonlar `custom` PD modunda da çalışır.
+
+- `{{worker_ip}}` bu Router’ın Worker IP adresidir; `{{port}}` ayrılan servis portudur; `{{ports.prometheus}}` tarif ayırıyorsa adlandırılmış porttur.
+- `prefill` / `decode` geçerli gruptaki tüm hazır uç noktaları kararlı adres sırasıyla içerir. Her öğenin alanları: `ip`, `port`, `url`, `ports`. Adlandırılmış portlar her uç noktaya aittir; örneğin `{{p.ports.bootstrap}}`.
+- `prefill_urls` / `decode_urls` şu işlemi destekleyen URL listeleridir: `join`.
+
+İki prefill ve iki decode uç noktası varsa her döngü iki argüman grubu üretir. Bayrakları ve dinleme adresini kullandığınız programa göre değiştirebilirsiniz. vLLM NIXL örneği:
+
+```text
+vllm-router --vllm-pd-disaggregation --kv-connector nixl
+  --host 0.0.0.0 --port {{port}}
+  --prometheus-host 0.0.0.0 --prometheus-port {{ports.prometheus}}
+  {% for p in prefill %}
+    --prefill {{p.url}}
+  {% endfor %}
+  {% for d in decode %}
+    --decode {{d.url}}
+  {% endfor %}
+```
+
+Virgülle ayrılmış uç nokta listelerini kabul eden bir program için:
+
+```text
+my-router --listen {{worker_ip}} --listen-port {{port}}
+  --prefill-endpoints "{{prefill_urls | join(',')}}"
+  --decode-endpoints "{{decode_urls | join(',')}}"
+```
+
+Yalnızca değişken değerleri, uç nokta/URL listelerinde tek seviyeli döngüler ve sabit ayırıcıyla URL birleştirme desteklenir. Bilinmeyen adlar ve desteklenmeyen sözdizimi kayıtta reddedilir; bulunamayan adlandırılmış portlar başlatmayı durdurur. İşlev çağrıları, içe aktarma, koşullar, iç içe döngüler ve diğer filtreler desteklenmez. Yeni satırlar argümanları ayırır; bu, örtük shell çalıştırmayan bir argv şablonudur. Boşluk veya tırnak içeren değerler tek argüman olarak kalır.
+
+Şablonlar, `{{ROUTER_CONFIG}}` gibi açıkça yapılandırılmış ortam değişkenlerine de başvurabilir. Router, seçilen modun belirlediği etkin ortamı kullanır. Katalog varsayılanları daha düşük öncelikle uygulanır. Aynı adlı çalışma zamanı şablon değişkenleri önceliklidir.
+
+Router üst imajı ve sürümü devralır ancak hiçbir PD modunda üst çıkarım komutunu devralmaz. Bağımsız seçilen arka uç, sürümün `run_command` veya `default_run_command` değerini normal entrypoint ve argüman anlamıyla sağlar. Rolün `run_command` değeri tam başlatma komutudur ve entrypoint değerini geçersiz kılar. `custom` PD modu dahil hiçbir komut kaynağı yoksa kayıt eksik Router komutu hatasıyla reddedilir.
+
+Komutun sabit metni POSIX tırnak kurallarını izler. Düzenli ifade veya yollardaki ters eğik çizgileri korumak için aşağıdaki gibi tek tırnak kullanın:
+
+```text
+my-router --regex '\d+\s+' --config 'C:\models\router.json' --port {{port}}
+```
+
+Dağıtım özgün şablonu saklar; örnek yapılandırma anlık görüntüsüne açılmış komut kaydedilir. Eş verilerine başvuran komutlar, üyeler veya yeniden başlatma nesilleri değiştiğinde yeniden açılır ve Router yeniden oluşturulur. Eş verisi kullanmayan özel komutlar elle üyelik güncellemesi gerektirir; GPUStack bayraklardan üyelik API’si çıkarmaz.
+
+Router veya dağıtım imajı açıkça belirtildiğinde tam komut imajın uygulama ENTRYPOINT ayarını geçersiz kılar; imaj içinde shell gerekmez.
 
 ## Bir grup nasıl başlar? { #how-a-group-starts }
 
@@ -43,6 +133,12 @@ Sıralama tesadüfi değildir ve bilmeye değer çünkü bir grup geldiğinde g�
 3. Yönlendirici açıldığında grubun uç noktası kaydedilir. Yalnızca yönlendirici kayıtlıdır; önceden doldurma ve kod çözme üyeleri, kendi bağlantı noktalarında OpenAI şeklindeki bir API'ye hizmet eder, ancak hiçbiri bir isteğin tamamını tek başına yanıtlayamaz.
 
 Bu nedenle bir grup servis yapmadan önce bir süre `Partially ready` bildirir ve bu bir hatadan ziyade normal yoldur.
+
+### Router CPU yerleşimi { #router-cpu-placement }
+
+GPUStack, Router'ın CPU isteğini (varsayılan 2 çekirdek), Worker'ın bildirdiği kapasiteden diğer PD Router rezervasyonlarını düşerek kontrol eder. CPU, konteyner oluşturulmadan önce, yerleşim kesinleştiğinde ayrılır. CPU kapasitesi bildirmeyen Worker'lar seçilmez. Eski sürümlerde CPU rezervasyonu olmayan örnekler yeniden yerleştirildiklerinde hesaba katılır.
+
+Bu hesap yalnızca GPUStack rezervasyonlarını kapsar; Kubernetes düğümünün boş kapasitesini göstermez. Kubelet Pod'u `OutOfcpu` ile reddederse GPUStack nedeni saklar. Hata durumunda yeniden başlatma etkinse ve Worker durdurma onayını destekliyorsa GPUStack eski Pod'un kaldırılmasını bekler ve geçerli kurtarma döngüsünde Router'ı henüz reddetmemiş uygun Worker'ları tercih eder. Tüm uygun Worker'lar denendiğinde, bekleme süresinden sonra yeni bir döngü başlayabilir. Kademeli yükseltme sırasında durdurma onayını desteklemeyen Worker aynı düğümde yeniden dener.
 
 ## Bir grubun durumunu okuma { #reading-a-groups-state }
 
@@ -72,7 +168,7 @@ Değişikliği uygulamak için dağıtımda `Restart` kullanın. Grubun tamamı 
 | `restart` | vLLM Mooncake | GPUStack, eklenen GPU üyeleri hazır olduğunda yönlendiricinin yerini alır, başlangıç eşlerini ve önyükleme meta verilerini yeniler. Kaldırılan veya yeniden başlatılan üyeler, her iki tarafta da kullanılabilir bir eş bulunduğunda yenilemeyi tetikler. Hayatta kalan GPU örnekleri çalışmaya devam ediyor ancak hizmet kısa süreliğine kullanılamıyor ve yayın sırasındaki istekler başarısız olabilir. |
 | `manual` | Özel | Operatör, yönlendirici eşlerini ve önyükleme meta verilerini günceller ve gerektiğinde yönlendiriciyi yeniden başlatır. |
 
-Kullanıcının belirlediği yönlendirici çalıştırma komutu, seçilen mod otomatik güncellemeyi desteklese bile üyeliğin elle yönetilmesini gerektirir. Dağıtım formu ve replika düzenleyicisi katalogdaki politikayı gösterir. Örnek silinirken de kurtarma için yönlendirici değişimi veya operatör müdahalesi gerekiyorsa uyarı gösterilir.
+Çalışma zamanı argüman yer tutucuları içermeyen statik Router komutu, üyeliği elle yönetir. Yer tutuculu komutlar yukarıdaki güncelleme kurallarını kullanır. Dağıtım formu ve replika düzenleyicisi katalogdaki politikayı gösterir. Örnek silinirken de kurtarma için yönlendirici değişimi veya operatör müdahalesi gerekiyorsa uyarı gösterilir.
 
 Statik yönlendirici anlık görüntüleri, örnek kimliğini, yeniden başlatma oluşturmayı, HTTP adresini ve adlandırılmış bağlantı noktalarını içerir. Aynı adreste değiştirme veya yeniden başlatma bu nedenle Mooncake önyükleme meta verilerini yenilemeye devam eder. Anlık görüntüsü olmayan mevcut yönlendiriciler, eşleri hazır olduğunda bir kez değiştirilir.
 
@@ -114,14 +210,20 @@ Bir grubun üyelerinin ana bilgisayar ağı, ana bilgisayar bağlantı noktası,
 
 ### KV Aktarım Arayüzü { #the-kv-transfer-interface }
 
-KV önbelleği her istekte ağ üzerinden geçer ve geçtiği arayüz önemlidir. Kendi başına bırakıldığında, taşıma katmanı mutlu bir şekilde bir konteyner köprüsünü (`docker0`, `br-*`, `flannel.1`) alacak ve eşin ulaşamayacağı bir adresin reklamını yapacaktır; bu, bir yapılandırma hatası olarak değil, el sıkışma sırasında bir bağlayıcı hatası olarak başarısız olur.
+Yerleşik vLLM NIXL ve SGLang NIXL dağıtımlarında UCX, `docker0`, `br-*` veya `flannel.1` gibi bir konteyner köprüsü seçebilir. UCX karşı ucun erişemeyeceği bir adres duyurursa el sıkışması başarısız olur. GPUStack, her çalışanın KV aktarım arayüzünü aşağıdaki öncelik sırasına göre seçer.
 
-GPUStack, çalışan başına arayüzü türetir:
+1. **İşçi Düğümü Düzenle** penceresindeki **KV Aktarım Arayüzü**.
+2. Çalışanın başlangıç ayarı (`--kv-transfer-ifname`, `GPUSTACK_KV_TRANSFER_IFNAME` veya çalışanın yerel YAML dosyasındaki `kv_transfer_ifname`).
+3. Kümenin **Worker Configuration** YAML dosyasındaki `kv_transfer_ifname`.
+4. Otomatik algılama. Örnek başlatılırken birden fazla uygun arayüz bulunursa hata iletisi bu arayüzleri listeler. Bu durumda kullanılacak arayüzü açıkça belirtin.
 
-- **Tek yönlendirilebilir arayüz** — kullanılır. Yapılandırılacak bir şey yok.
-- **Birkaç yönlendirilebilir arayüz** — GPUStack tahmin etmeyi reddediyor. Söz konusu çalışandaki `--kv-transfer-ifname`'yi (veya `kv_transfer_ifname` çalışan yapılandırma anahtarını veya `GPUSTACK_KV_TRANSFER_IFNAME`) KV trafiğini taşıyan arayüze ayarlayın. Çalışan günlüğü bulduğu adayları listeler.
+GPUStack, yalnızca boşluk karakterlerinden oluşan değerleri ayarlanmamış kabul eder. Örnek başlatılırken GPUStack, virgülle ayrılmış her öğenin başındaki ve sonundaki boşluk karakterlerini kaldırır. Cihaz adlarını ve portları belirtilen sırayla `UCX_NET_DEVICES` üzerinden UCX'e iletir. Örnekler arasında Linux ağ arayüzü `ens5f0`, yerel RDMA HCA portu `mlx5_2:1` ve virgülle ayrılmış cihaz listesi `ens5f0,ens6f0` bulunur.
 
-Bunu birden fazla yapıya sahip herhangi bir makinede açıkça ayarlayın — bir yönetim NIC'si ve bir RDMA NIC'si yaygın bir durumdur ve yönetim NIC'si neredeyse hiçbir zaman doğru cevap değildir.
+Yatay ölçeklendirme ve hata sonrası kurtarma dahil olmak üzere, her Prefill veya Decode örneği başlatıldığında çalışana özel ayarın ve küme varsayılanının güncel değerleri okunur. Çalışan örnekler başlangıçta seçilen cihazları kullanmaya devam eder. Değişiklikleri tüm örneklere uygulamak için PD dağıtımını yeniden başlatın.
+
+### Ascend Mooncake ağ yapılandırması { #ascend-mooncake-networking }
+
+`vllm-ascend-mooncake` modunda, ana makine tarafındaki el sıkışması için çalışanın kayıtlı IP adresi (`worker_ip`) ve bu adresin atandığı ana makine arayüzü (`Worker.ifname`) kullanılır. KV verileri NPU tarafındaki RoCE portları üzerinden aktarılır. GPUStack, yerel `/etc/hccn.conf` dosyasını hem Prefill hem de Decode konteynerine bağlar.
 
 ### Bağlantı Noktaları { #ports }
 
@@ -147,10 +249,15 @@ Varsayılan aralık **64 bağlantı noktası** içerir; bu çoğu dağıtım iç
 
 ## Kısıtlamalar { #constraints }
 
-Yanlış yanıtlar sunan bir grup oluşturacak yapılandırma, çalışma zamanından ziyade kaydetme zamanında reddedilir:
+Desteklenen tensör paralelliği topolojileri çıkarım motorunun sürümüne, modele ve KV bağlayıcısına bağlıdır. Uyumsuz bir topoloji başlatma veya KV aktarımı sırasında hata verebilir. Her iki rol başladıktan sonra bir çıkarım isteği gönderin ve Decode rolünün uzak KV verisini aldığını doğrulayın.
+
+Model meta verileri değerlendirilirken hata oluşsa da önizlemenin devam etmesi için dağıtımın en üst düzey `env` alanında `GPUSTACK_SKIP_MODEL_EVALUATION` değişkenine `1` gibi boş olmayan bir değer verin. Katalogdaki model tanımı bu değeri varsayılan olarak belirleyebilir. Önizleme girdileri doğrulamaya, birden fazla makineye yayılması gereken rolleri göstermeye ve mümkün olduğunda kaynak gereksinimlerini hesaplamaya devam eder.
+
+PD için bu ayar, hızlandırıcı türü ön kontrolünü ve önizleme, kaydetme ve zamanlayıcı analizi sırasındaki P/D eşleşme kontrollerini atlar. GPUStack dağıtım yapısını doğrulamaya devam eder. Dağıtımı planlarken uygun çalışanları belirleyip kaynakları ve bağlantı noktalarını ayırır.
+
+Varsayılan olarak GPUStack, dağıtımı kaydederken aşağıdaki ayarları kontrol eder.
 
 - **Ön doldurma ve kod çözme aynı bağlam uzunluğunu bildirmelidir.** Hiçbir motor bunu kontrol etmez ve uzun bir komut gelene kadar bir uyumsuzluk görünmez.
-- **Kod çözmenin tensör paralelliği en azından önceden doldurmanınki olmalıdır.** Motor bunu iddia eder, ancak bunu bir yapılandırma sorunu yerine kod çözme içindeki dahili bir hata olarak bildirir.
 - **Veri türü, KV önbellek veri türü, blok boyutu ve KV önbellek düzeni iki taraf arasında** aynı olmalıdır.
 - **Bir rolün motoru, seçilen modun yapılandırabileceği bir motor olmalıdır.** Motorları roller arasında karıştırmak, bağlantı parametrelerinin sizin sağlayacağınız `custom` modunu gerektirir.
 - **`custom` modunu kullanan ayrıştırılmış bir dağıtım aynı zamanda genişletilmiş bir KV önbelleği de kullanamaz.** Diğer modlardan her biri sizin için ikisini oluşturur (bkz. [Paylaşılan bir KV önbelleğini onunla kullanma](#using-a-shared-kv-cache-with-it)); `custom` hiçbir bağlayıcı yapılandırması eklemez, bu nedenle önbelleği oluşturacak hiçbir şey yoktur; birleştirilmiş yapılandırmayı kendiniz yazın.
@@ -158,7 +265,7 @@ Yanlış yanıtlar sunan bir grup oluşturacak yapılandırma, çalışma zaman�
 
 `vllm-nixl` için uyumluluk kontrolleri role özgü ortam değişkenlerini içerir. `VLLM_KV_CACHE_LAYOUT` eşdeğer takma adları kabul eder (`NHD`/`LBNHC` ve `HND`/`LBHNC`). MLA modellerinde `VLLM_MLA_DISABLE` uyumlu gizli KV temsilleri üretmelidir. NIXL'in yinelenen durum aktarımı, desteklenen çalışma zamanlarında `VLLM_SSM_CONV_STATE_LAYOUT=DS` gerektirir. Parçalanmış yerel dikkat için, `VLLM_ALLOW_CHUNKED_LOCAL_ATTN_WITH_HYBRID_KV_CACHE` HMA bayraklarıyla birlikte işaretlenir. Açık dikkat arka uç seçenekleri de karşılaştırılır.
 
-Ayarlanmamış bir ortama sahip bir rol, dağıtımın ortamını devralır; boş bir sözlük de dahil olmak üzere açık bir sözlük onun yerini alır. Modele bağlı kontroller, kaynak yapılandırmasını ve rol geçersiz kılmalarını kullanır. Bilinmeyen yapılandırmalar, çalışma zamanı sürümleri ve aktarım düzenleri `pairing_unverified` aracılığıyla raporlanır. Ağ adresleri, bağlantı noktaları, cihaz adları ve performans ayarları roller arasında farklılık gösterebilir. Deneysel düzen permütasyonu, motorun yönüne ve HMA kısıtlamalarına tabi olmaya devam eder.
+Bu kontroller, her rolün moduna göre belirlenen etkin ortamı kullanır. Modele bağlı kontroller ayrıca kaynak yapılandırmasını kullanır. Bilinmeyen yapılandırmalar, çalışma zamanı sürümleri ve aktarım düzenleri `pairing_unverified` aracılığıyla raporlanır. Ağ adresleri, bağlantı noktaları, cihaz adları ve performans ayarları roller arasında farklılık gösterebilir. Deneysel düzen permütasyonu, motorun yönüne ve HMA kısıtlamalarına tabi olmaya devam eder.
 
 ## Sınırlamalar { #limitations }
 

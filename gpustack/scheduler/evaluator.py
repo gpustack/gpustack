@@ -5,13 +5,19 @@ import logging
 import os
 from collections import defaultdict
 from dataclasses import dataclass, field
-from typing import Any, List, Tuple, Optional, Dict
+from typing import Any, Iterator, List, Tuple, Optional, Dict, Mapping
 
 from gpustack_runtime.detector import ManufacturerEnum
+from sqlalchemy.orm import selectinload
 from sqlmodel.ext.asyncio.session import AsyncSession
+from sqlmodel.sql.expression import SelectOfScalar
 from cachetools import TTLCache
 from aiolimiter import AsyncLimiter
 
+from gpustack.utils.inference_backend import (
+    ScopedBackendFamilies,
+    load_model_backend_families,
+)
 from gpustack.api.exceptions import HTTPException
 from gpustack.client.worker_filesystem_client import WorkerFilesystemClient
 from gpustack.config.config import Config
@@ -21,6 +27,7 @@ from gpustack import envs
 from gpustack.routes.models import validate_model_in
 from gpustack.scheduler import scheduler
 from gpustack.scheduler.calculator import get_pretrained_config_with_workers
+from gpustack.server.cache import evaluation_defaults_revision
 from gpustack.server.catalog import get_catalog_spec_by_source_key
 from gpustack.server.cache_provider_catalog import get_cache_provider
 from gpustack.schemas.cache_services import CacheService, CacheServiceInstance
@@ -34,21 +41,26 @@ from gpustack.schemas.model_evaluations import (
     RoleResourceDemand,
 )
 from gpustack.schemas.models import (
+    get_backend,
     ModelInstance,
+    ModelSpecBase,
     BackendEnum,
     SourceEnum,
-    get_backend,
+    find_role,
+    get_backend_family,
+    get_engine_version,
     is_gguf_model,
     is_audio_model,
     role_container_resources,
     role_effective_model,
     role_takes_no_accelerator,
+    require_backend_family,
 )
 from gpustack.schemas.principals import _platform_principal_id
 from gpustack.server.cache_service_resources import (
     cache_resource_reservations,
 )
-from gpustack.policies.resource_view import ResourceView
+from gpustack.policies.resource_view import ResourceView, compute_workers_allocated
 from gpustack.scheduler.group_capacity import (
     GroupCapacity,
     attendant_demands,
@@ -77,6 +89,7 @@ from gpustack.utils.gpu import (
     compare_compute_capability,
 )
 from gpustack.utils.command import flatten_to_argv
+from gpustack.utils.envs import should_skip_model_evaluation
 from gpustack.utils.hybrid_attention import (
     HYBRID_MODEL_DOC_URL,
     is_hybrid_attention,
@@ -139,6 +152,7 @@ async def evaluate_models(
     session: AsyncSession,
     model_specs: List[ModelSpec],
     cluster_id: Optional[int] = None,
+    visible_clusters: Optional[SelectOfScalar[int]] = None,
 ) -> List[ModelEvaluationResult]:
     """
     Evaluate the compatibility of a list of model specs with the available workers.
@@ -159,11 +173,24 @@ async def evaluate_models(
             )
         )
     ]
+    instance_conditions = []
+    if visible_clusters is not None:
+        extra_conditions.append(Worker.cluster_id.in_(visible_clusters))
+        # A shared cluster's other reservations still consume capacity.
+        instance_conditions.append(ModelInstance.cluster_id.in_(visible_clusters))
     workers = await Worker.all_by_fields(
         session, fields=fields, extra_conditions=extra_conditions
     )
 
-    model_instances = await ModelInstance.all_by_fields(session, fields=fields)
+    model_instances = await ModelInstance.all_by_fields(
+        session,
+        fields=fields,
+        extra_conditions=instance_conditions,
+        options=[selectinload(ModelInstance.model)],
+    )
+    families_by_owner = await scheduler.resolve_scheduling_backend_families(
+        session, model_instances, targets=model_specs
+    )
 
     if len(model_specs) == 1:
         # Sort worker for single-model evaluation only. No need for batch evaluation.
@@ -179,6 +206,7 @@ async def evaluate_models(
             workers,
             model_instances,
             cluster_id=cluster_id,
+            families_by_owner=families_by_owner,
         )
 
     tasks = [evaluate(model) for model in model_specs]
@@ -186,11 +214,18 @@ async def evaluate_models(
     return results
 
 
+def _has_router(model: ModelSpec) -> bool:
+    return any(role_takes_no_accelerator(model, r.name) for r in (model.roles or []))
+
+
 def make_hashable_key(
     model: ModelSpec,
     workers: List[Worker],
     extra: Optional[Dict[str, Any]] = None,
+    *,
+    backend_families: Optional[Mapping[str, str]] = None,
 ) -> str:
+    has_router = _has_router(model)
     key_data = json.dumps(
         {
             "model": model.model_dump(mode="json"),
@@ -201,12 +236,18 @@ def make_hashable_key(
             # changes which Org-scoped backend versions the evaluation
             # sees — without it cached results would leak across Orgs.
             "owner_principal_id": getattr(model, "owner_principal_id", None),
+            "backend_family": get_backend_family(model, backend_families),
+            "role_backend_families": {
+                role.name: get_backend_family(model, backend_families, role)
+                for role in model.roles or []
+                if not role_takes_no_accelerator(model, role.name)
+            },
             "workers": [
                 w.model_dump(
                     mode="json",
                     exclude={
                         "status": {
-                            "cpu": True,
+                            "cpu": {"utilization_rate"} if has_router else True,
                             "swap": True,
                             "filesystem": True,
                             "os": True,
@@ -235,7 +276,7 @@ def make_hashable_key(
 
 
 async def visible_cache_service(
-    session: AsyncSession, model: ModelSpec
+    session: AsyncSession, model: ModelSpec, *, cache_service_id: Optional[int] = None
 ) -> Optional[CacheService]:
     """The cache service a spec attaches to, as the spec's Org may see it.
 
@@ -249,15 +290,59 @@ async def visible_cache_service(
         The service, or None when the spec attaches to none, when it is
         deleted, or when it belongs to another Org.
     """
-    ext = getattr(model, "extended_kv_cache", None)
-    if not (ext and ext.is_shared() and ext.cache_service_id):
-        return None
+    if cache_service_id is None:
+        ext = model.extended_kv_cache
+        if not (ext and ext.is_shared() and ext.cache_service_id):
+            return None
+        cache_service_id = ext.cache_service_id
 
-    fields: Dict[str, Any] = {"id": ext.cache_service_id, "deleted_at": None}
+    fields: Dict[str, Any] = {"id": cache_service_id, "deleted_at": None}
     owner_principal_id = getattr(model, "owner_principal_id", None)
     if owner_principal_id is not None:
         fields["owner_principal_id"] = owner_principal_id
     return await CacheService.one_by_fields(session, fields)
+
+
+def _cache_evaluation_models(model: ModelSpec) -> Iterator[ModelSpecBase]:
+    """Project the cache settings of each engine that can use them."""
+    if not model.roles:
+        yield model
+        return
+    # A draft can omit the fields required by the runtime projection.
+    projection_input = model.model_copy(
+        update={
+            "name": model.name or "model-evaluation",
+            "owner_principal_id": model.owner_principal_id or _platform_principal_id(),
+        }
+    )
+    for role in model.roles:
+        if role_takes_no_accelerator(model, role.name):
+            continue
+        ext = (
+            role.extended_kv_cache
+            if role.extended_kv_cache is not None
+            else model.extended_kv_cache
+        )
+        if ext and ext.enabled:
+            yield role_effective_model(projection_input, role.name)
+
+
+async def _visible_cache_services(
+    session: AsyncSession, model: ModelSpec
+) -> Dict[int, Optional[CacheService]]:
+    services = {}
+    for effective in _cache_evaluation_models(model):
+        ext = effective.extended_kv_cache
+        if (
+            ext
+            and ext.is_shared()
+            and ext.cache_service_id
+            and ext.cache_service_id not in services
+        ):
+            services[ext.cache_service_id] = await visible_cache_service(
+                session, model, cache_service_id=ext.cache_service_id
+            )
+    return services
 
 
 def cache_service_verdict_key(service: Optional[CacheService]) -> Optional[str]:
@@ -288,6 +373,23 @@ def cache_service_verdict_key(service: Optional[CacheService]) -> Optional[str]:
     )
 
 
+def _model_allocations_key(
+    workers: List[Worker], model_instances: List[ModelInstance], *, include_cpu: bool
+) -> Dict[int, Dict[str, int]]:
+    allocated = compute_workers_allocated(model_instances, (w.id for w in workers))
+    key = {}
+    for worker in workers:
+        claim = allocated[worker.id]
+        fields = {"ram": claim.ram}
+        memory = getattr(getattr(worker, "status", None), "memory", None)
+        if getattr(memory, "is_unified_memory", False):
+            fields["unified_vram"] = sum(claim.vram.values())
+        if include_cpu:
+            fields["cpu_millicores"] = claim.cpu_millicores
+        key[worker.id] = fields
+    return key
+
+
 async def evaluate_model_with_cache(
     config: Config,
     session: AsyncSession,
@@ -295,13 +397,23 @@ async def evaluate_model_with_cache(
     workers: List[Worker],
     model_instances: List[ModelInstance],
     cluster_id: Optional[int] = None,
+    *,
+    families_by_owner: Optional[ScopedBackendFamilies] = None,
 ) -> ModelEvaluationResult:
     # Everything that can fail belongs inside: specs are evaluated
     # concurrently over one session, so a query raising here would take the
     # whole request down instead of reporting the one spec it belongs to.
     try:
-        # Fetched once: it keys the cache, and the evaluation reads it again.
-        cache_service = await visible_cache_service(session, model)
+        if families_by_owner is None:
+            families_by_owner = await scheduler.resolve_scheduling_backend_families(
+                session, model_instances, target=model
+            )
+        families_by_owner, families = await scheduler.scheduling_backend_context(
+            session, model, model_instances, families_by_owner
+        )
+        backend_families = dict(families)
+        # Share the role-effective service lookups between the key and verdict.
+        cache_services = await _visible_cache_services(session, model)
         cache_instances = await cache_instances_in(
             session, cluster_id, worker_ids=[worker.id for worker in workers]
         )
@@ -312,9 +424,33 @@ async def evaluate_model_with_cache(
             model,
             workers,
             extra={
-                "cache_service": cache_service_verdict_key(cache_service),
+                "cache_services": {
+                    service_id: cache_service_verdict_key(service)
+                    for service_id, service in cache_services.items()
+                },
                 "reservations": resource_view.reservation_key(),
+                "defaults_revision": await evaluation_defaults_revision(),
+                "distributed_inference_defaulted": (
+                    "distributed_inference_across_workers" not in model.model_fields_set
+                ),
+                "distributed_engines": {
+                    instance.id: get_backend_family(
+                        instance.model,
+                        families_by_owner.get(
+                            getattr(instance.model, "owner_principal_id", None)
+                        ),
+                        find_role(instance.model, instance.role),
+                    )
+                    for instance in model_instances
+                    if instance.distributed_servers
+                    and instance.distributed_servers.subordinate_workers
+                    and instance.model is not None
+                },
+                "model_allocations": _model_allocations_key(
+                    workers, model_instances, include_cpu=_has_router(model)
+                ),
             },
+            backend_families=backend_families,
         )
         if cache_key in evaluate_cache:
             logger.trace(
@@ -323,16 +459,23 @@ async def evaluate_model_with_cache(
             return evaluate_cache[cache_key]
 
         async with evaluate_model_limiter:
+            prepared = model.model_copy(deep=True)
+            defaults_applied = await set_default_spec(
+                session, prepared, workers, backend_families=backend_families
+            )
             result = await evaluate_model(
                 config,
                 session,
-                model,
+                prepared,
                 workers,
                 model_instances,
                 cluster_id=cluster_id,
-                cache_service=cache_service,
+                cache_services=cache_services,
                 resource_view=resource_view,
                 cache_instances=cache_instances,
+                defaults_applied=defaults_applied,
+                backend_families=backend_families,
+                families_by_owner=families_by_owner,
             )
             evaluate_cache[cache_key] = result
     except Exception as e:
@@ -354,13 +497,25 @@ async def evaluate_model(
     workers: List[Worker],
     model_instances: List[ModelInstance],
     cluster_id: Optional[int] = None,
-    cache_service: Optional[CacheService] = None,
+    cache_services: Optional[Dict[int, Optional[CacheService]]] = None,
     resource_view: Optional[ResourceView] = None,
     cache_instances: Optional[List[CacheServiceInstance]] = None,
+    defaults_applied: Optional[bool] = None,
+    *,
+    backend_families: Optional[Dict[str, str]] = None,
+    families_by_owner: Optional[ScopedBackendFamilies] = None,
 ) -> ModelEvaluationResult:
     result = ModelEvaluationResult()
 
-    if await set_default_spec(session, model, workers):
+    families_by_owner, families = await scheduler.scheduling_backend_context(
+        session, model, model_instances, families_by_owner, backend_families
+    )
+    backend_families = dict(families)
+    if defaults_applied is None:
+        defaults_applied = await set_default_spec(
+            session, model, workers, backend_families=backend_families
+        )
+    if defaults_applied:
         result.default_spec = model.model_copy()
 
     await set_gguf_model_file_path(config, model)
@@ -369,12 +524,16 @@ async def evaluate_model(
         (evaluate_model_input, (session, model, cluster_id)),
         (evaluate_model_metadata, (config, model, workers)),
         (evaluate_environment, (model, workers)),
-        # Last: it reads the pretrained config, which the metadata step
-        # ahead of it has already proven readable.
-        (evaluate_hybrid_model_kv_cache, (session, model, workers, cache_service)),
+        # Last: the metadata step has proven the pretrained config readable.
+        (
+            evaluate_hybrid_model_kv_cache,
+            (session, model, workers, None, cache_services),
+        ),
     ]
     for evaluation, args in evaluations:
-        compatible, messages = await evaluation(*args)
+        compatible, messages = await evaluation(
+            *args, backend_families=backend_families
+        )
         if not compatible:
             result.compatible = False
             result.compatibility_messages = messages
@@ -415,6 +574,8 @@ async def evaluate_model(
                     if cache_instances is not None
                     else None
                 ),
+                backend_families=backend_families,
+                families_by_owner=families_by_owner,
             )
             if group.total is None:
                 result.scheduling_messages.extend(group.messages)
@@ -432,6 +593,8 @@ async def evaluate_model(
             cluster_workers,
             cluster_model_instances,
             resource_view=resource_view,
+            backend_families=backend_families,
+            families_by_owner=families_by_owner,
         )
         if not candidate:
             result.scheduling_messages.extend(schedule_messages)
@@ -497,6 +660,9 @@ async def evaluate_group(
     cluster_id: int,
     resource_view: Optional[ResourceView] = None,
     cache_instances: Optional[List[CacheServiceInstance]] = None,
+    *,
+    backend_families: Optional[Mapping[str, str]] = None,
+    families_by_owner: Optional[ScopedBackendFamilies] = None,
 ) -> GroupEvaluation:
     """What the whole group would claim in this cluster, or why it cannot land.
 
@@ -567,10 +733,8 @@ async def evaluate_group(
         return GroupEvaluation(messages=[f"Invalid role specification: {e}"])
 
     free_claims = _accelerator_free_claims(group_model)
-    if not demands:
-        # Nothing in this group occupies an accelerator. There is no placement
-        # to solve, but the group still has an honest footprint -- a router's
-        # container memory -- and reporting it beats reporting nothing.
+    attendants = [RoleDemand(**d) for d in attendant_demands(group_model)]
+    if not demands and not attendants:
         if not free_claims:
             return GroupEvaluation(
                 messages=["The group has no member that occupies an accelerator."]
@@ -600,14 +764,16 @@ async def evaluate_group(
         model_instances,
         cache_instances,
         resource_view=resource_view,
+        backend_families=backend_families,
+        families_by_owner=families_by_owner,
     )
     placement = await solve_group_placement(
         view.root,
         demands,
         capacity,
-        view.scopes(),
+        view.scopes() if demands else view.layers,
         gather_request(group_model),
-        attendants=[RoleDemand(**d) for d in attendant_demands(group_model)],
+        attendants=attendants,
     )
     if not isinstance(placement, GroupPlacement):
         reason = getattr(placement, "reason", "The group does not fit.")
@@ -666,7 +832,14 @@ async def evaluate_group(
             )
         )
         already.extend(
-            stand_in(c, role_effective_model(group_model, role)) for c in candidates
+            stand_in(
+                c,
+                role_effective_model(group_model, role),
+                backend_family=get_backend_family(
+                    group_model, backend_families, find_role(group_model, role)
+                ),
+            )
+            for c in candidates
         )
 
     claims.extend(free_claims)
@@ -833,10 +1006,17 @@ async def set_gguf_model_file_path(config: Config, model: ModelSpec):
 async def evaluate_environment(
     model: ModelSpec,
     workers: List[Worker],
+    *,
+    backend_families: Optional[Mapping[str, str]] = None,
 ) -> Tuple[bool, List[str]]:
-    backend = get_backend(model)
+    roles = model.roles or [None]
+    families = {
+        get_backend_family(model, backend_families, role)
+        for role in roles
+        if role is None or not role_takes_no_accelerator(model, role.name)
+    }
 
-    if backend == BackendEnum.ASCEND_MINDIE and not any_gpu_match(
+    if BackendEnum.ASCEND_MINDIE in families and not any_gpu_match(
         workers, lambda gpu: gpu.vendor == ManufacturerEnum.ASCEND.value
     ):
         return False, [
@@ -844,7 +1024,7 @@ async def evaluate_environment(
         ]
 
     if (
-        backend == BackendEnum.SGLANG
+        BackendEnum.SGLANG in families
         and all_gpu_match(
             workers, lambda gpu: gpu.vendor == ManufacturerEnum.NVIDIA.value
         )
@@ -865,15 +1045,19 @@ async def evaluate_environment(
             )
         ]
 
-    if backend == BackendEnum.VLLM:
-        message = evaluate_local_extended_kv_cache(model, workers)
-        if message:
-            return False, [message]
+    if BackendEnum.VLLM in families:
+        for effective in _cache_evaluation_models(model):
+            if get_backend_family(effective, backend_families) == BackendEnum.VLLM:
+                message = evaluate_local_extended_kv_cache(effective, workers)
+                if message:
+                    return False, [message]
 
     return True, []
 
 
-def candidate_gpus(model: ModelSpec, workers: List[Worker]) -> List[GPUDeviceStatus]:
+def candidate_gpus(
+    model: ModelSpecBase, workers: List[Worker]
+) -> List[GPUDeviceStatus]:
     """The GPUs a deployment could land on.
 
     A manual GPU selection narrows this to the picked devices, so a
@@ -900,7 +1084,7 @@ def candidate_gpus(model: ModelSpec, workers: List[Worker]) -> List[GPUDeviceSta
 
 
 def evaluate_local_extended_kv_cache(
-    model: ModelSpec,
+    model: ModelSpecBase,
     workers: List[Worker],
 ) -> Optional[str]:
     """Why no GPU the deployment could land on runs vLLM's local extended
@@ -916,9 +1100,14 @@ def evaluate_local_extended_kv_cache(
         return None
     # PD engine-version ranges are advisory; accelerator compatibility is
     # still evaluated before deployment.
-    backend_version = (
-        None if getattr(model, "disaggregation", None) else model.backend_version
-    )
+    disaggregation = getattr(model, "disaggregation", None)
+    backend_version = None if disaggregation else get_engine_version(model)
+
+    def ascend_reason(gpu) -> Optional[str]:
+        return ascend_local_kv_cache_unsupported_reason(
+            gpu.arch_family,
+            backend_version,
+        )
 
     def supported(gpu) -> bool:
         if gpu.vendor in (
@@ -927,12 +1116,7 @@ def evaluate_local_extended_kv_cache(
         ):
             return True
         if gpu.vendor == ManufacturerEnum.ASCEND.value:
-            return (
-                ascend_local_kv_cache_unsupported_reason(
-                    gpu.arch_family, backend_version
-                )
-                is None
-            )
+            return ascend_reason(gpu) is None
         return False
 
     gpus = candidate_gpus(model, workers)
@@ -949,7 +1133,7 @@ def evaluate_local_extended_kv_cache(
     # 910B on a version below the floor blocks for two different reasons, and
     # acting on one of them alone leaves the deployment where it was.
     reasons = {
-        ascend_local_kv_cache_unsupported_reason(gpu.arch_family, backend_version)
+        ascend_reason(gpu)
         for gpu in gpus
         if gpu.vendor == ManufacturerEnum.ASCEND.value
     }
@@ -968,6 +1152,9 @@ async def evaluate_hybrid_model_kv_cache(
     model: ModelSpec,
     workers: List[Worker],
     cache_service: Optional[CacheService] = None,
+    cache_services: Optional[Dict[int, Optional[CacheService]]] = None,
+    *,
+    backend_families: Optional[Mapping[str, str]] = None,
 ) -> Tuple[bool, List[str]]:
     """Report a hybrid-attention model whose extended KV cache cannot work
     as configured.
@@ -985,7 +1172,19 @@ async def evaluate_hybrid_model_kv_cache(
     or a service already carrying what its provider asks for all report
     nothing.
     """
-    if not hybrid_verdict_possible(model, cache_service):
+    if cache_services is None:
+        cache_services = {cache_service.id: cache_service} if cache_service else {}
+    candidates = []
+    for effective in _cache_evaluation_models(model):
+        ext = effective.extended_kv_cache
+        service = cache_services.get(ext.cache_service_id) if ext else None
+        if hybrid_verdict_possible(
+            effective,
+            service,
+            backend_family=get_backend_family(effective, backend_families),
+        ):
+            candidates.append((effective, service))
+    if not candidates:
         return True, []
 
     try:
@@ -993,7 +1192,9 @@ async def evaluate_hybrid_model_kv_cache(
         # so a local cache hit: worth it over threading the config through
         # every evaluation for the one deployment shape that needs it.
         pretrained_config = await get_pretrained_config_with_workers(
-            model, workers=workers
+            model,
+            workers=workers,
+            backend_family=get_backend_family(model, backend_families),
         )
     except Exception as e:
         logger.debug(
@@ -1005,16 +1206,22 @@ async def evaluate_hybrid_model_kv_cache(
     if not is_hybrid_attention(pretrained_config):
         return True, []
 
-    message = (
-        evaluate_local_hybrid_kv_cache(model, workers)
-        if model.extended_kv_cache.is_local()
-        else await evaluate_shared_hybrid_kv_cache(session, cache_service)
-    )
-    return (False, [message]) if message else (True, [])
+    for effective, service in candidates:
+        message = (
+            evaluate_local_hybrid_kv_cache(effective, workers)
+            if effective.extended_kv_cache.is_local()
+            else await evaluate_shared_hybrid_kv_cache(session, service)
+        )
+        if message:
+            return False, [message]
+    return True, []
 
 
 def hybrid_verdict_possible(
-    model: ModelSpec, cache_service: Optional[CacheService]
+    model: ModelSpecBase,
+    cache_service: Optional[CacheService],
+    *,
+    backend_family: Optional[str] = None,
 ) -> bool:
     """Whether a verdict could come out of this deployment at all.
 
@@ -1025,6 +1232,7 @@ def hybrid_verdict_possible(
     service from another provider — should not pay for it on every
     evaluation that misses the cache.
     """
+    family = require_backend_family(get_backend(model), backend_family)
     ext = model.extended_kv_cache
     if not (ext and ext.enabled) or is_gguf_model(model):
         return False
@@ -1032,7 +1240,7 @@ def hybrid_verdict_possible(
     # Both verdicts are about vLLM's connectors. SGLang's in-process mode
     # runs its own hierarchical cache, and its LMCache adapter has not been
     # run against a hybrid model.
-    if get_backend(model) != BackendEnum.VLLM:
+    if family != BackendEnum.VLLM:
         return False
 
     if ext.is_local():
@@ -1048,7 +1256,7 @@ def hybrid_verdict_possible(
 
 
 def evaluate_local_hybrid_kv_cache(
-    model: ModelSpec,
+    model: ModelSpecBase,
     workers: List[Worker],
 ) -> Optional[str]:
     """Why a hybrid-attention model cannot run vLLM's local extended KV
@@ -1155,6 +1363,8 @@ async def evaluate_model_metadata(
     config: Config,
     model: ModelSpec,
     workers: List[Worker],
+    *,
+    backend_families: Optional[Mapping[str, str]] = None,
 ) -> Tuple[bool, List[str]]:
     try:
         if model.source == SourceEnum.LOCAL_PATH:
@@ -1204,11 +1414,17 @@ async def evaluate_model_metadata(
                 )
 
         if is_gguf_model(model):
-            await scheduler.evaluate_gguf_model(model, workers=workers)
+            await scheduler.evaluate_gguf_model(
+                model,
+                workers=workers,
+                backend_family=get_backend_family(model, backend_families),
+            )
         elif not is_audio_model(model):
-            await scheduler.evaluate_pretrained_config(model, workers=workers)
+            await scheduler.evaluate_pretrained_config(
+                model, workers=workers, backend_families=backend_families
+            )
     except Exception as e:
-        if model.env and model.env.get("GPUSTACK_SKIP_MODEL_EVALUATION"):
+        if should_skip_model_evaluation(model.env):
             logger.warning(f"Ignore model evaluation error for model {model.name}: {e}")
             return True, []
 
@@ -1225,9 +1441,17 @@ async def evaluate_model_input(
     session: AsyncSession,
     model: ModelSpec,
     cluster_id: Optional[int] = None,
+    *,
+    backend_families: Optional[Mapping[str, str]] = None,
 ) -> Tuple[bool, List[str]]:
     try:
-        await validate_model_in(session, model, cluster_id=cluster_id)
+        await validate_model_in(
+            session,
+            model,
+            cluster_id=cluster_id,
+            owner_principal_id=getattr(model, "owner_principal_id", None),
+            backend_families=backend_families,
+        )
     except HTTPException as e:
         return False, [e.message]
     except Exception as e:
@@ -1237,12 +1461,22 @@ async def evaluate_model_input(
 
 
 async def set_default_spec(
-    session: AsyncSession, model: ModelSpec, workers: List[Worker]
+    session: AsyncSession,
+    model: ModelSpec,
+    workers: List[Worker],
+    *,
+    backend_families: Optional[Dict[str, str]] = None,
 ) -> bool:
     """
     Set the default spec for the model if it matches the catalog spec.
     """
-    selected_workers, _ = await LabelMatchingFilter(model).filter(workers)
+    if backend_families is None:
+        backend_families = await load_model_backend_families(session, model)
+    original_backend = get_backend(model)
+    family = get_backend_family(model, backend_families)
+    selected_workers, _ = await LabelMatchingFilter(
+        model, backend_family=family
+    ).filter(workers)
     model_spec_in_catalog = await get_catalog_spec_by_source_key(
         session,
         model.model_source_key,
@@ -1252,6 +1486,16 @@ async def set_default_spec(
 
     modified = False
     if model_spec_in_catalog:
+        if model.backend is None and model_spec_in_catalog.backend is not None:
+            model.backend = model_spec_in_catalog.backend
+            modified = True
+
+        if model_spec_in_catalog.meta:
+            merged_meta = {**model_spec_in_catalog.meta, **(model.meta or {})}
+            if merged_meta != model.meta:
+                model.meta = merged_meta
+                modified = True
+
         if (
             model_spec_in_catalog.backend_parameters
             and model.backend_parameters is None
@@ -1267,5 +1511,21 @@ async def set_default_spec(
             model.categories = model_spec_in_catalog.categories
             modified = True
 
-    gpus_per_replica_modified = scheduler.set_model_gpus_per_replica(model)
+    if get_backend(model) != original_backend:
+        backend_families.update(await load_model_backend_families(session, model))
+        family = get_backend_family(model, backend_families)
+    before = model.distributed_inference_across_workers
+    if (
+        "distributed_inference_across_workers" not in model.model_fields_set
+        or model.distributed_inference_across_workers is None
+    ):
+        object.__setattr__(
+            model,
+            "distributed_inference_across_workers",
+            family in (BackendEnum.VLLM, BackendEnum.ASCEND_MINDIE, BackendEnum.SGLANG),
+        )
+    modified = modified or before != model.distributed_inference_across_workers
+    gpus_per_replica_modified = scheduler.set_model_gpus_per_replica(
+        model, backend_family=family
+    )
     return modified or gpus_per_replica_modified

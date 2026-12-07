@@ -48,6 +48,7 @@ def _client(snapshot):
     api = ModelInstanceClient(transport)
     api.get = MagicMock(return_value=public)
     owner = SimpleNamespace(
+        _backend_family=None,
         _clientset=SimpleNamespace(model_instances=api),
         _model_instance=public,
         _worker=SimpleNamespace(id=2),
@@ -102,7 +103,7 @@ def test_explicit_startup_update_includes_configuration_snapshot():
 
 
 def test_managed_startup_snapshot_uses_the_generation_fenced_report():
-    from gpustack.schemas.models import ModelInstanceWorkloadUpdate
+    from gpustack.schemas.models import ModelInstanceMemberReport
 
     owner, http_client = _client(None)
     owner._worker.id = 1
@@ -113,9 +114,115 @@ def test_managed_startup_snapshot_uses_the_generation_fenced_report():
     )
     InferenceServer._update_model_instance(owner, 11, model_config_snapshot=snapshot)
     payload = json.loads(http_client.put.call_args.kwargs['content'])
-    report = ModelInstanceWorkloadUpdate.model_validate(payload)
+    report = ModelInstanceMemberReport.model_validate(payload)
     assert report.restart_count == 0
     assert report.workloads is None
     assert report.observations is None
     assert report.model_config_snapshot == snapshot
     assert 'distributed_servers' not in payload
+
+
+@pytest.mark.parametrize('group_recovery', [False, True])
+@pytest.mark.parametrize('matching', [False, True])
+def test_legacy_launch_checks_actual_configuration_against_server_policy(
+    group_recovery, matching
+):
+    from gpustack.schemas.models import BackendEnum, DistributedServerCoordinateModeEnum
+    from tests.utils.model import new_model
+
+    owner, _ = _client(None)
+    instance = owner._model_instance
+    instance.backend = BackendEnum.VLLM
+    instance.distributed_servers.mode = (
+        DistributedServerCoordinateModeEnum.INITIALIZE_LATER
+    )
+    instance.distributed_servers.group_recovery = group_recovery
+    config_is_elastic = group_recovery != matching
+    model = new_model(
+        1,
+        'model',
+        huggingface_repo_id='org/repo',
+        backend_parameters=['--enable-elastic-ep'] if config_is_elastic else [],
+    )
+    owner._clientset.models = SimpleNamespace(get=MagicMock(return_value=model))
+    owner._config = SimpleNamespace(data_dir='/worker')
+    if matching:
+        InferenceServer.get_model(owner)
+        assert (
+            owner._model_config_snapshot.backend_parameters == model.backend_parameters
+        )
+    else:
+        with pytest.raises(RuntimeError, match='differs from recovery policy'):
+            InferenceServer.get_model(owner)
+        assert not hasattr(owner, '_model_config_snapshot')
+    owner._clientset.model_instances.get.assert_called_once_with(id=11, use_cache=False)
+
+
+@pytest.mark.parametrize("declared_family", [None, "vLLM"])
+def test_generic_recovery_round_reads_instance_only_if_engine_changed(declared_family):
+    from gpustack.schemas.models import BackendEnum, DistributedServerCoordinateModeEnum
+    from tests.utils.model import new_model
+
+    owner, _ = _client(None)
+    instance = owner._model_instance
+    instance.backend = "vendor"
+    servers = instance.distributed_servers
+    servers.mode = DistributedServerCoordinateModeEnum.INITIALIZE_LATER
+    servers.group_recovery = False
+    servers.recovery_backend = BackendEnum.CUSTOM
+    model = new_model(1, "model", huggingface_repo_id="org/repo", backend="vendor")
+    owner._clientset.models = SimpleNamespace(get=MagicMock(return_value=model))
+    owner._config = SimpleNamespace(data_dir="/worker")
+    owner.inference_backend = SimpleNamespace(
+        backend_name="vendor", backend_family=declared_family
+    )
+    if declared_family is None:
+        InferenceServer.get_model(owner)
+        owner._clientset.model_instances.get.assert_not_called()
+    else:
+        with pytest.raises(RuntimeError, match="Restart the deployment"):
+            InferenceServer.get_model(owner)
+        owner._clientset.model_instances.get.assert_called_once_with(
+            id=11, use_cache=False
+        )
+
+
+def test_same_round_cannot_launch_another_engine_with_the_same_recovery_policy():
+    from gpustack.schemas.models import BackendEnum, DistributedServerCoordinateModeEnum
+    from tests.utils.model import new_model
+
+    owner, _ = _client(None)
+    instance = owner._model_instance
+    instance.backend = "vendor"
+    servers = instance.distributed_servers
+    servers.mode = DistributedServerCoordinateModeEnum.INITIALIZE_LATER
+    servers.group_recovery = True
+    servers.recovery_backend = BackendEnum.VLLM
+    model = new_model(1, "model", huggingface_repo_id="org/repo", backend="vendor")
+    owner._clientset.models = SimpleNamespace(get=MagicMock(return_value=model))
+    owner.inference_backend = SimpleNamespace(
+        backend_name="vendor", backend_family=BackendEnum.SGLANG
+    )
+    with pytest.raises(RuntimeError, match="Restart the deployment"):
+        InferenceServer.get_model(owner)
+
+
+@pytest.mark.parametrize('policy', [False, True])
+def test_starting_watch_preserves_the_confirmed_round_policy(policy):
+    from gpustack.schemas.models import BackendEnum, DistributedServerCoordinateModeEnum
+    from gpustack.server.bus import Event, EventType
+
+    owner, _ = _client(None)
+    instance = owner._model_instance
+    instance.backend = BackendEnum.VLLM
+    instance.distributed_servers.mode = (
+        DistributedServerCoordinateModeEnum.INITIALIZE_LATER
+    )
+    instance.distributed_servers.group_recovery = policy
+    data = instance.model_dump()
+    data['distributed_servers']['group_recovery'] = None
+    data.update(state=ModelInstanceStateEnum.STARTING, resolved_path='/model')
+    assert InferenceServer._stop_when_starting(
+        owner, Event(type=EventType.UPDATED, data=data)
+    )
+    assert owner._model_instance.distributed_servers.group_recovery is policy

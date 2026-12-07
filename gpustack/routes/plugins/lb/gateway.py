@@ -50,9 +50,12 @@ REDIS_REGISTRY_NAME = "gpustack-redis"
 # key explicitly replaces it — so this list is the gateway's full routed
 # set (OpenAI- and Anthropic-style paths, legacy versioned variants
 # included) plus the plugin's DashScope-style synthesis suffixes kept for
-# parity, plus the synchronous video path the default list predates.
-# Without an explicit list, /v1/videos/sync bodies would reach the upstream
-# with the route name instead of the deployment's model name.
+# parity, plus the video paths the default list predates: the synchronous
+# ``/v1/videos/sync`` and the asynchronous ``/v1/videos`` create, whose
+# body names the route and must reach the upstream as the selected
+# candidate's model name.
+# Without an explicit list, those bodies would reach the upstream with the
+# route name instead of the deployment's model name.
 mapper_enable_on_path_suffixes: List[str] = [
     route
     for prefixes in (openai_model_prefixes, anthropic_model_exact)
@@ -332,7 +335,16 @@ def _lb_gateway_entries(cfg: Config) -> List[RouteGatewayEntry]:
         "modelMapping": {},
         "enableOnPathSuffix": list(mapper_enable_on_path_suffixes),
     }
-    finisher_default: Dict[str, Any] = {"mode": "finisher"}
+    # The finisher gates its body rewrite on enableOnPathSuffix exactly like
+    # the context role; without the key the plugin falls back to its built-in
+    # default suffix list, which predates endpoints like
+    # /v1/messages/count_tokens and /v1/complete -- those requests get the
+    # right cluster (the header is written regardless) but their model name
+    # is never rewritten and the upstream rejects the route name.
+    finisher_default: Dict[str, Any] = {
+        "mode": "finisher",
+        "enableOnPathSuffix": list(mapper_enable_on_path_suffixes),
+    }
     if redis_block is not None:
         context_default["redis"] = dict(redis_block)
         finisher_default["redis"] = dict(redis_block)

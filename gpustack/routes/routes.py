@@ -4,6 +4,7 @@ from fastapi import APIRouter, Depends, Request
 
 from gpustack.routes import (
     api_keys,
+    artifact_storage,
     auth,
     cache_providers,
     cacerts,
@@ -32,6 +33,7 @@ from gpustack.routes import (
     pd_modes,
     probes,
     proxy,
+    request_traces,
     source_probe,
     update,
     user_groups,
@@ -41,6 +43,7 @@ from gpustack.routes import (
     workers,
     usage,
     resource_usage,
+    resource_monitoring,
     cloud_credentials,
     worker_pools,
     clusters,
@@ -122,6 +125,7 @@ SYSTEM_ROUTES = frozenset(
         ("GET", inference_backend.list_backend_configs),
         ("GET", metrics.get_metrics_config),
         ("GET", metrics.get_default_metrics_config),
+        ("POST", request_traces.ingest_worker_traces),
     }
 )
 # Cluster credentials serve bootstrap and controller Kubernetes operations.
@@ -250,6 +254,12 @@ model_routers = [
         "dependencies": _org_owner_only,
     },
     {
+        "router": request_traces.router,
+        "prefix": "/models",
+        "tags": ["Models"],
+        "dependencies": _org_owner_only,
+    },
+    {
         "router": model_instances.router,
         "prefix": "/model-instances",
         "tags": ["Model Instances"],
@@ -353,10 +363,17 @@ worker_client_router.add_api_route(
     response_model=inference_backend.RunnerOverrideEntriesPublic,
     tags=["Inference Backend"],
 )
+worker_client_router.add_api_route(
+    path="/traces/otlp",
+    endpoint=request_traces.ingest_worker_traces,
+    methods=["POST"],
+    include_in_schema=False,
+)
 
 # Tenant-aware routers: any logged-in user can hit them; the handlers
 # filter by TenantContext (owner_principal_id / cluster visibility).
 tenant_routers = model_routers + [
+    {"router": resource_monitoring.router, "tags": ["Resource Monitoring"]},
     {
         "router": model_revisions.router,
         "prefix": "/models",
@@ -439,6 +456,11 @@ tenant_routers = model_routers + [
 
 # Platform-only routers — admin can manage globally; non-admin gets 403.
 admin_routers = [
+    {
+        'router': artifact_storage.router,
+        'prefix': '/artifact-storage',
+        'tags': ['Benchmark Archive Capacity'],
+    },
     {"router": users.router, "prefix": "/users", "tags": ["Users"]},
     {
         "router": organizations.router,
