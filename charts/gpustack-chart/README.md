@@ -19,7 +19,7 @@ Please note the following limitations when deploying GPUStack on Kubernetes:
 - GPUStack Server is deployed as a StatefulSet and currently does not support more than one replica.
 - By default, the built-in `Postgres` database is used at startup. It is recommended to specify an external database using the `server.externalDatabaseURL` parameter.
 - By default, the Server StatefulSet requests a `100Gi` PVC per replica using the cluster's default `StorageClass` (`local-path` in k3s). Set `server.dataVolume.size` to request a different capacity, or set `server.dataVolume.hostPath` to use a host path volume.
-- Higress plugins are served by a dedicated Deployment installed alongside GPUStack. It runs on the gpustack server image by default, so its plugin modules stay version-locked to the server. When the Higress gateway restarts, it will attempt to download the plugins from this service. If the service is unavailable, the gateway's startup will be blocked until the plugins are accessible.
+- Higress plugins are served by a dedicated Deployment installed alongside GPUStack. It runs on the gpustack server image by default, so its plugin modules stay version-locked to the server. When the Higress gateway restarts, it will attempt to download the plugins from this service. If the service is unavailable, the gateway's startup will be blocked until the plugins are accessible. Every gateway replica downloads each plugin module from this service at start, all at once, so the service's resources (`higressPlugins.resources`) must carry that burst: a download the service cannot finish within the gateway agent's timeout leaves that gateway pod unready until it is restarted.
 - The bundled `higress-core` sub-chart deploys Higress as the cluster's ingress controller. If another ingress controller is already running in the cluster, set `higress-core.enabled=false` and configure `gateway.ingressClassname` to use the existing Higress instance instead.
 
 ## Install k3s
@@ -183,6 +183,7 @@ create a new Secret, and update the Helm value to roll the Tempo and Server Pods
 | higressPlugins.image.repository          | "" (server image)                 | Image repo with namespace; empty runs the gpustack server image           |
 | higressPlugins.image.tag                 | "" (follows image.tag)            | Required together with repository when pinning a dedicated image          |
 | higressPlugins.image.pullPolicy          | IfNotPresent                      | Higress plugins image pull policy                                         |
+| higressPlugins.resources                 | limits 2000m / 1024Mi             | Plugin-server pod resources; the limits carry the gateway start-up wasm download burst |
 | worker.gpuVendors                        | [nvidia]                          | List of GPU vendors; `[]` renders the CPU worker DaemonSet only           |
 | worker.cpuEnabled                        | true                              | Render the CPU worker DaemonSet; `false` requires a GPU vendor            |
 | worker.nodeSelector                      | {}                                | Base worker nodeSelector; replaces `global.nodeSelector` when non-empty   |
