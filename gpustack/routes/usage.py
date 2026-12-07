@@ -594,32 +594,23 @@ def _default_filter_conditions(
         conditions.append(ModelUsage.api_key_id.is_(None))
     else:
         conditions.append(ModelUsage.api_key_id == current.api_key_id)
-        if current.user_id is not None:
-            conditions.append(
-                _null_safe_column_filter(ModelUsage.user_id, current.user_id)
-            )
+    if current.user_id is not None:
+        conditions.append(ModelUsage.user_id == current.user_id)
     return conditions
 
 
 def _filter_condition(group_by: str, item: UsageFilterItem):
-    value = (
-        item.identity.value
-        if item.identity and item.identity.value
-        else UsageIdentityValue()
-    )
-    current = (
-        item.identity.current
-        if item.identity and item.identity.current
-        else UsageIdentityCurrent()
-    )
+    value = item.identity.value
+    current = item.identity.current or UsageIdentityCurrent()
     if group_by == USAGE_GROUP_BY_USER:
         conditions = _user_filter_conditions(value, current)
     elif group_by == USAGE_GROUP_BY_ROUTE:
         conditions = _route_filter_conditions(value, current)
     elif group_by == USAGE_GROUP_BY_ORGANIZATION:
-        org_id = current.organization_id if current else None
         conditions = [
-            _null_safe_column_filter(ModelUsage.consumer_principal_id, org_id)
+            _null_safe_column_filter(
+                ModelUsage.consumer_principal_id, current.organization_id
+            )
         ]
     else:
         conditions = _default_filter_conditions(value, current)
