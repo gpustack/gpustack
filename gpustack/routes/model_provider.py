@@ -803,7 +803,7 @@ def _get_model_output_token_dict(model_name: str) -> Dict[str, Any]:
     name = model_name.lower().rsplit("/", 1)[-1]
     max_token_key = (
         "max_completion_tokens"
-        if name.startswith(("gpt-5", "o1", "o3", "o4"))
+        if name.startswith(("gpt-5", "gpt-6", "o1", "o3", "o4"))
         else "max_tokens"
     )
     return {max_token_key: 16}
