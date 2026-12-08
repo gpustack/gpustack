@@ -54,7 +54,7 @@ async def _redirect(model, cfg=None, mode=None):
         # Patched at its source, not on a route module: the dashboard link is
         # built in `utils.grafana` now, shared with the benchmark report, and
         # it reads the catalog through a deferred import.
-        patch("gpustack.server.pd_mode_catalog.get_pd_mode", lambda _: mode),
+        patch("gpustack.server.pd.mode_catalog.get_pd_mode", lambda _: mode),
     ):
         response = await route.get_model_dashboard(
             session=None, ctx=None, id=1, request=None

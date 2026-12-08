@@ -7,7 +7,10 @@ from gpustack.detectors.base import GPUDetectExepction
 from gpustack.detectors.custom.custom import Custom
 from gpustack.detectors.detector_factory import DetectorFactory
 from gpustack.envs import WORKER_STATUS_COLLECTION_LOG_SLOW_SECONDS
+from gpustack.schemas.pd_mode_resolution import PD_EXECUTION_SCHEMA_VERSION
 from gpustack.schemas.workers import (
+    PD_CONFIGURED_KV_CONDUCTOR,
+    PD_SGLANG_TOKENIZER_ONLY,
     MountPoint,
     WorkerStatusPublic,
     WorkerStatus,
@@ -118,6 +121,11 @@ class WorkerStatusCollector:
         self._inject_topology_facts(status)
         self._inject_kv_transfer_ifname(status)
         status.supports_router_cpu_recovery = True
+        status.pd_execution_versions = [PD_EXECUTION_SCHEMA_VERSION]
+        status.pd_execution_features = [
+            PD_CONFIGURED_KV_CONDUCTOR,
+            PD_SGLANG_TOKENIZER_ONLY,
+        ]
 
         # If disable_worker_metrics is set, set metrics_port to -1
         metrics_port = self._cfg.worker_metrics_port

@@ -23,7 +23,7 @@ MetricStatus = Literal[
     'stale',
 ]
 MetricView = Literal['aggregate', 'instances']
-MetricRole = Literal['all', 'prefill', 'decode', 'router']
+MetricRole = Literal['all', 'encoder', 'prefill', 'decode', 'router', 'kv-conductor']
 MetricSection = Literal['all', 'llm', 'pd']
 TrendStatistic = Literal['avg', 'p50', 'p95', 'p99']
 
@@ -42,6 +42,31 @@ class MonitoringCapabilities(BaseModel):
 
 class ModelMonitoringCapabilities(MonitoringCapabilities):
     model_id: int
+
+
+class KVConductorPublisherStatus(BaseModel):
+    upstream_instance_id: int
+    instance_name: str
+    dp_rank: int
+    event_endpoint: Optional[str]
+    registration: Literal['registered', 'unregistered', 'unknown']
+
+
+class KVConductorInstanceStatus(BaseModel):
+    instance_id: int
+    instance_name: str
+    health: Literal['healthy', 'unhealthy', 'unknown'] = 'unknown'
+    status: Literal['available', 'unavailable', 'stale'] = 'unavailable'
+    sampled_at: Optional[FiniteFloat] = None
+    registered_prefills: Optional[int] = None
+    registered_dp: Optional[int] = None
+    index_blocks: Optional[int] = None
+    publishers: List[KVConductorPublisherStatus] = Field(default_factory=list)
+
+
+class KVConductorStatus(BaseModel):
+    model_id: int
+    instances: List[KVConductorInstanceStatus] = Field(default_factory=list)
 
 
 class MetricDimensions(BaseModel):

@@ -554,7 +554,11 @@ class MetricExporter(Collector):
 async def _metrics_targets(session: AsyncSession, is_proxy: bool):
     """Prometheus HTTP SD target list. The direct list (is_proxy=False)
     holds targets the Prometheus server reaches on its own network; the
-    proxy list holds targets behind the server's tunnel proxy."""
+    proxy list holds targets behind the server's tunnel proxy.
+
+    Prometheus tracks the metrics endpoint's health independently of the
+    worker's management health check.
+    """
     targets = []
     worker_list = await Worker.all(
         session=session, options=[selectinload(Worker.cluster)]
@@ -563,7 +567,8 @@ async def _metrics_targets(session: AsyncSession, is_proxy: bool):
     for worker in worker_list:
         preferred_address = worker.advertise_address if not is_proxy else worker.ip
         if (
-            worker.state == WorkerStateEnum.READY
+            worker.deleted_at is None
+            and worker.state in (WorkerStateEnum.READY, WorkerStateEnum.UNREACHABLE)
             and worker.metrics_port
             and worker.metrics_port > 0
             and (is_proxy == (worker.proxy_mode == ModelInstanceProxyModeEnum.TUNNEL))
