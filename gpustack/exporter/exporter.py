@@ -333,7 +333,7 @@ class MetricExporter(Collector):
                         "cluster_name": cluster.name,
                         "model_id": str(model.id),
                         "model_name": model.name,
-                        "runtime": model.backend,
+                        "runtime": model.backend or "unknown",
                         "runtime_version": model.backend_version or "unknown",
                         "source": model.source,
                         "source_key": model.model_source_key,
