@@ -32,6 +32,31 @@ GPUStack サーバーは状態を SQL データベースに保存します。サ
 
     openGauss は PostgreSQL、OceanBase は MySQL と互換性があるため、URL スキームにはそれぞれ `postgresql://` と `mysql://` を使用します。
 
+!!! warning
+
+    GPUStack の PostgreSQL ドライバーである `asyncpg` は、openGauss の `sha256` 認証ハンドシェイクを完了できません（`psycopg2`/libpq も同様に失敗します）。以下のようにサーバーの `password_encryption_type` を設定してリロードします。この設定は、それ以降に設定されるパスワードに適用されます。プライマリ/スタンバイ構成では、2 番目のコマンドを使用してすべてのノードに設定を適用してください。次に GPUStack ロールのパスワードを再設定し、MD5 互換のハッシュを保存します。`password_reuse_time` により最近のパスワードの再利用が拒否された場合は、新しいパスワードを選び、`--database-url` または `GPUSTACK_DATABASE_URL` を更新して GPUStack を再起動してください。
+
+    `pg_hba.conf` には、openGauss から見える GPUStack クライアントのアドレスに対する `md5` ルールを追加します。コンテナーの場合、ブリッジまたは NAT のアドレスになることがあります。例では IPv4 に `/32` を使用しています。IPv6 には `/128` を使用してください。`pg_hba.conf` では最初に一致する行が使用されるため、このルールは `host all all 0.0.0.0/0 sha256` のような、GPUStack 接続にも一致する広範なルールより前に置く必要があります。MD5 は SHA-256 より弱いため、ルールを GPUStack クライアント、データベース、ロールに限定してください。すべてのプレースホルダーは実際の値に置き換えてください。
+
+    ```bash
+    # Single instance
+    gs_guc reload -D /path/to/data -c "password_encryption_type=1"
+    # Primary/standby: every node
+    gs_guc reload -N all -I all -c "password_encryption_type=1"
+    ```
+
+    ```sql
+    ALTER ROLE gpustack PASSWORD 'replace-with-a-strong-password';
+    ```
+
+    ```text
+    host gpustack gpustack <GPUSTACK_CLIENT_IP>/32 md5
+    ```
+
+    ```bash
+    gs_ctl reload -D /path/to/data
+    ```
+
 設定例は、[外部データベースの使用](installation.md#using-an-external-database)をご覧ください。
 
 ## アクセラレーターランタイムの要件 { #accelerator-runtime-requirements }

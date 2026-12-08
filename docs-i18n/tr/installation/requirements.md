@@ -32,6 +32,31 @@ Alternatif olarak, `--database-url` bağımsız değişkenini (veya `GPUSTACK_DA
 
     openGauss PostgreSQL uyumludur ve OceanBase MySQL uyumludur, dolayısıyla sırasıyla `postgresql://` ve `mysql://` URL şemalarını kullanırlar.
 
+!!! warning
+
+    GPUStack'in PostgreSQL bağlantısı için kullandığı `asyncpg` sürücüsü, openGauss'un `sha256` kimlik doğrulama el sıkışmasını tamamlayamaz (`psycopg2`/libpq de aynı şekilde başarısız olur). Sunucunun `password_encryption_type` değerini aşağıda gösterildiği gibi ayarlayıp yeniden yükleyin; bu ayar daha sonra belirlenen parolalara uygulanır. Birincil/yedek dağıtımda ikinci komutu kullanarak ayarı her düğümde uygulayın. Ardından MD5 uyumlu bir karma değerinin saklanması için GPUStack rolünün parolasını sıfırlayın. openGauss, `password_reuse_time` nedeniyle yakın zamanda kullanılan parolayı reddederse yeni bir parola seçin, `--database-url` veya `GPUSTACK_DATABASE_URL` değerini güncelleyin ve GPUStack'i yeniden başlatın.
+
+    `pg_hba.conf` dosyasına, openGauss'un GPUStack istemcisi olarak gördüğü adres için bir `md5` kuralı ekleyin; kapsayıcı kullanılıyorsa bu bir köprü veya NAT adresi olabilir. Örnekte IPv4 için `/32` kullanılır; IPv6 için `/128` kullanın. `pg_hba.conf` ilk eşleşen satırı kullandığından bu kuralı, GPUStack bağlantısıyla eşleşen `host all all 0.0.0.0/0 sha256` gibi daha geniş kurallardan önce yerleştirin. MD5, SHA-256'dan daha zayıftır; bu nedenle kuralı GPUStack istemcisi, veritabanı ve rolüyle sınırlayın. Tüm yer tutucuları kendi değerlerinizle değiştirin:
+
+    ```bash
+    # Single instance
+    gs_guc reload -D /path/to/data -c "password_encryption_type=1"
+    # Primary/standby: every node
+    gs_guc reload -N all -I all -c "password_encryption_type=1"
+    ```
+
+    ```sql
+    ALTER ROLE gpustack PASSWORD 'replace-with-a-strong-password';
+    ```
+
+    ```text
+    host gpustack gpustack <GPUSTACK_CLIENT_IP>/32 md5
+    ```
+
+    ```bash
+    gs_ctl reload -D /path/to/data
+    ```
+
 Yapılandırma örnekleri için [Harici Veritabanı Kullanma](installation.md#using-an-external-database) konusuna bakın.
 
 ## Hızlandırıcı Çalışma Zamanı Gereksinimleri { #accelerator-runtime-requirements }

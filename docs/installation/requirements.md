@@ -28,6 +28,31 @@ Alternatively, you can use an external database by setting the `--database-url` 
 
     openGauss is PostgreSQL-compatible and OceanBase is MySQL-compatible, so they use the `postgresql://` and `mysql://` URL schemes respectively.
 
+!!! warning
+
+    GPUStack's PostgreSQL driver, `asyncpg`, cannot complete openGauss's `sha256` authentication handshake (`psycopg2`/libpq fails the same way). Set and reload the server's `password_encryption_type` as shown below; it applies to passwords set afterwards. For a primary/standby deployment, apply the setting on every node using the second command. Then reset the GPUStack role's password so an MD5-compatible hash is stored. If openGauss refuses to reuse the recent password because of `password_reuse_time`, choose a new one, update `--database-url` or `GPUSTACK_DATABASE_URL`, and restart GPUStack.
+
+    Add an `md5` rule to `pg_hba.conf` for the address openGauss sees as the GPUStack client; for a container, this may be a bridge or NAT address. The example uses an IPv4 `/32`; use `/128` for IPv6. Because `pg_hba.conf` uses the first matching line, put this rule before any broader matching rule, such as `host all all 0.0.0.0/0 sha256`. MD5 is weaker than SHA-256, so restrict the rule to the GPUStack client, database, and role. Replace all placeholders with your values:
+
+    ```bash
+    # Single instance
+    gs_guc reload -D /path/to/data -c "password_encryption_type=1"
+    # Primary/standby: every node
+    gs_guc reload -N all -I all -c "password_encryption_type=1"
+    ```
+
+    ```sql
+    ALTER ROLE gpustack PASSWORD 'replace-with-a-strong-password';
+    ```
+
+    ```text
+    host gpustack gpustack <GPUSTACK_CLIENT_IP>/32 md5
+    ```
+
+    ```bash
+    gs_ctl reload -D /path/to/data
+    ```
+
 See [Using an External Database](installation.md#using-an-external-database) for configuration examples.
 
 ## Accelerator Runtime Requirements

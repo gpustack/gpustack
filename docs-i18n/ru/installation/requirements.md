@@ -32,6 +32,31 @@ GPUStack поддерживает большинство современных 
 
     openGauss совместим с PostgreSQL, а OceanBase совместим с MySQL, поэтому они используют схемы URL-адресов `postgresql://` и `mysql://` соответственно.
 
+!!! warning
+
+    Драйвер PostgreSQL, через который подключается GPUStack, `asyncpg`, не может выполнить аутентификацию `sha256` в openGauss (`psycopg2`/libpq завершается такой же ошибкой). Установите и перезагрузите параметр сервера `password_encryption_type`, как показано ниже; настройка применяется к паролям, заданным после её изменения. В конфигурации с первичным и резервным серверами примените её на каждом узле с помощью второй команды. Затем сбросьте пароль роли GPUStack, чтобы сохранить MD5-совместимый хеш. Если openGauss отказывается повторно использовать недавний пароль из-за `password_reuse_time`, выберите новый пароль, обновите `--database-url` или `GPUSTACK_DATABASE_URL` и перезапустите GPUStack.
+
+    Добавьте в `pg_hba.conf` правило `md5` для адреса клиента GPUStack, который видит openGauss; для контейнера это может быть адрес моста или NAT. В примере для IPv4 используется `/32`; для IPv6 используйте `/128`. Поскольку `pg_hba.conf` использует первую совпавшую строку, поместите это правило перед любым более общим совпадающим правилом, например `host all all 0.0.0.0/0 sha256`. MD5 слабее SHA-256, поэтому ограничьте правило клиентом, базой данных и ролью GPUStack. Замените все заполнители своими значениями:
+
+    ```bash
+    # Single instance
+    gs_guc reload -D /path/to/data -c "password_encryption_type=1"
+    # Primary/standby: every node
+    gs_guc reload -N all -I all -c "password_encryption_type=1"
+    ```
+
+    ```sql
+    ALTER ROLE gpustack PASSWORD 'replace-with-a-strong-password';
+    ```
+
+    ```text
+    host gpustack gpustack <GPUSTACK_CLIENT_IP>/32 md5
+    ```
+
+    ```bash
+    gs_ctl reload -D /path/to/data
+    ```
+
 Примеры конфигурации см. в разделе [Использование внешней базы данных](installation.md#using-an-external-database).
 
 ## Требования к среде выполнения ускорителя { #accelerator-runtime-requirements }
