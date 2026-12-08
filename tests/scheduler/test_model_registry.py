@@ -87,6 +87,32 @@ def test_vllm_033_model_categories(architecture, category, multimodal):
 
 
 @pytest.mark.parametrize(
+    "architecture,category,multimodal",
+    [
+        ("Lfm3ForCausalLM", CategoryEnum.LLM, False),
+        ("MistralLarge4ForCausalLM", CategoryEnum.LLM, False),
+        ("RicursiveForCausalLM", CategoryEnum.LLM, False),
+        ("UnlimitedOCR2TextForCausalLM", CategoryEnum.LLM, False),
+        ("ZayaForCausalLM", CategoryEnum.LLM, False),
+        ("UltraVBertModel", CategoryEnum.EMBEDDING, False),
+        ("KimiK31ForConditionalGeneration", CategoryEnum.LLM, True),
+        ("Lfm3AudioForConditionalGeneration", CategoryEnum.LLM, True),
+        ("Lfm3VlForConditionalGeneration", CategoryEnum.LLM, True),
+        ("CanaryForConditionalGeneration", CategoryEnum.SPEECH_TO_TEXT, False),
+        ("MingV3ASRForConditionalGeneration", CategoryEnum.SPEECH_TO_TEXT, False),
+        (
+            "Nemotron3_5TranscribeForConditionalGeneration",
+            CategoryEnum.SPEECH_TO_TEXT,
+            False,
+        ),
+    ],
+)
+def test_vllm_034_model_categories(architecture, category, multimodal):
+    assert detect_model_type([architecture]) == category
+    assert is_multimodal_model([architecture]) is multimodal
+
+
+@pytest.mark.parametrize(
     "architecture,multimodal",
     [
         ("DeepseekV41ForCausalLM", True),
@@ -130,6 +156,10 @@ def test_catalog_model_classification(architecture, multimodal):
         "InternS2MobiusMTP",
         "MuseGlimmerAssistantModel",
         "Qwen4ExpMTP",
+        "DFlash2RicursiveDraftModel",
+        "DSparkMiniMaxDraftModel",
+        "MistralLarge4DSparkModel",
+        "Nemotron3_5TranscribeMTPModel",
     ],
 )
 def test_draft_architectures_are_not_standalone_models(architecture):
