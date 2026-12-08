@@ -368,8 +368,9 @@ async def record_model_usage(
     usage: Union[CompletionUsage, EmbeddingUsage, RerankUsage, None],
     operation: OperationEnum,
     generated_image_count: Optional[int] = None,
+    completed: bool = True,
 ):
-    """Report one completed direct-path inference request to the usage collector.
+    """Report one direct-path inference request to the usage collector.
 
     Args:
         request: The inference request; ``request.state`` carries the
@@ -379,6 +380,8 @@ async def record_model_usage(
         generated_image_count: For image generation, the number of images
             the response returned. ``None`` (e.g. streamed responses) falls
             back to the ``n`` the request asked for.
+        completed: False for an image stream that failed or ended early
+            without a usage event; its partial image counts still apply.
     """
     total_tokens = getattr(usage, 'total_tokens', 0) or 0
     prompt_tokens = getattr(usage, 'prompt_tokens', total_tokens) or total_tokens
@@ -419,10 +422,9 @@ async def record_model_usage(
                 request, user, raw_organization_id
             )
 
-    # Reaching this function means the canonical usage chunk was observed,
-    # so the report is ``completed=True``. Wall-clock anchors come from
-    # RequestTimeMiddleware (start) and now (completion); the unified
-    # flusher uses ``completed_at`` to choose the billing period.
+    # Wall-clock anchors come from RequestTimeMiddleware (start) and now
+    # (completion); the unified flusher uses ``completed_at`` to choose the
+    # billing period.
     now = datetime.now(timezone.utc)
     started_at = getattr(request.state, "start_time", None)
     first_response_at = getattr(request.state, "first_token_time", None)
@@ -443,7 +445,7 @@ async def record_model_usage(
         total_token=total_tokens,
         input_cached_token=input_cached_tokens,
         request_count=1,
-        completed=True,
+        completed=completed,
         started_at=int(started_at.timestamp() * 1000),
         completed_at=int(now.timestamp() * 1000),
         ttft_ms=ttft_ms,
@@ -495,16 +497,20 @@ async def handle_streaming_response(
         if operation == OperationEnum.IMAGE_GENERATION:
             await _record_streamed_image_usage(request, response.status_code)
 
-    return StreamingResponse(streaming_generator(), headers=response.headers)
+    return StreamingResponse(
+        streaming_generator(),
+        status_code=response.status_code,
+        headers=response.headers,
+    )
 
 
 async def _record_streamed_image_usage(request: Request, status_code: int) -> None:
     """Meter an image generation stream that reached its end.
 
-    A stream that failed, by a non-2xx status or an ``error`` event, is
-    metered only for the images it finished before failing, and not at all
-    when it finished none. The requested ``n`` is used only for a stream
-    that completed cleanly without per-image chunks.
+    A stream that failed (non-2xx or an ``error`` event) or ended without
+    ``[DONE]`` is metered only for the images it finished, and not at all
+    when it finished none. The requested ``n`` is used only for a clean,
+    terminated stream without per-image chunks.
 
     Args:
         request: The inference request; ``request.state`` carries what the
@@ -514,15 +520,18 @@ async def _record_streamed_image_usage(request: Request, status_code: int) -> No
     failed = not 200 <= status_code < 300 or getattr(
         request.state, "image_stream_failed", False
     )
+    done = getattr(request.state, "stream_done", False)
     generated_image_count = _streamed_image_count(request)
-    if failed and not generated_image_count:
+    if not generated_image_count and (failed or not done):
         return
+    usage = getattr(request.state, "image_stream_usage", None)
     try:
         await record_model_usage(
             request,
-            getattr(request.state, "image_stream_usage", None),
+            usage,
             OperationEnum.IMAGE_GENERATION,
             generated_image_count=generated_image_count,
+            completed=usage is not None or (done and not failed),
         )
     except Exception as e:
         logger.error("Error recording streamed image usage (%s)", type(e).__name__)
@@ -578,6 +587,7 @@ async def process_chunk(
 
         data = line.split('data: ')[-1]
         if data.startswith('[DONE]'):
+            request.state.stream_done = True
             yield "data: [DONE]\n\n".encode("utf-8")
             continue
 

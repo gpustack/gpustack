@@ -283,6 +283,51 @@ async def test_failed_image_stream_meters_only_finished_images(captured_metrics)
     (metric,) = captured_metrics
     assert metric.image_count == 1
     assert metric.image_pixel_count == 1024 * 1024
+    assert metric.completed is False
+
+
+@pytest.mark.asyncio
+async def test_unterminated_progress_only_stream_is_not_metered(captured_metrics):
+    request = _streaming_request(ImageRequestParams(n=4, size="1024x1024"))
+    # The worker closed the connection with a 2xx and no [DONE].
+    upstream = _SSEStream([_image_event(0), _image_event(1)])
+
+    response = await middlewares.process_request(
+        request, upstream, ImagesResponse, OperationEnum.IMAGE_GENERATION
+    )
+    await _drain(response)
+
+    assert captured_metrics == []
+
+
+@pytest.mark.asyncio
+async def test_unterminated_stream_meters_finished_images_as_incomplete(
+    captured_metrics,
+):
+    request = _streaming_request(ImageRequestParams(n=4, size="1024x1024"))
+    upstream = _SSEStream([_image_event(0, "stop", 100.0), _image_event(1)])
+
+    response = await middlewares.process_request(
+        request, upstream, ImagesResponse, OperationEnum.IMAGE_GENERATION
+    )
+    await _drain(response)
+
+    (metric,) = captured_metrics
+    assert metric.image_count == 1
+    assert metric.completed is False
+
+
+@pytest.mark.asyncio
+async def test_streaming_response_keeps_upstream_status(captured_metrics):
+    request = _streaming_request(ImageRequestParams(n=1, size="512x512"))
+    upstream = _SSEStream(["[DONE]"], 503)
+
+    response = await middlewares.process_request(
+        request, upstream, ImagesResponse, OperationEnum.IMAGE_GENERATION
+    )
+    await _drain(response)
+
+    assert response.status_code == 503
 
 
 @pytest.mark.asyncio
@@ -316,6 +361,7 @@ async def test_clean_progress_only_image_stream_meters_requested_n(captured_metr
     (metric,) = captured_metrics
     assert metric.image_count == 2
     assert metric.image_pixel_count == 2 * 512 * 512
+    assert metric.completed is True
 
 
 @pytest.mark.asyncio
