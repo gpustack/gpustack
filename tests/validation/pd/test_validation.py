@@ -490,7 +490,7 @@ async def test_custom_images_validate_the_recipe_without_assuming_an_engine(
     monkeypatch, vendors, vendor, eligible
 ):
     from unittest.mock import Mock
-    from gpustack.server import pd_mode_resolver
+    from gpustack.server.pd import mode_resolver as pd_mode_resolver
     from gpustack.validation.pd import runtime
 
     mode = runtime.get_pd_mode('vllm-nixl').model_copy(deep=True)
@@ -523,3 +523,121 @@ async def test_custom_images_validate_the_recipe_without_assuming_an_engine(
             await runtime.validate_pd_mode_runtime(None, model, cluster_id=1)
         assert 'Requires nvidia' in exc.value.message
     resolve.assert_called_once_with(None, vendors, vendor=vendor)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "disaggregation,role_settings",
+    [
+        ({"topology": "epd"}, {}),
+        ({"features": ["kv_event_routing"]}, {}),
+        ({}, {"default_suppressions": {"backend_parameters": ["--flag"]}}),
+        ({}, {"default_suppressions": {"env": ["OPTIONAL_ENV"]}}),
+        (
+            {},
+            {
+                "name": "router",
+                "backend": "vLLM Router",
+                "image_name": "vllm/vllm-router:v0.1.17",
+            },
+        ),
+    ],
+)
+async def test_versioned_only_options_require_bound_execution(
+    disaggregation, role_settings
+):
+    from gpustack.validation.pd import validate_pd_config
+
+    model = ModelCreate(
+        name="pd",
+        source=SourceEnum.LOCAL_PATH,
+        local_path="/models/example",
+        backend=BackendEnum.VLLM,
+        roles=[
+            RoleSpec(**{"name": "prefill", **role_settings}),
+            RoleSpec(name="decode"),
+        ],
+        disaggregation=DisaggregationSpec(mode=PDModeEnum.VLLM_NIXL, **disaggregation),
+    )
+    with pytest.raises(BadRequestException) as error:
+        await validate_pd_config(None, model)
+    assert "requires a versioned execution plan" in error.value.message
+
+
+@pytest.mark.asyncio
+async def test_read_only_validation_does_not_require_a_plan_commit():
+    from gpustack.validation.pd import validate_pd_config
+
+    model = ModelCreate(
+        name="pd",
+        source=SourceEnum.LOCAL_PATH,
+        local_path="/models/example",
+        backend=BackendEnum.VLLM,
+        roles=[RoleSpec(name=name) for name in ("prefill", "decode", "router")],
+        env={"GPUSTACK_SKIP_MODEL_EVALUATION": "true"},
+        disaggregation=DisaggregationSpec(
+            mode=PDModeEnum.VLLM_NIXL, features=["kv_event_routing"]
+        ),
+    )
+    await validate_pd_config(None, model, for_evaluation=True)
+    with pytest.raises(BadRequestException) as error:
+        await validate_pd_config(None, model)
+    assert "requires a versioned execution plan" in error.value.message
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "router_role, changed_router_role",
+    [
+        (
+            RoleSpec(name="router", backend="sgl-router"),
+            RoleSpec(name="router", backend="sgl-router", backend_version="0.2.0"),
+        ),
+        (
+            RoleSpec(
+                name="router",
+                backend="vLLM Router",
+                image_name="vllm/vllm-router:v0.1.17",
+            ),
+            RoleSpec(
+                name="router",
+                backend="vLLM Router",
+                image_name="vllm/vllm-router:v0.1.18",
+            ),
+        ),
+        (
+            RoleSpec(name="router", backend="MindIE-Motor"),
+            RoleSpec(name="router", backend="MindIE-Motor", backend_version="3.3.0"),
+        ),
+    ],
+)
+async def test_legacy_update_preserves_unchanged_stored_router_selection(
+    router_role, changed_router_role
+):
+    from gpustack.validation.pd import _validate_legacy_pd_options
+
+    stored = ModelCreate(
+        name="pd",
+        source=SourceEnum.LOCAL_PATH,
+        local_path="/models/example",
+        backend=BackendEnum.VLLM,
+        replicas=1,
+        roles=[RoleSpec(name="prefill"), RoleSpec(name="decode"), router_role],
+        disaggregation=DisaggregationSpec(mode=PDModeEnum.VLLM_NIXL),
+    )
+    unchanged_update = stored.model_copy(deep=True, update={"replicas": 2})
+    _validate_legacy_pd_options(unchanged_update, stored=stored)
+
+    changed_update = stored.model_copy(
+        deep=True,
+        update={
+            "roles": [
+                RoleSpec(name="prefill"),
+                RoleSpec(name="decode"),
+                changed_router_role,
+            ]
+        },
+    )
+    with pytest.raises(BadRequestException) as error:
+        _validate_legacy_pd_options(changed_update, stored=stored)
+    assert "requires a versioned execution plan" in error.value.message

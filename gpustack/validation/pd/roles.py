@@ -4,6 +4,10 @@ from math import isfinite
 from typing import List, Mapping, Optional, Union
 
 from gpustack.api.exceptions import BadRequestException
+from gpustack.schemas.inference_backend import (
+    is_built_in_pd_router,
+    is_sglang_router_family,
+)
 from gpustack.schemas.models import (
     PD_BACKENDS,
     BackendEnum,
@@ -14,22 +18,28 @@ from gpustack.schemas.models import (
     ModelUpdate,
     PDModeEnum,
     RoleNameEnum,
+    find_role,
     get_backend,
     get_backend_family,
     role_backend_field,
+    role_effective_model,
 )
-from gpustack.server.pd_mode_catalog import get_pd_mode
+from gpustack.server.pd.mode_catalog import get_pd_mode, load_pd_mode_catalog
 from gpustack.schemas.pd_modes import PDRouterProtocolEnum
 from gpustack.utils.pd_router_command import (
+    IGW_POLICY_MODES,
+    igw_stage_policy_values,
     is_router_command_template,
     references_router_peers,
     router_environment,
+    uses_vllm_igw_policy,
     validate_router_command_template,
 )
 from gpustack.utils.command import (
     find_last_int_parameter,
     find_last_parameter,
     flatten_to_argv,
+    safe_split,
 )
 from gpustack.utils.vllm_topology import (
     ValidatedTopology,
@@ -42,7 +52,6 @@ from gpustack.validation.pd.common import model_field, effective_model_spec
 def validate_roles(  # noqa: C901
     model_in: Union[ModelCreate, ModelUpdate, ModelSpecBase],
     stored: Optional[Model] = None,
-    router_backend=None,
     *,
     backend_families: Optional[Mapping[str, str]] = None,
 ) -> None:
@@ -61,6 +70,11 @@ def validate_roles(  # noqa: C901
 
     roles = field("roles")
     disaggregation = field("disaggregation")
+
+    if is_built_in_pd_router(field("backend")):
+        raise BadRequestException(
+            message="A built-in Router can only be used in the Router role."
+        )
 
     if not roles:
         if disaggregation is not None:
@@ -95,8 +109,20 @@ def validate_roles(  # noqa: C901
     effective = effective_model_spec(model_in, stored)
     from gpustack.utils.pd_router_launch import resolve_router_launch
 
-    launch = resolve_router_launch(effective, router_backend)
+    launch = resolve_router_launch(effective)
+    _validate_kv_conductor_role(effective)
+    _validate_epd_roles(effective, backend_families=backend_families)
     for role in roles:
+        if role.name == RoleNameEnum.KV_CONDUCTOR:
+            continue
+        if role.name != RoleNameEnum.ROUTER and is_built_in_pd_router(role.backend):
+            raise BadRequestException(
+                message=f"Role '{role.name}' cannot use a built-in Router as its engine."
+            )
+        if is_sglang_router_family(role.backend) and role.backend_version:
+            raise BadRequestException(
+                message="Select a concrete SGLang Router program to pin its version."
+            )
         command = (
             launch.command
             if role.name == RoleNameEnum.ROUTER.value
@@ -130,7 +156,10 @@ def validate_roles(  # noqa: C901
                     raise BadRequestException(message=str(exc)) from exc
         if role.image_name and role.backend_version:
             raise BadRequestException(
-                message=f"Role '{role.name}' cannot set both a custom image and a backend version."
+                message=(
+                    f"Role '{role.name}' cannot set both a custom image "
+                    "and a backend version."
+                )
             )
         command_optional = role.name == RoleNameEnum.ROUTER.value and managed_router
         if role.backend == BackendEnum.CUSTOM and (
@@ -140,6 +169,19 @@ def validate_roles(  # noqa: C901
             required = "image" if command_optional else "image and command"
             raise BadRequestException(
                 message=f"Role '{role.name}' with Custom backend requires {required}."
+            )
+        if (
+            disaggregation is not None
+            and disaggregation.mode == PDModeEnum.CUSTOM
+            and role.name == RoleNameEnum.ROUTER.value
+            and role.backend == "MindIE-Motor"
+            and not (role.image_name and role.image_name.strip())
+        ):
+            raise BadRequestException(
+                message=(
+                    "Role 'router' with MindIE-Motor in custom transport "
+                    "requires an image."
+                )
             )
         if role.name == RoleNameEnum.ROUTER.value and role.replicas != 1:
             raise BadRequestException(
@@ -252,14 +294,13 @@ def validate_roles(  # noqa: C901
             message="A disaggregated model has at most one router."
         )
 
+    _reject_igw_stage_policy_overrides(effective, stored)
     _reject_lora_under_disaggregation(field)
     _reject_an_engine_that_cannot_be_disaggregated(
         effective, roles, backend_families=backend_families
     )
     _reject_cache_under_a_hand_written_mode(field, roles, disaggregation)
     _reject_a_policy_the_mode_cannot_apply(disaggregation)
-    if not launch.command:
-        _reject_router_params_the_platform_owns(roles, disaggregation)
     launch_fields = ("backend", "backend_parameters", "disaggregation")
     changed = stored is None or any(
         field(name) != getattr(stored, name) for name in launch_fields
@@ -297,7 +338,7 @@ def validate_roles(  # noqa: C901
     if permitted:
         for role in roles:
             if (
-                role.name == RoleNameEnum.ROUTER.value
+                role.name in (RoleNameEnum.ROUTER, RoleNameEnum.KV_CONDUCTOR)
                 or role.backend == BackendEnum.CUSTOM
             ):
                 continue
@@ -312,6 +353,126 @@ def validate_roles(  # noqa: C901
                         f"connection parameters are yours to supply."
                     )
                 )
+
+
+EPD_ENGINE_ROLES = ("encoder", "prefill", "decode")
+
+
+def _validate_kv_conductor_role(model: ModelSpecBase) -> None:
+    role = find_role(model, RoleNameEnum.KV_CONDUCTOR)
+    if role is None:
+        return
+    disaggregation = model.disaggregation
+    router = find_role(model, RoleNameEnum.ROUTER)
+    managed_motor_events = (
+        disaggregation is not None
+        and disaggregation.mode == PDModeEnum.VLLM_ASCEND_MOONCAKE
+        and disaggregation.topology != "epd"
+        and "kv_event_routing" in disaggregation.features
+        and router is not None
+        and router.backend == "MindIE-Motor"
+    )
+    custom_motor = (
+        disaggregation is not None
+        and disaggregation.mode == PDModeEnum.CUSTOM
+        and router is not None
+        and router.backend == "MindIE-Motor"
+    )
+    if not (managed_motor_events or custom_motor):
+        raise BadRequestException(
+            message=(
+                "KV Conductor requires MindIE-Motor KV Event Routing "
+                "with Ascend Mooncake P/D, or custom transport with MindIE-Motor."
+            )
+        )
+    if role.replicas != 1:
+        raise BadRequestException(message="KV Conductor runs exactly one replica.")
+    if role.dependencies:
+        raise BadRequestException(message="KV Conductor starts before its peer roles.")
+    if role.backend_version:
+        raise BadRequestException(
+            message=(
+                "KV Conductor inherits its version from MindIE-Motor "
+                "and cannot set backend_version."
+            )
+        )
+    if role.image_name is not None and not role.image_name.strip():
+        raise BadRequestException(message="KV Conductor image_name cannot be blank.")
+    if role.backend is not None and (
+        role.backend != BackendEnum.CUSTOM
+        or not (role.image_name and role.image_name.strip())
+    ):
+        raise BadRequestException(
+            message=(
+                "KV Conductor inherits its backend from MindIE-Motor; "
+                "omit backend or use Custom with image_name."
+            )
+        )
+    if (
+        role.gpu_selector is not None
+        or role.gpu_type_selector is not None
+        or role.extended_kv_cache is not None
+        or role.speculative_config is not None
+        or role.lora_list
+    ):
+        raise BadRequestException(
+            message="KV Conductor is CPU-only and cannot use GPU or model engine settings."
+        )
+    if role.resources and (
+        (
+            role.resources.cpu is not None
+            and not (isfinite(role.resources.cpu) and role.resources.cpu > 0)
+        )
+        or (role.resources.memory is not None and role.resources.memory <= 0)
+    ):
+        raise BadRequestException(
+            message="KV Conductor CPU and memory requests must be greater than zero."
+        )
+
+
+def _validate_epd_roles(
+    model: ModelSpecBase,
+    *,
+    backend_families: Optional[Mapping[str, str]] = None,
+) -> None:
+    encoder = find_role(model, RoleNameEnum.ENCODER)
+    disaggregation = model.disaggregation
+    if disaggregation is None or disaggregation.topology != "epd":
+        if encoder is not None:
+            raise BadRequestException(message="Encoder requires E/P/D topology.")
+        return
+    mode_name = disaggregation.mode.value
+    catalog = load_pd_mode_catalog()
+    if not any(
+        recipe.topology == "epd" for recipe in catalog.recipes.get(mode_name, ())
+    ):
+        raise BadRequestException(
+            message=f"Transport '{mode_name}' has no E/P/D recipe."
+        )
+    backends = catalog.mode(mode_name).backends
+    if encoder is None:
+        raise BadRequestException(message="E/P/D needs exactly one Encoder role.")
+    if find_role(model, RoleNameEnum.ROUTER) is None:
+        raise BadRequestException(message="E/P/D requires a Router role.")
+    for role in model.roles or []:
+        if role.name in (RoleNameEnum.ROUTER, RoleNameEnum.KV_CONDUCTOR):
+            continue
+        effective = role_effective_model(model, role.name)
+        role_family = get_backend_family(model, backend_families, role)
+        if backends and role_family not in backends:
+            raise BadRequestException(
+                message=(
+                    f"{role.name.capitalize()} requires one of "
+                    f"{', '.join(backends)} for E/P/D."
+                )
+            )
+        if role.name == RoleNameEnum.ENCODER and (
+            (effective.extended_kv_cache and effective.extended_kv_cache.enabled)
+            or (effective.speculative_config and effective.speculative_config.enabled)
+        ):
+            raise BadRequestException(
+                message="Encoder does not accept extended KV cache or speculative decoding."
+            )
 
 
 def _reject_static_hybrid_local_dp(
@@ -411,40 +572,73 @@ def validate_managed_pd_topology(model: Model, topology: ValidatedTopology) -> N
         )
 
 
-def _reject_router_params_the_platform_owns(roles, disaggregation) -> None:
-    """Refuse peer flags that would append unreachable members to the router.
+def _submitted_igw_stage_policies(model) -> dict:
+    from gpustack.utils.pd_router_launch import resolve_router_launch
 
-    The catalog declares ownership of peer flags, which append rather than
-    replace upstreams. Tunable and connection flags remain user-overridable.
-    """
-    router = next(
-        (
-            r
-            for r in roles
-            if r.name == RoleNameEnum.ROUTER.value and r.backend_parameters
-        ),
-        None,
-    )
-    if router is None or router.run_command:
-        return
-    mode = get_pd_mode(disaggregation.mode.value)
+    router = find_role(model, "router")
+    if router is None or model.disaggregation is None:
+        return {}
+    mode_name = model.disaggregation.mode.value
+    if mode_name not in IGW_POLICY_MODES:
+        return {}
+    requested = model.disaggregation
+    if requested.topology == "epd":
+        mode = next(
+            (
+                recipe.mode_spec
+                for recipe in load_pd_mode_catalog().recipes.get(mode_name, ())
+                if recipe.topology == "epd"
+                and recipe.router == "vLLM Router"
+                and recipe.status == "active"
+            ),
+            None,
+        )
+    else:
+        mode = get_pd_mode(mode_name)
     if mode is None or mode.router is None:
+        return {}
+    command = resolve_router_launch(model).command
+    authored = safe_split(command) if command else []
+    parameters = flatten_to_argv(router.backend_parameters)
+    from gpustack.validation.pd.effective import argument_groups, overridden_parameters
+
+    overridden = overridden_parameters(router)
+    base = [
+        token
+        for name, tokens in argument_groups(
+            authored if command else mode.router.command, tokenized=True
+        )
+        if name not in overridden
+        for token in tokens
+    ]
+    if not uses_vllm_igw_policy(mode_name, base + parameters):
+        return {}
+    return igw_stage_policy_values(authored + parameters)
+
+
+def _reject_igw_stage_policy_overrides(model, stored) -> None:
+    policies = _submitted_igw_stage_policies(model)
+    if not policies:
         return
-    owned = set(mode.router.platform_owned_flags)
-    if not owned:
-        return
-    for param in flatten_to_argv(router.backend_parameters):
-        # Both spellings a user can write: `--flag value` and `--flag=value`.
-        name = str(param).split("=", 1)[0].strip()
-        if name in owned:
-            raise BadRequestException(
-                message=(
-                    f"'{name}' on the router is set by GPUStack from where the "
-                    f"group was placed, so it cannot be given here. Adjustable "
-                    f"router flags for this mode: "
-                    f"{', '.join(a.flag for a in mode.router.tunable_args) or 'none'}."
-                )
+    old_policies = (
+        _submitted_igw_stage_policies(stored)
+        if stored
+        and stored.disaggregation
+        and stored.disaggregation.mode == model.disaggregation.mode
+        else {}
+    )
+    changed = [
+        flag
+        for flag, value in policies.items()
+        if flag not in old_policies or old_policies[flag] != value
+    ]
+    if changed:
+        raise BadRequestException(
+            message=(
+                "vLLM Router with --enable-igw uses a global routing policy. "
+                f"Replace {', '.join(changed)} with --policy."
             )
+        )
 
 
 def _mode_renders_connector_key(mode, key: str) -> bool:
@@ -582,7 +776,7 @@ def _reject_an_engine_that_cannot_be_disaggregated(
     offenders = {
         get_backend(model, role)
         for role in roles
-        if role.name != RoleNameEnum.ROUTER.value
+        if role.name not in (RoleNameEnum.ROUTER, RoleNameEnum.KV_CONDUCTOR)
         if get_backend_family(model, backend_families, role) not in PD_BACKENDS
     }
     if not offenders:

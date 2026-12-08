@@ -29,7 +29,8 @@ from typing import (
 import yaml
 from pydantic import BaseModel, NonNegativeInt, ValidationError
 
-from .models import Model, ModelCreate, ModelPublic, ScalingSchedule
+from .models import Model, ModelCreate, ModelPublic, PDPlanCommit, ScalingSchedule
+from .pd_mode_resolution import PDDeploymentResolution
 from .source import unknown_keys
 
 # Fields the server derives or that bind a row to one environment. Dropped on
@@ -48,6 +49,7 @@ SERVER_MANAGED_FIELDS = frozenset(
         "owner_principal_id",
         "access_policy",
         "revision_history_limit",
+        "pd_plan_commit",
     }
 )
 
@@ -282,6 +284,8 @@ class DeploymentImportRequest(BaseModel):
     entry: one that disagrees with the row moves the deployment there, under
     the same stopped-deployment gate as the rest of an overwrite."""
     dry_run: bool = False
+    versioned_pd: bool = False
+    pd_plan_commits: Dict[str, PDPlanCommit] = {}
     """Plan only, write nothing."""
     overwrite: List[str] = []
     """Deployments the caller agreed to replace, by name. An entry that would
@@ -332,6 +336,7 @@ class DeploymentPlanEntry(BaseModel):
     in front of them to edit."""
     changes: List[DeploymentChange] = []
     """Populated for an overwrite; what replacing the row would alter."""
+    pd_preview: Optional[PDDeploymentResolution] = None
     errors: List[str] = []
     """Unlabelled: the entry they belong to is named right here."""
 

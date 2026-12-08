@@ -295,10 +295,20 @@ class Maintenance(BaseModel):
     )
 
 
+PD_CONFIGURED_KV_CONDUCTOR = "configured_kv_conductor"
+PD_SGLANG_TOKENIZER_ONLY = "sglang_tokenizer_only"
+
+
 class WorkerStatus(SystemInfo):
     """
     rpc_servers: Deprecated
     """
+
+    pd_execution_versions: List[int] = Field(default_factory=list)
+    """Stored PD plan schemas this Worker can execute."""
+
+    pd_execution_features: List[str] = Field(default_factory=list)
+    """Optional features supported by the Worker's stored PD plan runtime."""
 
     gpu_devices: Optional[GPUDevicesStatus] = Field(
         sa_column=Column(JSON), default=None

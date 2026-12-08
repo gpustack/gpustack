@@ -276,6 +276,10 @@ class RoleImageCatalog(BaseModel):
         candidates = [
             item for item in candidates if Version(item.program.version) == newest
         ]
+        newest_release = max(Version(item.image.release) for item in candidates)
+        candidates = [
+            item for item in candidates if Version(item.image.release) == newest_release
+        ]
         priority = max(item.image.priority for item in candidates)
         candidates = [item for item in candidates if item.image.priority == priority]
         preferred = [

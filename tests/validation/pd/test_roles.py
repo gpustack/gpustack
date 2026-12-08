@@ -126,7 +126,7 @@ def test_duplicate_role_name_is_rejected():
 def test_unknown_role_name_is_rejected():
     # The data model allows any name; this validation does not.
     with rejects("Unsupported role name"):
-        validate_roles(_model(roles=[RoleSpec(name="encoder")]))
+        validate_roles(_model(roles=[RoleSpec(name="unsupported-role")]))
 
 
 def test_router_is_pinned_to_one_replica():
@@ -138,6 +138,107 @@ def test_router_is_pinned_to_one_replica():
                     RoleSpec(name="decode"),
                     RoleSpec(name="router", replicas=2),
                 ]
+            )
+        )
+
+
+def test_motor_kv_conductor_can_declare_cpu_resources():
+    validate_roles(
+        _model(
+            roles=[
+                RoleSpec(name="prefill"),
+                RoleSpec(name="decode"),
+                RoleSpec(name="router", backend="MindIE-Motor"),
+                RoleSpec(
+                    name="kv-conductor",
+                    worker_selector={"pool": "cpu"},
+                    resources={"cpu": 2, "memory": 1 << 30},
+                ),
+            ],
+            disaggregation=DisaggregationSpec(
+                mode="vllm-ascend-mooncake",
+                topology="pd",
+                features=["kv_event_routing"],
+            ),
+            replicas=1,
+        )
+    )
+
+
+@pytest.mark.parametrize(
+    "conductor_kwargs",
+    [
+        {"image_name": "example/conductor:1"},
+        {"backend": "Custom", "image_name": "example/conductor:1"},
+    ],
+)
+def test_motor_kv_conductor_accepts_explicit_image_override(conductor_kwargs):
+    validate_roles(
+        _model(
+            roles=[
+                RoleSpec(name="prefill"),
+                RoleSpec(name="decode"),
+                RoleSpec(name="router", backend="MindIE-Motor"),
+                RoleSpec(name="kv-conductor", **conductor_kwargs),
+            ],
+            disaggregation=DisaggregationSpec(
+                mode="vllm-ascend-mooncake",
+                topology="pd",
+                features=["kv_event_routing"],
+            ),
+            replicas=1,
+        )
+    )
+
+
+@pytest.mark.parametrize(
+    ("conductor_kwargs", "error_pattern"),
+    [
+        ({"backend": "KV Conductor"}, "inherits its backend from MindIE-Motor"),
+        ({"backend": "vLLM"}, "inherits its backend from MindIE-Motor"),
+        ({"backend": "Custom"}, "inherits its backend from MindIE-Motor"),
+        ({"backend_version": "0.1.0"}, "cannot set backend_version"),
+        (
+            {"image_name": "example/conductor:1", "backend_version": "0.1.0"},
+            "cannot set backend_version",
+        ),
+        ({"image_name": "   "}, "image_name cannot be blank"),
+    ],
+)
+def test_motor_kv_conductor_rejects_standalone_backend_or_version(
+    conductor_kwargs, error_pattern
+):
+    with rejects(error_pattern):
+        validate_roles(
+            _model(
+                roles=[
+                    RoleSpec(name="prefill"),
+                    RoleSpec(name="decode"),
+                    RoleSpec(name="router", backend="MindIE-Motor"),
+                    RoleSpec(name="kv-conductor", **conductor_kwargs),
+                ],
+                disaggregation=DisaggregationSpec(
+                    mode="vllm-ascend-mooncake",
+                    topology="pd",
+                    features=["kv_event_routing"],
+                ),
+                replicas=1,
+            )
+        )
+
+
+def test_conductor_role_requires_motor_events():
+    with rejects("MindIE-Motor KV Event Routing"):
+        validate_roles(
+            _model(
+                roles=[
+                    RoleSpec(name="prefill"),
+                    RoleSpec(name="decode"),
+                    RoleSpec(name="router", backend="MindIE-Motor"),
+                    RoleSpec(name="kv-conductor"),
+                ],
+                disaggregation=_pd(),
+                replicas=1,
             )
         )
 
@@ -628,3 +729,65 @@ def test_static_hybrid_hand_written_router_keeps_independent_role_parameters():
             disaggregation=_pd(PDModeEnum.VLLM_MOONCAKE),
         )
     )
+
+
+def test_custom_mode_accepts_mindie_motor_and_kv_conductor():
+    validate_roles(
+        _model(
+            roles=[
+                RoleSpec(name="prefill"),
+                RoleSpec(name="decode"),
+                RoleSpec(
+                    name="router",
+                    backend="MindIE-Motor",
+                    image_name="example/custom-motor:dev",
+                ),
+                RoleSpec(
+                    name="kv-conductor",
+                    run_command="my-conductor --listen {{worker_ip}}:{{port}}",
+                    worker_selector={"pool": "cpu"},
+                    resources={"cpu": 2, "memory": 1 << 30},
+                ),
+            ],
+            disaggregation=DisaggregationSpec(mode=PDModeEnum.CUSTOM, topology="pd"),
+            replicas=1,
+        )
+    )
+
+
+def test_custom_mode_mindie_motor_requires_image_and_rejects_conductor_for_other_routers():
+    with rejects("MindIE-Motor in custom transport requires an image"):
+        validate_roles(
+            _model(
+                roles=[
+                    RoleSpec(name="prefill"),
+                    RoleSpec(name="decode"),
+                    RoleSpec(name="router", backend="MindIE-Motor"),
+                ],
+                disaggregation=DisaggregationSpec(
+                    mode=PDModeEnum.CUSTOM, topology="pd"
+                ),
+                replicas=1,
+            )
+        )
+
+    with rejects("custom transport with MindIE-Motor"):
+        validate_roles(
+            _model(
+                roles=[
+                    RoleSpec(name="prefill"),
+                    RoleSpec(name="decode"),
+                    RoleSpec(
+                        name="router",
+                        backend="Custom",
+                        image_name="example/router:1",
+                        run_command="router --port {{port}}",
+                    ),
+                    RoleSpec(name="kv-conductor"),
+                ],
+                disaggregation=DisaggregationSpec(
+                    mode=PDModeEnum.CUSTOM, topology="pd"
+                ),
+                replicas=1,
+            )
+        )

@@ -135,6 +135,21 @@ class PDPortScopeUnsupportedError(Exception):
     """Role-scoped port bands require a registry shared by all role members."""
 
 
+def port_accelerator_counts(primary, subordinates=None) -> List[int]:
+    """Size port bands before a device plugin reports the actual indexes."""
+    counts = []
+    for member in (primary, *(subordinates or ())):
+        # Persisted instances default to `[]`, and a vGPU or whole-card claim
+        # leaves the indexes unset, so an empty list falls back to the claim.
+        indexes = getattr(member, 'gpu_indexes', None)
+        if indexes:
+            counts.append(len(indexes))
+        else:
+            claim = getattr(member, 'computed_resource_claim', None)
+            counts.append(len(getattr(claim, 'vram', None) or {}))
+    return counts
+
+
 def connector_port_requests(
     model: Model,
     role: Optional[str],
