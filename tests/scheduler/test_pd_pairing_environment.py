@@ -7,6 +7,7 @@ import pytest
 
 from gpustack.scheduler import scheduler
 from gpustack.schemas.models import (
+    BackendEnum,
     DisaggregationSpec,
     Model,
     PDModeEnum,
@@ -36,8 +37,9 @@ from gpustack.schemas.models import (
         ),
     ],
 )
+@pytest.mark.parametrize("independent", [False, True])
 async def test_metadata_rejects_incompatible_role_environments(
-    monkeypatch, variable, prefill, decode, config, message
+    monkeypatch, variable, prefill, decode, config, message, independent
 ):
     pretrained = SimpleNamespace(architectures=["Qwen3ForCausalLM"], **config)
     monkeypatch.setattr(
@@ -60,9 +62,39 @@ async def test_metadata_rejects_incompatible_role_environments(
             RoleSpec(name="decode", env={variable: decode}),
         ],
     )
+    backend_families = {}
+    if independent:
+        model.backend = "vendor-prefill"
+        model.roles[0].backend = "vendor-prefill-role"
+        model.roles[0].backend_version = "0.29.0"
+        model.roles[1].backend = "vendor-decode"
+        model.roles[1].backend_version = "0.29.0"
+        backend_families = {
+            "vendor-prefill-role": BackendEnum.VLLM,
+            "vendor-decode": BackendEnum.VLLM,
+        }
 
-    with pytest.raises(ValueError, match=message):
-        await scheduler.evaluate_pretrained_config(model)
+    if independent and variable != "VLLM_MLA_DISABLE":
+        # An opaque version cannot establish version-dependent state layouts.
+        await scheduler.evaluate_pretrained_config(
+            model, backend_families=backend_families
+        )
+        from gpustack.validation.pd.environment import environment_pairing_factors
+        from gpustack.validation.pd.parameters import UNDECIDABLE
+
+        factors = environment_pairing_factors(
+            model, pretrained_config=pretrained, backend_families=backend_families
+        )
+        assert any(factor.verdict == UNDECIDABLE for factor in factors)
+    else:
+        with pytest.raises(ValueError, match=message):
+            await scheduler.evaluate_pretrained_config(
+                model, backend_families=backend_families
+            )
+    if independent:
+        evaluated = scheduler.get_pretrained_config_with_workers.call_args.args[0]
+        assert evaluated.backend == "vendor-prefill-role"
+        assert model.backend == "vendor-prefill"
 
 
 @pytest.mark.asyncio
@@ -168,3 +200,180 @@ async def test_evaluation_blocks_incompatible_pairs_but_preserves_metadata_fallb
     else:
         runner._queue.put.assert_awaited_once_with(instance)
         assert instance.state == ModelInstanceStateEnum.ANALYZING
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["vllm-nixl", "sglang-nixl"])
+async def test_group_scheduler_binds_scoped_families_before_placement(
+    monkeypatch, mode
+):
+    from unittest.mock import MagicMock
+
+    from gpustack.schemas.inference_backend import InferenceBackend
+    from gpustack.schemas.models import (
+        DistributedServers,
+        ModelInstance,
+        ModelInstanceSubordinateWorker,
+        get_backend_family,
+    )
+
+    model = Model(
+        id=1,
+        name="pd",
+        source=SourceEnum.LOCAL_PATH,
+        local_path="/model",
+        backend="vendor-prefill",
+        owner_principal_id=42,
+        disaggregation=DisaggregationSpec(mode=mode),
+        roles=[
+            RoleSpec(name="prefill"),
+            RoleSpec(name="decode", backend="vendor-decode"),
+            RoleSpec(name="router", backend="vendor-router"),
+        ],
+    )
+    family = BackendEnum.VLLM if mode == "vllm-nixl" else BackendEnum.SGLANG
+    other_family = (
+        BackendEnum.SGLANG if family == BackendEnum.VLLM else BackendEnum.VLLM
+    )
+    monkeypatch.setattr(
+        InferenceBackend,
+        "cached_all",
+        AsyncMock(
+            return_value=[
+                InferenceBackend(
+                    backend_name=name,
+                    backend_family=declared,
+                    owner_principal_id=owner,
+                )
+                for name, declared, owner in (
+                    ("vendor-prefill", family, None),
+                    ("vendor-decode", family, 42),
+                    ("vendor-decode", other_family, 99),
+                    ("vendor-decode", None, 100),
+                    ("vendor-router", family, 42),
+                )
+            ]
+        ),
+    )
+    instance = SimpleNamespace(id=1, model_id=1, name="pd-prefill")
+    existing = [
+        ModelInstance(
+            id=owner,
+            model_id=owner,
+            model=Model(
+                id=owner,
+                owner_principal_id=owner,
+                source=SourceEnum.LOCAL_PATH,
+                local_path="/model",
+                backend=BackendEnum.ASCEND_MINDIE,
+                roles=[RoleSpec(name="decode", backend="vendor-decode")],
+            ),
+            role="decode",
+            worker_id=1,
+            distributed_servers=DistributedServers(
+                subordinate_workers=[ModelInstanceSubordinateWorker(worker_id=2)]
+            ),
+        )
+        for owner in (99, 100)
+    ]
+    monkeypatch.setattr(scheduler, "async_session", MagicMock())
+    monkeypatch.setattr(scheduler.Worker, "all", AsyncMock(return_value=[object()]))
+    monkeypatch.setattr(Model, "one_by_id", AsyncMock(return_value=model))
+    monkeypatch.setattr(ModelInstance, "one_by_id", AsyncMock(return_value=instance))
+    monkeypatch.setattr(
+        ModelInstance, "all", AsyncMock(return_value=[instance, *existing])
+    )
+
+    async def place(
+        _session, spec, _instance, _workers, allocations, *, families_by_owner
+    ):
+        assert spec is model
+        assert [
+            get_backend_family(spec, families_by_owner[spec.owner_principal_id], role)
+            for role in spec.roles
+        ] == [
+            family,
+            family,
+            "vendor-router",
+        ]
+        assert spec.backend == "vendor-prefill"
+        assert spec.roles[1].backend == "vendor-decode"
+        assert [
+            get_backend_family(
+                row.model,
+                families_by_owner[row.model.owner_principal_id],
+                row.model.roles[0],
+            )
+            for row in allocations[1:]
+        ] == [other_family, "vendor-decode"]
+        return True
+
+    runner = scheduler.Scheduler.__new__(scheduler.Scheduler)
+    runner._try_schedule_group = AsyncMock(side_effect=place)
+    await runner._schedule_one(instance)
+    runner._try_schedule_group.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "role,backend,coordinated",
+    [
+        ("prefill", "vendor-vllm", True),
+        ("decode", "vendor-sglang", True),
+        ("decode", "Custom", False),
+        ("router", "vendor-vllm", False),
+    ],
+)
+async def test_group_candidate_records_the_effective_engine_coordination(
+    role, backend, coordinated
+):
+    from gpustack.schemas.models import (
+        DistributedServerCoordinateModeEnum,
+        ModelInstance,
+        ModelInstanceSubordinateWorker,
+    )
+
+    model = Model(
+        id=1,
+        name="pd",
+        source=SourceEnum.LOCAL_PATH,
+        local_path="/model",
+        backend="vendor-vllm",
+        roles=[RoleSpec(name=role, backend=backend if role == "decode" else None)],
+        disaggregation=DisaggregationSpec(mode="custom"),
+    )
+    backend_families = {
+        "vendor-vllm": BackendEnum.VLLM,
+        "vendor-sglang": BackendEnum.SGLANG,
+    }
+    instance = ModelInstance(id=1, role=role, backend=backend)
+    worker = SimpleNamespace(
+        id=1, name="w1", ip="127.0.0.1", advertise_address=None, ifname=None
+    )
+    candidate = SimpleNamespace(
+        worker=worker,
+        computed_resource_claim=None,
+        gpu_type="cuda" if role != "router" else None,
+        gpu_indexes=[0] if role != "router" else [],
+        gpu_addresses=None,
+        subordinate_workers=(
+            [ModelInstanceSubordinateWorker(worker_id=2, gpu_indexes=[0])]
+            if role != "router"
+            else None
+        ),
+    )
+    assert await scheduler.apply_candidate_to_instance(
+        None,
+        model,
+        instance,
+        candidate,
+        commit=False,
+        admission={1: instance},
+        backend_families=backend_families,
+    )
+    assert (
+        instance.distributed_servers.mode
+        == DistributedServerCoordinateModeEnum.INITIALIZE_LATER
+    ) is coordinated
+    assert instance.backend == backend
+    assert model.backend == "vendor-vllm"

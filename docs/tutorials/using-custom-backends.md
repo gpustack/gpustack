@@ -35,7 +35,7 @@ The following uses TensorRT-LLM as an example to illustrate how to add and use a
 > These examples are functional demonstrations, not performance-optimized configurations. For better performance, consult each backend’s official documentation for tuning.
 
 1. Find the required image from the [release page](https://catalog.ngc.nvidia.com/orgs/nvidia/teams/tensorrt-llm/containers/release) linked from the TensorRT-LLM documentation.
-2. TensorRT-LLM images must launch the inference service using `trtllm-serve`; otherwise, they start an interactive shell session. The `run_command` supports placeholders such as `{{model_path}}` and `{{port}}` (and optionally `{{model_name}}`, `{{worker_ip}}`, `{{gpu_count}}`, `{{gpu_ids}}`), which are automatically replaced with the actual values when the deployment is scheduled to a worker. `{{gpu_count}}` and `{{gpu_ids}}` reflect the GPUs assigned on the scheduled worker (custom backends run on a single worker).
+2. TensorRT-LLM images must launch the inference service using `trtllm-serve`; otherwise, they start an interactive shell session. The `run_command` supports placeholders such as `{{model_path}}` and `{{port}}` (and optionally `{{model_name}}`, `{{worker_ip}}`, `{{gpu_count}}`, `{{gpu_ids}}`), which are automatically replaced with the actual values when the deployment is scheduled to a worker. `{{gpu_count}}` and `{{gpu_ids}}` reflect the GPUs assigned on the scheduled worker.
 3. Add configuration on the Inference Backend page; YAML import is supported. Example:
 ```yaml
 backend_name: TensorRT-LLM-custom
@@ -56,6 +56,44 @@ After the inference backend service starts, you can see the model_instance statu
 ![image.png](../assets/tutorials/using-custom-backend/custom-backend-running.png)
 You can engage in conversations in the Playground.
 ![image.png](../assets/tutorials/using-custom-backend/use-custom-backend-in-playground.png)
+
+### Custom Backends With a Compatible Engine { #custom-backends-with-a-compatible-engine }
+
+Import each YAML example as a separate custom backend. Replace the example image with a compatible image that every participating Worker can pull. The keys in `version_configs` identify image configurations; `default_version` selects one of those keys and does not declare the upstream engine version. When deploying, select the backend by its configured name. To use multiple Workers, enable **Allow Distributed Inference Across Workers**, then use automatic scheduling or manually select GPUs across Workers. GPUStack adds the serving and topology arguments for the selected engine.
+
+See the [compatible engine requirements](../user-guide/inference-backend-management.md#compatible-engine).
+
+#### Example: Independent vLLM Backend { #example-independent-vllm-backend }
+
+```yaml
+backend_name: vendor-vllm-custom
+backend_family: vLLM
+default_version: 0.19.0-custom
+version_configs:
+  0.19.0-custom:
+    image_name: registry.example.com/team/vendor-vllm:0.19.0
+    custom_framework: cuda
+    entrypoint: vllm serve
+    run_command: '"{{model_path}}"'
+```
+
+For a cross-Worker vLLM deployment, set `--distributed-executor-backend=mp` in **Backend Parameters** if the image supports multi-node multiprocessing. To use `--distributed-executor-backend=ray`, use an image that includes a compatible Ray installation.
+
+#### Example: Independent SGLang Backend { #example-independent-sglang-backend }
+
+```yaml
+backend_name: vendor-sglang-custom
+backend_family: SGLang
+default_version: 0.5.10-custom
+version_configs:
+  0.5.10-custom:
+    image_name: registry.example.com/team/vendor-sglang:0.5.10
+    custom_framework: cuda
+    entrypoint: sglang serve
+    run_command: '--model-path "{{model_path}}"'
+```
+
+Use an image that supports SGLang's native multi-node startup arguments, including `--nnodes`, `--node-rank`, and `--dist-init-addr`. Managed routing also requires trusted `sglang-router` dependency metadata for the selected image.
 
 ## Advanced Configuration
 

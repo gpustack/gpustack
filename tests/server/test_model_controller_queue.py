@@ -25,9 +25,12 @@ from gpustack.api.exceptions import ConflictException
 
 from gpustack.config.config import Config
 from gpustack.schemas.config import GatewayModeEnum, ModelInstanceProxyModeEnum
+from gpustack.schemas.inference_backend import InferenceBackend
 from gpustack.schemas.models import (
     BackendEnum,
     ComputedResourceClaim,
+    DegradationReasonEnum,
+    DisaggregationSpec,
     DistributedServerCoordinateModeEnum,
     DistributedServers,
     Model,
@@ -37,11 +40,15 @@ from gpustack.schemas.models import (
     ModelInstanceSubordinateWorker,
     ModelInstanceWorkload,
     ModelInstanceWorkloadStateEnum,
+    ModelRouteTarget,
+    PDModeEnum,
+    RoleSpec,
     SourceEnum,
 )
+from gpustack.server import pd_membership
 from gpustack.server.bus import Event, EventBus, EventType
 from gpustack.server.controllers import ModelController, ModelInstanceController
-from gpustack.server.services import ModelInstanceService
+from gpustack.server.services import ModelInstanceService, WorkerService
 from gpustack.server.workqueue import WorkEvent, WorkEventType
 from gpustack.utils.model_instance_workers import managed_workload_serving_apis
 from tests.utils.model import new_model_instance, new_model_instance_workload
@@ -431,6 +438,109 @@ async def _reconcile_once(controller, drain_due, recovery_due=None):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "prefill_backend, same_layout, skip_evaluation, family_status",
+    [
+        pytest.param(None, False, False, [(None, True)], id="builtin"),
+        pytest.param(
+            "vendor-vllm",
+            False,
+            False,
+            [(BackendEnum.VLLM, True), (None, False)],
+            id="independent-declaration-removed",
+        ),
+        pytest.param(
+            "vendor-vllm",
+            False,
+            False,
+            [(BackendEnum.VLLM, True), (BackendEnum.SGLANG, False)],
+            id="independent-declaration-switched",
+        ),
+        pytest.param(
+            "vendor-vllm", True, False, [(BackendEnum.VLLM, False)], id="same-layout"
+        ),
+        pytest.param(
+            "vendor-vllm",
+            False,
+            True,
+            [(BackendEnum.VLLM, False)],
+            id="skip-evaluation",
+        ),
+    ],
+)
+async def test_instance_reconcile_publishes_scoped_pairing_status(
+    monkeypatch, prefill_backend, same_layout, skip_evaluation, family_status
+):
+    layout = {"VLLM_KV_CACHE_LAYOUT": "LBHNC"}
+    model = Model(
+        id=5658,
+        name="pd",
+        source=SourceEnum.HUGGING_FACE,
+        huggingface_repo_id="org/repo",
+        owner_principal_id=1,
+        backend=BackendEnum.VLLM,
+        disaggregation=DisaggregationSpec(mode=PDModeEnum.VLLM_NIXL),
+        roles=[
+            RoleSpec(name="prefill", replicas=1, backend=prefill_backend, env=layout),
+            RoleSpec(name="decode", replicas=1, env=layout if same_layout else None),
+            RoleSpec(name="router", replicas=1),
+        ],
+        env={"GPUSTACK_SKIP_MODEL_EVALUATION": "1"} if skip_evaluation else None,
+    )
+    instance = new_model_instance(1, "prefill", model.id)
+    instance.role = "prefill"
+    # A progress event reaches status sync without entering group recovery.
+    event = Event(
+        type=EventType.UPDATED,
+        data=instance,
+        changed_fields={"download_progress": (0, 10)},
+    )
+    controller = ModelInstanceController(_controller()._config)
+    session = MagicMock(spec=AsyncSession)
+    session.__aenter__.return_value = session
+    monkeypatch.setattr("gpustack.server.controllers.async_session", lambda: session)
+    monkeypatch.setattr(Model, "one_by_id", AsyncMock(return_value=model))
+    monkeypatch.setattr(
+        ModelInstance, "all_by_field", AsyncMock(return_value=[instance])
+    )
+    monkeypatch.setattr(ModelRouteTarget, "all_by_fields", AsyncMock(return_value=[]))
+    catalog = AsyncMock()
+    monkeypatch.setattr(InferenceBackend, "cached_all", catalog)
+    try:
+        with patch.object(Model, "update", autospec=True) as write:
+            for family, unverified in family_status:
+                catalog.return_value = (
+                    [
+                        InferenceBackend(
+                            backend_name=prefill_backend,
+                            owner_principal_id=model.owner_principal_id,
+                            backend_family=family,
+                        ),
+                        InferenceBackend(
+                            backend_name=prefill_backend,
+                            owner_principal_id=2,
+                            backend_family=BackendEnum.VLLM,
+                        ),
+                    ]
+                    if prefill_backend
+                    else []
+                )
+                await controller._reconcile(event)
+
+                write.assert_awaited_once_with(model, session, None, auto_commit=True)
+                assert model.degradations == (
+                    [DegradationReasonEnum.PAIRING_UNVERIFIED.value]
+                    if unverified
+                    else None
+                )
+                assert model.backend == BackendEnum.VLLM
+                assert model.roles[0].backend == prefill_backend
+                write.reset_mock()
+    finally:
+        pd_membership.forget(model.id)
+
+
+@pytest.mark.asyncio
 async def test_an_open_drain_window_books_its_own_reap():
     """Nothing else would arrive.
 
@@ -458,7 +568,7 @@ async def test_nothing_draining_books_nothing():
 
 
 @pytest.fixture
-def managed_recovery():
+def managed_recovery(monkeypatch):
     model = Model(
         id=1,
         name="m",
@@ -494,8 +604,10 @@ def managed_recovery():
     )
     session = AsyncMock()
     session.get.side_effect = lambda cls, key, **kwargs: (
-        instance if cls is ModelInstance else model
+        instance if cls is ModelInstance else model if cls is Model else None
     )
+    worker_lookup = AsyncMock(return_value=None)
+    monkeypatch.setattr(WorkerService, 'get_by_id', worker_lookup)
 
     async def update(row, source=None):
         for key, value in (source or {}).items():
@@ -511,6 +623,7 @@ def managed_recovery():
             session=session,
             service=ModelInstanceService(session),
             write=write,
+            worker_lookup=worker_lookup,
         )
 
 
@@ -531,10 +644,12 @@ def legacy_recovery(managed_recovery):
 @pytest.mark.parametrize('failed_worker', [1, 2])
 @pytest.mark.parametrize('group_recovery', [None, True])
 @pytest.mark.parametrize('instance_type', [ModelInstance, ModelInstanceCreate])
+@pytest.mark.parametrize('backend', [BackendEnum.VLLM, 'vendor-vllm'])
 async def test_legacy_failure_events_persist_stop_confirmations_and_next_round(
-    failed_worker, group_recovery, instance_type, monkeypatch
+    failed_worker, group_recovery, instance_type, backend, monkeypatch
 ):
     from gpustack.mixins import active_record
+    from gpustack.schemas.inference_backend import InferenceBackend
     from gpustack.schemas.workers import Worker
     from gpustack.server import controllers
 
@@ -552,11 +667,21 @@ async def test_legacy_failure_events_persist_stop_confirmations_and_next_round(
         name='recovery',
         source=SourceEnum.HUGGING_FACE,
         huggingface_repo_id='org/repo',
-        backend=BackendEnum.VLLM,
+        backend=backend,
         backend_parameters=['--distributed-executor-backend=ray'],
         restart_on_error=True,
         cluster_id=1,
     )
+    if backend == 'vendor-vllm':
+        monkeypatch.setattr(
+            InferenceBackend,
+            'one_by_fields',
+            AsyncMock(
+                return_value=InferenceBackend(
+                    backend_name=backend, backend_family=BackendEnum.VLLM
+                )
+            ),
+        )
     instance = ModelInstance(
         id=1,
         name='recovery-instance',
@@ -667,6 +792,7 @@ async def test_legacy_failure_events_persist_stop_confirmations_and_next_round(
                     else:
                         assert current.state == ModelInstanceStateEnum.SCHEDULED
                         assert current.restart_count == 1
+                        assert current.backend == backend
                         assert current.distributed_servers.legacy_stop is None
                         assert current.distributed_servers.group_recovery is True
                         assert (
@@ -891,6 +1017,53 @@ async def test_server_initializes_policy_without_a_launch_snapshot(
         else prepared['distributed_servers']
     )
     assert servers.group_recovery is group_recovery
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('flags,policy', [([], True), (['--enable_elastic_ep'], False)])
+@pytest.mark.parametrize('role', [None, 'decode'])
+async def test_independent_vllm_prepares_legacy_round_policy(
+    legacy_recovery, monkeypatch, flags, policy, role
+):
+    from gpustack.schemas.inference_backend import InferenceBackend
+    from gpustack.schemas.models import RoleSpec
+    from gpustack.utils.model_instance_workers import requires_group_recovery
+
+    ctx = legacy_recovery
+    ctx.instance.backend = 'vendor-vllm'
+    ctx.instance.role = role
+    parameters = ['--distributed_executor_backend=mp', *flags]
+    if role:
+        ctx.model.backend = BackendEnum.SGLANG
+        ctx.model.roles = [
+            RoleSpec(
+                name=role, backend=ctx.instance.backend, backend_parameters=parameters
+            )
+        ]
+        assert not requires_group_recovery(ctx.instance)
+    else:
+        ctx.model.backend = ctx.instance.backend
+        ctx.model.backend_parameters = parameters
+    lookup = AsyncMock(
+        return_value=InferenceBackend(
+            backend_name=ctx.instance.backend, backend_family=BackendEnum.VLLM
+        )
+    )
+    monkeypatch.setattr(InferenceBackend, 'one_by_fields', lookup)
+    prepared = await ctx.service._prepare_recovery_policy(ctx.instance, {})
+    ctx.instance.distributed_servers = prepared['distributed_servers']
+    assert ctx.instance.distributed_servers.group_recovery is policy
+    assert requires_group_recovery(ctx.instance) is policy
+    assert ctx.instance.distributed_servers.recovery_backend == BackendEnum.VLLM
+    lookup.return_value = None
+    lookup.reset_mock()
+    assert await ctx.service._prepare_recovery_policy(ctx.instance, {}) == {}
+    lookup.assert_not_awaited()
+    next_round = await ctx.service._prepare_recovery_policy(
+        ctx.instance, {"restart_count": 1}
+    )
+    assert next_round["distributed_servers"].group_recovery is False
+    assert next_round["distributed_servers"].recovery_backend == BackendEnum.CUSTOM
 
 
 @pytest.mark.asyncio
@@ -1438,20 +1611,213 @@ async def test_manual_dp_edit_keeps_managed_recovery_until_explicit_rebuild(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    'backend,family,manual,managed',
+    [
+        ('vLLM', None, False, True),
+        ('vendor-vllm', BackendEnum.VLLM, False, True),
+        ('vendor-vllm', BackendEnum.VLLM, True, False),
+        ('vendor-vllm', None, False, False),
+    ],
+)
+async def test_replica_creation_persists_vllm_orchestration(
+    managed_recovery, monkeypatch, backend, family, manual, managed
+):
+    from gpustack.schemas.inference_backend import InferenceBackend
+    from gpustack.server.controllers import sync_replicas
+
+    ctx = managed_recovery
+    ctx.session.info = {}
+    ctx.model.owner_principal_id = 7
+    ctx.model.backend = backend
+    ctx.model.backend_parameters = ['--data-parallel-hybrid-lb', '--tp=1', '--dp=2']
+    ctx.model.env = {'GPUSTACK_MANUAL_DP': '1'} if manual else {}
+    ctx.model.replicas = 2
+    lookup = AsyncMock(
+        return_value=[
+            InferenceBackend(
+                backend_name=backend, owner_principal_id=7, backend_family=family
+            )
+        ]
+    )
+    monkeypatch.setattr(InferenceBackend, 'cached_all', lookup)
+    monkeypatch.setattr(ModelInstance, 'all_by_field', AsyncMock(return_value=[]))
+    create = AsyncMock()
+    monkeypatch.setattr(ModelInstanceService, 'create', create)
+
+    await sync_replicas(ctx.session, ctx.model)
+
+    assert create.await_count == 2
+    assert lookup.await_count == (0 if backend == 'vLLM' else 1)
+    row = create.await_args.args[0]
+    assert row.backend == backend
+    assert row.owner_principal_id == 7
+    if managed:
+        assert row.distributed_servers.orchestration_mode == 'managed'
+        assert row.distributed_servers.workloads == []
+        assert row.spec_digest
+    else:
+        assert row.distributed_servers is None
+        assert row.spec_digest is None
+
+
+@pytest.fixture
+def db_loaded_engine_model():
+    from sqlmodel import Session, create_engine
+
+    engine = create_engine("sqlite://")
+    Model.__table__.create(engine)
+
+    def load(backend, roles=None):
+        with Session(engine) as session:
+            model = Model(
+                name="loaded",
+                source=SourceEnum.LOCAL_PATH,
+                local_path="/model",
+                backend=backend,
+                backend_parameters=None,
+                roles=roles,
+                owner_principal_id=7,
+            )
+            session.add(model)
+            session.commit()
+            model_id = model.id
+        with Session(engine) as session:
+            loaded = session.get(Model, model_id)
+            assert loaded.__pydantic_private__ is None
+            return loaded
+
+    yield load
+    engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_replica_sync_resolves_family_on_loaded_row_without_parameters(
+    db_loaded_engine_model, monkeypatch
+):
+    from gpustack.server import controllers
+    from gpustack.utils import model_instance_workers
+
+    model = db_loaded_engine_model("vendor-sglang")
+    catalog = AsyncMock(
+        return_value=[
+            InferenceBackend(
+                backend_name=model.backend,
+                owner_principal_id=7,
+                backend_family=BackendEnum.SGLANG,
+            ),
+        ]
+    )
+    monkeypatch.setattr(InferenceBackend, "cached_all", catalog)
+    monkeypatch.setattr(ModelInstance, "all_by_field", AsyncMock(return_value=[]))
+    monkeypatch.setattr(
+        controllers, "_lock_replica_sync_intent", AsyncMock(return_value=True)
+    )
+    monkeypatch.setattr(
+        controllers, "get_draft_model_source", AsyncMock(return_value=None)
+    )
+    probe = MagicMock(wraps=model_instance_workers.sglang_smg_mode)
+    monkeypatch.setattr(controllers, "sglang_smg_mode", probe)
+    create = AsyncMock()
+    monkeypatch.setattr(ModelInstanceService, "create", create)
+
+    await controllers._sync_replicas_legacy(AsyncMock(), model)
+
+    probe.assert_called_once_with(model, backend_family=BackendEnum.SGLANG)
+    catalog.assert_awaited_once()
+    request = create.await_args.args[0]
+    assert request.backend == model.backend
+    assert request.distributed_servers is None
+    assert model.__pydantic_private__ is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("backend", ["vLLM", "vendor-vllm"])
+async def test_pd_legacy_recovery_on_db_loaded_model(
+    db_loaded_engine_model, monkeypatch, backend
+):
+    from gpustack.utils.model_instance_workers import (
+        requires_group_recovery,
+        requires_group_recovery_for_model,
+    )
+
+    model = db_loaded_engine_model(
+        "SGLang", roles=[RoleSpec(name="decode", backend=backend)]
+    )
+    instance = new_model_instance(7, "decode", model.id, worker_id=1)
+    instance.role = "decode"
+    instance.backend = backend
+    instance.distributed_servers = DistributedServers(
+        mode=DistributedServerCoordinateModeEnum.INITIALIZE_LATER,
+        subordinate_workers=[ModelInstanceSubordinateWorker(worker_id=2)],
+    )
+    catalog = AsyncMock(
+        return_value=[
+            InferenceBackend(
+                backend_name="vendor-vllm",
+                owner_principal_id=7,
+                backend_family=BackendEnum.VLLM,
+            ),
+        ]
+    )
+    monkeypatch.setattr(InferenceBackend, "cached_all", catalog)
+
+    assert requires_group_recovery(instance, model, backend_family=BackendEnum.VLLM)
+    assert await requires_group_recovery_for_model(AsyncMock(), instance, model)
+    assert catalog.await_count == (0 if backend == "vLLM" else 1)
+    assert model.__pydantic_private__ is None
+
+
+def test_recorded_legacy_recovery_policy_does_not_need_backend_family(
+    db_loaded_engine_model,
+):
+    from gpustack.utils.model_instance_workers import requires_group_recovery
+
+    model = db_loaded_engine_model("vendor-vllm")
+    instance = new_model_instance(7, "legacy", model.id, worker_id=1)
+    instance.backend = model.backend
+    instance.distributed_servers = DistributedServers(
+        mode=DistributedServerCoordinateModeEnum.INITIALIZE_LATER,
+        subordinate_workers=[ModelInstanceSubordinateWorker(worker_id=2)],
+    )
+    with pytest.raises(ValueError, match="backend_family is required.*vendor-vllm"):
+        requires_group_recovery(instance, model)
+    for recorded in (False, True):
+        instance.distributed_servers.group_recovery = recorded
+        assert requires_group_recovery(instance) is recorded
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('backend', ['vLLM', 'vendor-vllm'])
+@pytest.mark.parametrize(
     'edited', [None, 'parameters', 'manual_dp', 'topology', 'version']
 )
 async def test_ordinary_managed_recovery_registers_the_current_configuration(
-    managed_recovery, edited
+    managed_recovery, monkeypatch, edited, backend
 ):
     from gpustack.routes.model_instances import _validate_workload_layout
+    from gpustack.schemas.inference_backend import InferenceBackend
     from gpustack.schemas.models import PortBand
     from gpustack.server.controllers import model_spec_digest
 
     ctx = managed_recovery
     ctx.session.info = {}
-    ctx.model.backend = 'vLLM'
+    ctx.model.backend = backend
+    if backend == 'vendor-vllm':
+        monkeypatch.setattr(
+            InferenceBackend,
+            'one_by_fields',
+            AsyncMock(
+                side_effect=lambda _session, fields: (
+                    InferenceBackend(
+                        backend_name=backend, backend_family=BackendEnum.VLLM
+                    )
+                    if fields['owner_principal_id'] is None
+                    else None
+                )
+            ),
+        )
     ctx.model.backend_version = '0.31.0'
-    ctx.instance.backend = 'vLLM'
+    ctx.instance.backend = backend
     ctx.instance.backend_version = '0.31.0'
     ctx.instance.api_detected_backend_version = '0.31.0'
     ctx.model.backend_parameters = ['--data-parallel-external-lb', '--tp=1', '--dp=2']
@@ -2591,6 +2957,35 @@ async def test_hybrid_any_required_task_failure_withdraws_all_apis(
 
 
 @pytest.mark.asyncio
+async def test_failure_message_uses_the_resolved_worker_name(hybrid_recovery):
+    ctx = hybrid_recovery
+    task = ctx.instance.distributed_servers.workloads[0]
+    task.state = ModelInstanceWorkloadStateEnum.FAILED
+    ctx.worker_lookup.return_value = SimpleNamespace(name='gpu-node-01')
+
+    await ctx.service.reconcile_managed_instance(ctx.instance.id, 0)
+
+    ctx.worker_lookup.assert_awaited_once_with(task.worker_id)
+    assert ctx.instance.state == ModelInstanceStateEnum.ERROR
+    assert '(gpu-node-01)' in ctx.instance.state_message
+
+
+@pytest.mark.asyncio
+async def test_failure_message_omits_an_unresolved_worker_name(hybrid_recovery):
+    ctx = hybrid_recovery
+    task = ctx.instance.distributed_servers.workloads[0]
+    task.state = ModelInstanceWorkloadStateEnum.FAILED
+
+    await ctx.service.reconcile_managed_instance(ctx.instance.id, 0)
+
+    ctx.worker_lookup.assert_awaited_once_with(task.worker_id)
+    message = ctx.instance.state_message
+    assert f'on Worker {task.worker_id} has failed.' in message
+    assert '()' not in message
+    assert 'None' not in message
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('worker_id', [1, 2, 3, 4])
 @pytest.mark.parametrize('pending', ['pending', 'running', 'failed', 'unknown'])
 async def test_hybrid_recovery_waits_for_every_task_then_advances_once(
@@ -2807,7 +3202,11 @@ async def test_managed_recovery_prepares_files_for_the_adopted_spec(
     assert ctx.instance.cache_config is None
     assert ctx.instance.model_config_snapshot is None
     cache_config.assert_awaited_once_with(
-        ctx.session, ctx.model, worker=worker, spans_workers=True
+        ctx.session,
+        ctx.model,
+        worker=worker,
+        spans_workers=True,
+        backend_family=BackendEnum.VLLM,
     )
     assert ctx.instance.model_files == []
     assert ctx.instance.draft_model_files == []

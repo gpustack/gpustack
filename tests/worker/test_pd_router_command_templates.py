@@ -1,12 +1,20 @@
+import json
 import shlex
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
 from gpustack.api.exceptions import BadRequestException
 from gpustack.schemas.models import (
+    BackendEnum,
     DisaggregationSpec,
+    DistributedServers,
     Model,
+    ModelInstance,
+    PortBand,
     RoleSpec,
+    SourceEnum,
     role_effective_model,
 )
 from gpustack.server.pd_mode_catalog import get_pd_mode, load_pd_modes
@@ -25,7 +33,7 @@ def model_for(mode, command):
     return Model(
         id=42,
         name="model",
-        source="local_path",
+        source=SourceEnum.LOCAL_PATH,
         local_path="/models/model",
         backend="SGLang" if mode.startswith("sglang-") else "vLLM",
         roles=[
@@ -357,6 +365,138 @@ def test_builtin_router_does_not_inherit_the_deployments_inference_command():
     rendered = launch(model)
     assert shlex.split(rendered.run_command)[0] == 'vllm-router'
     assert membership_update_policy(model, get_pd_mode('vllm-nixl')).value == 'dynamic'
+
+
+@pytest.mark.parametrize(
+    'role,expected_backend',
+    [
+        ('prefill', 'vendor-vllm'),
+        ('decode', 'vendor-sglang'),
+        ('router', 'vendor-vllm'),
+    ],
+)
+def test_pd_runner_image_uses_the_selected_original_backend(role, expected_backend):
+    from gpustack.worker.backends.custom import CustomServer
+
+    model = model_for('vllm-nixl', None)
+    model.backend = 'vendor-vllm'
+    model.roles[1].backend = 'vendor-sglang'
+    model.roles[-1].backend = None
+    model.roles[-1].image_name = None
+    server = CustomServer.__new__(CustomServer)
+    server._model_instance = SimpleNamespace(role=role)
+    server._model_spec = model
+    server._model = role_effective_model(model, role)
+    server._engine_inference_backend = Mock()
+    server._resolve_image = Mock(return_value=('selected:runner', None))
+
+    assert server._pd_template_variables()['runner_image'] == 'selected:runner'
+    assert server._resolve_image.call_args.kwargs['backend'] == expected_backend
+    if role == 'router':
+        routed = launch(model)
+        assert routed.backend == BackendEnum.CUSTOM
+        assert shlex.split(routed.run_command)[0] == 'vllm-router'
+        assert model.backend == 'vendor-vllm'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('compatible', [True, False])
+async def test_independent_external_pd_role_uses_allocated_rank_ports(
+    monkeypatch, compatible
+):
+    from gpustack.server import controllers
+    from gpustack.utils.model_ports import model_port_requests
+    from gpustack.worker.pd_injection import PDInjectionError, render_pd_injection
+
+    model = model_for('vllm-mooncake', None)
+    model.backend = 'SGLang'
+    prefill = model.roles[0]
+    prefill.backend = 'vendor-vllm'
+    prefill.backend_parameters = ['--data-parallel-external-lb', '--dp=2', '--tp=2']
+    backend_families = {'vendor-vllm': BackendEnum.VLLM}
+    monkeypatch.setattr(
+        controllers, 'get_draft_model_source', AsyncMock(return_value=None)
+    )
+    create = await controllers._build_instance_create(
+        None, model, prefill, 'group', 'spec', backend_families=backend_families
+    )
+    assert create.backend == 'vendor-vllm'
+    assert create.distributed_servers.workloads == []
+    effective = role_effective_model(model, 'prefill')
+    ports = dict(
+        (name, count)
+        for name, count, _ in model_port_requests(
+            effective, 'prefill', [4], managed=True, backend_family=BackendEnum.VLLM
+        )
+    )
+    assert ports['bootstrap'] == ports['_vllm_external_api'] == 2
+    instance = ModelInstance.model_validate(
+        create,
+        update={
+            'id': 1,
+            'worker_id': 1,
+            'gpu_indexes': [0, 1, 2, 3],
+            'port': 41000,
+            'named_ports': {
+                'bootstrap': PortBand(base=43000, count=ports['bootstrap'])
+            },
+            'distributed_servers': DistributedServers(workloads=[]),
+        },
+    )
+    variables = {**VARIABLES, 'net_device': 'eth0'}
+    if not compatible:
+        with pytest.raises(
+            PDInjectionError, match="cannot configure backend 'vendor-vllm'"
+        ):
+            render_pd_injection(
+                model, instance, variables, dp_rank=1, backend_family=BackendEnum.SGLANG
+            )
+        return
+    injection = render_pd_injection(
+        model, instance, variables, dp_rank=1, backend_family=BackendEnum.VLLM
+    )
+    assert injection.env['VLLM_MOONCAKE_BOOTSTRAP_PORT'] == '43001'
+    descriptor = json.loads(
+        injection.args[injection.args.index('--kv-transfer-config') + 1]
+    )
+    assert descriptor['engine_id'] == 'gpustack-1-r0-dp1'
+    assert model.backend == 'SGLang'
+    assert model.backend_parameters is None
+
+
+@pytest.mark.parametrize(
+    'role, backend', [('prefill', None), ('decode', 'vendor-sglang'), ('router', None)]
+)
+def test_pd_version_writeback_uses_original_model_only_for_inheriting_engines(
+    role, backend
+):
+    from gpustack.worker.backends.custom import CustomServer
+
+    model = model_for('vllm-nixl', None)
+    model.backend = 'vendor-vllm'
+    declared = next(member for member in model.roles if member.name == role)
+    declared.backend = backend
+    declared.backend_parameters = ['--role-only']
+    server = CustomServer.__new__(CustomServer)
+    server._clientset = SimpleNamespace(models=SimpleNamespace(update=Mock()))
+    server._model_instance = SimpleNamespace(
+        id=1, role=role, backend_version=None, distributed_servers=None
+    )
+    server._model_spec = model
+    server._model = role_effective_model(model, role)
+    server._update_model_instance = Mock()
+    server._update_model_backend_service_version('0.34.0')
+
+    server._update_model_instance.assert_called_once_with(1, backend_version='0.34.0')
+    if role == 'prefill':
+        _, update = server._clientset.models.update.call_args.args
+        assert update.backend == 'vendor-vllm'
+        assert update.backend_parameters is None
+        assert update.backend_version == '0.34.0'
+    else:
+        server._clientset.models.update.assert_not_called()
+        assert model.backend_version is None
+    assert declared.backend_parameters == ['--role-only']
 
 
 @pytest.mark.parametrize(

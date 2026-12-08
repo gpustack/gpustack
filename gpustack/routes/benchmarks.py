@@ -20,6 +20,7 @@ from gpustack.api.streaming import tenant_streaming
 from gpustack.api.exceptions import (
     AlreadyExistsException,
     InternalServerErrorException,
+    InvalidException,
     NotFoundException,
     BadRequestException,
     ConflictException,
@@ -92,6 +93,7 @@ from gpustack.server.services import (
     WorkerService,
 )
 from gpustack.server.worker_request import stream_to_worker, request_to_worker
+from gpustack.utils.envs import is_reserved_benchmark_env_key, sanitize_env
 from gpustack.utils.gpu import summary_gpu_snapshots
 from gpustack.utils.grafana import (
     build_model_dashboard_url,
@@ -832,6 +834,37 @@ def apply_progress_invariant(
         state_update.progress = benchmark.progress
 
 
+_ENV_KEY_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+
+
+def _validate_env(env: Optional[Dict[str, str]]) -> Optional[Dict[str, str]]:
+    """Validate benchmark environment variables and normalize empty dicts to None."""
+    if not env:
+        return None
+    for key, value in env.items():
+        if not _ENV_KEY_RE.fullmatch(key):
+            raise InvalidException(
+                message=(
+                    f"Invalid environment variable key {key!r}: "
+                    "must match ^[A-Za-z_][A-Za-z0-9_]*$"
+                )
+            )
+        if is_reserved_benchmark_env_key(key):
+            raise InvalidException(
+                message=(
+                    f"Environment variable key {key!r} is reserved "
+                    "and cannot be configured on benchmarks"
+                )
+            )
+        if "\x00" in value:
+            raise InvalidException(
+                message=(
+                    f"Environment variable {key!r} value must not contain NUL bytes"
+                )
+            )
+    return env
+
+
 def _validate_load_config(benchmark_in: BenchmarkCreate) -> None:
     """Reject load configurations the runner cannot act on.
 
@@ -1349,6 +1382,7 @@ async def validate_and_mutate_benchmark_in(  # noqa: C901
 ) -> Benchmark:
 
     mutated = Benchmark(**benchmark_in.model_dump())
+    mutated.env = _validate_env(benchmark_in.env)
     model = await _resolve_target_model(session, benchmark_in)
     assert_resource_visible(ctx, model, not_found_message="Model not found")
     instance = await _resolve_target_endpoint(
@@ -1965,6 +1999,8 @@ async def export_benchmarks(
         eb = b.model_dump(mode="json", exclude=set(exclude_fields))
         if isinstance(eb.get('snapshot'), dict):
             eb['snapshot'].pop('monitoring', None)
+        if isinstance(eb.get('env'), dict):
+            eb['env'] = sanitize_env(eb['env']) or None
         exported_benchmarks.append(order_benchmark_export_fields(eb))
 
     export_data = {"benchmarks": exported_benchmarks}

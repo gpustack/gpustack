@@ -257,7 +257,8 @@ def _internal_api_dp_size(model, instance) -> int:
     servers = instance.distributed_servers
     members = [instance] + list(servers.subordinate_workers or [] if servers else [])
     counts = [len(member.gpu_indexes or []) for member in members]
-    return validate_multinode_topology(counts, parse_user_parallelism(parameters)).dp
+    parallelism = parse_user_parallelism(parameters, last_wins=True)
+    return validate_multinode_topology(counts, parallelism).dp
 
 
 def _static_hybrid_router_parameters(parameters, expected: int) -> List[str]:

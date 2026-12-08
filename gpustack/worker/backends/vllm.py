@@ -19,7 +19,6 @@ from gpustack_runtime.deployer import (
     ContainerResources,
     DockerWorkloadPlan,
 )
-from gpustack_runtime.deployer.__utils__ import compare_versions
 from gpustack_runtime.detector import ManufacturerEnum, manufacturer_to_backend
 from gpustack.logging import log_export_configured
 from gpustack.observability.tracing import (
@@ -37,20 +36,23 @@ from gpustack.schemas.models import (
     SpeculativeConfig,
     ModelInstanceDeploymentMetadata,
     get_backend,
+    get_engine_version,
     is_audio_model,
     is_omni_model,
     DPRankPlacement,
     ModelInstanceWorkload,
     ModelInstanceComponent,
     ModelInstanceWorkloadStateEnum,
+    require_backend_family,
 )
 from gpustack.utils import network
 from gpustack.utils.command import (
     ExecutorBackend,
+    backend_version_in_range,
     find_parameter,
     find_last_parameter,
     find_bool_parameter,
-    find_int_parameter,
+    find_last_int_parameter,
     extend_args_no_exist,
     format_backend_parameters,
     resolve_executor_backend,
@@ -71,6 +73,8 @@ from gpustack.utils.vllm_topology import (
     external_lb_fragments,
     vllm_lb_mode,
     normalize_vllm_parameters,
+    model_executor_backend,
+    vllm_executor_parameter,
 )
 from gpustack.utils.version import version_in_range
 from gpustack.utils.model_config import get_hf_text_config
@@ -129,7 +133,9 @@ os.execvpe(sys.argv[4], sys.argv[4:], os.environ)
 """
 
 
-def _top_level_only_keys(model) -> Tuple[str, ...]:
+def _top_level_only_keys(
+    model, *, backend_family: Optional[str] = None
+) -> Tuple[str, ...]:
     """Settings this engine reads only off a top-level connector descriptor.
 
     Declared in `pd-modes.yaml` under `composed_cache.top_level_only` and read
@@ -138,10 +144,11 @@ def _top_level_only_keys(model) -> Tuple[str, ...]:
     launch: the composition still happens, just without lifting anything, which
     is the behaviour of every release before the declaration existed.
     """
+    family = require_backend_family(get_backend(model), backend_family)
     try:
         from gpustack.server.pd_mode_catalog import get_composed_cache
 
-        declared = get_composed_cache(get_backend(model))
+        declared = get_composed_cache(family)
     except Exception as e:  # noqa: BLE001 - catalog is advisory here
         logger.debug("Could not read the composed-cache declaration: %s", e)
         return TOP_LEVEL_ONLY_KEYS
@@ -448,13 +455,7 @@ class VLLMServer(InferenceServer):
             ports=ports,
         )
 
-        executor_backend = resolve_executor_backend(
-            self._model.backend_parameters,
-            self._model.backend_version,
-            self._model.image_name,
-        )
-        if managed:
-            executor_backend = "mp"
+        executor_backend = "mp" if managed else self._executor_backend()
 
         # Adjust run container for distributed follower (Ray path only).
         # For MP multi-node followers, --headless and topology args injected
@@ -1514,7 +1515,7 @@ class VLLMServer(InferenceServer):
             return cal_multinode_topology(
                 self._model_instance,
                 deployment_metadata,
-                parse_user_parallelism(self._model.backend_parameters),
+                parse_user_parallelism(self._model.backend_parameters, last_wins=True),
             ).shape
         except ValueError:
             return None
@@ -1532,11 +1533,7 @@ class VLLMServer(InferenceServer):
         env["VLLM_HOST_IP"] = self._worker.ip
 
         ports = self._model_instance.ports or []
-        executor_backend = resolve_executor_backend(
-            self._model.backend_parameters,
-            self._model.backend_version,
-            self._model.image_name,
-        )
+        executor_backend = self._executor_backend()
         if executor_backend == "mp":
             # VLLM_DP_MASTER_PORT belongs to the DP coordinator path
             # (vllm-project/vllm#42585). mp_only has dp=1 and no DP master,
@@ -1659,21 +1656,20 @@ class VLLMServer(InferenceServer):
                 self._model_instance,
                 ctx.is_distributed,
                 ctx.deployment_metadata,
-                self._model.backend_version,
-                self._model.image_name,
                 legacy_launch=get_model_instance_workloads(self._model_instance)
                 is None,
+                executor_backend=ctx.executor_backend,
             )
         )
         arguments.extend(self._get_speculative_arguments())
         arguments.extend(
             get_access_log_arguments(
-                self._model.backend_parameters, self._model.backend_version
+                self._model.backend_parameters, get_engine_version(self._model)
             )
         )
         arguments.extend(
             get_cache_report_arguments(
-                self._model.backend_parameters, self._model.backend_version
+                self._model.backend_parameters, get_engine_version(self._model)
             )
         )
         arguments.extend(self._build_ray_distributed_arguments(ctx))
@@ -1718,7 +1714,9 @@ class VLLMServer(InferenceServer):
             arguments,
             getattr(self._model_instance, "role", None),
             cache_first=descriptor_in(cache_args),
-            top_level_only=_top_level_only_keys(self._model),
+            top_level_only=_top_level_only_keys(
+                self._model, backend_family=self._backend_family
+            ),
         )
 
         injected = self._get_injected_backend_parameters(
@@ -1742,12 +1740,12 @@ class VLLMServer(InferenceServer):
         if "--config" in options:
             return []
 
-        backend_version = self._model.backend_version
+        engine_version = get_engine_version(self._model)
         arguments: List[str] = []
         # --enable-log-requests was introduced in vLLM 0.10.1.
         if (
             log_enabled
-            and version_in_range(backend_version or "", ">=0.10.1")
+            and version_in_range(engine_version or "", ">=0.10.1")
             and not env.get("VLLM_LOGGING_CONFIG_PATH")
             and options.isdisjoint(
                 (
@@ -1768,7 +1766,7 @@ class VLLMServer(InferenceServer):
         if (
             trace_endpoint
             and getattr(self, "_resolved_runner_image", False)
-            and version_in_range(backend_version or "", ">=0.17.0")
+            and version_in_range(engine_version or "", ">=0.17.0")
             and "--otlp-traces-endpoint" not in options
             and allows_managed_engine_tracing(env)
         ):
@@ -1791,11 +1789,7 @@ class VLLMServer(InferenceServer):
         entrypoint: Optional[List[str]],
         deployment_metadata: Optional[ModelInstanceDeploymentMetadata],
     ) -> _VLLMArgsContext:
-        executor_backend = resolve_executor_backend(
-            self._model.backend_parameters,
-            self._model.backend_version,
-            self._model.image_name,
-        )
+        executor_backend = self._executor_backend()
         topology: Optional[MultinodeTopology] = None
         if (
             is_distributed
@@ -1809,18 +1803,21 @@ class VLLMServer(InferenceServer):
             topology = cal_multinode_topology(
                 self._model_instance,
                 deployment_metadata,
-                parse_user_parallelism(self._model.backend_parameters),
+                parse_user_parallelism(self._model.backend_parameters, last_wins=True),
             )
         return _VLLMArgsContext(
             port=port,
             is_distributed=is_distributed,
             executor_backend=executor_backend,
             topology=topology,
-            is_omni=is_omni_model(self._model),
+            is_omni=is_omni_model(self._model, backend_family=self._backend_family),
             is_audio=is_audio_model(self._model),
             entrypoint=entrypoint,
             deployment_metadata=deployment_metadata,
         )
+
+    def _executor_backend(self) -> ExecutorBackend:
+        return model_executor_backend(self._model)
 
     def _build_omni_arguments(self, ctx: _VLLMArgsContext) -> List[str]:
         if not ctx.is_omni:
@@ -1844,7 +1841,7 @@ class VLLMServer(InferenceServer):
 
     def _build_ray_distributed_arguments(self, ctx: _VLLMArgsContext) -> List[str]:
         """
-        Ray sidecar path only: force --distributed-executor-backend ray and
+        Ray sidecar path only: default --distributed-executor-backend to ray and
         default DP backend to ray when user-specified DP > 1.
         """
         if (
@@ -1858,13 +1855,18 @@ class VLLMServer(InferenceServer):
         ):
             return []
 
-        arguments: List[str] = ["--distributed-executor-backend", "ray"]
-        dps = find_int_parameter(
-            self._model.backend_parameters, ["data-parallel-size", "dp"]
+        arguments: List[str] = []
+        if vllm_executor_parameter(self._model.backend_parameters) is None:
+            arguments.extend(["--distributed-executor-backend", "ray"])
+        parameters = normalize_vllm_parameters(self._model.backend_parameters)
+        dps = find_last_int_parameter(
+            parameters,
+            ["data-parallel-size", "dp"],
+            tokenized=True,
         )
         if dps and dps > 1:
-            dpb = find_parameter(
-                self._model.backend_parameters, ["data-parallel-backend", "dpb"]
+            dpb = find_last_parameter(
+                parameters, ["data-parallel-backend", "dpb"], tokenized=True
             )
             if dpb is None:
                 arguments.extend(["--data-parallel-backend", "ray"])
@@ -1911,12 +1913,7 @@ class VLLMServer(InferenceServer):
         topology = ctx.topology
         leader_ip = self._model_instance.worker_ip
         arguments: List[str] = []
-        if (
-            find_parameter(
-                self._model.backend_parameters, ["distributed-executor-backend"]
-            )
-            is None
-        ):
+        if vllm_executor_parameter(self._model.backend_parameters) is None:
             arguments.extend(["--distributed-executor-backend", "mp"])
 
         # serve_manager._assign_ports reserves ports[1] for the DP RPC
@@ -2030,12 +2027,16 @@ class VLLMServer(InferenceServer):
         cards it was given keeps the sizing independent of the engine's
         parallelism, and equal to what ``get_computed_ram_claim`` set aside.
         """
-        version = self._model.backend_version
-        reason = ascend_local_kv_cache_unsupported_reason(arch_family, version)
+        version = get_engine_version(self._model)
+        disaggregation = getattr(self._model, "disaggregation", None)
+        reason = ascend_local_kv_cache_unsupported_reason(
+            arch_family,
+            version,
+        )
         if reason:
-            if not getattr(
-                self._model, "disaggregation", None
-            ) or ascend_local_kv_cache_unsupported_reason(arch_family, None):
+            if not disaggregation or ascend_local_kv_cache_unsupported_reason(
+                arch_family, None
+            ):
                 logger.warning(f"{reason} Skipping KV cache offload configuration.")
                 return []
             from packaging.version import InvalidVersion, Version
@@ -2058,6 +2059,13 @@ class VLLMServer(InferenceServer):
                     "Attempting requested KV cache offload configuration.",
                     reason,
                 )
+
+        if version is None and self._uses_backend_family():
+            logger.info(
+                "Ascend local KV cache engine version is unknown for backend %s; "
+                "attempting the requested connector configuration.",
+                self._model.backend,
+            )
 
         extra_config = {}
         ram_bytes = self._resolve_local_kv_cache_bytes()
@@ -2283,20 +2291,24 @@ def get_auto_parallelism_arguments(
     image_name: Optional[str] = None,
     *,
     legacy_launch: bool = False,
+    executor_backend: Optional[ExecutorBackend] = None,
 ) -> List[str]:
     if not legacy_launch and vllm_lb_mode(backend_parameters) == "multi_port_external":
         return []
     if (
         is_distributed
         and deployment_metadata is not None
-        and resolve_executor_backend(backend_parameters, backend_version, image_name)
+        and (
+            executor_backend
+            or resolve_executor_backend(backend_parameters, backend_version, image_name)
+        )
         == "mp"
     ):
         # MP multi-node: derive shape-specific defaults for tp/pp/dp/dpl
         # so the cluster works out-of-the-box; subordinate workers receive
         # the same backend_parameters, so any non-None field acts as a hard
         # cluster-wide constraint.
-        user = parse_user_parallelism(backend_parameters)
+        user = parse_user_parallelism(backend_parameters, last_wins=True)
         topology = cal_multinode_topology(model_instance, deployment_metadata, user)
         derived: List[str] = []
         if user.tp is None:
@@ -2354,9 +2366,7 @@ def get_access_log_arguments(
     Get default vLLM access log filter arguments.
     --disable-access-log-for-endpoints was introduced in vLLM 0.16.0.
     """
-    if not backend_version:
-        return []
-    if compare_versions(backend_version, "0.16.0") < 0:
+    if not backend_version_in_range(backend_version, ">=0.16.0"):
         return []
 
     access_log_filter = find_parameter(
@@ -2382,9 +2392,7 @@ def get_cache_report_arguments(
     Prefix caching itself is the user's responsibility (`--enable-prefix-caching`):
     V1 has it on by default, V0 does not.
     """
-    if not backend_version:
-        return []
-    if compare_versions(backend_version, "0.9.0.1") < 0:
+    if not backend_version_in_range(backend_version, ">=0.9.0.1"):
         return []
     if find_bool_parameter(
         backend_parameters,

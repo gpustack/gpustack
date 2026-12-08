@@ -313,6 +313,8 @@ class WorkerStatus(SystemInfo):
     """GPU-enabled cache launches are blocked on this Docker Engine."""
     docker_host_transfer_cache_ids: List[int] = Field(default_factory=list)
     """Live CPU LMCache containers confirmed on this Engine, by cache instance ID."""
+    supports_router_cpu_recovery: bool = False
+    """Whether the Worker can confirm a Router has stopped before reassignment."""
     rpc_servers: Optional[Dict[int, RPCServer]] = Field(
         sa_column=Column(JSON), default=None
     )

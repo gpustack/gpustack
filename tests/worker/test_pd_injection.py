@@ -1681,6 +1681,85 @@ def test_hybrid_nixl_pd_keeps_shared_engine_identity_and_global_port_band(
     assert injection.env['VLLM_NIXL_SIDE_CHANNEL_PORT'] == '5600'
 
 
+@pytest.mark.parametrize(
+    ('parameters', 'executor'),
+    [
+        ([], 'mp'),
+        (
+            ['--distributed-executor-backend=mp', '--tp=8', '--tensor_parallel_size=4'],
+            'mp',
+        ),
+        (
+            ['--distributed-executor-backend=ray', '--dp=1', '--data_parallel_size=2'],
+            'ray',
+        ),
+    ],
+    ids=['independent-default', 'repeated-tp', 'repeated-dp'],
+)
+def test_nixl_band_covers_the_dp_world_in_worker_argv(
+    monkeypatch, parameters, executor
+):
+    from gpustack.scheduler.port_budget import member_port_demand
+    from gpustack.schemas.models import BackendEnum, DistributedServers
+    from gpustack.utils.command import find_last_int_parameter, find_last_parameter
+    from gpustack.utils.model_ports import model_port_requests
+    from gpustack.utils.vllm_topology import normalize_vllm_parameters
+    from gpustack.worker.backends.vllm import VLLMServer
+    from gpustack.worker.serve_manager import ServeManager
+
+    model = _model(
+        backend='vendor-vllm',
+        backend_version='0.17.0-custom',
+        backend_parameters=parameters,
+    )
+    instance = _instance(
+        named_ports={},
+        gpu_indexes=list(range(4)),
+        worker_ip='192.168.50.10',
+        distributed_servers=DistributedServers(
+            subordinate_workers=[dict(worker_id=2, gpu_indexes=list(range(4)))],
+        ),
+    )
+    backend = _backend(model, instance, server_class=VLLMServer)
+    backend._backend_family = BackendEnum.VLLM
+    backend._derive_max_model_len = lambda: None
+    backend._get_speculative_arguments = lambda: []
+    backend._engine_inference_backend = lambda _: None
+    backend._resolve_image = lambda **_: ('vendor/vllm:0.17.0', model.backend_version)
+    monkeypatch.setattr('gpustack.utils.network.is_port_available', lambda *_: True)
+    manager = ServeManager.__new__(ServeManager)
+    taken = set()
+    manager._select_ports(
+        instance, backend._model, BackendEnum.VLLM, taken, '40000-40031'
+    )
+
+    argv, _ = backend._build_command_args(
+        instance.port, True, deployment_metadata=instance.get_deployment_metadata(1)
+    )
+    argv = normalize_vllm_parameters(argv, tokenized=True)
+    assert (
+        find_last_parameter(argv, ['distributed-executor-backend'], tokenized=True)
+        == executor
+    )
+    dp = find_last_int_parameter(argv, ['data-parallel-size', 'dp'], tokenized=True)
+    assert dp == 2
+
+    band = instance.named_ports['kv_side_channel']
+    injection = render_pd_injection(
+        model, instance, _variables(), backend_family=BackendEnum.VLLM
+    )
+    assert injection.env['VLLM_NIXL_SIDE_CHANNEL_PORT'] == str(band.base)
+    requests = model_port_requests(
+        backend._model, instance.role, [4, 4], backend_family=BackendEnum.VLLM
+    )
+    assert ('kv_side_channel', dp, None) in requests
+    assert member_port_demand(
+        backend._model, instance.role, 4, [4, 4], backend_family=BackendEnum.VLLM
+    ) == len(taken)
+    assert band.count == dp
+    assert set(range(band.base, band.base + dp)) <= taken
+
+
 @pytest.mark.parametrize('counts', [[4], [2, 2]])
 @pytest.mark.parametrize('explicit', [False, True])
 def test_external_cuda_mooncake_bootstrap_budget_matches_global_rank_injection(

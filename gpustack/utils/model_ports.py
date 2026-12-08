@@ -105,17 +105,22 @@ instance's own lifecycle and reservation ledger, not this model's named_ports.
 import logging
 from typing import List, Optional, Tuple
 
-from gpustack.schemas.models import BackendEnum, Model, get_backend
+from gpustack.schemas.models import (
+    BackendEnum,
+    Model,
+    get_backend,
+    require_backend_family,
+)
 from gpustack.schemas.pd_modes import PDPortScopeEnum
 from gpustack.utils.command import (
-    find_int_parameter,
+    find_last_int_parameter,
     find_last_parameter,
-    resolve_executor_backend,
 )
 from gpustack.utils.sglang_port_layout import sglang_port_layout
 from gpustack.utils.vllm_topology import (
     VLLM_MP_CONNECTING_PORT_COUNT,
     managed_lb_port_requests,
+    model_executor_backend,
     parse_user_parallelism,
     validate_multinode_topology,
     vllm_lb_mode,
@@ -131,7 +136,11 @@ class PDPortScopeUnsupportedError(Exception):
 
 
 def connector_port_requests(
-    model: Model, role: Optional[str], allocation: List[int]
+    model: Model,
+    role: Optional[str],
+    allocation: List[int],
+    *,
+    backend_family: Optional[str] = None,
 ) -> List[Tuple[str, int]]:
     """Resolve connector bands in catalog order, leaving unknown widths unresolved."""
     from gpustack.worker.pd_injection import (
@@ -141,6 +150,7 @@ def connector_port_requests(
         member_band_width,
     )
 
+    family = require_backend_family(get_backend(model), backend_family, role=role)
     requests = []
     mode = getattr(getattr(model, "disaggregation", None), "mode", None)
     for spec in band_specs_for(model, role, context=f"Role {role!r}"):
@@ -151,7 +161,7 @@ def connector_port_requests(
                 "a registry shared by the members of one role, which does not exist "
                 "yet; allocating one per instance would give each member a different base."
             )
-        count = member_band_width(spec, model, allocation)
+        count = member_band_width(spec, model, allocation, backend_family=family)
         if count is None:
             why = (
                 "has no accelerators assigned to size it from"
@@ -176,6 +186,7 @@ def model_port_requests(
     role: Optional[str],
     allocation: List[int],
     *,
+    backend_family: Optional[str] = None,
     managed: Optional[bool] = None,
 ) -> List[Tuple[str, int, Optional[int]]]:
     """Return named bands in first-fit allocation order, including fixed listeners.
@@ -184,7 +195,7 @@ def model_port_requests(
     mode that a new placement will use. Published positional ports are separate
     from this allocation order.
     """
-    backend = get_backend(model)
+    backend = require_backend_family(get_backend(model), backend_family, role=role)
     parameters = (
         normalize_vllm_parameters(model.backend_parameters)
         if backend == BackendEnum.VLLM
@@ -195,14 +206,14 @@ def model_port_requests(
             backend == BackendEnum.VLLM
             and manual_dp_enabled(getattr(model, 'env', None))
         )
-    connector = connector_port_requests(model, role, allocation)
+    connector = connector_port_requests(model, role, allocation, backend_family=backend)
     bands = [
         (name, count, None)
         for name, count in sorted(connector, key=lambda item: item[1], reverse=True)
     ]
     if backend == BackendEnum.SGLANG:
         requests = sglang_port_layout(
-            model, role, allocation, managed=managed
+            model, role, allocation, managed=managed, backend_family=backend
         ).port_requests()
         # Generic APIs follow connector bands; component layouts publish their
         # native order and place connector bands afterwards.
@@ -239,21 +250,16 @@ def model_port_requests(
     if len(allocation) > 1:
         connecting = 1
         if backend == BackendEnum.VLLM:
-            executor = resolve_executor_backend(
-                parameters,
-                getattr(model, "backend_version", None),
-                getattr(model, "image_name", None),
-                tokenized=True,
-            )
-            if executor == "mp":
+            if model_executor_backend(model) == "mp":
                 topology = validate_multinode_topology(
-                    allocation, parse_user_parallelism(parameters, tokenized=True)
+                    allocation,
+                    parse_user_parallelism(parameters, last_wins=True, tokenized=True),
                 )
                 if topology.shape in ("dp_only", "nested"):
                     connecting = VLLM_MP_CONNECTING_PORT_COUNT
                 cross = 3
             else:
-                dp = find_int_parameter(
+                dp = find_last_int_parameter(
                     parameters, ["data-parallel-size", "dp"], tokenized=True
                 )
                 cross = 1 if dp and dp > 1 else 0

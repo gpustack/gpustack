@@ -8,7 +8,26 @@ inherits says so with nulls, and a role that overrides sends the flat wire
 shape.
 """
 
-from gpustack.schemas.model_evaluations import ModelEvaluationRequest
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import httpx
+import pytest
+from fastapi import FastAPI
+from sqlalchemy.dialects import mysql, postgresql
+
+from gpustack.api.exceptions import register_handlers
+from gpustack.api.tenant import TenantContext
+from gpustack.routes.model_evaluations import router
+from gpustack.scheduler import evaluator
+from gpustack.schemas.model_evaluations import (
+    ModelEvaluationRequest,
+    ModelEvaluationResult,
+)
+from gpustack.schemas.models import BackendEnum, ModelInstance, PDModeEnum
+from gpustack.schemas.principals import PrincipalType
+from gpustack.server.deps import get_session, get_tenant_context
+from gpustack.scheduler.evaluator import evaluate_environment, make_hashable_key
 
 
 def _request(roles):
@@ -27,6 +46,37 @@ def _request(roles):
             ],
         }
     )
+
+
+def test_evaluation_cache_key_tracks_independent_engine_family():
+    model = _request(
+        [{"name": "prefill"}, {"name": "decode", "backend": "vendor-decode"}]
+    ).model_specs[0]
+    first = make_hashable_key(model, [], backend_families={})
+    backend_families = {"vendor-decode": BackendEnum.VLLM}
+    assert make_hashable_key(model, [], backend_families=backend_families) != first
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("role", ["decode", "router"])
+async def test_evaluation_checks_hardware_for_each_engine_role(role):
+    from gpustack_runtime.detector import ManufacturerEnum
+
+    roles = [{"name": name} for name in ("prefill", "decode", "router")]
+    next(spec for spec in roles if spec["name"] == role)["backend"] = "vendor-sglang"
+    model = _request(roles).model_specs[0]
+    model.disaggregation.mode = PDModeEnum.CUSTOM
+    backend_families = {"vendor-sglang": BackendEnum.SGLANG}
+    gpu = SimpleNamespace(
+        vendor=ManufacturerEnum.NVIDIA.value, name="T4", compute_capability="7.5"
+    )
+    workers = [SimpleNamespace(status=SimpleNamespace(gpu_devices=[gpu]))]
+    compatible, messages = await evaluate_environment(
+        model, workers, backend_families=backend_families
+    )
+    assert compatible is (role == "router")
+    if role == "decode":
+        assert "compute capability 8.0 or higher" in messages[0]
 
 
 def test_an_inheriting_role_parses_with_its_nulls():
@@ -117,3 +167,75 @@ def test_a_plain_deployment_still_sends_no_roles():
 
     assert request.model_specs[0].roles is None
     assert request.model_specs[0].disaggregation is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('explicit', [None, 3])
+async def test_evaluation_reads_only_visible_clusters_but_counts_shared_claims(
+    monkeypatch, explicit
+):
+    ctx = TenantContext(
+        user=SimpleNamespace(kind=PrincipalType.USER),
+        is_platform_admin=False,
+        current_principal_id=17,
+        org_role=None,
+        accessible_cluster_ids={2},
+    )
+    worker_rows = [
+        SimpleNamespace(id=1, cluster_id=1),
+        SimpleNamespace(id=2, cluster_id=2),
+    ]
+    shared_claim = SimpleNamespace(id=8, cluster_id=2, owner_principal_id=77)
+    model_rows = [shared_claim]
+
+    async def query(statement):
+        for dialect in (postgresql.dialect(), mysql.dialect()):
+            sql = str(
+                statement.compile(
+                    dialect=dialect, compile_kwargs={'literal_binds': True}
+                )
+            )
+            assert 'cluster_id IN (SELECT clusters.id' in sql
+            assert 'clusters.deleted_at IS NULL' in sql
+            assert '(clusters.owner_principal_id = 17 OR clusters.id IN (2))' in sql
+        rows = (
+            model_rows
+            if statement.column_descriptions[0]['entity'] is ModelInstance
+            else worker_rows
+        )
+        return SimpleNamespace(all=lambda: rows)
+
+    session = SimpleNamespace(exec=AsyncMock(side_effect=query))
+    monkeypatch.setattr(
+        evaluator.Cluster,
+        'one_by_id',
+        AsyncMock(return_value=SimpleNamespace(id=3, owner_principal_id=77)),
+    )
+    evaluate = AsyncMock(return_value=ModelEvaluationResult())
+    monkeypatch.setattr(evaluator, 'evaluate_model_with_cache', evaluate)
+    monkeypatch.setattr(
+        evaluator.scheduler,
+        'prioritize_workers_with_model_files',
+        AsyncMock(return_value=worker_rows),
+    )
+    app = FastAPI()
+    register_handlers(app)
+    app.state.server_config = None
+    app.include_router(router, prefix='/model-evaluations')
+    app.dependency_overrides[get_session] = lambda: session
+    app.dependency_overrides[get_tenant_context] = lambda: ctx
+    payload = _request([{'name': 'router', 'replicas': 1}]).model_dump(mode='json')
+    payload['cluster_id'] = explicit
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url='http://test'
+    ) as client:
+        response = await client.post('/model-evaluations', json=payload)
+
+    if explicit is not None:
+        assert response.status_code == 404, response.text
+        session.exec.assert_not_awaited()
+        evaluate.assert_not_awaited()
+    else:
+        assert response.status_code == 200, response.text
+        assert session.exec.await_count == 2
+        assert evaluate.await_args.args[3:5] == (worker_rows, [shared_claim])

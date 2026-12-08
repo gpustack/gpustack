@@ -55,6 +55,7 @@ class _PlacedStandIn:
     computed_resource_claim: Any
     distributed_servers: Any = None
     model: Any = field(default=None, repr=False)
+    backend_family: Optional[str] = None
 
 
 @dataclass
@@ -167,7 +168,13 @@ async def count_offer_slots(
 
         result.slots += 1
         result.placements.append(candidate)
-        hypothetical.append(_stand_in_for(candidate, getattr(selector, "_model", None)))
+        hypothetical.append(
+            _stand_in_for(
+                candidate,
+                getattr(selector, "_model", None),
+                backend_family=getattr(selector, "_backend_family", None),
+            )
+        )
 
     return result
 
@@ -222,7 +229,9 @@ def _usable(candidates) -> Optional[Any]:
     return None
 
 
-def _stand_in_for(candidate, model=None) -> _PlacedStandIn:
+def _stand_in_for(
+    candidate, model=None, *, backend_family: Optional[str] = None
+) -> _PlacedStandIn:
     """The candidate as the allocation accounting reads it.
 
     Keyed off the candidate's own worker rather than the one the caller asked
@@ -235,12 +244,15 @@ def _stand_in_for(candidate, model=None) -> _PlacedStandIn:
         gpu_indexes=candidate.gpu_indexes,
         gpu_type=candidate.gpu_type,
         computed_resource_claim=candidate.computed_resource_claim,
-        distributed_servers=_subordinates_of(candidate, model),
+        distributed_servers=_subordinates_of(
+            candidate, model, backend_family=backend_family
+        ),
         model=model,
+        backend_family=backend_family,
     )
 
 
-def _subordinates_of(candidate, model=None):
+def _subordinates_of(candidate, model=None, *, backend_family: Optional[str] = None):
     """Carry a multi-worker placement's other halves, or nothing.
 
     A distributed candidate consumes VRAM on workers besides this one, and
@@ -251,12 +263,13 @@ def _subordinates_of(candidate, model=None):
     subordinates = getattr(candidate, "subordinate_workers", None)
     if not subordinates:
         return None
-    from gpustack.schemas.models import BackendEnum, get_backend
+    from gpustack.schemas.models import BackendEnum, get_backend, require_backend_family
     from gpustack.utils.vllm_topology import vllm_lb_mode
 
     managed = (
         model is not None
-        and get_backend(model) == BackendEnum.VLLM
+        and (require_backend_family(get_backend(model), backend_family))
+        == BackendEnum.VLLM
         and vllm_lb_mode(model.backend_parameters)
         in ("external", "multi_port_external", "hybrid")
     )

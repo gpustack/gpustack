@@ -31,12 +31,14 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from pydantic import BaseModel
 
+from gpustack.schemas.inference_backend import is_built_in_backend
 from gpustack.schemas.models import (
     Model,
     ModelInstance,
     BackendEnum,
     get_backend,
     role_effective_model,
+    require_backend_family,
 )
 from gpustack.schemas.pd_modes import (
     PDKVLeaseTargetEnum,
@@ -48,12 +50,14 @@ from gpustack.server.pd_mode_catalog import get_pd_mode
 from gpustack.validation.pd.roles import validate_managed_pd_topology
 from gpustack.utils.command import (
     find_int_parameter,
+    find_last_int_parameter,
     flatten_to_argv,
-    resolve_executor_backend,
 )
 from gpustack.utils.vllm_topology import (
     ValidatedTopology,
     managed_lb_parallelism,
+    model_executor_backend,
+    normalize_vllm_parameters,
     parse_user_parallelism,
     validate_multinode_topology,
     vllm_lb_mode,
@@ -166,7 +170,9 @@ def band_count_key(spec) -> Optional[str]:
     return count[2:-2] if count.startswith("{{") and count.endswith("}}") else count
 
 
-def band_width(spec, *, cards: int, backend_parameters) -> Optional[int]:
+def band_width(
+    spec, *, cards: int, backend_parameters, last_wins: bool = False
+) -> Optional[int]:
     """How wide one declared band is, or None when nothing can say.
 
     A templated `count` is the connector's own rule about its base. Two
@@ -214,9 +220,14 @@ def band_width(spec, *, cards: int, backend_parameters) -> Optional[int]:
         return cards if cards >= 1 else None
 
     aliases = _PARALLELISM_ALIASES.get(key)
-    resolved = (
-        find_int_parameter(backend_parameters or [], aliases) if aliases else None
-    )
+    if not aliases:
+        return None
+    if last_wins:
+        resolved = find_last_int_parameter(
+            normalize_vllm_parameters(backend_parameters), aliases, tokenized=True
+        )
+    else:
+        resolved = find_int_parameter(backend_parameters or [], aliases)
     if resolved is not None and resolved >= 1:
         return resolved
     if key == "data_parallel_size" and resolved is None:
@@ -225,7 +236,11 @@ def band_width(spec, *, cards: int, backend_parameters) -> Optional[int]:
 
 
 def member_band_width(
-    spec: PDPortSpec, model: Model, gpu_per_node: List[int]
+    spec: PDPortSpec,
+    model: Model,
+    gpu_per_node: List[int],
+    *,
+    backend_family: Optional[str] = None,
 ) -> Optional[int]:
     """Resolve a shared port band covering every rank of one member.
 
@@ -242,37 +257,32 @@ def member_band_width(
     runs only the last ranks. MP defaults use the same topology resolver as
     the vLLM command builder; the Ray path defaults to DP1.
     """
-    parameters = list(getattr(model, "backend_parameters", None) or [])
-    if (
-        band_count_key(spec) == "data_parallel_size"
-        and get_backend(model) == BackendEnum.VLLM
-        and vllm_lb_mode(parameters) in ("external", "multi_port_external", "hybrid")
-    ):
-        return managed_lb_parallelism(parameters, gpu_per_node).dp
-    if (
-        len(gpu_per_node) > 1
-        and band_count_key(spec) == "data_parallel_size"
-        and resolve_executor_backend(
-            parameters,
-            getattr(model, "backend_version", None),
-            getattr(model, "image_name", None),
-        )
-        == "mp"
-    ):
-        try:
-            topology = validate_multinode_topology(
-                gpu_per_node, parse_user_parallelism(parameters)
-            )
-        except ValueError as e:
-            logger.warning(
-                "Cannot resolve port band %r for model %r: %s",
-                spec.name,
-                getattr(model, "name", None),
-                e,
-            )
-            return None
-        parameters.append(f"--data-parallel-size={topology.dp}")
-    return band_width(spec, cards=sum(gpu_per_node), backend_parameters=parameters)
+    parameters = model.backend_parameters or []
+    is_vllm = (
+        require_backend_family(get_backend(model), backend_family)
+    ) == BackendEnum.VLLM
+    if is_vllm and band_count_key(spec) == "data_parallel_size":
+        if vllm_lb_mode(parameters) in ("external", "multi_port_external", "hybrid"):
+            return managed_lb_parallelism(parameters, gpu_per_node).dp
+        if len(gpu_per_node) > 1 and model_executor_backend(model) == "mp":
+            try:
+                return validate_multinode_topology(
+                    gpu_per_node, parse_user_parallelism(parameters, last_wins=True)
+                ).dp
+            except ValueError as e:
+                logger.warning(
+                    "Cannot resolve port band %r for model %r: %s",
+                    spec.name,
+                    getattr(model, "name", None),
+                    e,
+                )
+                return None
+    return band_width(
+        spec,
+        cards=sum(gpu_per_node),
+        backend_parameters=parameters,
+        last_wins=is_vllm,
+    )
 
 
 # The RoleSpec fields worth exposing as {{roles.<role>.<field>}}. The
@@ -319,6 +329,7 @@ def render_pd_injection(
     variables: Dict[str, object],
     peers: Optional[Dict[str, List[Tuple[str, int]]]] = None,
     *,
+    backend_family: Optional[str] = None,
     dp_rank: Optional[int] = None,
 ) -> Optional[PDInjection]:
     """Render this instance's role of `pd-modes.yaml` into env / args / files.
@@ -384,8 +395,23 @@ def render_pd_injection(
         )
 
     effective = role_effective_model(model, role_name)
+    family = require_backend_family(
+        get_backend(effective), backend_family, role=role_name
+    )
+    if (
+        effective.backend
+        and not is_built_in_backend(effective.backend)
+        and mode.backends
+        and family not in mode.backends
+    ):
+        raise PDInjectionError(
+            f"PD mode '{mode.name}' cannot configure backend '{effective.backend}' "
+            f"on role '{role_name}'."
+        )
     user_owns_kv_config = _user_owns_kv_transfer_config(role, effective)
-    topology = _managed_parallelism(effective, instance, dp_rank=dp_rank)
+    topology = _managed_parallelism(
+        effective, instance, dp_rank=dp_rank, backend_family=family
+    )
 
     rank_variables = dict(variables)
     if dp_rank is not None:
@@ -500,14 +526,19 @@ def managed_pd_engine_id(instance: ModelInstance, dp_rank: int) -> str:
 
 
 def _managed_parallelism(
-    effective, instance, *, dp_rank: Optional[int] = None
+    effective,
+    instance,
+    *,
+    backend_family: Optional[str] = None,
+    dp_rank: Optional[int] = None,
 ) -> Optional[ValidatedTopology]:
     """Resolve the same complete allocation that managed vLLM commands consume."""
+    family = require_backend_family(get_backend(effective), backend_family)
     servers = getattr(instance, "distributed_servers", None)
     if (
         servers is None
         or getattr(servers, "workloads", None) is None
-        or get_backend(effective) != BackendEnum.VLLM
+        or family != BackendEnum.VLLM
     ):
         if dp_rank is not None:
             raise PDInjectionError('dp_rank requires a managed vLLM PD instance')

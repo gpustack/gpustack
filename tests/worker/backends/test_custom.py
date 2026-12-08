@@ -7,6 +7,7 @@ import pytest
 
 from gpustack.schemas.models import DisaggregationSpec, RoleSpec
 from gpustack.server.pd_mode_catalog import get_pd_mode, load_pd_modes
+from gpustack.utils.model_instance_workers import WORKLOAD_RESTART_COUNT_LABEL
 from gpustack.utils.pd_router_launch import resolve_router_launch
 from gpustack.worker.backends.custom import CustomServer
 from gpustack.worker.pd_router import PeerAddress, render_router
@@ -29,6 +30,7 @@ def create_custom_workload(monkeypatch):
         router_backend=None,
         mode="vllm-nixl",
         definition=None,
+        return_plan=False,
         env=None,
         log_collection=False,
         log_endpoint="http://otel/v1/logs",
@@ -75,7 +77,7 @@ def create_custom_workload(monkeypatch):
             headers={"Authorization": "Bearer worker-key"}
         )
         backend._model_instance = SimpleNamespace(
-            id=7, name="test-router", model_id=42, role=role
+            id=7, name="test-router", model_id=42, role=role, restart_count=3
         )
         backend._get_configured_image = lambda: backend._model.image_name
         backend._get_configured_resources = lambda: {}
@@ -98,9 +100,19 @@ def create_custom_workload(monkeypatch):
             env=dict(env or {}),
         )
         container = workloads[0].containers[0]
+        if return_plan:
+            return workloads[0]
         return container if return_container else container.execution
 
     return create
+
+
+@pytest.mark.parametrize('role', ['router', 'decode'])
+def test_router_workload_carries_its_restart_count(create_custom_workload, role):
+    plan = create_custom_workload(role=role, return_plan=True)
+    assert (plan.labels or {}).get(WORKLOAD_RESTART_COUNT_LABEL) == (
+        '3' if role == 'router' else None
+    )
 
 
 @pytest.mark.parametrize("command", [None, ["tini", "--"]])

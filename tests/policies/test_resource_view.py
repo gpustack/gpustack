@@ -16,7 +16,7 @@ from gpustack.policies.candidate_selectors.instance_type_whole_card_selector imp
     InstanceTypeWholeCardSelector,
 )
 from gpustack.policies.base import Allocated
-from gpustack.policies.resource_view import ResourceView
+from gpustack.policies.resource_view import ResourceView, compute_workers_allocated
 from gpustack.schemas.models import (
     ComputedResourceClaim,
     Model,
@@ -93,6 +93,32 @@ def test_simulated_bindings_share_reservations_without_mutating_the_base_view():
     simulated.allocated(1).vram[0] = 999
     assert view.allocated(1).vram == {0: 20}
     assert simulated.allocated(1).vram == {0: 40}
+
+
+def test_batch_allocation_resolves_each_workers_physical_gpu():
+    primary = _instance(1)
+    primary.computed_resource_claim.docker_gpu_uuids = {0: "GPU-A"}
+    primary.distributed_servers = SimpleNamespace(
+        subordinate_workers=[
+            SimpleNamespace(
+                worker_id=2,
+                gpu_type="cuda",
+                computed_resource_claim=ComputedResourceClaim(
+                    ram=3, vram={0: 8}, docker_gpu_uuids={0: "GPU-B"}
+                ),
+            ),
+        ]
+    )
+    allocations = compute_workers_allocated(
+        [primary],
+        [1, 2],
+        "cuda",
+        uuid_indexes_by_worker={1: {"GPU-A": 1}, 2: {"GPU-B": 4}},
+    )
+    assert allocations == {
+        1: Allocated(ram=10, vram={1: 20}),
+        2: Allocated(ram=3, vram={4: 8}),
+    }
 
 
 @pytest.mark.asyncio

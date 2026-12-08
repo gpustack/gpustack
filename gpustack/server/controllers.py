@@ -8,6 +8,7 @@ from datetime import datetime, timezone
 from importlib.resources import files
 from functools import partial
 from typing import (
+    Mapping,
     Any,
     Dict,
     Iterable,
@@ -87,6 +88,7 @@ from gpustack.schemas.models import (
     RoleStatus,
     SourceEnum,
     get_backend,
+    get_backend_family,
     is_decision_model,
     member_worker_ids,
     role_effective_model,
@@ -107,7 +109,12 @@ from gpustack.utils.model_instance_workers import (
     model_instance_requires_docker_gpu_stop,
     model_instance_legacy_stop,
     model_instance_workloads_stopped,
-    requires_group_recovery,
+    router_cpu_rejection,
+    requires_group_recovery_for_model,
+)
+from gpustack.utils.inference_backend import (
+    load_model_backend_families,
+    resolve_backend_family_name,
 )
 from gpustack.utils.network import is_offline
 from gpustack.server.workqueue import WorkEvent, WorkEventType, WorkQueue
@@ -658,11 +665,18 @@ class ModelController:
         for instance in instances:
             workloads = get_model_instance_workloads(instance)
             if workloads is None:
-                if not requires_group_recovery(instance, model) or not (
+                recovering_router = (
+                    router_cpu_rejection(instance) is not None
+                    and model_instance_legacy_stop(instance) is not None
+                )
+                if not (
+                    recovering_router
+                    or await requires_group_recovery_for_model(session, instance, model)
+                ) or not (
                     instance.state == ModelInstanceStateEnum.ERROR
                     or any(
                         w.state == ModelInstanceStateEnum.ERROR
-                        for w in instance.distributed_servers.subordinate_workers
+                        for w in instance.distributed_servers.subordinate_workers or []
                     )
                 ):
                     continue
@@ -966,11 +980,13 @@ class ModelInstanceController:
                 model_deleting = model.deleted_at is not None
 
                 if event.type == EventType.DELETED or (
-                    (
+                    _model_instance_runtime_changed(event)
+                    and (
                         has_model_instance_stop_barrier(model_instance)
-                        or requires_group_recovery(model_instance, model)
+                        or await requires_group_recovery_for_model(
+                            session, model_instance, model
+                        )
                     )
-                    and _model_instance_runtime_changed(event)
                 ):
                     # trigger model replica sync, but only if model is not deleted
                     if not model_deleting or has_model_instance_stop_barrier(
@@ -2166,6 +2182,15 @@ async def _sync_replicas_legacy(session: AsyncSession, model: Model) -> Optional
     intent = _replica_sync_intent(model)
     instances = await ModelInstance.all_by_field(session, "model_id", model.id)
     if len(instances) < model.replicas:
+        family = await resolve_backend_family_name(
+            session, get_backend(model), model.owner_principal_id
+        )
+        managed = (
+            family == BackendEnum.VLLM
+            and not manual_dp_enabled(model.env)
+            and vllm_lb_mode(model.backend_parameters)
+            in ("external", "multi_port_external", "hybrid")
+        ) or sglang_smg_mode(model, backend_family=family)
         for _ in range(model.replicas - len(instances)):
             if not await _lock_replica_sync_intent(session, model, intent):
                 return 0
@@ -2190,12 +2215,7 @@ async def _sync_replicas_legacy(session: AsyncSession, model: Model) -> Optional
                 backend_version=model.backend_version,
             )
 
-            if (
-                get_backend(model) == BackendEnum.VLLM
-                and not manual_dp_enabled(model.env)
-                and vllm_lb_mode(model.backend_parameters)
-                in ("external", "multi_port_external", "hybrid")
-            ) or sglang_smg_mode(model):
+            if managed:
                 instance.distributed_servers = DistributedServers(workloads=[])
             if (
                 instance.distributed_servers is not None
@@ -2617,6 +2637,8 @@ async def _build_instance_create(
     role: RoleSpec,
     group_id: str,
     digest: str,
+    *,
+    backend_families: Optional[Mapping[str, str]] = None,
 ) -> ModelInstanceCreate:
     """One member row of `role` in the generation `group_id`.
 
@@ -2643,7 +2665,7 @@ async def _build_instance_create(
 
         validate_external_pd_membership(
             model.disaggregation.mode.value,
-            get_backend(effective),
+            get_backend_family(model, backend_families, role),
             effective.backend_parameters,
         )
     return ModelInstanceCreate(
@@ -2672,7 +2694,7 @@ async def _build_instance_create(
             DistributedServers(workloads=[])
             if model.disaggregation is not None
             and role.name in ("prefill", "decode")
-            and get_backend(effective) == BackendEnum.VLLM
+            and get_backend_family(model, backend_families, role) == BackendEnum.VLLM
             and vllm_lb_mode(effective.backend_parameters)
             in ("external", "multi_port_external", "hybrid")
             else None
@@ -2752,14 +2774,26 @@ async def _refresh_static_routers(session, model, generation, spec_moved):
 
 
 async def _form_model_group(
-    session: AsyncSession, model: Model, group_id: str, digest: str
+    session: AsyncSession,
+    model: Model,
+    group_id: str,
+    digest: str,
+    *,
+    backend_families: Optional[Mapping[str, str]] = None,
 ) -> None:
     """Create the initial GPU roles together while the caller holds the parent lock."""
     pending = []
     for role in _gpu_roles(model):
         for _ in range(role.replicas):
             pending.append(
-                await _build_instance_create(session, model, role, group_id, digest)
+                await _build_instance_create(
+                    session,
+                    model,
+                    role,
+                    group_id,
+                    digest,
+                    backend_families=backend_families,
+                )
             )
     if not pending:
         return
@@ -2798,6 +2832,7 @@ async def _sync_replicas_per_role(
         await _release_and_delete(session, instances)
         return None
 
+    backend_families = await load_model_backend_families(session, model)
     digest = await model_spec_digest(session, model)
 
     # Turning disaggregation ON leaves the previous single-role deployment's
@@ -2858,7 +2893,13 @@ async def _sync_replicas_per_role(
         # appear in batches is repeatedly judged incomplete; and the
         # router cannot be in this transaction at all, since it has no peers
         # to render yet (see `_role_dependencies`).
-        await _form_model_group(session, model, group_id, generation_digest)
+        await _form_model_group(
+            session,
+            model,
+            group_id,
+            generation_digest,
+            backend_families=backend_families,
+        )
         if not await _lock_replica_sync_intent(session, model, intent):
             return 0
         generation = await ModelInstance.all_by_field(session, "model_id", model.id)
@@ -2920,7 +2961,12 @@ async def _sync_replicas_per_role(
                 continue
             pending = [
                 await _build_instance_create(
-                    session, model, role, group_id, generation_digest
+                    session,
+                    model,
+                    role,
+                    group_id,
+                    generation_digest,
+                    backend_families=backend_families,
                 )
                 for _ in range(role.replicas - len(have))
             ]
@@ -4147,7 +4193,11 @@ def _engine_version_below_recipe_floor(model: Model) -> bool:
     """
     from packaging.version import Version
 
-    from gpustack.schemas.models import role_takes_no_accelerator, role_backend_field
+    from gpustack.schemas.models import (
+        role_takes_no_accelerator,
+        role_backend_field,
+        get_engine_version,
+    )
     from gpustack.server.pd_mode_catalog import get_pd_mode
     from gpustack.utils.version import version_in_range
 
@@ -4204,10 +4254,10 @@ def _engine_version_below_recipe_floor(model: Model) -> bool:
         for role in (model.roles or [])
         if not role_takes_no_accelerator(model, role.name)
     ]
-    default_version = getattr(model, "backend_version", None)
+    default_version = get_engine_version(model)
     default_image = getattr(model, "image_name", None)
     pinned = {
-        role_backend_field(role, "backend_version", default_version)
+        get_engine_version(model, role)
         for role in engine_roles
         if not role_backend_field(role, "image_name", default_image)
     }
@@ -4234,7 +4284,9 @@ def _pd_pairing_roles(model: Model) -> Tuple[Optional[RoleSpec], Optional[RoleSp
     return prefill, decode
 
 
-def _pairing_unverified(model: Model) -> bool:
+def _pairing_unverified(
+    model: Model, *, backend_families: Optional[Mapping[str, str]] = None
+) -> bool:
     """Whether a pairing factor has an unresolved effective value."""
     if should_skip_model_evaluation(getattr(model, "env", None)):
         return False
@@ -4247,6 +4299,7 @@ def _pairing_unverified(model: Model) -> bool:
             decode,
             getattr(model, "backend_parameters", None),
             model=model,
+            backend_families=backend_families,
         )
     )
 
@@ -4353,7 +4406,14 @@ async def _degradation_reasons(
         # a routing bug and not as a version pin.
         reasons.append(DegradationReasonEnum.ENGINE_VERSION_BELOW_RECIPE_FLOOR.value)
 
-    if _pairing_unverified(model):
+    # Instance events can reach status sync without resolving the engine roles.
+    backend_families = (
+        await load_model_backend_families(session, model)
+        if model.disaggregation is not None
+        else {}
+    )
+
+    if _pairing_unverified(model, backend_families=backend_families):
         # Spec-only, like the floor above: true from the moment the group is
         # created. It reports an absence rather than a fault -- one role
         # declared a pairing factor, the other went silent, and the silent

@@ -8,6 +8,8 @@ import shlex
 
 from gpustack_runtime.deployer.__utils__ import compare_versions
 
+from gpustack.utils.version import version_in_range
+
 _TRUTHY_VALUES = frozenset({"1", "true", "yes", "on", "t", "y"})
 _FALSY_VALUES = frozenset({"0", "false", "no", "off", "f", "n"})
 
@@ -706,6 +708,19 @@ ExecutorBackend = Literal["ray", "mp"]
 _VLLM_RAY_DROPPED_FROM_DEFAULTS = "0.18.0"
 
 
+def backend_version_in_range(
+    backend_version: Optional[str], version_range: str
+) -> bool:
+    """Check the engine version while keeping the backend's lookup key intact."""
+    version = (backend_version or "").lower()
+    if version.endswith("-custom"):
+        version = version.removesuffix("-custom")
+        if "+" not in version:
+            # A CUDA build tag such as 0.17.0-cu128 denotes the local build 0.17.0+cu128.
+            version = re.sub(r"-(cu[0-9]+)$", r"+\1", version)
+    return version_in_range(version, version_range) is True
+
+
 def should_default_to_ray(
     backend_version: Optional[str], image_name: Optional[str] = None
 ) -> bool:
@@ -758,3 +773,52 @@ def resolve_executor_backend(
         return "mp" if user_value == "mp" else "ray"
 
     return "ray" if should_default_to_ray(backend_version, image_name) else "mp"
+
+
+def build_pypi_packages_install_script(fail_fast: bool = False) -> str:
+    """Return the POSIX shell snippet that installs `PYPI_PACKAGES_INSTALL` packages.
+
+    Uses `uv pip install --system` when `uv` is available (bridging `PIP_INDEX_URL`
+    and `PIP_EXTRA_INDEX_URL` into `UV_*`), falling back to `pip install`, and
+    unsets `PYPI_PACKAGES_INSTALL` afterward.
+
+    When `fail_fast` is True, exits non-zero if neither `uv` nor `pip` is found
+    on `PATH`.
+    """
+    missing_tool_msg = (
+        "Warning: neither uv nor pip found; cannot install PYPI_PACKAGES_INSTALL"
+    )
+    missing_tool_exit = "\n        exit 1" if fail_fast else ""
+    return f"""if [ -n "${{PYPI_PACKAGES_INSTALL:-}}" ]; then
+    if command -v uv >/dev/null 2>&1; then
+        echo "Installing additional PyPI packages..."
+        export UV_HTTP_TIMEOUT="${{UV_HTTP_TIMEOUT:-500}}"
+        export UV_NO_CACHE="${{UV_NO_CACHE:-1}}"
+        if [ -n "${{PIP_INDEX_URL:-}}" ]; then
+            export UV_DEFAULT_INDEX="${{PIP_INDEX_URL}}"
+            export UV_INDEX_URL="${{PIP_INDEX_URL}}"
+        fi
+        if [ -n "${{PIP_EXTRA_INDEX_URL:-}}" ]; then
+            export UV_INDEX="${{PIP_EXTRA_INDEX_URL}}"
+            export UV_EXTRA_INDEX_URL="${{PIP_EXTRA_INDEX_URL}}"
+        fi
+        set -f
+        uv pip install --system ${{PYPI_PACKAGES_INSTALL}}
+        set +f
+        uv pip tree --system || true
+    elif command -v pip >/dev/null 2>&1; then
+        echo "Installing additional PyPI packages..."
+        export PIP_DISABLE_PIP_VERSION_CHECK=1
+        export PIP_ROOT_USER_ACTION=ignore
+        export PIP_TIMEOUT="${{PIP_TIMEOUT:-500}}"
+        export PIP_NO_CACHE_DIR="${{PIP_NO_CACHE_DIR:-1}}"
+        set -f
+        pip install ${{PYPI_PACKAGES_INSTALL}}
+        set +f
+        pip freeze || true
+    else
+        echo "{missing_tool_msg}" >&2{missing_tool_exit}
+    fi
+    unset PYPI_PACKAGES_INSTALL
+fi
+"""

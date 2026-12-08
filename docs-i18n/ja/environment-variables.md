@@ -61,6 +61,8 @@ GPUStack は、設定用のさまざまな環境変数をサポートします�
 | `GPUSTACK_DB_MAX_OVERFLOW` | データベース接続プールの最大オーバーフロー数。 | `20`    | サーバー |
 | `GPUSTACK_DB_POOL_TIMEOUT` | データベース接続プールのタイムアウト（秒）。 | `30`    | サーバー |
 | `GPUSTACK_DB_POOL_RECYCLE` | データベース接続の再利用時間（秒）。 | `1800`  | サーバー |
+| `GPUSTACK_DB_IDLE_IN_TRANSACTION_SESSION_TIMEOUT_SECONDS` | PostgreSQL の `idle_in_transaction_session_timeout`（秒）。トランザクションを開いたままアイドル状態のセッションを終了し、リークしたセッションによるプール枯渇を防ぎます。実行中のクエリには影響しません。`0` で無効化。PostgreSQL 以外では無視されます。 | `28800` | サーバー |
+| `GPUSTACK_DATA_MIGRATION` | `true` にすると、起動時にデータディレクトリ内の旧組み込み SQLite データベースを移行します。[移行](migration.md)を参照してください。 | `false` | サーバー |
 
 ### ネットワーク設定 { #network-configuration }
 
@@ -71,6 +73,7 @@ GPUStack は、設定用のさまざまな環境変数をサポートします�
 | `GPUSTACK_PROXY_STREAM_IDLE_TIMEOUT_SECONDS`   | ストリーミング応答開始後のチャンク間の最大間隔（秒）。本文が最後にまとめて届く非ストリーミング応答には適用しません。 | `60`    | サーバーとワーカー |
 | `GPUSTACK_PROXY_UPSTREAM_IDLE_TIMEOUT_SECONDS` | Higress のアップストリーム接続プールのアイドルタイムアウト（秒）。アイドル接続を回収する設定で、リクエストの継続時間を制限するものではありません。 | `3`     | サーバー |
 | `GPUSTACK_TCP_CONNECTOR_LIMIT`                 | HTTP クライアントの TCP コネクター上限。 | `1000`  | サーバーとワーカー |
+| `GPUSTACK_SKIP_RESERVE_EPHEMERAL_PORTS` | 起動時に GPUStack の設定済みポート範囲を `/proc/sys/net/ipv4/ip_local_reserved_ports` に書き込む処理をスキップします。ホスト側で予約を管理している場合や、予約によりエフェメラルポートが不足する場合に使用します。 | `false` | ワーカー |
 
 ### サーバーキャッシュ設定 { #server-cache-configuration }
 
@@ -158,6 +161,8 @@ TLS バージョンの設定は `GPUSTACK_GATEWAY_MIRROR_INGRESS_NAME` で
 | `GPUSTACK_USAGE_EVENTS_ARCHIVE_CRON`               | リソースイベントの定期アーカイブの Cron 式（UTC）。このスケジュールに関係なく、サーバー起動時にも 1 回実行します。 | `30 3 * * *` | サーバー |
 | `GPUSTACK_USAGE_EVENTS_ARCHIVE_BATCH_SIZE`         | リソースイベントのアーカイブ移動のバッチあたりの行数。 | `5000`       | サーバー |
 | `GPUSTACK_USAGE_BREAKDOWN_MAX_NO_PAGINATION_ROWS`  | ページ分割しない（`page=-1`）内訳が返せる最大バケット数。傾向グラフとエクスポートは全系列を一度に取得します。超過リクエストは黙って切り詰めず、HTTP 400 で拒否します。大規模なダッシュボードでは増やし、メモリーを制限するには減らします。 | `50000`      | サーバー |
+| `GPUSTACK_USAGE_EXPORT_MAX_ROWS` | 使用量エクスポートの 1 シートあたりの最大行数。シートごとに個別に数えます。超過するとエクスポートは拒否されますが、リクエストで `split: auto` を指定した場合は複数ファイルに分割して 1 つのアーカイブで返し、合計行数はこの値を超えることがあります。データベースは各結果全体を先に計算するため、引き上げる際は注意してください。 | `100000` | サーバー |
+| `GPUSTACK_USAGE_EXPORT_SOFT_ROWS` | 最大シートの行数がこの値を超えると、UI は使用量エクスポートに時間がかかる可能性を警告します。エクスポート自体は実行されます。 | `10000` | サーバー |
 
 !!! note "`GPUSTACK_TIMEZONE` の範囲と夏時間"
 
@@ -235,6 +240,7 @@ TLS バージョンの設定は `GPUSTACK_GATEWAY_MIRROR_INGRESS_NAME` で
 | `GPUSTACK_MODEL_INSTANCE_HEALTH_CHECK_INTERVAL`                  | モデルインスタンスのヘルスチェック間隔（秒）。 | `3`     | ワーカー |
 | `GPUSTACK_DISABLE_OS_FILELOCK`                                   | OS のファイルロックを無効化。 | `false` | ワーカー |
 | `GPUSTACK_ENABLE_CUDA_MINOR_VERSION_COMPATIBILITY`               | CUDA のマイナーバージョンが低いデバイスで、より高いマイナーバージョンのイメージを実行できるようにします。ワーカー全体またはモデルごとに設定でき、モデル側が優先されます。 | `false` | ワーカーとモデル |
+| `GPUSTACK_HOST_IPC` | 推論コンテナがホストの IPC 名前空間に参加するかどうか。未設定の場合、[キャッシュサービス](user-guide/cache-service-management.md)に接続されたデプロイのみが host IPC を使用します（CUDA-IPC ゼロコピー転送に必要）。ワーカー全体またはモデル単位で `true`/`false` を設定して上書きできます（モデル単位が優先）。例：PodSecurity ポリシーで `hostIPC` Pod が拒否される Kubernetes クラスターでは `false` に設定し、キャッシュはホストコピーにフォールバックします。host IPC 下では Docker は `shm_size` を無視します。キャッシュサービスの env を通じてキャッシュサービスコンテナにも適用できます。 | （空） | ワーカーとモデル |
 | `GPUSTACK_RESTART_IN_FLIGHT_LAPSE_SECONDS`                       | 最初の再起動が再構築中に、`POST /models/{id}/restart` が 2 回目の要求を HTTP 409 で拒否する期間。この保護がないと、2 回目の解体処理が最初に作った置換リソースを削除します。`running` に到達しないデプロイメントも再起動できるよう、自動失効します。イメージ取得とディスクからの重み読込を伴うコールドスタートより長く設定します。 | `900`   | サーバー |
 | `GPUSTACK_SERVE_LOG_MAX_BYTES`                                   | 1 つのサービングログの 1 回の再起動あたりのバイト上限。超過後は先頭を保持し、末尾をローテーションし、間にマーカーを表示します。`0` は上限なし。 | `67108864` | ワーカー |
 | `GPUSTACK_SERVE_LOG_HEAD_BYTES`                                  | 一度だけ書き込み、その後は書き換えず保持する先頭部分の容量。全体上限の半分以下に制限され、`0` は最初の 1 行だけ保持します。 | `8388608` | ワーカー |
@@ -255,7 +261,7 @@ TLS バージョンの設定は `GPUSTACK_GATEWAY_MIRROR_INGRESS_NAME` で
 | <div style="width:180px">変数</div>                   | 説明 | デフォルト | 適用先 |
 |-----------------------------------------------------------|-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|---------|----------------|
 | `GPUSTACK_MODEL_SERVING_COMMAND_SCRIPT_DISABLED`          | サービングコマンドスクリプトの自動実行を無効化。`1` または `true` にすると、パッケージのインストールなどの準備を行うスクリプトを実行しません。 | `0`     | モデル |
-| `PYPI_PACKAGES_INSTALL`                                   | モデルの提供環境に追加でインストールする PyPI パッケージ。複数は空白区切りで指定します。利用可能なら `uv pip install`、なければ `pip install` を使用します。 | （空） | モデル |
+| `PYPI_PACKAGES_INSTALL`                                   | モデル提供環境またはベンチマークコンテナーの起動前に追加でインストールする PyPI パッケージ。複数は空白区切りで指定します。利用可能なら `uv pip install`、なければ `pip install` を使用します。ベンチマークで使用する場合は、ベンチマークの `env` フィールドで設定します（例：`transformers` のアップグレードやトークナイザー依存パッケージのインストール）。 | （空） | モデル & ベンチマーク |
 | `GPUSTACK_MODEL_RAM_CLAIM`                                | ユーザーが申告するモデルの RAM 要件（バイト）。スケジューラーの容量計画に使用します。 | （空） | モデル |
 | `GPUSTACK_MODEL_VRAM_CLAIM`                               | ユーザーが申告するモデルの VRAM 要件（バイト）。スケジューラーの容量計画に使用します。 | （空） | モデル |
 | `GPUSTACK_APPLY_QWEN3_RERANKER_TEMPLATES`                 | リクエスト本文に Qwen3 リランカーのテンプレートを適用します。https://huggingface.co/Qwen/Qwen3-Reranker-0.6B の手順を参照。 | （空） | モデル |

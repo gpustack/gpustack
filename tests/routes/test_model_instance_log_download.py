@@ -367,6 +367,114 @@ async def test_non_ascii_instance_name_stays_header_encodable():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'backend,role_parameters,family,display',
+    [
+        (
+            'vendor-vllm',
+            ['--distributed-executor-backend=ray'],
+            BackendEnum.VLLM,
+            'ray-worker',
+        ),
+        (
+            'vendor-vllm',
+            ['--distributed-executor-backend=mp'],
+            BackendEnum.VLLM,
+            'sub-vendor-vllm',
+        ),
+        (
+            'vendor-vllm',
+            ['--distributed-executor-backend=ray'],
+            None,
+            'sub-vendor-vllm',
+        ),
+        (BackendEnum.CUSTOM, [], None, 'sub-Custom'),
+    ],
+)
+async def test_legacy_subordinate_container_names_use_scoped_role_executor(
+    monkeypatch, backend, role_parameters, family, display
+):
+    from gpustack.routes import model_instances as routes
+    from gpustack.schemas.inference_backend import InferenceBackend
+    from gpustack.schemas.models import DistributedServers, RoleSpec
+    from tests.utils.model import new_model
+
+    instance = _instance()
+    instance.backend = backend
+    instance.role = 'decode'
+    instance.model = new_model(
+        17,
+        'model',
+        huggingface_repo_id='org/model',
+        backend=BackendEnum.VLLM,
+        backend_parameters=['--distributed-executor-backend=mp'],
+        owner_principal_id=41,
+        roles=[
+            RoleSpec(name='decode', backend=backend, backend_parameters=role_parameters)
+        ],
+    )
+    instance.distributed_servers = DistributedServers(
+        subordinate_workers=[dict(worker_id=2)]
+    )
+    targets = [_target(1, 'main'), _target(2, 'follower')]
+
+    async def definition(_session, fields):
+        assert fields['backend_name'] == backend
+        if fields['owner_principal_id'] == 41 and family:
+            return InferenceBackend(backend_name=backend, backend_family=family)
+
+    lookup = AsyncMock(side_effect=definition)
+    monkeypatch.setattr(InferenceBackend, 'one_by_fields', lookup)
+    monkeypatch.setattr(routes, 'async_session', _fake_async_session)
+    monkeypatch.setattr(
+        routes, 'fetch_model_instance', AsyncMock(return_value=instance)
+    )
+    monkeypatch.setattr(
+        routes, 'resolve_instance_log_worker_targets', AsyncMock(return_value=targets)
+    )
+    monkeypatch.setattr(routes, 'fetch_worker', AsyncMock(return_value=targets[1][2]))
+    monkeypatch.setattr(
+        routes,
+        'fetch_serve_log_options_from_worker',
+        AsyncMock(
+            side_effect=lambda *a, **kw: ServeLogOptionsResponse(
+                restarts=[ModelInstanceLogRestartEntry(containers=['default'])]
+            )
+        ),
+    )
+    stream = MagicMock(return_value=iter(()))
+    monkeypatch.setattr(routes, 'stream_to_worker', stream)
+    archive = MagicMock()
+    monkeypatch.setattr(routes, '_stream_zipped_worker_logs', archive)
+
+    options = await routes.get_model_instance_log_options(
+        MagicMock(), MagicMock(), instance.id
+    )
+    assert options.workers[0].restarts[0].containers == [backend]
+    assert options.workers[1].restarts[0].containers == [display]
+    await get_serving_logs(
+        MagicMock(),
+        MagicMock(),
+        instance.id,
+        LogOptions(),
+        worker_id=2,
+        container_name=display,
+    )
+    assert stream.call_args.kwargs['params']['container_name'] == 'default'
+    await download_serving_logs(MagicMock(), MagicMock(), instance.id)
+    assert [
+        (entry['container_internal'], entry['container_display'])
+        for entry in archive.call_args.args[2]
+    ] == [('default', backend), ('default', display)]
+    if backend == BackendEnum.CUSTOM:
+        lookup.assert_not_awaited()
+    else:
+        assert [
+            call.args[1]['owner_principal_id'] for call in lookup.await_args_list
+        ] == [None, 41] * 3
+
+
+@pytest.mark.asyncio
 async def test_multiple_streams_download_as_a_zip_with_failures_captured():
     instance = _instance()
     targets = [

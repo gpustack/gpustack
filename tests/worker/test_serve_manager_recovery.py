@@ -94,7 +94,7 @@ def recovery(monkeypatch, config):
         )
         manager._inference_backend_manager = MagicMock()
         manager._inference_backend_manager.get_backend_by_name.return_value = (
-            SimpleNamespace(health_check_path="/health")
+            SimpleNamespace(health_check_path="/health", backend_family=None)
         )
         monkeypatch.setattr(manager, "_ensure_container_log_persistence", MagicMock())
         state.managers.append(manager)
@@ -105,9 +105,48 @@ def recovery(monkeypatch, config):
     monkeypatch.setattr(serve_manager, "get_workload", state.get_workload)
     monkeypatch.setattr(serve_manager.requests, "get", state.health)
     monkeypatch.setattr(
-        serve_manager, "get_meta_from_running_instance", lambda *args: {}
+        serve_manager, "get_meta_from_running_instance", lambda *args, **kwargs: {}
     )
     return state
+
+
+def test_cached_role_resolves_family_without_changing_current_recovery_round(
+    recovery, monkeypatch
+):
+    from gpustack.schemas.models import RoleSpec
+
+    instance = recovery.instance
+    instance.role = 'decode'
+    instance.backend = 'decode-nightly'
+    instance.distributed_servers.group_recovery = True
+    manager = recovery.managers[0]
+    model = recovery.clients[0].models.get.return_value
+    model.owner_principal_id = 21
+    model.roles = [RoleSpec(name='decode', backend=instance.backend)]
+    backend = manager._inference_backend_manager.get_backend_by_name
+    stop = MagicMock()
+    start = MagicMock()
+    monkeypatch.setattr(manager, '_stop_model_instance', stop)
+    monkeypatch.setattr(manager, '_start_model_instance', start)
+
+    projected = manager._get_model(instance)
+    snapshot = dict(projected.__dict__)
+    backend.assert_not_called()
+    for family in (BackendEnum.VLLM, BackendEnum.SGLANG, None):
+        backend.return_value = SimpleNamespace(
+            backend_name=instance.backend, backend_family=family
+        )
+        assert manager._get_model(instance) is projected
+        assert manager._get_engine_family(instance, projected) == (
+            family or instance.backend
+        )
+        assert projected.__dict__ == snapshot
+        assert projected.backend == instance.backend
+    backend.assert_called_with(instance.backend, 21)
+    recovery.clients[0].models.get.assert_called_once_with(instance.model_id)
+    assert manager._uses_group_recovery(instance)
+    stop.assert_not_called()
+    start.assert_not_called()
 
 
 @pytest.mark.parametrize("index", [0, 9, 99, 100])
@@ -364,7 +403,7 @@ def test_legacy_readiness_conflict_reobserves_assignment_without_blocking_peers(
         row = stale if id == old.id and use_cache else rows[id]
         return row.model_copy(deep=True)
 
-    def ready(backend, mi, *args):
+    def ready(backend, mi, *args, **kwargs):
         events.append(("probe", mi.id, mi.restart_count, mi.port))
         return True
 
@@ -439,7 +478,7 @@ def test_legacy_readiness_cannot_cross_a_reassignment_during_probe(
     client.get.side_effect = lambda **kwargs: current
     probes = []
 
-    def ready(backend, mi, *args):
+    def ready(backend, mi, *args, **kwargs):
         probes.append((mi.id, mi.restart_count, mi.port))
         return True
 

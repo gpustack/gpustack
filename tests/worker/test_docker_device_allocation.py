@@ -288,13 +288,17 @@ def test_protected_workload_plan_carries_this_workers_daemon_id(monkeypatch):
     from gpustack.worker.backends import base
     from gpustack.worker.backends.vllm import VLLMServer
     from gpustack.worker.docker_daemon import DOCKER_DAEMON_ID
+    from tests.utils.model import new_model_instance
 
     backend = object.__new__(VLLMServer)
     backend._model = SimpleNamespace(gpu_type_selector=None)
     backend._config = None
     backend._fallback_registry = None
-    backend._model_instance = SimpleNamespace(
-        distributed_servers=None,
+    backend._model_instance = new_model_instance(
+        1,
+        "deployment",
+        model_id=1,
+        worker_id=1,
         computed_resource_claim=ComputedResourceClaim(
             docker_slice_exclusive=True,
             docker_daemon_ids={1: "primary-engine", 2: "local-engine"},
@@ -306,7 +310,6 @@ def test_protected_workload_plan_carries_this_workers_daemon_id(monkeypatch):
         labels={"existing": "label"},
         containers=[Container(name="default", image="runner:test")],
     )
-    monkeypatch.setattr(base, "calculate_group_recovery_policy", lambda *_: None)
     monkeypatch.setattr(base, "transform_workload_plan", lambda *_: plan)
     assert backend._transform_workload_plan(plan).labels == {
         "existing": "label",

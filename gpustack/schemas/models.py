@@ -6,6 +6,7 @@ import hashlib
 from pathlib import Path
 from uuid import UUID
 from typing import (
+    Mapping,
     TYPE_CHECKING,
     Any,
     ClassVar,
@@ -21,6 +22,7 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field as PydanticField,
+    PositiveInt,
     PrivateAttr,
     field_serializer,
     field_validator,
@@ -109,6 +111,9 @@ class BackendEnum(str, Enum):
     ASCEND_MINDIE = "MindIE"
     SGLANG = "SGLang"
     CUSTOM = "Custom"
+
+
+_RESERVED_BACKEND_NAMES = frozenset(backend.value.lower() for backend in BackendEnum)
 
 
 class BackendSourceEnum(str, Enum):
@@ -317,6 +322,29 @@ def _assert_satisfiable_cron(expr: str) -> None:
         croniter(expr).get_next(datetime)
     except Exception as e:
         raise ValueError(f"Invalid cron expression: {expr!r} ({e})")
+
+
+def assert_five_field_crons(
+    schedule: Optional["ScalingSchedule"],
+    previous: Optional["ScalingSchedule"] = None,
+) -> None:
+    """Reject rule crons written with more than five fields.
+
+    croniter reads a sixth field as seconds after day-of-week, so the
+    Quartz-style ``0 0 8 * * *`` (08:00 daily) parses as 00:00 on the 8th of
+    every month and the window opens on a different calendar from the one
+    written. The check runs at the write boundary only, and a cron already on
+    ``previous`` passes, so a stored schedule keeps loading and round-tripping.
+    """
+    if not schedule:
+        return
+    kept = {rule.start_cron for rule in previous.rules} if previous else set()
+    for rule in schedule.rules:
+        if rule.start_cron not in kept and len(rule.start_cron.split()) > 5:
+            raise ValueError(
+                f"Invalid cron expression: {rule.start_cron!r} (use five fields: "
+                "minute hour day-of-month month day-of-week)"
+            )
 
 
 class ScalingScheduleRule(BaseModel):
@@ -547,17 +575,11 @@ class RoleResources(BaseModel):
     Kubernetes (so the Pod lands in the Guaranteed QoS class) and into
     ``cpu_shares`` on Docker, which makes it a weight rather than a cap there.
 
-    It does **not** take part in placement. The scheduler's allocatable
-    view has two dimensions, RAM and VRAM, and CPU is not one of them, so
-    nothing subtracts this from a worker before choosing it. Declaring it
-    still buys cgroup enforcement and kubelet admission; "the scheduler will
-    place the router according to this number" is not true yet and must not
-    be implied in the UI.
+    GPUStack reserves this request when placing the router. This does not
+    account for CPU requests from workloads outside the GPUStack ledger.
     """
     memory: Optional[int] = None
-    """Bytes. Unlike `cpu` this one *is* consumed by placement: it becomes the
-    role's ``ComputedResourceClaim.ram``, which the allocatable view already
-    tracks and subtracts."""
+    """Bytes reserved in ``ComputedResourceClaim.ram`` during placement."""
 
 
 # A managed router is a proxy: it forwards requests and loads no weights, so
@@ -1066,6 +1088,7 @@ class DegradationReasonEnum(str, Enum):
 
 
 class ModelSpecBase(SQLModel, ModelSource):
+
     name: str = Field(index=True)
     description: Optional[str] = Field(
         sa_type=Text,
@@ -1186,12 +1209,20 @@ class ModelSpecBase(SQLModel, ModelSource):
     @model_validator(mode="after")
     def set_defaults(self):
         backend = get_backend(self)
-        if self.distributed_inference_across_workers is None:
-            self.distributed_inference_across_workers = (
-                True
-                if backend
-                in [BackendEnum.VLLM, BackendEnum.ASCEND_MINDIE, BackendEnum.SGLANG]
-                else False
+        if self.distributed_inference_across_workers is None and (
+            "distributed_inference_across_workers" not in self.model_fields_set
+            or backend.lower() in _RESERVED_BACKEND_NAMES
+        ):
+            # Preserve the request's field set for owner-scoped admission defaults.
+            object.__setattr__(
+                self,
+                "distributed_inference_across_workers",
+                backend
+                in (
+                    BackendEnum.VLLM,
+                    BackendEnum.ASCEND_MINDIE,
+                    BackendEnum.SGLANG,
+                ),
             )
         return self
 
@@ -1339,6 +1370,12 @@ class ModelWriteBase(ModelBase):
 class ModelCreate(ModelWriteBase):
     enable_model_route: Optional[bool] = Field(default=None)
 
+    @field_validator("scaling_schedule")
+    @classmethod
+    def _crons_have_five_fields(cls, v):
+        assert_five_field_crons(v)
+        return v
+
     @model_validator(mode="after")
     def validate_auto_route_name(self):
         # The automatic route copies the deployment name. Validate it at the
@@ -1372,7 +1409,11 @@ class ModelCreate(ModelWriteBase):
 
 
 class ModelUpdate(ModelWriteBase):
-    pass
+    @model_validator(mode="after")
+    def set_defaults(self):
+        # Admission handles both omitted values and explicit nulls against
+        # the stored deployment and its effective backend.
+        return self
 
 
 class ModelRestartResult(BaseModel):
@@ -1408,6 +1449,11 @@ class ModelPublic(
     restarting_since: Optional[datetime] = None
     # Populated only by the detail endpoint; None on list responses.
     has_stale_lora_instances: Optional[bool] = None
+
+    @field_validator("categories", mode="before")
+    @classmethod
+    def _normalize_categories(cls, v):
+        return [] if v is None else v
 
     deleted_at: Optional[datetime] = PydanticField(
         default=None, json_schema_extra={"readOnly": True}
@@ -1796,6 +1842,8 @@ class ComputedResourceClaim(BaseModel):
     total_layers: Optional[int] = None
     ram: Optional[int] = Field(default=None)  # in bytes
     vram: Optional[Dict[int, int]] = Field(default=None)  # in bytes
+    cpu_millicores: Optional[int] = Field(default=None, ge=0)
+    """CPU reserved by a PD Router on its assigned Worker."""
     tensor_split: Optional[List[int]] = Field(default=None)
     vram_utilization: Optional[float] = Field(default=None)
 
@@ -2155,6 +2203,23 @@ class ModelInstanceStopReport(BaseModel):
     docker_daemon_id: Optional[str] = PydanticField(default=None, max_length=128)
 
 
+class RouterCPURejection(BaseModel):
+    worker_ids: List[PositiveInt]
+    message: str
+    retry_pending: bool = False
+
+    @model_validator(mode="before")
+    @classmethod
+    def read_legacy_worker_id(cls, value: Any) -> Any:
+        if (
+            isinstance(value, dict)
+            and "worker_ids" not in value
+            and "worker_id" in value
+        ):
+            return {**value, "worker_ids": [value["worker_id"]]}
+        return value
+
+
 class DistributedServers(BaseModel):
     # Indicates how the distributed servers coordinate with the main worker.
     mode: DistributedServerCoordinateModeEnum = (
@@ -2183,8 +2248,15 @@ class DistributedServers(BaseModel):
     legacy_stop: Optional[ModelInstanceLegacyStop] = PydanticField(
         default=None, json_schema_extra={"readOnly": True}
     )
+    router_cpu_rejection: Optional[RouterCPURejection] = PydanticField(
+        default=None, json_schema_extra={"readOnly": True}
+    )
     # The Server fixes this policy before a round creates inference workloads.
     group_recovery: Optional[bool] = PydanticField(
+        default=None, json_schema_extra={"readOnly": True}
+    )
+    # Engine used to validate the independent backend's recovery policy for this round.
+    recovery_backend: Optional[Literal["vLLM", "SGLang", "Custom"]] = PydanticField(
         default=None, json_schema_extra={"readOnly": True}
     )
     model_config = ConfigDict(from_attributes=True)
@@ -2692,16 +2764,16 @@ def is_llm_model(model: Model):
     return not model.categories or CategoryEnum.LLM in model.categories
 
 
-def is_omni_model(model: Model) -> bool:
+def is_omni_model(model: Model, backend_family: Optional[str] = None) -> bool:
     """
-    Check if the model is an omni model (image, video, or audio generation).
+    Check if the model enables vLLM Omni or generates images, video, or speech.
     Args:
         model: Model to check.
     """
 
-    if model.backend == BackendEnum.VLLM and find_bool_parameter(
-        model.backend_parameters, ["omni"]
-    ):
+    if (
+        require_backend_family(get_backend(model), backend_family)
+    ) == BackendEnum.VLLM and find_bool_parameter(model.backend_parameters, ["omni"]):
         return True
 
     OMNI_CATEGORIES = (
@@ -2835,7 +2907,9 @@ def apply_decision_image_input_meta(model: "Model") -> bool:
     return True
 
 
-def get_backend(model: Model) -> str:
+def get_backend(model: ModelSpecBase, role: Optional[RoleSpec] = None) -> str:
+    if role is not None and role.backend:
+        return role.backend
     if model.backend:
         return model.backend
 
@@ -2843,6 +2917,58 @@ def get_backend(model: Model) -> str:
         return BackendEnum.CUSTOM
 
     return BackendEnum.VLLM
+
+
+def get_engine_version(
+    model: ModelSpecBase, role: Optional[RoleSpec] = None
+) -> Optional[str]:
+    """Read a built-in engine version without interpreting independent version keys.
+
+    Independent backend versions select images and commands, even when the
+    backend declares an engine family. No resolved family context is required.
+    Built-in versions retain their existing comparison semantics at call sites.
+    """
+    backend = get_backend(model, role).lower()
+    if backend not in _RESERVED_BACKEND_NAMES or backend == BackendEnum.CUSTOM.lower():
+        return None
+    return (
+        role_backend_field(role, "backend_version", model.backend_version)
+        if role is not None
+        else model.backend_version
+    )
+
+
+def get_backend_family(
+    model: ModelSpecBase,
+    backend_families: Optional[Mapping[str, str]],
+    role: Optional[RoleSpec] = None,
+) -> str:
+    """Read the effective engine from the operation's resolved definitions."""
+    backend = get_backend(model, role)
+    if backend.lower() in _RESERVED_BACKEND_NAMES or (
+        role is not None and role.name == RoleNameEnum.ROUTER.value
+    ):
+        return backend
+    if backend_families is None:
+        raise ValueError(
+            f"backend_families is required for non-built-in backend '{backend}'"
+        )
+    return backend_families.get(backend, backend)
+
+
+def require_backend_family(
+    backend: str, backend_family: Optional[str], *, role: Optional[str] = None
+) -> str:
+    """Use the resolved family, including the identity of an independent backend."""
+    if backend_family is not None:
+        return backend_family
+    if (
+        not backend
+        or backend.lower() in _RESERVED_BACKEND_NAMES
+        or role == RoleNameEnum.ROUTER.value
+    ):
+        return backend
+    raise ValueError(f"backend_family is required for non-built-in backend '{backend}'")
 
 
 # Canonical glob identifying multimodal projector GGUF files by llama.cpp

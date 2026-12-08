@@ -653,12 +653,15 @@ class ActiveRecordMixin(ImmutableFieldsMixin):
                     f"COALESCE(jsonb_array_length(({column_name}->{json_path_str})::jsonb), 0)"
                 )
             else:
-                # Build PGSQL JSON path like '(status#>>'{"memory","utilization_rate"}')::numeric'
+                # Build PGSQL JSON path like
+                # '(status #>> '{"memory","utilization_rate"}')::numeric'.
+                # Keep the spaces around #>>: openGauss accepts '#' in
+                # identifiers and would read 'status#' as a column name.
                 json_path_str = ",".join([f'"{part}"' for part in json_path_parts])
                 if not cast_type:
                     cast_type = "numeric"
                 json_expr = text(
-                    f"({column_name}#>>'{{{json_path_str}}}')::{cast_type}"
+                    f"({column_name} #>> '{{{json_path_str}}}')::{cast_type}"
                 )
 
         elif dialect == 'mysql':
@@ -1031,16 +1034,20 @@ class ActiveRecordMixin(ImmutableFieldsMixin):
         options: Optional[List] = None,
         event_types: Optional[Iterable[EventType]] = None,
         replay_existing: bool = True,
+        event_filter: Optional[Callable[[Event], bool]] = None,
     ) -> AsyncGenerator[Event, None]:
         """Subscribe to bus events for this model.
 
         ``source`` labels the consumer in queue-full logs. ``event_types``
         whitelists pre-enqueue, so filtered events don't take queue slots.
+        ``event_filter`` can further narrow live events before enqueueing.
         ``replay_existing=False`` skips the initial CREATED snapshot for
         consumers that bootstrap themselves.
         """
         topic = cls.__name__.lower()
-        subscriber = event_bus.subscribe(topic, source=source, event_types=event_types)
+        subscriber = event_bus.subscribe(
+            topic, source=source, event_types=event_types, event_filter=event_filter
+        )
         logger.info(
             "subscribed, source=%s topic=%s subscriber=%s",
             source,

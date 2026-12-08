@@ -1291,3 +1291,222 @@ async def test_get_usage_breakdown_organization_uses_snapshot_name_and_kind():
     assert by_id[11].label == "g1"
     assert by_id[11].deleted is False
     assert by_id[11].identity.value.organization_kind == "user"
+
+
+def test_usage_filter_request_normalizes_user_and_route_id_payloads():
+    """Verify that user and route filters submitted as flat id dicts or
+    partial identities parse without 422 errors and populate current IDs."""
+    # Flat {"user_id": 1}
+    req1 = UsageFilterRequest(users=[{"user_id": 1}])
+    assert req1.users[0].identity.current.user_id == 1
+    assert req1.users[0].identity.value.user_name is None
+
+    # {"identity": {"user_id": 1}}
+    req2 = UsageFilterRequest(users=[{"identity": {"user_id": 1}}])
+    assert req2.users[0].identity.current.user_id == 1
+    assert req2.users[0].identity.value.user_name is None
+
+    # {"identity": {"current": {"user_id": 1}}}
+    req3 = UsageFilterRequest(users=[{"identity": {"current": {"user_id": 1}}}])
+    assert req3.users[0].identity.current.user_id == 1
+
+    # Flat {"route_id": 5}
+    req4 = UsageFilterRequest(routes=[{"route_id": 5}])
+    assert req4.routes[0].identity.current.route_id == 5
+
+    # Explicit value=None is coerced to a non-null empty UsageIdentityValue
+    req5 = UsageFilterRequest(
+        users=[{"identity": {"value": None, "current": {"user_id": 1}}}]
+    )
+    assert req5.users[0].identity.current.user_id == 1
+    assert isinstance(req5.users[0].identity.value, UsageIdentityValue)
+    assert req5.users[0].identity.value == UsageIdentityValue()
+    assert UsageIdentity(value=None).value == UsageIdentityValue()
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"users": [{}]},
+        {"users": [{"userId": 1}]},
+        {"routes": [{}]},
+        {"routes": [{"routeId": 5}]},
+        {"api_keys": [{}]},
+        {"api_keys": [{"apiKeyId": 7}]},
+    ],
+)
+def test_usage_filter_request_rejects_empty_and_unknown_filter_dicts(payload):
+    """Empty or typoed filter items must fail validation (HTTP 422) instead of
+    being silently wrapped into an empty identity."""
+    with pytest.raises(ValidationError):
+        UsageFilterRequest.model_validate(payload)
+
+
+@pytest.mark.asyncio
+async def test_get_usage_breakdown_filters_by_user_id_without_requiring_null_user_name():
+    """Filtering by user_id alone should filter by ModelUsage.user_id and must
+    not force ModelUsage.user_name IS NULL."""
+    session = MagicMock()
+    session.exec = AsyncMock(
+        side_effect=[
+            _mock_exec_result([SimpleNamespace()]),
+            _mock_exec_result([0]),
+            _mock_exec_result([]),
+        ]
+    )
+    user = User(id=1, name="admin", is_admin=True)
+    request = UsageBreakdownRequest(
+        start_date=date(2026, 4, 1),
+        end_date=date(2026, 4, 2),
+        group_by=["user"],
+        filters=UsageFilterRequest(users=[{"user_id": 42}]),
+    )
+
+    await get_usage_breakdown(
+        session=session, user=user, ctx=_ctx_for(user), request=request
+    )
+
+    executed_sql = str(session.exec.call_args_list[0].args[0])
+    assert "model_usages.user_id = :user_id_1" in executed_sql
+    assert "user_name IS NULL" not in executed_sql
+
+
+@pytest.mark.asyncio
+async def test_get_usage_breakdown_filters_by_route_id_without_requiring_null_route_name():
+    """Filtering by route_id alone should filter by ModelUsage.model_route_id
+    and must not force ModelUsage.model_route_name IS NULL."""
+    session = MagicMock()
+    session.exec = AsyncMock(
+        side_effect=[
+            _mock_exec_result([SimpleNamespace()]),
+            _mock_exec_result([0]),
+            _mock_exec_result([]),
+        ]
+    )
+    user = User(id=1, name="admin", is_admin=True)
+    request = UsageBreakdownRequest(
+        start_date=date(2026, 4, 1),
+        end_date=date(2026, 4, 2),
+        group_by=["route"],
+        filters=UsageFilterRequest(routes=[{"route_id": 5}]),
+    )
+
+    await get_usage_breakdown(
+        session=session, user=user, ctx=_ctx_for(user), request=request
+    )
+
+    executed_sql = str(session.exec.call_args_list[0].args[0])
+    assert "model_usages.model_route_id = :model_route_id_1" in executed_sql
+    assert "model_route_name IS NULL" not in executed_sql
+
+
+@pytest.mark.asyncio
+async def test_get_usage_breakdown_api_key_filter_preserves_user_id_when_api_key_id_absent():
+    """A partial API-key filter with user_id set and api_key_id absent must
+    preserve ModelUsage.user_id == user_id alongside api_key_id IS NULL."""
+    session = MagicMock()
+    session.exec = AsyncMock(
+        side_effect=[
+            _mock_exec_result([SimpleNamespace()]),
+            _mock_exec_result([0]),
+            _mock_exec_result([]),
+        ]
+    )
+    user = User(id=1, name="admin", is_admin=True)
+    request = UsageBreakdownRequest(
+        start_date=date(2026, 4, 1),
+        end_date=date(2026, 4, 2),
+        group_by=["api_key"],
+        filters=UsageFilterRequest(
+            api_keys=[{"identity": {"current": {"user_id": 42}}}]
+        ),
+    )
+
+    await get_usage_breakdown(
+        session=session, user=user, ctx=_ctx_for(user), request=request
+    )
+
+    executed_sql = str(session.exec.call_args_list[0].args[0])
+    assert "model_usages.api_key_id IS NULL" in executed_sql
+    assert "model_usages.user_id = :user_id_1" in executed_sql
+
+
+@pytest.mark.asyncio
+async def test_get_usage_breakdown_filters_by_api_key_id_and_user_id():
+    """Filtering by api_key_id and user_id should apply both predicates without
+    forcing NULL checks on omitted snapshot columns."""
+    session = MagicMock()
+    session.exec = AsyncMock(
+        side_effect=[
+            _mock_exec_result([SimpleNamespace()]),
+            _mock_exec_result([0]),
+            _mock_exec_result([]),
+        ]
+    )
+    user = User(id=1, name="admin", is_admin=True)
+    request = UsageBreakdownRequest(
+        start_date=date(2026, 4, 1),
+        end_date=date(2026, 4, 2),
+        group_by=["api_key"],
+        filters=UsageFilterRequest(api_keys=[{"api_key_id": 7, "user_id": 42}]),
+    )
+
+    await get_usage_breakdown(
+        session=session, user=user, ctx=_ctx_for(user), request=request
+    )
+
+    executed_sql = str(session.exec.call_args_list[0].args[0])
+    assert "model_usages.api_key_id = :api_key_id_1" in executed_sql
+    assert "model_usages.user_id = :user_id_1" in executed_sql
+    assert "user_name IS NULL" not in executed_sql
+    assert "api_key_name IS NULL" not in executed_sql
+    assert "access_key IS NULL" not in executed_sql
+
+
+@pytest.mark.asyncio
+async def test_get_usage_breakdown_legacy_name_only_filters_require_null_id():
+    """Legacy name-only user and route filters (without IDs) must retain the
+    ID IS NULL constraint so they do not match live rows sharing the name."""
+    user = User(id=1, name="admin", is_admin=True)
+
+    user_session = MagicMock()
+    user_session.exec = AsyncMock(
+        side_effect=[
+            _mock_exec_result([SimpleNamespace()]),
+            _mock_exec_result([0]),
+            _mock_exec_result([]),
+        ]
+    )
+    user_request = UsageBreakdownRequest(
+        start_date=date(2026, 4, 1),
+        end_date=date(2026, 4, 2),
+        group_by=["user"],
+        filters=UsageFilterRequest(users=[{"user_name": "alice"}]),
+    )
+    await get_usage_breakdown(
+        session=user_session, user=user, ctx=_ctx_for(user), request=user_request
+    )
+    user_sql = str(user_session.exec.call_args_list[0].args[0])
+    assert "model_usages.user_name = :user_name_1" in user_sql
+    assert "model_usages.user_id IS NULL" in user_sql
+
+    route_session = MagicMock()
+    route_session.exec = AsyncMock(
+        side_effect=[
+            _mock_exec_result([SimpleNamespace()]),
+            _mock_exec_result([0]),
+            _mock_exec_result([]),
+        ]
+    )
+    route_request = UsageBreakdownRequest(
+        start_date=date(2026, 4, 1),
+        end_date=date(2026, 4, 2),
+        group_by=["route"],
+        filters=UsageFilterRequest(routes=[{"route_name": "legacy-route"}]),
+    )
+    await get_usage_breakdown(
+        session=route_session, user=user, ctx=_ctx_for(user), request=route_request
+    )
+    route_sql = str(route_session.exec.call_args_list[0].args[0])
+    assert "model_usages.model_route_name = :model_route_name_1" in route_sql
+    assert "model_usages.model_route_id IS NULL" in route_sql
