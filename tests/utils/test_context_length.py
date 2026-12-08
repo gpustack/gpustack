@@ -1285,3 +1285,204 @@ def test_is_context_length_applicable_detects_omni_in_run_command():
         run_command="vllm serve {{model_path}} --omni",
     )
     assert is_context_length_applicable(omni_via_cmd, BackendEnum.VLLM) is False
+
+    omni_with_categories = SimpleNamespace(
+        backend=BackendEnum.VLLM,
+        categories=[CategoryEnum.LLM],
+        backend_parameters=None,
+        run_command="vllm serve {{model_path}} --omni",
+    )
+    assert is_context_length_applicable(omni_with_categories, BackendEnum.VLLM) is False
+
+
+def test_vllm_kv_cache_memory_bytes_caps_available_kv_budget():
+    # BF16 Llama 3.1 8B on an 80 GiB GPU with --kv-cache-memory-bytes=4294967296
+    # (4 GiB) allocates a 4 GiB KV pool: 128K needs 16 GiB, 16K needs 2 GiB
+    # (4 GiB with 2x margin) -> recommends 16384 instead of 131072.
+    llama8b = _cfg(
+        num_hidden_layers=32,
+        num_attention_heads=32,
+        num_key_value_heads=8,
+        head_dim=128,
+        max_position_embeddings=131072,
+        torch_dtype="bfloat16",
+    )
+    weight = 15 * GIB
+    vram_claim = int(weight * 1.2) + 2 * GIB
+    cand = _candidate([int(80 * GIB * 0.9)], estimated_vram_claim=vram_claim)
+
+    avail_default, tp, pp = estimate_available_kv_bytes_per_gpu(
+        cand, [], BackendEnum.VLLM
+    )
+    assert avail_default > 50 * GIB
+    assert (
+        recommend_context_length(
+            llama8b,
+            available_kv_bytes_per_gpu=avail_default,
+            tp_size=tp,
+            pp_size=pp,
+            backend_family=BackendEnum.VLLM,
+        )
+        == 131072
+    )
+
+    for flag, expected_bytes, expected_tier in (
+        ("--kv-cache-memory-bytes=4294967296", 4 * GIB, 16384),
+        ("--kv-cache-memory-bytes=4G", 4 * GIB, 16384),
+        # Lowercase 'g' is decimal (4 * 10^9 = 3.725 GiB < 4 GiB needed for 16K * 2x).
+        ("--kv-cache-memory-bytes=4g", 4 * 1000**3, 8192),
+    ):
+        avail_capped, tp, pp = estimate_available_kv_bytes_per_gpu(
+            cand, [flag], BackendEnum.VLLM
+        )
+        assert avail_capped == expected_bytes
+        assert (
+            recommend_context_length(
+                llama8b,
+                available_kv_bytes_per_gpu=avail_capped,
+                tp_size=tp,
+                pp_size=pp,
+                backend_family=BackendEnum.VLLM,
+                backend_parameters=[flag],
+            )
+            == expected_tier
+        )
+
+    # Non-vLLM suffix (e.g. GiB) is ignored rather than misparsed.
+    avail_invalid, _, _ = estimate_available_kv_bytes_per_gpu(
+        cand, ["--kv-cache-memory-bytes=4GiB"], BackendEnum.VLLM
+    )
+    assert avail_invalid == avail_default
+
+    # When weight_bytes is unknown, explicit KV bytes is still clamped to GPU VRAM.
+    cand_no_weight = _candidate([int(16 * GIB * 0.9)], estimated_vram_claim=None)
+    avail_clamped, _, _ = estimate_available_kv_bytes_per_gpu(
+        cand_no_weight, ["--kv-cache-memory-bytes=64G"], BackendEnum.VLLM
+    )
+    assert avail_clamped == int(16 * GIB * 0.9)
+
+
+def test_chunked_local_attention_disabled_by_default_on_vllm_and_sglang():
+    # Llama 4 (48 layers: 36 chunked_attention + 12 full_attention, 8 kv heads,
+    # head_dim=128, bf16, attention_chunk_size=8192) at TP4:
+    # - Full-token KV at 128K = 48 * 2 * 256 * 2 * 131072 = 6.0 GiB.
+    # - Hybrid chunked KV at 128K = (12 * 131072 + 36 * 16384) * 1024 = 2.0625 GiB.
+    # vLLM disables hybrid KV cache manager by default for chunked local attention,
+    # so default 4.5 GiB budget must NOT recommend 128K; opting in via
+    # --no-disable-hybrid-kv-cache-manager enables hybrid savings -> 128K.
+    llama4 = _cfg(
+        model_type="llama4_text",
+        num_hidden_layers=48,
+        num_attention_heads=40,
+        num_key_value_heads=8,
+        head_dim=128,
+        attention_chunk_size=8192,
+        layer_types=(["chunked_attention"] * 3 + ["full_attention"]) * 12,
+        max_position_embeddings=131072,
+        torch_dtype="bfloat16",
+    )
+    budget = int(4.5 * GIB)
+
+    vllm_default_kv = estimate_request_kv_cache_bytes_per_gpu(
+        llama4, 131072, tp_size=4, backend_family=BackendEnum.VLLM
+    )
+    sglang_default_kv = estimate_request_kv_cache_bytes_per_gpu(
+        llama4, 131072, tp_size=4, backend_family=BackendEnum.SGLANG
+    )
+    vllm_opted_in_kv = estimate_request_kv_cache_bytes_per_gpu(
+        llama4,
+        131072,
+        tp_size=4,
+        backend_family=BackendEnum.VLLM,
+        backend_parameters=["--no-disable-hybrid-kv-cache-manager"],
+    )
+    assert vllm_default_kv == 6 * GIB
+    assert sglang_default_kv == 6 * GIB
+    assert vllm_opted_in_kv < 2.2 * GIB
+
+    assert (
+        recommend_context_length(
+            llama4,
+            available_kv_bytes_per_gpu=budget,
+            tp_size=4,
+            backend_family=BackendEnum.VLLM,
+        )
+        == 32768
+    )
+    assert (
+        recommend_context_length(
+            llama4,
+            available_kv_bytes_per_gpu=budget,
+            tp_size=4,
+            backend_family=BackendEnum.VLLM,
+            backend_parameters=["--no-disable-hybrid-kv-cache-manager"],
+        )
+        == 131072
+    )
+    assert (
+        recommend_context_length(
+            llama4,
+            available_kv_bytes_per_gpu=budget,
+            tp_size=4,
+            backend_family=BackendEnum.VLLM,
+            backend_parameters=["--disable-hybrid-kv-cache-manager=false"],
+        )
+        == 131072
+    )
+
+
+def test_candidate_min_physical_gpu_total_filters_by_gpu_type_on_mixed_vendor_worker():
+    from gpustack.utils.context_length import _candidate_min_physical_gpu_total
+
+    w1 = SimpleNamespace(
+        id=1,
+        status=SimpleNamespace(
+            gpu_devices=[
+                SimpleNamespace(
+                    index=0, type="rocm", memory=SimpleNamespace(total=24 * GIB)
+                ),
+                SimpleNamespace(
+                    index=0, type="cuda", memory=SimpleNamespace(total=80 * GIB)
+                ),
+            ]
+        ),
+    )
+    w2 = SimpleNamespace(
+        id=2,
+        status=SimpleNamespace(
+            gpu_devices=[
+                SimpleNamespace(
+                    index=0, type="rocm", memory=SimpleNamespace(total=16 * GIB)
+                ),
+                SimpleNamespace(
+                    index=0, type="cuda", memory=SimpleNamespace(total=40 * GIB)
+                ),
+            ]
+        ),
+    )
+    sub = SimpleNamespace(
+        worker_id=2,
+        gpu_indexes=[0],
+        gpu_type=None,
+        computed_resource_claim=SimpleNamespace(vram={0: int(40 * GIB * 0.9)}),
+    )
+    cand = SimpleNamespace(
+        worker=w1,
+        gpu_indexes=[0],
+        gpu_type="cuda",
+        computed_resource_claim=SimpleNamespace(vram={0: int(80 * GIB * 0.9)}),
+        estimated_vram_claim=16 * GIB,
+        subordinate_workers=[sub],
+    )
+    assert _candidate_min_physical_gpu_total(cand, workers=[w1, w2]) == 40 * GIB
+
+    avail, tp, pp = estimate_available_kv_bytes_per_gpu(
+        cand,
+        ["--gpu-memory-utilization=0.9"],
+        BackendEnum.VLLM,
+        workers=[w1, w2],
+    )
+    # Limiting physical GPU is w2's 40 GiB CUDA (not 16/24 GiB ROCm).
+    assert tp == 1
+    assert pp == 2
+    assert avail > 20 * GIB

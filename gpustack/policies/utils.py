@@ -1,7 +1,8 @@
 import asyncio
+from contextvars import ContextVar
 import logging
 import os
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from sqlmodel.ext.asyncio.session import AsyncSession
 from gpustack.client.worker_filesystem_client import WorkerFilesystemClient
@@ -363,6 +364,11 @@ async def estimate_lora_weights_bytes(
     return total
 
 
+_CACHED_ESTIMATE_VRAM: ContextVar[Optional[Tuple[Any, int]]] = ContextVar(
+    "_CACHED_ESTIMATE_VRAM", default=None
+)
+
+
 async def estimate_model_vram(
     model: Model,
     token: Optional[str] = None,
@@ -396,6 +402,14 @@ async def estimate_model_vram(
     if env_vram_claim is not None:
         # Use as a potential workaround if the empirical vram estimation is far beyond the expected value.
         return env_vram_claim
+
+    cached_vram = _CACHED_ESTIMATE_VRAM.get()
+    if (
+        cached_vram is not None
+        and cached_vram[0] == getattr(model, "model_source_key", None)
+        and cached_vram[1] > 0
+    ):
+        return cached_vram[1]
 
     weight_size = 0
     timeout_in_seconds = 15
