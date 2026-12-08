@@ -286,7 +286,15 @@ class BenchmarkPayloadStore:
         async with self.sessions() as session, session.begin():
             record = await locked_payload(session, lease.benchmark_id)
             now = await database_now(session)
-            if not _same_lease(record, lease, now) or not _same_capture(record, lease):
+            if not _same_lease(record, lease, now):
+                return False
+            if retry_seconds is None:
+                if (
+                    record.write_seq != lease.write_seq
+                    or record.repair_requested != lease.repair_requested
+                ):
+                    return False
+            elif not _same_capture(record, lease):
                 return False
             code = (
                 reason if re.fullmatch('[a-z0-9_]{1,128}', reason) else 'capture_failed'
