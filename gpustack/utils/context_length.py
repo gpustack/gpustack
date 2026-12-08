@@ -9,6 +9,7 @@ tier up to 128K that fits the estimated KV budget with concurrency headroom.
 
 import logging
 import math
+import shlex
 from typing import Any, List, Mapping, Optional, Sequence, Tuple
 
 from transformers.integrations.heterogeneity.configuration_utils import (
@@ -94,11 +95,21 @@ def get_context_length_param_aliases(backend_family: Optional[str]) -> List[str]
     return list(CONTEXT_LENGTH_ALIASES_BY_FAMILY.get(backend_family, []))
 
 
+def split_command_arguments(command: Optional[str]) -> List[str]:
+    """Split a launch command string into CLI tokens."""
+    if not command or not command.strip():
+        return []
+    try:
+        return shlex.split(command)
+    except ValueError:
+        return command.split()
+
+
 def has_explicit_context_length(
     backend_parameters: Optional[Sequence[str]],
     backend_family: Optional[str],
 ) -> bool:
-    """Return True when backend_parameters already declares a context length."""
+    """Return True when CLI parameters already declare a context length."""
     aliases = get_context_length_param_aliases(backend_family)
     if not aliases or not backend_parameters:
         return False
@@ -117,7 +128,12 @@ def resolve_kv_cache_dtype_from_parameters(
     )
 
 
-def is_context_length_applicable(model: Any, backend_family: Optional[str]) -> bool:
+def is_context_length_applicable(
+    model: Any,
+    backend_family: Optional[str],
+    *,
+    launch_args: Optional[Sequence[str]] = None,
+) -> bool:
     """Whether automatic context-length defaulting applies to this model and backend."""
     if backend_family not in CONTEXT_LENGTH_PARAM_BY_FAMILY:
         return False
@@ -131,10 +147,15 @@ def is_context_length_applicable(model: Any, backend_family: Optional[str]) -> b
             or is_omni_model(model, backend_family=backend_family)
         ):
             return False
-    elif backend_family == BackendEnum.VLLM and find_bool_parameter(
-        list(getattr(model, "backend_parameters", None) or []), ["omni"]
-    ):
-        return False
+    elif backend_family == BackendEnum.VLLM:
+        args = (
+            list(launch_args)
+            if launch_args is not None
+            else split_command_arguments(getattr(model, "run_command", None))
+            + list(getattr(model, "backend_parameters", None) or [])
+        )
+        if find_bool_parameter(args, ["omni"], last_wins=True):
+            return False
     return True
 
 
@@ -315,12 +336,48 @@ def resolve_candidate_parallelism(
     params = list(backend_parameters or [])
     total_gpus = max(1, num_gpus)
     if backend_family == BackendEnum.VLLM:
-        return _resolve_vllm_parallelism(
+        attn_tp, pp, weight_mp = _resolve_vllm_parallelism(
             params, total_gpus, per_node_gpus, backend, backend_version, image_name
         )
-    if backend_family == BackendEnum.SGLANG:
-        return _resolve_sglang_parallelism(params, total_gpus, per_node_gpus)
-    return total_gpus, 1, total_gpus
+    elif backend_family == BackendEnum.SGLANG:
+        attn_tp, pp, weight_mp = _resolve_sglang_parallelism(
+            params, total_gpus, per_node_gpus
+        )
+    else:
+        return total_gpus, 1, total_gpus
+
+    # Bound explicit parallelism (e.g., flags from run_command that selectors do
+    # not parse) by the GPUs actually allocated to the candidate so weights and
+    # KV cache are never divided across more GPUs than exist.
+    weight_mp = max(1, min(weight_mp, total_gpus))
+    attn_tp = max(1, min(attn_tp, total_gpus))
+    pp = max(1, min(pp, max(1, total_gpus // attn_tp)))
+    return attn_tp, pp, weight_mp
+
+
+def _explicit_memory_utilization(
+    backend_parameters: Optional[Sequence[str]],
+    backend_family: Optional[str],
+) -> Optional[float]:
+    """Read an explicit GPU memory utilization fraction if declared in CLI args."""
+    if not backend_parameters:
+        return None
+    if backend_family == BackendEnum.VLLM:
+        aliases = ["gpu-memory-utilization", "gpu_memory_utilization"]
+    elif backend_family == BackendEnum.SGLANG:
+        aliases = ["mem-fraction-static", "mem_fraction_static"]
+    else:
+        return None
+    raw = find_last_parameter(list(backend_parameters), aliases)
+    if raw is None:
+        return None
+    try:
+        value = float(raw)
+        if 0.0 < value <= 1.0:
+            return value
+    except (TypeError, ValueError):
+        pass
+    return None
 
 
 def _resolve_memory_utilization(
@@ -328,25 +385,44 @@ def _resolve_memory_utilization(
     backend_family: Optional[str],
 ) -> float:
     """Resolve the engine's GPU memory utilization fraction for raw slice VRAM."""
-    default_util = 0.9
-    if not backend_parameters:
-        return default_util
-    if backend_family == BackendEnum.VLLM:
-        aliases = ["gpu-memory-utilization", "gpu_memory_utilization"]
-    elif backend_family == BackendEnum.SGLANG:
-        aliases = ["mem-fraction-static", "mem_fraction_static"]
-    else:
-        return default_util
-    raw = find_last_parameter(list(backend_parameters), aliases)
-    if raw is None:
-        return default_util
-    try:
-        value = float(raw)
-        if 0.0 < value <= 1.0:
-            return value
-    except (TypeError, ValueError):
-        pass
-    return default_util
+    explicit = _explicit_memory_utilization(backend_parameters, backend_family)
+    return explicit if explicit is not None else 0.9
+
+
+def _worker_assigned_gpu_totals(worker: Any, gpu_indexes: Sequence[int]) -> List[int]:
+    gpus = getattr(getattr(worker, "status", None), "gpu_devices", None) or []
+    if not gpus or not gpu_indexes:
+        return []
+    assigned = set(gpu_indexes)
+    return [
+        int(gpu.memory.total)
+        for gpu in gpus
+        if getattr(gpu, "index", None) in assigned
+        and getattr(getattr(gpu, "memory", None), "total", None)
+    ]
+
+
+def _candidate_min_physical_gpu_total(
+    candidate: Any,
+    workers: Optional[Sequence[Any]] = None,
+) -> Optional[int]:
+    """Return the smallest physical GPU memory total across primary and subordinates."""
+    gpu_indexes = getattr(candidate, "gpu_indexes", None) or []
+    totals = _worker_assigned_gpu_totals(
+        getattr(candidate, "worker", None), gpu_indexes
+    )
+    subordinates = getattr(candidate, "subordinate_workers", None) or []
+    if subordinates and workers:
+        workers_by_id = {getattr(w, "id", None): w for w in workers}
+        for sw in subordinates:
+            sw_worker = workers_by_id.get(getattr(sw, "worker_id", None))
+            if sw_worker is not None:
+                totals.extend(
+                    _worker_assigned_gpu_totals(
+                        sw_worker, getattr(sw, "gpu_indexes", None) or []
+                    )
+                )
+    return min(totals) if totals else None
 
 
 def _parse_env_vram_claim(env: Optional[Mapping[str, Any]]) -> Optional[int]:
@@ -369,6 +445,7 @@ def estimate_available_kv_bytes_per_gpu(
     backend: Optional[str] = None,
     backend_version: Optional[str] = None,
     image_name: Optional[str] = None,
+    workers: Optional[Sequence[Any]] = None,
 ) -> Tuple[Optional[int], int, int]:
     """Estimate per-GPU KV cache memory budget and return ``(kv_bytes, tp, pp)``.
 
@@ -400,6 +477,19 @@ def estimate_available_kv_bytes_per_gpu(
             limiting_gpu_vram
             * _resolve_memory_utilization(backend_parameters, backend_family)
         )
+    else:
+        # Selectors only inspect model.backend_parameters for utilization flags.
+        # When run_command specifies a tighter utilization, clamp against the
+        # physical GPU total so KV sizing does not budget at the selector's 0.9.
+        explicit_util = _explicit_memory_utilization(backend_parameters, backend_family)
+        if explicit_util is not None:
+            min_physical_total = _candidate_min_physical_gpu_total(
+                candidate, workers=workers
+            )
+            if min_physical_total is not None:
+                limiting_gpu_vram = min(
+                    limiting_gpu_vram, int(min_physical_total * explicit_util)
+                )
 
     env_vram_claim = _parse_env_vram_claim(env)
     if weight_bytes is None and env_vram_claim is not None:
@@ -474,12 +564,69 @@ def _resolve_kv_dtype_bytes(
     return 2.0
 
 
+def _is_env_truthy(env: Optional[Mapping[str, Any]], key: str) -> bool:
+    """Return True when an environment variable is set to a truthy value."""
+    if not env:
+        return False
+    raw = env.get(key)
+    if raw is None:
+        return False
+    if isinstance(raw, bool):
+        return raw
+    return str(raw).strip().lower() in ("1", "true", "yes", "on")
+
+
+def _resolve_kv_cache_mode(
+    backend_family: Optional[str],
+    env: Optional[Mapping[str, Any]],
+    backend_parameters: Optional[Sequence[str]],
+) -> Tuple[bool, bool, bool]:
+    """Return ``(use_mla, allow_pure_sliding, allow_hybrid_sliding)`` for an engine.
+
+    - vLLM disables compressed MLA when ``VLLM_MLA_DISABLE`` is truthy and disables
+      hybrid sliding/chunked KV allocation when ``--disable-hybrid-kv-cache-manager``
+      is passed.
+    - SGLang allocates full-token KV caches for pure sliding-window models (such as
+      Mistral 7B v0.1) and disables hybrid SWA pooling when
+      ``--disable-hybrid-swa-memory`` is passed.
+    """
+    params = list(backend_parameters or [])
+    use_mla = not (
+        backend_family != BackendEnum.SGLANG and _is_env_truthy(env, "VLLM_MLA_DISABLE")
+    )
+    if backend_family == BackendEnum.SGLANG:
+        allow_pure_sliding = False
+        allow_hybrid_sliding = not find_bool_parameter(
+            params,
+            ["disable-hybrid-swa-memory", "disable_hybrid_swa_memory"],
+            last_wins=True,
+        )
+        return use_mla, allow_pure_sliding, allow_hybrid_sliding
+
+    allow_hybrid_sliding = not (
+        backend_family == BackendEnum.VLLM
+        and find_bool_parameter(
+            params,
+            ["disable-hybrid-kv-cache-manager", "disable_hybrid_kv_cache_manager"],
+            last_wins=True,
+            negative_param_names=[
+                "no-disable-hybrid-kv-cache-manager",
+                "no_disable_hybrid_kv_cache_manager",
+            ],
+        )
+    )
+    return use_mla, True, allow_hybrid_sliding
+
+
 def _layer_effective_tokens(
     kind: str,
     seq_len: int,
     sliding_window: Optional[int],
     chunk_size: Optional[int],
     max_in_flight_tokens: int,
+    *,
+    allow_sliding: bool = True,
+    allow_chunked: bool = True,
 ) -> int:
     """Return effective KV-cached tokens for one layer of type ``kind``.
 
@@ -490,11 +637,11 @@ def _layer_effective_tokens(
     if kind in _ZERO_KV_LAYER_TYPES:
         return 0
     if kind in _SLIDING_LAYER_TYPES:
-        if sliding_window:
+        if sliding_window and allow_sliding:
             return min(sliding_window - 1 + max_in_flight_tokens, seq_len)
         return seq_len
     if kind in _CHUNKED_LAYER_TYPES:
-        if chunk_size:
+        if chunk_size and allow_chunked:
             return min(chunk_size + max_in_flight_tokens, seq_len)
         return seq_len
     return seq_len
@@ -506,6 +653,9 @@ def _sliding_window_layer_tokens(
     seq_len: int,
     sliding_window: int,
     max_in_flight_tokens: int,
+    *,
+    allow_pure_sliding: bool = True,
+    allow_hybrid_sliding: bool = True,
 ) -> Optional[Tuple[int, int]]:
     use_sliding = _config_field(text_config, "use_sliding_window")
     if use_sliding is False:
@@ -516,14 +666,27 @@ def _sliding_window_layer_tokens(
     sliding_tokens = min(sliding_window - 1 + max_in_flight_tokens, seq_len)
     max_window_layers = _positive_int(_config_field(text_config, "max_window_layers"))
     if max_window_layers is not None and max_window_layers < num_layers:
+        if not allow_hybrid_sliding:
+            return None
         # In HF Qwen2Config, layers 0..max_window_layers-1 use full attention
         # and layers >= max_window_layers use sliding_attention.
         full_layers = max_window_layers
         sw_layers = num_layers - full_layers
         return num_layers, full_layers * seq_len + sw_layers * sliding_tokens
     if max_window_layers is None:
+        if not allow_pure_sliding:
+            return None
         return num_layers, num_layers * sliding_tokens
     return None
+
+
+def _has_full_attention_kind(kinds: Sequence[str]) -> bool:
+    return any(
+        kind not in _ZERO_KV_LAYER_TYPES
+        and kind not in _SLIDING_LAYER_TYPES
+        and kind not in _CHUNKED_LAYER_TYPES
+        for kind in kinds
+    )
 
 
 def _effective_layer_tokens(
@@ -531,6 +694,9 @@ def _effective_layer_tokens(
     num_layers: int,
     seq_len: int,
     max_in_flight_tokens: int,
+    *,
+    allow_pure_sliding: bool = True,
+    allow_hybrid_sliding: bool = True,
 ) -> Tuple[int, int]:
     """Return ``(full_equiv_layers, total_effective_tokens_across_layers)``.
 
@@ -545,15 +711,23 @@ def _effective_layer_tokens(
         text_config, "layers_block_type"
     )
     if isinstance(layer_types, (list, tuple)) and layer_types:
+        kinds = [str(raw_kind).lower() for raw_kind in layer_types]
+        allow_sliding = (
+            allow_hybrid_sliding
+            if _has_full_attention_kind(kinds)
+            else allow_pure_sliding
+        )
         total_tokens = 0
         active_layers = 0
-        for raw_kind in layer_types:
+        for kind in kinds:
             tokens = _layer_effective_tokens(
-                str(raw_kind).lower(),
+                kind,
                 seq_len,
                 sliding_window,
                 chunk_size,
                 max_in_flight_tokens,
+                allow_sliding=allow_sliding,
+                allow_chunked=allow_hybrid_sliding,
             )
             if tokens > 0:
                 total_tokens += tokens
@@ -568,13 +742,14 @@ def _effective_layer_tokens(
             type(entry) is int and entry in (0, 1) for entry in hybrid_layer_pattern
         )
     ):
-        sliding_tokens = (
-            min(sliding_window - 1 + max_in_flight_tokens, seq_len)
-            if sliding_window
-            else seq_len
-        )
         sw_layers = sum(hybrid_layer_pattern)
         full_layers = len(hybrid_layer_pattern) - sw_layers
+        allow_sliding = allow_hybrid_sliding if full_layers > 0 else allow_pure_sliding
+        sliding_tokens = (
+            min(sliding_window - 1 + max_in_flight_tokens, seq_len)
+            if sliding_window and allow_sliding
+            else seq_len
+        )
         return len(hybrid_layer_pattern), (
             full_layers * seq_len + sw_layers * sliding_tokens
         )
@@ -586,7 +761,13 @@ def _effective_layer_tokens(
 
     if sliding_window:
         sliding_result = _sliding_window_layer_tokens(
-            text_config, num_layers, seq_len, sliding_window, max_in_flight_tokens
+            text_config,
+            num_layers,
+            seq_len,
+            sliding_window,
+            max_in_flight_tokens,
+            allow_pure_sliding=allow_pure_sliding,
+            allow_hybrid_sliding=allow_hybrid_sliding,
         )
         if sliding_result is not None:
             return sliding_result
@@ -595,18 +776,33 @@ def _effective_layer_tokens(
 
 
 def _layer_bytes_per_token(
-    layer: Any, tp_size: int, dtype_bytes: float
+    layer: Any,
+    tp_size: int,
+    dtype_bytes: float,
+    *,
+    use_mla: bool = True,
 ) -> Optional[float]:
     """Return KV cache bytes per token per GPU for a single layer config."""
     # MLA stores a single compressed latent vector (kv_lora_rank + qk_rope_head_dim)
     # replicated on every TP rank (head_size_v == 0, num_kv_heads_per_rank == 1).
     kv_lora_rank = _positive_int(_config_field(layer, "kv_lora_rank"))
-    if kv_lora_rank:
-        qk_rope_head_dim = _positive_int(_config_field(layer, "qk_rope_head_dim")) or 0
+    qk_rope_head_dim = _positive_int(_config_field(layer, "qk_rope_head_dim")) or 0
+    if kv_lora_rank and use_mla:
         return (kv_lora_rank + qk_rope_head_dim) * dtype_bytes
 
     num_attn = _positive_int(_config_field(layer, "num_attention_heads"))
     num_kv = _positive_int(_config_field(layer, "num_key_value_heads")) or num_attn
+    if kv_lora_rank and not use_mla:
+        # When MLA is disabled (e.g. VLLM_MLA_DISABLE=1), vLLM falls back to
+        # uncompressed MHA with K/V head size padded to max(qk_head_dim, v_head_dim).
+        qk_nope_head_dim = _positive_int(_config_field(layer, "qk_nope_head_dim"))
+        if num_kv and qk_nope_head_dim:
+            k_head_dim = qk_nope_head_dim + qk_rope_head_dim
+            v_head_dim = _positive_int(_config_field(layer, "v_head_dim")) or k_head_dim
+            padded_head_dim = max(k_head_dim, v_head_dim)
+            kv_heads_per_rank = max(1, math.ceil(num_kv / max(1, tp_size)))
+            return kv_heads_per_rank * 2 * padded_head_dim * dtype_bytes
+
     head_dim = _positive_int(_config_field(layer, "head_dim"))
     if head_dim is None:
         hidden = _positive_int(_config_field(layer, "hidden_size"))
@@ -620,6 +816,25 @@ def _layer_bytes_per_token(
     return kv_heads_per_rank * (head_dim + v_head_dim) * dtype_bytes
 
 
+def _per_layer_sliding_window(
+    layer: Any,
+    global_use_sw: Any,
+    model_type: str,
+) -> Optional[int]:
+    """Return an untyped layer's sliding window when sliding attention is active."""
+    layer_use_sw = _config_field(layer, "use_sliding_window")
+    if layer_use_sw is None:
+        layer_use_sw = global_use_sw
+    layer_sw = _positive_int(_config_field(layer, "sliding_window"))
+    if not layer_sw:
+        return None
+    if layer_use_sw is True or (
+        layer_use_sw is not False and model_type in _ALL_SLIDING_MODEL_TYPES
+    ):
+        return layer_sw
+    return None
+
+
 def _estimate_per_layer_config_kv_bytes(
     text_config: Any,
     per_layer_config: Sequence[Any],
@@ -628,6 +843,10 @@ def _estimate_per_layer_config_kv_bytes(
     pp_size: int,
     dtype_bytes: float,
     max_in_flight_tokens: int,
+    *,
+    use_mla: bool = True,
+    allow_pure_sliding: bool = True,
+    allow_hybrid_sliding: bool = True,
 ) -> Optional[int]:
     """Estimate per-GPU KV bytes when each layer declares its own dimensions."""
     layer_types = _config_field(text_config, "layer_types") or _config_field(
@@ -640,14 +859,30 @@ def _estimate_per_layer_config_kv_bytes(
     global_use_sw = _config_field(text_config, "use_sliding_window")
     model_type = str(_config_field(text_config, "model_type") or "").lower()
 
-    total_bytes = 0.0
+    layer_specs: List[Tuple[Optional[str], Optional[int], Any]] = []
+    has_full_attention = False
     for idx, layer in enumerate(per_layer_config):
         raw_kind = (
             layer_types[idx]
             if layer_types is not None and idx < len(layer_types)
             else _config_field(layer, "layer_type")
         )
-        if raw_kind is not None:
+        kind = str(raw_kind).lower() if raw_kind is not None else None
+        if kind is not None:
+            if _has_full_attention_kind([kind]):
+                has_full_attention = True
+            layer_specs.append((kind, None, layer))
+        else:
+            untyped_sw = _per_layer_sliding_window(layer, global_use_sw, model_type)
+            if untyped_sw is None:
+                has_full_attention = True
+            layer_specs.append((None, untyped_sw, layer))
+
+    allow_sliding = allow_hybrid_sliding if has_full_attention else allow_pure_sliding
+
+    total_bytes = 0.0
+    for kind, untyped_sw, layer in layer_specs:
+        if kind is not None:
             layer_sw = (
                 _positive_int(_config_field(layer, "sliding_window")) or global_sw
             )
@@ -656,29 +891,26 @@ def _estimate_per_layer_config_kv_bytes(
                 or global_chunk
             )
             layer_tokens = _layer_effective_tokens(
-                str(raw_kind).lower(),
+                kind,
                 seq_len,
                 layer_sw,
                 layer_chunk,
                 max_in_flight_tokens,
+                allow_sliding=allow_sliding,
+                allow_chunked=allow_hybrid_sliding,
             )
             if layer_tokens == 0:
                 continue
         else:
-            layer_use_sw = _config_field(layer, "use_sliding_window")
-            if layer_use_sw is None:
-                layer_use_sw = global_use_sw
-            layer_sw = _positive_int(_config_field(layer, "sliding_window"))
-            use_layer_sw = layer_use_sw is True or (
-                layer_use_sw is not False and model_type in _ALL_SLIDING_MODEL_TYPES
-            )
             layer_tokens = (
-                min(layer_sw - 1 + max_in_flight_tokens, seq_len)
-                if layer_sw and use_layer_sw
+                min(untyped_sw - 1 + max_in_flight_tokens, seq_len)
+                if untyped_sw and allow_sliding
                 else seq_len
             )
 
-        bytes_per_token = _layer_bytes_per_token(layer, tp_size, dtype_bytes)
+        bytes_per_token = _layer_bytes_per_token(
+            layer, tp_size, dtype_bytes, use_mla=use_mla
+        )
         if bytes_per_token is None:
             return None
         total_bytes += bytes_per_token * layer_tokens
@@ -706,6 +938,9 @@ def estimate_request_kv_cache_bytes_per_gpu(
     pp_size: int = 1,
     kv_cache_dtype: Optional[str] = None,
     max_in_flight_tokens: int = DEFAULT_CHUNKED_PREFILL_TOKENS,
+    backend_family: Optional[str] = None,
+    env: Optional[Mapping[str, Any]] = None,
+    backend_parameters: Optional[Sequence[str]] = None,
 ) -> Optional[int]:
     """Estimate single-request KV cache bytes per GPU at ``seq_len``.
 
@@ -725,6 +960,9 @@ def estimate_request_kv_cache_bytes_per_gpu(
     if model_type in _ATTENTION_FREE_MODEL_TYPES:
         return 0
 
+    use_mla, allow_pure_sliding, allow_hybrid_sliding = _resolve_kv_cache_mode(
+        backend_family, env, backend_parameters
+    )
     dtype_bytes = _resolve_kv_dtype_bytes(
         text_config, kv_cache_dtype, fallback_config=pretrained_config
     )
@@ -738,6 +976,9 @@ def estimate_request_kv_cache_bytes_per_gpu(
             pp_size,
             dtype_bytes,
             max_in_flight_tokens,
+            use_mla=use_mla,
+            allow_pure_sliding=allow_pure_sliding,
+            allow_hybrid_sliding=allow_hybrid_sliding,
         )
 
     num_layers = _positive_int(_config_field(text_config, "num_hidden_layers"))
@@ -745,12 +986,19 @@ def estimate_request_kv_cache_bytes_per_gpu(
         return None
 
     active_layers, total_effective_tokens = _effective_layer_tokens(
-        text_config, num_layers, seq_len, max_in_flight_tokens
+        text_config,
+        num_layers,
+        seq_len,
+        max_in_flight_tokens,
+        allow_pure_sliding=allow_pure_sliding,
+        allow_hybrid_sliding=allow_hybrid_sliding,
     )
     if active_layers == 0 or total_effective_tokens == 0:
         return 0
 
-    bytes_per_layer_token = _layer_bytes_per_token(text_config, tp_size, dtype_bytes)
+    bytes_per_layer_token = _layer_bytes_per_token(
+        text_config, tp_size, dtype_bytes, use_mla=use_mla
+    )
     if bytes_per_layer_token is None:
         return None
     total_bytes = bytes_per_layer_token * total_effective_tokens
@@ -767,6 +1015,9 @@ def recommend_context_length(
     cap: int = DEFAULT_MAX_CONTEXT_LENGTH,
     fallback: int = FALLBACK_CONTEXT_LENGTH,
     concurrency_margin: float = DEFAULT_CONCURRENCY_MARGIN,
+    backend_family: Optional[str] = None,
+    env: Optional[Mapping[str, Any]] = None,
+    backend_parameters: Optional[Sequence[str]] = None,
 ) -> Optional[int]:
     """Select the recommended default context length for a model deployment.
 
@@ -800,6 +1051,9 @@ def recommend_context_length(
             tp_size=tp_size,
             pp_size=pp_size,
             kv_cache_dtype=kv_cache_dtype,
+            backend_family=backend_family,
+            env=env,
+            backend_parameters=backend_parameters,
         )
         if req_kv is None:
             return min(native_max, fallback)
