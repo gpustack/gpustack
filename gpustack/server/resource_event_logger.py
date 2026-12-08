@@ -622,13 +622,6 @@ class ResourceEventLogger:
                     )
                 return
             except (DBAPIError, TimeoutError) as exc:
-                if resource_id is not None and self._is_opening(
-                    resource_type, event_type
-                ):
-                    if await self._opening_was_committed(
-                        resource_type, resource_id, event_type
-                    ):
-                        return
                 if not closing or (
                     isinstance(exc, DBAPIError)
                     and not isinstance(exc, OperationalError)
@@ -662,68 +655,91 @@ class ResourceEventLogger:
         closing: bool,
         retrying: bool,
     ) -> None:
-        async with async_session() as session:
-            if retrying:
-                existing = await session.exec(
-                    select(ResourceEvent.id)
-                    .where(
-                        ResourceEvent.resource_type == resource_type,
-                        ResourceEvent.resource_id == resource_id,
-                        ResourceEvent.event_type == event_type,
-                        ResourceEvent.occurred_at == occurred_at,
+        opening_id = None
+        try:
+            async with async_session() as session:
+                if retrying:
+                    existing = await session.exec(
+                        select(ResourceEvent.id)
+                        .where(
+                            ResourceEvent.resource_type == resource_type,
+                            ResourceEvent.resource_id == resource_id,
+                            ResourceEvent.event_type == event_type,
+                            ResourceEvent.occurred_at == occurred_at,
+                        )
+                        .limit(1)
                     )
-                    .limit(1)
+                    if existing.first() is not None:
+                        return
+                (
+                    owner_principal_id,
+                    owner_name,
+                    consumer_name,
+                    creator_name,
+                    cluster_name,
+                    consumer_principal_kind,
+                ) = await _resolve_principals(
+                    session, consumer_principal_id, creator_id, cluster_id
+                )
+                row = ResourceEvent(
+                    occurred_at=occurred_at,
+                    owner_principal_id=owner_principal_id,
+                    owner_name=owner_name,
+                    consumer_principal_id=consumer_principal_id,
+                    consumer_name=consumer_name,
+                    consumer_principal_kind=consumer_principal_kind,
+                    creator_id=creator_id,
+                    creator_name=creator_name,
+                    cluster_id=cluster_id,
+                    cluster_name=cluster_name,
+                    resource_type=resource_type,
+                    resource_id=resource_id,
+                    resource_name=resource_name or "",
+                    event_type=event_type,
+                    event_message=message,
+                    phase=phase,
+                    spec_snapshot=spec_snapshot,
+                )
+                # Must go through ``create`` (not raw session.add) so the row
+                # publishes onto the event bus the collectors subscribe to.
+                if closing:
+                    await ResourceEvent.create(session, row, auto_commit=False)
+                    await self._enqueue_close(session, row)
+                    await session.commit()
+                elif resource_id is not None and self._is_opening(
+                    resource_type, event_type
+                ):
+                    await ResourceEvent.create(session, row, auto_commit=False)
+                    opening_id = row.id
+                    await session.commit()
+                else:
+                    await ResourceEvent.create(session, row)
+        except (DBAPIError, TimeoutError):
+            # Release the failed session's connection before checking the write.
+            if opening_id is None or not await self._opening_was_committed(
+                opening_id, resource_type, resource_id, event_type
+            ):
+                raise
+
+    @staticmethod
+    async def _opening_was_committed(
+        event_id: int, resource_type: str, resource_id: int, event_type: str
+    ) -> bool:
+        # The flushed ID identifies this attempt without relying on timestamp
+        # precision or the latest lifecycle event still being the opening.
+        async with async_session() as session:
+            for table in (ResourceEvent, ResourceEventArchive):
+                existing = await session.exec(
+                    select(table.id).where(
+                        table.id == event_id,
+                        table.resource_type == resource_type,
+                        table.resource_id == resource_id,
+                        table.event_type == event_type,
+                    )
                 )
                 if existing.first() is not None:
-                    return
-            (
-                owner_principal_id,
-                owner_name,
-                consumer_name,
-                creator_name,
-                cluster_name,
-                consumer_principal_kind,
-            ) = await _resolve_principals(
-                session, consumer_principal_id, creator_id, cluster_id
-            )
-            row = ResourceEvent(
-                occurred_at=occurred_at,
-                owner_principal_id=owner_principal_id,
-                owner_name=owner_name,
-                consumer_principal_id=consumer_principal_id,
-                consumer_name=consumer_name,
-                consumer_principal_kind=consumer_principal_kind,
-                creator_id=creator_id,
-                creator_name=creator_name,
-                cluster_id=cluster_id,
-                cluster_name=cluster_name,
-                resource_type=resource_type,
-                resource_id=resource_id,
-                resource_name=resource_name or "",
-                event_type=event_type,
-                event_message=message,
-                phase=phase,
-                spec_snapshot=spec_snapshot,
-            )
-            # Must go through ``create`` (not raw session.add) so the row
-            # publishes onto the event bus the collectors subscribe to.
-            if closing:
-                await ResourceEvent.create(session, row, auto_commit=False)
-                await self._enqueue_close(session, row)
-                await session.commit()
-            else:
-                await ResourceEvent.create(session, row)
-
-    async def _opening_was_committed(
-        self, resource_type: str, resource_id: int, event_type: str
-    ) -> bool:
-        # The write session may have lost the commit acknowledgement or rolled
-        # back. Consult durable state before updating the transition guard.
-        async with async_session() as session:
-            latest = await self._latest_lifecycle_event(
-                session, resource_type, resource_id
-            )
-        return latest is not None and latest.event_type == event_type
+                    return True
+        return False
 
     @staticmethod
     def _is_opening(resource_type: str, event_type: str) -> bool:

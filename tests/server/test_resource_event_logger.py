@@ -536,15 +536,11 @@ async def test_opening_after_lost_commit_ack_keeps_original_boundary(
     start = datetime(2026, 5, 26, 10)
     later = datetime(2026, 5, 26, 10, 5)
     stop = datetime(2026, 5, 26, 10, 15)
-    original_create = ResourceEvent.create
+    commit = events_session.commit
 
-    async def lose_opening_ack(session, row, **kwargs):
-        result = await original_create(session, row, **kwargs)
-        if row.event_type == opening:
-            raise OperationalError(
-                None, None, Exception("connection lost after commit")
-            )
-        return result
+    async def lose_opening_ack():
+        await commit()
+        raise OperationalError(None, None, Exception("connection lost after commit"))
 
     def event(kind, phase):
         value = _evt(kind, phase)
@@ -555,7 +551,7 @@ async def test_opening_after_lost_commit_ack_keeps_original_boundary(
         patch.object(rel, "async_session", lambda: _yield(events_session)),
         _patch_services({}, {}),
     ):
-        with patch.object(ResourceEvent, "create", side_effect=lose_opening_ack):
+        with patch.object(events_session, "commit", side_effect=lose_opening_ack):
             await handler(event(EventType.UPDATED, "Running"), occurred_at=start)
         if repeat_opening:
             await handler(event(EventType.UPDATED, "Running"), occurred_at=later)
@@ -573,6 +569,29 @@ async def test_opening_after_lost_commit_ack_keeps_original_boundary(
     assert snapshot.id == opened.id
     assert snapshot.occurred_at.replace(tzinfo=None) == start
     assert pending.ended_at.replace(tzinfo=None) == stop
+
+
+@pytest.mark.asyncio
+async def test_rolled_back_opening_does_not_match_an_older_opening(events_session):
+    start = datetime(2026, 5, 26, 10)
+    events_session.add(_row(start, EVENT_TYPE_PHASE_TO_METERED))
+    await events_session.commit()
+    writer = ResourceEventLogger()
+
+    async def rollback_opening():
+        await events_session.rollback()
+        raise OperationalError(None, None, Exception("opening rolled back"))
+
+    with (
+        patch.object(rel, "async_session", lambda: _yield(events_session)),
+        _patch_services({}, {}),
+        patch.object(events_session, "commit", side_effect=rollback_opening),
+        pytest.raises(OperationalError, match="opening rolled back"),
+    ):
+        event = _evt(EventType.UPDATED, "Running")
+        event.data = vars(event.data)
+        await writer._handle_instance(event, occurred_at=start.replace(minute=15))
+    assert not writer._instance_metered.get(1)
 
 
 @pytest.mark.asyncio
