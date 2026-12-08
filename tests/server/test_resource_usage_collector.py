@@ -33,11 +33,14 @@ from gpustack.server.resource_usage_collector import (
 
 
 @pytest.fixture(autouse=True)
-def no_durable_pending(monkeypatch):
+def no_durable_pending(monkeypatch, request):
     """These tests exercise the in-memory collector without durable close rows."""
-    monkeypatch.setattr(
-        ResourceUsageCollector, "_drain_pending_locked", AsyncMock(return_value=set())
-    )
+    if "durable_pending" not in request.fixturenames:
+        monkeypatch.setattr(
+            ResourceUsageCollector,
+            "_drain_pending_locked",
+            AsyncMock(return_value=set()),
+        )
 
 
 def make_event(
@@ -1021,3 +1024,118 @@ async def test_open_installs_new_window_when_pending_tail_settle_fails():
     assert c._open[1] is not old_window
     assert c._open[1].window_start == reopened_at
     logger.exception.assert_called_once()
+
+
+@pytest_asyncio.fixture
+async def durable_pending(monkeypatch):
+    from gpustack.schemas.gpu_instance_types import GPUInstanceType
+    from gpustack.schemas.metered_usage import MeteredUsage, MeteredUsageArchive
+    from gpustack.schemas.resource_events import PendingResourceSettlement
+
+    engine = create_async_engine("sqlite+aiosqlite://")
+    try:
+        async with engine.begin() as conn:
+            for model in (
+                GPUInstanceType,
+                MeteredUsage,
+                MeteredUsageArchive,
+                PendingResourceSettlement,
+            ):
+                await conn.run_sync(model.__table__.create)
+        monkeypatch.setattr(rc, "async_session", lambda: _session_from(engine))
+        yield engine
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("save_snapshot", [False, True])
+@pytest.mark.parametrize("known_nonbillable", [False, True])
+async def test_pending_instance_close_acknowledges_only_known_nonbillable(
+    durable_pending, save_snapshot, known_nonbillable
+):
+    from pydantic import TypeAdapter
+    from sqlmodel import select
+
+    from gpustack.schemas.gpu_instance_types import GPUInstanceType, GPUInstanceTypeSpec
+    from gpustack.schemas.metered_usage import METER_INSTANCE_UPTIME, MeteredUsage
+    from gpustack.schemas.resource_events import PendingResourceSettlement
+
+    collector = ResourceUsageCollector()
+    catalog = GPUInstanceType(
+        cluster_id=1,
+        name="test-accelerated",
+        spec=GPUInstanceTypeSpec(acceleratable=True),
+    )
+    catalog.snapshot = catalog.compute_snapshot()
+    old_open = make_event(
+        occurred_at=datetime(2026, 5, 26, 10, 0),
+        event_type=EVENT_TYPE_PHASE_TO_METERED,
+        spec_snapshot={
+            "type_snapshot": catalog.snapshot,
+            "spec": {
+                "type_": catalog.name,
+                "resources": (
+                    {"accelerator": "0", "cpu": "8", "ram": "32Gi"}
+                    if known_nonbillable
+                    else {
+                        "accelerator": "1",
+                        "accelerator_partitioned_profile": "1g.10gb",
+                    }
+                ),
+            },
+        },
+    )
+    old_open.id = 1
+    newer_open = make_event(
+        occurred_at=datetime(2026, 5, 26, 10, 20),
+        event_type=EVENT_TYPE_PHASE_TO_METERED,
+    )
+    newer_open.id = 3
+    async with AsyncSession(durable_pending) as session:
+        session.add(catalog)
+        await session.flush()
+        snapshot = (
+            await collector.snapshot_for_close(session, old_open)
+            if save_snapshot
+            else None
+        )
+        if snapshot is not None:
+            window = TypeAdapter(rc._OpenWindow).validate_python(snapshot)
+            assert bool(window.nonbillable_reason) is known_nonbillable
+        session.add_all(
+            [
+                PendingResourceSettlement(
+                    close_event_id=2,
+                    meter_key=METER_INSTANCE_UPTIME,
+                    resource_id=1,
+                    ended_at=datetime(2026, 5, 26, 10, 15),
+                    open_event_snapshot=old_open.model_dump(mode="json"),
+                    window_snapshot=snapshot,
+                ),
+                PendingResourceSettlement(
+                    close_event_id=4,
+                    meter_key=METER_INSTANCE_UPTIME,
+                    resource_id=1,
+                    ended_at=datetime(2026, 5, 26, 10, 35),
+                    open_event_snapshot=newer_open.model_dump(mode="json"),
+                ),
+            ]
+        )
+        await session.commit()
+
+    async with collector._lock:
+        blocked = await collector._drain_pending_locked()
+    async with AsyncSession(durable_pending) as session:
+        rows = (await session.exec(select(MeteredUsage))).all()
+        remaining = (await session.exec(select(PendingResourceSettlement))).all()
+    if known_nonbillable:
+        assert blocked == set()
+        assert remaining == []
+        assert len(rows) == 1
+        assert rows[0].quantity == 900
+        assert rc._naive_utc(rows[0].settled_until) == datetime(2026, 5, 26, 10, 35)
+    else:
+        assert blocked == {1}
+        assert {row.close_event_id for row in remaining} == {2, 4}
+        assert rows == []

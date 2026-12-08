@@ -391,32 +391,3 @@ class MeteredUsageArchive(SQLModel, BaseModelMixin, table=True):
                 .limit(1)
             )
         ).first()
-
-    @classmethod
-    async def sealed_bucket_starts(
-        cls,
-        session,
-        *,
-        meter_key: str,
-        resource_id: int,
-        sku: Optional[str],
-        sku_count: Decimal,
-        first: datetime,
-        last: datetime,
-    ) -> set[datetime]:
-        """Find immutable buckets for one billed shape in a settlement range."""
-        return set(
-            (
-                await session.exec(
-                    select(cls.bucket_start).where(
-                        cls.meter_key == meter_key,
-                        cls.resource_id == resource_id,
-                        cls.sku == sku,
-                        cls.sku_count == sku_count,
-                        cls.bucket_start >= first,
-                        cls.bucket_start <= last,
-                        cls.sealed_at.is_not(None),
-                    )
-                )
-            ).all()
-        )

@@ -276,6 +276,7 @@ class _OpenWindow:
     closed_at: Optional[datetime] = field(default=None)
     close_settle_failures: int = field(default=0)
     open_event_id: Optional[int] = field(default=None)
+    nonbillable_reason: Optional[str] = field(default=None)
 
 
 def _clamped_seconds(
@@ -607,6 +608,9 @@ async def _resolve_instance_type(session, window: "_OpenWindow") -> None:  # noq
         if getattr(spec, "acceleratable", False) and window.gpu_count <= 0:
             window.needs_type_lookup = False
             window.sku_count = None
+            window.nonbillable_reason = (
+                "zero accelerators on an accelerated instance type"
+            )
             logger.error(
                 "resource_usage_collector: refusing to meter resource_id=%s — it "
                 "requests 0 accelerators on the accelerated instance type %s, so "
@@ -1103,9 +1107,21 @@ class ResourceUsageCollector:
                             raise ValueError("Missing resource window snapshot")
                         await _resolve_instance_type(session, window)
                         await _resolve_persistent_mib(session, window)
-                    if window.sku_count is None and pending.window_snapshot is not None:
+                    if (
+                        window.sku_count is None
+                        and pending.window_snapshot is not None
+                        and window.nonbillable_reason is None
+                    ):
                         await _resolve_instance_type(session, window)
-                    if not await self._settle_locked(
+                    if window.nonbillable_reason is not None:
+                        logger.warning(
+                            "resource_usage_collector: acknowledging nonbillable "
+                            "close id=%s resource_id=%s: %s",
+                            close_id,
+                            resource_id,
+                            window.nonbillable_reason,
+                        )
+                    elif not await self._settle_locked(
                         window, end, session=session, include_archive=True
                     ):
                         blocked.add(resource_id)
@@ -1459,6 +1475,3 @@ class ResourceUsageCollector:
                 settled_until=seg_end,
             )
         )
-
-
-

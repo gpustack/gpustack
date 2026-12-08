@@ -33,7 +33,9 @@ def db(tmp_path, monkeypatch):
     ctx = MigrationContext.configure(connection)
     ops = Operations(ctx)
     monkeypatch.setattr(migration, "op", ops)
-    monkeypatch.setattr(migration, "table_exists", lambda name: name == "benchmarks")
+    monkeypatch.setattr(
+        migration, "table_exists", lambda name: sa.inspect(connection).has_table(name)
+    )
     monkeypatch.setattr(
         migration,
         "column_exists",
