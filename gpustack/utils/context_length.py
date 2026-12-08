@@ -9,6 +9,7 @@ tier up to 128K that fits the estimated KV budget with concurrency headroom.
 
 import logging
 import math
+import re
 import shlex
 from typing import Any, List, Mapping, Optional, Sequence, Tuple
 
@@ -147,7 +148,7 @@ def is_context_length_applicable(
             or is_omni_model(model, backend_family=backend_family)
         ):
             return False
-    elif backend_family == BackendEnum.VLLM:
+    if backend_family == BackendEnum.VLLM:
         args = (
             list(launch_args)
             if launch_args is not None
@@ -389,7 +390,11 @@ def _resolve_memory_utilization(
     return explicit if explicit is not None else 0.9
 
 
-def _worker_assigned_gpu_totals(worker: Any, gpu_indexes: Sequence[int]) -> List[int]:
+def _worker_assigned_gpu_totals(
+    worker: Any,
+    gpu_indexes: Sequence[int],
+    gpu_type: Optional[str] = None,
+) -> List[int]:
     gpus = getattr(getattr(worker, "status", None), "gpu_devices", None) or []
     if not gpus or not gpu_indexes:
         return []
@@ -398,6 +403,7 @@ def _worker_assigned_gpu_totals(worker: Any, gpu_indexes: Sequence[int]) -> List
         int(gpu.memory.total)
         for gpu in gpus
         if getattr(gpu, "index", None) in assigned
+        and (gpu_type is None or getattr(gpu, "type", None) == gpu_type)
         and getattr(getattr(gpu, "memory", None), "total", None)
     ]
 
@@ -408,8 +414,11 @@ def _candidate_min_physical_gpu_total(
 ) -> Optional[int]:
     """Return the smallest physical GPU memory total across primary and subordinates."""
     gpu_indexes = getattr(candidate, "gpu_indexes", None) or []
+    candidate_gpu_type = getattr(candidate, "gpu_type", None)
     totals = _worker_assigned_gpu_totals(
-        getattr(candidate, "worker", None), gpu_indexes
+        getattr(candidate, "worker", None),
+        gpu_indexes,
+        gpu_type=candidate_gpu_type,
     )
     subordinates = getattr(candidate, "subordinate_workers", None) or []
     if subordinates and workers:
@@ -419,10 +428,56 @@ def _candidate_min_physical_gpu_total(
             if sw_worker is not None:
                 totals.extend(
                     _worker_assigned_gpu_totals(
-                        sw_worker, getattr(sw, "gpu_indexes", None) or []
+                        sw_worker,
+                        getattr(sw, "gpu_indexes", None) or [],
+                        gpu_type=getattr(sw, "gpu_type", None) or candidate_gpu_type,
                     )
                 )
     return min(totals) if totals else None
+
+
+# Matches vLLM's human_readable_int: lowercase k/m/g/t are decimal (1000^n)
+# and uppercase K/M/G/T are binary (1024^n).
+_VLLM_BYTE_SIZE_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*([kmgtKMGT])?\s*$")
+_VLLM_BYTE_SIZE_MULTIPLIERS = {
+    "": 1,
+    "k": 1000,
+    "m": 1000**2,
+    "g": 1000**3,
+    "t": 1000**4,
+    "K": 1024,
+    "M": 1024**2,
+    "G": 1024**3,
+    "T": 1024**4,
+}
+
+
+def _parse_vllm_byte_size(raw: Optional[str]) -> Optional[int]:
+    if not raw:
+        return None
+    match = _VLLM_BYTE_SIZE_RE.match(str(raw))
+    if not match:
+        return None
+    value = float(match.group(1))
+    unit = match.group(2) or ""
+    multiplier = _VLLM_BYTE_SIZE_MULTIPLIERS.get(unit)
+    if multiplier is None or value <= 0:
+        return None
+    return int(value * multiplier)
+
+
+def _explicit_kv_cache_memory_bytes(
+    backend_parameters: Optional[Sequence[str]],
+    backend_family: Optional[str],
+) -> Optional[int]:
+    """Read vLLM's explicit ``--kv-cache-memory-bytes`` pool budget when set."""
+    if backend_family != BackendEnum.VLLM or not backend_parameters:
+        return None
+    raw = find_last_parameter(
+        list(backend_parameters),
+        ["kv-cache-memory-bytes", "kv_cache_memory_bytes"],
+    )
+    return _parse_vllm_byte_size(raw)
 
 
 def _parse_env_vram_claim(env: Optional[Mapping[str, Any]]) -> Optional[int]:
@@ -491,25 +546,37 @@ def estimate_available_kv_bytes_per_gpu(
                     limiting_gpu_vram, int(min_physical_total * explicit_util)
                 )
 
+    explicit_kv_bytes = _explicit_kv_cache_memory_bytes(
+        backend_parameters, backend_family
+    )
+
     env_vram_claim = _parse_env_vram_claim(env)
     if weight_bytes is None and env_vram_claim is not None:
         # GPUSTACK_MODEL_VRAM_CLAIM already represents total non-KV model VRAM
         # (overriding weight * 1.2 + 2 GiB), so deduct it directly per rank.
         non_kv_per_gpu = int(env_vram_claim / model_parallel_size)
-        return limiting_gpu_vram - non_kv_per_gpu, tp_size, pp_size
+        avail_kv = limiting_gpu_vram - non_kv_per_gpu
+        if explicit_kv_bytes is not None:
+            avail_kv = min(avail_kv, explicit_kv_bytes)
+        return avail_kv, tp_size, pp_size
 
     if weight_bytes is None:
         weight_bytes = estimate_weight_bytes_from_vram_claim(
             getattr(candidate, "estimated_vram_claim", None)
         )
     if weight_bytes is None:
+        if explicit_kv_bytes is not None:
+            return min(explicit_kv_bytes, limiting_gpu_vram), tp_size, pp_size
         return None, tp_size, pp_size
 
     weight_per_gpu = weight_bytes / model_parallel_size
     non_kv_per_gpu = int(
         weight_per_gpu * WEIGHT_ACTIVATION_OVERHEAD_FACTOR + PER_GPU_OVERHEAD_BYTES
     )
-    return limiting_gpu_vram - non_kv_per_gpu, tp_size, pp_size
+    avail_kv = limiting_gpu_vram - non_kv_per_gpu
+    if explicit_kv_bytes is not None:
+        avail_kv = min(avail_kv, explicit_kv_bytes)
+    return avail_kv, tp_size, pp_size
 
 
 def _config_field(config: Any, name: str, default: Any = None) -> Any:
@@ -576,19 +643,71 @@ def _is_env_truthy(env: Optional[Mapping[str, Any]], key: str) -> bool:
     return str(raw).strip().lower() in ("1", "true", "yes", "on")
 
 
+_VLLM_DISABLE_HYBRID_FLAGS = (
+    "disable-hybrid-kv-cache-manager",
+    "disable_hybrid_kv_cache_manager",
+)
+_VLLM_ENABLE_HYBRID_FLAGS = (
+    "no-disable-hybrid-kv-cache-manager",
+    "no_disable_hybrid_kv_cache_manager",
+)
+
+
+def _vllm_explicit_disable_hybrid_kv_cache_manager(
+    params: Sequence[str],
+) -> Optional[bool]:
+    """Return True/False when vLLM's hybrid KV manager flag is explicitly set, else None."""
+    if not params:
+        return None
+    flat: List[str] = []
+    for item in params:
+        flat.extend(split_command_arguments(item))
+    result: Optional[bool] = None
+    i = 0
+    while i < len(flat):
+        token = flat[i]
+        if not token.startswith("--"):
+            i += 1
+            continue
+        body = token[2:]
+        if "=" in body:
+            name, value = body.split("=", 1)
+            val_lower = value.strip().lower()
+            if name in _VLLM_DISABLE_HYBRID_FLAGS:
+                result = val_lower not in ("0", "false", "no", "off")
+            elif name in _VLLM_ENABLE_HYBRID_FLAGS:
+                result = val_lower in ("0", "false", "no", "off")
+            i += 1
+            continue
+        if body in _VLLM_DISABLE_HYBRID_FLAGS:
+            if i + 1 < len(flat) and not flat[i + 1].startswith("-"):
+                val_lower = flat[i + 1].strip().lower()
+                if val_lower in ("1", "true", "yes", "on", "0", "false", "no", "off"):
+                    result = val_lower in ("1", "true", "yes", "on")
+                    i += 2
+                    continue
+            result = True
+        elif body in _VLLM_ENABLE_HYBRID_FLAGS:
+            result = False
+        i += 1
+    return result
+
+
 def _resolve_kv_cache_mode(
     backend_family: Optional[str],
     env: Optional[Mapping[str, Any]],
     backend_parameters: Optional[Sequence[str]],
-) -> Tuple[bool, bool, bool]:
-    """Return ``(use_mla, allow_pure_sliding, allow_hybrid_sliding)`` for an engine.
+) -> Tuple[bool, bool, bool, bool]:
+    """Return ``(use_mla, allow_pure_sliding, allow_hybrid_sliding, allow_chunked)``.
 
-    - vLLM disables compressed MLA when ``VLLM_MLA_DISABLE`` is truthy and disables
-      hybrid sliding/chunked KV allocation when ``--disable-hybrid-kv-cache-manager``
-      is passed.
-    - SGLang allocates full-token KV caches for pure sliding-window models (such as
-      Mistral 7B v0.1) and disables hybrid SWA pooling when
-      ``--disable-hybrid-swa-memory`` is passed.
+    - vLLM disables compressed MLA when ``VLLM_MLA_DISABLE`` is truthy, disables
+      hybrid sliding KV pooling when ``--disable-hybrid-kv-cache-manager`` is
+      enabled, and disables hybrid KV caching by default for chunked local
+      attention unless ``--no-disable-hybrid-kv-cache-manager`` (or
+      ``--disable-hybrid-kv-cache-manager=false``) is explicitly passed.
+    - SGLang allocates full-token KV caches for pure sliding-window models (such
+      as Mistral 7B v0.1) and chunked local attention models, and disables hybrid
+      SWA pooling when ``--disable-hybrid-swa-memory`` is passed.
     """
     params = list(backend_parameters or [])
     use_mla = not (
@@ -601,21 +720,15 @@ def _resolve_kv_cache_mode(
             ["disable-hybrid-swa-memory", "disable_hybrid_swa_memory"],
             last_wins=True,
         )
-        return use_mla, allow_pure_sliding, allow_hybrid_sliding
+        return use_mla, allow_pure_sliding, allow_hybrid_sliding, False
 
-    allow_hybrid_sliding = not (
-        backend_family == BackendEnum.VLLM
-        and find_bool_parameter(
-            params,
-            ["disable-hybrid-kv-cache-manager", "disable_hybrid_kv_cache_manager"],
-            last_wins=True,
-            negative_param_names=[
-                "no-disable-hybrid-kv-cache-manager",
-                "no_disable_hybrid_kv_cache_manager",
-            ],
-        )
-    )
-    return use_mla, True, allow_hybrid_sliding
+    if backend_family == BackendEnum.VLLM:
+        explicit_disable = _vllm_explicit_disable_hybrid_kv_cache_manager(params)
+        allow_hybrid_sliding = explicit_disable is not True
+        allow_chunked = explicit_disable is False
+        return use_mla, True, allow_hybrid_sliding, allow_chunked
+
+    return use_mla, True, True, False
 
 
 def _layer_effective_tokens(
@@ -697,6 +810,7 @@ def _effective_layer_tokens(
     *,
     allow_pure_sliding: bool = True,
     allow_hybrid_sliding: bool = True,
+    allow_chunked: bool = False,
 ) -> Tuple[int, int]:
     """Return ``(full_equiv_layers, total_effective_tokens_across_layers)``.
 
@@ -727,7 +841,7 @@ def _effective_layer_tokens(
                 chunk_size,
                 max_in_flight_tokens,
                 allow_sliding=allow_sliding,
-                allow_chunked=allow_hybrid_sliding,
+                allow_chunked=allow_chunked,
             )
             if tokens > 0:
                 total_tokens += tokens
@@ -847,6 +961,7 @@ def _estimate_per_layer_config_kv_bytes(
     use_mla: bool = True,
     allow_pure_sliding: bool = True,
     allow_hybrid_sliding: bool = True,
+    allow_chunked: bool = False,
 ) -> Optional[int]:
     """Estimate per-GPU KV bytes when each layer declares its own dimensions."""
     layer_types = _config_field(text_config, "layer_types") or _config_field(
@@ -897,7 +1012,7 @@ def _estimate_per_layer_config_kv_bytes(
                 layer_chunk,
                 max_in_flight_tokens,
                 allow_sliding=allow_sliding,
-                allow_chunked=allow_hybrid_sliding,
+                allow_chunked=allow_chunked,
             )
             if layer_tokens == 0:
                 continue
@@ -960,8 +1075,8 @@ def estimate_request_kv_cache_bytes_per_gpu(
     if model_type in _ATTENTION_FREE_MODEL_TYPES:
         return 0
 
-    use_mla, allow_pure_sliding, allow_hybrid_sliding = _resolve_kv_cache_mode(
-        backend_family, env, backend_parameters
+    use_mla, allow_pure_sliding, allow_hybrid_sliding, allow_chunked = (
+        _resolve_kv_cache_mode(backend_family, env, backend_parameters)
     )
     dtype_bytes = _resolve_kv_dtype_bytes(
         text_config, kv_cache_dtype, fallback_config=pretrained_config
@@ -979,6 +1094,7 @@ def estimate_request_kv_cache_bytes_per_gpu(
             use_mla=use_mla,
             allow_pure_sliding=allow_pure_sliding,
             allow_hybrid_sliding=allow_hybrid_sliding,
+            allow_chunked=allow_chunked,
         )
 
     num_layers = _positive_int(_config_field(text_config, "num_hidden_layers"))
@@ -992,6 +1108,7 @@ def estimate_request_kv_cache_bytes_per_gpu(
         max_in_flight_tokens,
         allow_pure_sliding=allow_pure_sliding,
         allow_hybrid_sliding=allow_hybrid_sliding,
+        allow_chunked=allow_chunked,
     )
     if active_layers == 0 or total_effective_tokens == 0:
         return 0
