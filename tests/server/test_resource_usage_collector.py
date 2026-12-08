@@ -24,6 +24,7 @@ from gpustack.schemas.resource_events import (
     EVENT_TYPE_PHASE_TO_METERED,
     RESOURCE_TYPE_GPU_INSTANCE,
     ResourceEvent,
+    ResourceEventArchive,
 )
 from gpustack.server.resource_usage_collector import (
     ResourceUsageCollector,
@@ -626,6 +627,7 @@ async def events_session():
     engine = create_async_engine("sqlite+aiosqlite://")
     async with engine.begin() as conn:
         await conn.run_sync(ResourceEvent.__table__.create)
+        await conn.run_sync(ResourceEventArchive.__table__.create)
     async with AsyncSession(engine) as s:
         yield s
     await engine.dispose()
@@ -719,6 +721,7 @@ async def events_and_metered_session():
     engine = create_async_engine("sqlite+aiosqlite://")
     async with engine.begin() as conn:
         await conn.run_sync(ResourceEvent.__table__.create)
+        await conn.run_sync(ResourceEventArchive.__table__.create)
         await conn.run_sync(MeteredUsage.__table__.create)
     async with AsyncSession(engine) as s:
         yield s

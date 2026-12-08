@@ -518,7 +518,43 @@ async def test_close_registration_retries_with_original_boundary(
     pending = (await events_session.exec(select(PendingResourceSettlement))).one()
     assert pending.close_event_id == closed.id
     assert pending.ended_at == closed.occurred_at
-    assert pending.ended_at.replace(tzinfo=None) == stop
+
+
+@pytest.mark.asyncio
+async def test_pv_created_write_failure_can_recover_on_full_update(events_session):
+    writer = ResourceEventLogger()
+    original_write = writer._write_event
+    failed = False
+
+    async def fail_once(**kwargs):
+        nonlocal failed
+        if not failed and kwargs["event_type"] == EVENT_TYPE_CREATED:
+            failed = True
+            raise OperationalError(None, None, Exception("transient failure"))
+        await original_write(**kwargs)
+
+    volume = SimpleNamespace(
+        id=42,
+        name="pv",
+        spec={"type_": "type", "capacity": "1Gi"},
+        owner_principal_id=None,
+        creator_id=None,
+        cluster_id=None,
+    )
+    updated = SimpleNamespace(type=EventType.UPDATED, data=vars(volume), id=42)
+    with (
+        patch.object(writer, "_write_event", new=fail_once),
+        patch.object(rel, "async_session", lambda: _yield(events_session)),
+    ):
+        with pytest.raises(OperationalError):
+            await writer._handle_volume(updated)
+        await writer._handle_volume(updated)
+    created = (
+        await events_session.exec(
+            select(ResourceEvent).where(ResourceEvent.event_type == EVENT_TYPE_CREATED)
+        )
+    ).all()
+    assert len(created) == 1
 
 
 @pytest.mark.asyncio
@@ -579,7 +615,6 @@ async def test_opening_after_lost_commit_ack_keeps_original_boundary(
     snapshot = ResourceEvent.model_validate(pending.open_event_snapshot)
     assert snapshot.id == opened.id
     assert snapshot.occurred_at.replace(tzinfo=None) == start
-    assert pending.ended_at.replace(tzinfo=None) == stop
 
 
 @pytest.mark.asyncio

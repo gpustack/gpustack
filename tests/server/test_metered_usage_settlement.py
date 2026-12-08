@@ -657,3 +657,75 @@ async def test_pending_close_settles_hot_bucket_alongside_sealed_archive(monkeyp
             assert archive.sealed_at == bucket_utc + timedelta(hours=1)
     finally:
         await engine.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_volume", [False, True], ids=["instance", "volume"])
+async def test_startup_reconciles_latest_lifecycle_across_archive(
+    monkeypatch, is_volume
+):
+    if is_volume:
+        module = storage_usage_collector
+        collector = module.StorageUsageCollector()
+        reconcile = collector._reconcile_open_volumes
+        resource_type, opened, closed = (
+            RESOURCE_TYPE_PERSISTENT_VOLUME,
+            EVENT_TYPE_CREATED,
+            EVENT_TYPE_DELETED,
+        )
+    else:
+        module = resource_usage_collector
+        collector = module.ResourceUsageCollector()
+        reconcile = collector._reconcile_open_windows
+        resource_type, opened, closed = (
+            RESOURCE_TYPE_CPU_INSTANCE,
+            EVENT_TYPE_PHASE_TO_METERED,
+            EVENT_TYPE_PHASE_LEFT_METERED,
+        )
+    start = datetime(2026, 5, 26, 10)
+
+    def event(table, event_id, rid, kind):
+        return table(
+            id=event_id,
+            resource_id=rid,
+            resource_type=resource_type,
+            resource_name="test",
+            event_type=kind,
+            occurred_at=start + timedelta(minutes=event_id),
+            spec_snapshot={
+                "spec": {
+                    "type_": "test",
+                    "capacity": "1Gi",
+                    "resources": {"cpu": "2", "ram": "4Gi"},
+                }
+            },
+        )
+
+    engine = create_async_engine("sqlite+aiosqlite://")
+    try:
+        async with engine.begin() as conn:
+            for model in (ResourceEvent, ResourceEventArchive, MeteredUsage):
+                await conn.run_sync(model.__table__.create)
+        async with AsyncSession(engine) as session:
+            session.add_all(
+                [
+                    event(ResourceEventArchive, 1, 1, opened),
+                    event(ResourceEventArchive, 2, 2, opened),
+                    event(ResourceEvent, 3, 2, closed),
+                    event(ResourceEventArchive, 4, 3, closed),
+                    event(ResourceEvent, 5, 3, opened),
+                    event(ResourceEvent, 6, 4, opened),
+                    event(ResourceEventArchive, 7, 4, closed),
+                ]
+            )
+            await session.commit()
+        monkeypatch.setattr(module, "async_session", lambda: AsyncSession(engine))
+        await reconcile(raise_on_error=True)
+        assert {
+            rid: window.window_start for rid, window in collector._open.items()
+        } == {
+            1: start + timedelta(minutes=1),
+            3: start + timedelta(minutes=5),
+        }
+    finally:
+        await engine.dispose()

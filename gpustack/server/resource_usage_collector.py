@@ -104,6 +104,41 @@ _INSTANCE_LIFECYCLE_EVENTS = (
 )
 
 
+async def _latest_opening_events(session, resource_types, lifecycle_types, opening):
+    """Return open windows from the latest lifecycle IDs across both tables."""
+    tables = (ResourceEvent.__table__, ResourceEventArchive.__table__)
+    candidates = union_all(
+        *(
+            select(table.c.resource_id, func.max(table.c.id).label("event_id"))
+            .where(
+                table.c.resource_id.is_not(None),
+                table.c.resource_type.in_(resource_types),
+                table.c.event_type.in_(lifecycle_types),
+            )
+            .group_by(table.c.resource_id)
+            for table in tables
+        )
+    ).subquery()
+    latest = (
+        select(func.max(candidates.c.event_id).label("event_id"))
+        .group_by(candidates.c.resource_id)
+        .cte()
+    )
+    fields = tuple(ResourceEvent.__table__.columns.keys())
+    openings = union_all(
+        *(
+            select(*(table.c[name] for name in fields))
+            .join(latest, table.c.id == latest.c.event_id)
+            .where(table.c.event_type == opening)
+            for table in tables
+        )
+    )
+    return [
+        ResourceEvent.model_validate(row)
+        for row in (await session.exec(openings)).mappings()
+    ]
+
+
 async def _is_current_opening(session, event, resource_types, lifecycle_types) -> bool:
     # The notification may arrive after a subsequent close or reopen committed.
     # Read both tables in one statement so archiving cannot hide an event.
@@ -884,40 +919,17 @@ class ResourceUsageCollector:
             # would raise, get swallowed below, and silently skip the
             # high-water resume — the very thing it exists to do).
             async with async_session() as session:
-                # Latest lifecycle event per instance, reduced in SQL: id is the
-                # autoincrement append order, so MAX(id) per resource_id is the
-                # most recent — one row per resource instead of the full history.
-                # Instance ids are a single space here, so group by resource_id.
-                latest_ids = (
-                    select(func.max(ResourceEvent.id))
-                    .where(ResourceEvent.resource_type.in_(_INSTANCE_RESOURCE_TYPES))
-                    .where(
-                        ResourceEvent.event_type.in_(
-                            [
-                                EVENT_TYPE_PHASE_TO_METERED,
-                                EVENT_TYPE_PHASE_LEFT_METERED,
-                                EVENT_TYPE_DELETED,
-                            ]
-                        )
-                    )
-                    .group_by(ResourceEvent.resource_id)
-                )
-                events = (
-                    await session.exec(
-                        select(ResourceEvent).where(ResourceEvent.id.in_(latest_ids))
-                    )
-                ).all()
-                latest: Dict[int, ResourceEvent] = {}
-                for e in events:
-                    if e.resource_id is not None:
-                        latest[e.resource_id] = e  # one row per resource (latest)
-                for rid, e in latest.items():
-                    if e.event_type == EVENT_TYPE_PHASE_TO_METERED:
-                        window = _open_window_from_event(e)
-                        if window is not None:
-                            await _resolve_instance_type(session, window)
-                            await _resolve_persistent_mib(session, window)
-                            self._open[rid] = window
+                for event in await _latest_opening_events(
+                    session,
+                    _INSTANCE_RESOURCE_TYPES,
+                    _INSTANCE_LIFECYCLE_EVENTS,
+                    EVENT_TYPE_PHASE_TO_METERED,
+                ):
+                    window = _open_window_from_event(event)
+                    if window is not None:
+                        await _resolve_instance_type(session, window)
+                        await _resolve_persistent_mib(session, window)
+                        self._open[window.resource_id] = window
                 if self._open:
                     await self._seed_settled_through(session)
                     logger.info(
