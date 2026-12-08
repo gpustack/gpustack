@@ -9,6 +9,7 @@ import sys
 import tarfile
 from collections.abc import Callable, Iterable
 from typing import Any
+from uuid import uuid4
 
 from cachetools.func import ttl_cache
 import docker
@@ -22,7 +23,8 @@ from gpustack_runtime.deployer import (
     DockerDeployer,
     OperationError,
 )
-from gpustack_runtime.deployer.docker import _LABEL_COMPONENT_NAME
+from gpustack_runtime.deployer.docker import _LABEL_COMPONENT, _LABEL_COMPONENT_NAME
+from requests.exceptions import RequestException
 
 from gpustack.schemas.workers import GPUDeviceStatus
 from gpustack.worker.docker_daemon import DOCKER_DAEMON_ID, require_docker_daemon
@@ -31,10 +33,10 @@ from gpustack.worker.docker_devices import (
     DOCKER_SLICE_BROKER_DIRECTORY,
     DOCKER_SLICE_BROKER_NAME,
     docker_cache_inventory_on,
-    remove_unstarted_docker_containers,
 )
 
 logger = logging.getLogger(__name__)
+_LAUNCH_ATTEMPT_LABEL = "gpustack.ai/docker-slice-launch-attempt"
 _LIBRARY_DIRECTORY = Path("/usr/local/share/gpustack/docker-slice")
 _SLICE_LIBRARIES = {
     major: _LIBRARY_DIRECTORY / f"libvgpu-cuda-{major}.so" for major in ("12", "13")
@@ -359,13 +361,51 @@ class DockerSliceDeployer(DockerDeployer):
             ],
         )
         # The runtime uses component index zero for the model's default logs.
-        workload.labels = {**(workload.labels or {}), DOCKER_GPU_SLICE_LABEL: "true"}
+        attempt = uuid4().hex
+        workload.labels = {
+            **(workload.labels or {}),
+            DOCKER_GPU_SLICE_LABEL: "true",
+            _LAUNCH_ATTEMPT_LABEL: attempt,
+        }
         workload.containers = [runner, broker]
         try:
             super()._create(workload)
         except Exception:
-            remove_unstarted_docker_containers(self._uploaded_containers)
+            self._rollback_containers(attempt)
             raise
+
+    def _rollback_containers(self, attempt):
+        # Runtime may adopt existing containers by name or lose a create/start
+        # response. The unique label identifies even helpers created by this call.
+        try:
+            require_docker_daemon(self._client, self._expected_daemon_id)
+            containers = self._client.containers.list(
+                all=True,
+                filters={"label": f"{_LAUNCH_ATTEMPT_LABEL}={attempt}"},
+                ignore_removed=True,
+            )
+            # Stop autoheal first and release the shared pause namespace last.
+            priority = {"unhealthy-restart": 0, "pause": 2}
+            containers.sort(
+                key=lambda c: priority.get(c.labels.get(_LABEL_COMPONENT), 1)
+            )
+            for container in containers:
+                require_docker_daemon(self._client, self._expected_daemon_id)
+                try:
+                    container.remove(force=True)
+                except docker.errors.NotFound:
+                    continue
+                except (docker.errors.DockerException, RequestException):
+                    logger.warning(
+                        "Could not roll back Docker slice container %s",
+                        container.id,
+                        exc_info=True,
+                    )
+        except (OperationError, docker.errors.DockerException, RequestException):
+            logger.warning(
+                "Could not complete Docker slice rollback on the original daemon",
+                exc_info=True,
+            )
 
     def _prepare_mirrored_deployment(self):
         super()._prepare_mirrored_deployment()
@@ -412,19 +452,10 @@ class DockerSliceDeployer(DockerDeployer):
         return resolved
 
     def _upload_ephemeral_files(self, container_spec, container):
-        try:
-            super()._upload_ephemeral_files(container_spec, container)
-            broker = container_spec.name == _BROKER_CONTAINER_NAME
-            if not container.put_archive(path="/", data=_slice_archive(broker)):
-                raise OperationError("Failed to install HAMi-core in Docker Runner")
-        except Exception:
-            try:
-                container.remove()
-            except docker.errors.DockerException:
-                logger.warning(
-                    "Could not remove a Docker GPU slice Runner after preparation failed"
-                )
-            raise
+        super()._upload_ephemeral_files(container_spec, container)
+        broker = container_spec.name == _BROKER_CONTAINER_NAME
+        if not container.put_archive(path="/", data=_slice_archive(broker)):
+            raise OperationError("Failed to install HAMi-core in Docker Runner")
         self._uploaded_containers.append(container)
 
     def _start_containers(self, container, force=True):

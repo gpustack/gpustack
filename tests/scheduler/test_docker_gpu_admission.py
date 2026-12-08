@@ -6,6 +6,7 @@ from uuid import uuid4
 
 import pytest
 import pytest_asyncio
+from sqlalchemy import event, text
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlmodel import SQLModel
 from sqlmodel.ext.asyncio.session import AsyncSession
@@ -15,6 +16,7 @@ from gpustack.policies.docker_slice import slice_candidate
 from gpustack.policies.resource_view import ResourceView
 from gpustack.schemas import Model, ModelInstance, Worker
 from gpustack.schemas.clusters import Cluster, ClusterProvider
+from gpustack.schemas.gpu_devices import GPUDevice
 from gpustack.schemas.models import (
     BackendEnum,
     ComputedResourceClaim,
@@ -27,6 +29,7 @@ from gpustack.schemas.models import (
     SourceEnum,
 )
 from gpustack.schemas.principals import Principal, PrincipalType
+from gpustack.schemas.stmt import worker_after_create_view_stmt_sqlite
 from gpustack.schemas.workers import (
     GPUDeviceStatus,
     MemoryInfo,
@@ -48,7 +51,15 @@ async def sessions():
     engine = create_async_engine("sqlite+aiosqlite://")
     try:
         async with engine.begin() as connection:
-            await connection.run_sync(SQLModel.metadata.create_all)
+            await connection.run_sync(
+                SQLModel.metadata.create_all,
+                tables=[
+                    t
+                    for t in SQLModel.metadata.tables.values()
+                    if t is not GPUDevice.__table__
+                ],
+            )
+            await connection.execute(text(worker_after_create_view_stmt_sqlite))
         yield async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
     finally:
         await engine.dispose()
@@ -499,26 +510,71 @@ async def test_distributed_candidate_without_a_bound_worker_is_rejected(sessions
 
 
 @pytest.mark.asyncio
-async def test_soft_deleted_duplicate_does_not_block_slice(sessions):
-    worker, (model,), (pending,) = await _seed_competing_models(sessions, ((25, 50),))
+@pytest.mark.parametrize("policy", [None, (25, 50)], ids=["whole", "slice"])
+async def test_admission_checks_live_registrations_across_clusters(sessions, policy):
+    worker, (model,), (pending,) = await _seed_competing_models(sessions, (policy,))
     async with sessions() as session:
+        cluster = Cluster(
+            name="other-cluster",
+            provider=ClusterProvider.Docker,
+            owner_principal_id=worker.owner_principal_id,
+        )
+        session.add(cluster)
+        await session.flush()
+        unrelated = worker.status.gpu_devices[0].model_copy(
+            update={"uuid": "GPU-other"}
+        )
         other = Worker.model_validate(
             {
                 **worker.model_dump(),
                 "id": None,
                 "worker_uuid": str(uuid4()),
-                "name": "retired",
+                "name": "other",
+                "cluster_id": cluster.id,
                 "system_principal_id": None,
+                "status": worker.status.model_copy(update={"gpu_devices": [unrelated]}),
             }
         )
         session.add(other)
         await session.commit()
+        other_id = other.id
+
+    async with sessions() as session:
+        loaded_workers = []
+
+        @event.listens_for(session.sync_session, "loaded_as_persistent")
+        def track_workers(_, row):
+            if isinstance(row, Worker):
+                loaded_workers.append(row.id)
+
+        assert (
+            await _admit(session, model, pending, _candidate(worker, model)) is not None
+        )
+        assert other_id not in loaded_workers
+
+    async with sessions() as session:
+        other = await Worker.one_by_id(session, other_id)
+        other.status = worker.status
+        await session.commit()
         assert await _admit(session, model, pending, _candidate(worker, model)) is None
-        other = await Worker.one_by_field(session, "name", "retired")
+        other = await Worker.one_by_id(session, other_id)
         other.deleted_at = datetime.now(timezone.utc)
         await session.commit()
         assert (
             await _admit(session, model, pending, _candidate(worker, model)) is not None
+        )
+
+
+@pytest.mark.asyncio
+async def test_registration_must_match_the_locked_worker_inventory(sessions):
+    from gpustack.scheduler.scheduler import _docker_gpu_admitted
+
+    worker, (model,), (pending,) = await _seed_competing_models(sessions, (None,))
+    card = worker.status.gpu_devices[0].model_copy(update={"uuid": "GPU-new"})
+    worker.status = worker.status.model_copy(update={"gpu_devices": [card]})
+    async with sessions() as session:
+        assert not await _docker_gpu_admitted(
+            session, model, {pending.id: _candidate(worker, model)}, {worker.id: worker}
         )
 
 

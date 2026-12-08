@@ -41,7 +41,12 @@ def read_docker_daemon_id() -> Optional[str]:
     # unrelated runtimes can make an otherwise healthy Worker fail collection.
     try:
         deployer = runtime_deployer._DEPLOYERS_MAP["docker"]
-        if not isinstance(deployer, DockerDeployer) or not deployer.is_supported():
+        if not isinstance(deployer, DockerDeployer):
+            logger.error(
+                "Unexpected Docker deployer in gpustack-runtime: %s", type(deployer)
+            )
+            return None
+        if not deployer.is_supported():
             return None
         return docker_daemon_id_on(deployer._client)
     except (AttributeError, KeyError):

@@ -85,6 +85,7 @@ from gpustack.policies.worker_filters.status_filter import StatusFilter
 from gpustack import envs
 from gpustack.schemas.inference_backend import is_built_in_backend
 from gpustack.schemas.clusters import Cluster, GatherStrategyEnum
+from gpustack.schemas.gpu_devices import GPUDevice
 from gpustack.schemas.workers import Worker, WorkerStateEnum
 from gpustack.schemas.models import (
     ComputedResourceClaim,
@@ -998,16 +999,25 @@ async def _docker_gpu_admitted(session, model, candidates, workers):
     sliced = [c for c in candidates.values() if slice_claim(c)]
     if not placements and not sliced and not unresolved:
         return True
-    protected = [gpu.uuid for _, _, _, gpu in placements if gpu.docker_slice_supported]
+    protected = [
+        (gpu.uuid, worker.id)
+        for _, _, worker, gpu in placements
+        if gpu.docker_slice_supported
+    ]
     if protected:
-        # Independent worker locks cannot serialize two live registrations
-        # advertising the same GPU. A retired registration has no ownership
-        # of its own; its outstanding instance bindings are still checked below.
-        reported = await Worker.all_by_fields(session, {"deleted_at": None})
-        if len(protected) != len(set(protected)) or any(
-            sum(any(g.uuid == uuid for g in devices(w)) for w in reported) > 1
-            for uuid in protected
-        ):
+        uuids = {uuid for uuid, _ in protected}
+        if len(uuids) != len(protected):
+            return False
+        # Worker locks are per registration. Every protected UUID must have
+        # exactly its locked owner across all clusters, including on a
+        # repeatable-read snapshot that may predate the locking read.
+        reported = await session.exec(
+            select(GPUDevice.uuid, GPUDevice.worker_id)
+            .where(GPUDevice.uuid.in_(uuids), GPUDevice.deleted_at.is_(None))
+            .distinct()
+            .limit(len(protected) + 1)
+        )
+        if set(reported.all()) != set(protected):
             return False
     # Read only deployment intent so the caller's ORM snapshot remains intact.
     current = (

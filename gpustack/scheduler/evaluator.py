@@ -22,6 +22,7 @@ from gpustack.api.exceptions import HTTPException
 from gpustack.client.worker_filesystem_client import WorkerFilesystemClient
 from gpustack.config.config import Config
 from gpustack.policies.base import ModelInstanceScheduleCandidate
+from gpustack.policies.docker_slice import matches_slice_device, slice_claim
 from gpustack.policies.worker_filters.label_matching_filter import LabelMatchingFilter
 from gpustack import envs
 from gpustack.routes.models import validate_model_in
@@ -103,6 +104,7 @@ from gpustack.utils.hub import (
 )
 from gpustack.utils.task import run_in_thread
 from gpustack.utils.profiling import time_decorator
+from gpustack.validation.docker_slice import slice_policy
 
 logger = logging.getLogger(__name__)
 
@@ -452,9 +454,6 @@ async def evaluate_model_with_cache(
             },
             backend_families=backend_families,
         )
-        from gpustack.policies.docker_slice import slice_claim
-        from gpustack.validation.docker_slice import slice_policy
-
         # Docker slicing shares one card between deployments and retirement
         # changes its availability without changing the device's status.
         cacheable = not slice_policy(model) and not any(
@@ -1077,9 +1076,6 @@ def candidate_gpus(
     """
     selector = model.gpu_selector
     selected = set(selector.gpu_ids or []) if selector else set()
-    from gpustack.policies.docker_slice import matches_slice_device
-    from gpustack.validation.docker_slice import slice_policy
-
     gpus: List[GPUDeviceStatus] = []
     for worker in workers:
         if not worker.status or not worker.status.gpu_devices:

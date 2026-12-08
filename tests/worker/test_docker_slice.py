@@ -4,6 +4,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+from docker.errors import NotFound
 from docker.types import Mount
 from gpustack_runtime.deployer import Container, ContainerMountModeEnum
 from gpustack_runtime.deployer.docker import DockerWorkloadPlan
@@ -377,6 +378,94 @@ def test_slice_workload_gives_broker_its_own_volume(monkeypatch):
     assert broker.mounts[0].volume == runner.mounts[0].volume
 
 
+def _slice_engine(client, fail_runner_start):
+    existing = {}
+    removed = []
+
+    def get(name):
+        for item in existing.values():
+            if item.name == name:
+                return item
+        raise NotFound("absent")
+
+    def create(image, detach, name, labels, **kwargs):
+        item = Mock(status="created", id=f"id-{name}", labels=labels)
+        item.name = name
+        existing[item.id] = item
+
+        def start():
+            item.status = "running"
+            if name == "slice-run-0" and fail_runner_start:
+                raise docker_slice.OperationError("lost runner start response")
+
+        def remove(force=False):
+            if item.status == "running" and not force:
+                raise docker_slice.docker.errors.APIError("still running")
+            removed.append(item.name)
+            existing.pop(item.id)
+
+        item.start.side_effect = start
+        item.remove.side_effect = remove
+        return item
+
+    def list_attempt(all, filters, **kwargs):
+        key, attempt = filters["label"].split("=", 1)
+        return [item for item in existing.values() if item.labels.get(key) == attempt]
+
+    client.containers.get.side_effect = get
+    client.containers.create.side_effect = create
+    client.containers.list.side_effect = list_attempt
+    client.api.containers.return_value = []
+    return existing, removed
+
+
+@pytest.mark.parametrize("failure", ["authority", "runner", "replacement", "engine"])
+def test_slice_rolls_back_only_this_launch_on_the_original_engine(monkeypatch, failure):
+    client = Mock()
+    client.info.return_value = {"ID": "original-engine"}
+    monkeypatch.setattr(docker_slice.DockerDeployer, "_get_client", lambda *a: client)
+    monkeypatch.setattr(docker_slice.DockerDeployer, "is_supported", lambda *a: True)
+    monkeypatch.setattr(docker_slice.DockerDeployer, "_get_image", lambda *a: "image")
+    monkeypatch.setattr(
+        docker_slice.DockerDeployer, "_find_self_container", lambda *a: None
+    )
+    monkeypatch.setattr(
+        "gpustack_runtime.deployer.docker.warn_incompatible_ascend_ranktable",
+        lambda: None,
+    )
+    monkeypatch.setattr(docker_slice, "_slice_archive", lambda broker: b"archive")
+    existing, removed = _slice_engine(client, fail_runner_start=failure == "runner")
+
+    def check():
+        broker = existing.get("id-slice-run-1")
+        if broker is None or broker.status != "running":
+            return
+        if failure == "engine":
+            client.info.return_value = {"ID": "new-engine"}
+        elif failure == "authority":
+            raise docker_slice.DockerSliceLaunchCancelled("revoked")
+
+    if failure == "replacement":
+        client.containers.create("image", True, "slice-run-0", {"generation": "other"})
+    deployer = docker_slice.DockerSliceDeployer(GPU_UUID, MEMORY_BYTES, 25, check)
+    workload = DockerWorkloadPlan(
+        name="slice",
+        labels={docker_slice.DOCKER_DAEMON_ID: "original-engine"},
+        containers=[Container(name="default", image="runner:test")],
+    )
+    with pytest.raises(docker_slice.OperationError):
+        deployer.create(workload, async_mode=False)
+    if failure == "engine":
+        assert not removed
+        client.containers.list.assert_not_called()
+    elif failure == "replacement":
+        assert set(existing) == {"id-slice-run-0"}
+        assert removed == ["slice-run-1", "slice-pause"]
+    else:
+        assert not existing
+        assert removed[-1] == "slice-pause"
+
+
 def test_slice_rechecks_for_a_gpu_cache_created_before_runner_start(monkeypatch):
     deployer = object.__new__(docker_slice.DockerSliceDeployer)
     deployer._uploaded_containers = []
@@ -392,6 +481,7 @@ def test_slice_rechecks_for_a_gpu_cache_created_before_runner_start(monkeypatch)
         containers=[Container(name="default", image="runner:test")],
     )
     runner, broker = Mock(status="created"), Mock(status="created")
+    deployer._client.containers.list.return_value = [runner, broker]
 
     def create(self, plan):
         self._uploaded_containers.extend([runner, broker])
@@ -403,7 +493,7 @@ def test_slice_rechecks_for_a_gpu_cache_created_before_runner_start(monkeypatch)
         deployer._create(workload)
     for container in (runner, broker):
         container.start.assert_not_called()
-        container.remove.assert_called_once_with()
+        container.remove.assert_called_once_with(force=True)
     deployer._client.api.containers.assert_called_once()
 
 

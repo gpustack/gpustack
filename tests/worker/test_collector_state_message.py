@@ -13,12 +13,14 @@ measure leaves a trace on the row the server and the UI already read.
 """
 
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
 from gpustack.detectors.base import GPUDetectExepction
 from gpustack.schemas.workers import WorkerCreate, WorkerStatusStored
 from gpustack.worker.collector import WorkerStatusCollector
+from gpustack.worker.docker_devices import DockerCacheInventory
 
 
 def _collector(system_info_error=None, gpu_error=None):
@@ -141,6 +143,125 @@ def test_the_initial_pass_still_skips_gpu_detection(initial):
     reported = collector.collect(initial=initial)
 
     assert "no /proc" in reported.state_message
+
+
+@pytest.mark.parametrize("daemon", ["engine-a", None])
+def test_registration_protects_opted_in_cache_pool_before_gpu_detection(
+    monkeypatch, daemon
+):
+    collector = _collector()
+    detect_gpus = collector._detector_factory.detect_gpus = Mock()
+    monkeypatch.setenv("GPUSTACK_DOCKER_SLICE_GPU_UUIDS", "GPU-test")
+    monkeypatch.setattr(
+        "gpustack.worker.collector.read_docker_daemon_id", lambda: daemon
+    )
+    inventory = Mock(return_value=DockerCacheInventory(True, False, [11]))
+    monkeypatch.setattr(
+        "gpustack.worker.collector.read_docker_cache_inventory", inventory
+    )
+
+    status = collector.collect(initial=True).status
+
+    assert status.docker_slice_cache_pool
+    assert status.docker_daemon_id == daemon
+    assert status.docker_host_transfer_cache_ids == ([11] if daemon else [])
+    detect_gpus.assert_not_called()
+
+
+def test_docker_opt_in_does_not_reserve_cache_pool_on_explicit_kubernetes(monkeypatch):
+    monkeypatch.setattr(
+        "gpustack.worker.collector.runtime_envs.GPUSTACK_RUNTIME_DEPLOY", "Kubernetes"
+    )
+    monkeypatch.setenv("GPUSTACK_DOCKER_SLICE_GPU_UUIDS", "GPU-test")
+    monkeypatch.setattr("gpustack.worker.collector.read_docker_daemon_id", lambda: None)
+
+    report = _collector().collect(initial=True)
+    assert not report.status.docker_slice_cache_pool
+    assert report.state_message is None
+
+
+def test_cache_inventory_failures_do_not_erase_known_routes_or_cross_engines(
+    monkeypatch,
+):
+    collector = _collector()
+    daemon = Mock(return_value="engine-a")
+    inventory = Mock(return_value=DockerCacheInventory(True, False, [11]))
+    monkeypatch.setattr("gpustack.worker.collector.read_docker_daemon_id", daemon)
+    monkeypatch.setattr(
+        "gpustack.worker.collector.read_docker_cache_inventory", inventory
+    )
+    assert collector.collect().status.docker_host_transfer_cache_ids == [11]
+
+    # A separate inventory client verifies the previous identity itself.
+    daemon.return_value = None
+    report = collector.collect()
+    inventory.assert_called_with("engine-a")
+    assert report.status.docker_daemon_id is None
+    assert report.status.docker_host_transfer_cache_ids == [11]
+
+    daemon.return_value = "engine-a"
+    inventory.return_value = None
+    report = collector.collect()
+    assert report.status.docker_slice_cache_pool
+    assert report.status.docker_host_transfer_cache_ids == [11]
+    assert "inventory" in report.state_message
+
+    daemon.return_value = "engine-b"
+    assert collector.collect().status.docker_host_transfer_cache_ids == []
+    daemon.return_value = "engine-a"
+    assert collector.collect().status.docker_host_transfer_cache_ids == []
+
+    inventory.return_value = DockerCacheInventory(True, False, [12])
+    assert collector.collect().status.docker_host_transfer_cache_ids == [12]
+    inventory.return_value = DockerCacheInventory(False, False, [])
+    assert collector.collect().status.docker_host_transfer_cache_ids == []
+    inventory.return_value = None
+    assert collector.collect().status.docker_host_transfer_cache_ids == []
+
+
+def test_unknown_inventory_withholds_cuda_and_expires_cached_routes(monkeypatch):
+    from gpustack.schemas.workers import GPUDeviceStatus, MemoryInfo
+
+    collector = _collector()
+    gpu = GPUDeviceStatus(
+        name="test", type="cuda", index=0, uuid="GPU-test", memory=MemoryInfo()
+    )
+    collector._detector_factory.detect_gpus = lambda: [gpu]
+    clock = Mock(return_value=5)
+    daemon = Mock(return_value="engine")
+    inventory = Mock(return_value=DockerCacheInventory(True, False, [11]))
+    monkeypatch.setattr("gpustack.worker.collector.monotonic", clock)
+    monkeypatch.setattr("gpustack.worker.collector.WORKER_STATUS_SYNC_INTERVAL", 30)
+    monkeypatch.setattr("gpustack.worker.collector.read_docker_daemon_id", daemon)
+    monkeypatch.setattr(
+        "gpustack.worker.collector.read_docker_cache_inventory", inventory
+    )
+    assert collector.collect().status.gpu_devices
+
+    inventory.return_value = None
+    clock.return_value = 35
+    report = collector.collect()
+    assert report.status.docker_host_transfer_cache_ids == [11]
+    assert report.status.gpu_devices == []
+    clock.return_value = 65
+    assert collector.collect().status.docker_host_transfer_cache_ids == []
+
+    daemon.return_value = None
+    report = collector.collect()
+    assert report.status.docker_daemon_id is None
+    assert report.status.docker_host_transfer_cache_ids == []
+    assert report.status.docker_slice_cache_pool
+    assert report.status.gpu_devices == []
+
+
+def test_unexpected_runtime_docker_deployer_logs_incompatibility(monkeypatch, caplog):
+    from gpustack.worker import docker_daemon
+
+    monkeypatch.setitem(
+        docker_daemon.runtime_deployer._DEPLOYERS_MAP, "docker", object()
+    )
+    assert docker_daemon.read_docker_daemon_id() is None
+    assert "gpustack-runtime" in caplog.text
 
 
 @pytest.mark.parametrize('initial', [True, False])

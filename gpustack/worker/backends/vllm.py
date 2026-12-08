@@ -259,11 +259,15 @@ class VLLMServer(InferenceServer):
             None,
         )
         if (requested is None) != (claim is None):
-            raise RuntimeError("Docker GPU slice request and allocation do not match")
+            raise RuntimeError(
+                f"Docker GPU slice request present={requested is not None}, "
+                f"allocation present={claim is not None}"
+            )
         if claim is not None:
             if claim.compute_percent != requested.compute_percent:
                 raise RuntimeError(
-                    "Docker GPU slice request and allocation do not match"
+                    f"Docker GPU slice requested {requested.compute_percent}% compute, "
+                    f"allocated {claim.compute_percent}%"
                 )
             self._check_docker_slice_authority(claim)
             devices = self._get_selected_gpu_devices()
