@@ -3,7 +3,7 @@ from gpustack.schemas.pd_mode_resolution import (
     PDModeIneligibleCode,
     PDModeUnresolvedCode,
 )
-from gpustack.server.pd_mode_resolver import resolve_pd_mode
+from gpustack.server.pd.mode_resolver import resolve_pd_mode
 
 VLLM = BackendEnum.VLLM.value
 SGLANG = BackendEnum.SGLANG.value
@@ -128,7 +128,7 @@ def test_unknown_accelerators_decide_nothing_and_disable_nothing():
 
 
 def get_backends(name):
-    from gpustack.server.pd_mode_catalog import get_pd_mode
+    from gpustack.server.pd.mode_catalog import get_pd_mode
 
     mode = get_pd_mode(name)
     return mode.backends if mode else None

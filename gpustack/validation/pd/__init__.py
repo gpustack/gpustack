@@ -9,6 +9,7 @@ from typing import Optional, Union, Mapping
 
 from sqlmodel.ext.asyncio.session import AsyncSession
 
+from gpustack.api.exceptions import BadRequestException
 from gpustack.schemas.models import Model, ModelCreate, ModelSpecBase, ModelUpdate
 from gpustack.utils.envs import should_skip_model_evaluation
 
@@ -21,6 +22,8 @@ async def validate_pd_config(
     cluster_id: Optional[int] = None,
     stored: Optional[Model] = None,
     owner_principal_id: Optional[int] = None,
+    plan_verified: bool = False,
+    for_evaluation: bool = False,
 ) -> None:
     """Validate the effective PD configuration before accepting a deployment.
 
@@ -29,6 +32,11 @@ async def validate_pd_config(
         model_in: The submitted deployment specification.
         cluster_id: The cluster selected by the caller.
         stored: The stored deployment supplying omitted update fields.
+        owner_principal_id: The deployment owner when there is no stored row.
+        plan_verified: Set only after the server has verified the execution plan
+            for the effective deployment. This skips the legacy PD option and
+            runtime compatibility checks.
+        for_evaluation: The read-only resource check can run before a plan is confirmed.
     """
     from gpustack.validation.pd.pairing import validate_role_pairing
     from gpustack.validation.pd.placement import validate_gather_layer
@@ -39,16 +47,14 @@ async def validate_pd_config(
     )
 
     from gpustack.validation.pd.common import effective_model_spec
-    from gpustack.utils.pd_router_launch import (
-        resolve_router_launch,
-        router_backend_definition,
-    )
+    from gpustack.utils.pd_router_launch import resolve_router_launch
     from gpustack.schemas.models import find_role
-    from gpustack.server.pd_mode_catalog import get_pd_mode
+    from gpustack.server.pd.mode_catalog import get_pd_mode
     from gpustack.schemas.pd_modes import PDRouterProtocolEnum
-    from gpustack.api.exceptions import BadRequestException
 
     effective = effective_model_spec(model_in, stored)
+    if not plan_verified and not for_evaluation:
+        _validate_legacy_pd_options(effective, stored=stored)
     scope = (
         getattr(stored, 'owner_principal_id', None) if stored else owner_principal_id
     )
@@ -56,11 +62,9 @@ async def validate_pd_config(
     # supplies neither a stored model nor an explicit admission scope.
     if scope is not None:
         effective = effective.model_copy(update={'owner_principal_id': scope})
-    backend = await router_backend_definition(session, effective)
     validate_roles(
         model_in,
         stored=stored,
-        router_backend=backend,
         backend_families=backend_families,
     )
     if effective.disaggregation and find_role(effective, 'router'):
@@ -70,10 +74,12 @@ async def validate_pd_config(
             and mode.router
             and mode.router.protocol != PDRouterProtocolEnum.USER_PROVIDED
         )
-        if not has_default and not resolve_router_launch(effective, backend).command:
-            raise BadRequestException(
-                message="Router requires a command from its role or selected backend."
-            )
+        if not has_default:
+            launch = resolve_router_launch(effective)
+            if not (launch.command or launch.entrypoint):
+                raise BadRequestException(
+                    message="Router requires a command or entrypoint from its role."
+                )
     skip_evaluation = should_skip_model_evaluation(effective.env)
     config = (
         None
@@ -89,7 +95,7 @@ async def validate_pd_config(
         skip_compatibility=skip_evaluation,
         backend_families=backend_families,
     )
-    if not skip_evaluation:
+    if not skip_evaluation and not plan_verified:
         await validate_pd_mode_runtime(
             session,
             model_in,
@@ -104,3 +110,48 @@ async def validate_pd_config(
         stored=stored,
         backend_families=backend_families,
     )
+
+
+def _validate_legacy_pd_options(
+    model: ModelSpecBase, *, stored: Optional[Model] = None
+) -> None:
+    from gpustack.schemas.inference_backend import is_built_in_pd_router
+    from gpustack.schemas.models import find_role
+    from gpustack.utils.pd_router_launch import is_native_vllm_router_selection
+
+    disaggregation = model.disaggregation
+    if disaggregation is None:
+        return
+    for name, selected in (
+        ("E/P/D", disaggregation.topology == "epd"),
+        ("Enabling PD recipe features", bool(disaggregation.features)),
+    ):
+        if selected:
+            raise BadRequestException(
+                message=f"{name} requires a versioned execution plan."
+            )
+    for role in model.roles or []:
+        if role.name == "router":
+            previous = find_role(stored, "router") if stored else None
+            fields = ("backend", "backend_version", "image_name", "run_command")
+            unchanged = previous is not None and all(
+                getattr(previous, field) == getattr(role, field) for field in fields
+            )
+            if not unchanged:
+                if role.backend == "sgl-router":
+                    raise BadRequestException(
+                        message="Selecting sgl-router requires a versioned execution plan."
+                    )
+                if is_native_vllm_router_selection(role):
+                    raise BadRequestException(
+                        message="Selecting standalone vLLM Router requires a versioned execution plan."
+                    )
+                if is_built_in_pd_router(role.backend):
+                    raise BadRequestException(
+                        message=f"Selecting {role.backend} requires a versioned execution plan."
+                    )
+        suppressions = role.default_suppressions
+        if suppressions and (suppressions.backend_parameters or suppressions.env):
+            raise BadRequestException(
+                message=f"Suppressing defaults for '{role.name}' requires a versioned execution plan."
+            )

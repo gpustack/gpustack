@@ -321,6 +321,25 @@ def test_motor_variants_require_a_unique_match_or_priority():
     assert preferred.image.image == second['image']
 
 
+def test_motor_prefers_newest_release_when_program_version_matches():
+    b1 = motor_image(digest='1')
+    b2 = motor_image(digest='2')
+    b2['release'] = '3.3.0b2'
+    b2['image'] = b2['image'].replace(
+        '3.3.0b1-vllm_ascend0.32.0rc1', '3.3.0b2-vllm_ascend0.34.0rc1'
+    )
+    b2['motor']['engine_version'] = '0.34.0rc1'
+    ga = motor_image(digest='3')
+    ga['release'] = '3.3.0'
+    ga['image'] = ga['image'].replace('3.3.0b1-', '3.3.0-')
+    engines = [('vllm-ascend', '0.30.0', 'a2')]
+
+    selected_ga = catalog(b1, b2, ga).select('MindIE-Motor', engines=engines)
+    assert selected_ga.image.release == '3.3.0'
+    selected_b2 = catalog(b1, b2).select('MindIE-Motor', engines=engines)
+    assert selected_b2.image.release == '3.3.0b2'
+
+
 @pytest.mark.parametrize(
     'rows,error',
     [

@@ -1,7 +1,13 @@
 from enum import Enum
-from typing import Dict, List, Optional
+from typing import Dict, List, Literal, Optional
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field, field_validator, model_validator
+
+from gpustack.schemas.models import ModelSpecBase, PDCommitContext, RoleResources
+from gpustack.schemas.pd_modes import PDMode, PDPortSpec, PDRecipeFeature
+
+PD_EXECUTION_SCHEMA_VERSION = 1
+VLLM_KV_EVENT_WRAPPER = "gpustack-vllm-kv-events"
 
 
 class PDModeUnresolvedCode(str, Enum):
@@ -121,3 +127,160 @@ class PDModeResolution(BaseModel):
     """Everything the cluster's workers report. Empty means unknown."""
 
     options: List[PDModeEligibility] = []
+
+
+class PDDeploymentSpec(ModelSpecBase):
+    cluster_id: Optional[int] = Field(default=None, ge=1)
+
+    @model_validator(mode="after")
+    def set_defaults(self):
+        # Only normalize this field when the caller included it in the patch.
+        if "distributed_inference_across_workers" in self.model_fields_set:
+            return super().set_defaults()
+        return self
+
+
+class PDDeploymentResolveRequest(BaseModel):
+    deployment: PDDeploymentSpec
+    model_id: Optional[int] = Field(default=None, ge=1)
+
+
+class PDBundleArtifact(BaseModel):
+    name: str
+    version: str
+    entrypoint: str
+    args: List[str] = Field(default_factory=list)
+    launch_mode: Optional[str] = None
+    cli_flags: Optional[List[str]] = None
+    ports: Optional[List[PDPortSpec]] = None
+
+
+class PDDependencyProbe(BaseModel):
+    schema_version: int
+    status: str
+    checked: List[str]
+    mapping_digest: str
+    image_manifest_digest: Optional[str] = None
+    platform: str
+    source_revision: str
+
+
+class PDImageArtifact(BaseModel):
+    image_name: str
+    platform: Optional[str] = None
+    manifest_digest: Optional[str] = None
+    index_digest: Optional[str] = None
+    dependencies: Dict[str, str] = Field(default_factory=dict)
+    dependency_probe: Optional[PDDependencyProbe] = None
+    bundles: Optional[List[PDBundleArtifact]] = None
+
+    @property
+    def pull_reference(self) -> str:
+        """Pull by the versioned image reference rather than forcing a digest."""
+        return self.image_name
+
+
+class PDResolvedRole(BaseModel):
+    backend: Optional[str] = None
+    backend_version: Optional[str] = None
+    image_name: Optional[str] = None
+    run_command: Optional[str] = None
+    entrypoint: Optional[List[str]] = None
+    backend_parameters: List[str] = Field(default_factory=list)
+    env: Dict[str, str] = Field(default_factory=dict)
+    command_source: str
+    image_source: Optional[str] = None
+    parameter_sources: Dict[str, str] = Field(default_factory=dict)
+    env_sources: Dict[str, str] = Field(default_factory=dict)
+    required_args: List[str] = Field(default_factory=list)
+    required_env: Dict[str, str] = Field(default_factory=dict)
+    peer_defaults: List[str] = Field(default_factory=list)
+    """Editable preview templates for generated Router peer arguments."""
+    launch_preview: List[str] = Field(default_factory=list)
+    """Deterministic effective CLI argv preview without scheduling placeholders."""
+    ports: List[PDPortSpec] = Field(default_factory=list)
+    artifact: Optional[PDImageArtifact] = None
+    bundle: Optional[PDBundleArtifact] = None
+    health_check_path: Optional[str] = None
+    resources: Optional[RoleResources] = None
+    capabilities: List[str] = Field(default_factory=list)
+    common_parameters: List[str] = Field(default_factory=list)
+
+    @field_validator('common_parameters', mode='before')
+    @classmethod
+    def _read_legacy_parameter_hints(cls, value):
+        # Older deployment revisions stored structured hints alongside flags.
+        if not isinstance(value, list):
+            return value
+        return [
+            hint.get('flag', hint) if isinstance(hint, dict) else hint for hint in value
+        ]
+
+    @property
+    def pull_reference(self) -> Optional[str]:
+        """Pull by the resolved image reference, preserving any explicit digest."""
+        if self.image_name:
+            return self.image_name
+        return self.artifact.pull_reference if self.artifact else None
+
+
+class PDDeploymentPlan(BaseModel):
+    schema_version: Literal[1] = PD_EXECUTION_SCHEMA_VERSION
+    mode: str
+    topology: Literal['pd', 'epd']
+    router: str
+    vendor: Optional[str] = None
+    features: List[str] = Field(default_factory=list)
+    catalog_digest: str
+    mode_spec: PDMode
+    roles: Dict[str, PDResolvedRole]
+
+
+PDResolutionStatus = Literal['satisfied', 'mismatch', 'needs_confirmation']
+
+
+class PDResolutionReason(BaseModel):
+    code: str
+    message: str
+    role: Optional[str] = None
+    setting: Optional[str] = None
+    params: Optional[Dict[str, str]] = None
+
+
+class PDDeploymentCandidate(BaseModel):
+    router: str
+    status: PDResolutionStatus
+    reasons: List[PDResolutionReason] = Field(default_factory=list)
+    role_versions: Dict[str, Optional[str]] = Field(default_factory=dict)
+
+
+class PDDeploymentResolution(BaseModel):
+    status: PDResolutionStatus
+    plan: Optional[PDDeploymentPlan] = None
+    candidates: List[PDDeploymentCandidate] = Field(default_factory=list)
+    reasons: List[PDResolutionReason] = Field(default_factory=list)
+    available_features: List[str] = Field(default_factory=list)
+    can_commit: bool = False
+    preview_token: Optional[str] = None
+    commit_context: Optional[PDCommitContext] = None
+
+
+class PDRecipeListItem(BaseModel):
+    mode: str
+    display_name: Optional[str] = None
+    hardware: List[str]
+    engine: List[str]
+    transport: Optional[str] = None
+    topology: str
+    router: str
+    default: bool
+    status: Literal['active', 'deprecated'] = 'active'
+    note: Optional[str] = None
+    requires: Dict[str, str] = Field(default_factory=dict)
+    features: Dict[str, PDRecipeFeature] = Field(default_factory=dict)
+    mode_spec: PDMode
+
+
+class PDRecipeList(BaseModel):
+    items: List[PDRecipeListItem]
+    facets: Dict[str, Dict[str, int]]

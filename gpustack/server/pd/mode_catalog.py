@@ -1,10 +1,15 @@
 import logging
+from collections import Counter
 from importlib.resources import files
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 import yaml
 
 from gpustack.schemas.models import PDModeEnum
+from gpustack.schemas.pd_mode_resolution import (
+    PDRecipeList,
+    PDRecipeListItem,
+)
 from gpustack.schemas.pd_modes import (
     PDComposedCache,
     PDKVLease,
@@ -12,10 +17,17 @@ from gpustack.schemas.pd_modes import (
     PDModeCatalog,
     PDNetDevicePlaneEnum,
     PDPairingToggle,
+    PDRecipe,
     PDTransferMetrics,
     PDRouterProtocolEnum,
     iter_placeholders,
 )
+from gpustack.server.pd.recipe_features import (
+    PD_FEATURE_CAPABILITIES,
+    apply_pd_recipe_features,
+)
+from gpustack.utils.version import version_in_range
+from gpustack.utils.command import find_last_parameter
 
 logger = logging.getLogger(__name__)
 
@@ -54,7 +66,8 @@ def load_pd_mode_catalog(reload: bool = False) -> PDModeCatalog:
     except yaml.YAMLError as e:
         raise PDModeCatalogError(f"{_ASSET_NAME} is not valid YAML: {e}") from e
 
-    _catalog = parse_pd_mode_catalog(raw)
+    catalog = parse_pd_mode_catalog(raw)
+    _catalog = catalog
     logger.debug(f"Loaded {len(_catalog.modes)} PD modes from {_ASSET_NAME}")
     return _catalog
 
@@ -76,11 +89,13 @@ def parse_pd_mode_catalog(raw: Any) -> PDModeCatalog:
     pairing_toggles = _parse_pairing_toggles(raw.get("pairing_toggles"))
     transfer_metrics = _parse_transfer_metrics(raw.get("kv_transfer_metrics"), leases)
     modes: List[PDMode] = []
+    recipes: Dict[str, List[PDRecipe]] = {}
     for entry in raw.get("modes") or []:
         if not isinstance(entry, dict):
             raise PDModeCatalogError(f"mode entries must be mappings, got {entry!r}")
         entry = dict(entry)
         name = entry.get("name")
+        recipe_data = entry.pop('recipes', [])
         reference = entry.get("kv_lease")
         if isinstance(reference, str):
             lease = leases.get(reference)
@@ -95,7 +110,9 @@ def parse_pd_mode_catalog(raw: Any) -> PDModeCatalog:
             # names the transport twice and the two can never disagree.
             entry["transfer_metrics"] = transfer_metrics.get(reference)
         try:
-            modes.append(PDMode(**entry))
+            mode = PDMode(**entry)
+            modes.append(mode)
+            recipes[mode.name] = _parse_recipes(recipe_data, mode)
         except Exception as e:
             raise PDModeCatalogError(f"mode '{name}' is invalid: {e}") from e
 
@@ -113,7 +130,297 @@ def parse_pd_mode_catalog(raw: Any) -> PDModeCatalog:
         pairing_toggles=pairing_toggles,
         kv_transfer_metrics=transfer_metrics,
         modes=modes,
+        recipes=recipes,
     )
+
+
+def _parse_recipes(raw: List[dict], mode: PDMode) -> List[PDRecipe]:
+    recipes = []
+    for entry in raw:
+        if not isinstance(entry, dict):
+            raise ValueError(f"recipe entries must be mappings, got {entry!r}")
+        recipes.append(PDRecipe.model_validate(_parse_recipe_entry(mode, entry)))
+
+    keys = {(recipe.topology, recipe.router) for recipe in recipes}
+    defaults = [recipe.topology for recipe in recipes if recipe.default]
+    if len(keys) != len(recipes) or len(defaults) != len(set(defaults)):
+        raise ValueError('duplicate recipe identity or default Router')
+    for recipe in recipes:
+        _validate_recipe(recipe, mode)
+    return recipes
+
+
+def _parse_recipe_entry(mode: PDMode, entry: dict) -> dict:
+    data = dict(entry)
+    if 'revisions' in data:
+        raise ValueError(
+            'recipe revisions are no longer supported; declare flat recipes'
+        )
+    build = data.pop('build', None)
+    router_override = data.pop('router_spec', None)
+    if data.get('vllm_stock_kv_router_versions') is not None and (
+        data.get('router') != 'vLLM Router'
+        or mode.name not in ('vllm-nixl', 'vllm-ascend-mooncake')
+    ):
+        raise ValueError(
+            'vLLM stock KV Router range requires a vLLM Router recipe on '
+            'vllm-nixl or vllm-ascend-mooncake'
+        )
+    if build is not None and 'mode_spec' in data:
+        raise ValueError('build and mode_spec are mutually exclusive')
+    if 'mode_spec' in data:
+        if router_override is not None:
+            raise ValueError('router_spec cannot override an explicit mode_spec')
+        return data
+
+    build = build or 'base'
+    if build == 'sglang_epd':
+        if (data.get('router') == 'sgl-router') != (router_override is not None):
+            raise ValueError('SGLang E/P/D requires a matching Router declaration')
+        spec = _sglang_epd_spec(mode, data)
+        data['mode_spec'] = _sglang_router_spec(spec, data, router_override)
+        return data
+    if build == 'motor':
+        from gpustack.server.pd.motor_config import motor_mode_spec
+
+        if router_override is not None or data.get('router') != 'MindIE-Motor':
+            raise ValueError('Motor requires its own Router recipe')
+        data['mode_spec'] = motor_mode_spec(mode)
+        return data
+    if build == 'base':
+        data['mode_spec'] = _sglang_router_spec(mode, data, router_override)
+        return data
+    raise ValueError(f'unknown recipe build {build!r}')
+
+
+def _sglang_epd_spec(mode: PDMode, recipe: dict) -> PDMode:
+    from gpustack.schemas.pd_modes import PDModeRole, PDPortSpec
+
+    if (
+        mode.name not in ('sglang-mooncake', 'sglang-nixl')
+        or recipe.get('topology') != 'epd'
+        or recipe.get('router') not in ('SGLang Model Gateway', 'sgl-router')
+    ):
+        raise ValueError('SGLang Encoder discovery requires an SGLang E/P/D recipe')
+    spec = mode.model_copy(deep=True)
+    transfer = ['--encoder-transfer-backend', 'zmq_to_scheduler']
+    spec.roles['encoder'] = PDModeRole(args=['--encoder-only', *transfer])
+    prefill = spec.roles['prefill']
+    prefill.ports.append(
+        PDPortSpec(name='encoder_bootstrap', count=1, inject_to='args')
+    )
+    prefill.args.extend(
+        [
+            '--language-only',
+            '--encoder-bootstrap-port',
+            '{{ports.encoder_bootstrap}}',
+            *transfer,
+        ]
+    )
+    return PDMode.model_validate(spec.model_dump())
+
+
+def _sglang_router_spec(mode: PDMode, recipe: dict, router: Optional[dict]) -> PDMode:
+    if router is None:
+        return mode
+    if recipe.get('router') != 'sgl-router' or mode.name not in (
+        'sglang-mooncake',
+        'sglang-nixl',
+    ):
+        raise ValueError('router_spec only applies to a native SGLang Router recipe')
+    return PDMode.model_validate({**mode.model_dump(), 'router': router})
+
+
+def _validate_version_requirements(
+    requirements: Dict[str, str], roles: Set[str], context: str
+) -> None:
+    for role, version_range in requirements.items():
+        if role not in roles:
+            raise ValueError(f'{context} names unknown role {role!r}')
+        if any(
+            version_in_range('0', constraint) is None
+            for constraint in version_range.split(',')
+        ):
+            raise ValueError(
+                f'invalid version range {version_range!r} for role {role!r}'
+            )
+
+
+def _validate_recipe(recipe: PDRecipe, mode: PDMode) -> None:
+    if recipe.router not in {
+        'vLLM Router',
+        'SGLang Model Gateway',
+        'sgl-router',
+        'MindIE-Motor',
+        'Custom',
+    }:
+        raise ValueError(f'unknown Router {recipe.router!r}')
+    if recipe.default and recipe.status != 'active':
+        raise ValueError('default recipe must have active status')
+    engines = {'prefill', 'decode'} | (
+        {'encoder'} if recipe.topology == 'epd' else set()
+    )
+    roles = engines | {'router'}
+    spec = recipe.mode_spec
+    for field in ('name', 'backends', 'gpu_filters', 'transport'):
+        if getattr(spec, field) != getattr(mode, field):
+            raise ValueError(f'recipe cannot change mode {field}')
+    if spec.router is None or (mode.backends and set(spec.roles) != engines):
+        raise ValueError('recipe roles must match the topology')
+    _validate_version_requirements(recipe.requires, roles, 'version requirement')
+    _validate_recipe_features(recipe)
+
+
+def _validate_recipe_features(recipe: PDRecipe) -> None:
+    roles = set(recipe.mode_spec.roles) | {'router'}
+    for name, feature in recipe.features.items():
+        _validate_version_requirements(
+            feature.requires.versions, roles, f'feature {name!r} version requirement'
+        )
+        for role, requirement in feature.requires.roles.items():
+            if role not in roles:
+                raise ValueError(f'feature {name!r} names undeclared role {role!r}')
+            unknown = set(requirement.capabilities) - PD_FEATURE_CAPABILITIES
+            if unknown:
+                raise ValueError(
+                    f'feature {name!r} uses unknown capabilities {sorted(unknown)}'
+                )
+        for clause in feature.when:
+            _validate_version_requirements(
+                clause.condition.versions,
+                roles,
+                f'feature {name!r} when.versions',
+            )
+            for flag in clause.condition.router_flags:
+                if not flag.startswith('--'):
+                    raise ValueError(
+                        f'feature {name!r} when.router_flags must use --flag syntax, '
+                        f'got {flag!r}'
+                    )
+        apply_pd_recipe_features(recipe, [name])
+        if feature.when:
+            apply_pd_recipe_features(recipe, [name], apply_all_when=True)
+
+
+def _recipe_facets(recipe: PDRecipe):
+    mode = recipe.mode_spec
+    connectors = set(mode.connector_variants.values())
+    for engine_role in mode.roles.values():
+        connector = engine_role.connector.get('kv_connector') or find_last_parameter(
+            engine_role.args, ['disaggregation-transfer-backend']
+        )
+        if connector and not any(iter_placeholders(connector)):
+            connectors.add(connector)
+    roles = [*mode.roles, 'router']
+    if (
+        mode.router
+        and mode.router.adapter == 'motor_v1'
+        and 'kv_event_routing' in recipe.features
+    ):
+        roles.append('kv-conductor')
+    return {
+        'status': [recipe.status],
+        'role': roles,
+        'connector': sorted(connectors),
+        'feature': list(recipe.features),
+    }
+
+
+def _hits(facets, filters):
+    return all(
+        value.casefold() in {item.casefold() for item in facets[key]}
+        for key, value in filters.items()
+        if key in facets
+    )
+
+
+def _matches_engine_version(recipe: PDRecipe, value: Optional[str]) -> bool:
+    if not value:
+        return True
+    name, separator, version = value.rpartition(' ')
+    mode = recipe.mode_spec
+    if separator and name.casefold() not in {
+        backend.casefold() for backend in mode.backends
+    }:
+        return False
+    conditions = [
+        condition
+        for role in ('prefill', 'decode')
+        if (condition := recipe.requires.get(role) or mode.backend_versions)
+    ]
+    return bool(conditions) and all(
+        version_in_range(version, condition) is True for condition in conditions
+    )
+
+
+def search_pd_recipes(**filters: Optional[str]) -> PDRecipeList:
+    """Search recipe identities and match filters on each recipe."""
+    catalog = load_pd_mode_catalog()
+    requested = {
+        key: value.strip() for key, value in filters.items() if value and value.strip()
+    }
+    items = []
+    counts = {
+        key: Counter()
+        for key in (
+            'hardware',
+            'engine',
+            'transport',
+            'topology',
+            'router',
+            'status',
+            'role',
+            'connector',
+            'feature',
+        )
+    }
+    for mode in catalog.modes:
+        for recipe in catalog.recipes[mode.name]:
+            facets = {
+                'hardware': (
+                    list(mode.gpu_filters.vendor or []) if mode.gpu_filters else []
+                ),
+                'engine': mode.backends,
+                'transport': [mode.transport] if mode.transport else [],
+                'topology': [recipe.topology],
+                'router': [recipe.router],
+            }
+            searchable = ' '.join(
+                [mode.name, mode.display_name or '', recipe.router]
+            ).casefold()
+            if (
+                not _hits(facets, requested)
+                or requested.get('q', '').casefold() not in searchable
+            ):
+                continue
+            recipe_facets = _recipe_facets(recipe)
+            if not _hits(recipe_facets, requested) or not _matches_engine_version(
+                recipe, requested.get('version')
+            ):
+                continue
+            items.append(
+                PDRecipeListItem(
+                    mode=mode.name,
+                    display_name=mode.display_name,
+                    hardware=facets['hardware'],
+                    engine=mode.backends,
+                    transport=mode.transport,
+                    topology=recipe.topology,
+                    router=recipe.router,
+                    default=recipe.default,
+                    status=recipe.status,
+                    note=recipe.note,
+                    requires=dict(recipe.requires),
+                    features={
+                        key: val.model_copy(deep=True)
+                        for key, val in recipe.features.items()
+                    },
+                    mode_spec=recipe.mode_spec.model_copy(deep=True),
+                )
+            )
+            for key, values in {**facets, **recipe_facets}.items():
+                counts[key].update(values)
+    return PDRecipeList(items=items, facets=counts)
 
 
 def _parse_pairing_toggles(raw: Any) -> List[PDPairingToggle]:
@@ -542,6 +849,17 @@ def get_pd_mode(name: str) -> Optional[PDMode]:
     return load_pd_mode_catalog().mode(name)
 
 
+def pd_mode_for_model(model) -> Optional[PDMode]:
+    """Read the launch recipe for a bound deployment or a legacy mode."""
+    frozen = getattr(model, "_frozen_pd_mode", None)
+    if frozen is not None:
+        return frozen
+    disaggregation = getattr(model, "disaggregation", None)
+    return (
+        get_pd_mode(disaggregation.mode.value) if disaggregation is not None else None
+    )
+
+
 def get_kv_leases() -> Dict[str, PDKVLease]:
     """Every connector's lease window, including connectors no shipped mode
     uses (MoRIIO) — which is the point of the whole-registry accessor, since a
@@ -573,3 +891,20 @@ def get_composed_cache(backend: str) -> Optional[PDComposedCache]:
     the PD connector, or None when it declares nothing — which is the answer
     for an engine that never composes the two."""
     return load_pd_mode_catalog().composed_cache.get(backend)
+
+
+def vllm_stock_kv_router_versions(mode_name: Optional[str] = None) -> List[str]:
+    """Return declared stock vLLM KV Router version specifiers from the catalog."""
+    catalog = load_pd_mode_catalog()
+    modes = [mode_name] if mode_name is not None else list(catalog.recipes)
+    specifiers: List[str] = []
+    for name in modes:
+        for recipe in catalog.recipes.get(name, []):
+            if recipe.router != 'vLLM Router':
+                continue
+            if (
+                recipe.vllm_stock_kv_router_versions
+                and recipe.vllm_stock_kv_router_versions not in specifiers
+            ):
+                specifiers.append(recipe.vllm_stock_kv_router_versions)
+    return specifiers

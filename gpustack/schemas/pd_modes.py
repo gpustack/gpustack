@@ -2,9 +2,12 @@ import re
 from enum import Enum
 from typing import Any, Dict, Iterator, List, Literal, Optional, Union
 
-from pydantic import BaseModel, model_validator
+from packaging.specifiers import InvalidSpecifier, SpecifierSet
+from packaging.version import InvalidVersion
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from gpustack.schemas.gpu_filters import GPUFilters
+from gpustack.schemas.motor_artifacts import MotorRecipeImage
 
 _PLACEHOLDER_OCCURRENCE = re.compile(r"\{\{.*?\}\}")
 """Any {{...}} run, valid or not — the validator's discovery pass."""
@@ -81,6 +84,9 @@ class PDPeerStyleEnum(str, Enum):
 
     PARALLEL_LISTS = "parallel_lists"
     """--prefiller-hosts a b --prefiller-ports 1 2 (vllm-ascend's proxy example)."""
+
+    SGLANG_WORKER_URLS = "sglang_worker_urls"
+    """One --worker-urls list with static SGLang Prefill and Decode endpoints."""
 
     USER_PROVIDED = "user_provided"
     """The platform renders nothing; the image and command are the user's.
@@ -438,6 +444,35 @@ class PDModeRole(BaseModel):
         return [port.name for port in self.ports]
 
 
+class PDPeerJSONField(BaseModel):
+    """Expand one role's peers into a JSON array or a keyed JSON object."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    each: Literal["encoder", "prefill", "decode"]
+    value: str = Field(min_length=1)
+    key: Optional[str] = Field(default=None, min_length=1)
+
+    @model_validator(mode="after")
+    def check_peer_scope(self) -> "PDPeerJSONField":
+        for occurrence in iter_placeholders((self.key, self.value)):
+            if not re.fullmatch(
+                r"\{\{peer\.(?:ip|port|ports\.[A-Za-z_][A-Za-z_0-9]*)\}\}",
+                occurrence,
+            ):
+                raise ValueError(f"invalid peer placeholder {occurrence}")
+        return self
+
+
+class PDPeerJSONArg(BaseModel):
+    """A flag followed by a single JSON argv element assembled from peers."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    flag: str = Field(pattern=r"^--[A-Za-z0-9][A-Za-z_0-9-]*$")
+    value: Dict[str, PDPeerJSONField] = Field(min_length=1)
+
+
 class PDRouterPeers(BaseModel):
     """How the group's peer addresses reach the router's command line."""
 
@@ -449,6 +484,22 @@ class PDRouterPeers(BaseModel):
     port_flag}."""
 
     decode: Dict[str, str] = {}
+
+    json_args: List[PDPeerJSONArg] = []
+    """Additional peer arguments appended after the style-specific flags."""
+
+    @property
+    def required_roles(self) -> List[str]:
+        """Roles whose active endpoints are needed to render the arguments."""
+        if self.style == PDPeerStyleEnum.USER_PROVIDED:
+            return []
+        if self.style == PDPeerStyleEnum.SGLANG_WORKER_URLS:
+            return ["prefill", "decode"]
+        roles = [role for role in ("prefill", "decode") if getattr(self, role)]
+        roles.extend(
+            field.each for arg in self.json_args for field in arg.value.values()
+        )
+        return list(dict.fromkeys(roles))
 
 
 class PDRouterCapabilities(BaseModel):
@@ -648,6 +699,7 @@ class PDRouter(BaseModel):
     """
 
     protocol: PDRouterProtocolEnum
+    adapter: Optional[Literal["motor_v1"]] = None
 
     image: Optional[str] = None
     ports: List[PDPortSpec] = []
@@ -706,36 +758,52 @@ class PDRouter(BaseModel):
     back to process liveness."""
 
     @property
+    def vllm_kv_events(self) -> bool:
+        """Detect the managed native vLLM Events invocation compiled by the feature."""
+        from gpustack.utils.command import find_last_parameter
+
+        if self.protocol != PDRouterProtocolEnum.TWO_HOP:
+            return False
+        if "--enable-igw" in self.connection_args:
+            return (
+                find_last_parameter(self.connection_args, ["policy"], tokenized=True)
+                == "kv_aware"
+            )
+        return (
+            "--epd-config" in self.platform_owned_flags
+            and find_last_parameter(
+                self.connection_args, ["prefill-policy"], tokenized=True
+            )
+            == "kv_aware"
+        )
+
+    @property
+    def sglang_kv_events(self) -> bool:
+        """Whether this native SGLang launch consumes published KV events."""
+        return bool(
+            self.peers
+            and self.peers.style == PDPeerStyleEnum.SGLANG_WORKER_URLS
+            and "--tokenizer-path" in self.connection_args
+        )
+
+    @property
     def platform_owned_flags(self) -> List[str]:
-        """The flag names a deployment may not set — the blacklist, derived.
+        """Peer flags generated from the active placement by default.
 
-        **Only the peer flags.** They live in ``peers`` rather than in
-        ``connection_args`` because the renderer appends one per member after
-        the declared command, and they are here because they are the one part
-        a user value cannot override: ``--prefill`` and ``--decode`` are
-        ``action="append"`` in both shipped routers, so a second one does not
-        replace the injected peers — it adds one the router forwards to and
-        cannot reach, and that member simply never gets traffic.
-
-        ``connection_args`` is deliberately not in here, for the same reason
-        ``tunable_args`` is not: repeated flags are last-wins for all of them,
-        a deployment's own parameters are appended after the declared command,
-        and so setting one simply overrides it. Listing them would make the
-        router's connection flags the only injected parameters a user cannot
-        edit, while the rest of the form says "GPUStack fills this in, and you
-        may change it". Breaking the router by mis-editing ``--port`` is the
-        user's to own.
-
-        Only long-form tokens would have counted anyway: a value that happens
-        to start with ``--`` would be a value, not a flag.
+        A recipe declares each flag in the peer section. A deployment may
+        replace or suppress it, in which case the renderer omits the generated
+        values so repeatable peer flags do not add extra upstreams.
         """
         flags: List[str] = []
         if self.peers is not None:
+            if self.peers.style == PDPeerStyleEnum.SGLANG_WORKER_URLS:
+                return ["--worker-urls"]
             for spec in (self.peers.prefill, self.peers.decode):
                 for key in ("flag", "host_flag", "port_flag"):
                     value = spec.get(key)
                     if value and value.startswith("--"):
                         flags.append(value)
+            flags.extend(arg.flag for arg in self.peers.json_args)
         return flags
 
     @model_validator(mode="after")
@@ -770,9 +838,8 @@ class PDRouter(BaseModel):
         overlap = sorted(set(flags) & set(self.platform_owned_flags))
         if overlap:
             raise ValueError(
-                f"flags declared both platform-owned and tunable: {overlap} — "
-                "a flag the platform renders from placement facts cannot also "
-                "be offered for editing"
+                f"flags declared both platform-owned and tunable: {overlap}. "
+                "Declare each generated peer flag only under peers."
             )
         return self
 
@@ -810,6 +877,49 @@ class PDRouter(BaseModel):
             raise ValueError("restart membership requires a managed router")
         return self
 
+    @model_validator(mode="after")
+    def check_sglang_worker_urls(self) -> "PDRouter":
+        peers = self.peers
+        if peers is None or peers.style != PDPeerStyleEnum.SGLANG_WORKER_URLS:
+            return self
+        if (
+            self.protocol != PDRouterProtocolEnum.SAME_DISPATCH
+            or self.membership_update != PDRouterMembershipUpdateEnum.RESTART
+            or self.health_path != "/readyz"
+            or peers.prefill
+            or peers.decode
+            or peers.json_args
+        ):
+            raise ValueError("native SGLang Router uses static workers and /readyz")
+        if any(arg.split("=", 1)[0] == "--worker-urls" for arg in self.command):
+            raise ValueError("native SGLang Router worker URLs come from placement")
+        return self
+
+    @model_validator(mode="after")
+    def check_json_peer_args(self) -> "PDRouter":
+        if self.peers is None or not self.peers.json_args:
+            return self
+        if (
+            self.protocol == PDRouterProtocolEnum.USER_PROVIDED
+            or self.peers.style == PDPeerStyleEnum.USER_PROVIDED
+            or self.membership_update == PDRouterMembershipUpdateEnum.DYNAMIC
+        ):
+            raise ValueError("JSON peer arguments require managed static membership")
+
+        owned_flags = self.platform_owned_flags
+        command_flags = {token.partition("=")[0] for token in self.command}
+        for arg in self.peers.json_args:
+            if owned_flags.count(arg.flag) > 1:
+                raise ValueError(
+                    f"JSON peer flag '{arg.flag}' is declared more than once"
+                )
+            if arg.flag in command_flags:
+                raise ValueError(
+                    f"JSON peer flag '{arg.flag}' is already declared in the "
+                    "router command"
+                )
+        return self
+
     def channel(self, target: PDInjectTargetEnum) -> Any:
         """A router is mostly a command line: the peer templates are part of
         the args, and it writes no files. Its ``env`` is answered here so that
@@ -817,6 +927,12 @@ class PDRouter(BaseModel):
         any other — the env reaches the container through the router's
         workload rather than through the injector, but a band that names
         itself there is still consumed there."""
+        if target == PDInjectTargetEnum.FILES and self.adapter == "motor_v1":
+            # The adapter writes these named ports into its private configuration.
+            return {
+                "management": "{{ports.management}}",
+                "prometheus": "{{ports.prometheus}}",
+            }
         if target == PDInjectTargetEnum.ENV:
             return self.env
         if target == PDInjectTargetEnum.FILES:
@@ -1144,6 +1260,26 @@ class PDMode(BaseModel):
                     )
         return self
 
+    @model_validator(mode="after")
+    def check_json_peer_bands(self) -> "PDMode":
+        if self.router is None or self.router.peers is None:
+            return self
+        for arg in self.router.peers.json_args:
+            for name, field in arg.value.items():
+                role = self.roles.get(field.each)
+                if role is None:
+                    raise ValueError(
+                        f"JSON peer field '{name}' uses undeclared role '{field.each}'"
+                    )
+                for occurrence in iter_placeholders((field.key, field.value)):
+                    parts = occurrence[2:-2].split(".")
+                    if len(parts) == 3 and parts[2] not in role.port_names:
+                        raise ValueError(
+                            f"JSON peer field '{name}' uses role '{field.each}', "
+                            f"which does not allocate port '{parts[2]}'"
+                        )
+        return self
+
     def _holders(self):
         for name, role in self.roles.items():
             yield f"role '{name}'", role
@@ -1152,6 +1288,143 @@ class PDMode(BaseModel):
 
     def _holders_only(self):
         return [holder for _, holder in self._holders()]
+
+
+class PDFeatureRoleRequirement(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+
+    capabilities: List[str] = Field(default_factory=list)
+
+
+class PDFeatureRequirements(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+
+    versions: Dict[str, str] = Field(default_factory=dict)
+    roles: Dict[str, PDFeatureRoleRequirement] = Field(default_factory=dict)
+
+
+class PDFeatureRoleAdditions(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+
+    args: List[str] = Field(default_factory=list)
+    connection_args: List[str] = Field(default_factory=list)
+    env: Dict[str, str] = Field(default_factory=dict)
+    ports: List[PDPortSpec] = Field(default_factory=list)
+    files: Dict[str, str] = Field(default_factory=dict)
+
+
+class PDFeatureRoleRemovals(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+
+    args: List[str] = Field(default_factory=list)
+    connection_args: List[str] = Field(default_factory=list)
+    env: List[str] = Field(default_factory=list)
+    ports: List[str] = Field(default_factory=list)
+    files: List[str] = Field(default_factory=list)
+
+
+class PDFeatureAdditions(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+
+    roles: Dict[str, PDFeatureRoleAdditions] = Field(default_factory=dict)
+
+
+class PDFeatureRemovals(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+
+    roles: Dict[str, PDFeatureRoleRemovals] = Field(default_factory=dict)
+
+
+class PDFeatureCondition(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+
+    router_flags: List[str] = Field(default_factory=list)
+    versions: Dict[str, str] = Field(default_factory=dict)
+
+    @model_validator(mode='after')
+    def check_non_empty(self) -> 'PDFeatureCondition':
+        if not self.router_flags and not self.versions:
+            raise ValueError('feature when.if must declare router_flags or versions')
+        return self
+
+
+class PDFeatureWhenClause(BaseModel):
+    model_config = ConfigDict(extra='forbid', populate_by_name=True)
+
+    condition: PDFeatureCondition = Field(alias='if')
+    add: PDFeatureAdditions = Field(default_factory=PDFeatureAdditions)
+    remove: PDFeatureRemovals = Field(default_factory=PDFeatureRemovals)
+
+
+class PDRecipeFeature(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+
+    requires: PDFeatureRequirements = Field(default_factory=PDFeatureRequirements)
+    add: PDFeatureAdditions = Field(default_factory=PDFeatureAdditions)
+    remove: PDFeatureRemovals = Field(default_factory=PDFeatureRemovals)
+    when: List[PDFeatureWhenClause] = Field(default_factory=list)
+
+
+def parse_vllm_stock_kv_router_versions(value: str) -> SpecifierSet:
+    """Parse and validate a non-empty PEP 440 specifier for stock vLLM KV Router."""
+    try:
+        specifiers = SpecifierSet(value, prereleases=False)
+    except InvalidSpecifier as exc:
+        raise ValueError(f'invalid vLLM stock KV Router range {value!r}') from exc
+    if not specifiers:
+        raise ValueError('invalid vLLM stock KV Router range: empty specifier')
+    return specifiers
+
+
+def matches_vllm_stock_kv_router_version(
+    router_version: Optional[str],
+    version_range: Optional[str],
+) -> bool:
+    """Check whether a Router version matches a stock KV discovery specifier."""
+    if not router_version or not version_range:
+        return False
+    try:
+        return parse_vllm_stock_kv_router_versions(version_range).contains(
+            router_version, prereleases=False
+        )
+    except (InvalidVersion, ValueError):
+        return False
+
+
+class PDRecipe(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+
+    topology: Literal['pd', 'epd']
+    router: str
+    default: bool = False
+    status: Literal['active', 'deprecated'] = 'active'
+    note: Optional[str] = None
+    requires: Dict[str, str] = Field(default_factory=dict)
+    features: Dict[str, PDRecipeFeature] = Field(default_factory=dict)
+    motor_images: List[MotorRecipeImage] = Field(default_factory=list)
+    vllm_stock_kv_router_versions: Optional[str] = None
+    """Version specifier for new Router selections using stock KV discovery."""
+    mode_spec: PDMode
+
+    @field_validator('vllm_stock_kv_router_versions')
+    @classmethod
+    def validate_vllm_stock_kv_router_versions(
+        cls, value: Optional[str]
+    ) -> Optional[str]:
+        if value is None:
+            return None
+        parse_vllm_stock_kv_router_versions(value)
+        return value
+
+    @model_validator(mode='after')
+    def validate_motor_images(self) -> 'PDRecipe':
+        if self.motor_images and self.router != 'MindIE-Motor':
+            raise ValueError('Motor image coverage requires a MindIE-Motor recipe')
+        if len({image.coordinates for image in self.motor_images}) != len(
+            self.motor_images
+        ):
+            raise ValueError('duplicate Motor release variant in recipe')
+        return self
 
 
 class PDModeCatalog(BaseModel):
@@ -1179,6 +1452,7 @@ class PDModeCatalog(BaseModel):
     read identically at runtime without documenting the connector's support."""
 
     modes: List[PDMode] = []
+    recipes: Dict[str, List[PDRecipe]] = Field(default_factory=dict)
 
     def mode(self, name: str) -> Optional[PDMode]:
         for mode in self.modes:

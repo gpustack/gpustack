@@ -1,5 +1,6 @@
 from datetime import datetime
 from enum import Enum
+from hashlib import sha256
 from typing import ClassVar, List, Optional
 from sqlmodel import (
     JSON,
@@ -20,6 +21,14 @@ from gpustack.schemas.links import (
     ModelInstanceModelFileLink,
 )
 from gpustack.schemas.models import ModelSource, ModelInstance
+
+TOKENIZER_ONLY_SOURCE_INDEX_PREFIX = "tokenizer-only:"
+
+
+def tokenizer_only_source_index(source: ModelSource, worker_id: int) -> str:
+    """A tokenizer file is reusable independently of full model files on the Worker."""
+    key = f"{worker_id}:{source.model_source_index}"
+    return TOKENIZER_ONLY_SOURCE_INDEX_PREFIX + sha256(key.encode()).hexdigest()
 
 
 class ModelFileStateEnum(str, Enum):
@@ -51,6 +60,13 @@ class ModelFile(ModelFileBase, BaseModelMixin, table=True):
 
     # Unique index of the model source
     source_index: Optional[str] = Field(index=True, unique=True, default=None)
+
+    @property
+    def tokenizer_only(self) -> bool:
+        return bool(
+            self.source_index
+            and self.source_index.startswith(TOKENIZER_ONLY_SOURCE_INDEX_PREFIX)
+        )
 
     # Tenant scope. Server-derived from worker→cluster on creation; not
     # exposed on the create payload to avoid clients smuggling overrides.
@@ -96,6 +112,8 @@ class ModelFilePublic(
     ModelFileBase,
 ):
     id: int
+    # Server-owned index preserved by GET and model file watch events.
+    source_index: Optional[str] = None
     # The owning Org, denormalized from worker → cluster on create.
     # Lives on the row but is intentionally absent from ModelFileBase
     # (and therefore from Create / Update payloads) since clients
