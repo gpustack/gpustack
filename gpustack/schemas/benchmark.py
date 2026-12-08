@@ -492,6 +492,10 @@ class BenchmarkBase(SQLModel):
     max_error_rate: Optional[float] = Field(default=None)
     stop_on_saturation: Optional[bool] = Field(default=None)
 
+    # Custom environment variables passed to the benchmark container (e.g.
+    # PYPI_PACKAGES_INSTALL, PIP_INDEX_URL, GUIDELLM__*).
+    env: Optional[Dict[str, str]] = Field(sa_type=JSON, default=None)
+
     # Server-derived from the target model instance on create (see
     # validate_and_mutate_benchmark_in), so a client-supplied value is overwritten
     # rather than honored. Kept here because the column is part of the config the

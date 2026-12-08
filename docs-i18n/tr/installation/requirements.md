@@ -30,7 +30,8 @@ Alternatif olarak, `--database-url` bağımsız değişkenini (veya `GPUSTACK_DA
 
 !!! note
 
-    openGauss PostgreSQL uyumludur ve OceanBase MySQL uyumludur, dolayısıyla sırasıyla `postgresql://` ve `mysql://` URL şemalarını kullanırlar.
+    - openGauss PostgreSQL uyumludur ve OceanBase MySQL uyumludur, dolayısıyla sırasıyla `postgresql://` ve `mysql://` URL şemalarını kullanırlar.
+    - openGauss kullanırken, varsayılan yalnızca `sha256` parola biçimi (`password_encryption_type = 2`) desteklenmediğinden, veritabanı rolünü oluşturmadan veya güncellemeden önce `password_encryption_type = 1` (önerilen) veya `0` olarak ayarlayın.
 
 Yapılandırma örnekleri için [Harici Veritabanı Kullanma](installation.md#using-an-external-database) konusuna bakın.
 

@@ -178,3 +178,83 @@ async def test_probe_dsn_rewrites_only_a_paired_host_list(
     await db_utils.is_opengauss(url)
 
     assert urlparse(captured["dsn"]).netloc == expected_netloc
+
+
+@pytest.mark.parametrize(
+    "error_message, expected_hint",
+    [
+        (
+            "unsupported SASL Authentication methods requested by the server: ''",
+            True,
+        ),
+        (
+            "connection to server at '127.0.0.1', port 5432 failed: "
+            "none of the server's SASL authentication mechanisms are supported",
+            True,
+        ),
+        ("password authentication failed for user 'gpustack'", False),
+    ],
+)
+def test_opengauss_sha256_auth_hint(error_message, expected_hint):
+    hint = db_utils.opengauss_sha256_auth_hint(RuntimeError(error_message))
+    if expected_hint:
+        assert hint == db_utils.OPENGAUSS_SHA256_AUTH_HINT
+    else:
+        assert hint is None
+
+
+@pytest.mark.asyncio
+async def test_is_opengauss_adds_hint_on_sasl_auth_failure(monkeypatch):
+    async def _fail_sasl(dsn=None, **_kwargs):
+        raise ValueError(
+            "unsupported SASL Authentication methods requested by the server: ''"
+        )
+
+    monkeypatch.setattr(db_utils.asyncpg, "connect", _fail_sasl)
+    with pytest.raises(RuntimeError, match="password_encryption_type = 1"):
+        await db_utils.is_opengauss("postgresql://user:pw@h:5432/gpustack")
+
+
+@pytest.mark.asyncio
+async def test_is_opengauss_reraises_unrelated_connection_errors(monkeypatch):
+    async def _fail_other(dsn=None, **_kwargs):
+        raise ConnectionRefusedError("connection refused")
+
+    monkeypatch.setattr(db_utils.asyncpg, "connect", _fail_other)
+    with pytest.raises(ConnectionRefusedError, match="connection refused"):
+        await db_utils.is_opengauss("postgresql://user:pw@h:5432/gpustack")
+
+
+def test_connect_with_opengauss_auth_hint_wraps_postgresql_sasl_error():
+    connectable = MagicMock()
+    connectable.dialect.name = "postgresql"
+    connectable.connect.side_effect = ValueError(
+        "none of the server's SASL authentication mechanisms are supported"
+    )
+
+    with pytest.raises(RuntimeError, match="password_encryption_type = 1"):
+        db_utils.connect_with_opengauss_auth_hint(connectable)
+
+
+def test_connect_with_opengauss_auth_hint_ignores_non_postgresql_dialects():
+    connectable = MagicMock()
+    connectable.dialect.name = "mysql"
+    connectable.connect.side_effect = ValueError(
+        "none of the server's SASL authentication mechanisms are supported"
+    )
+
+    with pytest.raises(ValueError, match="SASL authentication mechanisms"):
+        db_utils.connect_with_opengauss_auth_hint(connectable)
+
+
+def test_connect_with_opengauss_auth_hint_returns_connection_and_preserves_other_errors():
+    conn = object()
+    connectable = MagicMock()
+    connectable.dialect.name = "postgresql"
+    connectable.connect.return_value = conn
+
+    assert db_utils.connect_with_opengauss_auth_hint(connectable) is conn
+
+    connectable.connect.side_effect = ConnectionRefusedError("connection refused")
+    with pytest.raises(ConnectionRefusedError, match="connection refused"):
+        db_utils.connect_with_opengauss_auth_hint(connectable)

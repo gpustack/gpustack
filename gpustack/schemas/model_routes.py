@@ -413,6 +413,11 @@ class ModelRoute(ModelRouteBase, BaseModelMixin, table=True):
 
 
 class ModelRoutePublic(ModelRouteBase, PublicFields):
+    @field_validator("categories", mode="before")
+    @classmethod
+    def _normalize_categories(cls, v):
+        return [] if v is None else v
+
     # The model name clients should send in their request body. Equals
     # `name` for the platform Org (backward compat); for other Orgs it
     # is `<owner-name>/<name>`. Frontends currently derive this
