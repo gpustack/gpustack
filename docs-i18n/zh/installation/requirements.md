@@ -32,7 +32,7 @@ GPUStack Server 将状态存储在 SQL 数据库中。GPUStack Server 容器镜�
 
     GPUStack 的 PostgreSQL 驱动程序 `asyncpg` 无法完成 openGauss 的 `sha256` 身份验证握手（`psycopg2`/libpq 也会以相同方式失败）。请按下方示例设置并重新加载服务器的 `password_encryption_type`；此设置仅适用于之后设置的密码。对于主备部署，请使用第二条命令在每个节点上应用此设置。然后重置 GPUStack 角色的密码，以存储兼容 MD5 的哈希值。如果 openGauss 因 `password_reuse_time` 而拒绝重复使用近期密码，请选择新密码，更新 `--database-url` 或 `GPUSTACK_DATABASE_URL`，并重启 GPUStack。
 
-    请在 `pg_hba.conf` 中为 openGauss 实际看到的 GPUStack 客户端地址添加 `md5` 规则；如果 GPUStack 在容器中运行，该地址可能是网桥或 NAT 地址。示例为 IPv4 使用 `/32`；IPv6 请使用 `/128`。`pg_hba.conf` 使用首条匹配规则，因此该规则必须位于任何更宽泛的匹配规则（例如 `host all all 0.0.0.0/0 sha256`）之前。MD5 的安全性低于 SHA-256，因此请将该规则限制为 GPUStack 客户端、数据库和角色。请将所有占位符替换为实际值：
+    请在 `pg_hba.conf` 中为 openGauss 实际看到的 GPUStack 客户端地址添加 `md5` 规则；如果 GPUStack 在容器中运行，该地址可能是网桥或 NAT 地址。在主备部署中，必须在每个节点的 `pg_hba.conf` 中添加此规则，并在每个节点上运行 `gs_ctl reload`。示例为 IPv4 使用 `/32`；IPv6 请使用 `/128`。`pg_hba.conf` 使用首条匹配规则，因此该规则必须位于任何更宽泛的匹配规则（例如 `host all all 0.0.0.0/0 sha256`）之前。MD5 的安全性低于 SHA-256，因此请将该规则限制为 GPUStack 客户端、数据库和角色。请将所有占位符替换为实际值：
 
     ```bash
     # Single instance
