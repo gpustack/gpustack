@@ -3,7 +3,7 @@ from typing import List, Optional, Set, Tuple
 
 from gpustack.schemas.models import Model
 from gpustack.schemas.workers import Worker
-from gpustack.server.pd_mode_catalog import get_pd_mode
+from gpustack.server.pd.mode_catalog import get_pd_mode
 
 logger = logging.getLogger(__name__)
 

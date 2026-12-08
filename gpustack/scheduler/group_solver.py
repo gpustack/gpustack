@@ -53,11 +53,15 @@ class RoleDemand:
     a role taking slices has left behind, while the reverse usually works.
     Classic first-fit-decreasing, and it is the difference between "4P4D fits"
     and "4P4D fits only if you happen to place P first".
+
+    A cluster-wide attendant has independent placement, even when the
+    deployment gathers its GPU roles and router inside a specific domain.
     """
 
     role: str
     replicas: int
     weight: float = 0.0
+    cluster_wide: bool = False
 
 
 @dataclass(frozen=True)
@@ -362,6 +366,7 @@ async def solve_group_placement(
                 attendant_worker_ids=(
                     None if enforced.must else root.descendant_worker_ids()
                 ),
+                cluster_worker_ids=root.descendant_worker_ids(),
                 preference=preference,
             )
             if isinstance(placement, GroupPlacement):
@@ -404,6 +409,7 @@ async def solve_group_placement(
             # branch, which is both what this call means and the only wording
             # an operator can read.
             attendant_worker_ids=root.descendant_worker_ids(),
+            cluster_worker_ids=root.descendant_worker_ids(),
             preference=preference,
         )
         if isinstance(placement, GroupPlacement):
@@ -718,6 +724,7 @@ async def _fit_in_domain(
     attendants: Sequence[RoleDemand] = (),
     attendant_worker_ids: Optional[Sequence[int]] = None,
     preference: Optional[Dict[int, int]] = None,
+    cluster_worker_ids: Sequence[int] = (),
 ) -> object:
     """Place every role inside one domain, or report how far it got.
 
@@ -809,11 +816,16 @@ async def _fit_in_domain(
     # the root's workers, and `where is not worker_ids` read that correctly
     # only by accident -- it also reported the root's own domain name, which is
     # the internal layer id `ClusterTopologyLayer`.
-    scoped_to_domain = attendant_worker_ids is None
-    where = worker_ids if scoped_to_domain else list(attendant_worker_ids)
-    for attendant in attendants:
+    for attendant in sorted(attendants, key=lambda demand: not demand.cluster_wide):
+        scoped_to_domain = attendant_worker_ids is None and not attendant.cluster_wide
+        where = (
+            worker_ids
+            if scoped_to_domain
+            else list(attendant_worker_ids or cluster_worker_ids)
+        )
         slots = await capacity(attendant.role, where, placed)
-        if _share_out(slots, attendant.replicas, placed, preference) is None:
+        share = _share_out(slots, attendant.replicas, placed, preference)
+        if share is None:
             unmeasured = len([w for w in where if w not in slots])
             scope = (
                 f"{' / '.join(domain.path())!r}" if scoped_to_domain else "this cluster"
@@ -843,6 +855,8 @@ async def _fit_in_domain(
                 available=placed_total,
                 unmeasured=unmeasured,
             )
+        for worker_id, count in share:
+            placed.extend([_Committed(worker_id, attendant.role)] * count)
 
     return placement
 

@@ -16,6 +16,7 @@ from apscheduler.triggers.interval import IntervalTrigger
 from asyncmy.constants.ER import LOCK_WAIT_TIMEOUT
 from asyncmy.errors import OperationalError as MySQLOperationalError
 
+from gpustack.api.exceptions import ConflictException
 from gpustack.validation.pd.common import pairing_metadata_model
 from gpustack.policies.candidate_selectors.base_candidate_selector import (
     ScheduleCandidatesSelector,
@@ -68,20 +69,28 @@ from gpustack.policies.worker_filters.gather_floor_filter import GatherFloorFilt
 from gpustack.scheduler.model_registry import detect_model_type
 from gpustack.scheduler.meta_registry import get_model_meta
 from gpustack.scheduler.queue import AsyncUniqueQueue
+from gpustack.scheduler.pd_artifact_platform import (
+    filter_pd_artifact_workers,
+    role_artifact_platform,
+    worker_matches_artifact_platform,
+    worker_matches_kv_conductor,
+)
 from gpustack.policies.worker_filters.status_filter import StatusFilter
 from gpustack import envs
 from gpustack.schemas.inference_backend import is_built_in_backend
+from gpustack.server.pd.mode_catalog import pd_mode_for_model
 from gpustack.schemas.clusters import Cluster, GatherStrategyEnum
+from gpustack.schemas.pd_mode_resolution import PD_EXECUTION_SCHEMA_VERSION
 from gpustack.schemas.workers import Worker, WorkerStateEnum
 from gpustack.schemas.models import (
     ROUTER_DEFAULT_MEMORY,
+    RoleNameEnum,
     BackendEnum,
     CategoryEnum,
     DistributedServers,
     Model,
     ModelInstance,
     ModelInstanceStateEnum,
-    RoleNameEnum,
     apply_decision_image_input_meta,
     get_backend_family,
     get_backend,
@@ -126,6 +135,10 @@ from gpustack.validation.pd.environment import (
     PDPairingError,
     environment_pairing_factors,
     environment_pairing_needs_config,
+)
+from gpustack.server.pd.runtime import (
+    bound_member_may_launch,
+    load_pd_execution_model,
 )
 from gpustack.server.services import (
     ModelInstanceService,
@@ -319,6 +332,11 @@ class Scheduler:
                     await session.commit()
                 if is_router:
                     evaluation_identity = _scheduling_identity(instance)
+
+                if getattr(instance, "pd_revision_id", None) is not None:
+                    # Evaluation already resolved the deployable plan before saving.
+                    await self._queue.put(instance)
+                    return
 
                 # Get available workers for potential remote parsing
                 workers = await Worker.all(session)
@@ -662,6 +680,35 @@ class Scheduler:
             ):
                 return
 
+            revision_id = getattr(model_instance, "pd_revision_id", None)
+            if model is not None and revision_id is not None:
+                try:
+                    model = await load_pd_execution_model(session, model, revision_id)
+                except ConflictException as error:
+                    if model_instance.state not in (
+                        ModelInstanceStateEnum.ANALYZING,
+                        ModelInstanceStateEnum.SCHEDULED,
+                    ):
+                        return
+                    locked = await _lock_scheduling_instances(session, [model_instance])
+                    if locked is not None:
+                        model_instance = locked[0]
+                        model_instance.state = ModelInstanceStateEnum.ERROR
+                        model_instance.state_message = error.message
+                        await ModelInstanceService(session).update(model_instance)
+                    return
+                workers = [
+                    worker
+                    for worker in workers
+                    if PD_EXECUTION_SCHEMA_VERSION
+                    in (getattr(worker.status, "pd_execution_versions", None) or [])
+                ]
+                if not workers:
+                    state_message = (
+                        f"No Worker supports PD execution plan schema "
+                        f"{PD_EXECUTION_SCHEMA_VERSION}"
+                    )
+
             model_instances = await ModelInstance.all(
                 session, options=[selectinload(ModelInstance.model)]
             )
@@ -723,8 +770,11 @@ class Scheduler:
                     model_instance.state_message = (
                         "No suitable workers.\nDetails:\n" + "".join(messages)
                     )
-                if messages and model_requires_managed_worker_binding(
-                    _model_cohort(model_instances, model.id), model.id
+                if messages and (
+                    revision_id is not None
+                    or model_requires_managed_worker_binding(
+                        _model_cohort(model_instances, model.id), model.id
+                    )
                 ):
                     model_instance.state_message = (
                         "No suitable workers.\nDetails:\n" + "".join(messages)
@@ -904,6 +954,7 @@ def _scheduling_identity(row):
         row.worker_id,
         row.model_id,
         row.group_id,
+        getattr(row, 'pd_revision_id', None),
         row.spec_digest,
         get_model_instance_workloads(row) is not None,
         tuple(sorted(member_worker_ids(row))),
@@ -999,9 +1050,35 @@ async def _lock_scheduling_admission(
     ):
         await session.rollback()
         return None
+    role_by_id = {row.id: row.role for row in expected}
+    bound_ids = {
+        row.id for row in expected if getattr(row, 'pd_revision_id', None) is not None
+    }
+    if any(
+        not worker_matches_artifact_platform(
+            indexed[worker_id], role_artifact_platform(model, role_by_id.get(identity))
+        )
+        or (
+            role_by_id.get(identity) == RoleNameEnum.KV_CONDUCTOR
+            and not worker_matches_kv_conductor(model, indexed[worker_id])
+        )
+        or (
+            identity in bound_ids
+            and PD_EXECUTION_SCHEMA_VERSION
+            not in (
+                getattr(indexed[worker_id].status, 'pd_execution_versions', None) or []
+            )
+        )
+        for identity, candidate in candidates.items()
+        for worker_id in _candidate_worker_ids((candidate,))
+    ):
+        await session.rollback()
+        return None
     requested_cpu = {}
     for candidate in candidates.values():
-        if cpu := getattr(candidate.computed_resource_claim, 'cpu_millicores', None):
+        if cpu := getattr(
+            getattr(candidate, 'computed_resource_claim', None), 'cpu_millicores', None
+        ):
             wid = candidate.worker.id
             requested_cpu[wid] = requested_cpu.get(wid, 0) + cpu
     locked = await _lock_scheduling_rows(session, model, set(requested_cpu))
@@ -1034,6 +1111,16 @@ async def _lock_scheduling_admission(
     ):
         await session.rollback()
         return None
+    if bound_ids:
+        # The Worker gate re-reads the deployment before launch; placing a
+        # member it will refuse would hold its cards until the next reconcile.
+        current_model = await Model.one_by_id(session, model.id, refresh=True)
+        if current_model is None or any(
+            not bound_member_may_launch(current_model, rows[identity])
+            for identity in bound_ids
+        ):
+            await session.rollback()
+            return None
     for candidate in candidates.values():
         candidate.worker = indexed[candidate.worker.id]
         for subordinate in candidate.subordinate_workers or []:
@@ -1514,6 +1601,109 @@ def _prefer_cpu_retry_candidates(
     return [c for c in candidates if c.worker.id not in tried] or candidates
 
 
+_RUNNER_IMAGE_TEMPLATE = "{{runner_image}}"
+
+
+def _unbound_router_image(model, role) -> Optional[str]:
+    """Return the recipe Router image for an unbound model, if known."""
+    if role.backend and role.backend.casefold() == "mindie-motor":
+        from gpustack.utils.motor_kv_conductor import MOTOR_IMAGE
+
+        return MOTOR_IMAGE
+    mode = pd_mode_for_model(model)
+    if mode is None:
+        return None
+    if getattr(model, "_frozen_pd_mode", None) is None and role.backend:
+        from gpustack.server.pd.mode_catalog import load_pd_mode_catalog
+
+        topology = "epd" if find_role(model, RoleNameEnum.ENCODER) is not None else "pd"
+        for recipe in load_pd_mode_catalog().recipes.get(mode.name, ()):
+            if (
+                recipe.topology == topology
+                and recipe.router.casefold() == role.backend.casefold()
+            ):
+                router = recipe.mode_spec.router
+                return router.image if router is not None else None
+    return mode.router.image if mode.router is not None else None
+
+
+def router_image_is_standalone(model) -> bool:
+    """Whether the Router's image is independent of its Worker's accelerator.
+
+    An embedded Router launches the engine's Runner image: a bound plan
+    records it with `image_source == "engine"`, and an unbound recipe names it
+    `{{runner_image}}`, which the Worker resolves from its own GPU vendor and
+    runtime. Such a Router needs a Worker the engine filters accept, even
+    though it claims no card. Every other Router image is CPU-only or named
+    explicitly, and only its platform constrains placement.
+    """
+    role = find_role(model, RoleNameEnum.ROUTER)
+    if role is None:
+        return False
+    frozen = getattr(model, "_frozen_pd_router", None)
+    if frozen is not None:
+        return frozen.image_source not in (None, "engine")
+    if role.image_name or role.backend == BackendEnum.CUSTOM:
+        return True
+    image = _unbound_router_image(model, role)
+    return bool(image) and _RUNNER_IMAGE_TEMPLATE not in image
+
+
+def placement_worker_filters(
+    model,
+    role,
+    require_managed_worker: bool = False,
+    *,
+    backend_family: Optional[str] = None,
+):
+    """Use the appropriate worker filters for live placement and estimates."""
+    family = (
+        backend_family
+        if backend_family is not None
+        else (
+            get_backend(model)
+            if role in (RoleNameEnum.ROUTER, RoleNameEnum.KV_CONDUCTOR)
+            else None
+        )
+    )
+    common = [
+        LabelMatchingFilter(model, backend_family=family),
+        StatusFilter(model, require_managed_worker),
+    ]
+    if role == RoleNameEnum.KV_CONDUCTOR:
+        return [ClusterFilter(model), *common]
+    router = find_role(model, role) if role == RoleNameEnum.ROUTER else None
+    if router is not None and not router_image_is_standalone(model):
+        # The embedded Runner image is the engine's, so the engine's
+        # accelerator and local-path requirements apply as well.
+        return [
+            ClusterFilter(model),
+            *common,
+            BackendFrameworkFilter(model),
+            LocalPathFilter(model),
+            PDModeRuntimeFilter(model),
+        ]
+    if router is not None:
+        from gpustack.utils.pd_router_launch import standalone_router_model_files
+
+        filters = [
+            ClusterFilter(model),
+            *common,
+            BackendFrameworkFilter(model, accelerator_free=True),
+        ]
+        if standalone_router_model_files(model, role) == "tokenizer":
+            filters.append(LocalPathFilter(model, require_local_path=True))
+        return filters
+    return [
+        ClusterFilter(model),
+        GPUMatchingFilter(model),
+        *common,
+        BackendFrameworkFilter(model),
+        LocalPathFilter(model),
+        PDModeRuntimeFilter(model),
+    ]
+
+
 async def find_candidate(
     session: AsyncSession,
     config: Config,
@@ -1595,12 +1785,17 @@ async def find_candidate(
     # are properties of the MODEL and its ROLES, and the projection below
     # flattens the roles away.
     topology = await _group_topology(session, model, group_id, workers)
+    workers, platform_messages = filter_pd_artifact_workers(model, role, workers)
     anchors = [
         spec.name
         for spec in (model.roles or [])
         if not role_takes_no_accelerator(model, spec.name)
     ]
-    floor = _gather_floor(model, group_id, model_instances, topology, anchors)
+    floor = (
+        None
+        if role == RoleNameEnum.KV_CONDUCTOR
+        else _gather_floor(model, group_id, model_instances, topology, anchors)
+    )
     proximity = (
         TopologyProximityScorer(
             group_id,
@@ -1626,15 +1821,9 @@ async def find_candidate(
     )
 
     # Filter workers.
-    filters = [
-        ClusterFilter(model),
-        GPUMatchingFilter(model),
-        LabelMatchingFilter(model, backend_family=backend_family),
-        StatusFilter(model, require_managed),
-        BackendFrameworkFilter(model),
-        LocalPathFilter(model),
-        PDModeRuntimeFilter(model),
-    ]
+    filters = placement_worker_filters(
+        model, role, require_managed, backend_family=backend_family
+    )
     if floor is not None:
         # Last, so its message names the workers the cheaper filters left --
         # "kept 0 of 1" after a label selector has already cut the fleet to one
@@ -1643,6 +1832,7 @@ async def find_candidate(
 
     worker_filter_chain = WorkerFilterChain(filters)
     workers, filter_messages = await worker_filter_chain.filter(workers)
+    filter_messages = platform_messages + filter_messages
     messages = (
         [str(ListMessageBuilder(filter_messages)) + "\n"] if filter_messages else []
     )
@@ -2064,7 +2254,7 @@ async def _evaluate_pretrained_config_core(
         model.meta = known_meta
         meta_modified = True
 
-    layout_config = await _pd_layout_config(
+    layout_config = await pd_layout_config(
         model, pretrained_config, workers, backend_families=backend_families
     )
     pairing_factors = (
@@ -2090,7 +2280,7 @@ async def _evaluate_pretrained_config_core(
     return categories_modified or gpus_per_replica_modified or meta_modified
 
 
-async def _pd_layout_config(
+async def pd_layout_config(
     model: Union[Model, ModelSpec],
     config,
     workers: Optional[List[Worker]],
@@ -2098,7 +2288,7 @@ async def _pd_layout_config(
     backend_families: Optional[Mapping[str, str]] = None,
 ):
     """Inspect source KV layout even when an architecture override supplies categories."""
-    from gpustack.server.pd_mode_catalog import get_pd_mode
+    from gpustack.server.pd.mode_catalog import get_pd_mode
 
     if config is not None or not model.disaggregation:
         return config
@@ -2120,7 +2310,7 @@ async def _pd_layout_config(
             effective, workers=workers, backend_family=family
         )
     except Exception:
-        logger.debug(
+        logger.warning(
             "Source KV layout unavailable for model %s; using the PD recipe fallback",
             model.name or model.readable_source,
         )
@@ -2133,8 +2323,7 @@ def _record_pd_connector_variant(
     """Pin a layout, including conservative fallbacks, to the deployment inputs."""
     import hashlib
 
-    from gpustack.server.pd_mode_catalog import get_pd_mode
-    from gpustack.utils.pd_connector import pd_connector_variant
+    from gpustack.server.pd.mode_catalog import get_pd_mode
 
     if not model.disaggregation:
         return False
@@ -2163,9 +2352,32 @@ def _record_pd_connector_variant(
         and meta.get("pd_connector_variant") in mode.connector_variants
     ):
         return False
+    variant = detect_pd_connector_variant(
+        config, effective.backend_parameters, architectures
+    )
+    # Members must keep one connector even if metadata becomes readable after
+    # another member starts. The Ascend fallback supports both KV layouts.
+    model.meta = {
+        **meta,
+        "pd_connector_variant": variant or mode.default_connector_variant,
+        "pd_connector_variant_source": signature,
+    }
+    return True
+
+
+def detect_pd_connector_variant(
+    config,
+    backend_parameters: Optional[List[str]],
+    architectures: Optional[List[str]] = None,
+    *,
+    tokenized: bool = False,
+) -> Optional[str]:
+    """Resolve the source KV layout with the engine's effective HF overrides."""
+    from gpustack.utils.pd_connector import pd_connector_variant
+
     layout_config = config
     overrides = find_last_parameter(
-        effective.backend_parameters, ["hf-overrides", "hf_overrides"]
+        backend_parameters, ["hf-overrides", "hf_overrides"], tokenized=tokenized
     )
     if overrides:
         if isinstance(layout_config, dict):
@@ -2176,22 +2388,15 @@ def _record_pd_connector_variant(
             base = vars(layout_config)
         parsed = _parse_hf_overrides(overrides)
         layout_config = (
-            {"architectures": architectures, **base, **parsed}
+            {"architectures": architectures or [], **base, **parsed}
             if parsed is not None
             else None
         )
     variant = pd_connector_variant(layout_config)
     # Override fragments cannot rule out hybrid fields in an unreadable source.
     if config is None and variant == "standard":
-        variant = None
-    # Members must keep one connector even if metadata becomes readable after
-    # another member starts. The Ascend fallback supports both KV layouts.
-    model.meta = {
-        **meta,
-        "pd_connector_variant": variant or mode.default_connector_variant,
-        "pd_connector_variant_source": signature,
-    }
-    return True
+        return None
+    return variant
 
 
 def _parse_hf_overrides(raw: str) -> Optional[Dict]:

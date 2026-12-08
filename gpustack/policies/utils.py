@@ -693,6 +693,10 @@ async def get_local_model_weight_size(
         if result is not None:
             return result
 
+    raise FileNotFoundError(
+        f"No worker returned a model weight size for '{local_path}'."
+    )
+
 
 def group_worker_gpu_by_memory(
     workers: List[Worker],

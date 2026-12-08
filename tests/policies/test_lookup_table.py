@@ -21,6 +21,7 @@ from gpustack.policies.resource_view import ResourceView
 from gpustack.policies.utils import (
     estimate_model_vram,
     get_computed_ram_claim,
+    get_local_model_weight_size,
     get_model_ram_claim,
     should_skip_gpu_count_check,
 )
@@ -774,6 +775,22 @@ async def test_vram_formula_only_uses_resident_weights(offloaded, expected):
             await estimate_model_vram(model(), offloaded_weights=offloaded * GIB)
             == expected * GIB
         )
+
+
+@pytest.mark.asyncio
+async def test_missing_worker_weight_sizes_follow_the_estimator_fallback(tmp_path):
+    missing = str(tmp_path / "worker-only-model")
+    workers = [linux_nvidia_1_4090_24gx1(), linux_nvidia_3_4090_24gx1()]
+    local_model = model().model_copy(
+        update={"source": SourceEnum.LOCAL_PATH, "local_path": missing}
+    )
+    with patch("gpustack.policies.utils.WorkerFilesystemClient") as filesystem:
+        client = filesystem.return_value.__aenter__.return_value
+        client.get_model_weight_size = AsyncMock(return_value=None)
+
+        with pytest.raises(FileNotFoundError, match="weight size"):
+            await get_local_model_weight_size(missing, workers)
+        assert await estimate_model_vram(local_model, workers=workers) == 2 * GIB
 
 
 @pytest.mark.asyncio
