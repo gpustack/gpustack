@@ -24,8 +24,7 @@ from gpustack.monitoring.benchmark_payload import (
 )
 from gpustack.monitoring.histogram_bounds import QUANTILES
 from gpustack.monitoring.time_range import MonitoringInterval
-from gpustack.routes.benchmarks import MAX_BENCHMARK_RESULT_POINTS
-from gpustack.schemas.benchmark import Benchmark
+from gpustack.schemas.benchmark import MAX_BENCHMARK_RESULT_POINTS, Benchmark
 from gpustack.schemas.benchmark_monitoring import (
     BenchmarkModelMetrics,
     BenchmarkMonitoringContext,

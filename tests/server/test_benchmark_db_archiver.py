@@ -301,8 +301,12 @@ def test_restricted_metric_does_not_restore_old_values():
 
 
 def test_max_scopes_accommodates_max_benchmark_result_points():
-    from gpustack.routes.benchmarks import MAX_BENCHMARK_RESULT_POINTS
+    from gpustack.routes.benchmarks import (
+        MAX_BENCHMARK_RESULT_POINTS as ROUTE_MAX_POINTS,
+    )
+    from gpustack.schemas.benchmark import MAX_BENCHMARK_RESULT_POINTS
 
+    assert ROUTE_MAX_POINTS == MAX_BENCHMARK_RESULT_POINTS
     assert worker._MAX_SCOPES >= 9 * (1 + MAX_BENCHMARK_RESULT_POINTS)
     # Check that 227 stages (and up to 500) fit cleanly within _MAX_SCOPES
     assert 9 * (1 + 227) <= worker._MAX_SCOPES

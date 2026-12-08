@@ -33,6 +33,12 @@ DATASET_SHAREGPT = "ShareGPT"
 DATASET_SEED_MIN = 1
 DATASET_SEED_MAX = 2**31 - 1
 
+# Upper bound on the per-point grid a single benchmark may upload. The ramp's own
+# budget is max_points and a manual stage list is user-sized, so this sits far
+# above any real curve — it exists so a malformed upload is rejected at the
+# boundary instead of turning into an unbounded write.
+MAX_BENCHMARK_RESULT_POINTS = 500
+
 
 def generate_dataset_seed() -> int:
     """A fresh Random-dataset seed, so two runs of the same config send

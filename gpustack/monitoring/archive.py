@@ -562,12 +562,14 @@ async def update_archive_snapshot(session, benchmark, *, results=None):
     if not benchmark.run_id:
         return
     row = await locked_payload(session, benchmark.id)
+    if row is None or row.run_id != benchmark.run_id:
+        return
+    stopped_too_large = (
+        row.last_error == 'archive_payload_too_large' and row.state != 'expired'
+    )
     if (
-        row is None
-        or row.run_id != benchmark.run_id
-        or row.sealed
-        or row.last_error in NON_AUTO_RETRYABLE_ERRORS
-    ):
+        row.sealed or row.last_error in NON_AUTO_RETRYABLE_ERRORS
+    ) and not stopped_too_large:
         return
     monitoring = getattr(benchmark.snapshot, 'monitoring', None)
     if monitoring is None:
@@ -585,13 +587,16 @@ async def update_archive_snapshot(session, benchmark, *, results=None):
         ).all()
     snapshot = _capture_snapshot(benchmark, monitoring, results)
     was_confirmed = row.snapshot.get('monitoring', {}).get('confirmed_at')
-    if not was_confirmed and monitoring.confirmed_at is not None:
-        row.retry_at = 0
     if {k: v for k, v in snapshot.items() if k != 'observed_at'} != {
         k: v for k, v in row.snapshot.items() if k != 'observed_at'
     }:
         row.snapshot = snapshot
         row.snapshot_seq += 1
+    if stopped_too_large:
+        session.add(row)
+        return
+    if not was_confirmed and monitoring.confirmed_at is not None:
+        row.retry_at = 0
     if (
         benchmark.state not in ACTIVE_BENCHMARK_STATES
         and row.finalize_requested_at is None

@@ -330,3 +330,42 @@ async def test_payload_too_large_without_saved_data_marks_failed_and_stops_auto_
         assert row.repair_requested is False
         assert row.last_error == 'archive_payload_too_large'
         assert row.retry_at == storage._TERMINAL_RETRY_AT
+
+
+@pytest.mark.asyncio
+async def test_terminal_fail_records_stop_even_when_snapshot_seq_advances_in_flight(
+    database,
+):
+    store, sessions, clock = database
+    first = await store.claim(1, 'first')
+    assert await save(store, first, data={'stage': 1}, captured_until=50)
+
+    in_flight = await store.claim(1, 'in-flight')
+    assert in_flight is not None
+
+    # Simulate update_archive_snapshot advancing snapshot_seq while _capture runs.
+    async with sessions() as session:
+        row = await storage.locked_payload(session, 1)
+        row.snapshot_seq += 1
+        await session.commit()
+
+    # Retryable failures still respect _same_capture when snapshot_seq changes.
+    assert not await store.fail(in_flight, 'capture_failed', retry_seconds=60)
+
+    # Non-auto-retryable stop still records the terminal error and releases the lease,
+    # so the caller's finally release() cannot clear _TERMINAL_RETRY_AT.
+    assert await store.fail(in_flight, 'archive_payload_too_large', retry_seconds=None)
+    assert not await store.release(in_flight)
+
+    clock[0] += 36000
+    assert await store.claim(1, 'after-stop') is None
+
+    async with sessions() as session:
+        row = await session.get(Payload, 1)
+        assert row.state == 'partial'
+        assert row.data_coverage == 'partial'
+        assert row.sealed is True
+        assert row.repair_requested is False
+        assert row.last_error == 'archive_payload_too_large'
+        assert row.retry_at == storage._TERMINAL_RETRY_AT
+        assert row.lease_owner is None and row.lease_until == 0
