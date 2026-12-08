@@ -31,6 +31,7 @@ class ModelInstanceProxyModeEnum(str, Enum):
     WORKER - Proxy through the worker
     DIRECT - Direct access to the model instance
     DELEGATED - Preserved for proxying through cluster gateway (not implemented yet)
+    TUNNEL - Worker dials out to the server over a tunnel (for workers behind firewall/NAT)
     """
 
     WORKER = "worker"

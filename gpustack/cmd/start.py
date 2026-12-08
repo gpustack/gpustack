@@ -829,7 +829,8 @@ def start_cmd_options(parser_server: argparse.ArgumentParser):
         "--proxy-mode",
         type=str,
         help="Proxy mode for server accessing model instances: "
-        "direct (server connects directly) or worker (via worker proxy). "
+        "direct (server connects directly), worker (via worker proxy), "
+        "or tunnel (worker dials out to the server; for workers behind firewall/NAT). "
         "Default value is direct for embedded worker, and worker for standalone worker.",
     )
 
