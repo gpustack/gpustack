@@ -4,12 +4,12 @@ from sqlmodel import SQLModel
 
 from gpustack.mixins import BaseModelMixin
 from gpustack.schemas.common import ListParams, PaginatedList
-from gpustack.schemas.workers import GPUDeviceStatus
+from gpustack.schemas.workers import GPUDeviceMetrics
 
 # GPUDevice is a view created from the `workers` table.
 
 
-class GPUDeviceBase(GPUDeviceStatus, BaseModel):
+class GPUDeviceBase(GPUDeviceMetrics, BaseModel):
     id: str
     worker_id: int
     worker_name: str
@@ -40,7 +40,17 @@ class GPUDeviceListParams(ListParams):
     ]
 
 
+class DockerSliceCapacity(BaseModel):
+    """Remaining capacity on a visible physical GPU after allocations by all tenants."""
+
+    memory_bytes: int
+    compute_percent: int
+    whole_card_busy: bool
+    duplicate_registration: bool = False
+
+
 class GPUDevicePublic(GPUDeviceBase):
+    docker_slice_capacity: Optional[DockerSliceCapacity] = None
     # Unlike WorkerPublic (SQLModel-based, from_attributes=True), this class
     # is plain pydantic — without from_attributes the streaming path's
     # _convert_to_public_class(GPUDevice) raises ValidationError and kills

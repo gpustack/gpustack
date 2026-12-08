@@ -25,20 +25,25 @@ from gpustack.api.exceptions import (
     InternalServerErrorException,
     NotFoundException,
 )
+from gpustack.api.tenant import TenantContext
 from gpustack.routes import models as model_routes
+from gpustack.routes.model_instances import confirm_model_instance_stop
 from gpustack.schemas.model_routes import (
     ModelRoute,
     ModelRouteTarget,
     TargetStateEnum,
 )
 from gpustack.schemas.models import (
+    ComputedResourceClaim,
     DistributedServers,
+    GPUSelector,
     Model,
     ModelUpdate,
     ModelInstance,
     ModelInstanceStateEnum,
     ModelInstanceWorkloadStateEnum,
     ModelInstanceLegacyStop,
+    ModelInstanceStopReport,
     ModelInstanceSubordinateWorker,
     ModelInstanceWorkload,
     ModelInstanceMemberReport,
@@ -54,6 +59,10 @@ from gpustack.schemas.principals import (
 )
 from gpustack.server.services import ModelService, ModelInstanceService, WorkerService
 from gpustack.server.bus import EventType, event_bus
+from gpustack.utils.model_instance_workers import (
+    model_instance_legacy_stop,
+    model_instance_workloads_stopped,
+)
 from tests.utils.model import new_model_instance_workload
 
 ORG_ID = platform_principal_id()
@@ -72,34 +81,39 @@ async def session():
     async with engine.begin() as conn:
         await conn.run_sync(SQLModel.metadata.create_all)
     async with AsyncSession(engine, expire_on_commit=False) as s:
-        s.add(Principal(id=ORG_ID, name="default", kind=PrincipalType.ORG))
-        await s.commit()
-        await Cluster.create(
-            s,
-            Cluster(
-                id=1,
-                name='cluster',
-                provider=ClusterProvider.Docker,
-                owner_principal_id=ORG_ID,
-            ),
-        )
-        await Worker.create(
-            s,
-            Worker(
-                id=1,
-                name='worker-1',
-                hostname='worker-1',
-                ip='192.0.2.1',
-                ifname='eth0',
-                port=10150,
-                worker_uuid='worker-1',
-                cluster_id=1,
-                state=WorkerStateEnum.READY,
-                heartbeat_time=datetime.now(timezone.utc),
-            ),
-        )
+        await _seed_worker(s)
         yield s
     await engine.dispose()
+
+
+async def _seed_worker(session: AsyncSession) -> None:
+    session.add(Principal(id=ORG_ID, name="default", kind=PrincipalType.ORG))
+    await session.commit()
+    await Cluster.create(
+        session,
+        Cluster(
+            id=1,
+            name='cluster',
+            provider=ClusterProvider.Docker,
+            owner_principal_id=ORG_ID,
+        ),
+    )
+    await Worker.create(
+        session,
+        Worker(
+            id=1,
+            name='worker-1',
+            hostname='worker-1',
+            ip='192.0.2.1',
+            ifname='eth0',
+            port=10150,
+            worker_uuid='worker-1',
+            cluster_id=1,
+            owner_principal_id=ORG_ID,
+            state=WorkerStateEnum.READY,
+            heartbeat_time=datetime.now(timezone.utc),
+        ),
+    )
 
 
 async def _model_with_created_route(session: AsyncSession, name: str) -> Model:
@@ -236,6 +250,295 @@ async def _managed_instance(session, model, state="running", group_id="pd-group"
             ),
         ),
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('operation', ['instance', 'model', 'scale_to_zero', 'shrink'])
+@pytest.mark.parametrize('exclusive', [False, True])
+async def test_protected_docker_gpu_is_retained_until_worker_confirms_stop(
+    session, operation, exclusive, monkeypatch
+):
+    from gpustack.server import controllers
+
+    model = await _model_with_created_route(session, 'docker-slice')
+    await model.update(
+        session,
+        {
+            'replicas': 1,
+            'gpu_selector': GPUSelector.model_validate(
+                {
+                    'gpu_ids': ['worker-1:cuda:0'],
+                    'docker_slice': (
+                        None
+                        if exclusive
+                        else {'memory_percent': 40, 'compute_percent': 50}
+                    ),
+                }
+            ),
+        },
+    )
+    instance = await _managed_instance(session, model, group_id=None)
+    claim = ComputedResourceClaim.model_validate(
+        {
+            'vram': {0: 4 * 1024**3},
+            'docker_slice': (
+                None
+                if exclusive
+                else {
+                    'gpu_uuid': 'GPU-01010101-0101-0101-0101-010101010101',
+                    'memory_bytes': 4 * 1024**3,
+                    'compute_percent': 50,
+                }
+            ),
+            'docker_slice_exclusive': exclusive,
+            'docker_daemon_ids': {1: 'original-engine'},
+        }
+    )
+    await instance.update(
+        session,
+        {
+            'distributed_servers': None,
+            'computed_resource_claim': claim,
+            'spec_digest': (
+                None
+                if exclusive
+                else await controllers.model_spec_digest(session, model)
+            ),
+        },
+    )
+    assert await controllers.sync_replicas(session, model) is None
+    model_id, instance_name = model.id, instance.name
+    companion_name = None
+    if operation == 'instance':
+        assert not await ModelInstanceService(session).delete(instance)
+    elif operation == 'model':
+        assert not await ModelService(session).delete(model)
+    else:
+        if operation == 'shrink':
+            await ModelService(session).update(model, {'replicas': 2})
+            await controllers.sync_replicas(session, model)
+            companion_name = next(
+                member.name
+                for member in await ModelInstance.all_by_field(
+                    session, 'model_id', model_id
+                )
+                if member.id != instance.id
+            )
+            monkeypatch.setattr(
+                controllers,
+                'find_scale_down_candidates',
+                AsyncMock(return_value=[SimpleNamespace(model_instance=instance)]),
+            )
+        await ModelService(session).update(
+            model, {'replicas': int(operation == 'shrink')}
+        )
+        assert await controllers.sync_replicas(session, model) is not None
+
+    guard = instance.distributed_servers.legacy_stop
+    assert instance.draining_since is not None
+    assert guard.worker_ids == [1]
+
+    worker = await Worker.one_by_id(session, 1)
+    await worker.update(session, {'unreachable': True})
+    assert await controllers.sync_replicas(session, model) is not None
+    occupants = await ModelInstance.all_by_field(session, 'model_id', model_id)
+    assert len(occupants) == 1 + bool(companion_name)
+    retained = next(member for member in occupants if member.name == instance_name)
+    assert retained.computed_resource_claim == claim
+    assert retained.distributed_servers.legacy_stop.token == guard.token
+
+    servers = instance.distributed_servers.model_copy(deep=True)
+    servers.legacy_stop.confirmed_worker_ids = [1]
+    await instance.update(session, {'distributed_servers': servers})
+    await controllers.sync_replicas(session, model)
+    if operation in ('instance', 'shrink'):
+        await controllers.sync_replicas(session, model)
+        instances = await ModelInstance.all_by_field(session, 'model_id', model_id)
+        assert model.replicas == 1
+        assert len(instances) == 1
+        assert instances[0].name != instance_name
+        assert instances[0].state == ModelInstanceStateEnum.PENDING
+        if companion_name:
+            assert instances[0].name == companion_name
+    else:
+        assert await ModelInstance.all_by_field(session, 'model_id', model_id) == []
+        assert (await Model.one_by_id(session, model_id) is None) == (
+            operation == 'model'
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('change', ['gpu', 'enable', 'disable'])
+async def test_docker_slice_configuration_rebuilds_after_old_workload_stops(
+    session, change
+):
+    from gpustack.server import controllers
+
+    def selector(device, *, sliced=True):
+        return GPUSelector.model_validate(
+            {
+                'gpu_ids': [f'worker-1:cuda:{device}'],
+                'docker_slice': (
+                    {'memory_percent': 40, 'compute_percent': 50} if sliced else None
+                ),
+            }
+        )
+
+    model = await _model_with_created_route(session, 'switch-slice-gpu')
+    model.cluster_id = 1
+    await model.update(
+        session, {'replicas': 1, 'gpu_selector': selector(0, sliced=False)}
+    )
+    ordinary_digest = await controllers.model_spec_digest(session, model)
+    model.gpu_selector = selector(1, sliced=False)
+    assert await controllers.model_spec_digest(session, model) == ordinary_digest
+    await model.update(
+        session, {'gpu_selector': selector(0, sliced=change != 'enable')}
+    )
+    old_digest = await controllers.model_spec_digest(session, model)
+    assert (old_digest == ordinary_digest) == (change == 'enable')
+    await controllers.sync_replicas(session, model)
+    instance = (await ModelInstance.all_by_field(session, 'model_id', model.id))[0]
+    assert instance.spec_digest == (None if change == 'enable' else old_digest)
+    await instance.update(
+        session, {'worker_id': 1, 'state': ModelInstanceStateEnum.RUNNING}
+    )
+
+    model.gpu_selector = selector(
+        1 if change == 'gpu' else 0, sliced=change != 'disable'
+    )
+    await model.update(session)
+    new_digest = await controllers.model_spec_digest(session, model)
+    assert new_digest != old_digest
+    assert await controllers.sync_replicas(session, model) is not None
+    assert instance.distributed_servers.legacy_stop.worker_ids == [1]
+    assert await ModelInstance.all_by_field(session, 'model_id', model.id) == [instance]
+
+    servers = instance.distributed_servers.model_copy(deep=True)
+    servers.legacy_stop.confirmed_worker_ids = [1]
+    await instance.update(session, {'distributed_servers': servers})
+    await controllers.sync_replicas(session, model)
+    await controllers.sync_replicas(session, model)
+    replacement = (await ModelInstance.all_by_field(session, 'model_id', model.id))[0]
+    assert replacement.spec_digest == (None if change == 'disable' else new_digest)
+    assert replacement.state == ModelInstanceStateEnum.PENDING
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('operation', ['delete', 'scale_to_zero', 'rebuild'])
+async def test_docker_slice_stops_with_an_unassigned_error_replica(session, operation):
+    from gpustack.server import controllers
+
+    model = await _model_with_created_route(session, 'mixed-slice')
+    await model.update(
+        session,
+        {
+            'cluster_id': 1,
+            'replicas': 2,
+            'gpu_selector': GPUSelector.model_validate(
+                {
+                    'gpu_ids': ['worker-1:cuda:0'],
+                    'docker_slice': {'memory_percent': 40, 'compute_percent': 50},
+                }
+            ),
+        },
+    )
+    worker = await Worker.one_by_id(session, 1)
+    principal = await Principal.create(
+        session,
+        Principal(id=ORG_ID + 1, name='worker-system', kind=PrincipalType.SYSTEM),
+    )
+    await worker.update(session, {'system_principal_id': principal.id})
+    instance = await _managed_instance(session, model, group_id=None)
+    digest = await controllers.model_spec_digest(session, model)
+    claim = ComputedResourceClaim.model_validate(
+        {
+            'vram': {0: 4 * 1024**3},
+            'docker_daemon_ids': {worker.id: 'original-engine'},
+            'docker_slice': {
+                'gpu_uuid': 'GPU-01010101-0101-0101-0101-010101010101',
+                'memory_bytes': 4 * 1024**3,
+                'compute_percent': 50,
+            },
+        }
+    )
+    await instance.update(
+        session,
+        {
+            'distributed_servers': None,
+            'computed_resource_claim': claim,
+            'spec_digest': digest,
+        },
+    )
+    failed = await ModelInstance.create(
+        session,
+        ModelInstance(
+            name='unassigned-error',
+            model_id=model.id,
+            model_name=model.name,
+            owner_principal_id=ORG_ID,
+            source=SourceEnum.HUGGING_FACE,
+            huggingface_repo_id='org/repo',
+            state=ModelInstanceStateEnum.ERROR,
+            state_message='Model evaluation failed before assignment',
+            spec_digest=digest,
+        ),
+    )
+    model_id, instance_id, failed_id = model.id, instance.id, failed.id
+    old_names = {instance.name, failed.name}
+    assert await controllers.sync_replicas(session, model) is None
+
+    if operation == 'delete':
+        assert not await ModelService(session).delete(model)
+        assert model.deleted_at is not None
+    elif operation == 'scale_to_zero':
+        await ModelService(session).update(model, {'replicas': 0})
+    else:
+        await ModelService(session).update(model, {'gpu_selector': None})
+    assert await controllers.sync_replicas(session, model) is not None
+
+    guard = model_instance_legacy_stop(instance)
+    assert guard is not None and guard.worker_ids == [worker.id]
+    assert instance.computed_resource_claim == claim
+    assert not model_instance_workloads_stopped(instance)
+    failed = await ModelInstance.one_by_id(session, failed_id)
+    if operation == 'scale_to_zero':
+        assert failed is None
+    else:
+        assert failed is not None
+        assert model_instance_workloads_stopped(failed)
+
+    ctx = TenantContext(
+        user=SimpleNamespace(kind=PrincipalType.SYSTEM, id=principal.id, worker=worker),
+        is_platform_admin=False,
+        current_principal_id=None,
+        org_role=None,
+        scoped_cluster_id=worker.cluster_id,
+        scoped_cluster_owner_id=worker.owner_principal_id,
+    )
+    confirmed = await confirm_model_instance_stop(
+        session,
+        ctx,
+        instance_id,
+        ModelInstanceStopReport(
+            token=guard.token,
+            restart_count=guard.restart_count,
+            docker_daemon_id='original-engine',
+        ),
+    )
+    assert model_instance_workloads_stopped(confirmed)
+    await controllers.sync_replicas(session, model)
+    await controllers.sync_replicas(session, model)
+    remaining = await ModelInstance.all_by_field(session, 'model_id', model_id)
+    assert old_names.isdisjoint(row.name for row in remaining)
+    if operation == 'rebuild':
+        assert len(remaining) == 2
+        assert all(row.state == ModelInstanceStateEnum.PENDING for row in remaining)
+    else:
+        assert not remaining
+        assert (await Model.one_by_id(session, model_id) is None) == (
+            operation == 'delete'
+        )
 
 
 @pytest.mark.asyncio
@@ -748,7 +1051,18 @@ async def test_all_stop_batch_retains_legacy_member_while_managed_task_is_unknow
 
 
 @pytest.mark.asyncio
-async def test_batch_stop_conflict_rolls_back_without_erasing_task_evidence(session):
+@pytest.mark.parametrize(
+    ('state', 'evidence'),
+    [
+        (ModelInstanceStateEnum.RUNNING, {'pid': 123}),
+        (ModelInstanceStateEnum.ERROR, {'pid': 123}),
+        (ModelInstanceStateEnum.ERROR, {'worker_name': 'former-worker'}),
+        (ModelInstanceStateEnum.ERROR, {'restart_count': 1}),
+    ],
+)
+async def test_batch_stop_conflict_rolls_back_without_erasing_task_evidence(
+    session, state, evidence
+):
     model = await _model_with_created_route(session, 'stop-conflict')
     managed = await _managed_instance(session, model, 'unknown')
     legacy = await ModelInstance.create(
@@ -760,8 +1074,8 @@ async def test_batch_stop_conflict_rolls_back_without_erasing_task_evidence(sess
             owner_principal_id=ORG_ID,
             source=SourceEnum.HUGGING_FACE,
             huggingface_repo_id='org/repo',
-            state=ModelInstanceStateEnum.RUNNING,
-            pid=123,
+            state=state,
+            **evidence,
         ),
     )
     managed_id, legacy_id = managed.id, legacy.id
@@ -775,7 +1089,8 @@ async def test_batch_stop_conflict_rolls_back_without_erasing_task_evidence(sess
     current = await ModelInstance.one_by_id(session, legacy_id, refresh=True)
     assert current.draining_since is None
     assert current.distributed_servers is None
-    assert current.pid == 123
+    for field, value in evidence.items():
+        assert getattr(current, field) == value
 
 
 @pytest.mark.asyncio

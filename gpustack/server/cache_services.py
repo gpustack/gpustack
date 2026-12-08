@@ -25,6 +25,12 @@ from gpustack.schemas.models import (
 from gpustack.schemas.pd_modes import PDCacheServiceRole
 from gpustack.schemas.workers import Worker
 from gpustack.utils.command import flatten_to_argv
+from gpustack.utils.docker_cache import (
+    DOCKER_CACHE_HOST_TRANSFER,
+    DOCKER_CACHE_LOOPBACK,
+    supports_docker_cache_host_transfer,
+    worker_has_docker_cache_pool,
+)
 from gpustack.utils.inference_backend import resolve_backend_family_name
 from gpustack.utils.version import version_in_range
 from gpustack.server.cache_provider_catalog import (
@@ -112,11 +118,37 @@ async def _resolve_managed_endpoint(
             "Cache service worker is unavailable; "
             "instance starts without shared KV cache"
         )
+    params = {"locality": "node_local" if node_local else "remote"}
+    host = service_worker.ip
+    if supports_docker_cache_host_transfer(service, provider, attach_component):
+        host_transfer_ids = getattr(
+            getattr(service_worker, "status", None),
+            "docker_host_transfer_cache_ids",
+            (),
+        )
+        if target.id in host_transfer_ids:
+            if not node_local:
+                return None, (
+                    "LMCache CPU host transfer listens on loopback on the cache worker; "
+                    "remote instances start without shared KV cache"
+                )
+            params["mp_transfer_mode"] = DOCKER_CACHE_HOST_TRANSFER
+            host = DOCKER_CACHE_LOOPBACK
+        elif worker_has_docker_cache_pool(service_worker):
+            if not node_local:
+                return None, (
+                    "The Docker cache worker has not reported a remotely reachable "
+                    "LMCache endpoint; instance starts without shared KV cache"
+                )
+            return None, (
+                "The local LMCache instance has not reported CPU host transfer; "
+                "instance starts without shared KV cache"
+            )
     return (
         CacheServiceEndpoint(
-            host=service_worker.ip,
+            host=host,
             port=target.port,
-            params={"locality": "node_local" if node_local else "remote"},
+            params=params,
         ),
         None,
     )
@@ -313,6 +345,19 @@ async def resolve_instance_cache_config(
     backend, version = await _cache_backend(
         session, effective, backend_family=backend_family
     )
+    if (
+        endpoint.params.get("mp_transfer_mode") == DOCKER_CACHE_HOST_TRANSFER
+        and backend.lower() != "vllm"
+    ):
+        return CacheConfigSnapshot(
+            **snapshot_base,
+            endpoint=endpoint,
+            injected=False,
+            reason=(
+                f"Backend '{backend}' cannot use LMCache CPU host transfer; "
+                "instance starts without shared KV cache"
+            ),
+        )
     resolved_fields = resolved_field_values(
         provider.fields if provider else [],
         (service.config.fields if service.config else None) or {},

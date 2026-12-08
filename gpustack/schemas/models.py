@@ -26,6 +26,7 @@ from pydantic import (
     PrivateAttr,
     field_serializer,
     field_validator,
+    model_serializer,
     model_validator,
 )
 from sqlalchemy import (
@@ -127,10 +128,35 @@ class SpeculativeAlgorithmEnum(str, Enum):
     NGRAM = "ngram"
 
 
+class DockerGPUSlice(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    memory_percent: int = PydanticField(ge=1, le=100, strict=True)
+    compute_percent: int = PydanticField(ge=1, le=100, strict=True)
+    gpu_uuid: Optional[str] = PydanticField(default=None, min_length=1)
+
+    def memory_limit_bytes(self, physical_bytes: int) -> int:
+        mib = 1024**2
+        return (physical_bytes // mib * self.memory_percent // 100) * mib
+
+
+class DockerGPUSliceClaim(BaseModel):
+    gpu_uuid: str = PydanticField(min_length=1)
+    memory_bytes: int = PydanticField(gt=0, strict=True)
+    compute_percent: int = PydanticField(ge=1, le=100, strict=True)
+
+
 class GPUSelector(BaseModel):
     # format of each element: "worker_name:device:gpu_index", example: "worker1:cuda:0"
     gpu_ids: Optional[List[str]] = None
     gpus_per_replica: Optional[int] = None
+    docker_slice: Optional[DockerGPUSlice] = None
+
+    @model_serializer(mode="wrap")
+    def serialize_selector(self, handler):
+        data = handler(self)
+        if self.docker_slice is None:
+            data.pop("docker_slice", None)
+        return data
 
 
 class GPUTypeSelector(BaseModel):
@@ -1805,6 +1831,12 @@ class ModelInstanceStateEnum(str, Enum):
 
 
 class ComputedResourceClaim(BaseModel):
+    # Whole-card assignments on slice-enabled hosts wait for physical stop
+    # confirmation before a shared allocation may replace them.
+    docker_slice_exclusive: bool = False
+    docker_gpu_uuids: Optional[Dict[int, str]] = None
+    docker_daemon_ids: Optional[Dict[int, str]] = None
+    docker_slice: Optional[DockerGPUSliceClaim] = None
     is_unified_memory: Optional[bool] = False
     offload_layers: Optional[int] = None
     total_layers: Optional[int] = None
@@ -1814,6 +1846,19 @@ class ComputedResourceClaim(BaseModel):
     """CPU reserved by a PD Router on its assigned Worker."""
     tensor_split: Optional[List[int]] = Field(default=None)
     vram_utilization: Optional[float] = Field(default=None)
+
+    @model_serializer(mode="wrap")
+    def serialize_claim(self, handler):
+        data = handler(self)
+        if self.docker_slice is None:
+            data.pop("docker_slice", None)
+        if not self.docker_slice_exclusive:
+            data.pop("docker_slice_exclusive", None)
+        if not self.docker_gpu_uuids:
+            data.pop("docker_gpu_uuids", None)
+        if not self.docker_daemon_ids:
+            data.pop("docker_daemon_ids", None)
+        return data
 
 
 class ModelInstanceSubordinateWorker(BaseModel):
@@ -2087,6 +2132,7 @@ class ModelInstanceMemberReport(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     restart_count: int = PydanticField(ge=0)
+    docker_daemon_id: Optional[str] = PydanticField(default=None, max_length=128)
     workloads: Optional[List[ModelInstanceWorkloadRegistrationItem]] = None
     observations: Optional[List[ModelInstanceWorkloadObservation]] = None
     model_config_snapshot: Optional[ModelConfigSnapshot] = None
@@ -2154,6 +2200,7 @@ class ModelInstanceStopReport(BaseModel):
     model_config = ConfigDict(extra="forbid")
     token: UUID
     restart_count: int = PydanticField(ge=0)
+    docker_daemon_id: Optional[str] = PydanticField(default=None, max_length=128)
 
 
 class RouterCPURejection(BaseModel):

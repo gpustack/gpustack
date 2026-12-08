@@ -126,3 +126,43 @@ async def test_flush_keeps_registered_version_instead_of_late_packet(
     assert persist.await_args.args[0] == [fresh]
     assert fresh.worker_version == '2.3.0'
     assert fresh.state == WorkerStateEnum.READY
+
+
+@pytest.mark.asyncio
+async def test_flush_retries_failed_inventory_invalidations_without_new_status(
+    monkeypatch,
+):
+    from contextlib import asynccontextmanager
+    from unittest.mock import AsyncMock, Mock
+    from gpustack.schemas.workers import Worker
+    from gpustack.server import worker_status_buffer as buffer
+    from gpustack.server.services import WorkerService
+
+    @asynccontextmanager
+    async def session():
+        yield SimpleNamespace()
+
+    workers = [
+        SimpleNamespace(id=i, status=None, deleted_at=None, compute_state=Mock())
+        for i in (11, 12)
+    ]
+    device = SimpleNamespace(type="cuda", uuid="GPU-test", index=0)
+    packet = {"status": SimpleNamespace(gpu_devices=[device])}
+    monkeypatch.setattr(buffer, "worker_status_flush_buffer", {11: packet, 12: packet})
+    monkeypatch.setattr(buffer, "async_session", session)
+    monkeypatch.setattr(Worker, "all_by_ids", AsyncMock(return_value=workers))
+    persist = AsyncMock()
+    monkeypatch.setattr(WorkerService, "batch_update", persist)
+    attempts = []
+
+    async def invalidate(worker_id):
+        attempts.append(worker_id)
+        if worker_id == 11 and attempts.count(11) == 1:
+            raise RuntimeError("cache temporarily unavailable")
+
+    monkeypatch.setattr(buffer, "invalidate_worker_inventory", invalidate)
+    await buffer.flush_worker_status()
+    assert set(attempts) == {11, 12}
+    await buffer.flush_worker_status()
+    assert attempts.count(11) == 2 and attempts.count(12) == 1
+    persist.assert_awaited_once()

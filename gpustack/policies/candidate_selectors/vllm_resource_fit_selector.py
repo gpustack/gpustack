@@ -7,6 +7,8 @@ import re
 from typing import Dict, List, Optional, Tuple
 from gpustack.utils.inference_backend import ScopedBackendFamilies
 from gpustack.policies.resource_view import ResourceView
+from gpustack.policies.docker_slice import slice_candidate
+from gpustack.validation.docker_slice import slice_policy, validate_docker_slice_spec
 from gpustack.policies.lookup_table import estimate_offloaded_lookup_bytes
 from gpustack.policies.base import (
     Allocatable,
@@ -333,6 +335,20 @@ class VLLMResourceFitSelector(ScheduleCandidatesSelector):
         # shares one table budget per PCP replica, without extra headroom.
         self._offloaded_ram = offloaded_weights
         self._ram_claim = get_model_ram_claim(self._model, self._offloaded_ram)
+        if slice_policy(self._model):
+            validate_docker_slice_spec(self._model)
+            candidate, reason = slice_candidate(
+                self._model,
+                workers,
+                self._model_instances,
+                self._resource_view,
+                self._vram_claim,
+                self._ram_claim,
+            )
+            if candidate is None:
+                self._messages.append(reason)
+                return []
+            return [candidate]
         logger.info(
             f"Calculated resource claim for model {self._model.readable_source}, "
             f"VRAM claim: {self._vram_claim}, RAM claim: {self._ram_claim}"

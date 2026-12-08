@@ -87,6 +87,7 @@ from gpustack.utils.model_instance_workers import (
     requires_model_instance_stop_barrier,
     assigned_managed_workload_worker_ids,
     get_model_instance_worker_match,
+    model_instance_requires_docker_gpu_stop,
     model_instance_workloads_stopped,
     model_instance_legacy_stop,
     router_cpu_rejection,
@@ -1067,6 +1068,8 @@ class ModelService:
         model: Model,
         instances: List[ModelInstance],
         source: Optional[dict] = None,
+        *,
+        require_confirmation: bool = False,
     ) -> None:
         """Commit model operation intent and all child stop requests together.
 
@@ -1074,6 +1077,7 @@ class ModelService:
             model: Parent model locked by the caller when changing its intent.
             instances: Old instances whose tasks must stop before deletion.
             source: Optional parent fields to commit with the child requests.
+            require_confirmation: Confirm legacy workloads during a slice reconfiguration.
         """
         service = ModelInstanceService(self.session)
         try:
@@ -1084,7 +1088,11 @@ class ModelService:
                 )
                 if current is not None and current.model_id == model.id:
                     locked.append(current)
-            await service.request_stop(locked, auto_commit=False)
+            await service.request_stop(
+                locked,
+                auto_commit=False,
+                require_confirmation=require_confirmation,
+            )
             if source:
                 await model.update(self.session, source, auto_commit=False)
             await self.session.commit()
@@ -1112,6 +1120,7 @@ class ModelService:
                 instance
                 for instance in instances
                 if has_model_instance_stop_barrier(instance)
+                or model_instance_requires_docker_gpu_stop(instance)
             ]
             if any(
                 requires_model_instance_stop_barrier(instance) for instance in instances
@@ -1128,6 +1137,10 @@ class ModelService:
                 model.deleted_at is None
                 or model.replicas != 0
                 or any(instance.draining_since is None for instance in instances)
+                or any(
+                    not has_model_instance_stop_barrier(instance)
+                    for instance in managed
+                )
                 or any(
                     get_model_instance_workloads(instance) is not None
                     and not instance.distributed_servers.stop_requested
@@ -2309,7 +2322,10 @@ class ModelInstanceService:
         pending = [
             instance
             for instance in instances
-            if has_model_instance_stop_barrier(instance)
+            if (
+                has_model_instance_stop_barrier(instance)
+                or model_instance_requires_docker_gpu_stop(instance)
+            )
             and not model_instance_workloads_stopped(instance)
         ]
         if not retire_unreachable or not pending:
@@ -2317,6 +2333,7 @@ class ModelInstanceService:
         members = {
             worker_id
             for instance in pending
+            if not model_instance_requires_docker_gpu_stop(instance)
             for worker_id in member_worker_ids(instance)
         }
         workers = await Worker.all_by_ids(self.session, members, refresh=True)
@@ -2338,15 +2355,50 @@ class ModelInstanceService:
             )
         ]
 
+    @staticmethod
+    def _unassigned_instance_has_no_tasks(instance: ModelInstance) -> bool:
+        if (
+            instance.pid is not None
+            or instance.port
+            or instance.ports
+            or instance.named_ports
+        ):
+            return False
+        if instance.state != ModelInstanceStateEnum.ERROR:
+            return instance.state in (
+                ModelInstanceStateEnum.PENDING,
+                ModelInstanceStateEnum.ANALYZING,
+                ModelInstanceStateEnum.SCHEDULED,
+            )
+        # Evaluation can fail before placement. Keep the stop barrier when
+        # placement or launch evidence remains after the Worker binding is lost.
+        return not (
+            instance.worker_name
+            or instance.worker_advertise_address
+            or instance.worker_ip
+            or instance.worker_ifname
+            or instance.computed_resource_claim is not None
+            or instance.gpu_indexes
+            or instance.gpu_addresses
+            or instance.restart_count
+            or instance.last_restart_time is not None
+            or instance.model_config_snapshot is not None
+            or instance.api_detected_backend_version is not None
+        )
+
     async def request_stop(
-        self, instances: List[ModelInstance], *, auto_commit: bool = True
+        self,
+        instances: List[ModelInstance],
+        *,
+        auto_commit: bool = True,
+        require_confirmation: bool = False,
     ) -> None:
         """Release physical teardown without deleting manifests or claims."""
         now = datetime.now(timezone.utc)
         guarded_models = {
             instance.model_id
             for instance in instances
-            if requires_model_instance_stop_barrier(instance)
+            if require_confirmation or requires_model_instance_stop_barrier(instance)
         }
         to_guard = [
             instance
@@ -2357,9 +2409,9 @@ class ModelInstanceService:
         bindings = {}
         for worker_id in sorted(
             {
-                worker_id
+                member_id
                 for instance in to_guard
-                for worker_id in member_worker_ids(instance)
+                for member_id in member_worker_ids(instance)
             }
         ):
             worker = await Worker.one_by_id(self.session, worker_id, refresh=True)
@@ -2368,17 +2420,7 @@ class ModelInstanceService:
             source = {}
             if instance in to_guard:
                 workers = sorted(member_worker_ids(instance))
-                if not workers and (
-                    instance.pid is not None
-                    or instance.port
-                    or instance.ports
-                    or instance.named_ports
-                    or instance.state
-                    not in (
-                        ModelInstanceStateEnum.PENDING,
-                        ModelInstanceStateEnum.SCHEDULED,
-                    )
-                ):
+                if not workers and not self._unassigned_instance_has_no_tasks(instance):
                     raise ConflictException(
                         message="Cannot prove an unassigned legacy instance has no tasks"
                     )

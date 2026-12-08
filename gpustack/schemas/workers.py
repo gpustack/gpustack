@@ -144,7 +144,7 @@ class GPUDeviceInfo(BaseModel):
     """
 
 
-class GPUDeviceStatus(GPUDeviceInfo):
+class GPUDeviceMetrics(GPUDeviceInfo):
     core: Optional[GPUCoreInfo] = Field(sa_column=Column(JSON), default=None)
     """
     Core information of the GPU device.
@@ -179,6 +179,11 @@ class GPUDeviceStatus(GPUDeviceInfo):
     `WorkerStatus.topology_facts` is derived from these and is what the
     scheduler reads.
     """
+
+
+class GPUDeviceStatus(GPUDeviceMetrics):
+    # Host capabilities live in workers.status, outside the SQL metrics view.
+    docker_slice_supported: bool = False
 
 
 GPUDevicesStatus = List[GPUDeviceStatus]
@@ -303,6 +308,11 @@ class WorkerStatus(SystemInfo):
     gpu_devices: Optional[GPUDevicesStatus] = Field(
         sa_column=Column(JSON), default=None
     )
+    docker_daemon_id: Optional[str] = Field(default=None, max_length=128)
+    docker_slice_cache_pool: bool = False
+    """GPU-enabled cache launches are blocked on this Docker Engine."""
+    docker_host_transfer_cache_ids: List[int] = Field(default_factory=list)
+    """Live CPU LMCache containers confirmed on this Engine, by cache instance ID."""
     supports_router_cpu_recovery: bool = False
     """Whether the Worker can confirm a Router has stopped before reassignment."""
     rpc_servers: Optional[Dict[int, RPCServer]] = Field(

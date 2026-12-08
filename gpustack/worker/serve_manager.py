@@ -22,8 +22,9 @@ import logging
 from uuid import UUID, uuid4
 from weakref import WeakValueDictionary
 
+from gpustack.worker.docker_devices import create_workload
 from gpustack_runtime.deployer import (
-    create_workload,
+    DockerWorkloadStatus,
     get_workload,
     list_workloads,
     WorkloadPlan,
@@ -128,6 +129,9 @@ from gpustack.schemas.models import (
 from gpustack.utils.model_instance_workers import (
     WORKLOAD_RESTART_COUNT_LABEL,
     get_model_instance_workloads,
+    model_instance_docker_daemon_ids,
+    model_instance_has_docker_slice,
+    model_instance_requires_docker_gpu_stop,
     model_instance_legacy_stop,
     has_model_instance_stop_barrier,
     managed_instance_update,
@@ -146,6 +150,10 @@ from gpustack.utils.model_ports import model_port_requests
 from gpustack.worker.pd_injection import band_specs_for
 from gpustack.server.bus import Event, EventType
 from gpustack.worker.inference_backend_manager import InferenceBackendManager
+from gpustack.worker.docker_daemon import (
+    docker_daemon_report_fields,
+    read_docker_daemon_id,
+)
 from gpustack.utils.inference_backend import backend_family_from_definition
 
 logger = logging.getLogger(__name__)
@@ -720,11 +728,26 @@ class ServeManager(ContainerLogPersister):
     def _report_managed_workloads(
         self, mi: ModelInstance, workloads: List[ModelInstanceWorkload], **diagnostic
     ) -> ModelInstance:
+        daemon_id = self._verify_docker_daemon(mi)
+        if daemon_id is not None:
+            diagnostic['docker_daemon_id'] = daemon_id
         update = worker_workload_report(mi, self._worker_id, workloads, **diagnostic)
         result = self._clientset.model_instances.report_workloads(
             id=mi.id, report=update
         )
         return ModelInstance.model_validate(result)
+
+    def _verify_docker_daemon(self, mi: ModelInstance) -> Optional[str]:
+        # A workload observation may release a physical allocation. Never reuse
+        # an identity from a previous observation or before an absence check.
+        if not model_instance_requires_docker_gpu_stop(mi):
+            return None
+        assigned = model_instance_docker_daemon_ids(mi).get(self._worker_id)
+        if not assigned or read_docker_daemon_id() != assigned:
+            raise RuntimeError(
+                "Docker GPU allocation requires the original Docker daemon"
+            )
+        return assigned
 
     @staticmethod
     def _managed_stop_requested(mi: ModelInstance) -> bool:
@@ -1046,6 +1069,7 @@ class ServeManager(ContainerLogPersister):
                 item.model_copy(deep=True),
             )
         try:
+            self._verify_docker_daemon(mi)
             connection = self._managed_launches.pop(
                 (mi.id, mi.restart_count or 0), None
             )
@@ -1609,6 +1633,7 @@ class ServeManager(ContainerLogPersister):
             connection.close()
 
     def _delete_managed_workloads(self, mi: ModelInstance) -> bool:
+        self._verify_docker_daemon(mi)
         self._clear_rank_health(mi.id)
         connection = self._managed_launches.pop((mi.id, mi.restart_count or 0), None)
         if connection is not None:
@@ -1895,6 +1920,8 @@ class ServeManager(ContainerLogPersister):
         process = self._provisioning_processes.get(mi.id)
         if process is not None:
             process.join(timeout=0)
+            if process.is_alive() and model_instance_requires_docker_gpu_stop(mi):
+                terminate_multiprocessing_process(process)
             if process.is_alive():
                 return False
         if not self._legacy_preparers_absent(mi):
@@ -1914,11 +1941,16 @@ class ServeManager(ContainerLogPersister):
             )
         for name in sorted(names):
             current = get_workload(name)
-            owner = (getattr(current, "labels", None) or {}).get(
-                "gpustack.ai/model-instance-id"
-            )
+            labels = getattr(current, "labels", None) or {}
+            owner = labels.get("gpustack.ai/model-instance-id")
             if owner is not None and owner != str(mi.id):
                 return False
+            generation = labels.get("gpustack.ai/restart-count")
+            if model_instance_requires_docker_gpu_stop(mi) and generation is not None:
+                if not generation.isdecimal() or int(generation) > (
+                    mi.restart_count or 0
+                ):
+                    return False
             if current is not None:
                 delete_workload(name)
             if get_workload(name) is not None:
@@ -2027,18 +2059,26 @@ class ServeManager(ContainerLogPersister):
         latest = model_instance_legacy_stop(current) if current is not None else None
         try:
             confirmed = (
-                mi.state == ModelInstanceStateEnum.ERROR
-                and mi.draining_since is None
-                and current is not None
+                current is not None
                 and self._worker_id in latest.confirmed_worker_ids
+                and (
+                    model_instance_requires_docker_gpu_stop(mi)
+                    or (
+                        mi.state == ModelInstanceStateEnum.ERROR
+                        and mi.draining_since is None
+                    )
+                )
             )
             if not confirmed:
+                self._verify_docker_daemon(mi)
                 if names is not None and not self._legacy_stop_runtime_absent(
                     mi, names
                 ):
                     return False
                 if current is None:
                     return self._finish_legacy_stop(mi, delete_logs)
+                # The Engine may have changed while runtime absence was being checked.
+                daemon_id = self._verify_docker_daemon(mi)
                 worker = self._clientset.workers.get(self._worker_id, use_cache=False)
                 if worker.state not in (
                     WorkerStateEnum.READY,
@@ -2058,7 +2098,13 @@ class ServeManager(ContainerLogPersister):
                 self._clientset.model_instances.confirm_stop(
                     id=mi.id,
                     report=ModelInstanceStopReport(
-                        token=guard.token, restart_count=guard.restart_count
+                        token=guard.token,
+                        restart_count=guard.restart_count,
+                        **(
+                            {'docker_daemon_id': daemon_id}
+                            if daemon_id is not None
+                            else {}
+                        ),
                     ),
                 )
             current = self._clientset.model_instances.get(id=mi.id, use_cache=False)
@@ -2290,7 +2336,9 @@ class ServeManager(ContainerLogPersister):
 
         model_instances: List[ModelInstance] = []
         for model_instance in all_items:
-            if has_model_instance_stop_barrier(model_instance):
+            if has_model_instance_stop_barrier(
+                model_instance
+            ) or model_instance_requires_docker_gpu_stop(model_instance):
                 if self._is_local_model_instance(model_instance):
                     model_instances.append(model_instance)
                 continue
@@ -2337,6 +2385,12 @@ class ServeManager(ContainerLogPersister):
                     # Server authority so that cleanup can recover that ownership.
                     self._sync_managed_model_instance(model_instance)
                     continue
+                if (
+                    model_instance_requires_docker_gpu_stop(model_instance)
+                    and model_instance.state == ModelInstanceStateEnum.SCHEDULED
+                ):
+                    self._restart_model_instance(model_instance)
+                    continue
                 # Skip if the provision process has not exited yet.
                 if self._is_provisioning(model_instance):
                     logger.trace(
@@ -2378,10 +2432,22 @@ class ServeManager(ContainerLogPersister):
                     )
                     workload = get_workload(workload_name)
 
-                if workload and workload.state in [
-                    WorkloadStatusStateEnum.PENDING,
-                    WorkloadStatusStateEnum.INITIALIZING,
-                ]:
+                # Docker counts the PID broker as a RUN container. It can keep
+                # the workload alive in status even after the vLLM Runner is gone.
+                missing_slice_engine = (
+                    model_instance_has_docker_slice(model_instance)
+                    and isinstance(workload, DockerWorkloadStatus)
+                    and not any(op.name == "default" for op in workload.loggable or [])
+                )
+                if (
+                    not missing_slice_engine
+                    and workload
+                    and workload.state
+                    in [
+                        WorkloadStatusStateEnum.PENDING,
+                        WorkloadStatusStateEnum.INITIALIZING,
+                    ]
+                ):
                     if is_main_worker:
                         subordinate_state = self._get_main_worker_distributed_state(
                             model_instance
@@ -2417,18 +2483,27 @@ class ServeManager(ContainerLogPersister):
                     continue
 
                 # Update model instance state to ERROR if the workload is not existed, unhealthy, inactive or failed.
-                if not workload or workload.state in [
-                    WorkloadStatusStateEnum.UNKNOWN,  # Rare, but possible, for example, leaving pause container.
-                    WorkloadStatusStateEnum.UNHEALTHY,
-                    WorkloadStatusStateEnum.INACTIVE,
-                    WorkloadStatusStateEnum.FAILED,
-                ]:
+                if (
+                    missing_slice_engine
+                    or not workload
+                    or workload.state
+                    in [
+                        WorkloadStatusStateEnum.UNKNOWN,  # Rare, but possible, for example, leaving pause container.
+                        WorkloadStatusStateEnum.UNHEALTHY,
+                        WorkloadStatusStateEnum.INACTIVE,
+                        WorkloadStatusStateEnum.FAILED,
+                    ]
+                ):
                     # Only if not in ERROR state yet.
                     if model_instance.state != ModelInstanceStateEnum.ERROR:
                         # Surface the workload's own diagnosis (e.g. a device-plugin
                         # admission rejection, an image-pull failure, an exit code)
                         # when available.
-                        failure_message = _describe_workload_failure(workload)
+                        failure_message = (
+                            "Docker GPU slice serving container is missing"
+                            if missing_slice_engine
+                            else _describe_workload_failure(workload)
+                        )
                         # And then the log's, because the workload's is often just
                         # a number. A container that exits once and permanently —
                         # `exit code 127`, a command the image does not contain —
@@ -4396,10 +4471,13 @@ class ServeManager(ContainerLogPersister):
             if model_instance_legacy_stop(current) is not None:
                 self._stop_model_instance(ModelInstance.model_validate(current))
                 return
-            if self._uses_group_recovery(mi) and not self._legacy_start_allowed(
-                mi, current
-            ):
+            if (
+                model_instance_requires_docker_gpu_stop(mi)
+                or model_instance_requires_docker_gpu_stop(current)
+                or self._uses_group_recovery(mi)
+            ) and not self._legacy_start_allowed(mi, current):
                 return
+            self._verify_docker_daemon(current)
         except NotFoundException:
             logger.debug(
                 "Skipping start of deleted model instance %s (id=%s).", mi.name, mi.id
@@ -4426,6 +4504,13 @@ class ServeManager(ContainerLogPersister):
             or current.state == ModelInstanceStateEnum.ERROR
             or current.draining_since is not None
             or self._worker_id not in member_worker_ids(current)
+            or (
+                (
+                    model_instance_requires_docker_gpu_stop(mi)
+                    or model_instance_requires_docker_gpu_stop(current)
+                )
+                and mi.computed_resource_claim != current.computed_resource_claim
+            )
         ):
             return False
         if current.worker_id == self._worker_id:
@@ -5246,6 +5331,9 @@ class ServeManager(ContainerLogPersister):
         if get_model_instance_workloads(mi) is not None:
             self._sync_managed_model_instance(mi)
             return
+        if model_instance_requires_docker_gpu_stop(mi):
+            self._restart_protected_docker_instance(mi)
+            return
         if self._uses_group_recovery(mi):
             current = self._clientset.model_instances.get(id=mi.id, use_cache=False)
             if (
@@ -5273,6 +5361,22 @@ class ServeManager(ContainerLogPersister):
                 return
         self._stop_model_instance(mi, clear_restart_backoff=False)
         self._start_model_instance(mi)
+
+    @_model_lifecycle
+    def _restart_protected_docker_instance(self, mi: ModelInstance) -> None:
+        try:
+            current = self._clientset.model_instances.get(id=mi.id, use_cache=False)
+        except NotFoundException:
+            return
+        if (
+            model_instance_legacy_stop(current) is not None
+            or not self._legacy_start_allowed(mi, current)
+            or self._is_provisioning(mi)
+        ):
+            return
+        self._verify_docker_daemon(current)
+        self._stop_model_instance(current, clear_restart_backoff=False)
+        self._start_model_instance(current)
 
     def _update_model(self, id: int, **kwargs):
         """
@@ -5349,7 +5453,9 @@ class ServeManager(ContainerLogPersister):
         if self._uses_group_recovery(mi):
             return self._clientset.model_instances.report_workloads(
                 id=mi.id,
-                report=build_member_state_report(mi, self._worker_id, **fields),
+                report=build_member_state_report(
+                    mi, self._worker_id, **docker_daemon_report_fields(mi), **fields
+                ),
             )
         if getattr(mi, 'role', None) == RoleNameEnum.ROUTER.value:
             fields.setdefault('restart_count', mi.restart_count or 0)
@@ -5418,7 +5524,9 @@ class ServeManager(ContainerLogPersister):
                     raise RuntimeError("Instance generation changed during preparation")
                 return self._clientset.model_instances.report_workloads(
                     id=id,
-                    report=managed_instance_update(current, **kwargs),
+                    report=managed_instance_update(
+                        current, **docker_daemon_report_fields(current), **kwargs
+                    ),
                 )
 
             mi = ModelInstanceUpdate(**mi_public.model_dump())

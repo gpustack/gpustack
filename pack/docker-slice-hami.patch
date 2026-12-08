@@ -1,0 +1,137 @@
+--- a/src/utils.c
++++ b/src/utils.c
+@@ -1,4 +1,6 @@
+ #include <stdio.h>
++#include <limits.h>
++#include "include/docker-slice-hostpid.h"
+ #include <string.h>
+ #include <dirent.h>
+ #include <ctype.h>
+@@ -62,82 +64,45 @@
+ }
+ 
+ nvmlReturn_t set_task_pid() {
+-    unsigned int running_processes=0,previous=0,merged_num=0;
+-    nvmlProcessInfo_v1_t tmp_pids_on_device[SHARED_REGION_MAX_PROCESS_NUM];
+-    nvmlProcessInfo_t1 pre_pids_on_device[SHARED_REGION_MAX_PROCESS_NUM];
+-    nvmlProcessInfo_t1 pids_on_device[SHARED_REGION_MAX_PROCESS_NUM];
++    const int32_t hostpid = gpustack_host_pid(GPUSTACK_HOSTPID_SOCKET);
++    if (hostpid <= 0) {
++        return NVML_ERROR_UNKNOWN;
++    }
++
+     nvmlDevice_t device;
+-    nvmlReturn_t res;
+-    CUcontext pctx;
+-    int i;
+-    CHECK_NVML_API(nvmlInit());
++    if (nvmlInit() != NVML_SUCCESS) return NVML_ERROR_UNKNOWN;
+-    CHECK_NVML_API(nvmlDeviceGetHandleByIndex(0, &device));
+-    
+-    unsigned int nvmlCounts;
+-    CHECK_NVML_API(nvmlDeviceGetCount(&nvmlCounts));
+-    
+-    int cudaDev;
+-    for (i=0;i<nvmlCounts;i++){
+-        cudaDev=nvml_to_cuda_map(i);
+-        if (cudaDev<0) {
+-            continue;
++    if (nvmlDeviceGetHandleByIndex(cuda_to_nvml_map(0), &device) != NVML_SUCCESS) return NVML_ERROR_UNKNOWN;
++
++    CUcontext context;
++    if (cuDevicePrimaryCtxRetain(&context, 0) != CUDA_SUCCESS) return NVML_ERROR_UNKNOWN;
++
++    // The broker supplies the kernel PID. NVML only validates that PID on
++    // this GPU and measures its context, irrespective of peer starts.
++    nvmlProcessInfo_v1_t processes[SHARED_REGION_MAX_PROCESS_NUM];
++    nvmlReturn_t result = NVML_ERROR_UNKNOWN;
++    const struct timespec retry = {.tv_nsec = 20000000};
++    for (int attempt = 0; attempt < 20 && result != NVML_SUCCESS; ++attempt) {
++        unsigned int count = SHARED_REGION_MAX_PROCESS_NUM;
++        if (nvmlDeviceGetComputeRunningProcesses(device, &count, processes)
++                != NVML_SUCCESS) {
++            break;
+         }
+-        CHECK_NVML_API(nvmlDeviceGetHandleByIndex(i, &device));
+-        do{
+-            res = nvmlDeviceGetComputeRunningProcesses(device, &previous, tmp_pids_on_device);
+-            if ((res != NVML_SUCCESS) && (res != NVML_ERROR_INSUFFICIENT_SIZE)) {
+-                LOG_ERROR("Device2GetComputeRunningProcesses failed %d,%d\n",res,i);
+-                return res;
+-            }
+-        }while(res==NVML_ERROR_INSUFFICIENT_SIZE); 
+-        mergepid(&previous,&merged_num,(nvmlProcessInfo_t1 *)tmp_pids_on_device,pre_pids_on_device);
+-        break;
+-    }
+-    previous = merged_num;
+-    merged_num = 0;
+-    memset(tmp_pids_on_device,0,sizeof(nvmlProcessInfo_v1_t)*SHARED_REGION_MAX_PROCESS_NUM);
+-    CHECK_CU_RESULT(cuDevicePrimaryCtxRetain(&pctx,0));
+-    for (i=0;i<nvmlCounts;i++) {
+-        cudaDev=nvml_to_cuda_map(i);
+-        if (cudaDev<0) {
+-            continue;
+-        }
+-        CHECK_NVML_API(nvmlDeviceGetHandleByIndex (i, &device)); 
+-        do{
+-            res = nvmlDeviceGetComputeRunningProcesses(device, &running_processes, tmp_pids_on_device);
+-            if ((res != NVML_SUCCESS) && (res != NVML_ERROR_INSUFFICIENT_SIZE)) {
+-                LOG_ERROR("Device2GetComputeRunningProcesses failed %d\n",res);
+-                return res;
+-            }
+-        }while(res == NVML_ERROR_INSUFFICIENT_SIZE);
+-        mergepid(&running_processes,&merged_num,(nvmlProcessInfo_t1 *)tmp_pids_on_device,pids_on_device);
+-        break;
+-    }
+-    running_processes = merged_num;
+-    LOG_INFO("current processes num = %u %u",previous,running_processes);
+-    for (i=0;i<merged_num;i++){
+-        LOG_INFO("current pid in use is %d %d",i,pids_on_device[i].pid);
+-        //tmp_pids_on_device[i].pid=0;
+-    }
+-    unsigned int hostpid = getextrapid(previous,running_processes,pre_pids_on_device,pids_on_device); 
+-    if (hostpid==0) {
+-        LOG_ERROR("host pid is error!");
+-        return NVML_ERROR_DRIVER_NOT_LOADED;
+-    }
+-    LOG_INFO("hostPid=%d",hostpid);
+-    if (set_host_pid(hostpid)==0) {
+-        for (i=0;i<running_processes;i++) {
+-            if (pids_on_device[i].pid==hostpid) {
+-                LOG_INFO("Primary Context Size==%lld",tmp_pids_on_device[i].usedGpuMemory);
+-                context_size = tmp_pids_on_device[i].usedGpuMemory; 
++        for (unsigned int index = 0; index < count; ++index) {
++            if (processes[index].pid == (unsigned int)hostpid &&
++                    processes[index].usedGpuMemory != ULLONG_MAX &&
++                    set_host_pid(hostpid) == 0) {
++                context_size = processes[index].usedGpuMemory;
++                result = NVML_SUCCESS;
+                 break;
+             }
+         }
++        if (result != NVML_SUCCESS) {
++            nanosleep(&retry, NULL);
++        }
+     }
+-    CHECK_CU_RESULT(cuDevicePrimaryCtxRelease(0));
++    if (cuDevicePrimaryCtxRelease(0) != CUDA_SUCCESS) return NVML_ERROR_UNKNOWN;
+-    return NVML_SUCCESS; 
++    return result;
+ }
+-
+ int parse_cuda_visible_env() {
+     char *s = getenv("CUDA_VISIBLE_DEVICES");
+     int count = 0;
+--- a/src/libvgpu.c
++++ b/src/libvgpu.c
+@@ -900,8 +900,8 @@
+ 
+     LOG_MSG("Initialized");
+     if (res != NVML_SUCCESS) {
+-        LOG_WARN("SET_TASK_PID FAILED - using container PID for accounting");
+-        pidfound = 0;
++        LOG_ERROR("Docker GPU slice could not verify the CUDA process host PID");
++        _exit(EXIT_FAILURE);
+     } else {
+         pidfound = 1;
+     }

@@ -22,6 +22,7 @@ from gpustack.api.exceptions import HTTPException
 from gpustack.client.worker_filesystem_client import WorkerFilesystemClient
 from gpustack.config.config import Config
 from gpustack.policies.base import ModelInstanceScheduleCandidate
+from gpustack.policies.docker_slice import matches_slice_device, slice_claim
 from gpustack.policies.worker_filters.label_matching_filter import LabelMatchingFilter
 from gpustack import envs
 from gpustack.routes.models import validate_model_in
@@ -103,6 +104,7 @@ from gpustack.utils.hub import (
 )
 from gpustack.utils.task import run_in_thread
 from gpustack.utils.profiling import time_decorator
+from gpustack.validation.docker_slice import slice_policy
 
 logger = logging.getLogger(__name__)
 
@@ -452,7 +454,12 @@ async def evaluate_model_with_cache(
             },
             backend_families=backend_families,
         )
-        if cache_key in evaluate_cache:
+        # Docker slicing shares one card between deployments and retirement
+        # changes its availability without changing the device's status.
+        cacheable = not slice_policy(model) and not any(
+            slice_claim(i) for i in model_instances
+        )
+        if cacheable and cache_key in evaluate_cache:
             logger.trace(
                 f"Evaluation cache hit for model: {model.name or model.readable_source}"
             )
@@ -477,7 +484,8 @@ async def evaluate_model_with_cache(
                 backend_families=backend_families,
                 families_by_owner=families_by_owner,
             )
-            evaluate_cache[cache_key] = result
+            if cacheable:
+                evaluate_cache[cache_key] = result
     except Exception as e:
         logger.exception(
             f"Error evaluating model {model.name or model.readable_source}: {e}"
@@ -1068,12 +1076,15 @@ def candidate_gpus(
     """
     selector = model.gpu_selector
     selected = set(selector.gpu_ids or []) if selector else set()
-
     gpus: List[GPUDeviceStatus] = []
     for worker in workers:
         if not worker.status or not worker.status.gpu_devices:
             continue
         for gpu in worker.status.gpu_devices:
+            if slice_policy(model):
+                if matches_slice_device(model, worker, gpu):
+                    gpus.append(gpu)
+                continue
             if (
                 selected
                 and make_gpu_id(worker.name, gpu.type, gpu.index) not in selected

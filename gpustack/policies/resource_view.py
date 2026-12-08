@@ -10,6 +10,14 @@ from gpustack.schemas.workers import Worker
 logger = logging.getLogger(__name__)
 
 
+def cuda_uuid_indexes(status) -> Dict[str, int]:
+    return {
+        gpu.uuid: gpu.index
+        for gpu in getattr(status, "gpu_devices", None) or []
+        if gpu.type == "cuda" and getattr(gpu, "uuid", None)
+    }
+
+
 def worker_cpu_millicores(worker: Worker) -> Optional[int]:
     """Use the reported logical CPU capacity, not transient CPU utilization."""
     cpu = getattr(worker.status, "cpu", None)
@@ -42,17 +50,21 @@ def compute_worker_allocated(
     all_model_instances: List[ModelInstance],
     worker_id: int,
     gpu_type: Optional[str] = None,
+    uuid_indexes: Optional[Dict[str, int]] = None,
 ) -> Allocated:
     """Aggregate current ModelInstance assignments for one Worker."""
-    return compute_workers_allocated(all_model_instances, (worker_id,), gpu_type)[
-        worker_id
-    ]
+    inventories = {worker_id: uuid_indexes} if uuid_indexes is not None else None
+    return compute_workers_allocated(
+        all_model_instances, (worker_id,), gpu_type, uuid_indexes_by_worker=inventories
+    )[worker_id]
 
 
 def compute_workers_allocated(
     all_model_instances: Iterable[ModelInstance],
     worker_ids: Iterable[int],
     gpu_type: Optional[str] = None,
+    *,
+    uuid_indexes_by_worker: Optional[Dict[int, Dict[str, int]]] = None,
 ) -> Dict[int, Allocated]:
     """Aggregate CPU, RAM and VRAM for the selected Workers in one pass.
 
@@ -62,8 +74,18 @@ def compute_workers_allocated(
     """
     allocated = {worker_id: Allocated(ram=0, vram={}) for worker_id in worker_ids}
 
-    def add_vram(worker: Allocated, claim):
+    def add_vram(worker_id: int, claim):
+        worker = allocated[worker_id]
+        uuid_indexes = (uuid_indexes_by_worker or {}).get(worker_id)
         for gpu_index, vram in (claim.vram or {}).items():
+            if uuid_indexes is not None:
+                lease = getattr(claim, "docker_slice", None)
+                ids = getattr(claim, "docker_gpu_uuids", None) or {}
+                uuid = lease.gpu_uuid if lease else ids.get(gpu_index)
+                if uuid:
+                    if uuid not in uuid_indexes:
+                        continue
+                    gpu_index = uuid_indexes[uuid]
             worker.vram[gpu_index] = worker.vram.get(gpu_index, 0) + vram
 
     for mi in all_model_instances:
@@ -76,15 +98,18 @@ def compute_workers_allocated(
                 if mi.gpu_indexes and (
                     gpu_type is None or mi.gpu_type is None or mi.gpu_type == gpu_type
                 ):
-                    add_vram(primary, claim)
+                    add_vram(mi.worker_id, claim)
 
         if mi.distributed_servers and mi.distributed_servers.subordinate_workers:
             for sw in mi.distributed_servers.subordinate_workers:
                 follower = allocated.get(sw.worker_id)
                 if follower is not None and sw.computed_resource_claim:
                     follower.ram += sw.computed_resource_claim.ram or 0
-                    if gpu_type is None or mi.gpu_type == gpu_type:
-                        add_vram(follower, sw.computed_resource_claim)
+                    if (
+                        gpu_type is None
+                        or (getattr(sw, "gpu_type", None) or mi.gpu_type) == gpu_type
+                    ):
+                        add_vram(sw.worker_id, sw.computed_resource_claim)
 
     return allocated
 
@@ -135,9 +160,13 @@ class ResourceView:
             for worker_id, claim in self._reservations.items()
         }
 
-    def allocated(self, worker_id: int, gpu_type: Optional[str] = None) -> Allocated:
+    def allocated(
+        self, worker_id: int, gpu_type: Optional[str] = None, *, uuid_indexes=None
+    ) -> Allocated:
         """Sum model and non-model claims for a worker."""
-        allocated = compute_worker_allocated(self._model_instances, worker_id, gpu_type)
+        allocated = compute_worker_allocated(
+            self._model_instances, worker_id, gpu_type, uuid_indexes
+        )
         reservation = self._reservations.get(worker_id)
         if reservation:
             allocated.ram += reservation.ram
@@ -151,7 +180,8 @@ class ResourceView:
     ) -> Allocatable:
         """Subtract reservations and system memory, including shared UMA capacity."""
         is_unified_memory = worker.status.memory.is_unified_memory
-        allocated = self.allocated(worker.id, gpu_type)
+        inventory = cuda_uuid_indexes(worker.status)
+        allocated = self.allocated(worker.id, gpu_type, uuid_indexes=inventory)
 
         allocatable = Allocatable(ram=0, vram={})
         cpu = worker_cpu_millicores(worker)

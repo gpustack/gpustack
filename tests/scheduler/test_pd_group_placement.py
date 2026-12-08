@@ -41,6 +41,9 @@ import pytest
 from gpustack.schemas.clusters import GatherStrategyEnum
 from gpustack.schemas.models import (
     BackendEnum,
+    ComputedResourceClaim,
+    DisaggregationSpec,
+    DockerGPUSliceClaim,
     GatherSpec,
     Model,
     ModelInstance,
@@ -238,6 +241,7 @@ async def _place(
     workers: Sequence,
     topology=None,
     raw: bool = False,
+    model_instances: Sequence[ModelInstance] = (),
 ) -> Tuple[Optional[Placement], List[str]]:
     """Drive `schedule_group` and read the answer off the member rows.
 
@@ -267,9 +271,7 @@ async def _place(
             config=config,
             model=model,
             workers=list(workers),
-            # Nothing else is running on this fleet: every scenario below is
-            # about what the group's own members do to each other.
-            model_instances=[],
+            model_instances=list(model_instances),
             group_instances=rows,
         )
 
@@ -301,6 +303,67 @@ def _cards(placed: Placement) -> List[Tuple[int, int]]:
         for worker_id, indexes in entries
         for index in indexes
     ]
+
+
+def _docker_slice_holder(worker):
+    held_gpu = worker.status.gpu_devices[0]
+    held_gpu.uuid = "GPU-docker-slice"
+    memory_bytes = ((held_gpu.memory.total // (1024**2)) // 100) * (1024**2)
+    return ModelInstance(
+        id=100,
+        name="sliced-model",
+        worker_id=worker.id,
+        gpu_indexes=[held_gpu.index],
+        gpu_type="cuda",
+        computed_resource_claim=ComputedResourceClaim(
+            vram={held_gpu.index: memory_bytes},
+            docker_slice=DockerGPUSliceClaim(
+                gpu_uuid=held_gpu.uuid, memory_bytes=memory_bytes, compute_percent=1
+            ),
+        ),
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cards", [2, 3])
+async def test_pd_group_keeps_docker_slice_cards_exclusive(config, cards):
+    worker = _fleet("H100x8", 1, cards=cards)[0]
+    placed, messages = await _place(
+        config, _pd_model(), [worker], model_instances=[_docker_slice_holder(worker)]
+    )
+
+    if cards == 2:
+        assert placed is None
+        assert messages
+    else:
+        assert placed is not None, messages
+        assert set(_cards(placed)) == {
+            (worker.id, gpu.index) for gpu in worker.status.gpu_devices[1:]
+        }
+
+    placed, messages = await _place(config, _pd_model(), [worker])
+    assert placed is not None, messages
+
+
+@pytest.mark.asyncio
+async def test_pd_router_can_share_worker_with_a_docker_slice(config):
+    router_worker, engine_worker = _fleet("H100x8", 2, cards=[1, 2])
+    router_worker.labels = {"router": "yes"}
+    model = _pd_model()
+    model.disaggregation = DisaggregationSpec(mode="vllm-nixl")
+    model.roles[-1].worker_selector = {"router": "yes"}
+
+    placed, messages = await _place(
+        config,
+        model,
+        [router_worker, engine_worker],
+        model_instances=[_docker_slice_holder(router_worker)],
+    )
+
+    assert placed is not None, messages
+    assert set(_cards(placed)) == {
+        (engine_worker.id, gpu.index) for gpu in engine_worker.status.gpu_devices
+    }
 
 
 # --- A. basic placement ----------------------------------------------------- #

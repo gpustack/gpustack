@@ -16,13 +16,13 @@ from gpustack.utils.model_instance_workers import WORKLOAD_RESTART_COUNT_LABEL
 from gpustack.worker.backends.base import InferenceServer, is_ascend
 from gpustack.worker.pd_router import apply_router_observability, is_managed_router
 
+from gpustack.worker.docker_devices import create_workload
 from gpustack_runtime.deployer import (
     Container,
     ContainerEnv,
     ContainerExecution,
     ContainerProfileEnum,
     WorkloadPlan,
-    create_workload,
     ContainerRestartPolicyEnum,
 )
 

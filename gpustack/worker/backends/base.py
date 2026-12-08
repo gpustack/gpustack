@@ -76,6 +76,8 @@ from gpustack.utils.command import (
 )
 from gpustack.utils.model_instance_workers import (
     get_model_instance_workloads,
+    model_instance_docker_daemon_ids,
+    model_instance_requires_docker_gpu_stop,
     managed_instance_update,
     requires_group_recovery,
     calculate_group_recovery_policy,
@@ -99,12 +101,14 @@ from gpustack.observability.trace_proxy import configure_engine_trace_proxy_env
 from gpustack.utils.version import pick_runtime_version
 from gpustack.utils.inference_backend import backend_family_from_definition
 from gpustack.utils.runtime import transform_workload_plan
+from gpustack.worker.docker_daemon import docker_daemon_report_fields
 from gpustack.worker.log_export import pod_log_labels
 from gpustack.worker.pd_injection import (
     PDInjection,
     PDInjectionError,
     render_pd_injection,
 )
+from gpustack.utils.docker_cache import DOCKER_CACHE_HOST_TRANSFER
 
 logger = logging.getLogger(__name__)
 
@@ -480,7 +484,10 @@ class InferenceServer(ABC):
             return self._clientset.model_instances.report_workloads(
                 id=id,
                 report=build_member_state_report(
-                    self._model_instance, self._worker.id, **kwargs
+                    self._model_instance,
+                    self._worker.id,
+                    **docker_daemon_report_fields(self._model_instance),
+                    **kwargs,
                 ),
             )
         mi_public = self._clientset.model_instances.get(id=id)
@@ -492,7 +499,9 @@ class InferenceServer(ABC):
                 raise RuntimeError("Instance generation changed during preparation")
             return self._clientset.model_instances.report_workloads(
                 id=id,
-                report=managed_instance_update(current, **kwargs),
+                report=managed_instance_update(
+                    current, **docker_daemon_report_fields(current), **kwargs
+                ),
             )
 
         mi = ModelInstanceUpdate(**mi_public.model_dump())
@@ -1239,11 +1248,30 @@ class InferenceServer(ABC):
                 ),
                 None,
             )
-            gpu_indexes = sorted(subworker.gpu_indexes or [])
-            gpu_type = subworker.gpu_type
+            binding = subworker
         else:
-            gpu_indexes = sorted(self._model_instance.gpu_indexes or [])
-            gpu_type = self._model_instance.gpu_type
+            binding = minstance
+        gpu_indexes = sorted(binding.gpu_indexes or [])
+        gpu_type = binding.gpu_type
+        claim = getattr(binding, "computed_resource_claim", None)
+        physical = getattr(claim, "docker_gpu_uuids", None) or {}
+        sliced = getattr(claim, "docker_slice", None)
+        if sliced and len(gpu_indexes) == 1:
+            physical = {gpu_indexes[0]: sliced.gpu_uuid}
+        if physical:
+            by_uuid = {
+                gpu.uuid: gpu
+                for gpu in self._worker.status.gpu_devices or []
+                if gpu.type == "cuda" and gpu.uuid
+            }
+            if (
+                set(physical) != set(gpu_indexes)
+                or not set(physical.values()) <= by_uuid.keys()
+            ):
+                raise RuntimeError(
+                    "Assigned physical CUDA GPU is no longer available on this Worker"
+                )
+            return [by_uuid[physical[index]] for index in gpu_indexes]
 
         gpu_devices: GPUDevicesStatus = []
         if gpu_indexes and self._worker.status.gpu_devices:
@@ -1299,7 +1327,12 @@ class InferenceServer(ABC):
         if envs.HOST_IPC is not None:
             return to_bool(envs.HOST_IPC)
         cache_config = getattr(self._model_instance, "cache_config", None)
-        derived = bool(cache_config and cache_config.injected)
+        endpoint_params = getattr(getattr(cache_config, "endpoint", None), "params", {})
+        derived = bool(
+            cache_config
+            and cache_config.injected
+            and endpoint_params.get("mp_transfer_mode") != DOCKER_CACHE_HOST_TRANSFER
+        )
         if derived:
             self._warn_host_ipc_trade_off()
         return derived
@@ -2238,8 +2271,13 @@ exec "$@"
                 # it onto the deployment would change the defaults its
                 # siblings inherit, and would freeze this role's Auto choice.
                 self._model.backend_version = service_version
-                if not independent_backend and not (
-                    role is not None and role.name == "router"
+                docker_slice = getattr(
+                    getattr(spec, "gpu_selector", None), "docker_slice", None
+                )
+                if (
+                    not independent_backend
+                    and not (role is not None and role.name == "router")
+                    and not docker_slice
                 ):
                     spec.backend_version = service_version
                     self._clientset.models.update(
@@ -2352,7 +2390,38 @@ exec "$@"
             labels = pod_log_labels(self._config, self._model_instance, self._worker.id)
             if labels:
                 workload.labels = {**(workload.labels or {}), **labels}
-        return transform_workload_plan(self._config, workload, self._fallback_registry)
+        plan = transform_workload_plan(self._config, workload, self._fallback_registry)
+        if model_instance_requires_docker_gpu_stop(self._model_instance):
+            from gpustack.worker.docker_daemon import DOCKER_DAEMON_ID
+
+            assigned = model_instance_docker_daemon_ids(self._model_instance).get(
+                self._worker.id
+            )
+            if not isinstance(plan, DockerWorkloadPlan) or not assigned:
+                raise RuntimeError(
+                    "Docker GPU workload requires its bound Docker daemon"
+                )
+            plan.labels = {**(plan.labels or {}), DOCKER_DAEMON_ID: assigned}
+        claim = getattr(self._model_instance, "computed_resource_claim", None)
+        track_cuda = (
+            os.getenv("GPUSTACK_DOCKER_SLICE_GPU_UUIDS", "").strip()
+            or getattr(claim, "docker_gpu_uuids", None)
+            or getattr(claim, "docker_slice_exclusive", False)
+        )
+        if isinstance(plan, DockerWorkloadPlan) and track_cuda:
+            from gpustack.worker.docker_devices import ASSIGNED_GPUS
+
+            key = runtime_envs.GPUSTACK_RUNTIME_DETECT_BACKEND_MAP_RESOURCE_KEY.get(
+                "cuda"
+            )
+            if any(key in (container.resources or {}) for container in plan.containers):
+                selected = self._get_selected_gpu_devices()
+                if selected and all(d.type == "cuda" and d.uuid for d in selected):
+                    plan.labels = {
+                        **(plan.labels or {}),
+                        ASSIGNED_GPUS: ",".join(d.uuid for d in selected),
+                    }
+        return plan
 
 
 def _get_service_version_from_versioned_runner(

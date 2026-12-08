@@ -5,17 +5,19 @@ from pathlib import Path
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Tuple
 
+from gpustack.worker.docker_devices import create_workload, read_docker_cache_inventory
 from gpustack_runtime.deployer import (
     Container,
     ContainerEnv,
     ContainerExecution,
     ContainerProfileEnum,
     WorkloadPlan,
-    create_workload,
     ContainerMount,
     ContainerPort,
     ContainerRestartPolicyEnum,
     ContainerFile,
+    ContainerResources,
+    DockerWorkloadPlan,
 )
 from gpustack_runtime.detector import ManufacturerEnum, manufacturer_to_backend
 from gpustack.logging import log_export_configured
@@ -24,9 +26,12 @@ from gpustack.observability.tracing import (
     set_engine_trace_instance,
     set_engine_trace_service_name,
 )
+from gpustack.api.exceptions import NotFoundException
 from gpustack.schemas.models import (
     BackendEnum,
+    DockerGPUSliceClaim,
     ModelInstance,
+    ModelInstanceStateEnum,
     SpeculativeAlgorithmEnum,
     SpeculativeConfig,
     ModelInstanceDeploymentMetadata,
@@ -75,7 +80,19 @@ from gpustack.utils.version import version_in_range
 from gpustack.utils.model_config import get_hf_text_config
 from gpustack.utils.template import render_values
 from gpustack.worker.pd_injection import managed_pd_engine_id
-from gpustack.utils.model_instance_workers import get_model_instance_workloads
+from gpustack.utils.model_instance_workers import (
+    get_model_instance_workloads,
+    model_instance_docker_daemon_ids,
+    model_instance_legacy_stop,
+    model_instance_requires_docker_gpu_stop,
+)
+from gpustack.worker.docker_slice import (
+    DockerSliceDeployer,
+    DockerSliceLaunchCancelled,
+    SLICE_ENTRYPOINT,
+    configure_slice_engine_arguments,
+    verified_docker_slice_gpu_uuids,
+)
 from gpustack.worker.kv_transfer import (
     TOP_LEVEL_ONLY_KEYS,
     compose_kv_transfer_config,
@@ -228,11 +245,86 @@ class VLLMServer(InferenceServer):
     def start(self):  # noqa: C901
         try:
             self._start()
+        except DockerSliceLaunchCancelled:
+            logger.info("Docker GPU slice launch no longer authorized")
         except Exception as e:
             self._handle_error(e)
 
+    def _docker_slice_claim(self) -> Optional[DockerGPUSliceClaim]:
+        selector = getattr(self._model, "gpu_selector", None)
+        requested = getattr(selector, "docker_slice", None)
+        claim = getattr(
+            getattr(self._model_instance, "computed_resource_claim", None),
+            "docker_slice",
+            None,
+        )
+        if (requested is None) != (claim is None):
+            raise RuntimeError(
+                f"Docker GPU slice request present={requested is not None}, "
+                f"allocation present={claim is not None}"
+            )
+        if claim is not None:
+            if claim.compute_percent != requested.compute_percent:
+                raise RuntimeError(
+                    f"Docker GPU slice requested {requested.compute_percent}% compute, "
+                    f"allocated {claim.compute_percent}%"
+                )
+            self._check_docker_slice_authority(claim)
+            devices = self._get_selected_gpu_devices()
+            if (
+                len(devices) != 1
+                or claim.gpu_uuid not in verified_docker_slice_gpu_uuids(devices)
+                or not devices[0].memory
+                or not devices[0].memory.total
+                or requested.memory_limit_bytes(devices[0].memory.total)
+                != claim.memory_bytes
+            ):
+                raise RuntimeError(
+                    "Assigned Docker GPU slice is not approved on this Worker"
+                )
+        return claim
+
+    def _check_docker_slice_authority(self, claim: DockerGPUSliceClaim):
+        expected = self._model_instance
+        try:
+            current = self._clientset.model_instances.get(
+                id=expected.id, use_cache=False
+            )
+        except NotFoundException as exc:
+            raise DockerSliceLaunchCancelled() from exc
+        if (
+            current is None
+            or current.state != ModelInstanceStateEnum.STARTING
+            or current.worker_id != expected.worker_id
+            or current.worker_id != self._worker.id
+            or current.model_id != expected.model_id
+            or (current.restart_count or 0) != (expected.restart_count or 0)
+            or current.gpu_indexes != expected.gpu_indexes
+            or getattr(current, "resolved_path", None) != expected.resolved_path
+            or getattr(current.computed_resource_claim, "docker_slice", None) != claim
+            or current.draining_since is not None
+            or model_instance_legacy_stop(current) is not None
+        ):
+            raise DockerSliceLaunchCancelled()
+        daemon_id = model_instance_docker_daemon_ids(current).get(self._worker.id)
+        if not daemon_id or daemon_id != model_instance_docker_daemon_ids(expected).get(
+            self._worker.id
+        ):
+            raise DockerSliceLaunchCancelled()
+        cache_inventory = read_docker_cache_inventory(daemon_id)
+        if cache_inventory is None:
+            raise RuntimeError(
+                "Could not verify cache isolation on the assigned Docker Engine"
+            )
+        if cache_inventory.unisolated_cache:
+            raise RuntimeError(
+                "Docker GPU slices require the existing GPU-enabled cache "
+                "containers on this Worker to be stopped and removed."
+            )
+
     def _start(self):
         logger.info(f"Starting vLLM model instance: {self._model_instance.name}")
+        docker_slice = self._docker_slice_claim()
 
         # Prepare distributed information.
         deployment_metadata = self._get_deployment_metadata()
@@ -269,6 +361,18 @@ class VLLMServer(InferenceServer):
             env=env,
         )
 
+        if docker_slice is not None:
+            if command != ["vllm", "serve"]:
+                raise RuntimeError(
+                    "Docker GPU slice requires the vLLM serve entrypoint"
+                )
+            command_args = configure_slice_engine_arguments(
+                command_args, docker_slice.compute_percent
+            )
+            injected = self._get_injected_backend_parameters(
+                command_args, self._flatten_backend_param(), command
+            )
+
         try:
             self._update_model_instance(
                 self._model_instance.id,
@@ -286,6 +390,7 @@ class VLLMServer(InferenceServer):
             command_args=command_args,
             env=env,
             image=image,
+            docker_slice=docker_slice,
         )
 
     def _create_workload(
@@ -296,14 +401,30 @@ class VLLMServer(InferenceServer):
         command_args: List[str],
         env: Dict[str, str],
         image: str,
+        docker_slice: Optional[DockerGPUSliceClaim] = None,
     ):
         managed = get_model_instance_workloads(self._model_instance) is not None
+        if docker_slice is not None:
+            if (
+                managed
+                or deployment_metadata.distributed
+                or self._model_instance.group_id
+                or self._host_ipc_enabled()
+            ):
+                raise RuntimeError(
+                    "Docker GPU slice requires an independent vLLM workload"
+                )
+            command = [SLICE_ENTRYPOINT, *command]
         original_command, original_args = command, command_args
         command, command_args = self._override_entrypoint(
             command, command_args, command_script
         )
 
-        resources = self._get_configured_resources()
+        resources = (
+            self._get_configured_resources()
+            if docker_slice is None
+            else ContainerResources()
+        )
 
         mounts = self._get_configured_mounts()
 
@@ -318,7 +439,7 @@ class VLLMServer(InferenceServer):
             profile=ContainerProfileEnum.RUN,
             restart_policy=ContainerRestartPolicyEnum.NEVER,
             execution=ContainerExecution(
-                privileged=True,
+                privileged=docker_slice is None,
                 command=command,
                 command_script=command_script,
                 args=command_args,
@@ -429,6 +550,16 @@ class VLLMServer(InferenceServer):
 
         workload_plan = WorkloadPlan(
             name=deployment_metadata.name,
+            labels=(
+                {
+                    'gpustack.ai/model-instance-id': str(self._model_instance.id),
+                    'gpustack.ai/restart-count': str(
+                        self._model_instance.restart_count or 0
+                    ),
+                }
+                if model_instance_requires_docker_gpu_stop(self._model_instance)
+                else None
+            ),
             host_network=True,
             # Host IPC only when a shared cache service is attached: its
             # CUDA-IPC transfer path imports the engine's KV buffers by IPC
@@ -454,8 +585,24 @@ class VLLMServer(InferenceServer):
             self._workload_plan_callback(
                 [manifest], [self._transform_workload_plan(workload_plan)]
             )
-        else:
+        elif docker_slice is None:
             create_workload(self._transform_workload_plan(workload_plan))
+        else:
+            plan = self._transform_workload_plan(workload_plan)
+            if not isinstance(plan, DockerWorkloadPlan):
+                raise RuntimeError("Docker GPU slice requires the Docker deployer")
+            deployer = DockerSliceDeployer(
+                docker_slice.gpu_uuid,
+                docker_slice.memory_bytes,
+                docker_slice.compute_percent,
+                lambda: self._check_docker_slice_authority(docker_slice),
+                model_paths=(
+                    getattr(self, "_model_path", None),
+                    getattr(self, "_draft_model_path", None),
+                    *(lora.path for lora in self._model.lora_list or [] if lora.path),
+                ),
+            )
+            deployer.create(plan, async_mode=False)
 
         logger.info(
             "%s vLLM workload: %s",

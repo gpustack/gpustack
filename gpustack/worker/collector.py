@@ -1,12 +1,20 @@
 import socket
 import logging
+from threading import Lock
+from time import monotonic
 from typing import Callable, List
+
+from gpustack_runtime import envs as runtime_envs
+
 from gpustack.config.config import Config
 from gpustack.client.generated_clientset import ClientSet
 from gpustack.detectors.base import GPUDetectExepction
 from gpustack.detectors.custom.custom import Custom
 from gpustack.detectors.detector_factory import DetectorFactory
-from gpustack.envs import WORKER_STATUS_COLLECTION_LOG_SLOW_SECONDS
+from gpustack.envs import (
+    WORKER_STATUS_COLLECTION_LOG_SLOW_SECONDS,
+    WORKER_STATUS_SYNC_INTERVAL,
+)
 from gpustack.schemas.workers import (
     MountPoint,
     WorkerStatusPublic,
@@ -16,6 +24,12 @@ from gpustack.schemas.workers import (
     SystemInfo,
 )
 from gpustack.utils.profiling import time_decorator
+from gpustack.worker.docker_daemon import read_docker_daemon_id
+from gpustack.worker.docker_slice import verified_docker_slice_gpu_uuids
+from gpustack.worker.docker_devices import (
+    docker_slice_opted_in,
+    read_docker_cache_inventory,
+)
 from gpustack.worker.topology_facts import facts_from_devices
 
 logger = logging.getLogger(__name__)
@@ -53,6 +67,11 @@ class WorkerStatusCollector:
         self._worker_uuid_getter = worker_uuid_getter
         self._gpu_devices = cfg.get_gpu_devices()
         self._system_info = cfg.get_system_info()
+        # Status sync and the metrics exporter share this collector.
+        self._docker_inventory_lock = Lock()
+        self._inventory_engine = None
+        self._last_inventory = None
+        self._inventory_time = 0.0
         if self._gpu_devices and self._system_info:
             self._detector_factory = DetectorFactory(
                 device="custom",
@@ -102,9 +121,22 @@ class WorkerStatusCollector:
                 f"onto: {e}"
             )
 
+        cache_inventory = self._collect_docker_inventory(status, messages)
         if not initial:
             try:
                 gpu_devices = self._detector_factory.detect_gpus()
+                if status.docker_slice_cache_pool and cache_inventory is None:
+                    # An unverified CUDA card would otherwise be schedulable as
+                    # an ordinary whole card without Docker admission checks.
+                    gpu_devices = [gpu for gpu in gpu_devices if gpu.type != "cuda"]
+                approved_slices = (
+                    verified_docker_slice_gpu_uuids(gpu_devices)
+                    if cache_inventory is not None
+                    and not cache_inventory.unisolated_cache
+                    else set()
+                )
+                for device in gpu_devices:
+                    device.docker_slice_supported = device.uuid in approved_slices
                 status.gpu_devices = gpu_devices
             except GPUDetectExepction as e:
                 messages.append(str(e))
@@ -137,6 +169,54 @@ class WorkerStatusCollector:
             worker_uuid=self._worker_uuid_getter(),
             proxy_mode=self._cfg.proxy_mode,
         )
+
+    def _collect_docker_inventory(self, status, messages):
+        if runtime_envs.GPUSTACK_RUNTIME_DEPLOY.lower() not in ("auto", "docker"):
+            return None
+        with self._docker_inventory_lock:
+            daemon_id = read_docker_daemon_id()
+            status.docker_daemon_id = daemon_id
+            if daemon_id and daemon_id != self._inventory_engine:
+                self._inventory_engine = daemon_id
+                self._last_inventory = None
+
+            # This independent client verifies its Engine ID before listing.
+            # Its result can establish cache routes even if the runtime client
+            # failed, but cannot authorize a workload on that runtime client.
+            inventory = (
+                read_docker_cache_inventory(self._inventory_engine)
+                if self._inventory_engine
+                else None
+            )
+            now = monotonic()
+            if inventory is not None:
+                self._last_inventory = inventory
+                self._inventory_time = now
+            previous = self._last_inventory
+            status.docker_slice_cache_pool = docker_slice_opted_in() or bool(
+                previous and previous.protected
+            )
+            if inventory is not None:
+                status.docker_host_transfer_cache_ids = inventory.host_transfer_ids
+                if inventory.protected and inventory.unisolated_cache:
+                    messages.append(
+                        "Docker GPU slicing requires the existing GPU-enabled cache "
+                        "containers on this Worker to be stopped and removed."
+                    )
+            elif (
+                daemon_id
+                and previous
+                and now - self._inventory_time < 2 * WORKER_STATUS_SYNC_INTERVAL
+            ):
+                # Bridge a missed poll only for cache routing on the same Engine.
+                status.docker_host_transfer_cache_ids = previous.host_transfer_ids
+            if (self._inventory_engine or status.docker_slice_cache_pool) and (
+                inventory is None or not daemon_id
+            ):
+                messages.append(
+                    "Could not verify Docker runtime identity or cache inventory."
+                )
+            return inventory if daemon_id else None
 
     def _inject_topology_facts(self, status: WorkerStatus):
         """Where this worker is, as its devices report it.
