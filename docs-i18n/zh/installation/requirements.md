@@ -26,7 +26,8 @@ GPUStack Server 将状态存储在 SQL 数据库中。GPUStack Server 容器镜�
 
 !!! note
 
-    openGauss 兼容 PostgreSQL，OceanBase 兼容 MySQL，因此分别使用 `postgresql://` 和 `mysql://` URL 格式。
+    - openGauss 兼容 PostgreSQL，OceanBase 兼容 MySQL，因此分别使用 `postgresql://` 和 `mysql://` URL 格式。
+    - 使用 openGauss 时，请在创建或更新数据库角色前将 `password_encryption_type` 设置为 `1`（推荐）或 `0`，不支持 openGauss 默认的仅 `sha256` 密码格式（`password_encryption_type = 2`）。
 
 配置示例见[使用外部数据库](installation.md#using-an-external-database)。
 
