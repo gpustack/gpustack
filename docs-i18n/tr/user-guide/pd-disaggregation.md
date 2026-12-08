@@ -202,6 +202,16 @@ Otomatik seçim şu anda runner'ı arka uca, hızlandırıcı çalışma ortamı
 
 NVIDIA Mooncake, çıkarım imajında aktarım motoru çalışma ortamını ve RDMA desteğini gerektirir. GPUStack runner imajları Mooncake aktarım/sona erme metriklerini de sunar; aktarım sayaçları prefill'den okunur. GPUStack benzersiz bir prefill bootstrap portu ayırıp yönlendiriciye iletir. vllm-router 0.1.15'te üyelik değişiklikleri bootstrap meta verilerini yenilemek için yönlendiriciyi yeniden başlatır; bu trafik akışını kısa süre kesebilir.
 
+### Bağımsız SGLang Router için tokenizer dosyaları { #tokenizer-files-for-the-standalone-sglang-router }
+
+Bağımsız `sgl-router`, KV Event Routing etkinleştirildiğinde önek eşleştirmesi için modelin tokenizer'ını kullanır. Yönlendirici, tokenizer dizinini Docker ve Kubernetes üzerinde salt okunur olarak bağlar.
+
+- Hugging Face ve ModelScope modelleri için Router Worker, tokenizer dosyalarını model önbelleğindeki `_tokenizers` altına indirir. Bu dosyalar model ağırlıklarından ayrı bir ModelFile kaydı kullanır.
+- Bir `local_path` modeli için, model dizinini uygun her Router Worker üzerinde belirtilen yolda erişilebilir hale getirin ve `tokenizer.json` ile `tokenizer_config.json` dosyalarını dahil edin. Yönlendirici UID ve GID 1000 olarak çalışır; dizine girme ve dosyaları okuma iznine ihtiyaç duyar. Standart sahiplikle dizin modu `0755` ve dosya modu `0644` sorunsuz çalışır. Kubernetes üzerinde GPUStack, dizin Worker biriminin bir parçasıysa salt okunur subpath, diğer düğüme yerel dizinler için ise salt okunur ana bilgisayar yolu kullanır.
+- Tarifin `--no-tokenizer` başlatma seçeneği model indirmeyi ve tokenizer bağlamayı atlar.
+
+Uzak modellerde yalnızca tokenizer indirme yolunu kullanmak için hem Sunucuyu hem de Router Worker'ı güncelleyin.
+
 ## Ağ gereksinimleri { #networking-requirements }
 
 ### Kubernetes'te: Pod'ların kümeden istediği şey { #on-kubernetes-what-the-pods-ask-the-cluster-for }
@@ -276,4 +286,4 @@ Bu kontroller, her rolün moduna göre belirlenen etkin ortamı kullanır. Model
 - **Grup boşta beklerken duran üye, önceden değil bir sonraki istekte fark edilir.** Tespit istek işleme yolunda gerçekleşir; trafik yoksa bu yoldan tespit de yapılmaz. Yönlendiricinin arka plan taraması dakikada bir çalışır. Boşta geçen sürenin ardından ilk istekler yeniden denenir ve ardından arızalı üye atlanarak yönlendirilir.
 - Bir grubun tüm üyeleri aynı GPU türünü kullanmalıdır; grup karıştırma kartı türleri atomik olarak kabul edilemez.
 - Roller önceden doldurma, kod çözme ve yönlendirmeyle sınırlıdır.
-- **Öneki dikkate alan yönlendirme decode'u değil, prefill'i seçmek için kullanılır.** Paylaşılan önek prefill'de yarar sağladığından yerleşik modlar bu üyeyi yaklaşık önek eşleşmesine göre seçer. Decode, isteği tüm üretim boyunca tuttuğundan istekler dengeli ve dönüşümlü dağıtılır. `vllm-ascend-mooncake` dahil tüm yerleşik modlar açıkça `--prefill-policy cache_aware` ve `--decode-policy round_robin` ayarlar. Farklı yönlendirme politikası gerekiyorsa yönlendirici rolünün parametrelerinde bunları değiştirin.
+- **Yönlendirme politikası.** `vllm-nixl` ve `vllm-ascend-mooncake` modlarında `--enable-igw` etkinken Prefill ve Decode aynı genel politikayı kullanır. Varsayılan değer `cache_aware` olur. Bunu değiştirmek için Router rolünde `--policy` ayarlayın. Statik `vllm-mooncake` ve SGLang gibi aşama bazında politika destekleyen modlarda `--prefill-policy` ve `--decode-policy` kullanın.

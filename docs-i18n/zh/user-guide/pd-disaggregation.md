@@ -202,6 +202,16 @@ Auto 当前根据后端、加速器运行时和平台选择 runner，不会按 P
 
 NVIDIA Mooncake 要求推理镜像中包含其 transfer-engine 运行时和 RDMA 支持。GPUStack runner 镜像还暴露 Mooncake 传输/过期指标，传输计数器在 prefill 上读取。GPUStack 分配唯一的 prefill bootstrap 端口，并传递给 router。使用 vllm-router 0.1.15 时，成员变化会重启 router 以刷新 bootstrap 元数据，可能短暂中断流量。
 
+### 独立 SGLang Router 的分词器文件 { #tokenizer-files-for-the-standalone-sglang-router }
+
+启用 KV Event Routing 时，独立的 `sgl-router` 会使用模型分词器进行前缀匹配。在 Docker 和 Kubernetes 上，Router 均以只读方式挂载分词器目录。
+
+- 对于 Hugging Face 和 ModelScope 模型，Router Worker 会将分词器文件下载到模型缓存下的 `_tokenizers` 目录中。这些文件使用与模型权重分开的 ModelFile 记录。
+- 对于 `local_path` 模型，请在每个符合条件的 Router Worker 的指定路径上提供模型目录，并包含 `tokenizer.json` 和 `tokenizer_config.json`。Router 以 UID 和 GID 1000 运行，需要遍历目录和读取文件的权限。在常规属主下，目录权限 `0755` 与文件权限 `0644` 可正常工作。在 Kubernetes 上，当目录位于 Worker 卷内时，GPUStack 使用只读 subpath；对于其他节点本地目录，则使用只读 host path。
+- 配方中的 `--no-tokenizer` 启动方式会跳过模型下载和分词器挂载。
+
+请同时更新 Server 和 Router Worker，以便远程模型使用仅下载分词器的路径。
+
 ## 网络要求 { #networking-requirements }
 
 ### Kubernetes：Pod 需要集群提供的能力 { #on-kubernetes-what-the-pods-ask-the-cluster-for }
@@ -276,4 +286,4 @@ NVIDIA Mooncake 要求推理镜像中包含其 transfer-engine 运行时和 RDMA
 - **组空闲期间死亡的成员，要到下一次请求时才会被发现。** 检测沿请求路径执行，没有流量就没有检测机会；router 后台扫描每分钟运行一次。空闲期后的首批请求会重试，然后绕过死亡成员路由。
 - 组内所有成员必须使用相同 GPU 类型；混用卡型的组无法原子准入。
 - 角色仅限 prefill、decode 和 router。
-- **感知前缀的路由用于选择 prefill，不用于选择 decode。** Prefill 才是共享前缀能够带来收益的位置，因此内置模式按近似前缀匹配路由；decode 在整个生成过程中持有请求，因此采用轮询保持负载均衡。`vllm-ascend-mooncake` 模式两侧都保留 router 自身的默认值。
+- **路由策略。** `vllm-nixl` 和 `vllm-ascend-mooncake` 启用 `--enable-igw` 时，Prefill 和 Decode 共用一个全局策略。默认值为 `cache_aware`，可在 Router 角色中用 `--policy` 修改。静态 `vllm-mooncake` 和 SGLang 等支持分段策略的模式，可以用 `--prefill-policy` 和 `--decode-policy` 分别设置。
