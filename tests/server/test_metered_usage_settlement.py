@@ -1,6 +1,6 @@
 import asyncio
 from contextlib import asynccontextmanager
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock
 
 import pytest
@@ -251,7 +251,10 @@ async def test_close_recovers_unsettled_usage_after_commit_failure(  # noqa: C90
             fail_next_commit = True
             with pytest.raises(SQLAlchemyError, match="settlement commit failed"):
                 await collector._handle_event(second_close)
-            assert await quantities() == [600 * units_per_second]
+            assert await quantities() == [900 * units_per_second]
+            monkeypatch.setattr(
+                module, "_utc_now", lambda: reopened + timedelta(minutes=10)
+            )
             await collector._tick_once()
             expected_seconds += 300
         elif retry == "seal":
@@ -358,6 +361,7 @@ async def test_start_ignores_buffered_history_but_accepts_live_events(
         async with engine.begin() as connection:
             await connection.run_sync(ResourceEvent.__table__.create)
             await connection.run_sync(ResourceEventArchive.__table__.create)
+            await connection.run_sync(PendingResourceSettlement.__table__.create)
         async with AsyncSession(engine, expire_on_commit=False) as session:
             session.add_all([old_open, old_close])
             await session.commit()
@@ -578,5 +582,78 @@ async def test_volume_tail_waits_for_billing_category(monkeypatch):
         async with AsyncSession(engine) as session:
             assert await session.get(PendingResourceSettlement, closing.id) is None
             assert (await session.exec(select(MeteredUsage.quantity))).one() == 921600
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_pending_close_settles_hot_bucket_alongside_sealed_archive(monkeypatch):
+    module = storage_usage_collector
+    bucket_start = datetime(2026, 5, 26, 10)
+    opened_at = bucket_start + timedelta(minutes=20)
+    checkpoint = opened_at + timedelta(minutes=10)
+    ended_at = checkpoint + timedelta(minutes=5)
+    opening = ResourceEvent(
+        id=2,
+        resource_type=RESOURCE_TYPE_PERSISTENT_VOLUME,
+        event_type=EVENT_TYPE_CREATED,
+        resource_id=1,
+        resource_name="volume",
+        occurred_at=opened_at,
+        spec_snapshot={"spec": {"type_": "test-storage", "capacity": "1Gi"}},
+    )
+    closing = ResourceEvent(
+        id=3,
+        resource_type=opening.resource_type,
+        resource_id=opening.resource_id,
+        resource_name=opening.resource_name,
+        event_type=EVENT_TYPE_DELETED,
+        occurred_at=ended_at,
+    )
+    engine = create_async_engine("sqlite+aiosqlite://")
+    monkeypatch.setattr(module, "async_session", lambda: AsyncSession(engine))
+    monkeypatch.setattr(
+        module, "_resolve_storage_category", AsyncMock(return_value="nfs")
+    )
+    try:
+        async with engine.begin() as connection:
+            for model in (MeteredUsage, MeteredUsageArchive, PendingResourceSettlement):
+                await connection.run_sync(model.__table__.create)
+        collector = module.StorageUsageCollector()
+        window = module._open_volume_from_event(opening)
+        assert await collector._settle_locked(window, checkpoint)
+        async with AsyncSession(engine) as session:
+            hot = (await session.exec(select(MeteredUsage))).one()
+            assert hot.quantity == 600 * 1024
+            archive = MeteredUsageArchive.model_validate(hot)
+            archive.id = 99
+            archive.settled_until = bucket_start + timedelta(minutes=10)
+            archive.sealed_at = bucket_start + timedelta(hours=1)
+            session.add(archive)
+            session.add(
+                PendingResourceSettlement(
+                    close_event_id=closing.id,
+                    meter_key=module.METER_STORAGE_CAPACITY,
+                    resource_id=opening.resource_id,
+                    ended_at=ended_at,
+                    open_event_snapshot=opening.model_dump(mode="json"),
+                )
+            )
+            await session.commit()
+
+        restarted = module.StorageUsageCollector()
+        await restarted._handle_event(closing)
+        await restarted._handle_event(closing)
+
+        async with AsyncSession(engine) as session:
+            assert await session.get(PendingResourceSettlement, closing.id) is None
+            hot = (await session.exec(select(MeteredUsage))).one()
+            assert hot.quantity == 900 * 1024
+            assert hot.settled_until == ended_at.replace(tzinfo=timezone.utc)
+            archive = (await session.exec(select(MeteredUsageArchive))).one()
+            assert archive.quantity == 600 * 1024
+            bucket_utc = bucket_start.replace(tzinfo=timezone.utc)
+            assert archive.settled_until == bucket_utc + timedelta(minutes=10)
+            assert archive.sealed_at == bucket_utc + timedelta(hours=1)
     finally:
         await engine.dispose()

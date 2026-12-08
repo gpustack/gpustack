@@ -23,10 +23,11 @@ TABLE = "pending_resource_settlements"
 INDEX = "ix_pending_resource_settlements_meter_resource"
 
 
-
 def upgrade() -> None:
     if table_exists('inference_backends') and not column_exists('inference_backends', 'backend_family'):
         op.add_column('inference_backends', sa.Column('backend_family', sa.String(255), nullable=True))
+    if table_exists('benchmarks') and not column_exists('benchmarks', 'env'):
+        op.add_column('benchmarks', sa.Column('env', sa.JSON(), nullable=True))
 
     if not table_exists(TABLE):
         op.create_table(
@@ -48,5 +49,7 @@ def downgrade() -> None:
         if pending is not None:
             raise RuntimeError("Settle all pending resource usage before downgrading")
         op.drop_table(TABLE)
+    if table_exists('benchmarks') and column_exists('benchmarks', 'env'):
+        op.drop_column('benchmarks', 'env')
     if table_exists('inference_backends') and column_exists('inference_backends', 'backend_family'):
         op.drop_column('inference_backends', 'backend_family')

@@ -352,6 +352,21 @@ higress-core:
 higressPlugins:
   # Number of higress-plugins deployment replicas.
   replicas: 1
+  # Pod resources of the plugin server. When a gateway pod starts it downloads
+  # every wasm module it references from this server, one request per
+  # reference, all at once; the limits below carry that burst for the default
+  # two gateway replicas. Scale the limits -- or `replicas`, which spreads the
+  # downloads -- with `higress-core.gateway.replicas`. An under-sized limit
+  # does not merely slow the start: the gateway agent abandons a fetch after
+  # 15s and does not retry, leaving that gateway pod unready until it is
+  # restarted.
+  resources:
+    requests:
+      cpu: 50m
+      memory: 64Mi
+    limits:
+      cpu: 2000m
+      memory: 1024Mi
   image:
     # Leave empty to run the plugin server on the gpustack server image
     # (`{global.hub}/{image.repository}:{image.tag}`), which bundles

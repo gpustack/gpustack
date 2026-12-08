@@ -54,7 +54,7 @@ Query-side conversions
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from decimal import Decimal
-from typing import Any, ClassVar, Dict, Optional, Tuple
+from typing import Any, ClassVar, Collection, Dict, Optional, Tuple
 
 from pydantic import ConfigDict
 from sqlalchemy import (
@@ -266,7 +266,7 @@ class MeteredUsage(SQLModel, BaseModelMixin, table=True):
         now: datetime,
         grace_seconds: int,
         *,
-        exclude_resource_ids: Optional[set[int]] = None,
+        exclude_resource_ids: Optional[Collection[int]] = None,
         protect_pending: bool = False,
     ) -> None:
         """Seal every still-open bucket whose hour has fully elapsed.
@@ -286,7 +286,8 @@ class MeteredUsage(SQLModel, BaseModelMixin, table=True):
         )
         if exclude_resource_ids:
             statement = statement.where(
-                cls.resource_id.is_(None) | cls.resource_id.not_in(exclude_resource_ids)
+                cls.resource_id.is_(None)
+                | cls.resource_id.not_in(list(exclude_resource_ids))
             )
         if protect_pending:
             pending = select(PendingResourceSettlement.close_event_id).where(
@@ -390,32 +391,3 @@ class MeteredUsageArchive(SQLModel, BaseModelMixin, table=True):
                 .limit(1)
             )
         ).first()
-
-    @classmethod
-    async def sealed_bucket_starts(
-        cls,
-        session,
-        *,
-        meter_key: str,
-        resource_id: int,
-        sku: Optional[str],
-        sku_count: Decimal,
-        first: datetime,
-        last: datetime,
-    ) -> set[datetime]:
-        """Find immutable buckets for one billed shape in a settlement range."""
-        return set(
-            (
-                await session.exec(
-                    select(cls.bucket_start).where(
-                        cls.meter_key == meter_key,
-                        cls.resource_id == resource_id,
-                        cls.sku == sku,
-                        cls.sku_count == sku_count,
-                        cls.bucket_start >= first,
-                        cls.bucket_start <= last,
-                        cls.sealed_at.is_not(None),
-                    )
-                )
-            ).all()
-        )

@@ -49,7 +49,7 @@ import logging
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from decimal import Decimal
-from typing import Any, Dict, Optional
+from typing import Any, Collection, Dict, Optional
 from pydantic import TypeAdapter
 from sqlalchemy import func, union_all
 from sqlmodel import select
@@ -170,6 +170,15 @@ SKU_SOURCE_TYPE_NAME = "type_name"
 # not reported as a fault: 20 ticks is ~100 minutes at the default tick.
 _TYPE_LOOKUP_MAX_ATTEMPTS = 20
 
+# A closed window whose tail keeps failing to settle on the periodic tick is
+# dropped (with an ERROR) after this many failed ticks, so a permanent failure
+# is not retried and logged forever. That is about a day at the default 300 s
+# tick (less if the interval is lowered), so a tail outlasts a long database
+# outage. The resource's buckets are left out of sealing while the window is
+# pending, so the hour is still open when the retry succeeds; they are sealed
+# on the first sealing pass after the window settles or is dropped.
+_CLOSE_SETTLE_MAX_ATTEMPTS = 288
+
 
 def _utc_now() -> datetime:
     return datetime.now(timezone.utc).replace(tzinfo=None)
@@ -264,7 +273,10 @@ class _OpenWindow:
     deferral_logged: bool = field(default=False)
 
     settled_through: Optional[datetime] = field(default=None)
+    closed_at: Optional[datetime] = field(default=None)
+    close_settle_failures: int = field(default=0)
     open_event_id: Optional[int] = field(default=None)
+    nonbillable_reason: Optional[str] = field(default=None)
 
 
 def _clamped_seconds(
@@ -596,6 +608,9 @@ async def _resolve_instance_type(session, window: "_OpenWindow") -> None:  # noq
         if getattr(spec, "acceleratable", False) and window.gpu_count <= 0:
             window.needs_type_lookup = False
             window.sku_count = None
+            window.nonbillable_reason = (
+                "zero accelerators on an accelerated instance type"
+            )
             logger.error(
                 "resource_usage_collector: refusing to meter resource_id=%s — it "
                 "requests 0 accelerators on the accelerated instance type %s, so "
@@ -821,7 +836,6 @@ class ResourceUsageCollector:
         self._inflight = inflight if inflight is not None else Counter()
         self._open: Dict[int, _OpenWindow] = {}
         self._open_retries: Dict[int, ResourceEvent] = {}
-        self._closing: Dict[tuple[int, datetime], _OpenWindow] = {}
         # One mutex guards ``_open`` + rollup writes; tick and event paths can
         # both touch the same instance. Contention is low.
         self._lock = lock if lock is not None else asyncio.Lock()
@@ -843,6 +857,7 @@ class ResourceUsageCollector:
                                 await session.exec(select(func.max(ResourceEvent.id)))
                             ).one() or 0
                         await self._reconcile_open_windows(raise_on_error=True)
+                        await self._drain_pending_locked()
                     break
                 except Exception:
                     logger.exception("resource_usage_collector: startup retry")
@@ -972,6 +987,7 @@ class ResourceUsageCollector:
         async with self._lock:
             if evt.event_type == EVENT_TYPE_PHASE_TO_METERED:
                 if evt.id is None:
+                    await self._retry_in_memory_close_before_open(evt.resource_id)
                     await self._install_opening(evt)
                 else:
                     await _apply_opening(self._open_retries, evt, self._install_opening)
@@ -988,18 +1004,35 @@ class ResourceUsageCollector:
                         del self._open[evt.resource_id]
                     await self._drain_pending_locked(resource_id=evt.resource_id)
                     return
-                end_ts = _naive_utc(evt.occurred_at)
-                key = (evt.resource_id, end_ts)
-                if key not in self._closing:
-                    window = self._open.get(evt.resource_id)
-                    if window is None or window.window_start > end_ts:
-                        return
-                    self._closing[key] = self._open.pop(evt.resource_id)
-                for pending in list(self._closing):
-                    if pending[0] == evt.resource_id:
-                        await self._finish_close_locked(pending)
-                        if pending == key:
-                            break
+                window = self._open.get(evt.resource_id)
+                if window is None:
+                    return
+                close_ts = _naive_utc(evt.occurred_at)
+                if window.closed_at is None or close_ts < window.closed_at:
+                    window.closed_at = close_ts
+                # The periodic tick retries a failed tail settlement; a repeated
+                # close event also retries it, at the earliest close time seen.
+                await self._settle_locked(window, window.closed_at)
+                self._open.pop(evt.resource_id, None)
+
+    async def _retry_in_memory_close_before_open(
+        self, resource_id: Optional[int]
+    ) -> None:
+        # Settle the older window before a new one advances the usage cursor.
+        existing = self._open.get(resource_id)
+        if existing is not None and existing.closed_at is not None:
+            try:
+                await self._settle_locked(existing, existing.closed_at)
+                self._open.pop(existing.resource_id, None)
+            except Exception:
+                logger.exception(
+                    "resource_usage_collector: failed to settle pending "
+                    "closed window before reopening resource_id=%s; its tail "
+                    "from %s to %s is not billed",
+                    existing.resource_id,
+                    existing.settled_through or existing.window_start,
+                    existing.closed_at,
+                )
 
     async def _install_opening(self, evt: ResourceEvent) -> None:
         window = _open_window_from_event(evt)
@@ -1074,9 +1107,21 @@ class ResourceUsageCollector:
                             raise ValueError("Missing resource window snapshot")
                         await _resolve_instance_type(session, window)
                         await _resolve_persistent_mib(session, window)
-                    if window.sku_count is None and pending.window_snapshot is not None:
+                    if (
+                        window.sku_count is None
+                        and pending.window_snapshot is not None
+                        and window.nonbillable_reason is None
+                    ):
                         await _resolve_instance_type(session, window)
-                    if not await self._settle_locked(
+                    if window.nonbillable_reason is not None:
+                        logger.warning(
+                            "resource_usage_collector: acknowledging nonbillable "
+                            "close id=%s resource_id=%s: %s",
+                            close_id,
+                            resource_id,
+                            window.nonbillable_reason,
+                        )
+                    elif not await self._settle_locked(
                         window, end, session=session, include_archive=True
                     ):
                         blocked.add(resource_id)
@@ -1090,10 +1135,6 @@ class ResourceUsageCollector:
                     close_id,
                 )
         return blocked
-
-    async def _finish_close_locked(self, key: tuple[int, datetime]) -> None:
-        await self._settle_locked(self._closing[key], key[1])
-        del self._closing[key]
 
     async def _run_tick(self) -> None:
         interval = max(60, envs.RESOURCE_USAGE_TICK_SECONDS)
@@ -1109,17 +1150,6 @@ class ResourceUsageCollector:
             now = _utc_now()
             blocked_ids = await self._drain_pending_locked()
             await _retry_openings(self._open_retries, self._install_opening)
-            for key in list(self._closing):
-                if key[0] in blocked_ids:
-                    continue
-                try:
-                    await self._finish_close_locked(key)
-                except Exception:
-                    blocked_ids.add(key[0])
-                    logger.exception(
-                        "resource_usage_collector: close retry failed id=%s",
-                        key[0],
-                    )
             await self._retry_type_lookups()
             for resource_id, window in list(self._open.items()):
                 if (
@@ -1129,15 +1159,49 @@ class ResourceUsageCollector:
                 ):
                     continue
                 try:
-                    await self._settle_locked(window, now)
+                    # A closed window is never billed past its close time.
+                    closed_at = window.closed_at
+                    end_ts = now if closed_at is None else closed_at
+                    await self._settle_locked(window, end_ts)
+                    if closed_at is not None:
+                        self._open.pop(resource_id, None)
                 except Exception:
-                    logger.exception(
-                        "resource_usage_collector: tick settle failed id=%s",
-                        resource_id,
-                    )
+                    if closed_at is not None and self._note_close_settle_failure(
+                        window
+                    ):
+                        self._drop_closed_window(resource_id, window)
+                    else:
+                        logger.exception(
+                            "resource_usage_collector: tick settle failed id=%s",
+                            resource_id,
+                        )
+            pending_ids = [
+                resource_id
+                for resource_id, window in self._open.items()
+                if window.closed_at is not None
+            ]
             # Seal fully-elapsed buckets *after* settling, so a still-running
             # instance's current hour is written before it becomes eligible.
-            await self._seal_due(now)
+            # Instances with a pending closed window stay open for their retry;
+            # sealing under the lock keeps a close that fails meanwhile from
+            # being sealed before it is excluded.
+            await self._seal_due(now, pending_ids)
+
+    @staticmethod
+    def _note_close_settle_failure(window: _OpenWindow) -> bool:
+        window.close_settle_failures += 1
+        return window.close_settle_failures >= _CLOSE_SETTLE_MAX_ATTEMPTS
+
+    def _drop_closed_window(self, resource_id: int, window: _OpenWindow) -> None:
+        self._open.pop(resource_id, None)
+        logger.error(
+            "resource_usage_collector: dropping closed window after settlement "
+            "retries id=%s close_time=%s unsettled_range_start=%s",
+            resource_id,
+            window.closed_at,
+            window.settled_through or window.window_start,
+            exc_info=True,
+        )
 
     async def _retry_type_lookups(self) -> None:
         """Re-resolve windows whose instance type was not fully readable yet.
@@ -1165,7 +1229,9 @@ class ResourceUsageCollector:
         except Exception:
             logger.exception("resource_usage_collector: type lookup retry failed")
 
-    async def _seal_due(self, now: datetime) -> None:
+    async def _seal_due(
+        self, now: datetime, exclude_resource_ids: Collection[int] = ()
+    ) -> None:
         try:
             async with async_session() as session:
                 await MeteredUsage.seal_due(
@@ -1173,7 +1239,7 @@ class ResourceUsageCollector:
                     METER_INSTANCE_UPTIME,
                     now,
                     envs.METERED_USAGE_SEAL_GRACE_SECONDS,
-                    exclude_resource_ids={key[0] for key in self._closing}
+                    exclude_resource_ids=set(exclude_resource_ids)
                     | self._inflight.keys()
                     | self._open_retries.keys(),
                     protect_pending=True,
@@ -1261,23 +1327,7 @@ class ResourceUsageCollector:
                     except BaseException:
                         window.settled_through = watermark
                         raise
-            archived = set()
-            if include_archive:
-                archived = {
-                    _naive_utc(bucket)
-                    for bucket in await MeteredUsageArchive.sealed_bucket_starts(
-                        session,
-                        meter_key=METER_INSTANCE_UPTIME,
-                        resource_id=window.resource_id,
-                        sku=window.sku,
-                        sku_count=window.sku_count,
-                        first=segments[0][0],
-                        last=segments[-1][0],
-                    )
-                }
             for bucket_start, seg_start, seg_end in segments:
-                if bucket_start in archived:
-                    continue
                 await self._upsert_bucket(
                     session,
                     window,

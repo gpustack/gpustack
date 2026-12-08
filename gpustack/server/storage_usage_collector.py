@@ -17,7 +17,7 @@ import logging
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from decimal import Decimal
-from typing import Dict, Optional
+from typing import Collection, Dict, Optional
 
 from pydantic import TypeAdapter
 from sqlalchemy import func
@@ -60,6 +60,9 @@ from gpustack.utils.resource_usage import (
 
 logger = logging.getLogger(__name__)
 
+# Bound retries for windows that have no durable close record.
+_CLOSE_SETTLE_MAX_ATTEMPTS = 288
+
 
 def _utc_now() -> datetime:
     return datetime.now(timezone.utc).replace(tzinfo=None)
@@ -81,6 +84,8 @@ class _OpenVolume:
     window_start: datetime
     capacity_mib: int
     settled_through: Optional[datetime] = None
+    closed_at: Optional[datetime] = None
+    close_settle_failures: int = 0
     # ``spec.type_`` resolves to this volume-type id; used to look up the
     # provisioner category (nfs / s3) for the sku. Resolved lazily on first
     # settle and cached so the per-bucket hot path stays DB-free.
@@ -169,7 +174,6 @@ class StorageUsageCollector:
         self._inflight = inflight if inflight is not None else Counter()
         self._open: Dict[int, _OpenVolume] = {}
         self._open_retries: Dict[int, ResourceEvent] = {}
-        self._closing: Dict[tuple[int, datetime], _OpenVolume] = {}
         self._lock = lock if lock is not None else asyncio.Lock()
 
     async def start(self) -> None:
@@ -187,6 +191,7 @@ class StorageUsageCollector:
                                 await session.exec(select(func.max(ResourceEvent.id)))
                             ).one() or 0
                         await self._reconcile_open_volumes(raise_on_error=True)
+                        await self._drain_pending_locked()
                     break
                 except Exception:
                     logger.exception("storage_usage_collector: startup retry")
@@ -294,6 +299,9 @@ class StorageUsageCollector:
         async with self._lock:
             if evt.event_type == EVENT_TYPE_CREATED:
                 if evt.id is None:
+                    existing = self._open.get(evt.resource_id)
+                    if existing is not None and existing.closed_at is not None:
+                        await self._settle_before_reopen(existing)
                     await self._install_opening(evt)
                 else:
                     await _apply_opening(self._open_retries, evt, self._install_opening)
@@ -309,19 +317,30 @@ class StorageUsageCollector:
                         del self._open[evt.resource_id]
                     await self._drain_pending_locked(resource_id=evt.resource_id)
                     return
-                end_ts = _naive_utc(evt.occurred_at)
-                key = (evt.resource_id, end_ts)
-                if key not in self._closing:
-                    vol = self._open.get(evt.resource_id)
-                    if vol is None or vol.window_start > end_ts:
-                        return
-                    self._closing[key] = self._open.pop(evt.resource_id)
-                for pending in list(self._closing):
-                    if pending[0] == evt.resource_id:
-                        await self._finish_close_locked(pending)
-                        if pending == key:
-                            break
+                vol = self._open.get(evt.resource_id)
+                if vol is not None:
+                    close_ts = _naive_utc(evt.occurred_at)
+                    if vol.closed_at is None or close_ts < vol.closed_at:
+                        vol.closed_at = close_ts
+                    await self._settle_locked(vol, vol.closed_at)
+                    self._open.pop(evt.resource_id, None)
             # UPDATED / attached / detached — audit-only, no rollup effect.
+
+    async def _settle_before_reopen(self, vol: _OpenVolume) -> None:
+        if vol.closed_at is None:
+            return
+        try:
+            await self._settle_locked(vol, vol.closed_at)
+            self._open.pop(vol.volume_id, None)
+        except Exception:
+            logger.exception(
+                "storage_usage_collector: failed to settle pending "
+                "closed window before recreating volume_id=%s; its tail "
+                "from %s to %s is not billed",
+                vol.volume_id,
+                vol.settled_through or vol.window_start,
+                vol.closed_at,
+            )
 
     async def _install_opening(self, evt: ResourceEvent) -> None:
         vol = _open_volume_from_event(evt)
@@ -405,10 +424,6 @@ class StorageUsageCollector:
                 )
         return blocked
 
-    async def _finish_close_locked(self, key: tuple[int, datetime]) -> None:
-        await self._settle_locked(self._closing[key], key[1])
-        del self._closing[key]
-
     async def _run_tick(self) -> None:
         interval = max(60, envs.STORAGE_USAGE_TICK_SECONDS)
         while True:
@@ -423,17 +438,6 @@ class StorageUsageCollector:
             now = _utc_now()
             blocked_ids = await self._drain_pending_locked()
             await _retry_openings(self._open_retries, self._install_opening)
-            for key in list(self._closing):
-                if key[0] in blocked_ids:
-                    continue
-                try:
-                    await self._finish_close_locked(key)
-                except Exception:
-                    blocked_ids.add(key[0])
-                    logger.exception(
-                        "storage_usage_collector: close retry failed id=%s",
-                        key[0],
-                    )
             for volume_id, vol in list(self._open.items()):
                 if (
                     volume_id in blocked_ids
@@ -442,16 +446,44 @@ class StorageUsageCollector:
                 ):
                     continue
                 try:
-                    await self._settle_locked(vol, now)
+                    closed_at = vol.closed_at
+                    await self._settle_locked(vol, closed_at or now)
+                    if closed_at is not None:
+                        self._open.pop(volume_id, None)
                 except Exception:
-                    logger.exception(
-                        "storage_usage_collector: tick settle failed volume_id=%s",
-                        volume_id,
-                    )
-            # Seal fully-elapsed buckets after settling (see MeteredUsage.seal_due).
-            await self._seal_due(now)
+                    if closed_at is not None and self._note_close_settle_failure(vol):
+                        self._drop_closed_window(volume_id, vol)
+                    else:
+                        logger.exception(
+                            "storage_usage_collector: tick settle failed volume_id=%s",
+                            volume_id,
+                        )
+            pending_ids = [
+                volume_id
+                for volume_id, vol in self._open.items()
+                if vol.closed_at is not None
+            ]
+            await self._seal_due(now, pending_ids)
 
-    async def _seal_due(self, now: datetime) -> None:
+    @staticmethod
+    def _note_close_settle_failure(vol: _OpenVolume) -> bool:
+        vol.close_settle_failures += 1
+        return vol.close_settle_failures >= _CLOSE_SETTLE_MAX_ATTEMPTS
+
+    def _drop_closed_window(self, volume_id: int, vol: _OpenVolume) -> None:
+        self._open.pop(volume_id, None)
+        logger.error(
+            "storage_usage_collector: dropping closed window after settlement "
+            "retries volume_id=%s close_time=%s unsettled_range_start=%s",
+            volume_id,
+            vol.closed_at,
+            vol.settled_through or vol.window_start,
+            exc_info=True,
+        )
+
+    async def _seal_due(
+        self, now: datetime, exclude_resource_ids: Collection[int] = ()
+    ) -> None:
         try:
             async with async_session() as session:
                 await MeteredUsage.seal_due(
@@ -459,7 +491,7 @@ class StorageUsageCollector:
                     METER_STORAGE_CAPACITY,
                     now,
                     envs.METERED_USAGE_SEAL_GRACE_SECONDS,
-                    exclude_resource_ids={key[0] for key in self._closing}
+                    exclude_resource_ids=set(exclude_resource_ids)
                     | self._inflight.keys()
                     | self._open_retries.keys(),
                     protect_pending=True,
@@ -508,23 +540,7 @@ class StorageUsageCollector:
             # value means a malformed snapshot: skip the rollup with a warning
             # rather than record an unattributable sku.
             if vol.storage_type and vol.storage_category:
-                archived = set()
-                if include_archive:
-                    archived = {
-                        _naive_utc(bucket)
-                        for bucket in await MeteredUsageArchive.sealed_bucket_starts(
-                            session,
-                            meter_key=METER_STORAGE_CAPACITY,
-                            resource_id=vol.volume_id,
-                            sku=volume_sku(vol.storage_category, vol.storage_type),
-                            sku_count=Decimal(1),
-                            first=segments[0][0],
-                            last=segments[-1][0],
-                        )
-                    }
                 for bucket_start, seg_start, seg_end in segments:
-                    if bucket_start in archived:
-                        continue
                     await self._upsert_bucket(
                         session,
                         vol,
