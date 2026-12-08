@@ -919,3 +919,369 @@ def test_kv_dtype_root_config_fallback_and_float8_spelling():
     )
     assert f32 == 16 * 4 * 256 * 4 * 8192
     assert fp8 == f32 // 4
+
+
+def test_sglang_pure_sliding_window_uses_full_token_cache():
+    # Mistral 7B v0.1 has 32 all-sliding layers (sliding_window=4096).
+    # At 32K, full-token KV is 4.0 GiB while SWA is ~1.5 GiB.
+    # vLLM evicts outside the window (32K fits in 3.5 GiB), whereas SGLang
+    # allocates a full-token cache and must step down to 8K.
+    mistral = _cfg(
+        model_type="mistral",
+        num_hidden_layers=32,
+        num_attention_heads=32,
+        num_key_value_heads=8,
+        head_dim=128,
+        sliding_window=4096,
+        max_position_embeddings=32768,
+        torch_dtype="bfloat16",
+    )
+    budget = int(3.5 * GIB)
+
+    vllm_kv_32k = estimate_request_kv_cache_bytes_per_gpu(
+        mistral, 32768, backend_family=BackendEnum.VLLM
+    )
+    sglang_kv_32k = estimate_request_kv_cache_bytes_per_gpu(
+        mistral, 32768, backend_family=BackendEnum.SGLANG
+    )
+    assert sglang_kv_32k == 4 * GIB
+    assert vllm_kv_32k < 2 * GIB
+
+    assert (
+        recommend_context_length(
+            mistral,
+            available_kv_bytes_per_gpu=budget,
+            backend_family=BackendEnum.VLLM,
+        )
+        == 32768
+    )
+    assert (
+        recommend_context_length(
+            mistral,
+            available_kv_bytes_per_gpu=budget,
+            backend_family=BackendEnum.SGLANG,
+        )
+        == 8192
+    )
+
+
+def test_hybrid_swa_respects_engine_disable_flags():
+    hybrid = _cfg(
+        model_type="gemma3_text",
+        num_hidden_layers=12,
+        num_attention_heads=16,
+        num_key_value_heads=4,
+        head_dim=128,
+        sliding_window=1024,
+        layer_types=["full_attention"] * 2 + ["sliding_attention"] * 10,
+        max_position_embeddings=131072,
+        torch_dtype="bfloat16",
+    )
+    full_kv = 12 * 4 * 256 * 2 * 65536
+
+    # Both engines apply hybrid SWA reduction by default.
+    sg_default = estimate_request_kv_cache_bytes_per_gpu(
+        hybrid, 65536, backend_family=BackendEnum.SGLANG
+    )
+    vllm_default = estimate_request_kv_cache_bytes_per_gpu(
+        hybrid, 65536, backend_family=BackendEnum.VLLM
+    )
+    assert sg_default == vllm_default
+    assert sg_default < full_kv
+
+    # Disabling hybrid SWA/KV manager falls back to full-token cache.
+    sg_disabled = estimate_request_kv_cache_bytes_per_gpu(
+        hybrid,
+        65536,
+        backend_family=BackendEnum.SGLANG,
+        backend_parameters=["--disable-hybrid-swa-memory"],
+    )
+    vllm_disabled = estimate_request_kv_cache_bytes_per_gpu(
+        hybrid,
+        65536,
+        backend_family=BackendEnum.VLLM,
+        backend_parameters=["--disable-hybrid-kv-cache-manager"],
+    )
+    assert sg_disabled == full_kv
+    assert vllm_disabled == full_kv
+
+
+def test_vllm_mla_disable_env_falls_back_to_uncompressed_mha():
+    fixture_path = (
+        Path(__file__).resolve().parents[1]
+        / "fixtures"
+        / "model_configs"
+        / "deepseek_v3.json"
+    )
+    cfg = safe_pretrained_config_from_dict(json.loads(fixture_path.read_text()))
+    seq_len = 32768
+    tp_size = 8
+
+    mla_kv = estimate_request_kv_cache_bytes_per_gpu(
+        cfg,
+        seq_len,
+        tp_size=tp_size,
+        backend_family=BackendEnum.VLLM,
+    )
+    mha_kv = estimate_request_kv_cache_bytes_per_gpu(
+        cfg,
+        seq_len,
+        tp_size=tp_size,
+        backend_family=BackendEnum.VLLM,
+        env={"VLLM_MLA_DISABLE": "1"},
+    )
+    # Compressed MLA: 61 * (512 + 64) * 2 * 32768 = ~2.14 GiB.
+    # Uncompressed MHA (tp=8 -> 16 kv heads/rank, padded head_dim=192):
+    # 61 * 16 * (2 * 192) * 2 * 32768 = ~22.88 GiB (>10x larger).
+    assert mla_kv == 61 * (512 + 64) * 2 * seq_len
+    assert mha_kv == 61 * (128 // tp_size) * (2 * 192) * 2 * seq_len
+    assert mha_kv > mla_kv * 10
+
+    # With a 16 GiB KV budget, compressed MLA fits 64K while VLLM_MLA_DISABLE=1
+    # must step down to 8K.
+    assert (
+        recommend_context_length(
+            cfg,
+            available_kv_bytes_per_gpu=16 * GIB,
+            tp_size=tp_size,
+            backend_family=BackendEnum.VLLM,
+        )
+        == 65536
+    )
+    assert (
+        recommend_context_length(
+            cfg,
+            available_kv_bytes_per_gpu=16 * GIB,
+            tp_size=tp_size,
+            backend_family=BackendEnum.VLLM,
+            env={"VLLM_MLA_DISABLE": "1"},
+        )
+        == 8192
+    )
+
+
+def test_untyped_hybrid_per_layer_config_uses_hybrid_sliding_flag():
+    # Per-layer config without explicit layer_types: 2 full layers + 6 sliding layers.
+    full_layer = _cfg(
+        num_attention_heads=16,
+        num_key_value_heads=4,
+        head_dim=128,
+        use_sliding_window=False,
+        sliding_window=None,
+    )
+    sw_layer = _cfg(
+        num_attention_heads=16,
+        num_key_value_heads=4,
+        head_dim=128,
+        use_sliding_window=True,
+        sliding_window=1024,
+    )
+    cfg = _cfg(
+        model_type="custom_hybrid",
+        per_layer_config=[full_layer] * 2 + [sw_layer] * 6,
+        torch_dtype="bfloat16",
+    )
+    seq_len = 65536
+    full_kv = 8 * 4 * 256 * 2 * seq_len
+
+    # SGLang default retains hybrid SWA reduction (not treated as pure sliding).
+    sg_default = estimate_request_kv_cache_bytes_per_gpu(
+        cfg, seq_len, backend_family=BackendEnum.SGLANG
+    )
+    vllm_default = estimate_request_kv_cache_bytes_per_gpu(
+        cfg, seq_len, backend_family=BackendEnum.VLLM
+    )
+    assert sg_default == vllm_default
+    assert sg_default < full_kv
+
+    # Disabling hybrid KV manager on vLLM or hybrid SWA on SGLang uses full-token KV.
+    vllm_disabled = estimate_request_kv_cache_bytes_per_gpu(
+        cfg,
+        seq_len,
+        backend_family=BackendEnum.VLLM,
+        backend_parameters=["--disable-hybrid-kv-cache-manager"],
+    )
+    sg_disabled = estimate_request_kv_cache_bytes_per_gpu(
+        cfg,
+        seq_len,
+        backend_family=BackendEnum.SGLANG,
+        backend_parameters=["--disable-hybrid-swa-memory"],
+    )
+    assert vllm_disabled == full_kv
+    assert sg_disabled == full_kv
+
+
+def test_run_command_memory_utilization_tightens_regular_gpu_kv_budget():
+    # When selector budgeted at default 0.9 on a 24 GiB card but run_command sets
+    # --gpu-memory-utilization=0.5 (or --mem-fraction-static=0.5), KV sizing
+    # clamps against physical GPU total * 0.5 rather than budgeting at 0.9.
+    weight = 8.5 * GIB
+    vram_claim = int(weight * 1.2) + 2 * GIB
+    cand = ModelInstanceScheduleCandidate(
+        worker=SimpleNamespace(
+            id=1,
+            name="w1",
+            status=SimpleNamespace(
+                gpu_devices=[
+                    SimpleNamespace(index=0, memory=SimpleNamespace(total=24 * GIB))
+                ]
+            ),
+        ),
+        gpu_indexes=[0],
+        computed_resource_claim=ComputedResourceClaim(vram={0: int(24 * GIB * 0.9)}),
+        estimated_vram_claim=vram_claim,
+    )
+
+    avail_default, _, _ = estimate_available_kv_bytes_per_gpu(
+        cand, [], BackendEnum.VLLM
+    )
+    avail_vllm_05, _, _ = estimate_available_kv_bytes_per_gpu(
+        cand, ["--gpu-memory-utilization=0.5"], BackendEnum.VLLM
+    )
+    avail_sg_05, _, _ = estimate_available_kv_bytes_per_gpu(
+        cand, ["--mem-fraction-static=0.5"], BackendEnum.SGLANG
+    )
+    non_kv = int(weight * 1.05 + 2 * GIB)
+    assert abs(avail_default - (int(24 * GIB * 0.9) - non_kv)) < 1024
+    assert abs(avail_vllm_05 - (int(24 * GIB * 0.5) - non_kv)) < 1024
+    assert abs(avail_sg_05 - (int(24 * GIB * 0.5) - non_kv)) < 1024
+    assert avail_vllm_05 < avail_default
+
+
+def test_hybrid_disable_flags_follow_last_wins_semantics():
+    hybrid = _cfg(
+        model_type="gemma3_text",
+        num_hidden_layers=12,
+        num_attention_heads=16,
+        num_key_value_heads=4,
+        head_dim=128,
+        sliding_window=1024,
+        layer_types=["full_attention"] * 2 + ["sliding_attention"] * 10,
+        max_position_embeddings=131072,
+        torch_dtype="bfloat16",
+    )
+    seq_len = 65536
+    swa_kv = estimate_request_kv_cache_bytes_per_gpu(
+        hybrid, seq_len, backend_family=BackendEnum.VLLM
+    )
+    full_kv = 12 * 4 * 256 * 2 * seq_len
+    assert swa_kv < full_kv
+
+    # Later negation or false value overrides an earlier disable flag.
+    assert (
+        estimate_request_kv_cache_bytes_per_gpu(
+            hybrid,
+            seq_len,
+            backend_family=BackendEnum.VLLM,
+            backend_parameters=[
+                "--disable-hybrid-kv-cache-manager",
+                "--no-disable-hybrid-kv-cache-manager",
+            ],
+        )
+        == swa_kv
+    )
+    assert (
+        estimate_request_kv_cache_bytes_per_gpu(
+            hybrid,
+            seq_len,
+            backend_family=BackendEnum.VLLM,
+            backend_parameters=[
+                "--no-disable-hybrid-kv-cache-manager",
+                "--disable-hybrid-kv-cache-manager",
+            ],
+        )
+        == full_kv
+    )
+    assert (
+        estimate_request_kv_cache_bytes_per_gpu(
+            hybrid,
+            seq_len,
+            backend_family=BackendEnum.SGLANG,
+            backend_parameters=[
+                "--disable-hybrid-swa-memory=true",
+                "--disable-hybrid-swa-memory=false",
+            ],
+        )
+        == swa_kv
+    )
+
+
+def test_multinode_run_command_utilization_clamps_subordinate_gpu_total():
+    # Heterogeneous multi-node candidate (80 GiB primary + 24 GiB subordinate)
+    # with --gpu-memory-utilization=0.5 must clamp against the 24 GiB subordinate.
+    w_primary = SimpleNamespace(
+        id=1,
+        name="w-80g",
+        status=SimpleNamespace(
+            gpu_devices=[
+                SimpleNamespace(index=0, memory=SimpleNamespace(total=80 * GIB))
+            ]
+        ),
+    )
+    w_sub = SimpleNamespace(
+        id=2,
+        name="w-24g",
+        status=SimpleNamespace(
+            gpu_devices=[
+                SimpleNamespace(index=0, memory=SimpleNamespace(total=24 * GIB))
+            ]
+        ),
+    )
+    weight = 16 * GIB
+    vram_claim = int(weight * 1.2) + 2 * GIB
+    cand = ModelInstanceScheduleCandidate(
+        worker=w_primary,
+        gpu_indexes=[0],
+        computed_resource_claim=ComputedResourceClaim(vram={0: int(80 * GIB * 0.9)}),
+        subordinate_workers=[
+            ModelInstanceSubordinateWorker(
+                worker_id=2,
+                gpu_indexes=[0],
+                computed_resource_claim=ComputedResourceClaim(
+                    vram={0: int(24 * GIB * 0.9)}
+                ),
+            )
+        ],
+        estimated_vram_claim=vram_claim,
+    )
+
+    avail, _, _ = estimate_available_kv_bytes_per_gpu(
+        cand,
+        ["--gpu-memory-utilization=0.5"],
+        BackendEnum.VLLM,
+        workers=[w_primary, w_sub],
+    )
+    non_kv_per_gpu = int((weight / 2) * 1.05 + 2 * GIB)
+    assert abs(avail - (int(24 * GIB * 0.5) - non_kv_per_gpu)) < 1024
+
+
+def test_explicit_parallelism_exceeding_candidate_gpus_is_clamped():
+    # Parallelism flags from run_command larger than the candidate's allocated
+    # GPUs must be bounded by num_gpus so weights/KV are not over-sharded.
+    weight = 16 * GIB
+    vram_claim = int(weight * 1.2) + 2 * GIB
+    cand_1 = _candidate([int(80 * GIB * 0.9)], estimated_vram_claim=vram_claim)
+    avail_1, tp_1, pp_1 = estimate_available_kv_bytes_per_gpu(
+        cand_1, ["--tp=4", "--pp=2"], BackendEnum.VLLM
+    )
+    assert (tp_1, pp_1) == (1, 1)
+    expected_1 = int(80 * GIB * 0.9) - int(weight * 1.05 + 2 * GIB)
+    assert abs(avail_1 - expected_1) < 1024
+
+    cand_2 = _candidate([int(80 * GIB * 0.9)] * 2, estimated_vram_claim=vram_claim)
+    avail_2, tp_2, pp_2 = estimate_available_kv_bytes_per_gpu(
+        cand_2, ["--tp=4", "--pp=2"], BackendEnum.SGLANG
+    )
+    assert (tp_2, pp_2) == (2, 1)
+    expected_2 = int(80 * GIB * 0.9) - int((weight / 2) * 1.05 + 2 * GIB)
+    assert abs(avail_2 - expected_2) < 1024
+
+
+def test_is_context_length_applicable_detects_omni_in_run_command():
+    omni_via_cmd = SimpleNamespace(
+        backend=BackendEnum.VLLM,
+        categories=None,
+        backend_parameters=None,
+        run_command="vllm serve {{model_path}} --omni",
+    )
+    assert is_context_length_applicable(omni_via_cmd, BackendEnum.VLLM) is False

@@ -6,7 +6,17 @@ import logging
 import os
 from collections import defaultdict
 from dataclasses import dataclass, field
-from typing import Any, Iterator, List, Tuple, Optional, Dict, Mapping
+from typing import (
+    Any,
+    Awaitable,
+    Callable,
+    Dict,
+    Iterator,
+    List,
+    Mapping,
+    Optional,
+    Tuple,
+)
 
 from gpustack_runtime.detector import ManufacturerEnum
 from sqlalchemy.orm import selectinload
@@ -17,7 +27,12 @@ from aiolimiter import AsyncLimiter
 
 from gpustack.utils.inference_backend import (
     ScopedBackendFamilies,
+    load_backend_definition,
     load_model_backend_families,
+)
+from gpustack.schemas.inference_backend import (
+    BackendSourceEnum,
+    is_built_in_backend,
 )
 from gpustack.api.exceptions import HTTPException
 from gpustack.client.worker_filesystem_client import WorkerFilesystemClient
@@ -89,6 +104,7 @@ from gpustack.utils.gpu import (
     make_gpu_id,
     compare_compute_capability,
 )
+from gpustack.scheduler.offer_slot import _stand_in_for
 from gpustack.utils.command import flatten_to_argv
 from gpustack.utils.context_length import (
     estimate_available_kv_bytes_per_gpu,
@@ -97,6 +113,7 @@ from gpustack.utils.context_length import (
     is_context_length_applicable,
     recommend_context_length,
     resolve_kv_cache_dtype_from_parameters,
+    split_command_arguments,
 )
 from gpustack.utils.envs import should_skip_model_evaluation
 from gpustack.utils.hybrid_attention import (
@@ -609,14 +626,44 @@ async def evaluate_model(
             result.role_resource_claims = role_claims_by_cluster_id.get(
                 first_cluster_id
             )
+        first_candidate = candidate_by_cluster_id.get(first_cluster_id)
+        simulate_replicas: Optional[
+            Callable[[], Awaitable[List[ModelInstanceScheduleCandidate]]]
+        ] = None
+        if (
+            not model.roles
+            and first_candidate is not None
+            and int(model.replicas or 1) > 1
+        ):
+            cluster_workers = workers_by_cluster.get(first_cluster_id, [])
+            cluster_instances = [
+                inst for inst in model_instances if inst.cluster_id == first_cluster_id
+            ]
+
+            async def _run_replica_simulation() -> List[ModelInstanceScheduleCandidate]:
+                return await _simulate_replica_candidates(
+                    config=config,
+                    session=session,
+                    model=model,
+                    first_candidate=first_candidate,
+                    cluster_workers=cluster_workers,
+                    cluster_model_instances=cluster_instances,
+                    resource_view=resource_view,
+                    backend_families=backend_families,
+                    families_by_owner=families_by_owner,
+                )
+
+            simulate_replicas = _run_replica_simulation
         await _apply_context_length_evaluation(
             model=model,
             result=result,
-            candidate=candidate_by_cluster_id.get(first_cluster_id),
+            candidate=first_candidate,
             candidates_by_role=group_candidates_by_cluster_id.get(first_cluster_id),
             user_supplied_backend_parameters=user_supplied_backend_parameters,
             backend_families=backend_families,
             workers=workers_by_cluster.get(first_cluster_id),
+            session=session,
+            simulate_replicas=simulate_replicas,
         )
     else:
         result.resource_claim = None
@@ -1635,11 +1682,223 @@ async def set_default_spec(
     return modified or gpus_per_replica_modified
 
 
-def _collect_context_length_entries(
+_MAX_CONTEXT_REPLICA_SIMULATIONS = 16
+_SYNTHETIC_EVAL_MODEL_ID = -1
+
+
+def _cluster_gpu_profile(
+    workers: List[Worker],
+) -> Tuple[Optional[int], Optional[int], bool]:
+    """Return ``(min_total, max_total, uniform_gpu_type)`` across ``workers``."""
+    totals: List[int] = []
+    gpu_types: set = set()
+    for worker in workers:
+        for gpu in getattr(getattr(worker, "status", None), "gpu_devices", None) or []:
+            total = getattr(getattr(gpu, "memory", None), "total", None)
+            if total:
+                totals.append(int(total))
+                gpu_types.add(getattr(gpu, "type", None))
+    if not totals:
+        return None, None, False
+    return min(totals), max(totals), len(gpu_types) <= 1
+
+
+def _candidate_single_gpu_total(
+    candidate: ModelInstanceScheduleCandidate,
+) -> Optional[int]:
+    """Return total VRAM of a single-GPU candidate's device, or None otherwise."""
+    if getattr(candidate, "subordinate_workers", None):
+        return None
+    gpu_indexes = getattr(candidate, "gpu_indexes", None) or []
+    if len(gpu_indexes) != 1:
+        return None
+    target_idx = gpu_indexes[0]
+    gpus = getattr(getattr(candidate.worker, "status", None), "gpu_devices", None) or []
+    for gpu in gpus:
+        if getattr(gpu, "index", None) == target_idx:
+            total = getattr(getattr(gpu, "memory", None), "total", None)
+            if total:
+                return int(total)
+    return None
+
+
+def _context_stand_in(
+    candidate: ModelInstanceScheduleCandidate,
+    model: ModelSpecBase,
+    *,
+    backend_family: Optional[str] = None,
+) -> Any:
+    """Wrap a simulated candidate with the attributes PlacementScorer reads."""
+    stand_in_instance = _stand_in_for(candidate, model, backend_family=backend_family)
+    stand_in_instance.model_id = getattr(model, "id", None)
+    return stand_in_instance
+
+
+async def _simulate_replica_candidates(
+    *,
+    config: Config,
+    session: AsyncSession,
+    model: ModelSpec,
+    first_candidate: ModelInstanceScheduleCandidate,
+    cluster_workers: List[Worker],
+    cluster_model_instances: List[ModelInstance],
+    resource_view: Optional[ResourceView],
+    backend_families: Dict[str, str],
+    families_by_owner: ScopedBackendFamilies,
+) -> List[ModelInstanceScheduleCandidate]:
+    """Simulate placements for remaining replicas to size shared context safely."""
+    replicas = int(model.replicas or 1)
+    candidates: List[ModelInstanceScheduleCandidate] = [first_candidate]
+    if replicas <= 1 or not getattr(first_candidate, "gpu_indexes", None):
+        # vGPU / GPU Instance Type pools have uniform slice VRAM and do not
+        # consume simulated stand-in slots inside VGPUResourceFitSelector.
+        return candidates
+
+    min_gpu_total, max_gpu_total, uniform_gpu_type = _cluster_gpu_profile(
+        cluster_workers
+    )
+    if (
+        min_gpu_total is not None
+        and min_gpu_total == max_gpu_total
+        and uniform_gpu_type
+    ):
+        # All GPUs in the cluster share identical memory and type, so additional
+        # replicas (single- or multi-GPU) cannot tighten per-GPU KV headroom.
+        return candidates
+
+    first_gpu_total = _candidate_single_gpu_total(first_candidate)
+    if (
+        min_gpu_total is not None
+        and first_gpu_total is not None
+        and first_gpu_total <= min_gpu_total
+    ):
+        # Single-GPU placement already landed on the smallest GPU memory class
+        # in the cluster, so additional replicas cannot tighten KV headroom.
+        return candidates
+
+    # PlacementScorer skips instance counting when model.id is None (which is
+    # always true for unsaved ModelSpec evaluations), causing SPREAD to tie all
+    # candidates at 100. Assign a synthetic negative id on a shallow copy so
+    # SPREAD/BINPACK distinguish simulated replicas from existing workloads.
+    sim_model: ModelSpec = model
+    if getattr(model, "id", None) is None:
+        sim_model = model.model_copy(deep=False)
+        object.__setattr__(sim_model, "id", _SYNTHETIC_EVAL_MODEL_ID)
+
+    family = get_backend_family(sim_model, backend_families)
+    hypothetical: List[Any] = list(cluster_model_instances)
+    hypothetical.append(
+        _context_stand_in(first_candidate, sim_model, backend_family=family)
+    )
+    remaining = min(replicas - 1, _MAX_CONTEXT_REPLICA_SIMULATIONS - 1)
+    for _ in range(remaining):
+        next_view = (
+            resource_view.with_model_instances(hypothetical)
+            if resource_view is not None
+            else None
+        )
+        next_candidate, _ = await scheduler.find_candidate(
+            session,
+            config,
+            sim_model,
+            cluster_workers,
+            hypothetical,
+            resource_view=next_view,
+            backend_families=backend_families,
+            families_by_owner=families_by_owner,
+        )
+        if next_candidate is None or next_candidate.overcommit:
+            break
+        candidates.append(next_candidate)
+        if (
+            min_gpu_total is not None
+            and first_gpu_total is not None
+            and (next_gpu_total := _candidate_single_gpu_total(next_candidate))
+            is not None
+            and next_gpu_total <= min_gpu_total
+        ):
+            break
+        hypothetical.append(
+            _context_stand_in(next_candidate, sim_model, backend_family=family)
+        )
+    return candidates
+
+
+async def _resolve_effective_run_command(
+    session: Optional[AsyncSession],
+    spec: ModelSpecBase,
+) -> Optional[str]:
+    """Resolve the launch command template that a worker will run for ``spec``."""
+    run_command = getattr(spec, "run_command", None)
+    if run_command:
+        return run_command
+    if session is None:
+        return None
+
+    backend_name = get_backend(spec)
+    family_backend = not is_built_in_backend(backend_name)
+    version = getattr(spec, "backend_version", None)
+    if not version and not family_backend:
+        return None
+
+    try:
+        definition = await load_backend_definition(
+            session,
+            backend_name,
+            getattr(spec, "owner_principal_id", None),
+            cached=True,
+        )
+    except Exception as exc:
+        logger.warning(
+            "Failed to load backend definition %s while resolving run_command: %s",
+            backend_name,
+            exc,
+        )
+        return None
+    if definition is None:
+        return None
+
+    version_config = None
+    try:
+        version_config, _ = definition.get_version_config(version)
+    except Exception as exc:
+        logger.debug(
+            "Falling back to raw version_configs for backend %s version %s: %s",
+            backend_name,
+            version,
+            exc,
+        )
+        if definition.version_configs and version:
+            version_config = definition.version_configs.root.get(version)
+
+    if version_config and (
+        version_config.built_in_frameworks is None
+        or family_backend
+        or definition.backend_source == BackendSourceEnum.COMMUNITY
+    ):
+        run_command = version_config.run_command
+    if not run_command and family_backend:
+        run_command = definition.default_run_command
+    return run_command
+
+
+async def _resolved_launch_args(
+    session: Optional[AsyncSession],
+    spec: ModelSpecBase,
+) -> List[str]:
+    """Return command tokens followed by backend_parameters in worker launch order."""
+    run_command = await _resolve_effective_run_command(session, spec)
+    return split_command_arguments(run_command) + list(spec.backend_parameters or [])
+
+
+async def _collect_context_length_entries(
     model: ModelSpecBase,
     candidate: Optional[ModelInstanceScheduleCandidate],
     candidates_by_role: Optional[Dict[str, List[ModelInstanceScheduleCandidate]]],
     backend_families: Optional[Mapping[str, str]],
+    *,
+    candidates: Optional[List[ModelInstanceScheduleCandidate]] = None,
+    session: Optional[AsyncSession] = None,
 ) -> Tuple[
     Optional[str],
     List[
@@ -1647,11 +1906,12 @@ def _collect_context_length_entries(
             ModelSpecBase,
             Optional[str],
             Optional[ModelInstanceScheduleCandidate],
+            List[str],
         ]
     ],
     bool,
 ]:
-    """Collect (effective_spec, backend_family, candidate) tuples for context sizing."""
+    """Collect (effective_spec, backend_family, candidate, launch_args) tuples."""
     if model.roles:
         group_model = model.model_copy(
             update={
@@ -1666,6 +1926,7 @@ def _collect_context_length_entries(
                 ModelSpecBase,
                 Optional[str],
                 Optional[ModelInstanceScheduleCandidate],
+                List[str],
             ]
         ] = []
         param_name: Optional[str] = None
@@ -1677,14 +1938,17 @@ def _collect_context_length_entries(
                 continue
             effective = role_effective_model(group_model, role.name)
             role_family = get_backend_family(group_model, backend_families, role)
-            if not is_context_length_applicable(effective, role_family):
+            role_args = await _resolved_launch_args(session, effective)
+            if not is_context_length_applicable(
+                effective, role_family, launch_args=role_args
+            ):
                 return None, [], False
             role_param = get_context_length_param_name(role_family)
             if param_name is None:
                 param_name = role_param
             elif param_name != role_param:
                 return None, [], False
-            if has_explicit_context_length(effective.backend_parameters, role_family):
+            if has_explicit_context_length(role_args, role_family):
                 any_explicit = True
             if candidates_by_role is None:
                 role_candidates: List[Optional[ModelInstanceScheduleCandidate]] = [None]
@@ -1693,15 +1957,23 @@ def _collect_context_length_entries(
                 if not role_candidates:
                     continue
             for role_candidate in role_candidates:
-                entries.append((effective, role_family, role_candidate))
+                entries.append((effective, role_family, role_candidate, role_args))
         return param_name, entries, any_explicit
 
     family = get_backend_family(model, backend_families)
-    if not is_context_length_applicable(model, family):
+    launch_args = await _resolved_launch_args(session, model)
+    if not is_context_length_applicable(model, family, launch_args=launch_args):
         return None, [], False
     param_name = get_context_length_param_name(family)
-    explicit = has_explicit_context_length(model.backend_parameters, family)
-    return param_name, [(model, family, candidate)], explicit
+    explicit = has_explicit_context_length(launch_args, family)
+    effective_candidates: List[Optional[ModelInstanceScheduleCandidate]] = (
+        list(candidates) if candidates else [candidate]
+    )
+    return (
+        param_name,
+        [(model, family, cand, launch_args) for cand in effective_candidates],
+        explicit,
+    )
 
 
 def _recommend_from_entries(
@@ -1711,12 +1983,15 @@ def _recommend_from_entries(
             ModelSpecBase,
             Optional[str],
             Optional[ModelInstanceScheduleCandidate],
+            List[str],
         ]
     ],
+    *,
+    workers: Optional[List[Worker]] = None,
 ) -> Optional[int]:
     """Return the tightest recommended context length across all candidate entries."""
     recommended: Optional[int] = None
-    for spec, family, cand in entries:
+    for spec, family, cand, launch_args in entries:
         entry_config = (
             getattr(cand, "pretrained_config", None) if cand is not None else None
         )
@@ -1724,22 +1999,26 @@ def _recommend_from_entries(
         if cand is not None:
             avail_kv, tp, pp = estimate_available_kv_bytes_per_gpu(
                 cand,
-                spec.backend_parameters,
+                launch_args,
                 family,
                 env=spec.env,
                 backend=getattr(spec, "backend", None),
                 backend_version=getattr(spec, "backend_version", None),
                 image_name=getattr(spec, "image_name", None),
+                workers=workers,
             )
         else:
             avail_kv, tp, pp = None, 1, 1
-        kv_dtype = resolve_kv_cache_dtype_from_parameters(spec.backend_parameters)
+        kv_dtype = resolve_kv_cache_dtype_from_parameters(launch_args)
         value = recommend_context_length(
             cfg,
             available_kv_bytes_per_gpu=avail_kv,
             tp_size=tp,
             pp_size=pp,
             kv_cache_dtype=kv_dtype,
+            backend_family=family,
+            env=spec.env,
+            backend_parameters=launch_args,
         )
         if value is None:
             return None
@@ -1756,21 +2035,37 @@ async def _apply_context_length_evaluation(
     user_supplied_backend_parameters: bool,
     backend_families: Optional[Mapping[str, str]],
     workers: Optional[List[Worker]] = None,
+    candidates: Optional[List[ModelInstanceScheduleCandidate]] = None,
+    session: Optional[AsyncSession] = None,
+    simulate_replicas: Optional[
+        Callable[[], Awaitable[List[ModelInstanceScheduleCandidate]]]
+    ] = None,
 ) -> None:
     """Populate default context length in ``result.default_spec`` when omitted."""
     if user_supplied_backend_parameters or should_skip_model_evaluation(model.env):
         return
 
-    param_name, entries, any_explicit = _collect_context_length_entries(
-        model, candidate, candidates_by_role, backend_families
+    param_name, entries, any_explicit = await _collect_context_length_entries(
+        model,
+        candidate,
+        candidates_by_role,
+        backend_families,
+        candidates=candidates,
+        session=session,
     )
     if not param_name or any_explicit or not entries:
         return
 
+    if not model.roles and not candidates and simulate_replicas is not None:
+        simulated = await simulate_replicas()
+        if len(simulated) > 1:
+            _, family, _, launch_args = entries[0]
+            entries = [(model, family, cand, launch_args) for cand in simulated]
+
     pretrained_config = next(
         (
             getattr(cand, "pretrained_config", None)
-            for _, _, cand in entries
+            for _, _, cand, _ in entries
             if cand is not None and getattr(cand, "pretrained_config", None) is not None
         ),
         None,
@@ -1780,7 +2075,7 @@ async def _apply_context_length_evaluation(
         and workers
         and any(
             cand is not None and getattr(cand, "gpu_indexes", None) is None
-            for _, _, cand in entries
+            for _, _, cand, _ in entries
         )
     ):
         # vGPU and GPU Instance Type selectors skip config fetching during
@@ -1800,7 +2095,7 @@ async def _apply_context_length_evaluation(
     if pretrained_config is None:
         return
 
-    recommended = _recommend_from_entries(pretrained_config, entries)
+    recommended = _recommend_from_entries(pretrained_config, entries, workers=workers)
     if recommended is not None:
         default_spec = result.default_spec or model.model_copy(deep=True)
         params = list(default_spec.backend_parameters or [])
