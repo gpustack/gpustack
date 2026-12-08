@@ -528,7 +528,7 @@ async def test_close_registration_retries_with_original_boundary(
     ids=["instance-heartbeat", "instance-stop", "volume-heartbeat"],
 )
 async def test_opening_after_lost_commit_ack_keeps_original_boundary(
-    events_session, is_volume, repeat_opening
+    events_session, is_volume, repeat_opening, caplog
 ):
     writer = ResourceEventLogger()
     handler = writer._handle_volume if is_volume else writer._handle_instance
@@ -563,6 +563,17 @@ async def test_opening_after_lost_commit_ack_keeps_original_boundary(
             select(ResourceEvent).where(ResourceEvent.event_type == opening)
         )
     ).one()
+    warnings = [
+        r for r in caplog.records if "confirmed after commit error" in r.message
+    ]
+    assert len(warnings) == 1
+    assert warnings[0].args == (
+        opened.id,
+        opening,
+        opened.resource_type,
+        opened.resource_id,
+    )
+    assert warnings[0].exc_info is None
     assert opened.occurred_at.replace(tzinfo=None) == start
     pending = (await events_session.exec(select(PendingResourceSettlement))).one()
     snapshot = ResourceEvent.model_validate(pending.open_event_snapshot)

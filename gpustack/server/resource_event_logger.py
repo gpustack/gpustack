@@ -720,6 +720,14 @@ class ResourceEventLogger:
                 opening_id, resource_type, resource_id, event_type
             ):
                 raise
+            logger.warning(
+                "resource_event_logger: opening event confirmed after commit error "
+                "event_id=%s event_type=%s resource_type=%s resource_id=%s",
+                opening_id,
+                event_type,
+                resource_type,
+                resource_id,
+            )
 
     @staticmethod
     async def _opening_was_committed(
