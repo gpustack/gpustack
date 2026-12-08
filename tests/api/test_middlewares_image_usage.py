@@ -318,6 +318,24 @@ async def test_unterminated_stream_meters_finished_images_as_incomplete(
 
 
 @pytest.mark.asyncio
+async def test_usage_event_without_done_is_metered(captured_metrics):
+    request = _streaming_request(ImageRequestParams(n=2, size="512x512"))
+    usage_event = {**_image_event(1), "usage": {"total_tokens": 7}}
+    # Some backends close right after the usage event, with no [DONE].
+    upstream = _SSEStream([_image_event(0), usage_event])
+
+    response = await middlewares.process_request(
+        request, upstream, ImagesResponse, OperationEnum.IMAGE_GENERATION
+    )
+    await _drain(response)
+
+    (metric,) = captured_metrics
+    assert metric.request_count == 1
+    assert metric.image_count == 2
+    assert metric.completed is True
+
+
+@pytest.mark.asyncio
 async def test_streaming_response_keeps_upstream_status(captured_metrics):
     request = _streaming_request(ImageRequestParams(n=1, size="512x512"))
     upstream = _SSEStream(["[DONE]"], 503)

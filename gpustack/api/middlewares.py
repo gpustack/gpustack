@@ -520,11 +520,12 @@ async def _record_streamed_image_usage(request: Request, status_code: int) -> No
     failed = not 200 <= status_code < 300 or getattr(
         request.state, "image_stream_failed", False
     )
-    done = getattr(request.state, "stream_done", False)
+    usage = getattr(request.state, "image_stream_usage", None)
+    # A usage event marks a finished stream even if [DONE] never follows.
+    done = usage is not None or getattr(request.state, "stream_done", False)
     generated_image_count = _streamed_image_count(request)
     if not generated_image_count and (failed or not done):
         return
-    usage = getattr(request.state, "image_stream_usage", None)
     try:
         await record_model_usage(
             request,
