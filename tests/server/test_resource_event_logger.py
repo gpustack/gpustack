@@ -522,6 +522,60 @@ async def test_close_registration_retries_with_original_boundary(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "is_volume,repeat_opening",
+    [(False, True), (False, False), (True, True)],
+    ids=["instance-heartbeat", "instance-stop", "volume-heartbeat"],
+)
+async def test_opening_after_lost_commit_ack_keeps_original_boundary(
+    events_session, is_volume, repeat_opening
+):
+    writer = ResourceEventLogger()
+    handler = writer._handle_volume if is_volume else writer._handle_instance
+    opening = EVENT_TYPE_CREATED if is_volume else EVENT_TYPE_PHASE_TO_METERED
+    start = datetime(2026, 5, 26, 10)
+    later = datetime(2026, 5, 26, 10, 5)
+    stop = datetime(2026, 5, 26, 10, 15)
+    original_create = ResourceEvent.create
+
+    async def lose_opening_ack(session, row, **kwargs):
+        result = await original_create(session, row, **kwargs)
+        if row.event_type == opening:
+            raise OperationalError(
+                None, None, Exception("connection lost after commit")
+            )
+        return result
+
+    def event(kind, phase):
+        value = _evt(kind, phase)
+        value.data = vars(value.data)
+        return value
+
+    with (
+        patch.object(rel, "async_session", lambda: _yield(events_session)),
+        _patch_services({}, {}),
+    ):
+        with patch.object(ResourceEvent, "create", side_effect=lose_opening_ack):
+            await handler(event(EventType.UPDATED, "Running"), occurred_at=start)
+        if repeat_opening:
+            await handler(event(EventType.UPDATED, "Running"), occurred_at=later)
+        closing_kind = EventType.DELETED if is_volume else EventType.UPDATED
+        await handler(event(closing_kind, "Stopped"), occurred_at=stop)
+
+    opened = (
+        await events_session.exec(
+            select(ResourceEvent).where(ResourceEvent.event_type == opening)
+        )
+    ).one()
+    assert opened.occurred_at.replace(tzinfo=None) == start
+    pending = (await events_session.exec(select(PendingResourceSettlement))).one()
+    snapshot = ResourceEvent.model_validate(pending.open_event_snapshot)
+    assert snapshot.id == opened.id
+    assert snapshot.occurred_at.replace(tzinfo=None) == start
+    assert pending.ended_at.replace(tzinfo=None) == stop
+
+
+@pytest.mark.asyncio
 async def test_close_boundary_is_not_delayed_by_another_resources_retry(monkeypatch):
     writer = ResourceEventLogger()
     first_stop = datetime(2026, 5, 26, 10, 15)

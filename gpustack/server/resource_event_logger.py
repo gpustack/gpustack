@@ -622,6 +622,13 @@ class ResourceEventLogger:
                     )
                 return
             except (DBAPIError, TimeoutError) as exc:
+                if resource_id is not None and self._is_opening(
+                    resource_type, event_type
+                ):
+                    if await self._opening_was_committed(
+                        resource_type, resource_id, event_type
+                    ):
+                        return
                 if not closing or (
                     isinstance(exc, DBAPIError)
                     and not isinstance(exc, OperationalError)
@@ -707,19 +714,49 @@ class ResourceEventLogger:
             else:
                 await ResourceEvent.create(session, row)
 
-    async def _enqueue_close(self, session, closing: ResourceEvent) -> None:
-        is_volume = closing.resource_type == RESOURCE_TYPE_PERSISTENT_VOLUME
-        opened = EVENT_TYPE_CREATED if is_volume else EVENT_TYPE_PHASE_TO_METERED
-        lifecycle = [opened, EVENT_TYPE_DELETED]
-        if not is_volume:
-            lifecycle.append(EVENT_TYPE_PHASE_LEFT_METERED)
+    async def _opening_was_committed(
+        self, resource_type: str, resource_id: int, event_type: str
+    ) -> bool:
+        # The write session may have lost the commit acknowledgement or rolled
+        # back. Consult durable state before updating the transition guard.
+        async with async_session() as session:
+            latest = await self._latest_lifecycle_event(
+                session, resource_type, resource_id
+            )
+        return latest is not None and latest.event_type == event_type
+
+    @staticmethod
+    def _is_opening(resource_type: str, event_type: str) -> bool:
+        if resource_type == RESOURCE_TYPE_PERSISTENT_VOLUME:
+            return event_type == EVENT_TYPE_CREATED
+        return event_type == EVENT_TYPE_PHASE_TO_METERED
+
+    @staticmethod
+    async def _latest_lifecycle_event(
+        session,
+        resource_type: str,
+        resource_id: int,
+        *,
+        before_id: Optional[int] = None,
+    ):
+        is_volume = resource_type == RESOURCE_TYPE_PERSISTENT_VOLUME
+        lifecycle = (
+            (EVENT_TYPE_CREATED, EVENT_TYPE_DELETED)
+            if is_volume
+            else (
+                EVENT_TYPE_PHASE_TO_METERED,
+                EVENT_TYPE_PHASE_LEFT_METERED,
+                EVENT_TYPE_DELETED,
+            )
+        )
         previous = None
         for table in (ResourceEvent, ResourceEventArchive):
             statement = select(table).where(
-                table.resource_id == closing.resource_id,
+                table.resource_id == resource_id,
                 table.event_type.in_(lifecycle),
-                table.id < closing.id,
             )
+            if before_id is not None:
+                statement = statement.where(table.id < before_id)
             if is_volume:
                 statement = statement.where(
                     table.resource_type == RESOURCE_TYPE_PERSISTENT_VOLUME
@@ -735,6 +772,14 @@ class ResourceEventLogger:
                 previous is None or candidate.id > previous.id
             ):
                 previous = candidate
+        return previous
+
+    async def _enqueue_close(self, session, closing: ResourceEvent) -> None:
+        is_volume = closing.resource_type == RESOURCE_TYPE_PERSISTENT_VOLUME
+        opened = EVENT_TYPE_CREATED if is_volume else EVENT_TYPE_PHASE_TO_METERED
+        previous = await self._latest_lifecycle_event(
+            session, closing.resource_type, closing.resource_id, before_id=closing.id
+        )
         if previous is None or previous.event_type != opened:
             return
         snapshotter = self._snapshot_volume if is_volume else self._snapshot_instance
