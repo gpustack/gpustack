@@ -3,10 +3,11 @@ from functools import partial
 import logging
 import threading
 import time
-from typing import Callable, Optional
+from typing import Any, Callable, Coroutine, Optional, TypeVar
 from gpustack.utils.process import threading_stop_event
 
 logger = logging.getLogger(__name__)
+T = TypeVar("T")
 
 
 def run_periodically(
@@ -84,3 +85,19 @@ async def run_in_thread(sync_func, timeout: Optional[float] = None, *args, **kwa
         return await task
 
     return await asyncio.wait_for(task, timeout=timeout)
+
+
+def run_asyncio(coro: Coroutine[Any, Any, T]) -> T:
+    """Run a coroutine using uvloop when available, falling back to stdlib asyncio.
+
+    Args:
+        coro: Coroutine to execute to completion.
+
+    Returns:
+        The return value of the coroutine.
+    """
+    try:
+        import uvloop
+    except ImportError:
+        return asyncio.run(coro)
+    return uvloop.run(coro)

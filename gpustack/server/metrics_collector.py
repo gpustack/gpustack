@@ -5,6 +5,7 @@ from datetime import date, datetime, timezone, tzinfo
 from typing import Dict, List, Optional, Set, Tuple
 
 from pydantic import BaseModel
+from sqlalchemy import insert
 from sqlmodel import or_
 from sqlmodel.ext.asyncio.session import AsyncSession
 
@@ -27,6 +28,18 @@ from gpustack.utils.usage_snapshots import build_model_usage_snapshot
 logger = logging.getLogger(__name__)
 
 FLUSH_INTERVAL_SECONDS = 10
+_DETAIL_INSERT_BATCH_SIZE = 500
+# Seed nullable, default-less columns with None so every row in a Core
+# multi-row INSERT carries the same key set without overriding column
+# defaults or server defaults on non-nullable columns.
+_DETAIL_NULLABLE_COLUMNS = tuple(
+    col.name
+    for col in ModelUsageDetails.__table__.columns
+    if col.name != "id"
+    and col.nullable
+    and col.default is None
+    and col.server_default is None
+)
 
 # Heuristics for partial-stream usage estimation. The proxy never applies
 # these ratios itself — they kick in server-side only when an incomplete
@@ -843,6 +856,7 @@ async def store_usage_metrics(
                     session, model_usage, auto_commit=False
                 )
 
+            detail_rows: List[dict] = []
             for metric in detail_metrics:
                 if not _validate_usage_metric(
                     metric,
@@ -879,45 +893,53 @@ async def store_usage_metrics(
                 metric_date, metric_dt = _resolve_metric_datetime(metric)
                 started_dt = _unixmilli_to_naive_utc(metric.started_at)
                 completed_dt = _unixmilli_to_naive_utc(metric.completed_at)
-                session.add(
-                    ModelUsageDetails(
-                        date=metric_date,
-                        cluster_id=cluster_id,
-                        prompt_token_count=prompt_tokens,
-                        completion_token_count=completion_tokens,
-                        prompt_cached_token_count=metric.input_cached_token,
+                row = dict.fromkeys(_DETAIL_NULLABLE_COLUMNS)
+                row.update(snapshot)
+                row.update(
+                    {
+                        "date": metric_date,
+                        "cluster_id": cluster_id,
+                        "prompt_token_count": prompt_tokens,
+                        "completion_token_count": completion_tokens,
+                        "prompt_cached_token_count": metric.input_cached_token,
                         # Persist the completion flag so downstream billing
                         # can tell authoritative token counts from estimated
                         # ones, and gate per-request charges (image/tts/stt)
                         # on actual completion.
-                        completed=metric.completed,
-                        operation=metric.operation,
+                        "completed": metric.completed,
+                        "operation": metric.operation,
                         # Proxy-reported wall-clock — preserved as NULL when
                         # the report didn't carry it, so reconciliation jobs
                         # can tell estimated rows apart from authoritative
                         # ones.
-                        started_at=started_dt,
-                        completed_at=completed_dt,
+                        "started_at": started_dt,
+                        "completed_at": completed_dt,
                         # Per-request locating data, on the audit row only:
                         # a daily rollup covers many requests, so neither id
                         # nor a single TTFT would mean anything there. The
                         # server has nothing to add to a reported value or to
                         # check it against, so the only handling is the range
                         # bounds below.
-                        ttft_ms=_bounded_ttft_ms(metric.ttft_ms),
-                        request_id=_bounded_reported_id(
+                        "ttft_ms": _bounded_ttft_ms(metric.ttft_ms),
+                        "request_id": _bounded_reported_id(
                             metric.request_id, "request_id"
                         ),
-                        upstream_response_id=_bounded_reported_id(
+                        "upstream_response_id": _bounded_reported_id(
                             metric.upstream_response_id, "upstream_response_id"
                         ),
                         # Audit timestamps still pinned to the request's
                         # wall-clock so the row's lifecycle stamps don't
                         # drift by the flush interval.
-                        created_at=metric_dt,
-                        updated_at=metric_dt,
-                        **snapshot,
-                    )
+                        "created_at": metric_dt,
+                        "updated_at": metric_dt,
+                    }
+                )
+                detail_rows.append(row)
+
+            for i in range(0, len(detail_rows), _DETAIL_INSERT_BATCH_SIZE):
+                await session.exec(
+                    insert(ModelUsageDetails.__table__),
+                    params=detail_rows[i : i + _DETAIL_INSERT_BATCH_SIZE],
                 )
 
             await session.commit()
