@@ -38,7 +38,11 @@ from gpustack.schemas.models import Model, member_worker_ids
 from gpustack.schemas.workers import Worker
 from gpustack.schemas.cache_services import CacheServiceInstance
 from gpustack.policies.base import ModelInstanceScheduleCandidate
-from gpustack.utils.model_ports import PDPortScopeUnsupportedError, model_port_requests
+from gpustack.utils.model_ports import (
+    PDPortScopeUnsupportedError,
+    model_port_requests,
+    port_accelerator_counts,
+)
 from gpustack.schemas.port_reservations import WorkerPortAvailability
 from gpustack.server.worker_request import request_to_worker
 
@@ -95,7 +99,17 @@ def member_port_requests(
 def fits_port_layout(
     snapshots: List[WorkerPortAvailability], requests: List[Tuple[int, Optional[int]]]
 ) -> bool:
+    return find_port_layout(snapshots, requests) is not None
+
+
+def find_port_layout(
+    snapshots: List[WorkerPortAvailability],
+    requests: List[Tuple[int, Optional[int]]],
+    planned: Optional[Set[int]] = None,
+) -> Optional[Set[int]]:
     """Check first-fit bands in the intersection of participating Workers' ports.
+
+    Return the proposed ports without altering Worker reservations.
 
     Raises:
         ValueError: Workers have no common service-port range.
@@ -111,11 +125,13 @@ def fits_port_layout(
             'align service_port_range across these Workers.'
         )
     busy = {port for snapshot in snapshots for port in snapshot.unavailable_ports}
+    busy.update(planned or ())
     free = set(range(start, end + 1)) - busy
+    allocated = set()
     for count, fixed in requests:
         if fixed is not None:
             if not set(range(fixed, fixed + count)) <= free:
-                return False
+                return None
             base = fixed
         else:
             run = 0
@@ -128,9 +144,11 @@ def fits_port_layout(
                     base = port - count + 1
                     break
             if base is None:
-                return False
-        free.difference_update(range(base, base + count))
-    return True
+                return None
+        ports = range(base, base + count)
+        free.difference_update(ports)
+        allocated.update(ports)
+    return allocated
 
 
 async def worker_port_snapshots(
@@ -194,9 +212,7 @@ async def filter_candidates(
         members = [candidate.worker.id] + [
             w.worker_id for w in candidate.subordinate_workers or []
         ]
-        counts = [len(candidate.gpu_indexes or [])] + [
-            len(w.gpu_indexes or []) for w in candidate.subordinate_workers or []
-        ]
+        counts = port_accelerator_counts(candidate, candidate.subordinate_workers)
         try:
             requests = member_port_requests(
                 model, role, counts, backend_family=backend_family
@@ -254,7 +270,8 @@ async def filter_candidates(
         else:
             demand = sum(count for count, _ in requests)
             messages.append(
-                f"Workers {members} cannot fit {demand} service ports with the required common contiguous bands."
+                f"Workers {members} cannot fit {demand} service ports "
+                "with the required common contiguous bands."
             )
     return accepted, messages
 
@@ -304,8 +321,13 @@ def reserved_ports_on(
     for instance in model_instances:
         if worker_id not in member_worker_ids(instance):
             continue
-        for port in getattr(instance, "ports", None) or []:
-            taken.add(port)
+        taken.update(getattr(instance, "ports", None) or [])
+        if serving_port := getattr(instance, "port", None):
+            taken.add(serving_port)
+        distributed = getattr(instance, "distributed_servers", None)
+        for subordinate in getattr(distributed, "subordinate_workers", None) or []:
+            if subordinate.worker_id == worker_id:
+                taken.update(getattr(subordinate, "ports", None) or [])
         for band in (getattr(instance, "named_ports", None) or {}).values():
             base = getattr(band, "base", None)
             if base is None:

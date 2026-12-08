@@ -251,7 +251,9 @@ def make_hashable_key(
                             "swap": True,
                             "filesystem": True,
                             "os": True,
-                            "kernel": True,
+                            # Name and architecture decide which image
+                            # platforms a Worker can run.
+                            "kernel": {"release", "version"},
                             "uptime": True,
                             "memory": {"utilization_rate", "used"},
                             "gpu_devices": {
@@ -1451,6 +1453,7 @@ async def evaluate_model_input(
             cluster_id=cluster_id,
             owner_principal_id=getattr(model, "owner_principal_id", None),
             backend_families=backend_families,
+            for_evaluation=True,
         )
     except HTTPException as e:
         return False, [e.message]

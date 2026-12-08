@@ -20,8 +20,11 @@ through the real `count_offer_slots`, and the placement is a real
 `solve_group_placement`. The only things patched are the ones that would reach
 the network or the database and answer nothing about placement:
 
-- `get_pretrained_config_with_workers` and `get_model_weight_size` -- the
-  HuggingFace metadata for Llama-3.1-8B, pinned to keep estimates reproducible.
+- `get_pretrained_config_with_workers` -- a HuggingFace download. Pinned to
+  Llama-3.1-8B's published hyperparameters so the VRAM estimate is a fixed
+  number rather than whatever the hub serves today.
+- `get_model_weight_size` -- HuggingFace repository metadata, using the
+  size of the Llama-3.1-8B BF16 parameter tensors.
 - the `async_session` behind `BackendFrameworkFilter`, and the session handed
   to `schedule_group` -- both pure reads (runner catalog, cache instances).
 - `Cluster.one_by_id` -- the row the cluster topology is read from.
@@ -35,20 +38,24 @@ import re
 from types import SimpleNamespace
 from typing import Dict, List, Optional, Sequence, Tuple
 from unittest.mock import AsyncMock, MagicMock, patch
+from uuid import uuid4
 
 import pytest
 
 from gpustack.schemas.clusters import GatherStrategyEnum
 from gpustack.schemas.models import (
     BackendEnum,
+    DisaggregationSpec,
     GatherSpec,
     Model,
     ModelInstance,
     ModelInstanceStateEnum,
+    ModelPublic,
     RoleSpec,
     SourceEnum,
 )
-from gpustack.schemas.workers import CPUInfo
+from gpustack.schemas.port_reservations import WorkerPortAvailability
+from gpustack.schemas.workers import CPUInfo, KernelInfo
 from gpustack.scheduler import group_schedule
 from gpustack.scheduler.group_capacity import GroupCapacity
 from gpustack.topology.tree import NODE_LAYER
@@ -91,6 +98,14 @@ async def _pretrained_config(
     model, workers=None, trust_remote_code=False, *, backend_family=None
 ):
     return LLAMA_31_8B
+
+
+@pytest.fixture(autouse=True)
+def llama_weight_bytes(monkeypatch):
+    monkeypatch.setattr(
+        "gpustack.policies.utils.get_model_weight_size",
+        lambda model, token=None: 16_060_522_496,
+    )
 
 
 def _read_only_session():
@@ -322,6 +337,33 @@ async def test_a_1p1d_lands_on_one_host_without_sharing_a_card(config):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "port_range, fits", [("40000-40001", False), ("40000-40063", True)]
+)
+async def test_pd_group_uses_worker_port_telemetry(
+    config, monkeypatch, port_range, fits
+):
+    model = _pd_model(1, 1)
+    model.disaggregation = DisaggregationSpec(mode="vllm-nixl")
+    fleet = _fleet("H100x8", 1)
+    worker = fleet[0]
+    fetch = AsyncMock(
+        return_value={
+            worker.id: WorkerPortAvailability(
+                worker_id=worker.id, generation=uuid4(), port_range=port_range
+            )
+        }
+    )
+    monkeypatch.setattr(group_schedule, "worker_port_snapshots", fetch)
+
+    placed, messages = await _place(config, model, fleet)
+
+    fetch.assert_awaited_once_with(fleet)
+    assert bool(placed) == fits
+    assert bool(messages) != fits
+
+
+@pytest.mark.asyncio
 async def test_a_2p2d_at_tp4_fills_two_eight_card_hosts_exactly(config):
     """Four members of four cards each onto two 8-card hosts: no slack at all.
 
@@ -501,6 +543,32 @@ async def test_c_a_router_that_fits_is_checked_but_not_assigned(config):
 
     assert messages == []
     assert "router" not in placed
+
+
+@pytest.mark.asyncio
+async def test_group_counts_arm64_attendant_without_using_it_for_amd64_engines(config):
+    model = ModelPublic.model_validate(
+        {
+            **_pd_model(1, 1).model_dump(),
+            'created_at': '2026-11-30T00:00:00Z',
+            'updated_at': '2026-11-30T00:00:00Z',
+        }
+    )
+    model._frozen_pd_role_platforms = {
+        'prefill': 'linux/amd64',
+        'decode': 'linux/amd64',
+        'router': 'linux/arm64',
+    }
+    x86, arm = _fleet('H100x8', 2)
+    x86.status.kernel = KernelInfo(name='Linux', architecture='x86_64')
+    arm.status.kernel = KernelInfo(name='Linux', architecture='aarch64')
+    placed, messages = await _place(config, model, [x86, arm])
+    assert messages == []
+    assert {worker for worker, _ in _cards(placed)} == {x86.id}
+
+    missing, messages = await _place(config, model, [x86])
+    assert missing is None
+    assert any('linux/arm64' in message for message in messages)
 
 
 @pytest.mark.asyncio

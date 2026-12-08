@@ -16,6 +16,7 @@ import pytest
 from gpustack.policies.resource_view import ResourceView
 
 from gpustack.scheduler import scheduler
+from gpustack.schemas.model_revisions import PDExecutionConfig
 from gpustack.schemas.model_sets import ModelSpec
 from gpustack.schemas.models import (
     BackendEnum,
@@ -25,9 +26,13 @@ from gpustack.schemas.models import (
     DistributedServers,
     Model,
     ModelInstanceSubordinateWorker,
+    ModelPublic,
     PDModeEnum,
     RoleSpec,
 )
+from gpustack.schemas.pd_modes import PDPeerStyleEnum
+from gpustack.schemas.workers import PD_CONFIGURED_KV_CONDUCTOR
+from gpustack.worker.pd_execution import project_pd_execution_model
 from tests.utils.model import new_model_instance
 
 
@@ -118,6 +123,7 @@ class _RecordingSelector:
         type(self).seen.append(self)
 
     async def select_candidates(self, workers):
+        self.workers = workers
         return []
 
     def get_messages(self):
@@ -174,6 +180,183 @@ async def _run(model, role=None):
     return await scheduler.find_candidate(
         None, SimpleNamespace(cache_dir=None), model, [_worker()], [], role=role
     )
+
+
+@pytest.mark.asyncio
+async def test_bound_cpu_router_selects_only_its_manifest_platform(harness):
+    model = ModelPublic.model_validate(
+        {
+            **_pd_model().model_dump(),
+            'created_at': '2026-11-30T00:00:00Z',
+            'updated_at': '2026-11-30T00:00:00Z',
+        }
+    )
+    config = PDExecutionConfig.model_validate(
+        {
+            'revision': 1,
+            'spec': model.model_dump(),
+            'plan': {
+                'mode': 'vllm-nixl',
+                'topology': 'pd',
+                'router': 'vLLM Router',
+                'recipe_revision': 1,
+                'catalog_digest': 'sha256:fixture',
+                'mode_spec': {'name': 'vllm-nixl'},
+                'roles': {
+                    role.name: {
+                        'backend': role.backend if role.name != 'router' else 'Custom',
+                        'command_source': 'recipe',
+                        'artifact': {
+                            'image_name': 'example/image',
+                            'manifest_digest': 'sha256:' + 'a' * 64,
+                            'platform': (
+                                'linux/arm64/v8'
+                                if role.name == 'router'
+                                else 'linux/amd64'
+                            ),
+                        },
+                    }
+                    for role in model.roles
+                },
+            },
+        }
+    )
+    model = project_pd_execution_model(model, config)
+    assert '_frozen_pd_role_platforms' not in model.model_dump()
+    x86 = _worker()
+    x86.status = SimpleNamespace(
+        kernel=SimpleNamespace(name='Linux', architecture='x86_64')
+    )
+    arm = SimpleNamespace(
+        id=8,
+        name='node-b',
+        status=SimpleNamespace(
+            kernel=SimpleNamespace(name='Linux', architecture='aarch64')
+        ),
+    )
+    await scheduler.find_candidate(
+        None, SimpleNamespace(cache_dir=None), model, [x86, arm], [], role='router'
+    )
+    _, selected = _selected(harness)
+    assert selected.workers == [arm]
+
+
+@pytest.mark.parametrize(
+    ("worker_arch", "platform", "expected"),
+    [
+        ("aarch64", "linux/arm64/v8", True),
+        ("arm64", "linux/aarch64/v8", True),
+        ("x86_64", "linux/amd64/v1", True),
+        ("amd64", "linux/x86_64/v1", True),
+        ("x86_64", "Linux/X86_64", True),
+        ("aarch64", "LINUX/AARCH64", True),
+        ("x86_64", "linux/amd64/v2", False),
+        ("x86_64", "linux/amd64/v3", False),
+        ("aarch64", "linux/arm64/v9", False),
+        ("armv7l", "linux/arm/v7", False),
+        ("armv7l", "linux/armv7l", True),
+        ("x86_64", "linux", False),
+        ("x86_64", "linux/amd64/v1/extra", False),
+        ("x86_64", None, True),
+    ],
+)
+def test_worker_matches_artifact_platform_normalization(
+    worker_arch, platform, expected
+):
+    from gpustack.scheduler.pd_artifact_platform import (
+        worker_matches_artifact_platform,
+    )
+
+    worker = SimpleNamespace(
+        status=SimpleNamespace(
+            kernel=SimpleNamespace(name="Linux", architecture=worker_arch)
+        )
+    )
+    assert worker_matches_artifact_platform(worker, platform) is expected
+
+
+@pytest.mark.asyncio
+async def test_conductor_can_use_a_standalone_cpu_worker(harness):
+    model = _pd_model()
+    model.worker_selector = {"pool": "engines"}
+    model.roles.append(RoleSpec(name="kv-conductor", backend="KV Conductor"))
+    ready_worker = SimpleNamespace(
+        id=7,
+        name="cpu-worker",
+        ip="192.0.2.10",
+        status=SimpleNamespace(
+            kernel=SimpleNamespace(name="Linux", architecture="aarch64"),
+            pd_execution_features=[PD_CONFIGURED_KV_CONDUCTOR],
+            gpu_devices=[],
+        ),
+    )
+    old_worker = SimpleNamespace(
+        id=8,
+        name="old-cpu-worker",
+        ip="192.0.2.11",
+        status=SimpleNamespace(
+            kernel=SimpleNamespace(name="Linux", architecture="aarch64"),
+            pd_execution_features=[],
+            gpu_devices=[],
+        ),
+    )
+    await scheduler.find_candidate(
+        None,
+        SimpleNamespace(cache_dir=None),
+        model,
+        [ready_worker, old_worker],
+        [],
+        role="kv-conductor",
+    )
+    name, selector = _selected(harness)
+    assert name == "CustomBackendResourceFitSelector"
+    assert selector.cpu_only
+    assert selector.model.worker_selector is None
+    assert selector.workers == [ready_worker]
+    filters = harness.filters_seen[0]
+    assert not any(
+        isinstance(rule, (scheduler.PDModeRuntimeFilter, scheduler.LocalPathFilter))
+        for rule in filters
+    )
+
+
+@pytest.mark.asyncio
+async def test_tokenizer_router_checks_local_path_without_gpu_ids(monkeypatch):
+    from gpustack.client.worker_filesystem_client import WorkerFilesystemClient
+    from gpustack.utils.model_tokenizer import TOKENIZER_TEMPLATE
+
+    model = _pd_model()
+    model._frozen_pd_router = SimpleNamespace(
+        backend="sgl-router",
+        image_source="role_catalog",
+        required_args=["--tokenizer-path", TOKENIZER_TEMPLATE],
+    )
+    model._frozen_pd_mode = SimpleNamespace(
+        router=SimpleNamespace(
+            peers=SimpleNamespace(style=PDPeerStyleEnum.SGLANG_WORKER_URLS),
+            sglang_kv_events=True,
+        )
+    )
+    workers = [_worker(), SimpleNamespace(id=8, name="missing")]
+    probe = AsyncMock(
+        side_effect=[
+            SimpleNamespace(exists=True),
+            SimpleNamespace(exists=False),
+        ]
+    )
+    monkeypatch.setattr(WorkerFilesystemClient, "path_exists", probe)
+    [rule] = [
+        rule
+        for rule in scheduler.placement_worker_filters(model, "router")
+        if isinstance(rule, scheduler.LocalPathFilter)
+    ]
+
+    candidates, messages = await rule.filter(workers)
+
+    assert model.gpu_selector is None
+    assert candidates == workers[:1]
+    assert "missing" in messages[0]
+    assert probe.await_count == 2
 
 
 def _selected(harness):
@@ -504,6 +687,56 @@ async def test_the_router_uses_the_cpu_only_selector(harness):
     assert len(custom.seen) == 1
     assert custom.seen[0].cpu_only is True
     assert not harness.selectors["VLLMResourceFitSelector"].seen
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("mode", "router_backend"),
+    [
+        ("vllm-nixl", "vLLM Router"),
+        ("sglang-mooncake", "sgl-router"),
+        ("sglang-mooncake", "SGLang Model Gateway"),
+    ],
+)
+@pytest.mark.parametrize("pin_engine_gpus", [False, True])
+async def test_router_capacity_does_not_require_an_engine_worker(
+    harness, monkeypatch, mode, router_backend, pin_engine_gpus
+):
+    from gpustack.policies.base import WorkerFilterChain
+    from gpustack.schemas.inference_backend import InferenceBackend
+    from gpustack.schemas.models import GPUSelector
+    from gpustack.schemas.pd_mode_resolution import PDResolvedRole
+    from gpustack.schemas.runner_source import RunnerOverrideEntry
+    from tests.fixtures.workers.fixtures import linux_cpu_1
+
+    model = _pd_model()
+    worker = linux_cpu_1()
+    model.cluster_id = worker.cluster_id
+    model.disaggregation = DisaggregationSpec(mode=PDModeEnum(mode))
+    model.roles[-1].backend = router_backend
+    model._frozen_pd_router = PDResolvedRole(
+        backend=router_backend, command_source="recipe", image_source="role_catalog"
+    )
+    if pin_engine_gpus:
+        model.gpu_selector = GPUSelector(gpu_ids=["engine-node:cuda:0"])
+    monkeypatch.setattr(scheduler, "WorkerFilterChain", WorkerFilterChain)
+    monkeypatch.setattr(InferenceBackend, "all", AsyncMock(return_value=[]))
+    monkeypatch.setattr(RunnerOverrideEntry, "all", AsyncMock(return_value=[]))
+    with patch(
+        "gpustack.policies.worker_filters.backend_framework_filter.async_session"
+    ):
+        await scheduler.find_candidate(
+            None,
+            SimpleNamespace(cache_dir=None),
+            model,
+            [worker],
+            [],
+            role="router",
+        )
+
+    _, selector = _selected(harness)
+    assert selector.workers == [worker]
+    assert selector.model.gpu_selector is None
 
 
 @pytest.mark.asyncio
