@@ -23,6 +23,8 @@ from typing import Optional
 from apscheduler.triggers.cron import CronTrigger
 from sqlalchemy import delete, insert, select
 
+from gpustack.schemas.metered_usage import MeteredUsage
+from gpustack.schemas.resource_events import PendingResourceSettlement
 from gpustack.server.db import async_session
 
 logger = logging.getLogger(__name__)
@@ -138,12 +140,24 @@ class TableArchiver:
         archive_table = self._archive.__table__
 
         async with async_session() as session:
+            eligible = select(self._hot.id).where(self._anchor < cutoff)
+            if self._hot is MeteredUsage:
+                eligible = eligible.where(MeteredUsage.sealed_at.is_not(None))
+                # Keep every bucket for a resource with an outstanding close
+                # until its pending tail is committed.  The collector retries
+                # against the hot rollup and needs its settled_until cursor.
+                eligible = eligible.where(
+                    ~select(PendingResourceSettlement.close_event_id)
+                    .where(
+                        PendingResourceSettlement.meter_key == MeteredUsage.meter_key,
+                        PendingResourceSettlement.resource_id
+                        == MeteredUsage.resource_id,
+                    )
+                    .exists()
+                )
             id_rows = (
                 await session.exec(
-                    select(self._hot.id)
-                    .where(self._anchor < cutoff)
-                    .order_by(self._hot.id)
-                    .limit(self._batch_size)
+                    eligible.order_by(self._hot.id).limit(self._batch_size)
                 )
             ).all()
             # ``session.exec(select(col))`` may yield Row tuples or scalars

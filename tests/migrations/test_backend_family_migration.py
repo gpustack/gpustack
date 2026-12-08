@@ -64,6 +64,7 @@ def test_backend_family_migration_is_reversible_and_repeatable(
         "table_exists",
         lambda table: has_table and table == "inference_backends",
     )
+    monkeypatch.setattr(migration.sa, "inspect", lambda bind: MagicMock())
     monkeypatch.setattr(
         migration, "column_exists", lambda table, column: column in columns
     )
@@ -78,3 +79,18 @@ def test_backend_family_migration_is_reversible_and_repeatable(
     assert not columns
     assert migration.op.add_column.call_count == int(has_table)
     assert migration.op.drop_column.call_count == int(has_table)
+
+
+@pytest.mark.parametrize("pending", [None, (1,)])
+def test_pending_settlements_guard_downgrade(migration, monkeypatch, pending):
+    monkeypatch.setattr(
+        migration, "table_exists", lambda table: table == migration.TABLE
+    )
+    migration.op.get_bind.return_value.execute.return_value.first.return_value = pending
+    if pending:
+        with pytest.raises(RuntimeError, match="Settle all pending resource usage"):
+            migration.downgrade()
+        migration.op.drop_table.assert_not_called()
+    else:
+        migration.downgrade()
+        migration.op.drop_table.assert_called_once_with(migration.TABLE)

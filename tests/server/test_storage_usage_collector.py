@@ -21,6 +21,14 @@ from gpustack.server.storage_usage_collector import (
 )
 
 
+@pytest.fixture(autouse=True)
+def no_durable_pending(monkeypatch):
+    """These tests exercise the in-memory collector without durable close rows."""
+    monkeypatch.setattr(
+        StorageUsageCollector, "_drain_pending_locked", AsyncMock(return_value=set())
+    )
+
+
 def make_pv_event(
     *,
     occurred_at: datetime,

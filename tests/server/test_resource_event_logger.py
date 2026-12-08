@@ -1,12 +1,15 @@
 """Tests for ResourceEventLogger dedup — only metering-relevant transitions are
 recorded, not every reconciler status heartbeat."""
 
+import asyncio
 from contextlib import asynccontextmanager, contextmanager
 from datetime import datetime
 from types import SimpleNamespace
 
 import pytest
 import pytest_asyncio
+from sqlalchemy.exc import OperationalError
+from sqlmodel import select
 from sqlalchemy.ext.asyncio import create_async_engine
 from sqlmodel.ext.asyncio.session import AsyncSession
 from unittest.mock import AsyncMock, patch
@@ -24,7 +27,9 @@ from gpustack.schemas.resource_events import (
     EVENT_TYPE_PHASE_TO_METERED,
     RESOURCE_TYPE_GPU_INSTANCE,
     RESOURCE_TYPE_PERSISTENT_VOLUME,
+    PendingResourceSettlement,
     ResourceEvent,
+    ResourceEventArchive,
 )
 
 
@@ -192,6 +197,8 @@ async def events_session():
     engine = create_async_engine("sqlite+aiosqlite://")
     async with engine.begin() as conn:
         await conn.run_sync(ResourceEvent.__table__.create)
+        await conn.run_sync(ResourceEventArchive.__table__.create)
+        await conn.run_sync(PendingResourceSettlement.__table__.create)
     async with AsyncSession(engine) as s:
         yield s
     await engine.dispose()
@@ -447,3 +454,120 @@ async def test_unseen_id_only_delete_is_skipped(events_session):
         )
 
     write_event.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("commit_before_error", [False, True])
+async def test_close_registration_retries_with_original_boundary(
+    events_session, commit_before_error
+):
+    start = datetime(2026, 5, 26, 10)
+    stop = datetime(2026, 5, 26, 10, 15)
+    events_session.add(_row(start, EVENT_TYPE_PHASE_TO_METERED))
+    await events_session.commit()
+    writer = ResourceEventLogger()
+    commit = events_session.commit
+    attempts = 0
+
+    @asynccontextmanager
+    async def session_scope():
+        try:
+            yield events_session
+        except Exception:
+            await events_session.rollback()
+            raise
+
+    async def fail_first_commit():
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            if commit_before_error:
+                await commit()
+            else:
+                await events_session.flush()
+            raise OperationalError(None, None, Exception("connection unavailable"))
+        await commit()
+
+    sleeper = AsyncMock()
+    with (
+        patch.object(rel, "async_session", session_scope),
+        patch.object(rel, "_utc_now", return_value=stop) as clock,
+        patch.object(rel.asyncio, "sleep", sleeper),
+        patch.object(events_session, "commit", fail_first_commit),
+    ):
+        await writer._write_event(
+            resource_type=RESOURCE_TYPE_GPU_INSTANCE,
+            resource_id=1,
+            resource_name="g11",
+            consumer_principal_id=None,
+            creator_id=None,
+            cluster_id=None,
+            event_type=EVENT_TYPE_PHASE_LEFT_METERED,
+            phase="Stopped",
+        )
+
+    clock.assert_called_once()
+    sleeper.assert_awaited_once_with(1)
+    closed = (
+        await events_session.exec(
+            select(ResourceEvent).where(
+                ResourceEvent.event_type == EVENT_TYPE_PHASE_LEFT_METERED
+            )
+        )
+    ).one()
+    pending = (await events_session.exec(select(PendingResourceSettlement))).one()
+    assert pending.close_event_id == closed.id
+    assert pending.ended_at == closed.occurred_at
+    assert pending.ended_at.replace(tzinfo=None) == stop
+
+
+@pytest.mark.asyncio
+async def test_close_boundary_is_not_delayed_by_another_resources_retry(monkeypatch):
+    writer = ResourceEventLogger()
+    first_stop = datetime(2026, 5, 26, 10, 15)
+    second_stop = datetime(2026, 5, 26, 10, 16)
+    recovered = datetime(2026, 5, 26, 10, 20)
+    now = first_stop
+    backoff_started = asyncio.Event()
+    db_recovered = asyncio.Event()
+    second_received = asyncio.Event()
+    persisted = {}
+
+    async def persist(*args, occurred_at, closing, retrying):
+        resource_id = args[1]
+        assert closing
+        if resource_id == 1 and not db_recovered.is_set():
+            raise OperationalError(None, None, Exception("connection unavailable"))
+        persisted[resource_id] = occurred_at
+
+    async def backoff(_delay):
+        backoff_started.set()
+        await db_recovered.wait()
+
+    async def close(resource_id):
+        if resource_id == 2:
+            second_received.set()
+        await writer._write_event(
+            resource_type=RESOURCE_TYPE_GPU_INSTANCE,
+            resource_id=resource_id,
+            resource_name=f"g{resource_id}",
+            consumer_principal_id=None,
+            creator_id=None,
+            cluster_id=None,
+            event_type=EVENT_TYPE_PHASE_LEFT_METERED,
+            phase="Stopped",
+        )
+
+    monkeypatch.setattr(rel, "_utc_now", lambda: now)
+    monkeypatch.setattr(rel.asyncio, "sleep", backoff)
+    monkeypatch.setattr(writer, "_persist_event", persist)
+    async with asyncio.TaskGroup() as group:
+        group.create_task(close(1))
+        await asyncio.wait_for(backoff_started.wait(), timeout=5)
+        now = second_stop
+        group.create_task(close(2))
+        await asyncio.wait_for(second_received.wait(), timeout=5)
+        now = recovered
+        db_recovered.set()
+
+    assert persisted == {1: first_stop, 2: second_stop}

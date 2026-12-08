@@ -21,12 +21,11 @@ from datetime import datetime
 from typing import Any, ClassVar, Dict, Optional
 
 from pydantic import ConfigDict
-from sqlalchemy import Column, Integer, String
+from sqlalchemy import Column, Index, Integer, String
 from sqlmodel import Field, SQLModel
 
 from gpustack.mixins import BaseModelMixin
 from gpustack.schemas.common import JSON, UTCDateTime
-
 
 # ---------------------------------------------------------------------------
 # Constants
@@ -156,3 +155,27 @@ class ResourceEventArchive(SQLModel, BaseModelMixin, table=True):
     )
 
     model_config = ConfigDict(protected_namespaces=())
+
+
+class PendingResourceSettlement(SQLModel, table=True):
+    """A closed window whose rollup transaction has not committed."""
+
+    __tablename__: ClassVar[str] = "pending_resource_settlements"
+    __table_args__ = (
+        Index(
+            "ix_pending_resource_settlements_meter_resource", "meter_key", "resource_id"
+        ),
+    )
+
+    close_event_id: int = Field(
+        sa_column=Column(Integer, primary_key=True, autoincrement=False)
+    )
+    meter_key: str = Field(max_length=64)
+    resource_id: int
+    ended_at: datetime = Field(sa_column=Column(UTCDateTime(), nullable=False))
+    open_event_snapshot: Dict[str, Any] = Field(
+        sa_column=Column(JSON(), nullable=False)
+    )
+    window_snapshot: Optional[Dict[str, Any]] = Field(
+        default=None, sa_column=Column(JSON(), nullable=True)
+    )

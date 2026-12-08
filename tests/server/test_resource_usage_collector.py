@@ -32,6 +32,14 @@ from gpustack.server.resource_usage_collector import (
 )
 
 
+@pytest.fixture(autouse=True)
+def no_durable_pending(monkeypatch):
+    """These tests exercise the in-memory collector without durable close rows."""
+    monkeypatch.setattr(
+        ResourceUsageCollector, "_drain_pending_locked", AsyncMock(return_value=set())
+    )
+
+
 def make_event(
     *,
     occurred_at: datetime,
@@ -917,10 +925,12 @@ async def test_close_tail_is_billed_once_after_failed_settlement(close_event_typ
     from sqlmodel import select
 
     from gpustack.schemas.metered_usage import MeteredUsage
+    from gpustack.schemas.resource_events import PendingResourceSettlement
 
     engine = create_async_engine("sqlite+aiosqlite://")
     async with engine.begin() as conn:
         await conn.run_sync(MeteredUsage.__table__.create)
+        await conn.run_sync(PendingResourceSettlement.__table__.create)
 
     c = ResourceUsageCollector()
     real_upsert = c._upsert_bucket
