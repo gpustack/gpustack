@@ -21,17 +21,40 @@ their `-<vendor>` suffix either way, so turning it off never promotes one of
 them onto this name — a rename that would make a vendor DaemonSet adopt the CPU
 one's pods and reschedule a whole runtime for a nodeSelector change.
 */}}
+{{- /*
+Nodes of the Intel worker. The `intel` vendor is not known to every operator, so a
+node it does not label acceleratable would also take the CPU worker, which then
+fights the Intel worker for the node. The CPU DaemonSet therefore keeps off these
+nodes itself instead of relying on that label.
+*/}}
+{{- $intelSel := dict }}
+{{- if has "intel" $vendors }}
+  {{- if $.Values.worker.intel.nodeSelector }}
+    {{- $intelSel = $.Values.worker.intel.nodeSelector }}
+  {{- else }}
+    {{- $intelSel = dict "feature.node.kubernetes.io/pci-03_8086.present" "true" }}
+  {{- end }}
+{{- end }}
+
 {{- if include "gpustack.workerCPUEnabled" . }}
 {{- $cpuLabel := dict "feature.gpustack.ai/acceleratable" "false" }}
 {{- $cpuSel := mergeOverwrite (deepCopy $base) $cpuLabel }}
-{{- $workers = append $workers (dict "name" "cpu" "dsName" $dsBasename "runtime" "" "nodeSelector" $cpuSel) }}
+{{- $workers = append $workers (dict "name" "cpu" "dsName" $dsBasename "runtime" "" "nodeSelector" $cpuSel "avoid" $intelSel) }}
 {{- end }}
 
 {{- /* GPU vendor DaemonSets — all get suffixed names. */}}
 {{- range $vendor := $vendors }}
   {{- $pciId := index $pciIds $vendor }}
   {{- $vendorSel := dict }}
-  {{- if $pciId }}
+  {{- if eq $vendor "intel" }}
+    {{- /*
+      Intel's PCI vendor ID (8086) is shared with NICs and integrated GPUs,
+      so the vendor-only pci-<vendor>.present label cannot identify Intel GPU nodes.
+      Default to the class-scoped label published by intel-nfd-rule.yaml unless
+      overridden.
+    */}}
+    {{- $vendorSel = $intelSel }}
+  {{- else if $pciId }}
     {{- $pciLabel := printf "feature.node.kubernetes.io/pci-%s.present" $pciId }}
     {{- $vendorSel = dict $pciLabel "true" }}
   {{- end }}
@@ -116,6 +139,20 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: status.hostIP
+            {{- if eq $w.runtime "intel" }}
+            {{- /*
+              Intel has no container toolkit that enforces a device list. With the Env policy,
+              model Pods are privileged and select cards with ZE_AFFINITY_MASK, which the
+              Kubernetes scheduler does not account for. A cluster whose operator manages Intel
+              cards can set worker.intel.injectionPolicy to Auto or KDP instead.
+            */}}
+            - name: GPUSTACK_RUNTIME_DETECT
+              value: Intel
+            {{- with $.Values.worker.intel.injectionPolicy }}
+            - name: GPUSTACK_RUNTIME_KUBERNETES_RESOURCE_INJECTION_POLICY
+              value: {{ . | quote }}
+            {{- end }}
+            {{- end }}
             {{- if eq $w.runtime "hygon" }}
             - name: ROCM_PATH
               value: /opt/dtk
@@ -333,6 +370,19 @@ spec:
         {{- end }}
       {{- if $multiVendor }}
       affinity:
+        {{- if $w.avoid }}
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              {{- /* Terms are alternatives: a node is kept off only if it matches every key. */}}
+              {{- range $key, $value := $w.avoid }}
+              - matchExpressions:
+                  - key: {{ $key | quote }}
+                    operator: NotIn
+                    values:
+                      - {{ $value | quote }}
+              {{- end }}
+        {{- end }}
         podAntiAffinity:
           requiredDuringSchedulingIgnoredDuringExecution:
             - topologyKey: kubernetes.io/hostname

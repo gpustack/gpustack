@@ -136,6 +136,8 @@ If you need to customize Higress parameters, refer to the [Higress documentation
 | higressPlugins.image.tag                 | "" (follows image.tag)            | Required together with repository when pinning a dedicated image          |
 | higressPlugins.image.pullPolicy          | IfNotPresent                      | Higress plugins image pull policy                                         |
 | worker.gpuVendors                        | [nvidia]                          | List of GPU vendors; `[]` renders the CPU worker DaemonSet only           |
+| worker.intel.nodeSelector                | {}                                | `intel` vendor only: replaces the class-scoped NFD GPU label and skips the bundled `NodeFeatureRule` |
+| worker.intel.injectionPolicy             | Env                               | `intel` vendor only: how model Pods get their cards (`Env`, `Auto`, `KDP`); empty leaves it to the runtime |
 | worker.cpuEnabled                        | true                              | Render the CPU worker DaemonSet; `false` requires a GPU vendor            |
 | worker.nodeSelector                      | {}                                | Base worker nodeSelector; replaces `global.nodeSelector` when non-empty   |
 | worker.port                              | 10150                             | Worker service port                                                       |

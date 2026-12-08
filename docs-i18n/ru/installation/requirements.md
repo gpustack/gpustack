@@ -1,5 +1,5 @@
 ---
-translation_status: translated
+translation_status: pending
 ---
 
 # Требования к установке { #installation-requirements }

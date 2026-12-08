@@ -571,6 +571,160 @@ class TestWorkerEnvironment:
         assert env.get("NVIDIA_MIG_CONFIG_DEVICES") == "all"
         assert env.get("NVIDIA_MIG_MONITOR_DEVICES") == "all"
 
+    def test_the_intel_worker_uses_class_scoped_nfd_rule_by_default(self):
+        # NFD's generic pci-8086.present matches Intel NICs (class 02xx) on
+        # non-Intel-GPU nodes. By default the chart installs a NodeFeatureRule
+        # matching Intel display/GPU PCI classes (0300, 0380) and selects on
+        # feature.node.kubernetes.io/pci-03_8086.present instead.
+        docs = render(
+            "--set",
+            "worker.enabled=true",
+            "--set",
+            "worker.gpuVendors={intel}",
+        )
+        vendor = next(
+            doc
+            for doc in docs
+            if doc["kind"] == "DaemonSet"
+            and doc["metadata"]["name"] == "gpustack-worker-intel"
+        )
+        pod = vendor["spec"]["template"]["spec"]
+        env = {e["name"]: e.get("value") for e in pod["containers"][0]["env"]}
+        assert env["GPUSTACK_RUNTIME_DETECT"] == "Intel"
+        assert env["GPUSTACK_RUNTIME_KUBERNETES_RESOURCE_INJECTION_POLICY"] == "Env"
+        assert (
+            pod["nodeSelector"]["feature.node.kubernetes.io/pci-03_8086.present"]
+            == "true"
+        )
+        assert "feature.node.kubernetes.io/pci-8086.present" not in pod["nodeSelector"]
+
+        nfr = next(
+            doc
+            for doc in docs
+            if doc["kind"] == "NodeFeatureRule"
+            and doc["metadata"]["name"] == "gpustack-intel-gpu"
+        )
+        rule = nfr["spec"]["rules"][0]
+        assert rule["labels"] == {"pci-03_8086.present": "true"}
+        match = rule["matchFeatures"][0]["matchExpressions"]
+        assert match["vendor"]["value"] == ["8086"]
+        assert set(match["class"]["value"]) == {"0300", "0380"}
+
+    def test_the_intel_worker_uses_env_injection_and_the_override_selector(self):
+        # A cluster with its own Intel NFD labels can override nodeSelector,
+        # which also suppresses the bundled Intel NodeFeatureRule.
+        docs = render(
+            "--set",
+            "worker.enabled=true",
+            "--set",
+            "worker.gpuVendors={intel}",
+            "--set-string",
+            r"worker.intel.nodeSelector.intel\.feature\.node\.kubernetes\.io/gpu=true",
+        )
+        vendor = next(
+            doc
+            for doc in docs
+            if doc["kind"] == "DaemonSet"
+            and doc["metadata"]["name"] == "gpustack-worker-intel"
+        )
+        pod = vendor["spec"]["template"]["spec"]
+        env = {e["name"]: e.get("value") for e in pod["containers"][0]["env"]}
+        assert env["GPUSTACK_RUNTIME_DETECT"] == "Intel"
+        assert env["GPUSTACK_RUNTIME_KUBERNETES_RESOURCE_INJECTION_POLICY"] == "Env"
+        assert pod["nodeSelector"]["intel.feature.node.kubernetes.io/gpu"] == "true"
+        assert not any("8086" in k for k in pod["nodeSelector"])
+        assert not any(
+            doc["kind"] == "NodeFeatureRule"
+            and doc["metadata"]["name"] == "gpustack-intel-gpu"
+            for doc in docs
+        )
+
+    def test_the_intel_injection_policy_is_a_value(self):
+        # The Env policy is the interim choice for an operator that does not
+        # manage Intel cards, so it must be switchable without editing templates.
+        def policy(*extra: str):
+            docs = render(
+                "--set",
+                "worker.enabled=true",
+                "--set",
+                "worker.gpuVendors={intel}",
+                *extra,
+            )
+            return container_env(docs, "DaemonSet", "gpustack-worker-intel")
+
+        assert (
+            policy()["GPUSTACK_RUNTIME_KUBERNETES_RESOURCE_INJECTION_POLICY"] == "Env"
+        )
+        assert (
+            policy("--set", "worker.intel.injectionPolicy=Auto")[
+                "GPUSTACK_RUNTIME_KUBERNETES_RESOURCE_INJECTION_POLICY"
+            ]
+            == "Auto"
+        )
+        # Empty leaves the choice to the runtime.
+        assert "GPUSTACK_RUNTIME_KUBERNETES_RESOURCE_INJECTION_POLICY" not in policy(
+            "--set", "worker.intel.injectionPolicy="
+        )
+
+    @staticmethod
+    def _cpu_worker_avoided_labels(*extra: str) -> list[tuple[str, str]]:
+        docs = render("--set", "worker.enabled=true", *extra)
+        cpu = next(
+            doc
+            for doc in docs
+            if doc["kind"] == "DaemonSet"
+            and doc["metadata"]["name"] == "gpustack-worker"
+        )
+        affinity = cpu["spec"]["template"]["spec"]["affinity"].get("nodeAffinity")
+        if affinity is None:
+            return []
+        terms = affinity["requiredDuringSchedulingIgnoredDuringExecution"][
+            "nodeSelectorTerms"
+        ]
+        # Every term is one NotIn expression: terms are alternatives.
+        assert all(len(t["matchExpressions"]) == 1 for t in terms)
+        exprs = [t["matchExpressions"][0] for t in terms]
+        assert all(e["operator"] == "NotIn" for e in exprs)
+        return [(e["key"], e["values"][0]) for e in exprs]
+
+    def test_the_cpu_worker_keeps_off_the_intel_nodes(self):
+        # The operator may not label an Intel node acceleratable, in which case
+        # the CPU worker would also select it and fight the Intel worker.
+        assert self._cpu_worker_avoided_labels(
+            "--set", "worker.gpuVendors={intel}"
+        ) == [("feature.node.kubernetes.io/pci-03_8086.present", "true")]
+
+    def test_the_cpu_worker_keeps_off_the_nodes_of_a_custom_intel_selector(self):
+        # A node is kept off only if it matches every label: one term per key.
+        assert sorted(
+            self._cpu_worker_avoided_labels(
+                "--set",
+                "worker.gpuVendors={intel}",
+                "--set-string",
+                r"worker.intel.nodeSelector.intel\.feature\.node\.kubernetes\.io/gpu=true",
+                "--set-string",
+                "worker.intel.nodeSelector.zone=a",
+            )
+        ) == [
+            ("intel.feature.node.kubernetes.io/gpu", "true"),
+            ("zone", "a"),
+        ]
+
+    def test_the_cpu_worker_is_not_restricted_without_intel(self):
+        assert (
+            self._cpu_worker_avoided_labels("--set", "worker.gpuVendors={nvidia}") == []
+        )
+
+    def test_non_intel_vendors_do_not_render_intel_nfd_rule(self):
+        docs = render(
+            "--set", "worker.enabled=true", "--set", "worker.gpuVendors={nvidia}"
+        )
+        assert not any(
+            doc["kind"] == "NodeFeatureRule"
+            and doc["metadata"]["name"] == "gpustack-intel-gpu"
+            for doc in docs
+        )
+
     def test_the_cpu_worker_declares_nothing_vendor_specific(self):
         # The same variables on the CPU DaemonSet would ask the NVIDIA runtime
         # hook for a capability on nodes that have no driver to grant it.
