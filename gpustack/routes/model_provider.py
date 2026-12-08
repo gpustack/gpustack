@@ -2,6 +2,7 @@ import asyncio
 import httpx
 import logging
 import hashlib
+import re
 from urllib.parse import urlparse
 from typing import List, Dict, Any, Optional, Union
 from datetime import datetime, timezone
@@ -63,6 +64,10 @@ from openai.pagination import SyncPage
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
+
+# OpenAI rejects `max_tokens` on reasoning models: the o-series and gpt >= 5.
+# Keep the ai-proxy prefix list in gpustack-higress-plugins in sync.
+REASONING_MODEL_RE = re.compile(r"^(?:o\d+|gpt-(?:[5-9]|\d{2,}))")
 
 
 def _is_provider_default_endpoint(config, endpoint: Optional[str]) -> bool:
@@ -802,9 +807,7 @@ async def get_models_from_specific_provider(
 def _get_model_output_token_dict(model_name: str) -> Dict[str, Any]:
     name = model_name.lower().rsplit("/", 1)[-1]
     max_token_key = (
-        "max_completion_tokens"
-        if name.startswith(("gpt-5", "o1", "o3", "o4"))
-        else "max_tokens"
+        "max_completion_tokens" if REASONING_MODEL_RE.match(name) else "max_tokens"
     )
     return {max_token_key: 16}
 
