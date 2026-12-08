@@ -749,6 +749,41 @@ class TestGuards:
         )
         assert "Nothing to deploy" in error
 
+    @pytest.mark.parametrize("policy", ["env", "CDI", "auto", "true"])
+    def test_refuses_an_unknown_intel_injection_policy(self, policy):
+        error = render_error(
+            "--set",
+            "worker.enabled=true",
+            "--set",
+            "worker.gpuVendors={intel}",
+            "--set-string",
+            f"worker.intel.injectionPolicy={policy}",
+        )
+        assert "worker.intel.injectionPolicy must be one of Env, Auto or KDP" in error
+
+    @pytest.mark.parametrize("policy", ["Env", "Auto", "KDP", ""])
+    def test_accepts_the_known_intel_injection_policies(self, policy):
+        docs = render(
+            "--set",
+            "worker.enabled=true",
+            "--set",
+            "worker.gpuVendors={intel}",
+            "--set-string",
+            f"worker.intel.injectionPolicy={policy}",
+        )
+        assert "gpustack-worker-intel" in names(docs, "DaemonSet")
+
+    def test_does_not_check_the_intel_policy_without_the_intel_worker(self):
+        docs = render(
+            "--set",
+            "worker.enabled=true",
+            "--set",
+            "worker.gpuVendors={nvidia}",
+            "--set-string",
+            "worker.intel.injectionPolicy=env",
+        )
+        assert "gpustack-worker-nvidia" in names(docs, "DaemonSet")
+
     @pytest.mark.xfail(
         pinned_operator_version() < OPERATOR_HUB_ALIAS_SINCE,
         strict=True,

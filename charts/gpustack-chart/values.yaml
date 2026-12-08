@@ -316,7 +316,7 @@ worker:
   #   hygon     - Hygon DCU; mounts /opt/hyhal, /opt/dtk and /etc/dmi_mig_config
   #   metax     - MetaX GPU; mounts /opt/mxdriver and /opt/maca
   #   iluvatar  - Iluvatar GPU; mounts /usr/local/corex
-  #   intel     - Intel XPU (Arc Pro / Data Center GPU); model Pods are privileged
+  #   intel     - Intel XPU (Arc / Battlemage); model Pods are privileged
   #               and pick cards with ZE_AFFINITY_MASK (soft isolation, see `intel`)
   #   cambricon - Cambricon MLU; mounts /usr/bin/cnmon and /usr/local/neuware
   #   thead     - T-Head PPU; mounts /usr/local/PPU_SDK

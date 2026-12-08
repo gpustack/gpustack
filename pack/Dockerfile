@@ -298,43 +298,47 @@ FROM --platform=linux/amd64 rocm/dev-ubuntu-22.04:${GPUSTACK_RUNTIME_ROCM_VERSIO
 # Vendor Intel Level Zero libraries from a throwaway stage.
 # Level Zero Sysman (used by gpustack-runtime's Intel detector via `pyzes`) needs only
 # the loader (libze_loader), the Intel GPU user-mode driver (libze_intel_gpu) and
-# libigdgmm, about 62 MB. The `libze-intel-gpu1` package, however, depends on the Intel
-# graphics compiler (intel-igc-core-2, ~100 MB installed) which is only used to compile
-# compute kernels, never for monitoring. Install the full packages here so that dpkg
-# resolves everything, and copy only those three libraries into the gpustack stage.
+# libigdgmm, about 62 MB. The packages are unpacked, not installed: the driver package
+# depends on the Intel graphics compiler (~100 MB installed), which is only used to
+# compile compute kernels, never for monitoring.
 # The Ubuntu 24.04 archive packages (driver 23.43) are too old for Battlemage
 # (`zesInit` fails with 0x78000001), so use the pinned upstream release packages from
-# Intel's GitHub (intel/compute-runtime, intel/intel-graphics-compiler,
-# oneapi-src/level-zero), verified by sha256 (compute-runtime ones match its ww*.sum).
-# Bumping: libze-intel-gpu1 requires the exact intel-igc-core-2 version it was built with.
-# Only the linux/amd64 packages are used, so pin the source platform explicitly.
-FROM --platform=linux/amd64 ubuntu:24.04 AS intel-libs
+# Intel's GitHub (intel/compute-runtime, oneapi-src/level-zero), verified by sha256
+# (compute-runtime ones match its ww*.sum).
+# Intel GPUs are supported on linux/amd64 only. The stage runs on the build platform and
+# only unpacks archives, so it needs no emulation, and it stays empty for any other
+# target.
+FROM --platform=${BUILDPLATFORM} ubuntu:24.04 AS intel-libs
+ARG TARGETARCH
 ENV DEBIAN_FRONTEND=noninteractive
 ARG INTEL_COMPUTE_RUNTIME_VERSION=26.40.40196.8
 ARG INTEL_GMMLIB_VERSION=22.10.2
-ARG INTEL_IGC_VERSION=2.42.6
-ARG INTEL_IGC_BUILD=23070
 ARG INTEL_LEVEL_ZERO_VERSION=1.35.0
 RUN <<EOF
+    set -eu
+    mkdir -p /out/usr/lib/x86_64-linux-gnu
+    if [ "${TARGETARCH}" != "amd64" ]; then
+        exit 0
+    fi
     apt-get update -y
     apt-get install -y --no-install-recommends ca-certificates curl
 
     CR_URL="https://github.com/intel/compute-runtime/releases/download/${INTEL_COMPUTE_RUNTIME_VERSION}"
-    IGC_URL="https://github.com/intel/intel-graphics-compiler/releases/download/v${INTEL_IGC_VERSION}"
     LZ_URL="https://github.com/oneapi-src/level-zero/releases/download/v${INTEL_LEVEL_ZERO_VERSION}"
     mkdir -p /tmp/intel && cd /tmp/intel
-    curl -fsSLO "${CR_URL}/libze-intel-gpu1_${INTEL_COMPUTE_RUNTIME_VERSION}-0_amd64.deb"
-    curl -fsSLO "${CR_URL}/libigdgmm12_${INTEL_GMMLIB_VERSION}_amd64.deb"
-    curl -fsSLO "${IGC_URL}/intel-igc-core-2_${INTEL_IGC_VERSION}+${INTEL_IGC_BUILD}_amd64.deb"
-    curl -fsSLO "${LZ_URL}/libze1_${INTEL_LEVEL_ZERO_VERSION}+u24.04_amd64.deb"
+    curl --retry 3 --retry-connrefused -fsSLO "${CR_URL}/libze-intel-gpu1_${INTEL_COMPUTE_RUNTIME_VERSION}-0_amd64.deb"
+    curl --retry 3 --retry-connrefused -fsSLO "${CR_URL}/libigdgmm12_${INTEL_GMMLIB_VERSION}_amd64.deb"
+    curl --retry 3 --retry-connrefused -fsSLO "${LZ_URL}/libze1_${INTEL_LEVEL_ZERO_VERSION}+u24.04_amd64.deb"
+    # The sums belong to the versions of the ARGs above: a bump changes both.
     cat > SHA256SUMS <<SUMS
 d9c86b2bb195baea6936c2708846cd1fceeadc39bc5e167f728858a5ca6fb86e  libze-intel-gpu1_26.40.40196.8-0_amd64.deb
 053fceadb84a1d2f9a30a0d1bc9b16424b3f1a90cc49900fcd80aadcf25c8a4d  libigdgmm12_22.10.2_amd64.deb
-e20539632f2d99875d8f8b225d5da58b31f98baa54bb47c6328aa98ec473ab9d  intel-igc-core-2_2.42.6+23070_amd64.deb
 8420f4fd710a44bed054afad2f7e0fbc408d8b3e266a2b5464bd4ab71a0dfcf3  libze1_1.35.0+u24.04_amd64.deb
 SUMS
     sha256sum -c SHA256SUMS
-    apt-get install -y --no-install-recommends ./*.deb
+    for deb in ./*.deb; do
+        dpkg-deb -x "${deb}" /out
+    done
 EOF
 
 # Stage Docs
@@ -776,7 +780,7 @@ ENV IX_VISIBLE_DEVICES="all" \
 ##     docker run --rm -it -v /var/run/docker.sock:/var/run/docker.sock --privileged ...
 ## - Disallowing privileged (the CDI spec of the device(s) must exist), try with:
 ##     docker run --rm -it -v /var/run/docker.sock:/var/run/docker.sock --device intel.com/gpu=<uuid> --cap-add PERFMON ...
-RUN --mount=type=bind,from=intel-libs,source=/usr/lib/x86_64-linux-gnu,target=/mnt/intel-libs <<EOF
+RUN --mount=type=bind,from=intel-libs,source=/out/usr/lib/x86_64-linux-gnu,target=/mnt/intel-libs <<EOF
     if [[ "${TARGETARCH}" == "amd64" ]]; then
         # Copy as symlinks (cp -a) to keep the soname links intact.
         cp -a /mnt/intel-libs/libze_loader.so* \
