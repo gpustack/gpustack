@@ -31,7 +31,7 @@ from gpustack.schemas.pd_modes import (
     PDPortScopeEnum,
     PDPortSpec,
 )
-from gpustack.server.pd_mode_catalog import get_pd_modes
+from gpustack.server.pd.mode_catalog import get_pd_modes
 from gpustack.utils import network
 from gpustack.utils.model_ports import PDPortScopeUnsupportedError
 from gpustack.utils.vllm_topology import (
@@ -1330,29 +1330,6 @@ def test_independent_sglang_managed_start_publishes_component_ports(
         coordinator.reserve.assert_not_called()
 
 
-def test_router_launch_uses_the_definition_that_prepared_its_command():
-    from gpustack.schemas.inference_backend import InferenceBackend
-
-    manager = _manager()
-    model = _pd_model(
-        roles=[RoleSpec(name='router', backend='vendor-router')],
-        owner_principal_id=41,
-    )
-    manager._clientset.models.get.return_value = model
-    definition = InferenceBackend(
-        backend_name='vendor-router', default_run_command='router --port {{port}}'
-    )
-    lookup = manager._inference_backend_manager.get_backend_by_name
-    lookup.return_value = definition
-
-    projected, child_definition = manager._get_launch_model(_instance(role='router'))
-
-    assert projected.backend == BackendEnum.CUSTOM
-    assert projected.run_command == definition.default_run_command
-    assert child_definition is definition
-    lookup.assert_called_once_with('vendor-router', 41)
-
-
 def test_external_cross_worker_reservation_includes_all_pending_bands(monkeypatch):
     from gpustack.worker.port_reservations import model_instance_ports
 
@@ -1650,6 +1627,28 @@ def test_managed_sglang_exhaustion_does_not_publish_partial_allocation():
     with pytest.raises(network.PortRangeExhaustedError):
         manager._select_ports(mi, model, BackendEnum.SGLANG, set(), '40000-40002')
     assert mi.port is None and not mi.ports and not mi.named_ports
+
+
+@pytest.mark.parametrize('managed', [True, False])
+def test_pooled_accelerator_claim_allocates_ports_before_device_read_back(managed):
+    from gpustack.schemas.models import ComputedResourceClaim
+
+    parameters = ['--data-parallel-external-lb', '--dp=2'] if managed else []
+    model = _pd_model(
+        mode=PDModeEnum.VLLM_ASCEND_MOONCAKE,
+        backend=BackendEnum.VLLM,
+        backend_parameters=parameters,
+    )
+    mi = _instance()
+    mi.computed_resource_claim = ComputedResourceClaim(vram={0: 1024, 1: 1024})
+    if managed:
+        mi.distributed_servers = DistributedServers(workloads=[])
+
+    _manager()._select_ports(mi, model, BackendEnum.VLLM, set(), PORT_RANGE)
+
+    assert mi.named_ports['kv_port'].count == 2
+    if managed:
+        assert mi.named_ports['_vllm_external_api'].count == 2
 
 
 @pytest.mark.parametrize('registered', [True, False])

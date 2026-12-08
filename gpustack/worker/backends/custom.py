@@ -1,6 +1,7 @@
 import logging
 import os
 import shlex
+from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 from gpustack.logging import log_export_configured
@@ -9,12 +10,25 @@ from gpustack.schemas.models import (
     RoleNameEnum,
     find_role,
     role_backend_field,
+    role_takes_no_accelerator,
 )
 from gpustack.utils.command import format_backend_parameters
 from gpustack.utils.envs import sanitize_env
 from gpustack.utils.model_instance_workers import WORKLOAD_RESTART_COUNT_LABEL
+from gpustack.utils.model_tokenizer import TokenizerAssetError
+from gpustack.utils.pd_router_launch import (
+    MODEL_PATH_PLACEHOLDER,
+    is_isolated_catalog_router,
+    standalone_router_model_files,
+)
 from gpustack.worker.backends.base import InferenceServer, is_ascend
+from gpustack.worker.motor_deployer import private_cpu_deployer
 from gpustack.worker.pd_router import apply_router_observability, is_managed_router
+from gpustack.worker.sglang_pd_router import TOKENIZER_TEMPLATE, bind_sglang_tokenizer
+from gpustack.worker.tokenizer_assets import (
+    SGLANG_TOKENIZER_DIR,
+    validate_tokenizer_directory,
+)
 
 from gpustack_runtime.deployer import (
     Container,
@@ -72,6 +86,8 @@ class CustomServer(InferenceServer):
         The backend will automatically call get_command_path(command_name) to resolve the path.
     """
 
+    _standalone_tokenizer_directory: Optional[Path] = None
+
     def start(self):
         try:
             self._start()
@@ -89,14 +105,12 @@ class CustomServer(InferenceServer):
             is_distributed=deployment_metadata.distributed,
         )
 
-        command = None
         launch = getattr(self, '_router_launch', None)
-        if launch is not None:
-            command = launch.entrypoint
-        elif self.inference_backend:
-            command = self.inference_backend.get_container_entrypoint(
-                self._model.backend_version
-            )
+        command = (
+            launch.entrypoint
+            if launch is not None
+            else self._get_configured_entrypoint()
+        )
 
         command_args, injected = self._build_command_args(entrypoint=command)
 
@@ -131,8 +145,6 @@ class CustomServer(InferenceServer):
 
         resources = self._get_configured_resources()
 
-        mounts = self._get_configured_mounts()
-
         ports = self._get_configured_ports()
 
         # Read container config from environment variables
@@ -141,28 +153,23 @@ class CustomServer(InferenceServer):
         role_name = getattr(self._model_instance, "role", None)
         source_model = self._model_spec or self._model
         role = find_role(source_model, role_name)
-        # Read image overrides before rendering fills in the default runner image.
-        # Deployment and role images may not contain a shell.
-        managed_router = is_managed_router(
-            source_model, role_name, getattr(self, 'inference_backend', None)
-        )
+        accelerator_free = role_takes_no_accelerator(source_model, role_name)
+        isolate_router = is_isolated_catalog_router(source_model, role_name)
+        tokenizer_directory = self._standalone_tokenizer_directory
+        mounts = [] if isolate_router else self._get_configured_mounts()
+        # Only the bundled Runner is known to support the shell wrapper.
+        managed_router = is_managed_router(source_model, role_name)
         launch = getattr(self, '_router_launch', None)
         backend_command = bool(launch and launch.uses_backend_command)
-        image_overridden = bool(
-            role_backend_field(role, "image_name", source_model.image_name)
-            if role
-            else source_model.image_name
-        )
-        if (
-            managed_router
-            and role
-            and role.backend
-            and getattr(self, 'inference_backend', None)
-        ):
-            configured_image, _ = self.inference_backend.get_image_name(
-                self._model.backend_version
+        frozen_router = getattr(source_model, "_frozen_pd_router", None)
+        if frozen_router is not None:
+            image_overridden = frozen_router.image_source != "engine"
+        else:
+            image_overridden = bool(
+                role_backend_field(role, "image_name", source_model.image_name)
+                if role
+                else source_model.image_name
             )
-            image_overridden = image_overridden or bool(configured_image)
         use_recipe_defaults = (
             managed_router
             and launch
@@ -213,7 +220,7 @@ class CustomServer(InferenceServer):
             profile=ContainerProfileEnum.RUN,
             restart_policy=ContainerRestartPolicyEnum.NEVER,
             execution=ContainerExecution(
-                privileged=True,
+                privileged=not accelerator_free,
                 command=command,
                 args=command_args,
                 run_as_user=container_config.user,
@@ -247,7 +254,7 @@ class CustomServer(InferenceServer):
         if self._model_instance.role == RoleNameEnum.ROUTER.value:
             labels = {
                 WORKLOAD_RESTART_COUNT_LABEL: str(
-                    self._model_instance.restart_count or 0
+                    getattr(self._model_instance, "restart_count", None) or 0
                 )
             }
         workload_plan = WorkloadPlan(
@@ -260,7 +267,23 @@ class CustomServer(InferenceServer):
             run_as_user=container_config.user,
             run_as_group=container_config.group,
         )
-        create_workload(self._transform_workload_plan(workload_plan))
+        workload_plan = self._transform_workload_plan(
+            workload_plan, accelerator_free=accelerator_free
+        )
+        if isolate_router:
+            runtime_env = {
+                item.name: item.value for item in workload_plan.containers[0].envs
+            }
+            # The Router runs as UID 1000. Unless the deployment sets them,
+            # point caches (such as a Hub tokenizer download) at a writable path.
+            runtime_env.setdefault('HOME', '/tmp')
+            runtime_env.setdefault('TMPDIR', '/tmp')
+            deployer = private_cpu_deployer(
+                runtime_env, tokenizer_directory=tokenizer_directory
+            )
+            deployer.create(workload=workload_plan)
+        else:
+            create_workload(workload_plan)
 
         logger.info(
             f"Created custom backend container workload: {deployment_metadata.name}"
@@ -280,24 +303,56 @@ class CustomServer(InferenceServer):
 
         return env
 
+    def _bind_standalone_router_tokenizer(
+        self, model, role_name: str, command_args: List[str]
+    ) -> List[str]:
+        """Expose the deployment tokenizer only as the Router's read-only mount.
+
+        The isolated Router sees `{{model_path}}` as that mount: rendered
+        overrides already point there, and the recipe's tokenizer template is
+        mapped here once the Worker has validated the directory to mount.
+        """
+        if standalone_router_model_files(model, role_name) != 'tokenizer':
+            return command_args
+        if not self._model_path:
+            raise TokenizerAssetError(
+                'Standalone Router requires a resolved deployment tokenizer'
+            )
+        self._standalone_tokenizer_directory = validate_tokenizer_directory(
+            Path(self._model_path)
+        )
+        return [
+            arg.replace(MODEL_PATH_PLACEHOLDER, SGLANG_TOKENIZER_DIR)
+            for arg in command_args
+        ]
+
     def _build_command_args(
         self, entrypoint: Optional[List[str]] = None
     ) -> Tuple[List[str], List[str]]:
+        self._standalone_tokenizer_directory = None
         command_args = []
 
         source_model = getattr(self, "_model_spec", None) or self._model
-        if is_managed_router(
-            source_model,
-            getattr(self._model_instance, "role", None),
-            getattr(self, 'inference_backend', None),
-        ):
+        role_name = getattr(self._model_instance, "role", None)
+        isolated_catalog_router = is_isolated_catalog_router(source_model, role_name)
+        if is_managed_router(source_model, role_name):
             # Router commands have already been rendered into quoted argv.
             # Substituting again would interpret template-looking runtime data.
             command_args = shlex.split(self._model.run_command or "")
+            from gpustack.server.pd.mode_catalog import pd_mode_for_model
             from gpustack.utils.pd_router_launch import resolve_router_launch
 
+            mode = pd_mode_for_model(source_model)
+            if (
+                mode
+                and mode.router
+                and mode.router.sglang_kv_events
+                and TOKENIZER_TEMPLATE in command_args
+                and not isolated_catalog_router
+            ):
+                command_args = bind_sglang_tokenizer(command_args, self._model_path)
             launch = getattr(self, '_router_launch', None) or resolve_router_launch(
-                source_model, getattr(self, 'inference_backend', None)
+                source_model
             )
             # Parameters are appended below; they cannot replace a full Router
             # invocation. Backend-defined commands retain their entrypoint/args contract.
@@ -305,6 +360,10 @@ class CustomServer(InferenceServer):
                 not command_args or not command_args[0]
             ):
                 raise ValueError("Managed PD router requires an explicit command")
+        elif getattr(source_model, "_frozen_pd_mode", None) is not None:
+            command_args, _ = self.build_versioned_command_args(
+                [], port=self._get_serving_port()
+            )
         else:
             selected_gpu_indexes = sorted(
                 d.index for d in self._get_selected_gpu_devices()
@@ -327,6 +386,12 @@ class CustomServer(InferenceServer):
         # Add user-defined backend parameters
         user_backend_parameters = self._flatten_backend_param()
         command_args.extend(user_backend_parameters)
+
+        if isolated_catalog_router:
+            # Bind before reporting injected parameters so no template persists.
+            command_args = self._bind_standalone_router_tokenizer(
+                source_model, role_name, command_args
+            )
 
         injected = self._get_injected_backend_parameters(
             command_args, user_backend_parameters, entrypoint

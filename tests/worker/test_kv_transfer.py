@@ -266,7 +266,7 @@ def test_connectors_disagreeing_on_a_lifted_setting_take_the_first(caplog):
 
 def test_the_shipped_catalog_declares_the_policy_as_top_level_only():
     """The contract above is only worth anything if the document agrees."""
-    from gpustack.server.pd_mode_catalog import get_composed_cache
+    from gpustack.server.pd.mode_catalog import get_composed_cache
 
     assert tuple(get_composed_cache("vLLM").top_level_only) == LIFTED
 

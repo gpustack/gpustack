@@ -18,9 +18,16 @@ The properties pinned here are the ones whose absence produces a router that
   accept traffic it has nowhere to send.
 """
 
-import pytest
+import json
+import shlex
+from pathlib import Path
+from types import SimpleNamespace
 
-from gpustack.server.pd_mode_catalog import get_pd_mode, load_pd_modes
+import pytest
+import yaml
+from pydantic import ValidationError
+
+from gpustack.server.pd.mode_catalog import get_pd_mode, load_pd_modes
 from gpustack.schemas.pd_modes import (
     PDMode,
     PDRouter,
@@ -91,9 +98,7 @@ def test_the_catalog_router_renders_a_complete_command():
 @pytest.mark.parametrize(
     "mode",
     [
-        "vllm-nixl",
         "vllm-mooncake",
-        "vllm-ascend-mooncake",
         "sglang-mooncake",
         "sglang-nixl",
     ],
@@ -230,6 +235,17 @@ def test_repeated_flag_emits_one_flag_per_peer():
     assert "http://10.0.0.3:40028" in command
 
 
+def test_repeated_flag_brackets_ipv6_peer_url_hosts():
+    peers = {
+        "prefill": [PeerAddress("fd00::1", 40027)],
+        "decode": [PeerAddress("fd00::2", 40029)],
+    }
+    plan = render_router(get_pd_mode("vllm-nixl"), VARIABLES, peers)
+
+    assert plan.command[plan.command.index("--prefill") + 1] == "http://[fd00::1]:40027"
+    assert plan.command[plan.command.index("--decode") + 1] == "http://[fd00::2]:40029"
+
+
 def test_a_peers_port_is_not_the_routers_port():
     """The scope-collision this design changed the catalog to prevent. With a
     merged scope every peer address would carry 40030 — the router's own port —
@@ -273,6 +289,180 @@ def test_a_user_provided_router_renders_nothing():
 
 def test_a_mode_with_no_router_renders_nothing():
     assert render_router(PDMode(name="custom"), VARIABLES, PEERS) is None
+
+
+@pytest.fixture
+def epd_mode():
+    path = Path(__file__).resolve().parents[1] / "fixtures" / "pd_epd_router.yaml"
+    return PDMode.model_validate(yaml.safe_load(path.read_text()))
+
+
+def test_epd_native_arguments_pair_each_prefill_with_its_ec_control_port(
+    epd_mode, monkeypatch
+):
+    from gpustack.worker.pd_router import apply_managed_router
+
+    prefill = [
+        PeerAddress("2001:db8::2", 42000, {"ec_control": 42123}),
+        PeerAddress("10.0.0.1", 42001, {"ec_control": 42124}),
+    ]
+    encoder = [PeerAddress("2001:db8::3", 42002), PeerAddress("10.0.0.2", 42003)]
+    peers = {**PEERS, "prefill": prefill * 2, "encoder": encoder * 2}
+    command = render_router(epd_mode, VARIABLES, peers).command
+    assert command == [
+        "/usr/local/bin/vllm-router",
+        "--vllm-pd-disaggregation",
+        "--kv-connector",
+        "nixl",
+        "--prefill",
+        "http://10.0.0.1:42001",
+        "--prefill",
+        "http://[2001:db8::2]:42000",
+        "--decode",
+        "http://10.0.0.3:40028",
+        "--epd-config",
+        '{"encoder_urls":["http://10.0.0.2:42003","http://[2001:db8::3]:42002"],'
+        '"consumer_zmq_addrs":{"http://10.0.0.1:42001":"tcp://10.0.0.1:42124",'
+        '"http://[2001:db8::2]:42000":"tcp://[2001:db8::2]:42123"}}',
+    ]
+    reversed_peers = {role: list(reversed(items)) for role, items in peers.items()}
+    assert render_router(epd_mode, VARIABLES, reversed_peers).command == command
+
+    monkeypatch.setattr(
+        "gpustack.server.pd.mode_catalog.get_pd_mode", lambda _: epd_mode
+    )
+    projected = apply_managed_router(
+        _pd_model(), "router", peers=peers, variables=VARIABLES
+    )
+    assert projected.image_name == "gpustack/mirrored-vllm-router:v0.1.17"
+    assert shlex.split(projected.run_command) == command
+
+
+@pytest.mark.parametrize("missing", ["encoder", "prefill", "decode", "ec_control"])
+def test_epd_native_arguments_require_renderable_members(epd_mode, missing):
+    peers = {
+        **PEERS,
+        "encoder": [PeerAddress("10.0.0.4", 40030)],
+        "prefill": [PeerAddress("10.0.0.1", 40027, {"ec_control": 40100})],
+    }
+    if missing == "ec_control":
+        peers["prefill"] = PEERS["prefill"]
+    else:
+        del peers[missing]
+
+    with pytest.raises(RouterPeersUnavailable, match=missing):
+        render_router(epd_mode, VARIABLES, peers)
+
+
+def test_epd_native_arguments_reject_ambiguous_prefill_endpoint(epd_mode):
+    peers = {
+        **PEERS,
+        "encoder": [PeerAddress("10.0.0.4", 40030)],
+        "prefill": [
+            PeerAddress("10.0.0.1", 40027, {"ec_control": 40100}),
+            PeerAddress("10.0.0.1", 40027, {"ec_control": 40101}),
+        ],
+    }
+    with pytest.raises(RouterPeersUnavailable, match="conflicting.*40027"):
+        render_router(epd_mode, VARIABLES, peers)
+
+
+def test_epd_generated_peer_defaults_are_editable(epd_mode):
+    from gpustack.utils.pd_router_membership import router_peer_defaults
+
+    assert epd_mode.router.platform_owned_flags == [
+        "--prefill",
+        "--decode",
+        "--epd-config",
+    ]
+    model_dump = epd_mode.model_dump()
+    assert PDMode.model_validate(model_dump).model_dump() == model_dump
+    assert set(epd_mode.router.peers.required_roles) == {"encoder", "prefill", "decode"}
+
+    defaults = router_peer_defaults(epd_mode.router)
+    assert defaults == [
+        "--prefill",
+        "http://{{peer.ip}}:{{peer.port}}",
+        "--decode",
+        "http://{{peer.ip}}:{{peer.port}}",
+        "--epd-config",
+        '{"encoder_urls":{{encoder_urls_json}},'
+        '"consumer_zmq_addrs":{{consumer_zmq_addrs_json}}}',
+    ]
+    peers = {
+        **PEERS,
+        "encoder": [PeerAddress("10.0.0.4", 40030)],
+        "prefill": [
+            PeerAddress("2001:db8::2", 42000, {"ec_control": 42123}),
+            PeerAddress("10.0.0.1", 40027, {"ec_control": 40100}),
+        ],
+    }
+    command = render_router(
+        epd_mode,
+        VARIABLES,
+        peers,
+        parameters=[
+            "--prefill",
+            defaults[1] + "/custom",
+            "--decode=http://custom:9000",
+            "--epd-config",
+            defaults[-1].replace("{{encoder_urls_json}}", '["http://custom:9001"]'),
+            "--kv-connector=test",
+        ],
+        suppressed={"--vllm-pd-disaggregation"},
+    ).command
+    assert command.count("--prefill") == 2
+    assert [
+        command[index + 1]
+        for index, value in enumerate(command)
+        if value == "--prefill"
+    ] == [
+        "http://10.0.0.1:40027/custom",
+        "http://[2001:db8::2]:42000/custom",
+    ]
+    assert "--decode" not in command
+    assert command.count("--decode=http://custom:9000") == 1
+    assert "--kv-connector" not in command
+    assert command.count("--kv-connector=test") == 1
+    assert "--vllm-pd-disaggregation" not in command
+    assert command.count("--epd-config") == 1
+    assert json.loads(command[command.index("--epd-config") + 1]) == {
+        "encoder_urls": ["http://custom:9001"],
+        "consumer_zmq_addrs": {
+            "http://10.0.0.1:40027": "tcp://10.0.0.1:40100",
+            "http://[2001:db8::2]:42000": "tcp://[2001:db8::2]:42123",
+        },
+    }
+
+
+def test_router_accepts_literal_peer_edits_after_removing_the_default(epd_mode):
+    command = render_router(
+        epd_mode,
+        VARIABLES,
+        {},
+        parameters=["--prefill http://other:8000", "--epd-config={}"],
+        suppressed={"--decode"},
+    ).command
+    assert command.count("--prefill") == 1
+    assert command[command.index("--prefill") + 1] == "http://other:8000"
+    assert "--decode" not in command
+    assert "--epd-config" not in command
+    assert command.count("--epd-config={}") == 1
+
+
+@pytest.mark.parametrize(
+    "field,change,error",
+    [
+        ("encoder_urls", {"each": "router"}, "encoder.*prefill.*decode"),
+        ("consumer_zmq_addrs", {"each": "decode"}, "decode.*ec_control"),
+        ("consumer_zmq_addrs", {"key": "http://{{worker_ip}}"}, "worker_ip"),
+    ],
+)
+def test_epd_catalog_rejects_invalid_peer_templates(epd_mode, field, change, error):
+    data = epd_mode.model_dump()
+    data["router"]["peers"]["json_args"][0]["value"][field].update(change)
+    with pytest.raises(ValidationError, match=error):
+        PDMode.model_validate(data)
 
 
 # --- collecting the addresses ---------------------------------------------- #
@@ -341,6 +531,42 @@ def test_a_worker_with_no_known_ip_is_skipped_not_guessed():
     peers = group_peer_addresses(_instances(), "g1", {1: "10.0.0.1"})
 
     assert peers["prefill"] == [PeerAddress("10.0.0.1", 40027)]
+
+
+def test_epd_argv_uses_current_group_members_and_worker_addresses(epd_mode):
+    from gpustack.schemas.models import ModelInstanceStateEnum as S
+
+    prefill = _Instance("prefill", "g1", 1, 42000, S.RUNNING)
+    prefill.named_ports = {"ec_control": SimpleNamespace(base=42001)}
+    encoder = _Instance("encoder", "g1", 2, 42002, S.RUNNING)
+    encoder.worker_ip = "10.0.0.99"
+    draining = _Instance("encoder", "g1", 3, 42003, S.RUNNING)
+    draining.draining_since = True
+    members = [
+        prefill,
+        encoder,
+        draining,
+        _Instance("decode", "g1", 1, 42004, S.RUNNING),
+        _Instance("encoder", "g2", 3, 42005, S.RUNNING),
+        _Instance("encoder", "g1", 3, 42006, S.STARTING),
+        _Instance("encoder", "g1", 4, 42007, S.RUNNING),
+    ]
+    current_ips = {**IPS, 3: "10.0.0.3"}
+    peers = group_peer_addresses(members, "g1", current_ips)
+    command = render_router(epd_mode, VARIABLES, peers).command
+    assert json.loads(command[-1]) == {
+        "encoder_urls": ["http://10.0.0.2:42002"],
+        "consumer_zmq_addrs": {"http://10.0.0.1:42000": "tcp://10.0.0.1:42001"},
+    }
+    current_ips[2] = "10.0.0.5"
+    prefill.named_ports["ec_control"].base = 42008
+    changed = render_router(
+        epd_mode, VARIABLES, group_peer_addresses(members, "g1", current_ips)
+    ).command
+    assert json.loads(changed[-1]) == {
+        "encoder_urls": ["http://10.0.0.5:42002"],
+        "consumer_zmq_addrs": {"http://10.0.0.1:42000": "tcp://10.0.0.1:42008"},
+    }
 
 
 # --- materialising a managed router ---------------------------------------- #
@@ -952,16 +1178,7 @@ def test_a_router_env_placeholder_is_rendered_not_passed_through():
 
 
 @pytest.mark.parametrize("mode", ["vllm-nixl", "vllm-ascend-mooncake"])
-def test_the_routers_own_parameters_are_appended_and_the_groups_are_not(mode):
-    """Two different things arrive in `backend_parameters` and only one is the
-    router's.
-
-    Inherited engine parameters put `--max-model-len=8192` on a `vllm-router`
-    invocation that has no such flag, which is why they are dropped. Parameters
-    written *on the router role* are the opposite case — someone asked for a
-    routing policy — and appending them works because every tunable flag is
-    last-wins in both shipped routers.
-    """
+def test_the_routers_role_parameters_reach_the_final_command(mode):
     from gpustack.schemas.models import (
         DisaggregationSpec,
         Model,
@@ -995,25 +1212,18 @@ def test_the_routers_own_parameters_are_appended_and_the_groups_are_not(mode):
         "runner_image": "img",
     }
 
-    def _params(router_params):
+    def argv(router_params):
         applied = apply_managed_router(
             _model(router_params), "router", peers=peers, variables=variables
         )
-        return applied.backend_parameters
+        return shlex.split(applied.run_command) + applied._rendered_router_parameters
 
-    # Nothing declared on the role: what is there is the group's, and it is
-    # dropped rather than appended to a command line that cannot read it.
-    assert _params(None) == []
+    for params in (None, []):
+        assert "--max-model-len=8192" not in argv(params)
 
-    # Declared on the role: kept, so it lands after the catalog's own flags.
-    assert _params(["--decode-policy", "cache_aware"]) == [
-        "--decode-policy",
-        "cache_aware",
-    ]
-
-    # An explicitly empty list is a statement too, and it must not resurrect
-    # the group's parameters.
-    assert _params([]) == []
+    command = argv(["--cb-failure-threshold", "21"])
+    assert command.count("--cb-failure-threshold") == 1
+    assert command[command.index("--cb-failure-threshold") + 1] == "21"
 
 
 # --- the router's readiness probe ------------------------------------------ #
@@ -1259,7 +1469,9 @@ def test_static_hybrid_router_keeps_original_role_scope_after_router_projection(
         server, role_effective_model(model, "router")
     )
     assert "--intra-node-data-parallel-size 2" in rendered.run_command
-    assert rendered.backend_parameters == ["--port", "41000"]
+    argv = shlex.split(rendered.run_command) + rendered._rendered_router_parameters
+    assert argv.count("--port") == 1
+    assert argv[argv.index("--port") + 1] == "41000"
 
 
 @pytest.mark.parametrize(
@@ -1322,7 +1534,6 @@ def test_static_hybrid_router_refuses_conflicting_or_invalid_override(parameters
 def test_static_hybrid_router_keeps_other_connection_parameters():
     from gpustack.schemas.models import PDModeEnum, RoleSpec
     from gpustack.worker.pd_router import apply_managed_router
-    from gpustack.utils.command import flatten_to_argv
 
     model = _pd_model(
         RoleSpec(
@@ -1337,7 +1548,9 @@ def test_static_hybrid_router_keeps_other_connection_parameters():
         peers=PEERS,
         variables={**VARIABLES, "intra_node_data_parallel_size": 2},
     )
-    assert flatten_to_argv(rendered.backend_parameters) == ["--port", "41000"]
+    argv = shlex.split(rendered.run_command) + rendered._rendered_router_parameters
+    assert argv.count("--port") == 1
+    assert argv[argv.index("--port") + 1] == "41000"
 
 
 @pytest.mark.parametrize('equal', [False, True])
@@ -1375,14 +1588,18 @@ def test_static_router_parameters_preserve_values_until_launch(equal, value):
     server = CustomServer.__new__(CustomServer)
     server._model = rendered
     server._model_path = '/models/router'
-    server._model_instance = SimpleNamespace()
+    server._model_spec = model
+    server._model_instance = SimpleNamespace(role="router")
     server._worker = SimpleNamespace(ip='127.0.0.1')
     server._get_selected_gpu_devices = lambda: []
     server._pd_injection_resolved, server._pd_injection_cache = True, None
     server.inference_backend = None
-    argv = server._flatten_backend_param()
+    argv, injected = server._build_command_args()
     expected = [f'--api-key={value}'] if equal else ['--api-key', value]
-    assert argv == expected
+    index = argv.index(expected[0])
+    assert argv[index : index + len(expected)] == expected
+    assert not any('--api-key' in token for token in injected)
+    assert value not in injected
     assert model.roles[-1].backend_parameters == parameters
 
 
@@ -1491,3 +1708,166 @@ def test_static_router_reports_a_malformed_local_dp_value(parameters):
 
     with pytest.raises(ValueError, match='requires an integer value'):
         _static_hybrid_router_parameters(parameters, 2)
+
+
+@pytest.mark.parametrize("mode", ["vllm-nixl", "vllm-ascend-mooncake"])
+def test_igw_catalog_uses_one_global_policy(mode):
+    argv = render_router(get_pd_mode(mode), VARIABLES, PEERS).command
+
+    assert argv.count("--policy") == 1
+    assert argv[argv.index("--policy") + 1] == "cache_aware"
+    assert "--prefill-policy" not in argv
+    assert "--decode-policy" not in argv
+
+
+def test_igw_worker_preserves_effective_global_policy_and_other_parameters():
+    import shlex
+
+    from gpustack.schemas.models import RoleSpec
+    from gpustack.worker.pd_router import apply_managed_router
+
+    model = _pd_model(
+        RoleSpec(
+            name="router",
+            backend_parameters=[
+                "--decode-policy=round_robin",
+                "--policy=cache_aware",
+                "--policy consistent_hash",
+                "--model-id='example model'",
+            ],
+        )
+    )
+    rendered = apply_managed_router(model, "router", peers=PEERS, variables=VARIABLES)
+    argv = shlex.split(rendered.run_command) + rendered._rendered_router_parameters
+
+    assert argv.count("--policy") == 1
+    assert argv[argv.index("--policy") + 1] == "consistent_hash"
+    assert not any(
+        token.partition("=")[0] in {"--prefill-policy", "--decode-policy"}
+        for token in argv
+    )
+    assert "--model-id=example model" in argv
+
+
+def test_custom_router_template_can_reference_kv_conductor_peers():
+    from gpustack.schemas.models import ModelInstanceStateEnum as S
+    from gpustack.utils.pd_router_command import (
+        render_router_command_template,
+        validate_router_command_template,
+    )
+
+    members = [
+        *_instances(),
+        _Instance("kv-conductor", "g1", 2, 43000, S.RUNNING),
+        _Instance("kv-conductor", "g2", 2, 43001, S.RUNNING),
+    ]
+    peers = group_peer_addresses(members, "g1", IPS)
+    assert "kv_conductor" in peers
+    assert [(p.ip, p.port) for p in peers["kv_conductor"]] == [("10.0.0.2", 43000)]
+
+    template = (
+        "my-motor --conductor {{kv_conductor_urls | join(',')}} "
+        "{% for c in kv_conductor %}--addr {{c.ip}}:{{c.port}}{% endfor %}"
+    )
+    validate_router_command_template(template)
+    argv = render_router_command_template(template, VARIABLES, peers)
+    assert argv == [
+        "my-motor",
+        "--conductor",
+        "http://10.0.0.2:43000",
+        "--addr",
+        "10.0.0.2:43000",
+    ]
+
+
+def test_frozen_managed_router_with_custom_role_run_command_does_not_duplicate_executable():
+    from gpustack.schemas.pd_mode_resolution import PDResolvedRole
+    from gpustack.worker.pd_execution import _freeze_managed_router
+
+    mode = get_pd_mode("vllm-nixl").model_copy(deep=True)
+    role = PDResolvedRole(
+        backend="vLLM Router",
+        image_name="example/custom-vllm-router:dev",
+        image_source="role",
+        run_command="/opt/bin/my-vllm-router --custom-flag 42",
+        command_source="role",
+        entrypoint=None,
+        required_args=list(mode.router.connection_args),
+    )
+    _freeze_managed_router(mode.router, role)
+    assert mode.router.entrypoint == []
+    assert mode.router.command[:3] == [
+        "/opt/bin/my-vllm-router",
+        "--custom-flag",
+        "42",
+    ]
+    assert mode.router.command.count("/opt/bin/my-vllm-router") == 1
+    rendered = render_router(mode, VARIABLES, PEERS)
+    assert rendered.command[:3] == ["/opt/bin/my-vllm-router", "--custom-flag", "42"]
+    assert "--vllm-pd-disaggregation" in rendered.command
+    assert "--prefill" in rendered.command
+    assert "--decode" in rendered.command
+
+
+@pytest.mark.parametrize(
+    ("run_command", "backend_parameters", "suppressed", "expected_policy"),
+    [
+        (
+            "vllm-router --enable-igw --decode-policy=round_robin",
+            [],
+            ["--policy"],
+            None,
+        ),
+        (
+            "vllm-router --enable-igw",
+            [],
+            [],
+            "cache_aware",
+        ),
+        (
+            "vllm-router --enable-igw",
+            ["--policy=consistent_hash"],
+            ["--policy"],
+            "consistent_hash",
+        ),
+        (
+            "vllm-router --enable-igw --policy=round_robin",
+            [],
+            ["--policy"],
+            "round_robin",
+        ),
+    ],
+)
+def test_custom_command_igw_policy_respects_suppression_and_explicit_overrides(
+    run_command, backend_parameters, suppressed, expected_policy
+):
+    import shlex
+
+    from gpustack.schemas.models import RoleDefaultSuppressions, RoleSpec
+    from gpustack.worker.pd_router import apply_managed_router
+
+    model = _pd_model(
+        RoleSpec(
+            name="router",
+            run_command=run_command,
+            backend_parameters=backend_parameters,
+            default_suppressions=(
+                RoleDefaultSuppressions(backend_parameters=suppressed)
+                if suppressed
+                else None
+            ),
+        )
+    )
+    rendered = apply_managed_router(model, "router", peers=PEERS, variables=VARIABLES)
+    argv = shlex.split(rendered.run_command)
+
+    assert not any(
+        token.partition("=")[0] in {"--prefill-policy", "--decode-policy"}
+        for token in argv
+    )
+    if expected_policy is None:
+        assert "--policy" not in argv
+        assert argv == ["vllm-router", "--enable-igw"]
+    else:
+        assert argv.count("--policy") == 1
+        assert argv[argv.index("--policy") + 1] == expected_policy
