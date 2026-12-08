@@ -310,3 +310,23 @@ def test_child_rebinds_family_before_capturing_launch_inputs(monkeypatch, config
     assert server._model.backend_version == "nightly"
     assert snapshot.backend_parameters == ["--A"]
     assert "backend_family" not in snapshot.model_dump()
+
+
+@pytest.mark.parametrize(
+    "repository,expected",
+    [
+        ("docker.io/gpustack/runner", "docker.io/gpustack/runner"),
+        ("gpustack/runner", "quay.io/gpustack/runner"),
+    ],
+)
+def test_bound_manifest_mirrors_only_an_unqualified_repository(repository, expected):
+    digest = "@sha256:" + "a" * 64
+    server = SimpleNamespace(
+        _resolve_image=lambda backend: (repository + digest, None),
+        _model_instance=SimpleNamespace(pd_revision_id=7),
+        _config=SimpleNamespace(
+            system_default_container_registry="quay.io", container_namespace=None
+        ),
+        _fallback_registry="quay.io",
+    )
+    assert InferenceServer._get_configured_image(server) == expected + digest

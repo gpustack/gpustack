@@ -215,6 +215,42 @@ def _build_serve_manager(worker_id: int = 1):
 
 
 @pytest.mark.parametrize(
+    "stale,revision_id,can_launch",
+    [(False, None, True), (True, None, False), (True, 12, True)],
+)
+def test_worker_allows_unbound_v23_pd_launches_unless_stale(
+    stale, revision_id, can_launch
+):
+    manager, clients = _build_serve_manager()
+    instance = new_model_instance(
+        1, "old-prefill", 1, worker_id=1, state=ModelInstanceStateEnum.SCHEDULED
+    )
+    instance.group_id = "1-group"
+    instance.role = "prefill"
+    instance.pd_revision_id = revision_id
+    model = SimpleNamespace(
+        restart_on_error=True,
+        stale=stale,
+    )
+    clients.model_instances.get.return_value = instance
+    clients.models.get.return_value = model
+
+    assert manager._auto_restart_enabled(instance, use_cache=False) is can_launch
+    clients.models.get.assert_called_once_with(instance.model_id, use_cache=False)
+    with (
+        patch.object(manager, "_read_instance_model", return_value=model) as read,
+        patch.object(manager, "_launch_model_instance") as launch,
+        patch.object(manager, "_stop_model_instance") as stop,
+        patch.object(manager, "_handle_model_instance_launch_failure") as fail,
+    ):
+        manager._start_model_instance(instance)
+    read.assert_called_once_with(instance, use_cache=False)
+    assert launch.called is can_launch
+    assert fail.called is (not can_launch)
+    stop.assert_not_called()
+
+
+@pytest.mark.parametrize(
     "mode",
     [
         DistributedServerCoordinateModeEnum.INITIALIZE_LATER,
@@ -3557,7 +3593,7 @@ def test_sync_vgpu_allocation_steady_state_skips_worker_fetch():
 def _group_model():
     """A 1P1D group with a managed router, as the worker sees the Model row."""
     from gpustack.schemas.models import DisaggregationSpec, PDModeEnum, RoleSpec
-    from gpustack.server.pd_mode_catalog import load_pd_modes
+    from gpustack.server.pd.mode_catalog import load_pd_modes
 
     load_pd_modes()
     model = new_model(
@@ -5655,7 +5691,7 @@ def test_router_without_a_resolved_launch_keeps_the_generic_probe(monkeypatch, k
         model.disaggregation = DisaggregationSpec(mode='custom')
     else:
         monkeypatch.setattr(
-            'gpustack.server.pd_mode_catalog.get_pd_mode',
+            'gpustack.server.pd.mode_catalog.get_pd_mode',
             lambda name: None if kind == 'missing_mode' else PDMode(name='custom'),
         )
     router = _member(3, 'router')
@@ -5664,77 +5700,6 @@ def test_router_without_a_resolved_launch_keeps_the_generic_probe(monkeypatch, k
         post.return_value = SimpleNamespace(status_code=200)
         assert is_inference_ready(router, model) is True
     post.assert_not_called()
-
-
-def test_registered_backend_router_command_is_probed_through_the_manager():
-    from gpustack.schemas.models import DisaggregationSpec
-    from gpustack.schemas.inference_backend import InferenceBackend
-    from gpustack.worker.pd_router import apply_managed_router
-
-    manager, _ = _build_serve_manager()
-    model = _group_model()
-    model.disaggregation = DisaggregationSpec(mode='custom')
-    model.roles[-1].backend = 'router-custom'
-    definition = InferenceBackend(
-        backend_name='router-custom', default_run_command='router --port {{port}}'
-    )
-    projected = apply_managed_router(model, 'router', inference_backend=definition)
-    manager._router_backend = lambda model, role: definition
-    router = _member(3, 'router')
-    router.worker_ip, router.port = '10.0.0.3', 9000
-    with patch('gpustack.worker.serve_manager.requests.post') as post:
-        post.return_value = SimpleNamespace(status_code=200)
-        assert manager._probe_running_instance(router, projected, 15) is True
-    post.assert_called_once()
-
-
-@pytest.mark.parametrize('recipe_fallback', [True, False])
-@pytest.mark.parametrize(
-    'role_env,expected',
-    [
-        (None, True),
-        ({}, True),
-        ({'GPUSTACK_MODEL_INFERENCE_HEALTH_CHECK_ENABLED': 'false'}, False),
-    ],
-)
-def test_router_projection_keeps_backend_health_settings_in_manager_and_refresh(
-    recipe_fallback, role_env, expected
-):
-    from gpustack.schemas.inference_backend import InferenceBackend, VersionConfigDict
-    from gpustack.worker.serve_manager import _get_inference_health_check_config
-
-    manager, clientset = _build_serve_manager()
-    model = _group_model()
-    model.env = None
-    model.roles[-1].backend = 'router-custom'
-    model.roles[-1].env = role_env
-    definition = InferenceBackend(
-        backend_name='router-custom',
-        default_version='1',
-        default_env={
-            'GPUSTACK_MODEL_INFERENCE_HEALTH_CHECK_ENABLED': 'true',
-            'ADVERTISE_HOST': '{{worker_ip}}',
-        },
-        default_run_command=None if recipe_fallback else 'router --port {{port}}',
-        version_configs=VersionConfigDict(
-            root={
-                '1': {
-                    'image_name': 'router:1',
-                    'env': {'GPUSTACK_MODEL_INFERENCE_HEALTH_CHECK_INTERVAL': '42'},
-                }
-            }
-        ),
-    )
-    clientset.models.get.return_value = model
-    manager._inference_backend_manager.get_backend_by_name.return_value = definition
-    router = _member(3, 'router')
-    for projection in [manager._get_model(router), manager._refresh_model(router)]:
-        settings = _get_inference_health_check_config(projection, 'router')
-        assert settings['enabled'] is expected
-        assert settings['interval'] == 42
-        assert projection.env['ADVERTISE_HOST'] == '{{worker_ip}}'
-    assert model.roles[-1].env == role_env
-    assert model.env is None
 
 
 @pytest.mark.parametrize("status, ready", [(503, False), (404, True), (200, True)])
@@ -5795,3 +5760,97 @@ def test_independent_backend_readiness_uses_the_engine_route(
         model=projected,
         backend_family=manager._get_engine_family(instance, projected),
     )
+
+
+@pytest.mark.parametrize("has_revision_state", [False, True])
+def test_legacy_disaggregated_model_sends_merged_meta_unless_server_merges(
+    has_revision_state,
+):
+    from gpustack.schemas.models import (
+        DisaggregationSpec,
+        PDModeEnum,
+        PDRevisionState,
+    )
+
+    manager, clientset = _build_serve_manager()
+    model = new_model(
+        1,
+        "pd-legacy",
+        huggingface_repo_id="example/model",
+        backend=BackendEnum.VLLM,
+        disaggregation=DisaggregationSpec(mode=PDModeEnum.VLLM_NIXL),
+        meta={"existing": "from-other-worker"},
+    )
+    if has_revision_state:
+        model.pd_revision_state = PDRevisionState(
+            running_revision_id=1, execution_id="exec-1"
+        )
+    mi = new_model_instance(
+        1, "pd-legacy-1", 1, worker_id=1, state=ModelInstanceStateEnum.STARTING
+    )
+    mi.worker_ip = "10.0.0.1"
+    mi.port = 8000
+    clientset.model_instances.list.return_value = SimpleNamespace(items=[mi])
+    clientset.models.get.return_value = model
+    manager._model_cache_by_instance[mi.id] = model
+
+    with (
+        patch(
+            "gpustack.worker.serve_manager.get_workload",
+            return_value=SimpleNamespace(state=WorkloadStatusStateEnum.RUNNING),
+        ),
+        patch.object(manager, "_is_provisioning", return_value=False),
+        patch.object(manager, "_ensure_container_log_persistence"),
+        patch.object(manager, "_get_health_check_path", return_value="/health"),
+        patch.object(manager, "_report_model_instance"),
+        patch.object(manager, "_update_model") as update_model,
+        patch(
+            "gpustack.worker.serve_manager.get_meta_from_running_instance",
+            return_value={"n_ctx": 4096},
+        ),
+        patch("gpustack.worker.serve_manager.requests.get") as get,
+    ):
+        get.return_value = SimpleNamespace(status_code=200)
+        manager.sync_model_instances_state()
+
+    expected = (
+        {"n_ctx": 4096}
+        if has_revision_state
+        else {"existing": "from-other-worker", "n_ctx": 4096}
+    )
+    update_model.assert_called_once_with(model.id, meta=expected)
+
+
+def test_motor_process_ready_bypasses_proxy_env():
+    from gpustack.schemas.models import PortBand
+    from gpustack.worker.serve_manager import _motor_process_ready
+
+    instance = new_model_instance(1, "motor-router", 1, worker_id=1)
+    instance.worker_ip = "10.0.0.9"
+    instance.port = 8000
+    instance.named_ports = {"management": PortBand(base=8081, count=1)}
+
+    created = []
+
+    class _FakeSession:
+        def __init__(self):
+            self.trust_env = True
+            self.calls = []
+            created.append(self)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def get(self, url, timeout=None):
+            self.calls.append((url, timeout, self.trust_env))
+            return SimpleNamespace(status_code=200, json=lambda: {"ready": True})
+
+    with patch("gpustack.worker.serve_manager.requests.Session", _FakeSession):
+        assert _motor_process_ready(instance, timeout=3) is True
+
+    assert len(created) == 1
+    assert created[0].trust_env is False
+    assert created[0].calls == [("http://10.0.0.9:8081/readiness", 3, False)]

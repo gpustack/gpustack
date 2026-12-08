@@ -81,6 +81,7 @@ from gpustack.worker.log_sources import (
     instance_log_dir,
     legacy_main_log_path,
     main_log_path,
+    newest_segment_log_path,
     restart_log_dirs,
     sidecar_container_log_path,
     list_log_sources,
@@ -97,6 +98,7 @@ from gpustack.worker.pd_router import (
     managed_router_health_path,
 )
 from gpustack.worker.pd_diagnostics import RestartTracker, diagnose
+from gpustack.worker.pd_execution import read_model_for_instance
 from gpustack.worker.port_reservations import (
     PortReservationSnapshot,
     WorkerPortReservations,
@@ -142,7 +144,7 @@ from gpustack.utils.model_instance_workers import (
 )
 from gpustack.utils.vllm_topology import vllm_lb_mode
 from gpustack.schemas.workers import WorkerStateEnum
-from gpustack.utils.model_ports import model_port_requests
+from gpustack.utils.model_ports import model_port_requests, port_accelerator_counts
 from gpustack.worker.pd_injection import band_specs_for
 from gpustack.server.bus import Event, EventType
 from gpustack.worker.inference_backend_manager import InferenceBackendManager
@@ -185,6 +187,26 @@ _SERVER_CLASS_MAPPING = {
     BackendEnum.VOX_BOX: VoxBoxServer,
     BackendEnum.ASCEND_MINDIE: AscendMindIEServer,
 }
+
+
+def _instance_server_class(
+    clientset: ClientSet, instance: ModelInstance, backend: BackendEnum
+):
+    if instance.pd_revision_id is not None and instance.role == "router":
+        from gpustack.server.pd.mode_catalog import pd_mode_for_model
+
+        model = read_model_for_instance(clientset, instance, use_cache=False)
+        mode = pd_mode_for_model(model)
+        if mode and mode.router and mode.router.adapter == "motor_v1":
+            from gpustack.worker.backends.motor import MotorServer
+
+            return MotorServer
+    if instance.pd_revision_id is not None and instance.role == "kv-conductor":
+        from gpustack.worker.backends.kv_conductor import KVConductorServer
+
+        return KVConductorServer
+    return _SERVER_CLASS_MAPPING.get(backend, CustomServer)
+
 
 # Annotation the operator device plugin writes onto the Pod after allocation,
 # e.g. {"<container>": {"devices": {"groups": [{"accelerators": [{"id": "<GPU UUID>",
@@ -1538,7 +1560,8 @@ class ServeManager(ContainerLogPersister):
                 or tracked.restart_count != current.restart_count
                 or report != local
             ):
-                current = self._report_managed_workloads(current, report)
+                diagnostic = self._managed_workload_diagnostic(current, report)
+                current = self._report_managed_workloads(current, report, **diagnostic)
                 self._hold_managed_instance(current)
             if any(
                 item.state == ModelInstanceWorkloadStateEnum.FAILED for item in report
@@ -1552,6 +1575,27 @@ class ServeManager(ContainerLogPersister):
             logger.warning(
                 "Cannot report managed model instance %s: %s", current.id, exc
             )
+
+    def _managed_workload_diagnostic(self, mi, workloads):
+        """Report a known engine memory failure alongside its workload observation."""
+        for item in workloads:
+            if item.state != ModelInstanceWorkloadStateEnum.FAILED:
+                continue
+            diagnosis = diagnose(self._read_container_log(mi, workload_name=item.name))
+            # These summaries contain no engine log text. Leave full logs available
+            # only through the instance's log endpoint.
+            if diagnosis and diagnosis.signature in (
+                "accelerator out of memory",
+                "no memory left for kv cache",
+            ):
+                return {
+                    "state": ModelInstanceStateEnum.ERROR,
+                    "state_message": (
+                        f"Workload {item.name} on Worker {item.worker_id} failed. "
+                        f"{diagnosis.summary}"
+                    ),
+                }
+        return {}
 
     @_model_lifecycle
     def _prepare_managed_model_instance(self, mi: ModelInstance) -> None:
@@ -1594,7 +1638,11 @@ class ServeManager(ContainerLogPersister):
         try:
             workloads, plans = connection.recv()
             model = self._clientset.models.get(mi.model_id, use_cache=False)
-            if mi.group_id and getattr(model, "stale", None) is True:
+            if (
+                mi.group_id
+                and mi.pd_revision_id is None
+                and getattr(model, "stale", None) is True
+            ):
                 raise ValueError(
                     "The deployment configuration has changed; restart the model instead."
                 )
@@ -2524,7 +2572,6 @@ class ServeManager(ContainerLogPersister):
                     health_check_path = managed_router_health_path(
                         model,
                         model_instance.role,
-                        self._router_backend(model, model_instance.role),
                     )
                 if model.env and 'GPUSTACK_MODEL_HEALTH_CHECK_PATH' in model.env:
                     # A model-specific path can match a custom image whose health
@@ -2586,11 +2633,19 @@ class ServeManager(ContainerLogPersister):
                                 model_instance, backend, model, backend_family=family
                             )
                             if meta:
-                                # Some meta is set in server evaluation and should be preserved, so we update meta instead of overwrite.
                                 merged_meta = dict(model.meta or {})
                                 merged_meta.update(meta)
                                 if merged_meta != model.meta:
-                                    self._update_model(model.id, meta=merged_meta)
+                                    # Versioned PD deployments merge observations on the server.
+                                    self._update_model(
+                                        model.id,
+                                        meta=(
+                                            meta
+                                            if model_instance.pd_revision_id is not None
+                                            or model.pd_revision_state is not None
+                                            else merged_meta
+                                        ),
+                                    )
                         elif subordinate_state["should_update"]:
                             patch_dict = {
                                 "state": subordinate_state["state"],
@@ -2903,15 +2958,20 @@ class ServeManager(ContainerLogPersister):
         with CappedLogWriter(log_file_path) as log_file:
             with RedirectStdoutStderr(log_file):
                 try:
-                    server_cls = _SERVER_CLASS_MAPPING.get(backend, CustomServer)
-                    server_ins = server_cls(
-                        clientset,
-                        mi,
-                        cfg,
-                        worker_id,
-                        inference_backend,
-                        fallback_registry,
-                    )
+                    server_cls = _instance_server_class(clientset, mi, backend)
+                    if mi.role == "kv-conductor" and mi.pd_revision_id is not None:
+                        server_ins = server_cls(
+                            clientset, mi, cfg, worker_id, fallback_registry
+                        )
+                    else:
+                        server_ins = server_cls(
+                            clientset,
+                            mi,
+                            cfg,
+                            worker_id,
+                            inference_backend,
+                            fallback_registry,
+                        )
                     if launch_connection is not None:
                         server_ins._workload_plan_callback = (
                             lambda workloads, plans: launch_connection.send(
@@ -3388,15 +3448,6 @@ class ServeManager(ContainerLogPersister):
         if backend_family is None:
             backend_family = self._get_engine_family(mi, model)
         if not role or role == RoleNameEnum.ROUTER.value:
-            backend = self._router_backend(model, role)
-            if backend is not None:
-                return is_inference_ready(
-                    mi,
-                    model,
-                    timeout=timeout,
-                    inference_backend=backend,
-                    backend_family=backend_family,
-                )
             return is_inference_ready(
                 mi, model, timeout=timeout, backend_family=backend_family
             )
@@ -4411,8 +4462,8 @@ class ServeManager(ContainerLogPersister):
             return
         try:
             if mi.group_id:
-                model = self._clientset.models.get(mi.model_id, use_cache=False)
-                if model.stale is True:
+                model = self._read_instance_model(mi, use_cache=False)
+                if getattr(mi, "pd_revision_id", None) is None and model.stale is True:
                     raise RuntimeError(PD_CONFIGURATION_CHANGED_MESSAGE)
         except Exception as e:
             self._handle_model_instance_launch_failure(mi, e)
@@ -4692,10 +4743,7 @@ class ServeManager(ContainerLogPersister):
             self._assigned_ports[mi.id] = taken
 
     def _select_external_ports(self, mi, model, unavailable, port_range) -> None:
-        counts = [len(mi.gpu_indexes or [])] + [
-            len(w.gpu_indexes or [])
-            for w in mi.distributed_servers.subordinate_workers or []
-        ]
+        counts = port_accelerator_counts(mi, mi.distributed_servers.subordinate_workers)
         requests = model_port_requests(
             model, mi.role, counts, managed=True, backend_family=BackendEnum.VLLM
         )
@@ -5046,10 +5094,7 @@ class ServeManager(ContainerLogPersister):
 
     @staticmethod
     def _select_sglang_ports(mi, model, unavailable, port_range) -> None:
-        counts = [len(mi.gpu_indexes or [])] + [
-            len(worker.gpu_indexes or [])
-            for worker in mi.distributed_servers.subordinate_workers or []
-        ]
+        counts = port_accelerator_counts(mi, mi.distributed_servers.subordinate_workers)
         layout = sglang_port_layout(
             model, mi.role, counts, backend_family=BackendEnum.SGLANG
         )
@@ -5087,14 +5132,13 @@ class ServeManager(ContainerLogPersister):
         ):
             self._select_sglang_ports(mi, model, unavailable_ports, port_range)
             return
-        counts = (
-            [len(mi.gpu_indexes or [])]
-            + [
-                len(worker.gpu_indexes or [])
-                for worker in (mi.distributed_servers.subordinate_workers or [])
-            ]
-            if mi.distributed_servers
-            else [len(mi.gpu_indexes or [])]
+        counts = port_accelerator_counts(
+            mi,
+            (
+                mi.distributed_servers.subordinate_workers
+                if mi.distributed_servers
+                else None
+            ),
         )
         requests = model_port_requests(
             model, mi.role, counts, managed=False, backend_family=backend
@@ -5195,8 +5239,14 @@ class ServeManager(ContainerLogPersister):
             return message
         return f"{message} {diagnosis.summary} Log: {diagnosis.line}"
 
-    def _read_container_log(self, mi: ModelInstance, limit: int = 256_000) -> str:
-        """The tail of this instance's most recent container log.
+    def _read_container_log(
+        self,
+        mi: ModelInstance,
+        limit: int = 256_000,
+        *,
+        workload_name: Optional[str] = None,
+    ) -> str:
+        """Read the tail of a workload archive or the latest legacy container log.
 
         A tail rather than the whole file: an engine's startup log is large and
         the signatures being looked for are startup-time. Failures to read are
@@ -5205,18 +5255,33 @@ class ServeManager(ContainerLogPersister):
         """
         try:
             log_dir = Path(self._serve_log_dir)
-            candidates = sorted(
-                log_dir.glob(f"{mi.id}.container.*.log"),
-                key=lambda p: p.stat().st_mtime,
-            )
-            if not candidates:
-                return ""
-            path = candidates[-1]
-            size = path.stat().st_size
-            with open(path, "r", errors="replace") as f:
+            restart = mi.restart_count or 0
+            archive = None
+            if workload_name is not None:
+                targets = dict(engine_log_targets(mi, self._worker_id))
+                if workload_name not in targets:
+                    return ""
+                archive = targets[workload_name]
+            if archive is None:
+                path = container_log_path(log_dir, mi.name, mi.id, restart)
+            else:
+                path = sidecar_container_log_path(
+                    log_dir, mi.name, mi.id, archive, restart
+                )
+            path = newest_segment_log_path(path)
+            if workload_name is None and not path.is_file():
+                candidates = sorted(
+                    log_dir.glob(f"{mi.id}.container.*.log"),
+                    key=lambda p: p.stat().st_mtime,
+                )
+                if not candidates:
+                    return ""
+                path = candidates[-1]
+            with path.open("rb") as f:
+                size = os.fstat(f.fileno()).st_size
                 if size > limit:
                     f.seek(size - limit)
-                return f.read()
+                return f.read(limit).decode("utf-8", errors="replace")
         except Exception as e:
             logger.debug(f"Failed to read the container log for {mi.name}: {e}")
             return ""
@@ -5644,7 +5709,9 @@ class ServeManager(ContainerLogPersister):
         except NotFoundException:
             return False
         return bool(model.restart_on_error) and not (
-            mi.group_id and model.stale is True
+            mi.group_id
+            and getattr(mi, "pd_revision_id", None) is None
+            and model.stale is True
         )
 
     def _get_launch_model(
@@ -5659,6 +5726,11 @@ class ServeManager(ContainerLogPersister):
         model = self._get_model(mi)
         definition = self._get_engine_backend(mi, model, include_built_in=True)
         return model, definition
+
+    def _read_instance_model(self, mi: ModelInstance, **options: bool):
+        if getattr(mi, "pd_revision_id", None) is None:
+            return self._clientset.models.get(mi.model_id, **options)
+        return read_model_for_instance(self._clientset, mi, **options)
 
     def _get_model(self, mi: ModelInstance) -> Model:
         """
@@ -5686,17 +5758,13 @@ class ServeManager(ContainerLogPersister):
         # runs from the role's — the two would disagree on the same instance.
         # The cache is already keyed per instance, so projecting inside it is
         # exactly per-role.
-        model = role_effective_model(self._clientset.models.get(mi.model_id), mi.role)
+        model = role_effective_model(self._read_instance_model(mi), mi.role)
         # A managed router is a custom-backend image plus a command, and this
         # manager has to know that before the child process exists: the backend
         # is what picks the port band and the fallback registry. No peers are
         # passed — the command they render into is the child's business, and
         # rendering it here would only be rendering it twice.
-        definition = self._router_backend(model, mi.role)
-        return (
-            apply_managed_router(model, mi.role, inference_backend=definition),
-            definition,
-        )
+        return apply_managed_router(model, mi.role), None
 
     def _refresh_model(self, mi: ModelInstance) -> Model:
         """
@@ -5743,16 +5811,6 @@ class ServeManager(ContainerLogPersister):
                 process.join(timeout=0)
                 return process.is_alive()
         return False
-
-    def _router_backend(self, model, role_name):
-        from gpustack.schemas.models import find_role
-
-        role = find_role(model, role_name) if role_name == 'router' else None
-        if role is None or not role.backend or role.backend == BackendEnum.CUSTOM:
-            return None
-        return self._inference_backend_manager.get_backend_by_name(
-            role.backend, model.owner_principal_id
-        )
 
     def _get_health_check_path(
         self, backend: str, owner_principal_id: Optional[int] = None
@@ -5841,6 +5899,88 @@ class ServeManager(ContainerLogPersister):
         return replace(endpoint, instance_name=instance.name)
 
 
+def _motor_process_ready(instance: ModelInstance, *, timeout: int) -> bool:
+    """Probe the Coordinator process before it can serve registered members."""
+    from gpustack.utils.pd_router_command import router_peer_url_host
+
+    band = (instance.named_ports or {}).get("management")
+    if (
+        not instance.worker_ip
+        or band is None
+        or band.count != 1
+        or not 0 < band.base <= 65535
+        or band.base == instance.port
+    ):
+        return False
+    host = router_peer_url_host(instance.worker_ip)
+    try:
+        with requests.Session() as session:
+            session.trust_env = False
+            response = session.get(
+                f"http://{host}:{band.base}/readiness", timeout=timeout
+            )
+        if response.status_code != 200:
+            return False
+        payload = response.json()
+        return isinstance(payload, dict) and payload.get("ready") is True
+    except (requests.RequestException, ValueError):
+        return False
+
+
+def _bound_stock_router_versions(mode, router_version: Optional[str]) -> Optional[str]:
+    explicit = getattr(mode, "vllm_stock_kv_router_versions", None)
+    if explicit is not None:
+        return explicit
+    mode_name = getattr(mode, "name", None)
+    if not mode_name:
+        return None
+    from gpustack.schemas.pd_modes import matches_vllm_stock_kv_router_version
+    from gpustack.server.pd.mode_catalog import vllm_stock_kv_router_versions
+
+    specs = vllm_stock_kv_router_versions(mode_name)
+    if not specs:
+        return ""
+    if len(specs) == 1:
+        return specs[0]
+    if router_version:
+        for spec in specs:
+            if matches_vllm_stock_kv_router_version(router_version, spec):
+                return spec
+    return ""
+
+
+def _pd_component_readiness(
+    mi: ModelInstance, model: Optional[Model], timeout: Optional[int]
+) -> Optional[bool]:
+    role = getattr(mi, "role", None)
+    if role == "kv-conductor":
+        from gpustack.worker.backends.kv_conductor import kv_conductor_ready
+
+        return kv_conductor_ready(mi.worker_ip, mi.port, timeout=timeout or 3)
+    if role in ("prefill", "router") and model is not None:
+        from gpustack.server.pd.mode_catalog import pd_mode_for_model
+
+        mode = pd_mode_for_model(model)
+        if mode and mode.router:
+            if role == "router" and mode.router.adapter == "motor_v1":
+                return _motor_process_ready(mi, timeout=timeout or 1)
+            if role == "prefill" and mode.router.vllm_kv_events:
+                from gpustack.worker.vllm_pd_kv_events import vllm_kv_events_ready
+
+                router = getattr(model, "_frozen_pd_router", None)
+                bundle = router.bundle if router else None
+                router_version = bundle.version if bundle else None
+                return vllm_kv_events_ready(
+                    mi,
+                    router_version=router_version,
+                    stock_router_versions=_bound_stock_router_versions(
+                        mode, router_version
+                    ),
+                    timeout=timeout or 3,
+                )
+    return None
+
+
 def is_ready(
     backend: str,
     mi: ModelInstance,
@@ -5857,6 +5997,9 @@ def is_ready(
     second for other paths. A caller that turns a failure into ERROR passes its
     own timeout so a busy engine is not retired for answering late.
     """
+    special = _pd_component_readiness(mi, model, timeout)
+    if special is not None:
+        return special
     family = require_backend_family(backend, backend_family, role=mi.role)
     custom_image = family != backend or bool(
         model
@@ -6020,7 +6163,6 @@ def is_inference_ready(
     *,
     backend_family: Optional[str] = None,
     allow_redirects: bool = True,
-    inference_backend: Optional[InferenceBackend] = None,
 ) -> bool:
     """
     Send a minimal inference request to verify the inference capability is working.
@@ -6032,7 +6174,7 @@ def is_inference_ready(
     if (
         is_custom_backend(model.backend)
         and family not in (BackendEnum.VLLM, BackendEnum.SGLANG)
-        and not is_managed_router(model, mi.role, inference_backend)
+        and not is_managed_router(model, mi.role)
     ):
         return True
 

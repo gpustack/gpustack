@@ -6,7 +6,7 @@ from types import ModuleType, SimpleNamespace
 import pytest
 
 from gpustack.schemas.models import DisaggregationSpec, RoleSpec
-from gpustack.server.pd_mode_catalog import get_pd_mode, load_pd_modes
+from gpustack.server.pd.mode_catalog import get_pd_mode, load_pd_modes
 from gpustack.utils.model_instance_workers import WORKLOAD_RESTART_COUNT_LABEL
 from gpustack.utils.pd_router_launch import resolve_router_launch
 from gpustack.worker.backends.custom import CustomServer
@@ -39,6 +39,7 @@ def create_custom_workload(monkeypatch):
         trace_tls=False,
         deployment_env=None,
         return_container=False,
+        frozen_image_source=None,
     ):
         backend = CustomServer.__new__(CustomServer)
         backend._model_spec = SimpleNamespace(
@@ -56,6 +57,13 @@ def create_custom_workload(monkeypatch):
                 )
             ],
         )
+        if frozen_image_source:
+            backend._model_spec._frozen_pd_mode = get_pd_mode(mode)
+            backend._model_spec._frozen_pd_router = SimpleNamespace(
+                backend=router_backend,
+                backend_version="0.1.17",
+                image_source=frozen_image_source,
+            )
         backend._model = SimpleNamespace(**vars(backend._model_spec))
         backend._model.env = dict(env or {})
         backend._model.image_name = (
@@ -63,7 +71,7 @@ def create_custom_workload(monkeypatch):
         )
         backend._model.backend_version = None
         backend.inference_backend = definition
-        backend._router_launch = resolve_router_launch(backend._model_spec, definition)
+        backend._router_launch = resolve_router_launch(backend._model_spec)
         backend._config = SimpleNamespace(
             log_otlp_ca_file=None,
             log_otlp_authorization=None,
@@ -84,7 +92,7 @@ def create_custom_workload(monkeypatch):
         backend._get_configured_mounts = lambda: []
         backend._get_configured_ports = lambda: []
         backend._host_ipc_enabled = lambda: False
-        backend._transform_workload_plan = lambda plan: plan
+        backend._transform_workload_plan = lambda plan, **_: plan
         workloads = []
         monkeypatch.setattr(
             "gpustack.worker.backends.custom.create_workload", workloads.append
@@ -133,6 +141,20 @@ def test_managed_router_wraps_the_original_command(create_custom_workload, comma
     ]
 
 
+@pytest.mark.parametrize("source", ["engine", "role_catalog", "backend_version"])
+def test_bound_router_wraps_only_the_bundled_engine_image(
+    create_custom_workload, source
+):
+    execution = create_custom_workload(
+        frozen_image_source=source,
+        router_image="example/runner@sha256:" + "a" * 64,
+    )
+    if source == "engine":
+        assert execution.args[:2] == ["/bin/sh", "-c"]
+    else:
+        assert execution.command == ["vllm-router"]
+
+
 @pytest.mark.parametrize(
     "options, json_logs",
     [
@@ -143,6 +165,13 @@ def test_managed_router_wraps_the_original_command(create_custom_workload, comma
         ({"role": "prefill"}, False),
         ({"image": "gpustack/runner:cuda13.0-sglang0.5.21"}, True),
         ({"image": "mirror.example/team/sglang:custom"}, True),
+        (
+            {
+                "router_image": "gpustack/runner@sha256:" + "a" * 64,
+                "frozen_image_source": "engine",
+            },
+            True,
+        ),
         ({"router_image": "custom/runner:cuda13.0-sglang0.5.22"}, False),
         ({"model_image": "custom/runner:cuda13.0-sglang0.5.22"}, False),
         ({"router_command": "custom-router"}, False),
@@ -548,6 +577,23 @@ def test_image_override_runs_directly_without_a_shell(
     }
 
 
+@pytest.mark.parametrize(
+    ("role", "mode", "privileged"),
+    [
+        ("router", "vllm-nixl", False),
+        ("router", "sglang-mooncake", False),
+        ("router", "custom", False),
+        ("prefill", "custom", True),
+    ],
+)
+def test_router_workloads_run_without_privilege(
+    create_custom_workload, role, mode, privileged
+):
+    execution = create_custom_workload(role=role, mode=mode)
+
+    assert execution.privileged is privileged
+
+
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX resource limits")
 @pytest.mark.parametrize("mode", ["vllm-nixl", "sglang-mooncake", "sglang-nixl"])
 @pytest.mark.parametrize("explicit_entrypoint", [False, True])
@@ -729,63 +775,6 @@ def test_role_router_argv_uses_the_source_template_for_command_ownership():
     backend._get_injected_backend_parameters = lambda *args: []
     assert backend._build_command_args()[0] == argv
     backend.inference_backend.replace_command_param.assert_not_called()
-
-
-@pytest.mark.parametrize('entrypoint', [None, 'router --entrypoint-flag'])
-@pytest.mark.parametrize('mode', ['vllm-nixl', 'custom'])
-def test_backend_router_command_preserves_entrypoint_and_needs_no_shell(
-    create_custom_workload, entrypoint, mode
-):
-    from gpustack.schemas.inference_backend import InferenceBackend, VersionConfigDict
-    import shlex
-
-    definition = InferenceBackend(
-        backend_name='router-custom',
-        default_version='1',
-        version_configs=VersionConfigDict(
-            root={
-                '1': {
-                    'image_name': 'distroless:router',
-                    'run_command': '--listen {{port}}',
-                    'entrypoint': entrypoint,
-                }
-            }
-        ),
-    )
-    execution = create_custom_workload(
-        mode=mode,
-        router_backend='router-custom',
-        definition=definition,
-        command=shlex.split(entrypoint) if entrypoint else None,
-        arguments=['--listen', '9000'],
-    )
-    assert execution.command == (shlex.split(entrypoint) if entrypoint else None)
-    assert execution.args == ['--listen', '9000']
-    assert execution.command_script is None
-
-
-def test_role_full_command_overrides_selected_backend_entrypoint_without_shell(
-    create_custom_workload,
-):
-    from gpustack.schemas.inference_backend import InferenceBackend, VersionConfigDict
-
-    definition = InferenceBackend(
-        backend_name='router-custom',
-        default_version='1',
-        default_entrypoint='old-router',
-        default_run_command='--old-flags',
-        version_configs=VersionConfigDict(
-            root={'1': {'image_name': 'distroless:router'}}
-        ),
-    )
-    execution = create_custom_workload(
-        router_backend='router-custom',
-        definition=definition,
-        router_command='new-router --port {{port}}',
-        arguments=['new-router', '--port', '9000'],
-    )
-    assert execution.command == ['new-router']
-    assert execution.args == ['--port', '9000']
 
 
 @pytest.mark.parametrize('rendered_command', ['', '   ', "''"])

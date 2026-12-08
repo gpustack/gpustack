@@ -8,6 +8,7 @@ from gpustack.schemas.models import (
     is_image_or_video_model,
     require_backend_family,
 )
+from gpustack.utils.motor_kv_conductor import KV_CONDUCTOR_ROLE
 
 logger = logging.getLogger(__name__)
 
@@ -23,6 +24,8 @@ def get_meta_from_running_instance(
     Get the meta information from the running instance (synchronous version).
     """
 
+    if mi is not None and mi.role == KV_CONDUCTOR_ROLE:
+        return {}
     family = require_backend_family(
         backend, backend_family, role=getattr(mi, "role", None)
     )

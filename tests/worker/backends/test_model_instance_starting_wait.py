@@ -100,3 +100,47 @@ def test_router_backend_status_uses_the_launch_generation():
     update = server._clientset.model_instances.update.call_args.kwargs['model_update']
     assert update.state == ModelInstanceStateEnum.ERROR
     assert update.restart_count == 3
+
+
+def test_standalone_catalog_router_allows_starting_without_resolved_path(monkeypatch):
+    from gpustack.utils import pd_router_launch
+
+    server = _router_server()
+    server._model_spec = object()
+    monkeypatch.setattr(
+        pd_router_launch, "standalone_router_model_files", lambda model, role: "none"
+    )
+    current = server._model_instance.model_copy(
+        update={
+            "state": ModelInstanceStateEnum.STARTING,
+            "resolved_path": None,
+            "draft_model_resolved_path": None,
+        }
+    )
+    event = Event(type=EventType.UPDATED, data=current.model_dump())
+
+    assert server._stop_when_starting(event) is True
+    assert server._model_path is None
+
+
+def test_tokenizer_router_still_rejects_starting_without_resolved_path(monkeypatch):
+    from gpustack.utils import pd_router_launch
+
+    server = _router_server()
+    server._model_spec = object()
+    monkeypatch.setattr(
+        pd_router_launch,
+        "standalone_router_model_files",
+        lambda model, role: "tokenizer",
+    )
+    current = server._model_instance.model_copy(
+        update={
+            "state": ModelInstanceStateEnum.STARTING,
+            "resolved_path": None,
+            "draft_model_resolved_path": None,
+        }
+    )
+    event = Event(type=EventType.UPDATED, data=current.model_dump())
+
+    with pytest.raises(ValueError, match="without a resolved model path"):
+        server._stop_when_starting(event)

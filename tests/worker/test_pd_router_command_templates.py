@@ -17,7 +17,7 @@ from gpustack.schemas.models import (
     SourceEnum,
     role_effective_model,
 )
-from gpustack.server.pd_mode_catalog import get_pd_mode, load_pd_modes
+from gpustack.server.pd.mode_catalog import get_pd_mode, load_pd_modes
 from gpustack.utils.pd_router_membership import membership_update_policy
 from gpustack.validation.pd.roles import validate_roles
 from gpustack.worker.pd_router import (
@@ -273,7 +273,7 @@ def test_router_commands_keep_rendered_catalog_env_defaults(
         'ADVERTISE': '{{worker_ip}}',
         'CHOICE': 'catalog',
     }
-    monkeypatch.setattr('gpustack.server.pd_mode_catalog.get_pd_mode', lambda _: mode)
+    monkeypatch.setattr('gpustack.server.pd.mode_catalog.get_pd_mode', lambda _: mode)
     model = model_for('vllm-nixl', command)
     model.roles[-1].backend = 'vLLM'
     model.roles[-1].image_name = image
@@ -300,7 +300,7 @@ def test_router_templates_accept_declared_environment_values(
     model = model_for('vllm-nixl', source)
     value = "/etc/router config 'quoted'.json;$(literal)"
     mode = get_pd_mode('vllm-nixl').model_copy(deep=True)
-    monkeypatch.setattr('gpustack.server.pd_mode_catalog.get_pd_mode', lambda _: mode)
+    monkeypatch.setattr('gpustack.server.pd.mode_catalog.get_pd_mode', lambda _: mode)
     monkeypatch.setattr('gpustack.validation.pd.roles.get_pd_mode', lambda _: mode)
     if env_source == 'catalog':
         mode.router.env = {'ROUTER_CONFIG': value}

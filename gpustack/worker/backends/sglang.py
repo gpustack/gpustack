@@ -278,13 +278,7 @@ class SGLangServer(InferenceServer):
                 self._model.backend_parameters, self._smg_image_dependencies
             )
 
-        command = ["sglang", "serve"]
-        if self.inference_backend:
-            entrypoint = self.inference_backend.get_container_entrypoint(
-                self._model.backend_version
-            )
-            if entrypoint:
-                command = entrypoint
+        command = self._get_configured_entrypoint(["sglang", "serve"])
 
         command_script = self._get_serving_command_script(env)
 

@@ -36,6 +36,11 @@ from gpustack.server.controllers import model_members_stale, model_spec_digest
 from gpustack.utils import network
 from gpustack.utils.model_instance_workers import WORKLOAD_RESTART_COUNT_LABEL
 from gpustack.utils.process import terminate_multiprocessing_process
+from gpustack.worker.log_sources import (
+    container_log_path,
+    engine_log_targets,
+    sidecar_container_log_path,
+)
 from gpustack.worker.serve_manager import ServeManager
 from gpustack.worker.backends.base import InferenceServer
 from gpustack_runtime.deployer import Container, WorkloadPlan, WorkloadStatusStateEnum
@@ -1260,6 +1265,31 @@ def test_external_preparation_returns_to_parent_before_registration(
         assert len(state.serve._assigned_ports[mi.id]) == 13
 
 
+def test_bound_managed_preparation_can_finish_with_a_pending_model_edit(
+    preparing_external,
+):
+    state = preparing_external
+    mi = state.instance
+    mi.group_id = "1-running"
+    mi.role = "prefill"
+    mi.pd_revision_id = 11
+    state.client.models.get.return_value.stale = True
+    workloads = [_prepared_external_workload(state)]
+    plans = _managed_plans(workloads)
+    state.receiver.poll.return_value = True
+    state.receiver.recv.return_value = (workloads, plans)
+
+    with patch.object(
+        state.serve, "_start_managed_workloads", return_value=True
+    ) as start:
+        state.serve._prepare_managed_model_instance(mi)
+
+    prepared, forwarded_workloads, forwarded_plans = start.call_args.args
+    assert prepared.pd_revision_id == 11
+    assert forwarded_workloads == workloads
+    assert forwarded_plans == plans
+
+
 @pytest.mark.parametrize("stopped", [False, True])
 def test_external_stop_during_preparation_closes_channel_before_any_create(
     preparing_external, stopped
@@ -1604,6 +1634,57 @@ def test_managed_unhealthy_runtime_stops_group_and_retains_claims(managed):
     assert state.instance.id in state.serve._assigned_ports
     assert state.instance.restart_count == 3
     state.create.assert_not_called()
+
+
+@pytest.mark.parametrize('failed_index', [0, 1])
+@pytest.mark.parametrize('cache_failure', [False, True])
+def test_managed_failure_reports_cache_diagnosis_from_current_workload(
+    managed, failed_index, cache_failure
+):
+    state = managed
+    _running_managed(state)
+    instance = state.instance
+    state.runtime[failed_index].state = WorkloadStatusStateEnum.FAILED
+    name, archive = engine_log_targets(instance, state.serve._worker_id)[failed_index]
+    logs = Path(state.serve._serve_log_dir), instance.name, instance.id
+    if archive is None:
+        current = container_log_path(*logs, instance.restart_count)
+        previous = container_log_path(*logs, instance.restart_count - 1)
+    else:
+        current = sidecar_container_log_path(*logs, archive, instance.restart_count)
+        previous = sidecar_container_log_path(
+            *logs, archive, instance.restart_count - 1
+        )
+    error = 'ValueError: No available memory for the cache blocks. engine-private-input'
+    previous.parent.mkdir(parents=True)
+    previous.write_text(error + '\n')
+    current.parent.mkdir(parents=True)
+    current.write_text((error if cache_failure else 'Unknown startup error') + '\n')
+    state.delete.side_effect = lambda name: None
+
+    state.serve._sync_managed_model_instance(instance)
+    _finish_managed_tasks(state)
+
+    reports = [
+        call.kwargs['report']
+        for call in state.client.model_instances.report_workloads.call_args_list
+    ]
+    failure = next(
+        report
+        for report in reports
+        if any(
+            item.name == name and item.state == ModelInstanceWorkloadStateEnum.FAILED
+            for item in report.observations or []
+        )
+    )
+    assert failure.restart_count == instance.restart_count
+    if cache_failure:
+        assert failure.state == ModelInstanceStateEnum.ERROR
+        assert 'nothing was left for the KV cache' in failure.state_message
+        assert 'engine-private-input' not in failure.state_message
+    else:
+        assert failure.state is None
+        assert failure.state_message is None
 
 
 def test_managed_stop_during_creation_cancels_the_remaining_plans(managed):

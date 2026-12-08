@@ -34,11 +34,7 @@ class VoxBoxServer(InferenceServer):
 
         env = self._get_configured_env()
 
-        command = None
-        if self.inference_backend:
-            command = self.inference_backend.get_container_entrypoint(
-                self._model.backend_version
-            )
+        command = self._get_configured_entrypoint()
 
         command_script = self._get_serving_command_script(env)
 
