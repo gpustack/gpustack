@@ -221,6 +221,49 @@ async def test_model_info_metric_uses_unknown_for_uncategorized_models():
     assert labels["runtime_version"] == "unknown"
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("backend", [None, ""])
+async def test_model_info_metric_uses_unknown_when_backend_unset(backend):
+    from prometheus_client import CollectorRegistry, generate_latest
+
+    exporter = MetricExporter(SimpleNamespace(metrics_port=10161))
+    model = SimpleNamespace(
+        id=10,
+        name="no-backend",
+        backend=backend,
+        backend_version=None,
+        source="huggingface",
+        model_source_key="Qwen/Qwen3-0.6B",
+        categories=[],
+        replicas=0,
+        ready_replicas=0,
+        instances=[],
+        extended_kv_cache=None,
+    )
+
+    with (
+        patch(
+            "gpustack.exporter.exporter.Cluster.all",
+            return_value=[_cluster_with_model(model)],
+        ),
+        patch(
+            "gpustack.exporter.exporter.CacheService.all_by_fields",
+            return_value=[],
+        ),
+    ):
+        metrics = await exporter._collect_metrics(session=SimpleNamespace())
+
+    labels = _sample_labels(metrics, "gpustack:model")
+    assert labels["runtime"] == "unknown"
+    assert labels["runtime_version"] == "unknown"
+
+    exporter._cache_metrics = (metrics, 1e18)
+    registry = CollectorRegistry()
+    registry.register(exporter)
+    rendered = generate_latest(registry).decode("utf-8")
+    assert 'runtime="unknown"' in rendered
+
+
 class _NoopSession:
     async def __aenter__(self):
         return SimpleNamespace()
