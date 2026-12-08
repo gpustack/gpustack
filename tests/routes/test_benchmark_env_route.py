@@ -64,13 +64,34 @@ class TestBenchmarkEnvRouteValidation:
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
         "bad_key",
-        ["", " ", "FOO=BAR", "1ABC", "A B", "FOO\x00BAR"],
+        [
+            "",
+            " ",
+            "FOO=BAR",
+            "1ABC",
+            "A B",
+            "FOO\x00BAR",
+            "GPUSTACK_TOKEN",
+            "SSL_CERT_FILE",
+            "REQUESTS_CA_BUNDLE",
+            "CURL_CA_BUNDLE",
+        ],
     )
     async def test_validate_and_mutate_rejects_invalid_env_key(self, bad_key):
         with pytest.raises(InvalidException):
             await route.validate_and_mutate_benchmark_in(
                 session=None,
                 benchmark_in=_create(env={bad_key: "val"}),
+                ctx=None,
+                request=None,
+            )
+
+    @pytest.mark.asyncio
+    async def test_validate_and_mutate_rejects_nul_in_env_value(self):
+        with pytest.raises(InvalidException):
+            await route.validate_and_mutate_benchmark_in(
+                session=None,
+                benchmark_in=_create(env={"PYPI_PACKAGES_INSTALL": "pkg\x00name"}),
                 ctx=None,
                 request=None,
             )

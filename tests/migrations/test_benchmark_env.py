@@ -12,10 +12,10 @@ from alembic.operations import Operations
 # Match by revision id rather than file name so timestamp renames do not break the test.
 _PATH = next(
     (Path(__file__).resolve().parents[2] / "gpustack/migrations/versions").glob(
-        "*d4e8f2a19c6b*.py"
+        "*b6e37a509d24*.py"
     )
 )
-_spec = importlib.util.spec_from_file_location("add_benchmark_env", _PATH)
+_spec = importlib.util.spec_from_file_location("v2_4_0_database_changes", _PATH)
 migration = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(migration)
 

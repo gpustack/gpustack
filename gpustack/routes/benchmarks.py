@@ -93,7 +93,7 @@ from gpustack.server.services import (
     WorkerService,
 )
 from gpustack.server.worker_request import stream_to_worker, request_to_worker
-from gpustack.utils.envs import sanitize_env
+from gpustack.utils.envs import is_reserved_benchmark_env_key, sanitize_env
 from gpustack.utils.gpu import summary_gpu_snapshots
 from gpustack.utils.grafana import (
     build_model_dashboard_url,
@@ -841,12 +841,25 @@ def _validate_env(env: Optional[Dict[str, str]]) -> Optional[Dict[str, str]]:
     """Validate benchmark environment variables and normalize empty dicts to None."""
     if not env:
         return None
-    for key in env:
+    for key, value in env.items():
         if not _ENV_KEY_RE.fullmatch(key):
             raise InvalidException(
                 message=(
                     f"Invalid environment variable key {key!r}: "
                     "must match ^[A-Za-z_][A-Za-z0-9_]*$"
+                )
+            )
+        if is_reserved_benchmark_env_key(key):
+            raise InvalidException(
+                message=(
+                    f"Environment variable key {key!r} is reserved "
+                    "and cannot be configured on benchmarks"
+                )
+            )
+        if "\x00" in value:
+            raise InvalidException(
+                message=(
+                    f"Environment variable {key!r} value must not contain NUL bytes"
                 )
             )
     return env
