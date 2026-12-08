@@ -1927,13 +1927,14 @@ async def test_overwrite_settles_the_model_route(engine, no_gpu_lookup):
         # "it is stopped" argument, so the route stays put.
         primary = await ModelRoute.one_by_field(session, "name", "qwen3-8b")
         (other,) = await _seed(session, _model_row("other"))
+        other_id = other.id
         await _seed(
             session,
             ModelRouteTarget(
                 name="other-deployment",
                 route_name=primary.name,
                 route_id=primary.id,
-                model_id=other.id,
+                model_id=other_id,
                 weight=100,
             ),
         )
@@ -1950,7 +1951,7 @@ async def test_overwrite_settles_the_model_route(engine, no_gpu_lookup):
         # A LoRA child route is deleted by the same step, so it is held to the
         # same test -- sharing one blocks the entry just as the primary does.
         await session.exec(
-            delete(ModelRouteTarget).where(ModelRouteTarget.model_id == other.id)
+            delete(ModelRouteTarget).where(ModelRouteTarget.model_id == other_id)
         )
         child = await ModelRoute.one_by_field(session, "name", "qwen3-8b:sql")
         await _seed(
@@ -1959,7 +1960,7 @@ async def test_overwrite_settles_the_model_route(engine, no_gpu_lookup):
                 name="other-lora",
                 route_name=child.name,
                 route_id=child.id,
-                model_id=other.id,
+                model_id=other_id,
                 weight=100,
             ),
         )
@@ -1972,7 +1973,7 @@ async def test_overwrite_settles_the_model_route(engine, no_gpu_lookup):
         # Once it serves only this deployment, disabling it takes the primary
         # route and its LoRA children with it.
         await session.exec(
-            delete(ModelRouteTarget).where(ModelRouteTarget.model_id == other.id)
+            delete(ModelRouteTarget).where(ModelRouteTarget.model_id == other_id)
         )
         await session.commit()
         await _import(session, ctx, unrouted, overwrite=["qwen3-8b"])
@@ -1991,7 +1992,7 @@ async def test_overwrite_settles_the_model_route(engine, no_gpu_lookup):
                 name="other-lora",
                 route_name=child.name,
                 route_id=child.id,
-                model_id=other.id,
+                model_id=other_id,
                 weight=100,
             ),
         )
@@ -2006,7 +2007,7 @@ async def test_overwrite_settles_the_model_route(engine, no_gpu_lookup):
 
         # Detached, dropping the adapter takes only its own route with it.
         await session.exec(
-            delete(ModelRouteTarget).where(ModelRouteTarget.model_id == other.id)
+            delete(ModelRouteTarget).where(ModelRouteTarget.model_id == other_id)
         )
         await session.commit()
         await _import(session, ctx, no_lora, overwrite=["qwen3-8b"])

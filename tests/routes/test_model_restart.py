@@ -26,12 +26,18 @@ from gpustack.api.exceptions import (
     ForbiddenException,
     InternalServerErrorException,
 )
-from gpustack.routes.models import _restart_in_flight, restart_model
+from gpustack.routes.models import (
+    _restart_after_save,
+    _restart_in_flight,
+    restart_model,
+)
+from gpustack.schemas.model_revisions import ModelRevision
 from gpustack.schemas.models import (
     DistributedServers,
     Model,
     ModelInstance,
     ModelInstanceStateEnum,
+    PDRevisionState,
     RoleSpec,
     SourceEnum,
 )
@@ -118,7 +124,7 @@ async def _restart(model, instances):
 
         response = Response(status_code=200)
         result = await restart_model(MagicMock(), MagicMock(), 1, response)
-        assert response.status_code == (202 if instances else 200)
+        assert response.status_code == (202 if result.restarted else 200)
     return result, deleted
 
 
@@ -151,6 +157,144 @@ async def test_managed_stop_guard_does_not_expire():
     instance.distributed_servers = DistributedServers(workloads=[])
     with pytest.raises(ConflictException):
         await _restart(model, [instance])
+
+
+@pytest.mark.asyncio
+async def test_restart_pins_saved_revision_in_same_write_as_stop_requests():
+    from gpustack.server.controllers import _generation_group_id
+
+    model = _model(roles=_pd_roles())
+    model.pd_revision_state = PDRevisionState(
+        running_revision_id=12, last_successful_revision_id=12, execution_id="first"
+    )
+    revision = ModelRevision(id=13, model_id=model.id, revision=13, spec={}, plan={})
+    instance = _instance(1, role="prefill")
+    instance.group_id = _generation_group_id(model, TARGET)
+    instance.distributed_servers = DistributedServers(workloads=[])
+
+    with patch(
+        "gpustack.routes.models.latest_revision", AsyncMock(return_value=revision)
+    ):
+        result, deleted = await _restart(model, [instance])
+
+    assert result.phase == "restarting" and not deleted
+    assert instance.draining_since is not None
+    assert model.pd_revision_state.target_revision_id == 13
+    assert model.pd_revision_state.running_revision_id == 12
+    assert model.pd_revision_state.last_successful_revision_id == 12
+    assert _generation_group_id(model, TARGET) != instance.group_id
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("managed", [False, True])
+async def test_restart_after_saving_a_plan_uses_the_member_stop_policy(managed):
+    model = _model(roles=_pd_roles())
+    model.pd_revision_state = PDRevisionState(
+        running_revision_id=12, last_successful_revision_id=12, execution_id="first"
+    )
+    saved = ModelRevision(id=13, model_id=model.id, revision=13, spec={}, plan={})
+    instance = _instance(1, role="prefill")
+    instance.group_id = "1-first"
+    instance.pd_revision_id = 12
+    if managed:
+        instance.distributed_servers = DistributedServers(workloads=[])
+    session = MagicMock()
+    models = SimpleNamespace(update=AsyncMock(), stop_instances=AsyncMock())
+    members = SimpleNamespace(batch_delete=AsyncMock(return_value=[instance.name]))
+    with (
+        patch(
+            "gpustack.routes.models.ModelInstance.all_by_field",
+            AsyncMock(return_value=[instance]),
+        ),
+        patch("gpustack.routes.models.ModelService", return_value=models),
+        patch("gpustack.routes.models.ModelInstanceService", return_value=members),
+    ):
+        await _restart_after_save(session, model, saved)
+
+    if managed:
+        models.update.assert_not_awaited()
+        members.batch_delete.assert_not_awaited()
+        row, instances, fields = models.stop_instances.await_args.args
+        assert row is model and instances == [instance]
+    else:
+        models.stop_instances.assert_not_awaited()
+        members.batch_delete.assert_awaited_once_with([instance])
+        row, fields = models.update.await_args.args
+        assert row is model
+        assert models.update.await_args.kwargs == {"auto_commit": False}
+    state = fields["pd_revision_state"]
+    assert state.target_revision_id == 13
+    assert state.running_revision_id == 12
+    assert state.execution_id != "first"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("running", [False, True])
+async def test_restart_after_saving_a_plain_revision_retires_its_instances(running):
+    model = _model()
+    saved = ModelRevision(id=13, model_id=model.id, revision=13, spec={})
+    instance = _instance(1)
+    session = MagicMock(commit=AsyncMock())
+    models = SimpleNamespace(update=AsyncMock(), stop_instances=AsyncMock())
+    members = SimpleNamespace(batch_delete=AsyncMock(return_value=[instance.name]))
+    with (
+        patch(
+            "gpustack.routes.models.ModelInstance.all_by_field",
+            AsyncMock(return_value=[instance] if running else []),
+        ),
+        patch("gpustack.routes.models.ModelService", return_value=models),
+        patch("gpustack.routes.models.ModelInstanceService", return_value=members),
+    ):
+        await _restart_after_save(session, model, saved)
+
+    models.stop_instances.assert_not_awaited()
+    if running:
+        row, fields = models.update.await_args.args
+        assert row is model and set(fields) == {"restarting_since"}
+        members.batch_delete.assert_awaited_once_with([instance])
+        session.commit.assert_not_awaited()
+    else:
+        models.update.assert_not_awaited()
+        members.batch_delete.assert_not_awaited()
+        session.commit.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("saved_fix", [False, True])
+async def test_retry_of_empty_pd_group_applies_the_latest_saved_revision(saved_fix):
+    model = _model(roles=_pd_roles())
+    model.pd_revision_state = PDRevisionState(
+        target_revision_id=13, last_successful_revision_id=12, execution_id="failed"
+    )
+    newest = 14 if saved_fix else 13
+    revision = ModelRevision(
+        id=newest, model_id=model.id, revision=newest, spec={}, plan={}
+    )
+    latest = AsyncMock(return_value=revision)
+
+    with patch("gpustack.routes.models.latest_revision", latest):
+        result, deleted = await _restart(model, [])
+
+    assert result.phase == "restarting" and not deleted
+    assert model.pd_revision_state.execution_id != "failed"
+    assert model.pd_revision_state.target_revision_id == newest
+    assert model.pd_revision_state.last_successful_revision_id == 12
+    assert latest.await_args.args[1:] == (model.id,)
+
+
+@pytest.mark.asyncio
+async def test_restart_rebuilds_unbound_v23_pd_deployment_without_preview():
+    model = _model(roles=_pd_roles())
+    model.pd_revision_state = None
+    instance = _instance(1, role="prefill")
+    instance.distributed_servers = DistributedServers(workloads=[])
+
+    result, _ = await _restart(model, [instance])
+
+    assert result.restarted is True
+    assert instance.draining_since is not None
+    assert model.restarting_since is not None
+    assert model.pd_revision_state is None
 
 
 @pytest.mark.asyncio
@@ -658,3 +802,129 @@ async def test_lifecycle_preserves_defined_api_errors(
         500 if error_type is RuntimeError else failure.status_code
     )
     stop.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "paused,draining,stale,system",
+    [
+        (False, True, None, False),
+        (True, False, None, False),
+        (False, True, "group", False),
+        (True, False, "revision", False),
+        (False, True, None, True),
+        (True, False, None, True),
+        (False, True, "group", True),
+        (True, False, "revision", True),
+    ],
+)
+async def test_delete_bound_instance_allows_current_and_stale_generation_cleanup(
+    monkeypatch, paused, draining, stale, system
+):
+    from fastapi import Response
+
+    from gpustack.routes import model_instances
+    from gpustack.schemas.principals import PrincipalType
+
+    model = _model(roles=_pd_roles())
+    model.replicas = 0 if paused else 1
+    model.pd_revision_state = PDRevisionState(
+        running_revision_id=12, execution_id="group"
+    )
+    instance = _instance(1, role="prefill")
+    instance.group_id = "1-prior" if stale == "group" else "1-group"
+    instance.pd_revision_id = 11 if stale == "revision" else 12
+    if draining:
+        instance.draining_since = datetime.now(timezone.utc)
+    delete = AsyncMock(return_value=False)
+    monkeypatch.setattr(Model, "one_by_id", AsyncMock(return_value=model))
+    monkeypatch.setattr(ModelInstance, "one_by_id", AsyncMock(return_value=instance))
+    monkeypatch.setattr(model_instances, "assert_resource_visible", MagicMock())
+    monkeypatch.setattr(
+        model_instances,
+        "ModelInstanceService",
+        lambda _: SimpleNamespace(delete=delete),
+    )
+    ctx = SimpleNamespace(
+        user=SimpleNamespace(
+            kind=PrincipalType.SYSTEM if system else PrincipalType.USER
+        )
+    )
+    response = Response()
+    session = MagicMock()
+
+    await model_instances.delete_model_instance(session, ctx, 1, response)
+    delete.assert_awaited_once_with(instance)
+    assert response.status_code == 202
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("concurrent_update", [False, True])
+async def test_restart_error_preserves_concurrent_pd_revision_state(concurrent_update):
+    original_state = PDRevisionState(
+        running_revision_id=10, last_successful_revision_id=10, execution_id="exec-old"
+    )
+    model = _model(roles=_pd_roles())
+    model.pd_revision_state = original_state
+    revision = ModelRevision(id=11, model_id=model.id, revision=11, spec={}, plan={})
+    instance = _instance(1, role="prefill")
+
+    current_model = _model(roles=_pd_roles())
+    updates = []
+
+    async def fake_model_update(target, fields=None):
+        updates.append((target, dict(fields or {})))
+        for k, v in (fields or {}).items():
+            setattr(target, k, v)
+        if target is model:
+            current_model.restarting_since = model.restarting_since
+            current_model.pd_revision_state = (
+                PDRevisionState(
+                    running_revision_id=10,
+                    target_revision_id=12,
+                    execution_id="exec-concurrent",
+                )
+                if concurrent_update
+                else model.pd_revision_state
+            )
+
+    model_service = MagicMock()
+    model_service.return_value.update = AsyncMock(side_effect=fake_model_update)
+    instance_service = MagicMock()
+    instance_service.return_value.batch_delete = AsyncMock(
+        side_effect=RuntimeError("db failure")
+    )
+
+    with (
+        patch("gpustack.routes.models.assert_resource_visible"),
+        patch(
+            "gpustack.routes.models.Model.one_by_id",
+            AsyncMock(side_effect=[model, current_model]),
+        ),
+        patch(
+            "gpustack.routes.models.model_spec_digest",
+            AsyncMock(return_value=TARGET),
+        ),
+        patch(
+            "gpustack.routes.models.ModelInstance.all_by_fields",
+            AsyncMock(return_value=[instance]),
+        ),
+        patch(
+            "gpustack.routes.models.latest_revision", AsyncMock(return_value=revision)
+        ),
+        patch("gpustack.routes.models.ModelService", model_service),
+        patch("gpustack.routes.models.ModelInstanceService", instance_service),
+    ):
+        with pytest.raises(InternalServerErrorException) as raised:
+            await restart_model(MagicMock(), MagicMock(), 1)
+    assert "Failed to restart model" in raised.value.message
+
+    assert len(updates) == 2
+    restore_target, restore_fields = updates[1]
+    assert restore_target is current_model
+    assert restore_fields["restarting_since"] is None
+    if concurrent_update:
+        assert "pd_revision_state" not in restore_fields
+        assert current_model.pd_revision_state.execution_id == "exec-concurrent"
+    else:
+        assert restore_fields["pd_revision_state"] == original_state

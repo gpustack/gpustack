@@ -250,6 +250,33 @@ def test_manual_dp_uses_merged_environment_for_sparse_updates():
     )
 
 
+def test_sparse_effective_spec_keeps_stored_values_for_omitted_fields():
+    from gpustack.schemas.models import PlacementStrategyEnum
+    from gpustack.validation.pd.common import effective_model_spec
+
+    stored = Model(
+        id=1,
+        name="example",
+        replicas=0,
+        worker_selector={"zone": "inference"},
+        placement_strategy=PlacementStrategyEnum.BINPACK,
+        description="keep unless explicitly cleared",
+    )
+    request = ModelUpdate(
+        name="example",
+        source="local_path",
+        local_path="/models/example",
+        description=None,
+    )
+    effective = effective_model_spec(request, stored)
+
+    assert effective.replicas == 0
+    assert effective.worker_selector == {"zone": "inference"}
+    assert effective.placement_strategy == PlacementStrategyEnum.BINPACK
+    assert effective.description is None
+    assert "replicas" not in request.model_fields_set
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize('env', [{}, None, {'GPUSTACK_MANUAL_DP': '0'}])
 @pytest.mark.parametrize(

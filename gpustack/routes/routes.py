@@ -96,6 +96,8 @@ SYSTEM_ROUTES = frozenset(
         ("PUT", models.update_model),
         ("GET", model_instances.get_model_instances),
         ("GET", model_instances.get_model_instance),
+        ("GET", model_instances.get_pd_execution_config),
+        ("GET", model_instances.get_motor_router_launch_config),
         ("POST", model_instances.create_model_instance),
         ("PUT", model_instances.update_model_instance),
         ("PUT", model_instances.report_model_instance_workloads),
@@ -416,6 +418,17 @@ tenant_routers = model_routers + [
         "router": pd_modes.router,
         "prefix": "/pd-modes",
         "tags": ["PD Modes"],
+    },
+    {
+        "router": pd_modes.recipe_router,
+        "prefix": "/pd-recipes",
+        "tags": ["PD Modes"],
+    },
+    {
+        "router": pd_modes.deployment_router,
+        "prefix": "/pd-deployments",
+        "tags": ["PD Modes"],
+        "dependencies": _org_management_only,
     },
     # Inference backends are platform-wide (admin curates) but every Org
     # owner/manager needs to read them to pick a backend at deploy time.
