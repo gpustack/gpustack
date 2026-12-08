@@ -75,6 +75,7 @@ from gpustack.schemas.pd_modes import (
     PDMode,
     PDRouterMembershipUpdateEnum,
 )
+from gpustack.utils.pd_router_command import router_peer_url_host
 
 logger = logging.getLogger(__name__)
 
@@ -95,6 +96,8 @@ _RECONCILE_DEADLINE_SECONDS = 30.0
 # and the loop returns without sleeping.
 _ADMISSION_WINDOW_SECONDS = 6.0
 _ADMISSION_POLL_SECONDS = 0.5
+_REMOVAL_WINDOW_SECONDS = 3.0
+_REMOVAL_POLL_SECONDS = 0.5
 
 
 class MembershipOutcome:
@@ -115,6 +118,8 @@ class MembershipOutcome:
         registered: Optional[Sequence[str]] = None,
         unreadable: bool = False,
         peer_snapshot: Optional[List[Dict[str, Any]]] = None,
+        unreadable_router_ids: Optional[Sequence[int]] = None,
+        retry_encoder_registration: bool = False,
     ):
         self.ok = ok
         self.reason = reason
@@ -128,6 +133,8 @@ class MembershipOutcome:
         # only move left.
         self.unreadable = unreadable
         self.peer_snapshot = peer_snapshot
+        self.unreadable_router_ids = unreadable_router_ids
+        self.retry_encoder_registration = retry_encoder_registration
 
     def __repr__(self) -> str:  # pragma: no cover - debugging aid
         return f"MembershipOutcome(ok={self.ok}, reason={self.reason!r})"
@@ -155,7 +162,7 @@ def desired_members(
     from gpustack.utils.pd_router_membership import instance_router_peers
 
     return {
-        f"http://{ip}:{port}": instance.role
+        f"http://{router_peer_url_host(ip)}:{port}": instance.role
         for instance in instances
         for ip, port, _ in instance_router_peers(instance, worker_ip_by_id)
     }
@@ -178,7 +185,7 @@ def desired_member_ports(
     from gpustack.utils.pd_router_membership import instance_router_peers
 
     return {
-        f"http://{ip}:{port}": named
+        f"http://{router_peer_url_host(ip)}:{port}": named
         for instance in instances
         for ip, port, named in instance_router_peers(instance, worker_ip_by_id)
         if named
@@ -196,7 +203,8 @@ def desired_member_snapshot(
         [
             peer
             for instance in instances
-            if getattr(
+            if instance.role in (RoleNameEnum.PREFILL, RoleNameEnum.DECODE)
+            and getattr(
                 getattr(instance, "distributed_servers", None), "workloads", None
             )
             is not None
@@ -210,7 +218,7 @@ def desired_member_snapshot(
 
 def _peer_epochs(snapshot: Sequence[Dict[str, Any]]) -> Dict[str, Tuple]:
     return {
-        f"http://{peer['ip']}:{peer['port']}": (
+        f"http://{router_peer_url_host(peer['ip'])}:{peer['port']}": (
             peer.get("id"),
             peer.get("restart_count", 0),
             peer.get("last_restart_time"),
@@ -231,6 +239,29 @@ class RegistryEntry(NamedTuple):
 
     role: str
     id: Optional[str] = None
+    bootstrap_port: Optional[int] = None
+
+
+def _registered_members(
+    api: PDMembershipAPI,
+    wanted: Dict[str, str],
+    current: Dict[str, RegistryEntry],
+    ports: Dict[str, Dict[str, int]],
+) -> set[str]:
+    """Only count an address when the registry matches its routing metadata."""
+    registered = set()
+    for url, role in wanted.items():
+        entry = current.get(url)
+        if entry is None:
+            continue
+        if api.role_field and entry.role != (api.role_values or {}).get(role, role):
+            continue
+        if "bootstrap_port" in (api.body or {}):
+            expected_port = ports.get(url, {}).get("bootstrap")
+            if expected_port is not None and entry.bootstrap_port != expected_port:
+                continue
+        registered.add(url)
+    return registered
 
 
 class RegistryRead(NamedTuple):
@@ -284,7 +315,7 @@ def _scope(url: str, model_name: str, ports: Dict[str, int]) -> Dict[str, object
     split = urlsplit(url)
     scope: Dict[str, object] = {"peer.url": url, "model_name": model_name}
     if split.hostname:
-        scope["peer.ip"] = split.hostname
+        scope["peer.ip"] = router_peer_url_host(split.hostname)
     if split.port:
         scope["peer.port"] = split.port
     for name, base in (ports or {}).items():
@@ -404,6 +435,7 @@ async def _read_registry(
     rows = payload.get("workers") if isinstance(payload, dict) else payload
     if not isinstance(rows, list):
         return RegistryRead()
+    encoder_role = (api.role_values or {}).get("encoder", "encoder")
     registry: Dict[str, RegistryEntry] = {}
     for row in rows:
         if not isinstance(row, dict):
@@ -412,10 +444,15 @@ async def _read_registry(
         if not peer:
             continue
         role = row.get(api.role_field) if api.role_field else None
+        if role == encoder_role:
+            # Encoder membership is owned by startup or the Prefill registry.
+            continue
         member_id = row.get("id")
+        bootstrap_port = row.get("bootstrap_port")
         registry[str(peer)] = RegistryEntry(
             role=str(role or ""),
             id=str(member_id) if member_id else None,
+            bootstrap_port=bootstrap_port if type(bootstrap_port) is int else None,
         )
     return RegistryRead(entries=registry)
 
@@ -530,13 +567,47 @@ async def _remove_stale(
     return kept
 
 
+async def _await_removal(
+    client: aiohttp.ClientSession,
+    api: PDMembershipAPI,
+    base: str,
+    removed: set[str],
+    proxy: Optional[str] = None,
+    headers: Optional[Dict[str, str]] = None,
+    deadline: Optional[float] = None,
+) -> RegistryRead:
+    """Read the registry back, giving an async removal time to complete.
+
+    Polls like `_await_registration`: a synchronous `DELETE` clears on the
+    first read with no sleep, while an async gateway (e.g. `202 Accepted`)
+    gets `_REMOVAL_WINDOW_SECONDS` before lingering entries are treated as
+    still present.
+    """
+    loop = asyncio.get_running_loop()
+    end = loop.time() + _REMOVAL_WINDOW_SECONDS
+    if deadline is not None:
+        end = min(end, deadline)
+    while True:
+        read = await _read_registry(client, api, base, proxy=proxy, headers=headers)
+        if read.absent or read.entries is None:
+            return read
+        if removed.isdisjoint(read.entries):
+            return read
+        remaining = end - loop.time()
+        if remaining <= 0:
+            return read
+        await asyncio.sleep(min(_REMOVAL_POLL_SECONDS, remaining))
+
+
 async def _await_registration(
     client: aiohttp.ClientSession,
     api: PDMembershipAPI,
     base: str,
     wanted: Dict[str, str],
+    ports: Dict[str, Dict[str, int]],
     proxy: Optional[str] = None,
     headers: Optional[Dict[str, str]] = None,
+    deadline: Optional[float] = None,
 ) -> RegistryRead:
     """Read the registry back, giving a queued registration time to land.
 
@@ -547,16 +618,24 @@ async def _await_registration(
     missing when the window closes is missing, and that is the answer the
     outcome is built from.
     """
-    deadline = asyncio.get_running_loop().time() + _ADMISSION_WINDOW_SECONDS
+    loop = asyncio.get_running_loop()
+    end = loop.time() + _ADMISSION_WINDOW_SECONDS
+    if deadline is not None:
+        end = min(end, deadline)
     while True:
         read = await _read_registry(client, api, base, proxy=proxy, headers=headers)
         if read.absent or read.entries is None:
             return read
-        if not set(wanted) - set(read.entries):
+        if not set(wanted) - _registered_members(api, wanted, read.entries, ports):
             return read
-        if asyncio.get_running_loop().time() >= deadline:
+        remaining = end - loop.time()
+        if remaining <= 0 or (
+            deadline is not None
+            and end == deadline
+            and remaining <= _ADMISSION_POLL_SECONDS
+        ):
             return read
-        await asyncio.sleep(_ADMISSION_POLL_SECONDS)
+        await asyncio.sleep(min(_ADMISSION_POLL_SECONDS, remaining))
 
 
 async def reconcile(  # noqa: C901
@@ -621,7 +700,9 @@ async def reconcile(  # noqa: C901
             ok=False, reason="no member is running yet, so none can be registered"
         )
 
-    base = f"http://{router_address}"
+    host, separator, port = router_address.rpartition(":")
+    address = f"{router_peer_url_host(host)}:{port}" if separator else router_address
+    base = f"http://{address}"
     # Only when a proxy is in play: on the direct path there is no hop to
     # authorise, and handing the worker's token to the router would be giving
     # a credential to something that never asked for one.
@@ -644,6 +725,10 @@ async def reconcile(  # noqa: C901
             client = aiohttp.ClientSession(
                 connector=aiohttp.TCPConnector(force_close=True)
             )
+
+        reconcile_deadline = (
+            asyncio.get_running_loop().time() + _RECONCILE_DEADLINE_SECONDS
+        )
 
         async def _run() -> MembershipOutcome:
             read = await _read_registry(
@@ -674,42 +759,69 @@ async def reconcile(  # noqa: C901
             snapshot = (
                 desired_member_snapshot(instances, worker_ip_by_id) if managed else None
             )
+            refresh = (set(wanted) & set(current)) - _registered_members(
+                api, wanted, current, ports
+            )
             if managed:
                 expected_epochs = _peer_epochs(snapshot)
                 previous_epochs = _peer_epochs(peer_snapshot or [])
-                refresh = {
+                refresh.update(
                     url
                     for url, epoch in expected_epochs.items()
                     if url in current and previous_epochs.get(url) != epoch
-                }
-                if refresh:
-                    await _remove_stale(
+                )
+            if refresh:
+                await _remove_stale(
+                    client,
+                    api,
+                    base,
+                    {
+                        url: entry.role
+                        for url, entry in current.items()
+                        if url not in refresh
+                    },
+                    current,
+                    proxy=proxy,
+                    headers=proxy_headers,
+                )
+                current = (
+                    await _await_removal(
                         client,
                         api,
                         base,
-                        {
-                            url: role
-                            for url, role in wanted.items()
-                            if url not in refresh
-                        },
-                        current,
+                        refresh,
                         proxy=proxy,
                         headers=proxy_headers,
+                        deadline=reconcile_deadline,
                     )
-                    current = (
-                        await _read_registry(
-                            client, api, base, proxy=proxy, headers=proxy_headers
+                ).entries
+                if current is None:
+                    return MembershipOutcome(
+                        ok=False,
+                        unreadable=True,
+                        reason="the router has not released obsolete PD members",
+                    )
+                if refresh.intersection(current):
+                    unblocked = {
+                        url: role for url, role in wanted.items() if url not in current
+                    }
+                    if unblocked:
+                        await _add_missing(
+                            client,
+                            api,
+                            base,
+                            model.name,
+                            unblocked,
+                            current,
+                            ports=ports,
+                            proxy=proxy,
+                            headers=proxy_headers,
                         )
-                    ).entries
-                    if current is None or refresh.intersection(current):
-                        return MembershipOutcome(
-                            ok=False,
-                            unreadable=current is None,
-                            reason=(
-                                "the router has not released obsolete "
-                                "managed PD peer epochs"
-                            ),
-                        )
+                    return MembershipOutcome(
+                        ok=False,
+                        unreadable=False,
+                        reason="the router has not released obsolete PD members",
+                    )
 
             await _add_missing(
                 client,
@@ -745,7 +857,14 @@ async def reconcile(  # noqa: C901
             # while rather than reading once.
             final = (
                 await _await_registration(
-                    client, api, base, wanted, proxy=proxy, headers=proxy_headers
+                    client,
+                    api,
+                    base,
+                    wanted,
+                    ports,
+                    proxy=proxy,
+                    headers=proxy_headers,
+                    deadline=reconcile_deadline,
                 )
             ).entries
             if final is None:
@@ -754,17 +873,17 @@ async def reconcile(  # noqa: C901
                     unreadable=True,
                     reason="the router's member list became unreadable",
                 )
-            missing = sorted(set(wanted) - set(final))
+            registered = _registered_members(api, wanted, final, ports)
+            missing = sorted(set(wanted) - registered)
             if missing:
                 return MembershipOutcome(
                     ok=False,
                     reason=(
                         "the router did not admit "
-                        f"{', '.join(missing)} within "
-                        f"{int(_ADMISSION_WINDOW_SECONDS)}s — it health-checks "
-                        "a peer before admitting it and drops it on timeout"
+                        f"{', '.join(missing)} with the requested role and ports "
+                        f"within {int(_ADMISSION_WINDOW_SECONDS)}s"
                     ),
-                    registered=sorted(set(wanted) & set(final)),
+                    registered=sorted(registered),
                 )
             extra = sorted(set(final) - set(wanted))
             if managed and (not wanted or extra):
@@ -796,12 +915,21 @@ async def reconcile(  # noqa: C901
 
         return await asyncio.wait_for(_run(), timeout=_RECONCILE_DEADLINE_SECONDS)
     except asyncio.TimeoutError:
+        # Not `unreadable`. The first read is bounded by `_TIMEOUT_SECONDS`,
+        # well inside the deadline, and an unreadable first read returns at
+        # once -- so the deadline only expires after the router has answered
+        # it. A router that reads but is slow to take or release members is
+        # alive, and recreating it interrupts the whole group without making
+        # it faster. One that has stopped answering fails the next pass's
+        # first read, which is what feeds the restart streak.
         return MembershipOutcome(
             ok=False, reason="the router did not answer within the deadline"
         )
     except (aiohttp.ClientError, OSError) as e:
+        # The same transport failure `_read_registry` reports as unreadable.
         return MembershipOutcome(
             ok=False,
+            unreadable=True,
             reason=f"the router is unreachable: {str(e) or e.__class__.__name__}",
         )
     finally:
@@ -815,7 +943,7 @@ async def reconcile(  # noqa: C901
 
 _outcomes: Dict[int, MembershipOutcome] = {}
 _failures: Dict[int, int] = {}
-_unreadable: Dict[int, int] = {}
+_unreadable: Dict[int, Dict[Optional[int], int]] = {}
 # Restarts already ordered for this group without the registry ever becoming
 # readable afterwards. Cleared by a successful READ, not by ordering a
 # restart -- see `should_restart_router`.
@@ -916,11 +1044,16 @@ def membership_fingerprint(
         )
     )
     fingerprint = f"{mode_name or ''}|{member_part}|{router_part}"
-    if (mode_name or "").startswith("vllm-") and instances is not None:
-        snapshot = desired_member_snapshot(instances, worker_ip_by_id)
-        if snapshot:
+    if instances is not None:
+        if (mode_name or "").startswith("sglang-"):
+            metadata = desired_member_ports(instances, worker_ip_by_id)
+        elif (mode_name or "").startswith("vllm-"):
+            metadata = desired_member_snapshot(instances, worker_ip_by_id)
+        else:
+            metadata = None
+        if metadata:
             fingerprint += "|" + json.dumps(
-                snapshot, sort_keys=True, separators=(",", ":")
+                metadata, sort_keys=True, separators=(",", ":")
             )
     return fingerprint
 
@@ -951,24 +1084,28 @@ def note_settled(model_id: int, fingerprint: str, now: Optional[float] = None) -
     _settled[model_id] = (fingerprint, at)
 
 
-def reconcile_after(model: Model, inference_backend=None) -> Optional[float]:
+def reconcile_after(model: Model) -> Optional[float]:
     """Return the next dynamic membership check delay for an active deployment."""
-    from gpustack.server.pd_router_membership import membership_policy
+    from gpustack.server.pd.router_membership import membership_policy
 
     if (
         model.deleted_at is not None
         or model.replicas == 0
         or model.disaggregation is None
-        or membership_policy(model, inference_backend)
-        != PDRouterMembershipUpdateEnum.DYNAMIC
     ):
         return None
     outcome = outcome_for(model.id)
+    if membership_policy(model) != PDRouterMembershipUpdateEnum.DYNAMIC and not (
+        outcome and outcome.retry_encoder_registration
+    ):
+        return None
     if outcome is None or not outcome.ok:
         return min(
             _RETRY_AFTER_SECONDS * max(1, consecutive_failures(model.id)),
             _MAX_RETRY_AFTER_SECONDS,
         )
+    if outcome.reason:
+        return _RETRY_AFTER_SECONDS
     remembered = _settled.get(model.id)
     if remembered is None:
         return RESETTLE_AFTER_SECONDS
@@ -979,7 +1116,12 @@ def record(model_id: int, outcome: MembershipOutcome) -> None:
     # Tracked apart from `_failures`: that counter drives the wording of a
     # persistent failure, this one drives an action.
     if outcome.unreadable:
-        _unreadable[model_id] = _unreadable.get(model_id, 0) + 1
+        previous = _unreadable.get(model_id, {})
+        ids = outcome.unreadable_router_ids
+        _unreadable[model_id] = {
+            router_id: previous.get(router_id, 0) + 1
+            for router_id in (ids if ids is not None else [None])
+        }
     else:
         _unreadable.pop(model_id, None)
         # A read that got through is proof the path works, so whatever the
@@ -990,10 +1132,11 @@ def record(model_id: int, outcome: MembershipOutcome) -> None:
         # first one -- which is precisely the loop.
         _restarts.pop(model_id, None)
 
+    if outcome.reason or not outcome.ok:
+        _settled.pop(model_id, None)
     if outcome.ok:
         _failures.pop(model_id, None)
     else:
-        _settled.pop(model_id, None)
         count = _failures.get(model_id, 0) + 1
         _failures[model_id] = count
         if count >= PERSISTENT_FAILURE_PASSES and outcome.reason:
@@ -1006,6 +1149,8 @@ def record(model_id: int, outcome: MembershipOutcome) -> None:
                 # quietly answers "readable" would be one lie sitting where
                 # the reader has no way to notice it.
                 unreadable=outcome.unreadable,
+                unreadable_router_ids=outcome.unreadable_router_ids,
+                retry_encoder_registration=outcome.retry_encoder_registration,
                 reason=(
                     f"{outcome.reason} (failed for at least "
                     f"{PERSISTENT_FAILURE_PASSES} passes, so the "
@@ -1038,7 +1183,7 @@ def consecutive_failures(model_id: int) -> int:
     return _failures.get(model_id, 0)
 
 
-def should_restart_router(model_id: int) -> bool:
+def should_restart_router(model_id: int, router_id: Optional[int] = None) -> bool:
     """Whether the router has been unreachable long enough to be worth losing.
 
     Two conditions, and the second is what keeps this from looping.
@@ -1055,7 +1200,13 @@ def should_restart_router(model_id: int) -> bool:
     each one a real interruption, none of them able to help. Measured on a
     `tunnel`-mode worker before the proxy path existed.
     """
-    if _unreadable.get(model_id, 0) < RESTART_AFTER_UNREADABLE_PASSES:
+    streaks = _unreadable.get(model_id, {})
+    longest = (
+        max(streaks.values(), default=0)
+        if router_id is None
+        else max(streaks.get(router_id, 0), streaks.get(None, 0))
+    )
+    if longest < RESTART_AFTER_UNREADABLE_PASSES:
         return False
     return _restarts.get(model_id, 0) < RESTART_ATTEMPT_LIMIT
 
@@ -1071,13 +1222,25 @@ def restarts_exhausted(model_id: int) -> bool:
     return _restarts.get(model_id, 0) >= RESTART_ATTEMPT_LIMIT
 
 
-def note_restart_ordered(model_id: int) -> None:
+def note_restart_ordered(
+    model_id: int, router_ids: Optional[Sequence[int]] = None
+) -> None:
     """Forget the streak once a restart has been ordered, so the next pass
     measures the new process rather than re-ordering against the old count —
     and spend one of the restart budget, so a path that restarting cannot fix
     stops being restarted.
     """
-    _unreadable.pop(model_id, None)
+    if router_ids is None:
+        _unreadable.pop(model_id, None)
+    else:
+        streaks = _unreadable.get(model_id)
+        if streaks:
+            for router_id in router_ids:
+                streaks.pop(router_id, None)
+            if router_ids:
+                streaks.pop(None, None)
+            if not streaks:
+                _unreadable.pop(model_id, None)
     _restarts[model_id] = _restarts.get(model_id, 0) + 1
 
 
@@ -1096,6 +1259,8 @@ def router_instances(instances: Sequence[ModelInstance]) -> List[ModelInstance]:
         for i in instances
         if i.role == RoleNameEnum.ROUTER.value
         and i.state == ModelInstanceStateEnum.RUNNING
+        and getattr(i, "draining_since", None) is None
+        and getattr(i, "deleted_at", None) is None
         and i.worker_ip
         and i.port
     ]
@@ -1110,4 +1275,7 @@ def router_addresses(instances: Sequence[ModelInstance]) -> List[str]:
     still the identity the router is known by, and reading it out of an
     instance twice would be two places to get it wrong.
     """
-    return [f"{i.worker_ip}:{i.port}" for i in router_instances(instances)]
+    return [
+        f"{router_peer_url_host(i.worker_ip)}:{i.port}"
+        for i in router_instances(instances)
+    ]

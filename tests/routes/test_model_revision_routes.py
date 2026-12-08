@@ -9,6 +9,7 @@ from httpx import ASGITransport, AsyncClient
 from gpustack.api.exceptions import (
     BadRequestException,
     ConflictException,
+    ForbiddenException,
     InternalServerErrorException,
     NotFoundException,
     register_handlers,
@@ -16,7 +17,14 @@ from gpustack.api.exceptions import (
 from gpustack.routes import model_revisions as routes
 from gpustack.routes import models as model_routes
 from gpustack.schemas.model_revisions import ModelRevision, ModelRollbackRequest
-from gpustack.schemas.models import Model, ModelCreate, ModelUpdate
+from gpustack.schemas.models import (
+    DisaggregationSpec,
+    Model,
+    ModelCreate,
+    ModelUpdate,
+    PDRevisionState,
+    PDRevisionStatus,
+)
 from gpustack.schemas.principals import PrincipalType
 from gpustack.server.model_revisions import deployment_spec
 from gpustack.server.deps import get_session, get_tenant_context
@@ -36,7 +44,10 @@ def setup(monkeypatch):
         env={"EXAMPLE": "current"},
     )
     session = SimpleNamespace(
-        commit=AsyncMock(), rollback=AsyncMock(), execute=AsyncMock()
+        commit=AsyncMock(),
+        rollback=AsyncMock(),
+        execute=AsyncMock(),
+        exec=AsyncMock(return_value=SimpleNamespace(first=lambda: None)),
     )
     ctx = SimpleNamespace(user=SimpleNamespace(id=99, kind=PrincipalType.USER))
     latest = ModelRevision(id=3, model_id=1, revision=3, spec=deployment_spec(model))
@@ -71,6 +82,63 @@ async def test_preview_only_compares_configuration(setup, monkeypatch):
     validate.assert_not_awaited()
     assert "valid" not in result.model_dump()
     assert "errors" not in result.model_dump()
+
+
+@pytest.mark.asyncio
+async def test_rollback_compares_frozen_plans_without_exposing_them(setup):
+    setup.target.spec = deepcopy(setup.latest.spec)
+    setup.target.plan = {"schema_version": 1, "env": {"TOKEN": "fixture-secret"}}
+    setup.latest.plan = {"schema_version": 1, "env": {"TOKEN": "replacement-secret"}}
+    body = ModelRollbackRequest(target_revision=1)
+    preview = await routes.preview_model_rollback(setup.session, setup.ctx, 1, body)
+    detail = await routes.get_model_revision(setup.session, setup.ctx, 1, 1)
+
+    assert preview.changed and preview.plan_changed
+    assert not preview.changes
+    assert "fixture-secret" not in preview.model_dump_json()
+    assert "fixture-secret" not in detail.model_dump_json()
+
+
+@pytest.mark.asyncio
+async def test_rollback_rejects_changed_apply_state(setup, monkeypatch):
+    setup.model.pd_revision_state = PDRevisionState()
+    read_status = AsyncMock(
+        side_effect=[
+            PDRevisionStatus(saved_revision=3, running_revision=2),
+            PDRevisionStatus(saved_revision=3, running_revision=2, target_revision=3),
+        ]
+    )
+    monkeypatch.setattr(routes, "pd_revision_status", read_status)
+    preview = await routes.preview_model_rollback(
+        setup.session, setup.ctx, 1, ModelRollbackRequest(target_revision=1)
+    )
+    assert preview.running_revision == 2
+    assert preview.apply_target_revision is None
+
+    with pytest.raises(ConflictException) as changed:
+        await routes.rollback_model(
+            setup.session,
+            setup.ctx,
+            1,
+            ModelRollbackRequest(
+                target_revision=preview.target_revision,
+                expected_saved_revision=preview.current_revision,
+                expected_running_revision=preview.running_revision,
+                expected_target_revision=preview.apply_target_revision,
+            ),
+        )
+    assert "Refresh the rollback preview" in changed.value.message
+
+
+@pytest.mark.asyncio
+async def test_versioned_pd_rollback_requires_a_historical_plan(setup):
+    setup.latest.plan = {}
+    setup.target.spec["disaggregation"] = {"mode": "vllm-nixl"}
+    with pytest.raises(ConflictException) as missing:
+        await routes.rollback_model(
+            setup.session, setup.ctx, 1, ModelRollbackRequest(target_revision=1)
+        )
+    assert "no recorded execution plan" in missing.value.message
 
 
 @pytest.mark.asyncio
@@ -233,6 +301,7 @@ async def test_authorized_user_can_read_saved_configuration(setup, history_app):
     assert response.status_code == 200
     assert response.json()["spec"]["env"] == {"EXAMPLE": "historical"}
     assert response.json()["created_by"] == 99
+    assert response.json()["plan"] is None
     assert set(response.json()) == {
         "id",
         "model_id",
@@ -240,6 +309,7 @@ async def test_authorized_user_can_read_saved_configuration(setup, history_app):
         "created_at",
         "created_by",
         "spec",
+        "plan",
     }
     setup.session.exec.assert_not_awaited()
     routes.prepare_history_read.assert_awaited_once_with(setup.session, setup.ctx, 1)
@@ -334,11 +404,40 @@ async def test_latest_cannot_be_deleted(setup, monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "field",
+    ["running_revision_id", "target_revision_id", "last_successful_revision_id"],
+)
+async def test_referenced_revision_cannot_be_deleted(setup, field):
+    setup.model.pd_revision_state = PDRevisionState(**{field: setup.target.id})
+    with pytest.raises(ConflictException):
+        await routes.delete_model_revision(setup.session, setup.ctx, 1, 1)
+    setup.session.execute.assert_not_awaited()
+    setup.session.commit.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_old_revision_is_deleted_and_committed(setup):
     result = await routes.delete_model_revision(setup.session, setup.ctx, 1, 1)
     assert result.status_code == 204
     assert setup.session.execute.await_args.args[0].compile().params == {"id_1": 1}
     setup.session.commit.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_revision_bound_to_a_live_instance_cannot_be_deleted(setup):
+    setup.session.exec.return_value = SimpleNamespace(first=lambda: setup.target.id)
+
+    with pytest.raises(ConflictException) as conflict:
+        await routes.delete_model_revision(setup.session, setup.ctx, 1, 1)
+
+    assert "model instance" in conflict.value.message
+    query = setup.session.exec.await_args.args[0]
+    assert "model_instances.deleted_at IS NULL" in str(query)
+    assert query.compile().params["model_id_1"] == setup.model.id
+    assert query.compile().params["pd_revision_id_1"] == setup.target.id
+    setup.session.execute.assert_not_awaited()
+    setup.session.commit.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -412,7 +511,9 @@ def save_boundary(setup, monkeypatch):
     monkeypatch.setattr(
         model_routes, "_apply_model_update", AsyncMock(return_value=setup.model)
     )
-    monkeypatch.setattr(model_routes, "record_update", AsyncMock())
+    monkeypatch.setattr(
+        model_routes, "record_update", AsyncMock(return_value=setup.latest)
+    )
     monkeypatch.setattr(model_routes, "revoke_model_access_cache", AsyncMock())
     return ModelUpdate.model_validate(setup.model.model_dump())
 
@@ -434,6 +535,29 @@ async def test_save_records_history_before_commit(setup, save_boundary, monkeypa
     )
     assert calls == ["history", "commit"]
     setup.session.rollback.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("replicas", [0, 1])
+async def test_bound_pd_cannot_change_clusters_without_new_preview(
+    setup,
+    save_boundary,
+    replicas,
+):
+    setup.model.replicas = replicas
+    setup.model.disaggregation = DisaggregationSpec(mode="vllm-nixl")
+    setup.model.pd_revision_state = PDRevisionState(last_successful_revision_id=2)
+    save_boundary.disaggregation = setup.model.disaggregation
+    save_boundary.cluster_id = setup.model.cluster_id + 1
+
+    with pytest.raises(ConflictException) as conflict:
+        await model_routes.save_model_update(
+            setup.session, setup.ctx, setup.model, save_boundary
+        )
+
+    assert "before changing its cluster" in conflict.value.message
+    model_routes._apply_model_update.assert_not_awaited()
+    setup.session.rollback.assert_awaited_once()
 
 
 @pytest.mark.asyncio
@@ -493,6 +617,27 @@ async def test_create_failure_logs_stack_without_payload(setup, monkeypatch, cap
 
 
 @pytest.mark.asyncio
+async def test_rollback_passes_the_stored_plan_to_transactional_write(
+    setup, save_boundary, monkeypatch
+):
+    setup.target.spec = deepcopy(setup.latest.spec)
+    setup.target.spec["disaggregation"] = {"mode": "vllm-nixl"}
+    setup.target.plan = {"schema_version": 1, "recipe_revision": 1}
+    from gpustack.schemas.models import PDRevisionState
+
+    setup.latest.plan = {"schema_version": 1, "recipe_revision": 2}
+    setup.model.disaggregation = DisaggregationSpec(mode="vllm-nixl")
+    setup.model.pd_revision_state = PDRevisionState()
+    monkeypatch.setattr(routes, "_assert_rollback_plan_executable", lambda *_: None)
+    await routes.rollback_model(
+        setup.session, setup.ctx, 1, ModelRollbackRequest(target_revision=1)
+    )
+    commit_plan = model_routes.record_update.await_args.kwargs
+    assert commit_plan["plan"] == setup.target.plan
+    setup.session.commit.assert_awaited_once()
+
+
+@pytest.mark.asyncio
 async def test_worker_runtime_write_does_not_create_history(
     setup, save_boundary, monkeypatch
 ):
@@ -536,3 +681,174 @@ async def test_import_update_records_before_route_side_effects(setup, monkeypatc
     assert record.await_args.args[4] == 99
     assert setup.model.env == {"EXAMPLE": "new"}
     setup.session.commit.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("member_revision", [2, 3, 1, None])
+async def test_worker_report_on_bound_plan_only_updates_metadata(
+    setup, monkeypatch, member_revision
+):
+    from gpustack.schemas.models import (
+        DECISION_IMAGE_INPUT_META_KEY,
+        ModelInstance,
+        PDRevisionState,
+    )
+
+    setup.model.pd_revision_state = PDRevisionState(
+        running_revision_id=2, target_revision_id=3, execution_id="qa"
+    )
+    setup.model.meta = {
+        'user_note': 'saved after the worker read the model',
+        DECISION_IMAGE_INPUT_META_KEY: 'images',
+        'max_model_len': 1024,
+    }
+    setup.ctx.user.kind = PrincipalType.SYSTEM
+    setup.ctx.user.worker = SimpleNamespace(id=5, cluster_id=setup.model.cluster_id)
+    member = SimpleNamespace(pd_revision_id=member_revision)
+    members = AsyncMock(return_value=[member])
+    monkeypatch.setattr(ModelInstance, "all_by_fields", members)
+    service = SimpleNamespace(update=AsyncMock())
+    monkeypatch.setattr(model_routes, "ModelService", lambda session: service)
+    payload = ModelUpdate.model_validate(
+        {
+            **setup.model.model_dump(),
+            "backend_version": "reported",
+            "meta": {"max_model_len": 2048, DECISION_IMAGE_INPUT_META_KEY: "assets"},
+        }
+    )
+
+    if member_revision in (2, 3):
+        await model_routes.save_model_update(
+            setup.session, setup.ctx, setup.model, payload
+        )
+        service.update.assert_awaited_once_with(
+            setup.model,
+            {"meta": {**setup.model.meta, "max_model_len": 2048}},
+            auto_commit=False,
+        )
+        setup.session.commit.assert_awaited_once()
+    else:
+        with pytest.raises(ForbiddenException) as forbidden:
+            await model_routes.save_model_update(
+                setup.session, setup.ctx, setup.model, payload
+            )
+        assert "no member" in forbidden.value.message
+        service.update.assert_not_awaited()
+        setup.session.commit.assert_not_awaited()
+        setup.session.rollback.assert_awaited_once()
+    members.assert_awaited_once_with(
+        setup.session,
+        fields={"model_id": setup.model.id, "worker_id": 5, "deleted_at": None},
+    )
+
+
+@pytest.mark.asyncio
+async def test_worker_metadata_merges_serialize_on_sqlite_without_lost_update(
+    setup, monkeypatch
+):
+    import asyncio
+    from gpustack.schemas.models import ModelInstance, PDRevisionState
+
+    setup.model.pd_revision_state = PDRevisionState(
+        running_revision_id=2, target_revision_id=None, execution_id="qa"
+    )
+    setup.model.meta = {"initial": 1}
+    setup.ctx.user.kind = PrincipalType.SYSTEM
+    setup.ctx.user.worker = SimpleNamespace(id=5, cluster_id=setup.model.cluster_id)
+    monkeypatch.setattr(
+        ModelInstance,
+        "all_by_fields",
+        AsyncMock(return_value=[SimpleNamespace(pd_revision_id=2)]),
+    )
+
+    committed = {"meta": dict(setup.model.meta)}
+
+    def make_session():
+        sess = SimpleNamespace(
+            bind=SimpleNamespace(dialect=SimpleNamespace(name="sqlite")),
+            rollback=AsyncMock(),
+            commit=AsyncMock(),
+        )
+
+        async def exec_select(_stmt):
+            fresh = setup.model.model_copy(update={"meta": dict(committed["meta"])})
+            return SimpleNamespace(one_or_none=lambda: fresh)
+
+        sess.exec = AsyncMock(side_effect=exec_select)
+        return sess
+
+    class FakeModelService:
+        def __init__(self, _session):
+            pass
+
+        async def update(self, model, values, auto_commit=False):
+            await asyncio.sleep(0.01)
+            committed["meta"] = dict(values["meta"])
+            model.meta = dict(values["meta"])
+
+    monkeypatch.setattr(model_routes, "ModelService", FakeModelService)
+
+    p1 = ModelUpdate.model_validate(
+        {**setup.model.model_dump(), "meta": {"worker_a": "ok"}}
+    )
+    p2 = ModelUpdate.model_validate(
+        {**setup.model.model_dump(), "meta": {"worker_b": "ok"}}
+    )
+
+    await asyncio.gather(
+        model_routes.save_model_update(make_session(), setup.ctx, setup.model, p1),
+        model_routes.save_model_update(make_session(), setup.ctx, setup.model, p2),
+    )
+
+    assert committed["meta"] == {"initial": 1, "worker_a": "ok", "worker_b": "ok"}
+
+
+@pytest.mark.asyncio
+async def test_update_model_rolls_back_pre_lock_probe_snapshot_before_locking(
+    setup, monkeypatch
+):
+    from gpustack.schemas.models import PDPlanCommit
+    from gpustack.server.pd.mode_resolver import PDModelProbe
+
+    events = []
+    pre_probe = PDModelProbe(
+        image_input_checked=True,
+        image_input_supported=True,
+        layout_config_checked=True,
+    )
+
+    async def fake_probe(session, ctx, model_id, incoming):
+        events.append("probe")
+        return pre_probe if incoming.pd_plan_commit is not None else None
+
+    async def fake_rollback():
+        events.append("rollback")
+
+    async def fake_lock(session, ctx, model_id):
+        events.append("lock_model")
+        return setup.model
+
+    async def fake_save(session, ctx, model, incoming, **kwargs):
+        events.append("save_model_update")
+        return model
+
+    setup.session.rollback = AsyncMock(side_effect=fake_rollback)
+    monkeypatch.setattr(model_routes, "_prepare_model_update_pd_probe", fake_probe)
+    monkeypatch.setattr(model_routes, "lock_model", fake_lock)
+    monkeypatch.setattr(model_routes, "save_model_update", fake_save)
+
+    # With pd_plan_commit: rolls back pre-lock read transaction before lock_model.
+    with_commit = ModelUpdate.model_validate(
+        {
+            **setup.model.model_dump(),
+            "pd_plan_commit": PDPlanCommit(preview_token="tok"),
+        }
+    )
+    await model_routes.update_model(setup.session, setup.ctx, 1, with_commit)
+    assert events == ["probe", "rollback", "lock_model", "save_model_update"]
+
+    # Without pd_plan_commit: no pre-lock read ran, so rollback is not called.
+    events.clear()
+    without_commit = ModelUpdate.model_validate(setup.model.model_dump())
+    await model_routes.update_model(setup.session, setup.ctx, 1, without_commit)
+    assert events == ["probe", "lock_model", "save_model_update"]

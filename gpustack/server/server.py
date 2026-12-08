@@ -52,7 +52,7 @@ from gpustack.server.services import provision_bootstrap_admin_orgs
 from gpustack.config.config import Config
 from gpustack.schemas.config import GatewayModeEnum
 from gpustack.config import registration
-from gpustack.server.pd_mode_catalog import load_pd_modes
+from gpustack.server.pd.mode_catalog import load_pd_modes
 from gpustack.server.controllers import (
     CacheServiceController,
     ModelController,
@@ -63,6 +63,7 @@ from gpustack.server.controllers import (
     WorkerPoolController,
     InferenceBackendController,
     RunnerSourceController,
+    RouterSourceController,
     CacheProviderSourceController,
     CatalogSourceController,
     ModelRouteController,
@@ -519,6 +520,9 @@ class Server:
             on_materialized=cache_provider_source_controller.rebuild
         )
         tasks.append(asyncio.create_task(runner_source_controller.start()))
+
+        router_source_controller = RouterSourceController()
+        tasks.append(asyncio.create_task(router_source_controller.start()))
 
         gpu_instance_controller = GPUInstanceController(self._config)
         tasks.append(asyncio.create_task(gpu_instance_controller.start()))

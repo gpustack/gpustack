@@ -1570,7 +1570,7 @@ async def test_sparse_preview_to_commit_preserves_omitted_distributed_inference_
     )
     seen_distributed = []
 
-    async def resolve(_session, spec, *, owner_principal_id, cluster_id):
+    async def resolve(_session, spec, *, owner_principal_id, cluster_id, **_kwargs):
         assert (owner_principal_id, cluster_id) == (12, 3)
         seen_distributed.append(spec.distributed_inference_across_workers)
         return resolve_pd_deployment(

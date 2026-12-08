@@ -26,6 +26,7 @@ from gpustack.schemas.models import (
     RoleSpec,
     BackendEnum,
     SourceEnum,
+    shared_cache_service_ids_by_role,
 )
 
 OWNER_PRINCIPAL = 42
@@ -114,6 +115,23 @@ async def test_disabled_config_passes():
         OWNER_PRINCIPAL,
         1,
     )
+
+
+@pytest.mark.asyncio
+async def test_kv_conductor_does_not_inherit_the_engine_cache(monkeypatch):
+    _patch_lookups(monkeypatch, _service())
+    model = _model_in(
+        _shared_ext(),
+        backend="vLLM",
+        roles=[
+            RoleSpec(name="prefill"),
+            RoleSpec(name="kv-conductor"),
+        ],
+    )
+
+    await models_route.validate_shared_kv_cache(MagicMock(), model, OWNER_PRINCIPAL, 1)
+
+    assert shared_cache_service_ids_by_role(model) == {"prefill": 9}
 
 
 @pytest.mark.asyncio

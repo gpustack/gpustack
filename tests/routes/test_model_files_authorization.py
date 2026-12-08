@@ -12,7 +12,12 @@ from gpustack.api.exceptions import (
 )
 from gpustack.api.tenant import TenantContext
 from gpustack.routes import model_files as routes
-from gpustack.schemas.model_files import ModelFileCreate, ModelFileUpdate
+from gpustack.schemas.model_files import (
+    ModelFile,
+    ModelFileCreate,
+    ModelFileListParams,
+    ModelFileUpdate,
+)
 from gpustack.schemas.models import SourceEnum
 from gpustack.schemas.principals import OrgRole, PrincipalType
 
@@ -39,6 +44,44 @@ def _create_payload(**kwargs):
         huggingface_repo_id="test/model",
         **{"worker_id": 20, "local_dir": "/models/custom", **kwargs},
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "system, opt_in, expected",
+    [(True, False, [1]), (True, True, [1, 2]), (False, False, [1, 2])],
+)
+async def test_model_file_watch_replays_tokenizer_rows_only_to_supported_workers(
+    monkeypatch, system, opt_in, expected
+):
+    ctx = _context(system=system, scoped_cluster_id=200 if system else None)
+    if system:
+        ctx.user.worker = SimpleNamespace(id=20)
+    rows = [
+        ModelFile(
+            id=1, source=SourceEnum.HUGGING_FACE, huggingface_repo_id="test/model"
+        ),
+        ModelFile(
+            id=2,
+            source=SourceEnum.HUGGING_FACE,
+            huggingface_repo_id="test/model",
+            source_index=f"tokenizer-only:{'a' * 64}",
+        ),
+    ]
+
+    async def replay(_model, _ctx, *, fields, filter_func):
+        for row in rows:
+            if filter_func is None or filter_func(row):
+                yield row.id
+
+    monkeypatch.setattr(routes, "tenant_streaming", replay)
+    response = await routes.get_model_files(
+        ctx,
+        ModelFileListParams(watch=True),
+        include_tokenizer_only=opt_in,
+    )
+
+    assert [item async for item in response.body_iterator] == expected
 
 
 @pytest.fixture
@@ -211,7 +254,12 @@ async def test_create_checks_duplicates_for_authorized_worker(
 @pytest.fixture
 def stored_file(monkeypatch):
     row = SimpleNamespace(
-        id=1, worker_id=20, cluster_id=200, owner_principal_id=10, update=AsyncMock()
+        id=1,
+        worker_id=20,
+        cluster_id=200,
+        owner_principal_id=10,
+        tokenizer_only=False,
+        update=AsyncMock(),
     )
     monkeypatch.setattr(routes.ModelFile, "one_by_id", AsyncMock(return_value=row))
     return row
@@ -250,6 +298,37 @@ async def test_worker_can_report_download_progress(stored_file, include_worker):
 
     assert result is stored_file
     stored_file.update.assert_awaited_once_with(None, payload)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "patch",
+    [
+        {"huggingface_repo_id": "other/model"},
+        {"huggingface_filename": "other.safetensors"},
+        {"local_dir": "/elsewhere"},
+        {"source": SourceEnum.LOCAL_PATH, "local_path": "/models/other"},
+        {"is_lora": True},
+        {"download_progress": 100, "resolved_paths": ["/assets/tokenizer"]},
+    ],
+)
+async def test_tokenizer_file_updates_preserve_the_acquisition_identity(
+    stored_file, patch
+):
+    snapshot = _create_payload().model_dump()
+    for field, value in snapshot.items():
+        setattr(stored_file, field, value)
+    stored_file.tokenizer_only = True
+    payload = ModelFileUpdate.model_validate({**snapshot, **patch})
+    ctx = _context(system=True, scoped_cluster_id=200)
+    if "download_progress" in patch:
+        assert await routes.update_model_file(None, ctx, 1, payload) is stored_file
+        stored_file.update.assert_awaited_once_with(None, payload)
+    else:
+        with pytest.raises(InvalidException) as error:
+            await routes.update_model_file(None, ctx, 1, payload)
+        assert "Tokenizer file identity" in error.value.message
+        stored_file.update.assert_not_awaited()
 
 
 @pytest.mark.asyncio
