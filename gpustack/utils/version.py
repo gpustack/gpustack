@@ -38,6 +38,47 @@ def version_in_range(version_str: str, range_str: str):
         return None
 
 
+def _condition_relation(ver, cond: str) -> str:
+    if cond.startswith(">="):
+        return "below_lower_bound" if ver < version.parse(cond[2:]) else "in_range"
+    if cond.startswith("<="):
+        return "above_upper_bound" if ver > version.parse(cond[2:]) else "in_range"
+    if cond.startswith(">"):
+        return "below_lower_bound" if ver <= version.parse(cond[1:]) else "in_range"
+    if cond.startswith("<"):
+        return "above_upper_bound" if ver >= version.parse(cond[1:]) else "in_range"
+    target = version.parse(cond)
+    if ver < target:
+        return "below_lower_bound"
+    if ver > target:
+        return "above_upper_bound"
+    return "in_range"
+
+
+def version_range_relation(version_str: str, range_str: str):
+    """Classify a version against a comma-separated range expression.
+
+    Returns:
+        'in_range' when every condition is satisfied;
+        'below_lower_bound' when any lower bound (or exact target from below) fails;
+        'above_upper_bound' when no lower bound fails and an upper bound (or exact
+            target from above) is exceeded;
+        None when either side cannot be parsed.
+    """
+    try:
+        ver = version.parse(version_str)
+        relations = {
+            _condition_relation(ver, cond.strip()) for cond in range_str.split(",")
+        }
+    except Exception:
+        return None
+    if "below_lower_bound" in relations:
+        return "below_lower_bound"
+    if "above_upper_bound" in relations:
+        return "above_upper_bound"
+    return "in_range"
+
+
 def is_valid_version_str(version_str: str) -> bool:
     """
     Check if the version string is valid and can be parsed.

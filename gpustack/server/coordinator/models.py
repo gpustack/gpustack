@@ -103,6 +103,9 @@ class _ModelRegistry:
         'inferencerunnersource': lambda: _import_model(
             'gpustack.schemas.runner_source', 'InferenceRunnerSource'
         ),
+        'routerimagesource': lambda: _import_model(
+            'gpustack.schemas.router_source', 'RouterImageSource'
+        ),
         'cacheprovidersource': lambda: _import_model(
             'gpustack.schemas.cache_provider_source', 'CacheProviderSource'
         ),
