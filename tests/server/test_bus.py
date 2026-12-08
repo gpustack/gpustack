@@ -507,6 +507,7 @@ def test_every_configurable_content_source_is_registered():
     from gpustack.schemas.catalog_source import CatalogSource
     from gpustack.schemas.inference_backend_source import InferenceBackendSource
     from gpustack.schemas.runner_source import InferenceRunnerSource
+    from gpustack.schemas.router_source import RouterImageSource
     from gpustack.schemas.cache_provider_source import CacheProviderSource
     from gpustack.server.coordinator.models import get_model_for_topic
 
@@ -514,6 +515,7 @@ def test_every_configurable_content_source_is_registered():
         CatalogSource,
         InferenceBackendSource,
         InferenceRunnerSource,
+        RouterImageSource,
         CacheProviderSource,
     ):
         topic = model.__name__.lower()

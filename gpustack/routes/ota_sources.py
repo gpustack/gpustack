@@ -16,11 +16,23 @@ source id is per-table, so ``{kind}`` never gives up its segment to an id.
 """
 
 from enum import Enum
-from typing import Dict
+from typing import Dict, List
 
 from fastapi import APIRouter, Request, Response
+from sqlmodel.ext.asyncio.session import AsyncSession
 
+from gpustack.api.exceptions import BadRequestException
 from gpustack.routes import cache_providers, inference_backend, model_sets
+from gpustack.schemas.role_images import reject_removing_live_role_versions
+from gpustack.schemas.router_source import (
+    CUSTOM_ROUTER_SOURCE_NAME,
+    RouterImageSource,
+    RouterOverrideEntry,
+    normalize_router_json,
+    role_images_from_router_entries,
+    router_entries_from_sources,
+)
+from gpustack.schemas.source import SourceContent, SourceTypeEnum
 from gpustack.server.deps import SessionDep
 from gpustack.server.sources.probe import running_refresher
 from gpustack.server.sources.routes import (
@@ -48,7 +60,36 @@ class SourceKind(str, Enum):
     CATALOG = "catalog"
     COMMUNITY_BACKEND = "community-backend"
     BUILT_IN_BACKEND = "built-in-backend"
+    ROUTER = "router"
     CACHE_PROVIDER = "cache-provider"
+
+
+async def _reject_taking_away_a_router_version_in_use(
+    session: AsyncSession, proposed: List[SourceContent]
+) -> None:
+    """Refuse a router source write that would remove a standalone role image
+    currently used by a live PD deployment."""
+    overrides = await RouterOverrideEntry.all(session)
+    proposed_entries = router_entries_from_sources(proposed)
+    try:
+        await reject_removing_live_role_versions(
+            session,
+            role_images_from_router_entries(overrides),
+            role_images_from_router_entries(proposed_entries),
+        )
+    except ValueError as exc:
+        raise BadRequestException(message=str(exc)) from exc
+
+
+# The standalone PD router image source. URL-only and with no BUILTIN row — its
+# baseline is the packaged ``gpustack_runner/router.py.json`` catalog.
+ROUTER_SOURCE_SPEC = SourceConfigSpec(
+    source_cls=RouterImageSource,
+    normalize=normalize_router_json,
+    custom_name=CUSTOM_ROUTER_SOURCE_NAME,
+    allowed_types=(SourceTypeEnum.URL,),
+    pre_write_check=_reject_taking_away_a_router_version_in_use,
+)
 
 
 # Each kind's binding for the shared engine, from the module that owns that
@@ -57,6 +98,7 @@ _SPECS: Dict[SourceKind, SourceConfigSpec] = {
     SourceKind.CATALOG: model_sets.CATALOG_SOURCE_SPEC,
     SourceKind.COMMUNITY_BACKEND: inference_backend.COMMUNITY_BACKEND_SPEC,
     SourceKind.BUILT_IN_BACKEND: inference_backend.BUILTIN_BACKEND_SPEC,
+    SourceKind.ROUTER: ROUTER_SOURCE_SPEC,
     SourceKind.CACHE_PROVIDER: cache_providers.CACHE_PROVIDER_SOURCE_SPEC,
 }
 

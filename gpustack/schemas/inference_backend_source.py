@@ -14,6 +14,7 @@ from gpustack.schemas.inference_backend import (
     VersionConfig,
     VersionConfigDict,
     is_built_in_backend,
+    is_built_in_pd_router,
 )
 from gpustack.schemas.models import BackendSourceEnum
 from gpustack.schemas.source import (
@@ -125,6 +126,29 @@ def _validated_backend_data(config: dict, name: str) -> dict:
     return backend_data
 
 
+def _validate_source_version(name: str, version: str, config: dict) -> Set[str]:
+    if not isinstance(config, dict):
+        raise ValueError(f"backend '{name}' version '{version}' must be a mapping")
+    if not config.get('image_name'):
+        raise ValueError(f"backend '{name}' version '{version}' is missing image_name")
+    return {str(key) for key in config if key not in VersionConfig.model_fields}
+
+
+def _accept_community_backend_name(name: str, *, strict: bool) -> bool:
+    if is_built_in_backend(name):
+        raise ValueError(
+            f"backend '{name}' is a built-in engine and cannot be defined by "
+            "a community backend document"
+        )
+    if not is_built_in_pd_router(name):
+        return True
+    if strict:
+        raise ValueError(f"backend '{name}' is a built-in Router")
+    # Older source documents may include the promoted sgl-router card.
+    # Keep processing their other cards without reclaiming that name.
+    return False
+
+
 def _parse_backend_yaml(raw: Optional[str], strict: bool = False) -> List[dict]:
     """Parse and validate community-backend YAML, returning the backend config
     dicts. Raises ``ValueError`` on any problem (→ HTTP 400, source not stored).
@@ -146,6 +170,7 @@ def _parse_backend_yaml(raw: Optional[str], strict: bool = False) -> List[dict]:
     if not isinstance(data, list):
         raise ValueError("content must be a YAML list of backend configs")
     unknown_fields: Set[str] = set()
+    backends = []
     for index, config in enumerate(data):
         if not isinstance(config, dict):
             raise ValueError(f"entry #{index} must be a mapping")
@@ -154,24 +179,16 @@ def _parse_backend_yaml(raw: Optional[str], strict: bool = False) -> List[dict]:
         name = config.get("backend_name")
         if not name:
             raise ValueError(f"entry #{index} is missing backend_name")
-        if is_built_in_backend(name):
-            raise ValueError(
-                f"backend '{name}' is a built-in engine and cannot be defined by "
-                "a community backend document"
-            )
+        if not _accept_community_backend_name(name, strict=strict):
+            continue
         version_configs = config.get("version_configs")
         if not version_configs or not isinstance(version_configs, dict):
             raise ValueError(f"backend '{name}' has no version_configs")
         for version, ver_config in version_configs.items():
-            if not isinstance(ver_config, dict) or not ver_config.get("image_name"):
-                raise ValueError(
-                    f"backend '{name}' version '{version}' is missing image_name"
-                )
-            unknown_fields.update(
-                str(key) for key in ver_config if key not in VersionConfig.model_fields
-            )
+            unknown_fields.update(_validate_source_version(name, version, ver_config))
         if strict:
             _validated_backend_data(config, name)
+        backends.append(config)
     if unknown_fields:
         listed = ", ".join(sorted(unknown_fields))
         if strict:
@@ -180,7 +197,7 @@ def _parse_backend_yaml(raw: Optional[str], strict: bool = False) -> List[dict]:
             f"Ignoring community backend field(s) this version does not know: "
             f"{listed}. The document was published for a newer GPUStack."
         )
-    return data
+    return backends
 
 
 def normalize_backend_yaml(raw: Optional[str], strict: bool = False) -> str:

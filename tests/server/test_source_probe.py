@@ -12,10 +12,20 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 
 from gpustack.schemas.catalog_source import CatalogSource, normalize_catalog_yaml
 from gpustack.schemas.inference_backend_source import InferenceBackendSource
-from gpustack.schemas.runner_source import InferenceRunnerSource
+from gpustack.schemas.role_images import active_role_images
+from gpustack.schemas.router_source import (
+    RouterImageSource,
+    RouterOverrideEntry,
+    reconcile_router_overrides,
+    role_images_from_router_json,
+)
+from gpustack.schemas.runner_source import (
+    InferenceRunnerSource,
+    RunnerOverrideEntry,
+)
 from gpustack.server.sources import probe
 from gpustack.server.sources import routes as sources_routes
-from gpustack.schemas.source import SourceTypeEnum
+from gpustack.schemas.source import SourceContent, SourceTypeEnum
 from gpustack.server.sources.core import OFFICIAL_SOURCE_NAME, sha256_of
 from gpustack.server.sources.probe import OFFICIAL_DEFAULT_HOURS, refresh_sources
 
@@ -26,6 +36,7 @@ _REAL_ASYNC_CLIENT = httpx.AsyncClient
 _CATALOG_FILE = "model-catalog.yaml"
 _BACKEND_FILE = "community-inference-backends.yaml"
 _RUNNER_FILE = "runner.py.json"
+_ROUTER_FILE = "router.py.json"
 
 # Stands in for the real mirror, so the tests don't ride on its URL. The path
 # segment is deliberately not the real one (a mirror of your own may live at any
@@ -83,6 +94,26 @@ def _runners(*versions) -> str:
             for version in versions
         ]
     )
+
+
+def _router_entry(version: str) -> dict:
+    return {
+        "service": "vllm-router",
+        "service_version": version,
+        "variant": "",
+        "platform": "linux/amd64",
+        "docker_image": f"vllm/vllm-router:v{version}",
+        "image_manifest_digest": "sha256:" + "a" * 64,
+        "role_image": {
+            "programs": [
+                {
+                    "name": "vLLM Router",
+                    "version": version,
+                    "entrypoint": ["vllm-router"],
+                }
+            ],
+        },
+    }
 
 
 class FakeMirror:
@@ -233,6 +264,9 @@ async def session():
                 CatalogSource.__table__,
                 InferenceBackendSource.__table__,
                 InferenceRunnerSource.__table__,
+                RunnerOverrideEntry.__table__,
+                RouterImageSource.__table__,
+                RouterOverrideEntry.__table__,
             ],
         )
     async with AsyncSession(engine, expire_on_commit=False) as open_session:
@@ -246,6 +280,126 @@ async def _official(session, source_cls):
 
 def _kind(name):
     return next(kind for kind in probe.OFFICIAL_KINDS if kind.name == name)
+
+
+@pytest.mark.asyncio
+async def test_router_document_refreshes_independently_from_runner(session, mirror):
+    mirror.repos[_ROUTER_FILE] = "gpustack/runner"
+    mirror.files[_ROUTER_FILE] = json.dumps([_router_entry("0.1.17")])
+
+    result = await refresh_sources(session, now=_T0)
+    assert result.changed["built-in-backend"] is True
+    assert result.changed["router"] is True
+    assert result.errors == {}
+
+    stored = await _official(session, RouterImageSource)
+    assert stored is not None
+    await reconcile_router_overrides(
+        session, [SourceContent(stored.name, stored.source_type, stored.content)]
+    )
+    catalog = await active_role_images(session)
+    selection = catalog.select("vLLM Router", version="0.1.17")
+    assert selection is not None
+    assert selection.image.platform == "linux/amd64"
+    assert selection.image.image == "vllm/vllm-router:v0.1.17"
+
+    # A custom built-in-backend source masks runner only, NOT official router.
+    await InferenceRunnerSource.create(
+        session,
+        InferenceRunnerSource(
+            name="custom",
+            source_type=SourceTypeEnum.URL,
+            url="https://intranet.example.com/runner.py.json",
+            content=_runners("0.15.0"),
+            enabled=True,
+        ),
+    )
+    mirror.file_requests.clear()
+    mirror.files[_ROUTER_FILE] = json.dumps([_router_entry("0.1.18")])
+    result = await refresh_sources(session, now=_T0 + 13 * _HOUR)
+    assert "built-in-backend" not in result.changed
+    assert result.changed["router"] is True
+    assert mirror.file_requests == [_ROUTER_FILE]
+
+    mirror.file_requests.clear()
+    result = await refresh_sources(session, now=_T0 + 26 * _HOUR)
+    assert result.changed["router"] is False
+    assert mirror.file_requests == []
+
+
+@pytest.mark.asyncio
+async def test_optional_router_absent_from_older_ota_mirror_skips_cleanly(
+    session, mirror
+):
+    """An older self-hosted OTA mirror whose index.yaml does not list
+    router.py.json must not fail the scheduled round, block runner.py.json, or
+    leave an error on router; an explicit manual reload reports the absence."""
+    assert _ROUTER_FILE not in mirror.repos
+
+    result = await refresh_sources(session, now=_T0)
+    assert result.errors == {}
+    assert result.changed == {
+        "catalog": True,
+        "community-backend": True,
+        "built-in-backend": True,
+    }
+    assert "router" not in result.refs
+    assert _ROUTER_FILE not in mirror.file_requests
+
+    router_official = await _official(session, RouterImageSource)
+    assert router_official is not None
+    assert router_official.content is None
+    assert probe.applied_official_ref(_kind("router")) is None
+
+    refresher = probe.SourceRefresher(ota_server_url=_MIRROR_URL)
+    refresher.last_round = probe.RefreshRound(errors={"router": "stale error"})
+    with pytest.raises(ValueError, match="does not publish router.py.json"):
+        await refresher.refresh_kind_now(session, _kind("router"))
+    assert "does not publish router.py.json" in refresher.last_round.errors["router"]
+
+
+@pytest.mark.asyncio
+async def test_unreadable_router_row_does_not_hold_back_valid_router_updates(
+    session, mirror
+):
+    mirror.repos[_ROUTER_FILE] = "gpustack/runner"
+    mirror.files[_ROUTER_FILE] = json.dumps([_router_entry("0.1.17")])
+    await refresh_sources(session, now=_T0)
+    stored = await _official(session, RouterImageSource)
+
+    valid_new = _router_entry("0.1.18")
+    malformed = dict(valid_new, image_manifest_digest="a" * 64)
+    unknown_service = {
+        "service": "future-router",
+        "service_version": "1.0.0",
+        "platform": "linux/amd64",
+        "docker_image": "example/future-router:v1.0.0",
+    }
+    mirror.files[_ROUTER_FILE] = json.dumps(
+        [_router_entry("0.1.17"), malformed, unknown_service]
+    )
+    result = await refresh_sources(session, now=_T0 + 13 * _HOUR)
+    assert result.errors == {}
+    assert {
+        image.release for image in role_images_from_router_json(stored.content).images
+    } == {"0.1.17"}
+    previous = stored.content
+
+    mirror.files[_ROUTER_FILE] = "[]"
+    result = await refresh_sources(session, now=_T0 + 26 * _HOUR)
+    assert "empty catalog" in result.errors["router"]
+    assert stored.content == previous
+
+    mirror.files[_ROUTER_FILE] = json.dumps([_router_entry("0.1.17"), valid_new])
+    result = await refresh_sources(session, now=_T0 + 39 * _HOUR)
+    assert result.errors == {}
+    assert result.changed["router"] is True
+    assert {
+        image.release for image in role_images_from_router_json(stored.content).images
+    } == {
+        "0.1.17",
+        "0.1.18",
+    }
 
 
 @pytest.mark.asyncio
@@ -554,7 +708,12 @@ async def test_an_installation_can_come_up_on_its_embedded_content(
 
     assert not result.changed, "no slot should have been written"
     assert not mirror.file_requests, "not even the index should be fetched"
-    for source_cls in (CatalogSource, InferenceBackendSource, InferenceRunnerSource):
+    for source_cls in (
+        CatalogSource,
+        InferenceBackendSource,
+        InferenceRunnerSource,
+        RouterImageSource,
+    ):
         assert (await _official(session, source_cls)).enabled is False
 
     catalog = await _official(session, CatalogSource)
@@ -578,7 +737,12 @@ async def test_a_development_build_configured_off_starts_in_service(
 
     assert result.errors == {}
     assert mirror.index_requests == [_INDEX_URL]
-    for source_cls in (CatalogSource, InferenceBackendSource, InferenceRunnerSource):
+    for source_cls in (
+        CatalogSource,
+        InferenceBackendSource,
+        InferenceRunnerSource,
+        RouterImageSource,
+    ):
         assert (await _official(session, source_cls)).enabled is True
 
 
@@ -686,7 +850,12 @@ async def test_a_slot_the_admin_took_out_of_service_is_left_alone(session, mirro
     makes no request at all, not even for the index.
     """
     await refresh_sources(session, now=_T0)
-    for source_cls in (CatalogSource, InferenceBackendSource, InferenceRunnerSource):
+    for source_cls in (
+        CatalogSource,
+        InferenceBackendSource,
+        InferenceRunnerSource,
+        RouterImageSource,
+    ):
         await (await _official(session, source_cls)).update(session, {"enabled": False})
 
     mirror.index_requests.clear()

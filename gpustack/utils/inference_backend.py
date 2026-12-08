@@ -99,7 +99,9 @@ def independent_engine_backends(model: ModelSpecBase) -> List[str]:
     names.extend(
         role.backend
         for role in model.roles or []
-        if role.backend and role.name != RoleNameEnum.ROUTER.value
+        if role.backend
+        and role.name
+        not in (RoleNameEnum.ROUTER.value, RoleNameEnum.KV_CONDUCTOR.value)
     )
     return [name for name in dict.fromkeys(names) if not is_built_in_backend(name)]
 
@@ -125,7 +127,11 @@ def backend_family_from_definition(
     role: Optional[str] = None,
 ) -> str:
     """Keep built-in and router identities independent of engine declarations."""
-    if not backend_name or is_built_in_backend(backend_name) or role == "router":
+    if (
+        not backend_name
+        or is_built_in_backend(backend_name)
+        or role in (RoleNameEnum.ROUTER.value, RoleNameEnum.KV_CONDUCTOR.value)
+    ):
         return backend_name
     if definition is None or definition.backend_name != backend_name:
         return backend_name
