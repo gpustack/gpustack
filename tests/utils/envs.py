@@ -49,31 +49,6 @@ from gpustack.utils.envs import filter_env_vars, sanitize_env
                 "HF_HOME": "/path/to/hf_home",
             },
         ),
-        (
-            "UrlCredentialsRedacted",
-            {
-                "PIP_INDEX_URL": "https://user:pass@private.pypi.local/simple",
-                "PIP_EXTRA_INDEX_URL": "https://token@extra.pypi.local:8443/simple",
-                "PYPI_PACKAGES_INSTALL": (
-                    "--index-url https://u:p@repo.local/simple pkgA "
-                    "git+https://github.com/org/repo.git@main"
-                ),
-                "PLAIN_INDEX_URL": "https://pypi.org/simple",
-                "CONTACT_EMAIL": "ops@example.com",
-                "QUERY_URL": "https://example.com/search?email=ops@example.com",
-            },
-            {
-                "PIP_INDEX_URL": "https://***@private.pypi.local/simple",
-                "PIP_EXTRA_INDEX_URL": "https://***@extra.pypi.local:8443/simple",
-                "PYPI_PACKAGES_INSTALL": (
-                    "--index-url https://***@repo.local/simple pkgA "
-                    "git+https://github.com/org/repo.git@main"
-                ),
-                "PLAIN_INDEX_URL": "https://pypi.org/simple",
-                "CONTACT_EMAIL": "ops@example.com",
-                "QUERY_URL": "https://example.com/search?email=ops@example.com",
-            },
-        ),
     ],
 )
 def test_sanitize_env(name, env, expected):

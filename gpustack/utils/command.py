@@ -792,8 +792,8 @@ def build_pypi_packages_install_script(fail_fast: bool = False) -> str:
     return f"""if [ -n "${{PYPI_PACKAGES_INSTALL:-}}" ]; then
     if command -v uv >/dev/null 2>&1; then
         echo "Installing additional PyPI packages..."
-        export UV_HTTP_TIMEOUT=500
-        export UV_NO_CACHE=1
+        export UV_HTTP_TIMEOUT="${{UV_HTTP_TIMEOUT:-500}}"
+        export UV_NO_CACHE="${{UV_NO_CACHE:-1}}"
         if [ -n "${{PIP_INDEX_URL:-}}" ]; then
             export UV_DEFAULT_INDEX="${{PIP_INDEX_URL}}"
             export UV_INDEX_URL="${{PIP_INDEX_URL}}"
@@ -802,15 +802,19 @@ def build_pypi_packages_install_script(fail_fast: bool = False) -> str:
             export UV_INDEX="${{PIP_EXTRA_INDEX_URL}}"
             export UV_EXTRA_INDEX_URL="${{PIP_EXTRA_INDEX_URL}}"
         fi
+        set -f
         uv pip install --system ${{PYPI_PACKAGES_INSTALL}}
+        set +f
         uv pip tree --system || true
     elif command -v pip >/dev/null 2>&1; then
         echo "Installing additional PyPI packages..."
         export PIP_DISABLE_PIP_VERSION_CHECK=1
         export PIP_ROOT_USER_ACTION=ignore
-        export PIP_TIMEOUT=500
-        export PIP_NO_CACHE_DIR=1
+        export PIP_TIMEOUT="${{PIP_TIMEOUT:-500}}"
+        export PIP_NO_CACHE_DIR="${{PIP_NO_CACHE_DIR:-1}}"
+        set -f
         pip install ${{PYPI_PACKAGES_INSTALL}}
+        set +f
         pip freeze || true
     else
         echo "{missing_tool_msg}" >&2{missing_tool_exit}

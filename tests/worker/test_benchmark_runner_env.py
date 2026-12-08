@@ -181,7 +181,7 @@ class TestBenchmarkEnvMerging:
 
     @pytest.mark.parametrize("mirrored", [False, True])
     def test_start_strips_gpustack_and_ca_vars_without_mutating_benchmark_env(
-        self, monkeypatch, mirrored
+        self, monkeypatch, caplog, mirrored
     ):
         monkeypatch.setattr(
             runner_module.runtime_envs,
@@ -201,7 +201,8 @@ class TestBenchmarkEnvMerging:
         runner = _make_runner(env=user_env)
         runner._create_workload = Mock()
 
-        runner.start()
+        with caplog.at_level("WARNING", logger=runner_module.__name__):
+            runner.start()
 
         passed_env = runner._create_workload.call_args.kwargs["env"]
         for forbidden in (
@@ -212,6 +213,7 @@ class TestBenchmarkEnvMerging:
             "CURL_CA_BUNDLE",
         ):
             assert forbidden not in passed_env
+            assert forbidden in caplog.text
         assert passed_env["PIP_INDEX_URL"] == "https://mirror.example/simple"
         assert passed_env["GUIDELLM__REQUEST_TIMEOUT"] == "120"
         assert runner._benchmark.env == snapshot_before

@@ -34,7 +34,12 @@ from gpustack.utils.command import (
     sanitize_args,
 )
 from gpustack.utils.config import apply_registry_override_to_image
-from gpustack.utils.envs import filter_env_vars, sanitize_env
+from gpustack.utils.envs import (
+    WORKER_CA_ENV_KEYS,
+    filter_env_vars,
+    is_reserved_benchmark_env_key,
+    sanitize_env,
+)
 from gpustack_runtime.logging import setup_logging as setup_runtime_logging
 from gpustack_runtime import envs as runtime_envs
 from gpustack_runtime.deployer import ContainerFile, ContainerMount
@@ -302,11 +307,19 @@ class BenchmarkRunner:
 
         benchmark_env = getattr(self._benchmark, "env", None)
         if benchmark_env:
+            dropped_keys = [
+                k for k in benchmark_env if is_reserved_benchmark_env_key(k)
+            ]
+            if dropped_keys:
+                logger.warning(
+                    "Ignoring reserved benchmark environment variable(s): %s",
+                    ", ".join(sorted(dropped_keys)),
+                )
             env.update(
                 {
                     k: v
                     for k, v in benchmark_env.items()
-                    if not k.startswith("GPUSTACK_")
+                    if not is_reserved_benchmark_env_key(k)
                 }
             )
         self._drop_worker_ca_env(env)
@@ -354,7 +367,7 @@ class BenchmarkRunner:
         ignored, and the value IS valid in the container when it names a standard
         path both images have.
         """
-        for stale in ("SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE"):
+        for stale in WORKER_CA_ENV_KEYS:
             env.pop(stale, None)
 
     def _progress_ca_file(

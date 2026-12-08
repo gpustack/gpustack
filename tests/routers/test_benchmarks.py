@@ -635,6 +635,26 @@ class TestBenchmarkEnvSchemaAndValidation:
             _validate_env({bad_key: "val"})
         assert "key" in str(exc.value.message).lower()
 
+    @pytest.mark.parametrize(
+        "reserved_key",
+        [
+            "GPUSTACK_TOKEN",
+            "GPUSTACK_INSECURE_TLS",
+            "SSL_CERT_FILE",
+            "REQUESTS_CA_BUNDLE",
+            "CURL_CA_BUNDLE",
+        ],
+    )
+    def test_validate_env_rejects_reserved_keys(self, reserved_key):
+        with pytest.raises(InvalidException) as exc:
+            _validate_env({reserved_key: "val"})
+        assert "reserved" in str(exc.value.message).lower()
+
+    def test_validate_env_rejects_nul_in_value(self):
+        with pytest.raises(InvalidException) as exc:
+            _validate_env({"FOO": "bar\x00baz"})
+        assert "nul" in str(exc.value.message).lower()
+
     def test_validate_env_normalizes_empty_dict_to_none(self):
         assert _validate_env({}) is None
         assert _validate_env(None) is None

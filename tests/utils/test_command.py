@@ -887,9 +887,18 @@ def test_build_pypi_packages_install_script(fail_fast):
     for line in script.splitlines():
         if line.strip().startswith("echo "):
             assert "${PYPI_PACKAGES_INSTALL}" not in line
-    assert "uv pip install --system ${PYPI_PACKAGES_INSTALL}" in script
+    assert 'export UV_HTTP_TIMEOUT="${UV_HTTP_TIMEOUT:-500}"' in script
+    assert 'export UV_NO_CACHE="${UV_NO_CACHE:-1}"' in script
+    assert 'export PIP_TIMEOUT="${PIP_TIMEOUT:-500}"' in script
+    assert 'export PIP_NO_CACHE_DIR="${PIP_NO_CACHE_DIR:-1}"' in script
+    assert (
+        "set -f\n        uv pip install --system ${PYPI_PACKAGES_INSTALL}\n        set +f"
+        in script
+    )
     assert "uv pip tree --system || true" in script
-    assert "pip install ${PYPI_PACKAGES_INSTALL}" in script
+    assert (
+        "set -f\n        pip install ${PYPI_PACKAGES_INSTALL}\n        set +f" in script
+    )
     assert "pip freeze || true" in script
     assert (
         'echo "Warning: neither uv nor pip found; cannot install PYPI_PACKAGES_INSTALL" >&2'
@@ -905,3 +914,44 @@ def test_build_pypi_packages_install_script(fail_fast):
     sh = shutil.which("sh")
     if sh:
         subprocess.run([sh, "-n"], input=script, text=True, check=True)
+
+
+def test_build_pypi_packages_install_script_preserves_caller_overrides_and_disables_globbing(
+    tmp_path,
+):
+    sh = shutil.which("sh")
+    if not sh:
+        pytest.skip("sh not available")
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    work_dir = tmp_path / "work"
+    work_dir.mkdir()
+    # Files that would match `pkg[a]` or `*` if pathname expansion were enabled.
+    (work_dir / "pkga").write_text("")
+    (work_dir / "stray.txt").write_text("")
+
+    record_file = tmp_path / "uv_record.txt"
+    uv_stub = bin_dir / "uv"
+    uv_stub.write_text(
+        "#!/bin/sh\n"
+        f'if [ "$1" = "pip" ] && [ "$2" = "install" ]; then\n'
+        f'    printf "TIMEOUT=%s\\nNOCACHE=%s\\nARGS=%s\\n" '
+        f'"$UV_HTTP_TIMEOUT" "$UV_NO_CACHE" "$*" > "{record_file}"\n'
+        "fi\n"
+    )
+    uv_stub.chmod(0o755)
+
+    script = "#!/bin/sh\nset -e\n" + build_pypi_packages_install_script(fail_fast=True)
+    env = {
+        "PATH": f"{bin_dir}:/usr/bin:/bin",
+        "PYPI_PACKAGES_INSTALL": "pkg[a] *",
+        "UV_HTTP_TIMEOUT": "600",
+        "UV_NO_CACHE": "0",
+    }
+    subprocess.run([sh, "-c", script], cwd=work_dir, env=env, check=True)
+
+    recorded = record_file.read_text()
+    assert "TIMEOUT=600\n" in recorded
+    assert "NOCACHE=0\n" in recorded
+    assert "ARGS=pip install --system pkg[a] *\n" in recorded

@@ -128,6 +128,7 @@ def test_sanitize_env_redacts_url_credentials_and_preserves_plain_urls():
         "HF_TOKEN": "hf_secret",
         "OTEL_EXPORTER_OTLP_HEADERS": "Authorization=Bearer secret",
         "PIP_INDEX_URL": "https://user:pass@private.pypi.local/simple",
+        "PIP_INDEX_AT_IN_CREDENTIAL": "https://user:p@ss@private.pypi.local/simple",
         "PIP_EXTRA_INDEX_URL": "https://token@extra.pypi.local:8443/simple",
         "PYPI_PACKAGES_INSTALL": (
             "--index-url https://u:p@repo.local/simple transformers==4.51.0"
@@ -140,6 +141,7 @@ def test_sanitize_env_redacts_url_credentials_and_preserves_plain_urls():
 
     assert sanitize_env(env) == {
         "PIP_INDEX_URL": "https://***@private.pypi.local/simple",
+        "PIP_INDEX_AT_IN_CREDENTIAL": "https://***@private.pypi.local/simple",
         "PIP_EXTRA_INDEX_URL": "https://***@extra.pypi.local:8443/simple",
         "PYPI_PACKAGES_INSTALL": (
             "--index-url https://***@repo.local/simple transformers==4.51.0"

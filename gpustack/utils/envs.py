@@ -5,7 +5,14 @@ from pathlib import Path
 from typing import Dict, List, Optional
 
 SKIP_MODEL_EVALUATION_ENV = "GPUSTACK_SKIP_MODEL_EVALUATION"
-_URL_CREDENTIALS_RE = re.compile(r"(://)([^/\s@?#]+)@")
+_URL_CREDENTIALS_RE = re.compile(r"(://)([^/\s?#]+)@")
+WORKER_CA_ENV_KEYS = ("SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE")
+BENCHMARK_RESERVED_ENV_PREFIXES = ("GPUSTACK_",)
+
+
+def is_reserved_benchmark_env_key(key: str) -> bool:
+    """Return whether a key is reserved by GPUStack and disallowed in benchmark.env."""
+    return key.startswith(BENCHMARK_RESERVED_ENV_PREFIXES) or key in WORKER_CA_ENV_KEYS
 
 
 def extract_unix_vars_of_source(script_paths: List[Path]) -> Dict[str, str]:
