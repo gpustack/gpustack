@@ -3,8 +3,9 @@ import multiprocessing
 import setproctitle
 import os
 import re
+import threading
 import time
-from typing import Dict, NamedTuple, Optional, Callable, List, Set, Tuple
+from typing import Dict, NamedTuple, Optional, Callable, List, Set, Tuple, Union
 import logging
 from collections import Counter, OrderedDict, deque
 
@@ -176,8 +177,14 @@ class BenchmarkManager:
         # Benchmarks stopped / deleted after being QUEUED but before the worker
         # started them. Checked right before start, so a queued-then-stopped run
         # is never launched — the queue snapshot alone is racy (the stop can land
-        # between popleft and _start_benchmark).
-        self._canceled_ids: Set[int] = set()
+        # between popleft and _start_benchmark). Entries are keyed by
+        # `(id, run_id)` when `run_id` is known (or bare `id` when unset) so a
+        # stale cancel marker from an earlier execution never cancels a re-run.
+        self._canceled_ids: Set[Union[int, Tuple[int, str]]] = set()
+        self._enqueueing_tokens: Set[Tuple[int, Optional[str]]] = set()
+        self._confirm_backoff: Dict[Tuple[int, Optional[str]], Tuple[int, float]] = {}
+        self._teardown_lock = threading.Lock()
+        self._teardown_claims: Set[int] = set()
         # Ids whose teardown has already run. The watch re-delivers terminal
         # events — every reconnect replays the current rows — and without this
         # set a STOPPED or DELETED replay re-runs the whole terminal path each
@@ -216,10 +223,13 @@ class BenchmarkManager:
         Loop to watch benchmarks' event and handle.
         """
         logger.info("Watching benchmarks event.")
-        if not self._worker_task or self._worker_task.done():
-            self._worker_task = asyncio.create_task(self._benchmark_queue_worker())
         while True:
             try:
+                if not self._worker_task or self._worker_task.done():
+                    await self._recover_active_benchmark()
+                    self._worker_task = asyncio.create_task(
+                        self._benchmark_queue_worker()
+                    )
                 await self._clientset.benchmarks.awatch(
                     callback=self._handle_benchmark_event
                 )
@@ -228,6 +238,31 @@ class BenchmarkManager:
             except Exception as e:
                 logger.error(f"Error watching benchmarks: {e}")
                 await asyncio.sleep(5)
+
+    async def _recover_active_benchmark(self):
+        """Reserve the queue for an existing run before processing replay."""
+        if self._active_benchmark_id is not None:
+            return
+        page = await asyncio.to_thread(
+            self._clientset.benchmarks.list,
+            params={
+                "worker_id": self._worker_id,
+                "state": BenchmarkStateEnum.RUNNING,
+                "page": -1,
+            },
+            use_cache=False,
+        )
+        benchmark = next(
+            (
+                b
+                for b in page.items
+                if b.worker_id == self._worker_id and not self._is_torn_down(b.id)
+            ),
+            None,
+        )
+        if benchmark is not None:
+            self._benchmark_by_id[benchmark.id] = benchmark
+            self._set_active_benchmark(benchmark.id)
 
     def _handle_benchmark_event(self, event: Event):
         """
@@ -239,7 +274,10 @@ class BenchmarkManager:
         logger.trace(
             f"Received event: {str(event.type)}, id: {benchmark.id}, name: {benchmark.name}, state: {str(benchmark.state)}"
         )
-        is_pending = benchmark.state == BenchmarkStateEnum.PENDING
+        is_queued_or_pending = benchmark.state in (
+            BenchmarkStateEnum.QUEUED,
+            BenchmarkStateEnum.PENDING,
+        )
         is_stopped = benchmark.state == BenchmarkStateEnum.STOPPED
 
         is_current_worker = benchmark.worker_id == self._worker_id
@@ -247,26 +285,31 @@ class BenchmarkManager:
             return
 
         if event.type == EventType.DELETED:
-            self._canceled_ids.add(benchmark.id)
-            if self._is_torn_down(benchmark.id):
-                # A replayed DELETED event. The teardown already ran, and the
-                # row and workload it would act on are gone, so re-running it
-                # only produces failing I/O — see `_torn_down_ids`.
+            self._mark_canceled(benchmark)
+            if not self._claim_teardown(benchmark.id):
+                # A replayed DELETED event or concurrent teardown already ran,
+                # so re-running it only produces failing I/O — see `_torn_down_ids`.
                 return
-            self._stop_benchmark(benchmark)
-            logger.trace(
-                f"DELETED event: stopped deleted benchmark {benchmark.name}(id={benchmark.id})."
-            )
+            try:
+                self._stop_benchmark(benchmark)
+                logger.trace(
+                    f"DELETED event: stopped deleted benchmark {benchmark.name}(id={benchmark.id})."
+                )
+            finally:
+                self._release_teardown_claim(benchmark.id)
             return
 
-        if is_pending:
-            asyncio.create_task(self._enqueue_benchmark(benchmark))
+        if is_queued_or_pending:
+            task = asyncio.create_task(self._enqueue_benchmark(benchmark))
+            task.add_done_callback(
+                lambda done, b=benchmark: self._log_enqueue_task_error(done, b)
+            )
             return
 
         if is_stopped:
             # Record the cancel synchronously (before the async handler runs) so
             # the queue worker can't start it in the meantime.
-            self._canceled_ids.add(benchmark.id)
+            self._mark_canceled(benchmark)
             if self._is_torn_down(benchmark.id):
                 # Same as the DELETED branch above: the watch replays STOPPED
                 # rows on every reconnect, and the teardown is not repeatable.
@@ -274,6 +317,8 @@ class BenchmarkManager:
             asyncio.create_task(self._handle_stop_benchmark_event(benchmark))
 
     async def _handle_stop_benchmark_event(self, benchmark: Benchmark):
+        if not self._claim_teardown(benchmark.id):
+            return
         try:
             # Before the teardown below, which drops the partial-sync bookkeeping:
             # a stopped run keeps the points it did measure, so their analysis must
@@ -294,50 +339,289 @@ class BenchmarkManager:
             # never look at it again and this is the only chance to release
             # `_active_benchmark_id` — an analysis or a log dump that raised used
             # to take the whole queue down with it.
-            self._stop_benchmark(benchmark)
-            self._clear_active_benchmark(benchmark.id)
+            try:
+                self._stop_benchmark(benchmark)
+                self._clear_active_benchmark(benchmark.id)
+            finally:
+                self._release_teardown_claim(benchmark.id)
+
+    @staticmethod
+    def _cancel_key(benchmark: Benchmark) -> Union[int, Tuple[int, str]]:
+        run_id = getattr(benchmark, "run_id", None)
+        return (benchmark.id, run_id) if run_id is not None else benchmark.id
+
+    def _is_canceled(self, benchmark: Benchmark) -> bool:
+        canceled = getattr(self, "_canceled_ids", None)
+        if not canceled:
+            return False
+        if benchmark.id in canceled:
+            return True
+        run_id = getattr(benchmark, "run_id", None)
+        return run_id is not None and (benchmark.id, run_id) in canceled
+
+    def _mark_canceled(self, benchmark: Benchmark) -> None:
+        self._canceled_ids.add(self._cancel_key(benchmark))
+
+    def _discard_canceled(self, benchmark: Benchmark) -> None:
+        self._canceled_ids.discard(benchmark.id)
+        run_id = getattr(benchmark, "run_id", None)
+        if run_id is not None:
+            self._canceled_ids.discard((benchmark.id, run_id))
+
+    def _get_enqueueing_tokens(self) -> Set[Tuple[int, Optional[str]]]:
+        tokens = getattr(self, "_enqueueing_tokens", None)
+        if tokens is None:
+            tokens = set()
+            self._enqueueing_tokens = tokens
+        return tokens
+
+    def _has_queued_execution(self, benchmark: Benchmark) -> bool:
+        expected = _execution_token(benchmark)
+        return any(
+            b.id == benchmark.id and _execution_token(b) == expected
+            for b in self._benchmark_queue
+        )
+
+    def _purge_queued_benchmark(self, benchmark_id: int) -> None:
+        """Remove all stale queued entries for `benchmark_id` in place."""
+        if not self._benchmark_queue:
+            return
+        kept = [b for b in self._benchmark_queue if b.id != benchmark_id]
+        if len(kept) != len(self._benchmark_queue):
+            self._benchmark_queue.clear()
+            self._benchmark_queue.extend(kept)
+
+    def _purge_queued_execution(self, benchmark: Benchmark) -> None:
+        """Remove queued entries matching `benchmark`'s id and execution token."""
+        if not self._benchmark_queue:
+            return
+        expected = _execution_token(benchmark)
+        kept = [
+            b
+            for b in self._benchmark_queue
+            if not (b.id == benchmark.id and _execution_token(b) == expected)
+        ]
+        if len(kept) != len(self._benchmark_queue):
+            self._benchmark_queue.clear()
+            self._benchmark_queue.extend(kept)
+
+    def _remove_queued_entry(self, target: Benchmark) -> bool:
+        for idx, item in enumerate(self._benchmark_queue):
+            if item is target:
+                del self._benchmark_queue[idx]
+                return True
+        return False
 
     async def _enqueue_benchmark(self, benchmark: Benchmark):
+        token = (benchmark.id, getattr(benchmark, "run_id", None))
+        enqueueing = self._get_enqueueing_tokens()
         async with self._queue_lock:
-            # A fresh enqueue supersedes any earlier cancel for this id, and
-            # re-arms the teardown guard so the new run can be torn down.
-            self._canceled_ids.discard(benchmark.id)
-            self._torn_down_ids.pop(benchmark.id, None)
-            if benchmark.id not in [b.id for b in self._benchmark_queue]:
-                self._benchmark_queue.append(benchmark)
-
-                patch_dict = {"state": BenchmarkStateEnum.QUEUED}
-                if not await self._update_benchmark_state(
-                    benchmark.id, **_execution_token(benchmark), **patch_dict
+            if (
+                self._active_benchmark_id == benchmark.id
+                or token in enqueueing
+                or self._has_queued_execution(benchmark)
+            ):
+                return
+            if getattr(benchmark, "state", None) == BenchmarkStateEnum.QUEUED:
+                if not self._is_canceled(benchmark) and not self._is_torn_down(
+                    benchmark.id
                 ):
-                    # The queue worker observes the cancellation when it pops
-                    # this entry from the deque shared with the sync thread.
-                    self._canceled_ids.add(benchmark.id)
-                    logger.info(
-                        f"Benchmark {benchmark.name}(id={benchmark.id}) is no "
-                        "longer eligible to run; dropping it from the queue."
-                    )
-                    return
+                    self._purge_queued_benchmark(benchmark.id)
+                    self._benchmark_queue.append(benchmark)
+                return
+
+            # A fresh enqueue supersedes any earlier cancel for this execution,
+            # purges stale queue entries for this id, and re-arms the teardown
+            # guard so the new run can be torn down.
+            self._purge_queued_benchmark(benchmark.id)
+            self._discard_canceled(benchmark)
+            self._clear_teardown(benchmark.id)
+            enqueueing.add(token)
+
+        try:
+            landed = await self._update_benchmark_state(
+                benchmark.id,
+                **_execution_token(benchmark),
+                state=BenchmarkStateEnum.QUEUED,
+            )
+        except BaseException:
+            async with self._queue_lock:
+                enqueueing.discard(token)
+            raise
+
+        async with self._queue_lock:
+            enqueueing.discard(token)
+            if not landed:
+                self._mark_canceled(benchmark)
+                self._purge_queued_execution(benchmark)
+                self._clear_confirm_backoff(benchmark)
                 logger.info(
-                    f"Enqueued benchmark {benchmark.name}(id={benchmark.id}) and set to QUEUED."
+                    "Benchmark %s(id=%s) can no longer run; "
+                    "dropping it from the queue.",
+                    benchmark.name,
+                    benchmark.id,
                 )
+                return
+            if (
+                self._is_canceled(benchmark)
+                or self._active_benchmark_id == benchmark.id
+                or self._has_queued_execution(benchmark)
+            ):
+                return
+            self._purge_queued_benchmark(benchmark.id)
+            self._benchmark_queue.append(benchmark)
+        logger.info(
+            f"Enqueued benchmark {benchmark.name}(id={benchmark.id}) and set to QUEUED."
+        )
+
+    @staticmethod
+    def _log_enqueue_task_error(task: asyncio.Task, benchmark: Benchmark) -> None:
+        if task.cancelled():
+            return
+        exc = task.exception()
+        if exc is not None:
+            logger.warning(
+                "Failed to enqueue benchmark %s(id=%s); waiting for watch replay: %s",
+                getattr(benchmark, "name", benchmark.id),
+                benchmark.id,
+                exc,
+            )
+
+    def _confirm_backoff_map(
+        self,
+    ) -> Dict[Tuple[int, Optional[str]], Tuple[int, float]]:
+        backoff = getattr(self, "_confirm_backoff", None)
+        if backoff is None:
+            backoff = {}
+            self._confirm_backoff = backoff
+        return backoff
+
+    @staticmethod
+    def _confirm_backoff_key(benchmark: Benchmark) -> Tuple[int, Optional[str]]:
+        return (benchmark.id, getattr(benchmark, "run_id", None))
+
+    def _clear_confirm_backoff(self, benchmark: Benchmark) -> None:
+        self._confirm_backoff_map().pop(self._confirm_backoff_key(benchmark), None)
+
+    def _record_confirm_failure(self, benchmark: Benchmark, error: Exception) -> None:
+        backoff = self._confirm_backoff_map()
+        key = self._confirm_backoff_key(benchmark)
+        failures, _ = backoff.get(key, (0, 0.0))
+        failures += 1
+        delay = min(30.0, float(2 ** (failures - 1)))
+        backoff[key] = (failures, time.monotonic() + delay)
+        log = logger.warning if failures == 1 else logger.debug
+        log(
+            "Could not confirm queued benchmark %s (attempt %s, retrying in %.0fs): %s",
+            benchmark.id,
+            failures,
+            delay,
+            error,
+        )
+
+    async def _peek_next_queued(
+        self, tried: Set[int]
+    ) -> Tuple[Optional[Benchmark], bool]:
+        """Return `(benchmark, needs_server_check)` under `_queue_lock`."""
+        now = time.monotonic()
+        backoff = self._confirm_backoff_map()
+        async with self._queue_lock:
+            skipped_backoff = 0
+            while self._benchmark_queue and self._active_benchmark_id is None:
+                if skipped_backoff >= len(self._benchmark_queue):
+                    return None, False
+                benchmark = self._benchmark_queue[0]
+                if id(benchmark) in tried:
+                    return None, False
+                if self._is_canceled(benchmark):
+                    self._benchmark_queue.popleft()
+                    self._discard_canceled(benchmark)
+                    self._clear_confirm_backoff(benchmark)
+                    logger.info(
+                        f"Skipping start of benchmark {benchmark.name}"
+                        f"(id={benchmark.id}); it was canceled while queued."
+                    )
+                    continue
+                if getattr(benchmark, "state", None) != BenchmarkStateEnum.QUEUED:
+                    self._clear_confirm_backoff(benchmark)
+                    return self._benchmark_queue.popleft(), False
+                _, retry_after = backoff.get(
+                    self._confirm_backoff_key(benchmark), (0, 0.0)
+                )
+                if retry_after > now:
+                    self._benchmark_queue.rotate(-1)
+                    skipped_backoff += 1
+                    continue
+                return benchmark, True
+            return None, False
+
+    async def _next_queued_benchmark(self) -> Optional[Benchmark]:
+        tried: Set[int] = set()
+        while True:
+            benchmark, needs_check = await self._peek_next_queued(tried)
+            if benchmark is None or not needs_check:
+                return benchmark
+
+            try:
+                eligible = await self._queued_execution_is_current(benchmark)
+            except Exception as error:
+                self._record_confirm_failure(benchmark, error)
+                tried.add(id(benchmark))
+                async with self._queue_lock:
+                    if self._remove_queued_entry(benchmark):
+                        self._benchmark_queue.append(benchmark)
+                continue
+
+            self._clear_confirm_backoff(benchmark)
+            async with self._queue_lock:
+                if self._active_benchmark_id is not None:
+                    return None
+                if not self._remove_queued_entry(benchmark):
+                    continue
+                if self._is_canceled(benchmark):
+                    self._discard_canceled(benchmark)
+                    logger.info(
+                        "Skipping start of benchmark %s(id=%s); "
+                        "it was canceled while queued.",
+                        getattr(benchmark, "name", benchmark.id),
+                        benchmark.id,
+                    )
+                    continue
+                if eligible:
+                    return benchmark
+                logger.info(
+                    "Dropping queued benchmark %s(id=%s); "
+                    "execution is no longer current.",
+                    getattr(benchmark, "name", benchmark.id),
+                    benchmark.id,
+                )
+
+    async def _queued_execution_is_current(self, benchmark: Benchmark) -> bool:
+        client = self._clientset.http_client.get_async_httpx_client()
+        response = await client.get(f"/benchmarks/{benchmark.id}")
+        if response.status_code in (404, 410):
+            return False
+        response.raise_for_status()
+        current = response.json()
+        if not isinstance(current, dict):
+            return False
+        return (
+            current.get("state") == BenchmarkStateEnum.QUEUED
+            and current.get("worker_id") == self._worker_id
+            and current.get("run_id") == getattr(benchmark, "run_id", None)
+        )
 
     async def _benchmark_queue_worker(self):
         """
         Process benchmarks in the queue.
         """
         while True:
-            benchmark = None
-            async with self._queue_lock:
-                if self._active_benchmark_id is not None:
-                    benchmark = None
-                elif self._benchmark_queue:
-                    benchmark = self._benchmark_queue.popleft()
+            benchmark = await self._next_queued_benchmark()
             if benchmark:
-                if benchmark.id in self._canceled_ids:
+                if self._is_canceled(benchmark):
                     # Stopped / deleted while it sat in the queue — drop it
                     # instead of starting a run the user already canceled.
-                    self._canceled_ids.discard(benchmark.id)
+                    self._discard_canceled(benchmark)
                     logger.info(
                         f"Skipping start of benchmark {benchmark.name}"
                         f"(id={benchmark.id}); it was canceled while queued."
@@ -366,12 +650,17 @@ class BenchmarkManager:
 
         log_file_path = f"{self._benchmark_log_dir}/{benchmark.id}.log"
         try:
-            if os.path.exists(log_file_path):
-                os.remove(log_file_path)
-        except Exception as e:
-            logger.warning(f"Failed to remove old log file {log_file_path}: {e}")
+            if getattr(benchmark, "state", None) == BenchmarkStateEnum.QUEUED:
+                if await self._adopt_queued_workload(benchmark):
+                    return
+            try:
+                if os.path.exists(log_file_path):
+                    os.remove(log_file_path)
+            except Exception as error:
+                logger.warning(
+                    f"Failed to remove old log file {log_file_path}: {error}"
+                )
 
-        try:
             for name in artifacts.list_benchmark_files(
                 self._benchmark_dir, benchmark.id
             ):
@@ -433,6 +722,47 @@ class BenchmarkManager:
             logger.error(
                 f"Failed to start benchmark {benchmark.name}(id={benchmark.id}): {e}"
             )
+
+    async def _adopt_queued_workload(self, benchmark: Benchmark) -> bool:
+        """Track a surviving workload when its RUNNING update was interrupted."""
+        workload = await asyncio.to_thread(get_workload, benchmark.name)
+        if workload is None:
+            return False
+        labels = workload.labels or {}
+        if (
+            labels.get("type") != "benchmark"
+            or labels.get("benchmark-name") != benchmark.name
+        ):
+            raise RuntimeError(
+                "A different workload is already using the benchmark name"
+            )
+        expected_run_id = getattr(benchmark, "run_id", None)
+        workload_run_id = labels.get("benchmark-run-id")
+        if workload_run_id != expected_run_id:
+            logger.warning(
+                "Removing stale benchmark workload %s(id=%s) for run_id=%s "
+                "before starting run_id=%s.",
+                benchmark.name,
+                benchmark.id,
+                workload_run_id,
+                expected_run_id,
+            )
+            await asyncio.to_thread(delete_workload, benchmark.name)
+            return False
+
+        self._benchmark_by_id[benchmark.id] = benchmark
+        self._set_active_benchmark(benchmark.id)
+        accepted = False
+        try:
+            accepted = await self._update_benchmark_state(
+                benchmark.id,
+                **_execution_token(benchmark),
+                state=BenchmarkStateEnum.RUNNING,
+            )
+        finally:
+            if not accepted and self._benchmark_by_id.get(benchmark.id) is benchmark:
+                self._stop_benchmark(benchmark)
+        return True
 
     @staticmethod
     def _launch_benchmark(
@@ -627,65 +957,112 @@ class BenchmarkManager:
 
         self._reap_deleted_active_benchmark(listed_ids)
 
+    def _check_reap_status(
+        self, benchmark_id: int, benchmark: Optional[Benchmark]
+    ) -> Tuple[bool, Optional[dict]]:
+        """Query the server to confirm whether the active execution ended."""
+        client = self._clientset.http_client.get_httpx_client()
+        try:
+            resp = client.get(f"/benchmarks/{benchmark_id}")
+            if resp.status_code == 404:
+                return True, None
+            if resp.status_code != 200:
+                return False, None
+            result = resp.json()
+        except Exception as e:
+            logger.debug("Could not confirm active benchmark %s: %s", benchmark_id, e)
+            return False, None
+
+        if not isinstance(result, dict) or "state" not in result:
+            return False, None
+        still_running = (
+            result.get("state") == BenchmarkStateEnum.RUNNING
+            and result.get("worker_id") == self._worker_id
+            and (
+                benchmark is None
+                or result.get("run_id") == getattr(benchmark, "run_id", None)
+            )
+        )
+        return (not still_running), result
+
+    def _finalize_reaped_benchmark(
+        self, benchmark: Benchmark, result: Optional[dict]
+    ) -> None:
+        """Finalize partial analysis and retain logs for a confirmed ended run."""
+        same_execution = (
+            result is not None
+            and result.get("worker_id") == self._worker_id
+            and result.get("run_id") == getattr(benchmark, "run_id", None)
+        )
+        if not same_execution:
+            return
+        state = result.get("state")
+        if state in (BenchmarkStateEnum.STOPPED, BenchmarkStateEnum.ERROR):
+            try:
+                self._finalize_partial_analysis(benchmark)
+            except Exception as error:
+                logger.warning(
+                    "Failed to finalize partial analysis for benchmark %s: %s",
+                    benchmark.id,
+                    error,
+                )
+        if state in (
+            BenchmarkStateEnum.STOPPED,
+            BenchmarkStateEnum.ERROR,
+            BenchmarkStateEnum.COMPLETED,
+        ):
+            try:
+                self._dump_benchmark_logs_to_file(benchmark)
+            except Exception as error:
+                logger.warning(
+                    "Failed to retain logs for benchmark %s: %s",
+                    benchmark.id,
+                    error,
+                )
+
     def _reap_deleted_active_benchmark(self, listed_ids: Set[int]):
-        """Release the queue when the active run's row has been deleted.
-
-        `_active_benchmark_id` is what serializes runs on this worker: while it
-        is set, `_benchmark_queue_worker` pops nothing. Every way a run ends
-        clears it through `_stop_benchmark`, and a delete does too — via the
-        DELETED watch event, if that event is seen. It is not always: a watch
-        that was disconnected, reconnecting, or replaying when the row was
-        deleted never delivers it, and then nothing revisits the run, because
-        this poll lists rows FROM the server and a deleted row is absent from
-        every later tick. The worker keeps an active id for a benchmark that no
-        longer exists and its queue is stalled for good, while the worker, its
-        GPUs and its instances all keep reporting healthy.
-
-        So ask about it directly — but only when the run is missing from the
-        RUNNING page above, which costs nothing in the normal case, and only act
-        on a definitive 404. A transport error must never look like a deletion,
-        or a server blip would tear down a perfectly healthy run.
-        """
+        """Release the slot once the Server confirms the active run ended."""
         benchmark_id = self._active_benchmark_id
         if benchmark_id is None or benchmark_id in listed_ids:
             return
 
-        client = self._clientset.http_client.get_httpx_client()
-        try:
-            resp = client.get(f"/benchmarks/{benchmark_id}")
-        except Exception as e:
-            logger.debug(
-                f"Could not check whether benchmark {benchmark_id} still exists: {e}"
-            )
-            return
-        if resp.status_code != 404:
-            # Either it is still there (any other state than RUNNING — queued,
-            # just-stopped, mid-transition) or the server could not answer. Both
-            # are somebody else's business.
-            return
-
-        logger.warning(
-            f"Active benchmark {benchmark_id} no longer exists on the server. "
-            "Tearing it down locally so the queue can move on."
-        )
         benchmark = self._benchmark_by_id.get(benchmark_id)
-        if benchmark is not None:
-            self._stop_benchmark(benchmark)
+        should_reap, result = self._check_reap_status(benchmark_id, benchmark)
+        if not should_reap or not self._claim_teardown(benchmark_id):
             return
+        try:
+            if (
+                self._active_benchmark_id != benchmark_id
+                or self._benchmark_by_id.get(benchmark_id) is not benchmark
+            ):
+                return
 
-        # No row object to name the workload with, so the full teardown is not
-        # available. Release the queue anyway — a leaked container is recoverable
-        # and stated in the log; a stalled queue is neither.
-        if process := self._provisioning_processes.pop(benchmark_id, None):
-            try:
-                terminate_multiprocessing_process(process)
-            except Exception as e:
-                logger.error(
-                    "Failed to terminate the provisioning process of benchmark "
-                    f"{benchmark_id}: {e}"
-                )
-        self._clear_active_benchmark(benchmark_id)
-        self._record_teardown(benchmark_id)
+            logger.warning(
+                "Active benchmark %s ended on the server. Releasing its queue slot.",
+                benchmark_id,
+            )
+            if benchmark is not None:
+                self._finalize_reaped_benchmark(benchmark, result)
+                if self._benchmark_by_id.get(benchmark_id) is not benchmark:
+                    return
+                self._stop_benchmark(benchmark)
+                return
+
+            # No row object to name the workload with, so the full teardown is not
+            # available. Release the queue anyway — a leaked container is recoverable
+            # and stated in the log; a stalled queue is neither.
+            if process := self._provisioning_processes.pop(benchmark_id, None):
+                try:
+                    terminate_multiprocessing_process(process)
+                except Exception as e:
+                    logger.error(
+                        "Failed to terminate the provisioning process of benchmark "
+                        f"{benchmark_id}: {e}"
+                    )
+            self._clear_active_benchmark(benchmark_id)
+            self._record_teardown(benchmark_id)
+        finally:
+            self._release_teardown_claim(benchmark_id)
 
     def _sync_single_benchmark_state(self, benchmark: Benchmark):
         """Synchronize a single benchmark's state."""
@@ -1876,22 +2253,53 @@ class BenchmarkManager:
         self._active_benchmark_id = benchmark_id
         self._active_benchmark_started_at = time.time()
 
-    def _record_teardown(self, benchmark_id: int):
-        """Remember that this benchmark's teardown has run.
+    def _get_teardown_lock(self) -> threading.Lock:
+        lock = getattr(self, "_teardown_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            self._teardown_lock = lock
+        return lock
 
-        Plain dict mutation on purpose: this is reached from the sync thread as
-        well as the event loop, and the module's other shared state takes the
-        same approach (see `_stop_benchmark` on why `_queue_lock` cannot cover
-        the thread). A lost race here costs one extra teardown, which is the
-        behaviour we already had, never a missed one.
-        """
-        self._torn_down_ids.pop(benchmark_id, None)
-        self._torn_down_ids[benchmark_id] = None
-        while len(self._torn_down_ids) > _TEARDOWN_MEMO_LIMIT:
-            self._torn_down_ids.popitem(last=False)
+    def _claim_teardown(self, benchmark_id: int) -> bool:
+        lock = self._get_teardown_lock()
+        claims = getattr(self, "_teardown_claims", None)
+        if claims is None:
+            claims = set()
+            self._teardown_claims = claims
+        with lock:
+            if benchmark_id in claims or self._is_torn_down(benchmark_id):
+                return False
+            claims.add(benchmark_id)
+            return True
+
+    def _release_teardown_claim(self, benchmark_id: int) -> None:
+        lock = getattr(self, "_teardown_lock", None)
+        claims = getattr(self, "_teardown_claims", None)
+        if lock is None or claims is None:
+            return
+        with lock:
+            claims.discard(benchmark_id)
+
+    def _clear_teardown(self, benchmark_id: int) -> None:
+        with self._get_teardown_lock():
+            torn_down = getattr(self, "_torn_down_ids", None)
+            if torn_down is not None:
+                torn_down.pop(benchmark_id, None)
+
+    def _record_teardown(self, benchmark_id: int):
+        """Remember that this benchmark's teardown has run."""
+        with self._get_teardown_lock():
+            torn_down = getattr(self, "_torn_down_ids", None)
+            if torn_down is None:
+                return
+            torn_down.pop(benchmark_id, None)
+            torn_down[benchmark_id] = None
+            while len(torn_down) > _TEARDOWN_MEMO_LIMIT:
+                torn_down.popitem(last=False)
 
     def _is_torn_down(self, benchmark_id: int) -> bool:
-        return benchmark_id in self._torn_down_ids
+        torn_down = getattr(self, "_torn_down_ids", None)
+        return bool(torn_down and benchmark_id in torn_down)
 
     def _clear_active_benchmark(self, benchmark_id: int):
         if self._active_benchmark_id == benchmark_id:
