@@ -751,3 +751,68 @@ def test_store_usage_metrics_loads_lora_base_model_by_id(monkeypatch):
     assert "name in" in sql
     assert "id in" in sql
     assert "1" in sql
+
+
+def test_store_usage_metrics_skips_principal_query_when_anonymous_only(monkeypatch):
+    class _FakeSession:
+        def __init__(self):
+            self.added = []
+            self.committed = False
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+        async def commit(self):
+            self.committed = True
+
+        async def rollback(self):
+            pass
+
+        def add(self, obj):
+            self.added.append(obj)
+
+    fake_session = _FakeSession()
+    monkeypatch.setattr(
+        "gpustack.server.metrics_collector.async_session",
+        lambda: fake_session,
+    )
+    model = _fake_model(1, "qwen3")
+    monkeypatch.setattr(Model, "all_by_fields", AsyncMock(return_value=[model]))
+    principal_query = AsyncMock(return_value=[])
+    monkeypatch.setattr(
+        "gpustack.server.metrics_collector.Principal.all_by_fields",
+        principal_query,
+    )
+    for class_path in (
+        "gpustack.server.metrics_collector.ModelProvider.all_by_fields",
+        "gpustack.server.metrics_collector.ApiKey.all_by_fields",
+        "gpustack.server.metrics_collector.ModelRoute.all_by_fields",
+        "gpustack.server.metrics_collector.Cluster.all_by_fields",
+    ):
+        monkeypatch.setattr(class_path, AsyncMock(return_value=[]))
+    upsert_usage = AsyncMock()
+    monkeypatch.setattr(
+        "gpustack.server.metrics_collector.create_or_update_model_usage",
+        upsert_usage,
+    )
+
+    metric = ModelUsageMetrics(
+        model="qwen3",
+        model_id=1,
+        user_id=None,
+        access_key=None,
+        input_token=10,
+        output_token=5,
+        total_token=15,
+    )
+    asyncio.run(store_usage_metrics([metric], [metric]))
+
+    principal_query.assert_not_awaited()
+    assert upsert_usage.await_count == 1
+    assert upsert_usage.await_args.args[1].user_id is None
+    assert len(fake_session.added) == 1
+    assert fake_session.added[0].user_id is None
+    assert fake_session.committed is True

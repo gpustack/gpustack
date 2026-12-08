@@ -223,6 +223,9 @@ class Config(WorkerConfig, BaseSettings):
         grafana_cache_service_dashboard_uid: Grafana dashboard UID for cache service dashboard.
         gateway_plugin_server_url: URL to fetch gateway plugin manifest for embedded gateway.
         shuihua_api_base_url: Base URL of the Shuihua API.
+        openai_public_access: Allow unauthenticated access to PUBLIC model routes
+            on server ``/v1``, ``/v1-openai``, and ``/v1/rerank`` endpoints.
+            Off by default; set ``GPUSTACK_OPENAI_PUBLIC_ACCESS=true`` to opt in.
     """
 
     # Server options
@@ -259,6 +262,7 @@ class Config(WorkerConfig, BaseSettings):
     disable_metrics: bool = False
     disable_update_check: bool = False
     disable_openapi_docs: bool = False
+    openai_public_access: bool = False
     update_check_url: Optional[str] = None
     ota_server_url: Optional[str] = None
     model_catalog_file: Optional[str] = None

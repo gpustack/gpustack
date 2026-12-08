@@ -2976,3 +2976,132 @@ async def test_proxy_auth_rejects_missing_or_non_bearer_credentials(
 
     assert not await authenticate_proxy_request_headers(headers)
     lookup.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_resolve_optional_caller_no_credentials(monkeypatch):
+    from gpustack.api.auth import resolve_optional_caller
+
+    request = _make_request(headers={})
+    caller = await resolve_optional_caller(request)
+
+    assert caller.user is None
+    assert caller.api_key is None
+    assert caller.has_credentials is False
+    assert caller.error is None
+    assert not hasattr(request.state, "user")
+
+
+@pytest.mark.asyncio
+async def test_resolve_optional_caller_invalid_bearer_records_error_without_state(
+    monkeypatch,
+):
+    from gpustack.api.auth import (
+        UnauthorizedException,
+        credentials_exception,
+        get_optional_caller,
+    )
+
+    async def _reject(*args, **kwargs):
+        raise credentials_exception()
+
+    monkeypatch.setattr("gpustack.api.auth.authenticate_request", _reject)
+    request = _make_request(headers={"authorization": "Bearer 12"})
+
+    caller = await get_optional_caller(request)
+
+    assert caller.user is None
+    assert caller.api_key is None
+    assert caller.has_credentials is True
+    assert isinstance(caller.error, UnauthorizedException)
+    assert request.state.auth_error is caller.error
+    assert not hasattr(request.state, "user")
+    assert not hasattr(request.state, "api_key")
+
+
+@pytest.mark.asyncio
+async def test_resolve_optional_caller_gateway_assertion_flag(monkeypatch):
+    from gpustack.api.auth import (
+        GATEWAY_ASSERTED_ACCESS_KEY_HEADER,
+        resolve_optional_caller,
+    )
+
+    api_key = _api_token_double(access_key="3192253c1f4a9b7e", deleted_at=None)
+    expected_user = _principal_double()
+    _install_key_lookups(monkeypatch, api_key=api_key, user=expected_user)
+
+    async def _fail_if_called(*args, **kwargs):
+        raise AssertionError("assertion bypass should skip authenticate_request")
+
+    headers = {
+        GATEWAY_AUTH_TOKEN_HEADER: _GATEWAY_TOKEN,
+        GATEWAY_ASSERTED_ACCESS_KEY_HEADER: "3192253c1f4a9b7e",
+    }
+
+    # Default allow_gateway_assertion=False (used by /v1/*) ignores assertion headers.
+    direct_req = _asserted_request(headers)
+    direct_caller = await resolve_optional_caller(direct_req)
+    assert direct_caller.user is None
+    assert direct_caller.has_credentials is False
+
+    # Token-auth sets allow_gateway_assertion=True and accepts the gateway assertion.
+    monkeypatch.setattr("gpustack.api.auth.async_session", lambda: _DummyCtx())
+    token_req = _asserted_request(headers)
+    token_caller = await resolve_optional_caller(
+        token_req,
+        session=_SessionDouble(),
+        allow_gateway_assertion=True,
+        authenticator=_fail_if_called,
+    )
+    assert token_caller.user is expected_user
+    assert token_caller.api_key is api_key
+    assert token_caller.identity_asserted is True
+
+
+class _DummyCtx:
+    async def __aenter__(self):
+        return _SessionDouble()
+
+    async def __aexit__(self, *exc):
+        return False
+
+
+@pytest.mark.asyncio
+async def test_resolve_optional_caller_reuses_existing_request_state_user():
+    from gpustack.api.auth import resolve_optional_caller
+
+    user = _principal_double()
+    api_key = _api_token_double()
+    request = _make_request(headers={})
+    request.state.user = user
+    request.state.api_key = api_key
+
+    caller = await resolve_optional_caller(request)
+
+    assert caller.user is user
+    assert caller.api_key is api_key
+    assert caller.has_credentials is True
+    assert caller.error is None
+
+
+@pytest.mark.asyncio
+async def test_resolve_optional_caller_valid_api_key(monkeypatch):
+    from gpustack.api.auth import resolve_optional_caller
+
+    user = _principal_double()
+    api_key = _api_token_double()
+
+    async def _accept(request, **kwargs):
+        request.state.user = user
+        request.state.api_key = api_key
+        return user
+
+    monkeypatch.setattr("gpustack.api.auth.authenticate_request", _accept)
+    request = _make_request(headers={"authorization": "Bearer gpustack_ak_sk"})
+
+    caller = await resolve_optional_caller(request)
+
+    assert caller.user is user
+    assert caller.api_key is api_key
+    assert caller.has_credentials is True
+    assert caller.error is None

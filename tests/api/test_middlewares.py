@@ -22,10 +22,11 @@ from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
 from gpustack.api import middlewares
-from gpustack.api.auth import get_current_user
+from gpustack.api.auth import get_current_user, get_optional_caller
 from gpustack.api.exceptions import ForbiddenException, NotFoundException
 from gpustack.logging import _ApplicationLogFormatter
 from gpustack.schemas.config import GatewayModeEnum
+from gpustack.schemas.model_usage import OperationEnum
 from gpustack.server.app import create_app
 
 
@@ -272,7 +273,7 @@ def test_native_rejection_has_trace_and_access_log(
     async def reject():
         raise HTTPException(status_code=401, detail="sensitive error message")
 
-    app.dependency_overrides[get_current_user] = reject
+    app.dependency_overrides[get_optional_caller] = reject
     headers = {"Authorization": "sensitive credential", "tracestate": "vendor=secret"}
     if traceparent is not None:
         headers["traceparent"] = traceparent
@@ -460,7 +461,7 @@ def test_native_requests_do_not_share_a_caller_selected_trace_id(config):
     async def reject():
         raise HTTPException(status_code=401, detail="Unauthorized")
 
-    app.dependency_overrides[get_current_user] = reject
+    app.dependency_overrides[get_optional_caller] = reject
     client = TestClient(app)
     for _ in range(2):
         assert (
@@ -558,3 +559,39 @@ async def test_inference_errors_do_not_send_another_response(started, error):
         assert messages[1]["more_body"] is True
     else:
         assert messages == []
+
+
+@pytest.mark.asyncio
+async def test_record_model_usage_allows_anonymous_caller(monkeypatch):
+    recorded = []
+
+    async def _fake_accumulate(metrics):
+        recorded.extend(metrics)
+
+    resolve_org = AsyncMock(return_value="42")
+    monkeypatch.setattr(middlewares, "accumulate_gateway_metrics", _fake_accumulate)
+    monkeypatch.setattr(middlewares, "_resolve_direct_consumer_org", resolve_org)
+
+    request = SimpleNamespace(
+        state=SimpleNamespace(
+            model=SimpleNamespace(id=1, name="qwen3", cluster_id=2),
+            model_route_id=9,
+        ),
+        headers={"x-organization-id": "42"},
+    )
+    usage = SimpleNamespace(
+        total_tokens=15,
+        prompt_tokens=10,
+        completion_tokens=5,
+        prompt_tokens_details=None,
+    )
+
+    await middlewares.record_model_usage(request, usage, OperationEnum.CHAT_COMPLETION)
+
+    resolve_org.assert_not_awaited()
+    assert len(recorded) == 1
+    metric = recorded[0]
+    assert metric.user_id is None
+    assert metric.access_key is None
+    assert metric.organization_id is None
+    assert metric.model_route_id == 9

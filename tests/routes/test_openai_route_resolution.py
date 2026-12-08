@@ -6,8 +6,10 @@ import pytest
 from fastapi import FastAPI, Request
 from httpx import ASGITransport, AsyncClient
 
+from gpustack.api.auth import OptionalCaller
 from gpustack.api.exceptions import NotFoundException, ServiceUnavailableException
 from gpustack.routes import openai as openai_route
+from gpustack.schemas.models import AccessPolicyEnum
 from tests.utils.mock import mock_async_session
 
 
@@ -45,6 +47,7 @@ def _request():
     request = MagicMock()
     request.url.path = "/v1-openai/chat/completions"
     request.receive = AsyncMock(side_effect=asyncio.Event().wait)
+    request.state = SimpleNamespace(api_key=None)
     return request
 
 
@@ -55,7 +58,8 @@ async def test_unknown_model_name_is_not_found(monkeypatch):
 
     with pytest.raises(NotFoundException) as exc:
         await openai_route.proxy_request_by_model(
-            request=_request(), user=SimpleNamespace(id=1)
+            request=_request(),
+            caller=OptionalCaller(user=SimpleNamespace(id=1), has_credentials=True),
         )
 
     assert exc.value.status_code == 404
@@ -72,11 +76,17 @@ async def test_deployed_model_with_no_active_target_is_unavailable(monkeypatch):
     ``resolve_route_targets``. Returning 404 there tells the client a deployed
     model no longer exists and that retrying is pointless. It has to be 503.
     """
-    _stub_resolution(monkeypatch, route=SimpleNamespace(id=7, name="qwen3"))
+    _stub_resolution(
+        monkeypatch,
+        route=SimpleNamespace(
+            id=7, name="qwen3", access_policy=AccessPolicyEnum.AUTHED
+        ),
+    )
 
     with pytest.raises(ServiceUnavailableException) as exc:
         await openai_route.proxy_request_by_model(
-            request=_request(), user=SimpleNamespace(id=1)
+            request=_request(),
+            caller=OptionalCaller(user=SimpleNamespace(id=1), has_credentials=True),
         )
 
     assert exc.value.status_code == 503
@@ -158,14 +168,16 @@ async def test_proxy_preserves_api_path_and_selects_rank_owner(
 
         with pytest.raises(InternalServerErrorException) as error:
             await openai_route.proxy_request_by_model(
-                request=_request(), user=SimpleNamespace(id=1)
+                request=_request(),
+                caller=OptionalCaller(user=SimpleNamespace(id=1), has_credentials=True),
             )
         assert error.value.message == f"Worker with ID {2 if managed else 1} not found"
         forward.assert_not_awaited()
         return
     caplog.set_level('DEBUG', logger=openai_route.__name__)
     await openai_route.proxy_request_by_model(
-        request=_request(), user=SimpleNamespace(id=1)
+        request=_request(),
+        caller=OptionalCaller(user=SimpleNamespace(id=1), has_credentials=True),
     )
     expected_port = 41001 if managed else 41000
     assert f'Worker {2 if managed else 1} at 10.0.0.2:{expected_port}' in caplog.text
@@ -269,7 +281,8 @@ async def test_server_proxy_sends_component_specific_payload(
             request.app.state.http_client = client
             request.app.state.http_client_no_proxy = client
             response = await openai_route.proxy_request_by_model(
-                request, SimpleNamespace(id=1)
+                request,
+                OptionalCaller(user=SimpleNamespace(id=1), has_credentials=True),
             )
     assert response.status_code == status
     assert json.loads(response.body) == {'message': 'native response'}
