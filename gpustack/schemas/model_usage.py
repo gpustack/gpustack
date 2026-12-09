@@ -21,7 +21,7 @@ class OperationEnum(str, Enum):
     RERANK = "rerank"
     IMAGE_GENERATION = "image_generation"
     AUDIO_SPEECH = "audio_speech"
-    AUDIO_TRANSCRIPTION = "audit_transcription"
+    AUDIO_TRANSCRIPTION = "audio_transcription"
 
 
 class ModelUsage(SQLModel, ActiveRecordMixin, table=True):
@@ -80,10 +80,11 @@ class ModelUsage(SQLModel, ActiveRecordMixin, table=True):
     request_count: int = Field(
         default=..., sa_column=Column(BigInteger, nullable=False)
     )
-    # Media generation units — see ``ImageUsage`` in ``gpustack/schemas/images.py``
-    # for how they are derived. Image generation is billed per image (and per
-    # resolution tier), not per token, so these are the quantities that make
-    # an ``image_generation`` row meaningful; they stay 0 for text operations.
+    # Media generation units — see ``ImageRequestParams`` and
+    # ``compute_image_usage`` in ``gpustack/schemas/images.py`` for how they
+    # are derived. Image generation is metered per image and per pixel, not
+    # per token, so these are the quantities that make an
+    # ``image_generation`` row meaningful; they stay 0 for text operations.
     image_count: int = Field(
         default=0,
         sa_column=Column(BigInteger, nullable=False, default=0, server_default='0'),
