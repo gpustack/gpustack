@@ -5,6 +5,7 @@ from gpustack.schemas.images import (
     compute_image_usage,
     finished_image_indexes,
     parse_image_size,
+    terminal_image_count,
 )
 from gpustack.schemas.model_usage import USAGE_QUANTITY_MAX
 
@@ -101,3 +102,48 @@ def test_empty_response_records_no_images():
     params = ImageRequestParams(n=2, size="512x512")
 
     assert compute_image_usage(params, generated_count=0) == (0, 0)
+
+
+@pytest.mark.parametrize(
+    "params, pixels_per_image",
+    [
+        # SGLang diffusion renders width x height when given, not size.
+        ({"size": "1024x1024", "width": 512, "height": 768}, 512 * 768),
+        # Each side overrides only its own half of size.
+        ({"size": "1024x1024", "width": 512}, 512 * 1024),
+        ({"size": "1024x1024", "height": 768}, 1024 * 768),
+        ({"width": 640, "height": 480}, 640 * 480),
+        # Multipart forms carry them as strings.
+        ({"size": "1024x1024", "width": "512", "height": "768"}, 512 * 768),
+        # One side and no size is not a pixel size.
+        ({"width": 512}, 0),
+        # Unusable values fall back to size.
+        ({"size": "1024x1024", "width": 0, "height": -1}, 1024 * 1024),
+        ({"size": "1024x1024", "width": "wide", "height": None}, 1024 * 1024),
+        ({"size": "1024x1024", "width": True}, 1024 * 1024),
+        ({"size": "auto", "width": 512, "height": 512}, 512 * 512),
+    ],
+)
+def test_explicit_width_and_height_win_over_size(params, pixels_per_image):
+    request = ImageRequestParams.from_mapping({"n": 2, **params})
+
+    assert compute_image_usage(request) == (2, 2 * pixels_per_image)
+
+
+@pytest.mark.parametrize(
+    "chunk, expected",
+    [
+        # vLLM-Omni: one final frame with every image, no finish_reason.
+        ({"type": "image", "data": [{"b64_json": "a"}, {"b64_json": "b"}]}, 2),
+        ({"type": "image", "data": []}, 0),
+        ({"type": "image", "data": "nope"}, 0),
+        ({"type": "ar_delta", "delta": "a cat"}, 0),
+        # OpenAI: one completed event per image.
+        ({"type": "image_generation.completed", "b64_json": "a"}, 1),
+        ({"type": "image_edit.completed", "b64_json": "a"}, 1),
+        ({"type": "image_generation.partial_image", "b64_json": "a"}, 0),
+        ({"data": [{"index": 0, "finish_reason": "stop"}]}, 0),
+    ],
+)
+def test_terminal_image_count(chunk, expected):
+    assert terminal_image_count(chunk) == expected

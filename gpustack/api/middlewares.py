@@ -4,7 +4,7 @@ import json
 import logging
 import re
 import time
-from typing import Optional, Set, Type, Union
+from typing import Any, Optional, Set, Type, Union
 from uuid import uuid4
 from fastapi import Request, Response, status
 from fastapi.responses import (
@@ -14,6 +14,7 @@ from fastapi.responses import (
     PlainTextResponse,
 )
 from jwt import DecodeError, ExpiredSignatureError
+from pydantic import ValidationError
 from starlette._utils import get_route_path
 from starlette.datastructures import MutableHeaders
 from starlette.middleware.base import BaseHTTPMiddleware
@@ -38,6 +39,7 @@ from gpustack.schemas.images import (
     ImagesResponse,
     compute_image_usage,
     finished_image_indexes,
+    terminal_image_count,
 )
 from gpustack.schemas.model_usage import OperationEnum
 from gpustack.schemas.api_keys import ApiKey
@@ -504,6 +506,12 @@ async def handle_streaming_response(
     )
 
 
+# Final image frames without ``finish_reason``; see terminal_image_count.
+_FINAL_IMAGE_FRAME = re.compile(
+    r'"type"\s*:\s*"image(?:_generation\.completed|_edit\.completed)?"'
+)
+
+
 async def _record_streamed_image_usage(request: Request, status_code: int) -> None:
     """Meter an image generation stream that reached its end.
 
@@ -532,7 +540,7 @@ async def _record_streamed_image_usage(request: Request, status_code: int) -> No
             usage,
             OperationEnum.IMAGE_GENERATION,
             generated_image_count=generated_image_count,
-            completed=usage is not None or (done and not failed),
+            completed=done and not failed,
         )
     except Exception as e:
         logger.error("Error recording streamed image usage (%s)", type(e).__name__)
@@ -547,8 +555,15 @@ def _track_streamed_images(request: Request, data: str) -> None:
         return
     if not isinstance(payload, dict):
         return
-    if "error" in payload:
+    # Some backends send ``"error": null`` on every chunk.
+    if payload.get("error"):
         request.state.image_stream_failed = True
+    delivered = terminal_image_count(payload)
+    if delivered:
+        request.state.streamed_images_delivered = (
+            getattr(request.state, "streamed_images_delivered", 0) + delivered
+        )
+        return
     # No set until an image finishes, so a clean stream can fall back to ``n``.
     finished_indexes = finished_image_indexes(payload)
     if not finished_indexes:
@@ -566,7 +581,41 @@ def _streamed_image_count(request: Request) -> Optional[int]:
     ``None`` lets the metering of a clean stream fall back to the requested ``n``.
     """
     finished = getattr(request.state, "streamed_images_finished", None)
-    return None if finished is None else len(finished)
+    delivered = getattr(request.state, "streamed_images_delivered", None)
+    if finished is None and delivered is None:
+        return None
+    return len(finished or ()) + (delivered or 0)
+
+
+def _scan_image_event(request: Request, data: str) -> None:
+    """Track an image stream event that can finish an image or fail it.
+
+    Base64 progress chunks are skipped unparsed.
+    """
+    if (
+        '"finish_reason"' in data
+        or '"error"' in data
+        or _FINAL_IMAGE_FRAME.search(data)
+    ):
+        _track_streamed_images(request, data)
+
+
+def _keep_image_event_usage(
+    request: Request, operation: OperationEnum, response_dict: Any
+) -> bool:
+    """Keep the usage of an image event that is not an image chunk.
+
+    OpenAI's ``image_*.completed`` events carry usage in their own shape. The
+    usage still marks the stream as finished.
+
+    Returns:
+        Whether the event was an image stream event and was handled.
+    """
+    if operation != OperationEnum.IMAGE_GENERATION:
+        return False
+    if isinstance(response_dict, dict) and response_dict.get("usage"):
+        request.state.image_stream_usage = response_dict["usage"]
+    return True
 
 
 async def process_chunk(
@@ -592,16 +641,19 @@ async def process_chunk(
             yield "data: [DONE]\n\n".encode("utf-8")
             continue
 
-        # Skip parsing base64 chunks that cannot finish an image or fail.
-        if operation == OperationEnum.IMAGE_GENERATION and (
-            '"finish_reason"' in data or '"error"' in data
-        ):
-            _track_streamed_images(request, data)
+        if operation == OperationEnum.IMAGE_GENERATION:
+            _scan_image_event(request, data)
 
         if '"usage":' in data:
             response_dict = json.loads(data)
             _capture_pd_coordinator_id(request, response_dict)
-            response_chunk = response_class(**response_dict)
+            try:
+                response_chunk = response_class(**response_dict)
+            except ValidationError:
+                if not _keep_image_event_usage(request, operation, response_dict):
+                    raise
+                yield f"{line}\n\n".encode("utf-8")
+                continue
 
             if is_usage_chunk(response_chunk):
                 if operation == OperationEnum.IMAGE_GENERATION:

@@ -408,3 +408,131 @@ async def test_progress_only_image_chunks_are_not_parsed(captured_metrics, monke
     assert len(parsed) == 1
     (metric,) = captured_metrics
     assert metric.image_count == 1
+
+
+def _omni_final_frame(images):
+    """vLLM-Omni's last streamed frame: every image, no finish_reason."""
+    return {
+        "object": "image.edit.chunk",
+        "type": "image",
+        "data": [{"b64_json": "abc", "url": None} for _ in range(images)],
+        "created": 1,
+        "model": "hunyuan",
+    }
+
+
+_OMNI_AR_DELTA = {
+    "object": "image.edit.chunk",
+    "type": "ar_delta",
+    "delta": "A close-up photo",
+    "index": 0,
+    "created": 1,
+}
+
+
+async def _meter(params, events):
+    request = _streaming_request(params)
+    response = await middlewares.process_request(
+        request, _SSEStream(events), ImagesResponse, OperationEnum.IMAGE_GENERATION
+    )
+    return await _drain(response)
+
+
+@pytest.mark.asyncio
+async def test_omni_final_frame_counts_its_images(captured_metrics):
+    await _meter(
+        ImageRequestParams(n=3, size="512x512"),
+        [_OMNI_AR_DELTA, _omni_final_frame(2), "[DONE]"],
+    )
+
+    (metric,) = captured_metrics
+    assert metric.image_count == 2
+    assert metric.image_pixel_count == 2 * 512 * 512
+    assert metric.completed is True
+
+
+@pytest.mark.asyncio
+async def test_error_after_omni_final_frame_meters_its_images(captured_metrics):
+    await _meter(
+        ImageRequestParams(n=3, size="512x512"),
+        [_OMNI_AR_DELTA, _omni_final_frame(2), _STREAM_ERROR, "[DONE]"],
+    )
+
+    (metric,) = captured_metrics
+    assert metric.image_count == 2
+    assert metric.completed is False
+
+
+@pytest.mark.asyncio
+async def test_omni_error_before_any_image_is_not_metered(captured_metrics):
+    error = {"object": "error", "created": 1, "error": {"message": "x", "code": 500}}
+    await _meter(
+        ImageRequestParams(n=3, size="512x512"), [_OMNI_AR_DELTA, error, "[DONE]"]
+    )
+
+    assert captured_metrics == []
+
+
+def _openai_completed(kind="image_generation.completed"):
+    return {
+        "type": kind,
+        "b64_json": "abc",
+        "created_at": 1,
+        "size": "1024x1024",
+        "usage": {"input_tokens": 10, "output_tokens": 20, "total_tokens": 30},
+    }
+
+
+@pytest.mark.asyncio
+async def test_openai_completed_events_count_one_image_each(captured_metrics):
+    partial = {"type": "image_generation.partial_image", "b64_json": "ab"}
+    events = [partial, _openai_completed(), partial, _openai_completed()]
+
+    chunks = await _meter(ImageRequestParams(n=4, size="1024x1024"), events)
+
+    (metric,) = captured_metrics
+    assert metric.image_count == 2
+    assert metric.image_pixel_count == 2 * 1024 * 1024
+    assert metric.completed is True
+    # Passed through once each, untouched.
+    assert len(chunks) == len(events)
+    assert [json.loads(c.decode()[len("data: ") :]) for c in chunks] == events
+
+
+@pytest.mark.asyncio
+async def test_error_after_an_openai_completed_event_is_incomplete(
+    captured_metrics,
+):
+    await _meter(
+        ImageRequestParams(n=2, size="1024x1024"),
+        [_openai_completed("image_edit.completed"), _STREAM_ERROR],
+    )
+
+    (metric,) = captured_metrics
+    assert metric.image_count == 1
+    assert metric.completed is False
+
+
+@pytest.mark.asyncio
+async def test_null_error_does_not_fail_a_clean_stream(captured_metrics):
+    progress = {
+        "created": 1,
+        "object": "image.chunk",
+        "data": [{"index": 0, "object": "image", "progress": 50.0}],
+        "error": None,
+    }
+    await _meter(ImageRequestParams(n=2, size="512x512"), [progress, "[DONE]"])
+
+    (metric,) = captured_metrics
+    assert metric.image_count == 2
+    assert metric.completed is True
+
+
+@pytest.mark.asyncio
+async def test_null_error_on_finished_images_keeps_them_complete(captured_metrics):
+    finished = {**_image_event(0, "stop", 100.0), "error": None}
+    await _meter(ImageRequestParams(n=1, size="512x512"), [finished, "[DONE]"])
+
+    (metric,) = captured_metrics
+    assert metric.image_count == 1
+    assert metric.completed is True

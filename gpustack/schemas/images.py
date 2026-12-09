@@ -50,6 +50,10 @@ class ImageRequestParams:
 
     n: int = 1
     size: Optional[str] = None
+    # Explicit ``width`` / ``height`` override the matching side of ``size``
+    # (SGLang diffusion does this), so they are kept separately.
+    width: Optional[int] = None
+    height: Optional[int] = None
 
     @classmethod
     def from_mapping(cls, params: Optional[Mapping[str, Any]]) -> "ImageRequestParams":
@@ -68,7 +72,35 @@ class ImageRequestParams:
         except (TypeError, ValueError):
             n = 1
         size = params.get("size")
-        return cls(n=max(n, 1), size=size if isinstance(size, str) else None)
+        return cls(
+            n=max(n, 1),
+            size=size if isinstance(size, str) else None,
+            width=_positive_int(params.get("width")),
+            height=_positive_int(params.get("height")),
+        )
+
+    def dimensions(self) -> Optional[Tuple[int, int]]:
+        """The rendered ``(width, height)``, or ``None`` when not concrete.
+
+        ``width`` / ``height`` win over the matching side of ``size``.
+        """
+        width, height = parse_image_size(self.size) or (None, None)
+        width = self.width or width
+        height = self.height or height
+        if width is None or height is None:
+            return None
+        return width, height
+
+
+def _positive_int(value: Any) -> Optional[int]:
+    """A positive integer request field (JSON number or form string), else None."""
+    if isinstance(value, bool):
+        return None
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        return None
+    return number if number > 0 else None
 
 
 def parse_image_size(size: Optional[str]) -> Optional[Tuple[int, int]]:
@@ -105,13 +137,13 @@ def compute_image_usage(
 
     Returns:
         ``(image_count, image_pixel_count)``. The pixel count is 0 when the
-        size is not a concrete ``WIDTHxHEIGHT``.
+        request names no concrete width and height.
     """
     params = params or ImageRequestParams()
     count = generated_count if generated_count is not None else params.n
     # ``n`` is client input: bound it to what the usage columns can hold.
     count = min(max(count, 0), USAGE_QUANTITY_MAX)
-    dimensions = parse_image_size(params.size)
+    dimensions = params.dimensions()
     if dimensions is None:
         return count, 0
     width, height = dimensions
@@ -138,3 +170,32 @@ def finished_image_indexes(chunk: Mapping[str, Any]) -> List[int]:
         for item in data
         if isinstance(item, Mapping) and item.get("finish_reason")
     ]
+
+
+# OpenAI's streamed image events: one per finished image, no ``data`` list.
+_COMPLETED_IMAGE_EVENTS = frozenset(
+    {"image_generation.completed", "image_edit.completed"}
+)
+
+
+def terminal_image_count(chunk: Mapping[str, Any]) -> int:
+    """Images delivered by a final image frame that has no ``finish_reason``.
+
+    vLLM-Omni ends a stream with one ``{"type": "image", "data": [...]}``
+    frame holding every image; OpenAI sends one ``image_*.completed`` event
+    per image. Neither marks images with ``finish_reason``.
+
+    Args:
+        chunk: One decoded ``data:`` payload of an image generation stream.
+
+    Returns:
+        The number of images the frame delivers, 0 for any other chunk.
+    """
+    kind = chunk.get("type")
+    if kind in _COMPLETED_IMAGE_EVENTS:
+        return 1
+    if kind == "image":
+        data = chunk.get("data")
+        if isinstance(data, list):
+            return sum(1 for item in data if isinstance(item, Mapping))
+    return 0

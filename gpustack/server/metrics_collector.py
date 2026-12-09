@@ -115,6 +115,10 @@ class ModelUsageMetrics(BaseModel):
     # None when the gateway report doesn't carry it; middleware-fed metrics
     # always populate it so per-operation rollups survive unification.
     operation: Optional[OperationEnum] = None
+    # The gateway plugin reports the endpoint it saw rather than an
+    # operation; ``operation`` is derived from these before buffering.
+    request_path: Optional[str] = None
+    request_method: Optional[str] = None
     # Tenant identifier sourced from the gateway's X-Organization-Id header
     # (configurable via the token-usage plugin's ``organizationIDHeader``).
     organization_id: Optional[str] = None
@@ -310,6 +314,39 @@ def _sanitize_image_units(metric: ModelUsageMetrics) -> None:
     metric.image_pixel_count = min(max(metric.image_pixel_count, 0), USAGE_QUANTITY_MAX)
 
 
+# Endpoint path suffix -> operation, longest first so ``/chat/completions``
+# is not read as ``/completions``. Same suffix matching as the gateway
+# plugins (``enableOnPathSuffix``), so ``/v1``, ``/v1-openai`` and
+# ``/model/proxy/...`` prefixes all resolve.
+_OPERATION_BY_PATH_SUFFIX = (
+    ("/chat/completions", OperationEnum.CHAT_COMPLETION),
+    ("/audio/transcriptions", OperationEnum.AUDIO_TRANSCRIPTION),
+    ("/images/generations", OperationEnum.IMAGE_GENERATION),
+    ("/images/edits", OperationEnum.IMAGE_GENERATION),
+    ("/audio/speech", OperationEnum.AUDIO_SPEECH),
+    ("/completions", OperationEnum.COMPLETION),
+    ("/embeddings", OperationEnum.EMBEDDING),
+    ("/rerank", OperationEnum.RERANK),
+)
+
+
+def operation_from_path(
+    path: Optional[str], method: Optional[str] = None
+) -> Optional[OperationEnum]:
+    """The operation a reported endpoint performs, or ``None`` if unknown.
+
+    Every mapped endpoint is a POST; another method on the same path is not
+    that operation.
+    """
+    if not path or (method and method.upper() != "POST"):
+        return None
+    path = path.rstrip("/")
+    for suffix, operation in _OPERATION_BY_PATH_SUFFIX:
+        if path.endswith(suffix):
+            return operation
+    return None
+
+
 async def accumulate_gateway_metrics(metrics: List[ModelUsageMetrics]):
     async with gateway_buffers_lock:
         # Product invariant: every inference request resolves to a route
@@ -334,6 +371,10 @@ async def accumulate_gateway_metrics(metrics: List[ModelUsageMetrics]):
             # caller, and the audit trail isolated from one another.
             metric = incoming.model_copy()
             _sanitize_image_units(metric)
+            if metric.operation is None:
+                metric.operation = operation_from_path(
+                    metric.request_path, metric.request_method
+                )
             # Backfill estimated tokens before either buffer sees the metric:
             # the rollup buffer aggregates by += and would otherwise lose the
             # per-row byte/chunk context needed for estimation later on.
