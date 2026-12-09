@@ -49,12 +49,14 @@ def _scope():
     }
 
 
-def _receiver(disconnect):
+def _receiver(disconnect, ready=None):
     """Deliver the request body first, then disconnect (or stay silent).
 
     A real GET request delivers ``http.request`` with ``more_body=False``
     before ``http.disconnect``, so the disconnect arrives while the response is
-    still waiting for its first chunk.
+    still waiting for its first chunk. ``ready`` lets the caller hold the
+    disconnect until the content generator has actually started, so the test
+    does not depend on event-loop scheduling order.
     """
     calls = {"n": 0}
     idle = asyncio.Event()
@@ -64,6 +66,8 @@ def _receiver(disconnect):
         if calls["n"] == 1:
             return {"type": "http.request", "body": b"", "more_body": False}
         if disconnect:
+            if ready is not None:
+                await ready.wait()
             return {"type": "http.disconnect"}
         await idle.wait()
 
@@ -115,8 +119,10 @@ async def _chunks(*items):
 @pytest.mark.asyncio
 async def test_a_disconnect_before_the_first_chunk_returns_499(caplog):
     """A pre-response disconnect is a client condition, not a server error."""
+    started_body = asyncio.Event()
 
     async def body():
+        started_body.set()
         await asyncio.sleep(3600)
         yield (b"first", {}, 200)
 
@@ -124,7 +130,9 @@ async def test_a_disconnect_before_the_first_chunk_returns_499(caplog):
     messages, send = _collector()
 
     with caplog.at_level(logging.ERROR):
-        await asyncio.wait_for(app(_scope(), _receiver(disconnect=True), send), 5)
+        await asyncio.wait_for(
+            app(_scope(), _receiver(disconnect=True, ready=started_body), send), 5
+        )
 
     assert _starts(messages) == [499]
     assert handler.closed is True
@@ -134,19 +142,23 @@ async def test_a_disconnect_before_the_first_chunk_returns_499(caplog):
 @pytest.mark.asyncio
 async def test_a_disconnect_before_the_first_chunk_closes_the_iterator():
     """The upstream generator must be closed, not left dangling."""
+    handler_closed = asyncio.Event()
+    started_body = asyncio.Event()
 
     async def body():
         try:
+            started_body.set()
             await asyncio.sleep(3600)
             yield (b"first", {}, 200)
         finally:
             handler_closed.set()
 
-    handler_closed = asyncio.Event()
     app, _ = _status_stream_app(body)
     messages, send = _collector()
 
-    await asyncio.wait_for(app(_scope(), _receiver(disconnect=True), send), 5)
+    await asyncio.wait_for(
+        app(_scope(), _receiver(disconnect=True, ready=started_body), send), 5
+    )
 
     assert handler_closed.is_set()
     assert _starts(messages) == [499]
@@ -190,20 +202,66 @@ async def test_an_empty_iterator_still_returns_503_once():
 )
 async def test_a_transport_that_closed_does_not_raise_again(caplog, error):
     """A peer that is gone cannot be told about the 499, and that is fine."""
+    started_body = asyncio.Event()
+    attempted = []
 
     async def body():
+        started_body.set()
         await asyncio.sleep(3600)
         yield (b"first", {}, 200)
 
     async def send(message):
+        attempted.append(message)
         raise error
 
     with caplog.at_level(logging.DEBUG):
         await asyncio.wait_for(
-            StreamingResponseWithStatusCode(body())(_scope(), _receiver(True), send), 5
+            StreamingResponseWithStatusCode(body())(
+                _scope(), _receiver(True, ready=started_body), send
+            ),
+            5,
         )
 
+    # The fallback must actually have been reached: without this the test
+    # would also pass if the 499 was never attempted.
+    assert [m["type"] for m in attempted] == ["http.response.start"]
+    assert attempted[0]["status"] == 499
     assert [r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR] == []
+
+
+@pytest.mark.asyncio
+async def test_a_start_cancelled_on_its_way_out_still_closes_the_response():
+    """A start cancelled before delivery has not been delivered.
+
+    ``anyio``'s memory stream ``send()`` awaits a checkpoint before delivering,
+    so a disconnect landing exactly there cancels the start without it ever
+    reaching the middleware. Starlette's task group swallows that cancellation,
+    so ``__call__`` still returns — and the response must close itself, or the
+    middleware reports "No response returned." again.
+    """
+    sent = []
+    starts_seen = {"n": 0}
+
+    async def body():
+        yield (b"first", {}, 200)
+
+    async def send(message):
+        if message["type"] == "http.response.start":
+            starts_seen["n"] += 1
+            # Only the very first start is lost; the 499 fallback must get through.
+            if starts_seen["n"] == 1:
+                raise asyncio.CancelledError
+        sent.append(message)
+
+    await asyncio.wait_for(
+        StreamingResponseWithStatusCode(body())(_scope(), _receiver(False), send), 5
+    )
+
+    assert [m.get("status") for m in sent if m["type"] == "http.response.start"] == [
+        499
+    ]
+    assert sent[-1]["type"] == "http.response.body"
+    assert sent[-1]["more_body"] is False
 
 
 @pytest.mark.asyncio
