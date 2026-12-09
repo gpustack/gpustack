@@ -82,6 +82,7 @@ async def test_built_in_motor_router_requires_arm64_not_a_cann_runner(version):
         patch.object(InferenceBackend, "all", AsyncMock(return_value=[])),
         patch.object(RunnerOverrideEntry, "all", AsyncMock(return_value=[])),
         patch.object(RouterOverrideEntry, "all", AsyncMock(return_value=[])),
+        patch("gpustack.schemas.role_images.embedded_role_images", return_value=None),
         patch(
             "gpustack.policies.worker_filters.backend_framework_filter.merged_service_runners",
             return_value=[],
@@ -92,6 +93,40 @@ async def test_built_in_motor_router_requires_arm64_not_a_cann_runner(version):
 
     assert workers == [arm]
     assert any("linux/arm64" in message for message in messages)
+
+
+@pytest.mark.asyncio
+async def test_built_in_motor_router_uses_embedded_catalog_platforms():
+    model = create_model(backend="MindIE-Motor", backend_version="3.3.0")
+    arm = linux_ascend_1_910b_64gx8()
+    arm.status.kernel.architecture = "aarch64"
+    x86 = arm.model_copy(deep=True)
+    x86.status.kernel.architecture = "x86_64"
+    x86.name = "ascend-on-x86"
+    other = arm.model_copy(deep=True)
+    other.status.kernel.architecture = "ppc64le"
+    other.name = "ascend-on-ppc64le"
+    with (
+        patch(
+            "gpustack.policies.worker_filters.backend_framework_filter.async_session"
+        ) as session_factory,
+        patch.object(InferenceBackend, "all", AsyncMock(return_value=[])),
+        patch.object(RunnerOverrideEntry, "all", AsyncMock(return_value=[])),
+        patch.object(RouterOverrideEntry, "all", AsyncMock(return_value=[])),
+        patch(
+            "gpustack.policies.worker_filters.backend_framework_filter.merged_service_runners",
+            return_value=[],
+        ),
+    ):
+        session_factory.return_value.__aenter__.return_value = AsyncMock()
+        workers, messages = await BackendFrameworkFilter(model).filter(
+            [arm, x86, other]
+        )
+
+    assert workers == [arm, x86]
+    assert any(
+        "linux/amd64" in message and "linux/arm64" in message for message in messages
+    )
 
 
 @pytest.mark.asyncio

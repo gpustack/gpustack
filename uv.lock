@@ -1065,7 +1065,7 @@ requires-dist = [
     { name = "fastapi-cdn-host", specifier = ">=0.8.0" },
     { name = "filelock", specifier = ">=4.2.1" },
     { name = "gpustack-higress-plugins", specifier = "==0.5.9" },
-    { name = "gpustack-runner", specifier = "==0.1.33.post1" },
+    { name = "gpustack-runner", specifier = "==0.1.34" },
     { name = "gpustack-runtime", specifier = "==0.2.9.post2" },
     { name = "hf-xet", specifier = ">=1.6.0,<2.0.0" },
     { name = "httpx", extras = ["socks"], specifier = ">=0.27.0" },
@@ -1169,7 +1169,7 @@ wheels = [
 
 [[package]]
 name = "gpustack-runner"
-version = "0.1.33.post1"
+version = "0.1.34"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "argcomplete" },
@@ -1177,9 +1177,9 @@ dependencies = [
     { name = "packaging" },
     { name = "requests" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/8a/fb/b6e856183729770180bf4fafbe2312b3ea2760f2934ca74ca76629559d73/gpustack_runner-0.1.33.post1.tar.gz", hash = "sha256:94847ca2c4f576016113e34312eee590ef4065eeafb6d84600493c5f10313ad8", size = 13631411, upload-time = "2026-11-25T10:57:42.613Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/df/da/d23c2b3473be8693e2b7407c62cf430481287003f717f0efc94142a1b6c5/gpustack_runner-0.1.34.tar.gz", hash = "sha256:477d43707f061f29311e06b92f3bede6633253d5be2053e855b564020d8965cc", size = 13688300, upload-time = "2026-12-09T07:36:57.468Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/d9/9a/135479b1a662cb0ef5db2f5b09706b5d669250819b2a1b8e28659d132614/gpustack_runner-0.1.33.post1-py3-none-any.whl", hash = "sha256:c1ccb2a8974c6927683f4e3aed2386675ebf7dad2e951853c3e6dfcaba18c8fc", size = 33583, upload-time = "2026-11-25T10:57:41.08Z" },
+    { url = "https://files.pythonhosted.org/packages/84/6e/bea6b8f5347f27025e171936495baa81bb69ae40d5e35957d28c2338620e/gpustack_runner-0.1.34-py3-none-any.whl", hash = "sha256:7bd53e482ed33ab992158e01ac92b6b261b0f7d0b2fe6976d1b5986809c5e9d7", size = 40278, upload-time = "2026-12-09T07:36:55.572Z" },
 ]
 
 [[package]]

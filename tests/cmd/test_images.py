@@ -91,6 +91,35 @@ def test_list_images_includes_pd_cpu_routers_without_db_init(capsys):
     args.func(args).run()
     cuda_lines = capsys.readouterr().out.splitlines()
 
+    assert "gpustack/mirrored-vllm-router:v0.1.17" in cuda_lines
+    assert "gpustack/mirrored-sgl-router:v0.1.0" in cuda_lines
+    assert any("mirrored-mindie-motor:3.3.0-" in line for line in cuda_lines)
+
+    args = parser.parse_args(
+        ["list-images", "--backend", "cann", "--platform", "linux/arm64"]
+    )
+    args.func(args).run()
+    cann_lines = capsys.readouterr().out.splitlines()
+
+    assert "gpustack/mirrored-vllm-router:v0.1.17" in cann_lines
+    assert "gpustack/mirrored-sgl-router:v0.1.0" in cann_lines
+    assert any("mirrored-mindie-motor:3.3.0-" in line for line in cann_lines)
+
+
+def test_list_images_falls_back_to_static_pd_cpu_routers_without_embedded_catalog(
+    monkeypatch, capsys
+):
+    monkeypatch.setattr(
+        "gpustack.schemas.role_images.embedded_role_images", lambda: None
+    )
+    parser = _setup_parser()
+
+    args = parser.parse_args(
+        ["list-images", "--backend", "cuda", "--platform", "linux/amd64"]
+    )
+    args.func(args).run()
+    cuda_lines = capsys.readouterr().out.splitlines()
+
     assert NATIVE_VLLM_ROUTER_AMD64_IMAGE in cuda_lines
     assert LEGACY_NATIVE_VLLM_ROUTER_IMAGE in cuda_lines
     assert MOTOR_IMAGE not in cuda_lines

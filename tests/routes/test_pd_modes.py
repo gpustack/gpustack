@@ -137,7 +137,13 @@ async def test_deployment_preview_hides_env_and_signs_confirmable_plans(
             }
         }
     )
-    internal = resolve_pd_deployment(request.deployment, {'nvidia'}, {}, {})
+    internal = resolve_pd_deployment(
+        request.deployment,
+        {'nvidia'},
+        {},
+        {},
+        router_platforms={'linux/amd64'},
+    )
     assert internal.status == "needs_confirmation"
     if confirmable:
         internal.reasons = [

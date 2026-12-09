@@ -11,6 +11,15 @@ from gpustack.server.pd.mode_resolver import (
 from gpustack.validation.pd.roles import validate_roles
 
 
+@pytest.fixture(autouse=True)
+def _isolate_embedded_role_images(monkeypatch):
+    # Bundled-router EPD tests exercise engine-image fallback when no
+    # standalone router catalog is supplied.
+    monkeypatch.setattr(
+        'gpustack.schemas.role_images.embedded_role_images', lambda: None
+    )
+
+
 @pytest.mark.parametrize('mode', ['sglang-nixl', 'sglang-mooncake'])
 def test_sglang_epd_uses_its_own_encoder_and_preserves_pd_transport(mode):
     catalog = load_pd_mode_catalog()

@@ -24,6 +24,16 @@ from gpustack.server.pd.mode_resolver import (
 from gpustack.validation.pd import _validate_legacy_pd_options
 
 
+@pytest.fixture(autouse=True)
+def _isolate_embedded_role_images(monkeypatch):
+    # Bundled-router recipe tests exercise engine-image fallback when no
+    # standalone router catalog is supplied; tests covering standalone router
+    # images pass role_catalog explicitly.
+    monkeypatch.setattr(
+        'gpustack.schemas.role_images.embedded_role_images', lambda: None
+    )
+
+
 def _deployment(router=None):
     return ModelSpecBase.model_validate(
         {
