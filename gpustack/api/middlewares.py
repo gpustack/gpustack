@@ -38,6 +38,7 @@ from gpustack.schemas.images import (
     ImageGenerationChunk,
     ImagesResponse,
     compute_image_usage,
+    COMPLETED_IMAGE_EVENTS,
     finished_image_indexes,
     terminal_image_count,
 )
@@ -606,14 +607,21 @@ def _keep_image_event_usage(
     """Keep the usage of an image event that is not an image chunk.
 
     OpenAI's ``image_*.completed`` events carry usage in their own shape. The
-    usage still marks the stream as finished.
+    usage still marks the stream as finished. Any other image chunk that
+    fails the schema is forwarded as is and logged, not metered from.
 
     Returns:
-        Whether the event was an image stream event and was handled.
+        Whether the chunk was an image stream chunk and was handled.
     """
     if operation != OperationEnum.IMAGE_GENERATION:
         return False
-    if isinstance(response_dict, dict) and response_dict.get("usage"):
+    if (
+        not isinstance(response_dict, dict)
+        or response_dict.get("type") not in COMPLETED_IMAGE_EVENTS
+    ):
+        logger.warning("Image stream chunk does not match the schema; forwarded as is")
+        return True
+    if response_dict.get("usage"):
         request.state.image_stream_usage = response_dict["usage"]
     return True
 

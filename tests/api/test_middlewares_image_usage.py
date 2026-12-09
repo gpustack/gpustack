@@ -536,3 +536,16 @@ async def test_null_error_on_finished_images_keeps_them_complete(captured_metric
     (metric,) = captured_metrics
     assert metric.image_count == 1
     assert metric.completed is True
+
+
+@pytest.mark.asyncio
+async def test_unknown_image_chunk_with_usage_is_forwarded_not_metered(
+    captured_metrics, caplog
+):
+    odd = {"type": "something.new", "usage": {"total_tokens": 9}}
+    chunks = await _meter(ImageRequestParams(n=2, size="512x512"), [odd])
+
+    assert [json.loads(c.decode()[len("data: ") :]) for c in chunks] == [odd]
+    # Its usage does not end the stream, so nothing is metered.
+    assert captured_metrics == []
+    assert "does not match the schema" in caplog.text

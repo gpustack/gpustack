@@ -173,7 +173,7 @@ def finished_image_indexes(chunk: Mapping[str, Any]) -> List[int]:
 
 
 # OpenAI's streamed image events: one per finished image, no ``data`` list.
-_COMPLETED_IMAGE_EVENTS = frozenset(
+COMPLETED_IMAGE_EVENTS = frozenset(
     {"image_generation.completed", "image_edit.completed"}
 )
 
@@ -192,7 +192,7 @@ def terminal_image_count(chunk: Mapping[str, Any]) -> int:
         The number of images the frame delivers, 0 for any other chunk.
     """
     kind = chunk.get("type")
-    if kind in _COMPLETED_IMAGE_EVENTS:
+    if kind in COMPLETED_IMAGE_EVENTS:
         return 1
     if kind == "image":
         data = chunk.get("data")
