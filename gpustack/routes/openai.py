@@ -31,7 +31,9 @@ from gpustack.http_proxy.load_balancer import LoadBalancer
 from gpustack.observability.tracing import current_inference_span, set_span_error
 from gpustack.routes.model_common import build_category_conditions
 from gpustack.schemas.images import IMAGE_GENERATION_ENDPOINTS, ImageRequestParams
+from gpustack.schemas.config import ModelInstanceProxyModeEnum
 from gpustack.schemas.models import Model, servable_instances
+from gpustack.server.cache import delete_cache_by_key
 from gpustack.utils.model_instance_workers import (
     get_model_instance_workloads,
     model_instance_endpoints,
@@ -66,6 +68,45 @@ from gpustack.gateway.utils import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+# A worker that is down or unroutable fails the connect quickly; the total
+# budget is for generation, which can legitimately run long.
+_WORKER_CONNECT_TIMEOUT = 10
+
+
+def _proxy_timeout() -> aiohttp.ClientTimeout:
+    return aiohttp.ClientTimeout(
+        total=envs.PROXY_TIMEOUT, sock_connect=_WORKER_CONNECT_TIMEOUT
+    )
+
+
+async def _get_dispatch_worker(
+    session: AsyncSession, worker_id: int
+) -> Optional[Worker]:
+    """Return the worker to dispatch to, with a current tunnel address.
+
+    The cached worker can predate its tunnel reconnecting: the cache entry is
+    dropped when the address is written, but a read that raced the write can
+    put the old row back for the cache's whole TTL. A tunnel-mode worker
+    without an address cannot be dispatched to at all, so that case is
+    re-read from the database before it is treated as disconnected.
+    """
+    service = WorkerService(session)
+    worker = await service.get_by_id(worker_id)
+    if (
+        worker is None
+        or worker.proxy_mode != ModelInstanceProxyModeEnum.TUNNEL
+        or worker.proxy_address
+    ):
+        return worker
+    fresh = await Worker.one_by_id(session, worker_id, refresh=True)
+    if fresh is not None and fresh.proxy_address:
+        await delete_cache_by_key(service.get_by_id, worker_id, sync_coordinator=False)
+        session.expunge(fresh)
+        return fresh
+    return worker
+
 
 load_balancer = LoadBalancer()
 
@@ -317,7 +358,7 @@ async def proxy_request_by_model(
                 model_instance_id=instance.id,
                 worker_id=lookup_worker_id,
             )
-        worker: Worker = await WorkerService(session).get_by_id(lookup_worker_id)
+        worker: Worker = await _get_dispatch_worker(session, lookup_worker_id)
         if not worker or getattr(worker, "deleted_at", None) is not None:
             raise InternalServerErrorException(
                 message=f"Worker with ID {lookup_worker_id} not found",
@@ -376,7 +417,7 @@ async def proxy_request_by_model(
                     no_proxy_client=request.app.state.http_client_no_proxy,
                     data=data,
                     headers=headers,
-                    timeout=aiohttp.ClientTimeout(total=envs.PROXY_TIMEOUT),
+                    timeout=_proxy_timeout(),
                     raise_on_error=False,
                 ),
             )
@@ -639,7 +680,7 @@ async def _stream_response(
                 no_proxy_client=no_proxy_client,
                 data=data,
                 headers=headers,
-                timeout=aiohttp.ClientTimeout(total=envs.PROXY_TIMEOUT),
+                timeout=_proxy_timeout(),
             )
         ) as upstream:
             async for chunk, resp_headers, resp_status in upstream:
