@@ -878,7 +878,9 @@ def test_bound_nixl_removed_device_default_is_not_rendered(monkeypatch):
     model.roles[0].default_suppressions = RoleDefaultSuppressions(
         env=["UCX_NET_DEVICES"]
     )
-    result = resolve_pd_deployment(model, {"nvidia"}, {}, {})
+    result = resolve_pd_deployment(
+        model, {"nvidia"}, {}, {}, router_platforms={"linux/amd64"}
+    )
     assert result.plan is not None, result.reasons
     spec = model.model_dump(mode="json")
     spec.update(created_at="2026-11-01T00:00:00Z", updated_at="2026-11-01T00:00:00Z")
