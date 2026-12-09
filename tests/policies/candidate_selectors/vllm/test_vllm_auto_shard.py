@@ -518,6 +518,34 @@ def test_ray_inferred_pipeline_requires_each_stage_allowance():
     assert found == []
 
 
+def test_failed_worker_combination_is_not_planned_twice():
+    """Replacement scans do not replan an unchanged candidate."""
+    selector = _selector()
+    selector._gpu_count = 2
+    selector._vram_claim = 40 * _GIB
+    selector._worker_ram_fits = lambda *args, **kwargs: True
+    selector._plan_auto_shard = MagicMock(
+        return_value=("per-GPU share does not fit", None)
+    )
+    workers = [
+        _one_gpu_worker("first", 1, 32 * _GIB),
+        _one_gpu_worker("second", 2, 32 * _GIB),
+        _one_gpu_worker("replacement", 3, 32 * _GIB),
+    ]
+    selector._workers_by_id = {worker.id: worker for worker in workers}
+    selector.get_worker_allocatable_resource = lambda worker, gpu_type=None: (
+        Allocatable(
+            ram=64 * _GIB,
+            vram={0: worker.status.gpu_devices[0].memory.total},
+        )
+    )
+
+    found = selector.auto_select_multi_worker_multi_gpu_candidates(workers, "cuda")
+
+    assert found == []
+    selector._plan_auto_shard.assert_called_once()
+
+
 def test_fixed_width_failure_message_uses_only_the_allowed_subset():
     """Capacity shown for TP2 excludes extra workers scanned as replacements."""
     selector = _selector()

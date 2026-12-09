@@ -487,6 +487,7 @@ class VLLMResourceFitSelector(ScheduleCandidatesSelector):
         gpus_per_worker: int,
         seen_skip_reasons: set,
         event_message: ListMessageBuilder,
+        tried_worker_combinations: set,
     ) -> Optional[ModelInstanceScheduleCandidate]:
         """Return the strongest feasible multi-worker subset.
 
@@ -540,6 +541,10 @@ class VLLMResourceFitSelector(ScheduleCandidatesSelector):
                         break
             if len(workers) < width:
                 continue
+            combination = (gpus_per_worker, tuple(worker.id for worker in workers))
+            if combination in tried_worker_combinations:
+                continue
+            tried_worker_combinations.add(combination)
             if sum(self._worker_shard_budget(worker) for worker in workers) < (
                 self._vram_claim or 0
             ):
@@ -1301,6 +1306,7 @@ class VLLMResourceFitSelector(ScheduleCandidatesSelector):
 
         event_message = ListMessageBuilder([])
         seen_skip_reasons: set[str] = set()
+        tried_worker_combinations = set()
 
         # Loop through worker groups with the same number of GPUs.
         for gpu_count, worker_group in workers_by_gpu_count_dict.items():
@@ -1365,6 +1371,7 @@ class VLLMResourceFitSelector(ScheduleCandidatesSelector):
                         gpu_count,
                         seen_skip_reasons,
                         event_message,
+                        tried_worker_combinations,
                     )
                     if candidate is not None:
                         return [candidate]
