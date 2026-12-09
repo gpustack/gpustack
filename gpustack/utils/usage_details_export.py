@@ -16,6 +16,8 @@ import json
 from typing import Any, Dict, List, Optional, Sequence
 
 from gpustack.schemas.usage import (
+    USAGE_METRIC_IMAGE_COUNT,
+    USAGE_METRIC_IMAGE_PIXELS,
     USAGE_METRIC_INPUT_CACHED_TOKENS,
     USAGE_METRIC_INPUT_TOKENS,
     USAGE_METRIC_OUTPUT_TOKENS,
@@ -58,6 +60,10 @@ DETAILS_EXPORT_COLUMNS = (
     ),
     (USAGE_METRIC_OUTPUT_TOKENS, export_column_title(USAGE_METRIC_OUTPUT_TOKENS)),
     (USAGE_METRIC_TOTAL_TOKENS, export_column_title(USAGE_METRIC_TOTAL_TOKENS)),
+    # An image request is metered here instead of in tokens; the titles are
+    # the breakdown export's, so the two files line up.
+    (USAGE_METRIC_IMAGE_COUNT, export_column_title(USAGE_METRIC_IMAGE_COUNT)),
+    (USAGE_METRIC_IMAGE_PIXELS, export_column_title(USAGE_METRIC_IMAGE_PIXELS)),
     ("provider_name", "Provider"),
     ("cluster_name", "Cluster"),
     ("archived", "Archived"),
@@ -126,6 +132,8 @@ def details_export_row(item: UsageDetailsItem) -> Sequence[Any]:
         USAGE_METRIC_INPUT_CACHED_TOKENS: item.input_cached_tokens,
         USAGE_METRIC_OUTPUT_TOKENS: item.output_tokens,
         USAGE_METRIC_TOTAL_TOKENS: item.total_tokens,
+        USAGE_METRIC_IMAGE_COUNT: item.image_count,
+        USAGE_METRIC_IMAGE_PIXELS: item.image_pixels,
         "provider_name": item.provider_name,
         "cluster_name": item.cluster_name,
         "archived": item.archived,
