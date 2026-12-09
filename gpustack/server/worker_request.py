@@ -21,6 +21,7 @@ from gpustack.observability.tracing import (
     set_http_status,
     worker_request_span,
 )
+from gpustack.schemas.config import ModelInstanceProxyModeEnum
 from gpustack.schemas.workers import Worker
 from gpustack.utils.network import use_proxy_env_for_url
 
@@ -90,6 +91,27 @@ def format_log_stream_exception(
                 duration = f" (idle for {timeout.sock_read} seconds)"
         msg = f"Log stream timed out{duration}. Please reopen the log page."
     return f"\x1b[999;1H{msg}\n", status.HTTP_500_INTERNAL_SERVER_ERROR
+
+
+class WorkerTunnelDisconnected(aiohttp.ClientConnectionError):
+    """A tunnel-mode worker whose tunnel is not connected right now."""
+
+
+def _ensure_dialable(worker: Worker) -> None:
+    """Refuse a request a tunnel-mode worker cannot receive.
+
+    A tunnel-mode worker is reached only through its tunnel; it sits where the
+    server cannot route to it. Without a connected tunnel, dialing its address
+    directly does not fail fast -- the connection attempt hangs until the TCP
+    stack gives up, minutes later -- so the request fails here instead.
+    """
+    if (
+        getattr(worker, "proxy_mode", None) == ModelInstanceProxyModeEnum.TUNNEL
+        and not worker.get_proxy_address()
+    ):
+        raise WorkerTunnelDisconnected(
+            f"Worker {worker.id} is in tunnel mode and its tunnel is not connected"
+        )
 
 
 async def is_worker_reachable(
@@ -182,6 +204,7 @@ async def _request_to_worker(
     Raises:
         aiohttp.ClientError: If raise_on_error=True and response is non-2xx.
     """
+    _ensure_dialable(worker)
     url = _build_url(worker, path)
     params = _convert_params(params)
 
