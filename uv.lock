@@ -1064,7 +1064,7 @@ requires-dist = [
     { name = "fastapi", specifier = ">=0.115.0,<0.137.0" },
     { name = "fastapi-cdn-host", specifier = ">=0.8.0" },
     { name = "filelock", specifier = ">=4.2.1" },
-    { name = "gpustack-higress-plugins", specifier = "==0.5.8" },
+    { name = "gpustack-higress-plugins", specifier = "==0.5.9" },
     { name = "gpustack-runner", specifier = "==0.1.33.post1" },
     { name = "gpustack-runtime", specifier = "==0.2.9.post2" },
     { name = "hf-xet", specifier = ">=1.6.0,<2.0.0" },
@@ -1156,7 +1156,7 @@ docs = [
 
 [[package]]
 name = "gpustack-higress-plugins"
-version = "0.5.8"
+version = "0.5.9"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "fastapi" },
@@ -1164,7 +1164,7 @@ dependencies = [
     { name = "uvicorn" },
 ]
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/fb/a1/61fb310589a1470cf1c0cca02ba799ecd97d2b36d98c1919fa65c5989c37/gpustack_higress_plugins-0.5.8-py3-none-any.whl", hash = "sha256:73e655f2150b61bc8503cf05ffaa35f058f3c2307c76f593645a51ce2410761f", size = 29942233, upload-time = "2026-12-09T01:34:11.808Z" },
+    { url = "https://files.pythonhosted.org/packages/57/2e/49dff0c215fc4beec853f36fc94179cf9c8c27fbfd34c787b70429b6db63/gpustack_higress_plugins-0.5.9-py3-none-any.whl", hash = "sha256:00c3e9045cce47d702396b31a1c66378b9a99404f74ca26a67a57bf38e01c7d3", size = 29945003, upload-time = "2026-12-09T07:03:47.769Z" },
 ]
 
 [[package]]
