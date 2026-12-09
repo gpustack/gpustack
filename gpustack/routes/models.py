@@ -810,6 +810,40 @@ def _is_schedule_pause_only_update(
     return all(getattr(model_in, field) == getattr(stored, field) for field in fields)
 
 
+def _validate_gpu_selector_conflicts(effective: ModelSpecBase) -> None:
+    model_type = getattr(effective, "gpu_type_selector", None)
+    model_gpu = getattr(effective, "gpu_selector", None)
+    if model_type is not None and model_gpu is not None:
+        if model_gpu.gpu_ids:
+            raise BadRequestException(
+                message="gpu_type_selector cannot be combined with gpu_selector: "
+                "manual GPU selection and InstanceType-based sliced GPU selection "
+                "are mutually exclusive."
+            )
+        if model_gpu.label_selector:
+            raise BadRequestException(
+                message="gpu_type_selector cannot be combined with gpu_selector.label_selector."
+            )
+    for role in getattr(effective, "roles", None) or []:
+        effective_role_type = (
+            role.gpu_type_selector if role.gpu_type_selector is not None else model_type
+        )
+        effective_role_gpu = (
+            role.gpu_selector if role.gpu_selector is not None else model_gpu
+        )
+        if effective_role_type is not None and effective_role_gpu is not None:
+            if effective_role_gpu.gpu_ids:
+                raise BadRequestException(
+                    message=f"Role '{role.name}': gpu_type_selector cannot be combined "
+                    "with gpu_selector.gpu_ids."
+                )
+            if effective_role_gpu.label_selector:
+                raise BadRequestException(
+                    message=f"Role '{role.name}': gpu_type_selector cannot be combined "
+                    "with gpu_selector.label_selector."
+                )
+
+
 def _validate_sglang_smg_policy(
     model: ModelSpecBase, *, backend_family: Optional[str] = None
 ) -> None:
@@ -892,8 +926,10 @@ async def validate_model_in(
         validate_and_normalize_lora_list(model_in)
 
     pause_only = _is_schedule_pause_only_update(model_in, stored)
-    if not pause_only and effective.gpu_type_selector is not None:
-        await validate_gpu_type_selector(session, effective, cluster_id=cluster_id)
+    if not pause_only:
+        _validate_gpu_selector_conflicts(effective)
+        if effective.gpu_type_selector is not None:
+            await validate_gpu_type_selector(session, effective, cluster_id=cluster_id)
 
     if (
         not pause_only
@@ -962,10 +998,13 @@ def _validate_platform_backend_parameters(model_in: ModelSpecBase) -> None:
             if (
                 int_param_gpu_layers == 0
                 and model_in.gpu_selector is not None
-                and len(model_in.gpu_selector.gpu_ids) > 0
+                and (
+                    model_in.gpu_selector.gpu_ids
+                    or model_in.gpu_selector.label_selector
+                )
             ):
                 raise BadRequestException(
-                    message="Cannot set --gpu-layers to 0 and manually select GPUs at the same time. Setting --gpu-layers to 0 means running on CPU only."
+                    message="Cannot set --gpu-layers to 0 and select GPUs at the same time. Setting --gpu-layers to 0 means running on CPU only."
                 )
 
         unsupported_params = [
@@ -1097,6 +1136,12 @@ async def validate_gpu_type_selector(
         raise BadRequestException(
             message="gpu_type_selector cannot be combined with gpu_selector: "
             "manual GPU selection and InstanceType-based sliced GPU selection "
+            "are mutually exclusive."
+        )
+    if gpu_selector is not None and gpu_selector.label_selector:
+        raise BadRequestException(
+            message="gpu_type_selector cannot be combined with gpu_selector.label_selector: "
+            "GPU label selection and InstanceType-based GPU selection "
             "are mutually exclusive."
         )
 
