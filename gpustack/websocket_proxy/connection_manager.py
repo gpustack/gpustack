@@ -115,6 +115,26 @@ class ConnectionManager:
         """Get all connections"""
         return self._connections
 
+    async def close_all(self) -> None:
+        """Close every open session, for when the WebSocket under them is gone.
+
+        No more data can arrive for them, so their readers get EOF now rather
+        than blocking until a read timeout, and a session still waiting for its
+        CONNECT_RESPONSE fails instead of waiting out the connect timeout.
+        """
+        for session_id in list(self._connections):
+            connection = self._connections.pop(session_id, None)
+            if connection is None:
+                continue
+            if isinstance(connection, TunnelConnection) and connection.is_pending:
+                connection.connect_error(ConnectionError("WebSocket closed"))
+            try:
+                await connection.close()
+            except Exception as e:
+                logger.debug(
+                    f"[ConnectionManager] Failed to close session {session_id}: {e}"
+                )
+
     async def dispatch(self, msg: SessionBaseMessage) -> None:
         """Dispatch message to appropriate handler based on message type"""
         connection = self.get_connection(msg.session_id)
@@ -162,6 +182,11 @@ class ClientConnectionManager:
         self.websocket = websocket
         self._connections: Dict[uuid.UUID, TunnelConnection] = {}
         self._tasks: set[asyncio.Task] = set()
+        # Sessions whose CONNECT_REQUEST is still being handled, and those of
+        # them the server ended meanwhile: the late connect closes its target
+        # instead of serving it.
+        self._connecting: set[uuid.UUID] = set()
+        self._ended_early: set[uuid.UUID] = set()
 
     async def _send_to_websocket(self, data: bytes) -> None:
         """Send data to WebSocket, compatible with Starlette and websockets library"""
@@ -190,13 +215,34 @@ class ClientConnectionManager:
         connection = self.get_connection(msg.session_id)
 
         if isinstance(msg, ConnectRequestMessage):
-            await self.handle_client_connect_request(msg)
+            # Dialing the target can take up to its timeout; handled inline it
+            # would hold up every other session on this WebSocket meanwhile.
+            self._connecting.add(msg.session_id)
+            self._spawn(self.handle_client_connect_request(msg))
         elif isinstance(msg, DataMessage):
             if connection:
                 await connection.handle_data(msg.data)
         elif isinstance(msg, DisconnectMessage):
             connection = self.pop_connection(msg.session_id)
             if connection:
+                await connection.close()
+            elif msg.session_id in self._connecting:
+                self._ended_early.add(msg.session_id)
+
+    def _spawn(self, coro) -> None:
+        task = asyncio.create_task(coro)
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+
+    async def close_all(self) -> None:
+        """Close every session once the WebSocket under them is gone.
+
+        Each one closes its local target, so a backend still generating for a
+        request nobody can receive any more stops instead of running on.
+        """
+        for session_id in list(self._connections):
+            connection = self._connections.pop(session_id, None)
+            if connection is not None:
                 await connection.close()
 
     async def handle_client_connect_request(self, msg: ConnectRequestMessage) -> None:
@@ -216,6 +262,11 @@ class ClientConnectionManager:
                     timeout=5.0,
                 )
             target_connection = AsyncIOConnection(reader=reader, writer=writer)
+            self._connecting.discard(msg.session_id)
+            if msg.session_id in self._ended_early:
+                self._ended_early.discard(msg.session_id)
+                await target_connection.close()
+                return
             connection = TunnelConnection(
                 session_id=msg.session_id,
                 websocket=self.websocket,
@@ -242,11 +293,11 @@ class ClientConnectionManager:
                     if conn:
                         await conn.close()
 
-            task = asyncio.create_task(tunnel_and_close())
-            self._tasks.add(task)
-            task.add_done_callback(self._tasks.discard)
+            self._spawn(tunnel_and_close())
 
         except Exception as e:
+            self._connecting.discard(msg.session_id)
+            self._ended_early.discard(msg.session_id)
             logger.error(f"[ClientConnectionManager] Failed to connect: {e}")
             response = ConnectResponseMessage(
                 session_id=msg.session_id, success=False, error=str(e)

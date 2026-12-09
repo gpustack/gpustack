@@ -639,7 +639,7 @@ class MessageServerHandler:
 
         if self._callback_on_connect:
             await self._safe_callback(self._callback_on_connect, None, client_info)
-        await self.handle_client(websocket, client_id, generation)
+        await self.handle_client(websocket, client_id, generation, connection_manager)
 
     async def handle_server_federation(
         self,
@@ -682,9 +682,18 @@ class MessageServerHandler:
         await self.handle_peer(websocket, server_info.server_id)
 
     async def handle_client(
-        self, websocket: WebSocket, client_id: uuid.UUID, generation: int
+        self,
+        websocket: WebSocket,
+        client_id: uuid.UUID,
+        generation: int,
+        connection_manager: Optional[ConnectionManager] = None,
     ):
-        """Handle a client connection"""
+        """Handle a client connection.
+
+        ``connection_manager`` is the manager registered for this connection.
+        When the connection ends, its open sessions are closed so their readers
+        fail at once instead of waiting out a read timeout.
+        """
         try:
             while True:
                 try:
@@ -722,6 +731,9 @@ class MessageServerHandler:
         except Exception as e:
             logger.debug(f"[Server] Client error: {e}")
         finally:
+            if connection_manager is not None:
+                await connection_manager.close_all()
+
             # Get client info before removing
             client_info = self.client_registry.get(client_id)
             cidr_list = client_info.cidrs if client_info else []

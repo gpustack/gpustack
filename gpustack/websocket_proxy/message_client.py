@@ -72,6 +72,7 @@ class MessageClient:
         reconnect_delay = INITIAL_RECONNECT_DELAY
 
         while True:
+            connection_manager = None
             async with self._lock:
                 headers = self._client_info.to_headers()
             self._authenticator.inject_headers(headers)
@@ -117,6 +118,10 @@ class MessageClient:
 
             except Exception as e:
                 logger.error(f"[Client] Unexpected error: {e}, reconnecting...")
+
+            if connection_manager is not None:
+                # Nothing can reach the server over this WebSocket any more.
+                await connection_manager.close_all()
 
             # Exponential backoff with jitter
             jitter = (
