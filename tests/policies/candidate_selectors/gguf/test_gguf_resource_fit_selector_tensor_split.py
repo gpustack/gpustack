@@ -453,6 +453,29 @@ async def test_tensor_split_partial_offloading_with_gpu_layers(config):
     compare_candidates(candidates, expected_candidates)
 
 
+def test_multi_worker_candidates_skipped_when_tensor_split_is_set():
+    """
+    A user tensor split describes a local device split, so the distributed
+    path is skipped with an event instead of estimating a split the runtime
+    would not use.
+    """
+    m = new_model(
+        1,
+        "test",
+        1,
+        huggingface_repo_id="test/test",
+        backend_parameters=["--tensor-split=1,2"],
+    )
+    selector = GGUFResourceFitSelector(m, [], resource_view=ResourceView([]))
+
+    assert selector._should_skip_candidate_func(
+        selector.find_multi_worker_multi_gpu_candidates
+    )
+
+    messages = [event.message for event in selector._event_collector.events]
+    assert any("--tensor-split" in message for message in messages)
+
+
 @pytest.mark.asyncio
 async def test_tensor_split_malformed_weights_schedule_normally(config):
     """
