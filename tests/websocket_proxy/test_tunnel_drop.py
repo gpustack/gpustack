@@ -1,0 +1,258 @@
+"""Behavior of the worker tunnel when its WebSocket drops or is replaced.
+
+Verified here:
+- When a worker reconnects before the server notices its old WebSocket is
+  gone, the late cleanup of the old connection leaves the new registration
+  in place.
+- Sessions open on a WebSocket that ends fail at once, on both sides,
+  instead of waiting out a read or connect timeout.
+- On the worker, a slow dial to a local target does not hold up the other
+  sessions, and a session the server ends while it is still dialing is not
+  served.
+"""
+
+import asyncio
+import contextlib
+import uuid
+from unittest.mock import AsyncMock, MagicMock
+
+import pytest
+
+from gpustack.websocket_proxy import message_server
+from gpustack.websocket_proxy.connection import TunnelConnection
+from gpustack.websocket_proxy.connection_manager import (
+    ClientConnectionManager,
+    ConnectionManager,
+)
+from gpustack.websocket_proxy.message import (
+    ConnectRequestMessage,
+    DisconnectMessage,
+    RegisteredClientInfo,
+)
+from gpustack.websocket_proxy.message_server import MessageServerHandler
+
+
+def _handler() -> MessageServerHandler:
+    return MessageServerHandler(listen_address="127.0.0.1", listen_port=0, proxy_port=0)
+
+
+def _websocket() -> MagicMock:
+    websocket = MagicMock()
+    websocket.headers = {}
+    websocket.scope = {}
+    websocket.accept = AsyncMock()
+    websocket.close = AsyncMock()
+    websocket.send_bytes = AsyncMock()
+    websocket.app.state = MagicMock(
+        message_server_handler=None,
+        websocket_authenticator=message_server.NoOpAuthenticator(),
+    )
+    return websocket
+
+
+async def _until(predicate, attempts: int = 200):
+    for _ in range(attempts):
+        if predicate():
+            return
+        await asyncio.sleep(0.01)
+    raise AssertionError("condition not reached")
+
+
+class TestReconnectBeforeTheOldSocketIsNoticed:
+    @pytest.mark.asyncio
+    async def test_late_cleanup_keeps_the_new_registration(self):
+        handler = _handler()
+        worker_id = uuid.uuid4()
+        old_gone = asyncio.Event()
+
+        async def old_receive():
+            await old_gone.wait()
+            return {"type": "websocket.disconnect"}
+
+        old_ws = _websocket()
+        old_ws.receive = old_receive
+        old_task = asyncio.create_task(
+            handler.handle_client_connection(
+                old_ws,
+                RegisteredClientInfo(
+                    client_id=worker_id, cidrs=["10.0.0.5/32"], unix_sockets=[]
+                ),
+            )
+        )
+        await _until(lambda: worker_id in handler.connection_managers)
+        old_manager = handler.connection_managers[worker_id]
+
+        new_ws = _websocket()
+        new_ws.receive = AsyncMock(side_effect=asyncio.Event().wait)
+        new_task = asyncio.create_task(
+            handler.handle_client_connection(
+                new_ws,
+                RegisteredClientInfo(
+                    client_id=worker_id, cidrs=["10.0.0.5/32"], unix_sockets=[]
+                ),
+            )
+        )
+        await _until(
+            lambda: handler.connection_managers.get(worker_id) is not old_manager
+        )
+        new_manager = handler.connection_managers[worker_id]
+
+        old_gone.set()
+        await old_task
+
+        assert handler.connection_managers.get(worker_id) is new_manager
+        assert worker_id in handler.client_registry
+        assert handler._cidr_registry.find_exact("10.0.0.5/32") == worker_id
+
+        new_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await new_task
+
+    @pytest.mark.asyncio
+    async def test_cleanup_of_the_current_connection_unregisters_it(self):
+        handler = _handler()
+        worker_id = uuid.uuid4()
+        websocket = _websocket()
+        websocket.receive = AsyncMock(side_effect=[{"type": "websocket.disconnect"}])
+
+        await handler.handle_client_connection(
+            websocket,
+            RegisteredClientInfo(
+                client_id=worker_id, cidrs=["10.0.0.5/32"], unix_sockets=[]
+            ),
+        )
+
+        assert worker_id not in handler.connection_managers
+        assert worker_id not in handler.client_registry
+        assert handler._cidr_registry.find_exact("10.0.0.5/32") is None
+
+
+class TestServerSessionsEndWithTheirSocket:
+    @pytest.mark.asyncio
+    async def test_a_reader_sees_eof_at_once(self):
+        manager = ConnectionManager(_websocket())
+        session = TunnelConnection(uuid.uuid4(), manager.websocket)
+        session.set_connected()
+        manager._connections[session.session_id] = session
+        reader = asyncio.create_task(session.read())
+
+        await manager.close_all()
+
+        assert await asyncio.wait_for(reader, timeout=1) == b""
+        assert manager.connections() == {}
+
+    @pytest.mark.asyncio
+    async def test_a_session_waiting_to_connect_fails_at_once(self):
+        manager = ConnectionManager(_websocket())
+        connecting = asyncio.create_task(manager.connect("tcp://10.0.0.5:8080"))
+        await _until(lambda: manager.connections())
+
+        await manager.close_all()
+
+        with pytest.raises(ConnectionError):
+            await asyncio.wait_for(connecting, timeout=1)
+
+    @pytest.mark.asyncio
+    async def test_the_handler_closes_sessions_when_the_worker_leaves(self):
+        handler = _handler()
+        worker_id = uuid.uuid4()
+        gone = asyncio.Event()
+
+        async def receive():
+            await gone.wait()
+            return {"type": "websocket.disconnect"}
+
+        websocket = _websocket()
+        websocket.receive = receive
+        task = asyncio.create_task(
+            handler.handle_client_connection(
+                websocket,
+                RegisteredClientInfo(
+                    client_id=worker_id, cidrs=["10.0.0.5/32"], unix_sockets=[]
+                ),
+            )
+        )
+        await _until(lambda: worker_id in handler.connection_managers)
+        manager = handler.connection_managers[worker_id]
+        session = TunnelConnection(uuid.uuid4(), websocket)
+        session.set_connected()
+        manager._connections[session.session_id] = session
+        reader = asyncio.create_task(session.read())
+
+        gone.set()
+        await task
+
+        assert await asyncio.wait_for(reader, timeout=1) == b""
+
+
+class TestWorkerSessions:
+    @staticmethod
+    def _slow_dial(monkeypatch):
+        """Make dials hang until the returned event is set."""
+        release = asyncio.Event()
+        writer = MagicMock()
+        writer.close = MagicMock()
+        writer.wait_closed = AsyncMock()
+
+        async def open_connection(_host, _port):
+            await release.wait()
+            return MagicMock(), writer
+
+        monkeypatch.setattr(asyncio, "open_connection", open_connection)
+        return release, writer
+
+    @pytest.mark.asyncio
+    async def test_a_slow_dial_does_not_block_dispatch(self, monkeypatch):
+        release, _ = self._slow_dial(monkeypatch)
+        manager = ClientConnectionManager(_websocket())
+
+        await asyncio.wait_for(
+            manager.dispatch(
+                ConnectRequestMessage(
+                    session_id=uuid.uuid4(), target_url="tcp://127.0.0.1:1"
+                )
+            ),
+            timeout=0.5,
+        )
+
+        release.set()
+        await asyncio.sleep(0)
+
+    @pytest.mark.asyncio
+    async def test_a_session_ended_while_dialing_is_not_served(self, monkeypatch):
+        release, writer = self._slow_dial(monkeypatch)
+        websocket = _websocket()
+        manager = ClientConnectionManager(websocket)
+        session_id = uuid.uuid4()
+
+        await manager.dispatch(
+            ConnectRequestMessage(session_id=session_id, target_url="tcp://127.0.0.1:1")
+        )
+        await manager.dispatch(DisconnectMessage(session_id=session_id))
+        release.set()
+        await _until(lambda: writer.close.called)
+
+        assert manager.connections() == {}
+        websocket.send_bytes.assert_not_awaited()
+        assert manager._ended_early == set()
+
+    @pytest.mark.asyncio
+    async def test_a_disconnect_for_a_finished_session_is_not_remembered(self):
+        manager = ClientConnectionManager(_websocket())
+
+        await manager.dispatch(DisconnectMessage(session_id=uuid.uuid4()))
+
+        assert manager._ended_early == set()
+
+    @pytest.mark.asyncio
+    async def test_close_all_ends_every_session(self):
+        manager = ClientConnectionManager(_websocket())
+        session = TunnelConnection(uuid.uuid4(), manager.websocket)
+        session.set_connected()
+        manager._connections[session.session_id] = session
+        reader = asyncio.create_task(session.read())
+
+        await manager.close_all()
+
+        assert await asyncio.wait_for(reader, timeout=1) == b""
+        assert manager.connections() == {}
