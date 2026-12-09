@@ -2611,6 +2611,12 @@ class ServeManager(ContainerLogPersister):
                                 )
                             ):
                                 continue
+                            # The Server owns recovery of an errored group round.
+                            if (
+                                model_instance.state == ModelInstanceStateEnum.ERROR
+                                and self._uses_group_recovery(model_instance)
+                            ):
+                                continue
                             if not is_ready(
                                 backend,
                                 model_instance,
@@ -2620,11 +2626,6 @@ class ServeManager(ContainerLogPersister):
                             ):
                                 continue
 
-                            self._restart_backoff_counts.pop(model_instance.id, None)
-                            # A member that served is not a member that never
-                            # started: a later crash loop is a different failure
-                            # and must not be reported as a bad configuration.
-                            self._restart_tracker.observe_running(model_instance.id)
                             patch_dict = {
                                 "state": ModelInstanceStateEnum.RUNNING,
                                 "state_message": "",
@@ -2708,13 +2709,18 @@ class ServeManager(ContainerLogPersister):
                             f"distributed_servers.subordinate_workers.{sw_pos}": sw,
                         }
                     # Update model instance.
-                    self._report_model_instance(model_instance, **patch_dict)
-                    if (
-                        patch_dict.get("state") == ModelInstanceStateEnum.RUNNING
-                        or not is_main_worker
-                    ):
-                        self._error_model_instances.pop(model_instance.id, None)
-                        self._pending_model_instance_errors.pop(model_instance.id, None)
+                    reported = self._report_model_instance(model_instance, **patch_dict)
+                    if is_main_worker:
+                        if (
+                            patch_dict.get("state") != ModelInstanceStateEnum.RUNNING
+                            or reported is None
+                            or reported.state != ModelInstanceStateEnum.RUNNING
+                        ):
+                            continue
+                        self._restart_backoff_counts.pop(model_instance.id, None)
+                        self._restart_tracker.observe_running(model_instance.id)
+                    self._error_model_instances.pop(model_instance.id, None)
+                    self._pending_model_instance_errors.pop(model_instance.id, None)
             except Exception as e:
                 logger.warning(
                     "Failed to sync model instance %s (%s)",
@@ -5474,7 +5480,7 @@ class ServeManager(ContainerLogPersister):
             for key, value in kwargs.items():
                 set_attr(mi, key, value)
 
-            self._clientset.model_instances.update(id=id, model_update=mi)
+            return self._clientset.model_instances.update(id=id, model_update=mi)
         except NotFoundException:
             logger.warning(
                 f"Model instance with ID {id} not found when trying to update."
