@@ -155,12 +155,23 @@ class GGUFResourceFitSelector(ScheduleCandidatesSelector):
     def _initialize_model_parameters(self, model: Model):
         """Initialize model parameters."""
         self._param_tensor_split = None
+        self._param_tensor_split_weights = None
         self._param_gpu_layers = None
         self._param_ctx_size = None
         if model.backend_parameters:
             self._param_tensor_split = find_parameter(
                 model.backend_parameters, ["ts", "tensor-split"]
             )
+            if self._param_tensor_split:
+                # llama.cpp parses --tensor-split values as relative split
+                # weights with std::stof, not as byte sizes, so any positive
+                # float list is valid input. The weights are kept sorted
+                # descending to pair with the GPUs holding the most
+                # allocatable VRAM.
+                self._param_tensor_split_weights = sorted(
+                    (float(x) for x in self._param_tensor_split.split(",")),
+                    reverse=True,
+                )
 
             _param_gpu_layers = find_parameter(
                 model.backend_parameters, ["ngl", "gpu-layers", "n-gpu-layers"]
@@ -934,7 +945,7 @@ class GGUFResourceFitSelector(ScheduleCandidatesSelector):
         cache_key = self._cache_key_for_single_worker_multi_gpus_combination(
             gpu_combination
         )
-        tensor_splitting = [value[-1] for value in gpu_combination]
+        tensor_splitting = self._get_tensor_splitting(gpu_combination)
         estimate = await self._get_or_calculate_model_resource_claim(
             self._single_worker_multi_gpus_partial_offload_resource_claim_cache,
             cache_key,
@@ -979,7 +990,7 @@ class GGUFResourceFitSelector(ScheduleCandidatesSelector):
             ram_claim,
             vram_claim,
             gpu_indexes,
-            tensor_splitting,
+            self._get_claim_tensor_split(tensor_splitting),
         )
         return satisfied_candidate
 
@@ -1359,7 +1370,7 @@ class GGUFResourceFitSelector(ScheduleCandidatesSelector):
         is_unified_memory = worker.status.memory.is_unified_memory
         allocatable = self._get_worker_allocatable_resource(worker)
 
-        tensor_splitting = [value[-1] for value in gpu_combination]
+        tensor_splitting = self._get_tensor_splitting(gpu_combination)
         result = await self._calculate_model_resource_claim(
             tensor_split=tensor_splitting,
         )
@@ -1436,7 +1447,7 @@ class GGUFResourceFitSelector(ScheduleCandidatesSelector):
             final_ram_claim,
             final_gpu_claims,
             final_gpu_indexes,
-            tensor_splitting,
+            self._get_claim_tensor_split(tensor_splitting),
         )
 
     async def find_single_worker_cpu_candidates(
@@ -1846,22 +1857,58 @@ class GGUFResourceFitSelector(ScheduleCandidatesSelector):
         )
 
     def _generate_combinations_given_tensor_split(
-        self,
-    ) -> dict[Tuple[Tuple[int]]]:
+        self, allocatable: Allocatable
+    ) -> List[Tuple[Tuple[int]]]:
         """
-        Generate gpu combinations given tensor split.
-        Example:
-            Given: tensor_split = "1,5,8"
-            Output: [((0, 1), (1, 5), (2, 8))]
-        """
-        tensor_splits = [int(x) for x in self._param_tensor_split.split(",")]
-        n_split = len(tensor_splits)
+        Generate the gpu combination for the user given tensor split.
 
-        split_by_index = []
-        for i in range(n_split):
-            split_by_index.append((i, tensor_splits[i]))
-        gpu_combinations = list(itertools.combinations(split_by_index, n_split))
+        llama.cpp treats --tensor-split values as relative split weights
+        instead of VRAM bytes, so the combination carries each GPU's
+        allocatable VRAM like every other combination. The GPUs are sorted by
+        allocatable VRAM descending to pair with the weights, which are
+        sorted the same way, so the largest weight goes to the GPU with the
+        most free VRAM.
+
+        Example:
+            Given: tensor_split = "1,5,8", allocatable.vram = {0: 16, 1: 24, 2: 8}
+            Output: [((1, 24), (0, 16), (2, 8))]
+        """
+        n_split = len(self._param_tensor_split_weights)
+        sorted_gpus = sorted(
+            allocatable.vram.items(), key=lambda item: item[1], reverse=True
+        )
+        selected_gpus = sorted_gpus[:n_split]
+        if len(selected_gpus) < n_split:
+            return []
+        gpu_combinations = [
+            tuple((gpu_index, vram) for gpu_index, vram in selected_gpus)
+        ]
         return gpu_combinations
+
+    def _get_tensor_splitting(self, gpu_combination: Tuple[Tuple[int]]) -> List:
+        """
+        Get the tensor splitting passed to the estimator for a combination.
+
+        The splitting follows each GPU's allocatable VRAM, unless the user
+        set --tensor-split, in which case it is the user's relative split
+        weights, which are sorted descending like the combination's GPUs so
+        the estimator's per-GPU claims line up with them.
+        """
+        if self._param_tensor_split:
+            return self._param_tensor_split_weights
+        return [value[-1] for value in gpu_combination]
+
+    def _get_claim_tensor_split(self, tensor_splitting: List) -> Optional[List[int]]:
+        """
+        Get the tensor split recorded in a candidate's resource claim.
+
+        A user-provided --tensor-split stays in the backend parameters for
+        the launch command, and its fractional proportions cannot be
+        represented by the claim's integer list, so nothing is recorded.
+        """
+        if self._param_tensor_split:
+            return None
+        return tensor_splitting
 
     def _generate_combinations_for_single_worker_multi_gpus(
         self,
@@ -1874,9 +1921,12 @@ class GGUFResourceFitSelector(ScheduleCandidatesSelector):
         if self._param_tensor_split:
             # use specified tensor split when the param is set.
             total_gpu = len(worker.status.gpu_devices) or len(self._selected_gpu_ids)
-            if total_gpu < len(self._param_tensor_split.split(",")):
+            n_split = len(self._param_tensor_split_weights)
+            if total_gpu < n_split:
                 return None, False
-            gpu_combinations = self._generate_combinations_given_tensor_split()
+            gpu_combinations = self._generate_combinations_given_tensor_split(
+                allocatable
+            )
             return gpu_combinations, False
 
         if self._selected_gpu_ids_by_worker.get(worker.name):
