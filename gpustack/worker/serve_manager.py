@@ -157,7 +157,15 @@ _INFERENCE_HEALTH_CHECK_FAILED_MESSAGE = "Inference health check failed."
 
 # Last-resort message for a workload that stopped serving without saying why.
 _WORKLOAD_FAILED_MESSAGE = "Inference server exited or unhealthy."
+_RUNTIME_FAILURE_MESSAGE = "Inference workload stopped serving."
 _SUBORDINATE_ERROR_PREFIX = "Distributed serving error in subordinate worker "
+_IMAGE_PULL_BLOCKED_REASONS = {
+    "ErrImageNeverPull",
+    "ErrImagePull",
+    "ImagePullBackOff",
+    "InvalidImageName",
+    "RegistryUnavailable",
+}
 
 _RANK_HEALTH_CONCURRENCY = 4
 _MANAGED_TASK_CONCURRENCY = 4
@@ -372,6 +380,39 @@ def _describe_workload_failure(workload) -> str:
         for exit_ in exits
     )
     return f"{message or _WORKLOAD_FAILED_MESSAGE} ({codes})"
+
+
+def _legacy_main_failure_message(
+    workload: Optional[WorkloadStatus], diagnosis: str
+) -> str:
+    if workload is None:
+        return diagnosis
+
+    # Kubernetes can report the current image-pull block alongside an exit
+    # from the previous run. The reason precedes any detail or Pod event.
+    message = getattr(workload, "state_message", "") or ""
+    if message.partition(" ")[0].rstrip(":;") in _IMAGE_PULL_BLOCKED_REASONS:
+        return diagnosis
+
+    engine_exit = next(
+        (e for e in (getattr(workload, "exits", None) or []) if e.name == "default"),
+        None,
+    )
+    if engine_exit is None:
+        if workload.state != WorkloadStatusStateEnum.UNHEALTHY:
+            return diagnosis
+    elif (
+        engine_exit.exit_code is None
+        or not engine_exit.started_at
+        or engine_exit.reason in ("StartError", "ContainerCannotRun")
+    ):
+        # A failed container start can carry an exit code, even when a
+        # restart policy makes the workload appear unhealthy.
+        return diagnosis
+    detail = diagnosis.removeprefix(_WORKLOAD_FAILED_MESSAGE).lstrip()
+    return (
+        f"{_RUNTIME_FAILURE_MESSAGE} {detail}" if detail else _RUNTIME_FAILURE_MESSAGE
+    )
 
 
 class _LocalPortReservationChanged(RuntimeError):
@@ -2438,12 +2479,6 @@ class ServeManager(ContainerLogPersister):
                         failure_message = self._append_log_diagnosis(
                             model_instance, failure_message
                         )
-                        # Keep workload failures identifiable after the runtime
-                        # clears its diagnosis, without losing the details.
-                        if not failure_message.startswith(_WORKLOAD_FAILED_MESSAGE):
-                            failure_message = (
-                                f"{_WORKLOAD_FAILED_MESSAGE} {failure_message}"
-                            )
                         with contextlib.suppress(NotFoundException):
                             if (
                                 is_main_worker
@@ -2462,7 +2497,9 @@ class ServeManager(ContainerLogPersister):
                             if is_main_worker:
                                 patch_dict = {
                                     "state": ModelInstanceStateEnum.ERROR,
-                                    "state_message": failure_message,
+                                    "state_message": _legacy_main_failure_message(
+                                        workload, failure_message
+                                    ),
                                 }
                             # Get patch dict for subordinate worker.
                             else:
@@ -2479,6 +2516,14 @@ class ServeManager(ContainerLogPersister):
                                     sw_pos
                                 ]
                                 sw.state = ModelInstanceStateEnum.ERROR
+                                # Keep workload failures identifiable after the runtime
+                                # clears its diagnosis, without losing the details.
+                                if not failure_message.startswith(
+                                    _WORKLOAD_FAILED_MESSAGE
+                                ):
+                                    failure_message = (
+                                        f"{_WORKLOAD_FAILED_MESSAGE} {failure_message}"
+                                    )
                                 sw.state_message = failure_message
                                 patch_dict = {
                                     f"distributed_servers.subordinate_workers.{sw_pos}": sw,
@@ -2546,12 +2591,15 @@ class ServeManager(ContainerLogPersister):
                                 )
                                 continue
 
-                            # Workload failures and recovered follower failures can
-                            # proceed to readiness checks; other errors stay terminal.
+                            # Probe a running workload after its observed failure,
+                            # or after a follower clears a propagated failure.
                             if (
                                 model_instance.state == ModelInstanceStateEnum.ERROR
-                                and not (model_instance.state_message or "").startswith(
-                                    _WORKLOAD_FAILED_MESSAGE
+                                and not (
+                                    workload.state == WorkloadStatusStateEnum.RUNNING
+                                    and (model_instance.state_message or "").startswith(
+                                        _RUNTIME_FAILURE_MESSAGE
+                                    )
                                 )
                                 and not (
                                     model_instance.distributed_servers

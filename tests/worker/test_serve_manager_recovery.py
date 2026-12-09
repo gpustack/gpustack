@@ -1096,7 +1096,7 @@ def legacy_external_recovery(recovery, monkeypatch):
     recovery.instance.distributed_servers = None
     recovery.instance.state = ModelInstanceStateEnum.ERROR
     recovery.instance.state_message = (
-        "Inference server exited or unhealthy. (exit code 0)"
+        "Inference workload stopped serving. (exit code 0)"
     )
     recovery.clients[0].models.get.return_value.restart_on_error = False
     manager = recovery.managers[0]
@@ -1113,7 +1113,7 @@ def test_managed_workload_error_bypasses_legacy_recovery(
 ):
     state = recovery
     state.instance.state = ModelInstanceStateEnum.ERROR
-    state.instance.state_message = "Inference server exited or unhealthy. (exit code 0)"
+    state.instance.state_message = "Inference workload stopped serving. (exit code 0)"
     state.instance.distributed_servers = DistributedServers(
         workloads=[new_model_instance_workload(state="running")] if registered else []
     )
@@ -1137,7 +1137,7 @@ def test_managed_workload_error_bypasses_legacy_recovery(
 def test_legacy_stop_barrier_takes_priority_over_error_recovery(recovery, monkeypatch):
     state = recovery
     state.instance.state = ModelInstanceStateEnum.ERROR
-    state.instance.state_message = "Inference server exited or unhealthy. (exit code 0)"
+    state.instance.state_message = "Inference workload stopped serving. (exit code 0)"
     state.instance.draining_since = datetime.now(timezone.utc)
     state.instance.distributed_servers = DistributedServers(
         legacy_stop=ModelInstanceLegacyStop(
@@ -1172,6 +1172,9 @@ def test_legacy_external_start_uses_backend_readiness(
     manager = state.managers[0]
     model = state.clients[0].models.get.return_value
     model.backend = backend
+    manager._inference_backend_manager.get_backend_by_name.return_value.backend_name = (
+        backend
+    )
     model.restart_on_error = restart_on_error
     queued = state.instance.model_copy(deep=True)
     manager._error_model_instances[queued.id] = queued
@@ -1215,6 +1218,8 @@ def test_external_start_waits_for_readiness(legacy_external_recovery, status):
     [
         "Inference health check failed.",
         "Invalid configuration",
+        "Inference server exited or unhealthy.",
+        "Inference server exited or unhealthy. ImagePullBackOff",
         "OOMKilled",
         "",
         None,
@@ -1274,46 +1279,51 @@ def test_custom_recovery_without_probe_matches_initial_readiness(
 
 
 @pytest.mark.parametrize(
-    "message, reason, exit_code, diagnosis, expected_message",
+    "status, message, reason, exit_code, diagnosis, expected_message",
     [
         pytest.param(
+            WorkloadStatusStateEnum.INACTIVE,
             "",
             "",
             0,
             "",
-            "Inference server exited or unhealthy. (exit code 0)",
+            "Inference workload stopped serving. (exit code 0)",
             id="clean-exit",
         ),
         pytest.param(
-            "ImagePullBackOff",
+            WorkloadStatusStateEnum.UNHEALTHY,
+            "",
             "",
             None,
             "",
-            "Inference server exited or unhealthy. ImagePullBackOff",
-            id="runtime-message",
+            "Inference workload stopped serving.",
+            id="unhealthy-without-exit",
         ),
         pytest.param(
+            WorkloadStatusStateEnum.FAILED,
             "",
             "OOMKilled",
             137,
             "",
-            "Inference server exited or unhealthy. OOMKilled (exit code 137)",
+            "Inference workload stopped serving. OOMKilled (exit code 137)",
             id="exit-reason",
         ),
         pytest.param(
+            WorkloadStatusStateEnum.FAILED,
             "Inference server exited or unhealthy. Engine stopped",
             "",
             1,
             "",
-            "Inference server exited or unhealthy. Engine stopped (exit code 1)",
+            "Inference workload stopped serving. Engine stopped (exit code 1)",
             id="existing-prefix",
         ),
         pytest.param(
+            WorkloadStatusStateEnum.FAILED,
             "CrashLoopBackOff",
             "Error",
             1,
             "\nCUDA out of memory",
-            "Inference server exited or unhealthy. CrashLoopBackOff (exit code 1)"
+            "Inference workload stopped serving. CrashLoopBackOff (exit code 1)"
             "\nCUDA out of memory",
             id="runtime-message-with-log-diagnosis",
         ),
@@ -1322,6 +1332,7 @@ def test_custom_recovery_without_probe_matches_initial_readiness(
 def test_external_stop_start_round_trip(
     legacy_external_recovery,
     monkeypatch,
+    status,
     message,
     reason,
     exit_code,
@@ -1337,9 +1348,20 @@ def test_external_stop_start_round_trip(
         manager, "_append_log_diagnosis", lambda mi, message: message + diagnosis
     )
     state.workload = SimpleNamespace(
-        state=WorkloadStatusStateEnum.INACTIVE,
+        state=status,
         state_message=message,
-        exits=[SimpleNamespace(name="engine", exit_code=exit_code, reason=reason)],
+        exits=(
+            [
+                SimpleNamespace(
+                    name="default",
+                    exit_code=exit_code,
+                    reason=reason,
+                    started_at="2026-01-01T00:00:01Z",
+                )
+            ]
+            if exit_code is not None
+            else []
+        ),
     )
 
     manager.sync_model_instances_state()
@@ -1365,6 +1387,97 @@ def test_external_stop_start_round_trip(
         (source.kind, source.metrics_port)
         for source in model_instance_metrics_sources(state.instance)
     ] == [("legacy", 8000)]
+
+
+@pytest.mark.parametrize(
+    "status, message, exit_, expected_message",
+    [
+        (None, "", None, "Inference server exited or unhealthy."),
+        ("Failed", "", None, "Inference server exited or unhealthy."),
+        (
+            "Failed",
+            "ImagePullBackOff",
+            SimpleNamespace(
+                name="default", reason="ImagePullBackOff", exit_code=None, started_at=""
+            ),
+            "ImagePullBackOff",
+        ),
+        (
+            "Failed",
+            "Allocate failed due to no enough sliced units",
+            None,
+            "Allocate failed due to no enough sliced units",
+        ),
+        (
+            "Inactive",
+            "",
+            SimpleNamespace(
+                name="sidecar",
+                reason="",
+                exit_code=0,
+                started_at="2026-01-01T00:00:01Z",
+            ),
+            "Inference server exited or unhealthy. (exit code 0)",
+        ),
+        pytest.param(
+            "Failed",
+            "",
+            SimpleNamespace(
+                name="default",
+                reason="StartError",
+                exit_code=128,
+                started_at="1970-01-01T00:00:00.000000Z",
+            ),
+            "StartError (exit code 128)",
+            id="containerd-start-error",
+        ),
+        pytest.param(
+            "Unhealthy",
+            "OCI runtime create failed",
+            SimpleNamespace(
+                name="default", reason="Error", exit_code=128, started_at=""
+            ),
+            "OCI runtime create failed (exit code 128)",
+            id="docker-start-failed-with-restart-policy",
+        ),
+        pytest.param(
+            "Failed",
+            "ImagePullBackOff: Back-off pulling image; manifest unknown",
+            SimpleNamespace(
+                name="default",
+                reason="OOMKilled",
+                exit_code=137,
+                started_at="2026-01-01T00:00:01Z",
+            ),
+            "ImagePullBackOff: Back-off pulling image; manifest unknown (exit code 137)",
+            id="image-pull-with-previous-exit",
+        ),
+    ],
+)
+def test_external_start_requires_evidence_of_inference_failure(
+    legacy_external_recovery, status, message, exit_, expected_message
+):
+    state = legacy_external_recovery
+    manager = state.managers[0]
+    state.instance.state = ModelInstanceStateEnum.STARTING
+    state.instance.state_message = ""
+    exits = [exit_] if exit_ else []
+    state.workload = (
+        SimpleNamespace(state=status, state_message=message, exits=exits)
+        if status
+        else None
+    )
+    manager.sync_model_instances_state()
+    assert state.instance.state == ModelInstanceStateEnum.ERROR
+    assert state.instance.state_message == expected_message
+
+    state.clients[0].model_instances.update.reset_mock()
+    state.workload = SimpleNamespace(state=WorkloadStatusStateEnum.RUNNING)
+    manager.sync_model_instances_state()
+    state.health.assert_not_called()
+    state.clients[0].model_instances.update.assert_not_called()
+    assert state.instance.state == ModelInstanceStateEnum.ERROR
+    assert state.instance.state_message == expected_message
 
 
 def test_role_recovery_uses_effective_probe(legacy_external_recovery):
@@ -1415,7 +1528,7 @@ def legacy_distributed_external_recovery(recovery, request, monkeypatch):
     state = recovery
     state.instance.distributed_servers.mode = request.param
     state.instance.state = ModelInstanceStateEnum.ERROR
-    state.instance.state_message = "Inference server exited or unhealthy. (exit code 0)"
+    state.instance.state_message = "Inference workload stopped serving. (exit code 0)"
     state.clients[0].models.get.return_value.restart_on_error = False
     for manager in state.managers:
         monkeypatch.setattr(manager, "_start_model_instance", MagicMock())
