@@ -6,7 +6,10 @@ import time
 from typing import Any, Dict, List, Optional, Tuple
 
 from gpustack.policies.event_recorder.recorder import EventCollector, EventLevelEnum
-from gpustack.policies.utils import ListMessageBuilder
+from gpustack.policies.utils import (
+    ListMessageBuilder,
+    get_vram_claim_from_model_env,
+)
 from gpustack.scheduler.calculator import (
     GPUOffloadEnum,
     ModelResourceClaim,
@@ -2337,7 +2340,7 @@ class GGUFResourceFitSelector(ScheduleCandidatesSelector):
     async def _calculate_model_resource_claim(
         self, offload: GPUOffloadEnum = GPUOffloadEnum.Partial, **kwargs
     ) -> ModelResourceClaim:
-        return await calculate_gguf_model_resource_claim(
+        result = await calculate_gguf_model_resource_claim(
             self._model,
             offload,
             workers=self._workers,
@@ -2345,6 +2348,43 @@ class GGUFResourceFitSelector(ScheduleCandidatesSelector):
             backend_family=self._backend_family,
             **kwargs,
         )
+        return self._apply_declared_vram_claim(result)
+
+    def _apply_declared_vram_claim(
+        self, claim: ModelResourceClaim
+    ) -> ModelResourceClaim:
+        """
+        Scale the estimator's VRAM claims to the GPUSTACK_MODEL_VRAM_CLAIM
+        declared in the model environment.
+
+        The declared value is the total VRAM a full offload needs; the
+        ascend_mindie selector honors the same declared claim as an override
+        of its estimate. The estimator's per-GPU proportions are kept so the
+        claims of a multi-GPU split stay proportional to the declared total.
+        RAM claims are not touched.
+        """
+        declared = get_vram_claim_from_model_env(self._model)
+        if declared is None or declared <= 0:
+            return claim
+
+        items = claim.resource_claim_estimate.items
+        if not items or not items[-1].vrams:
+            return claim
+
+        # The last item is the full offload; its VRAM sum is the estimated
+        # total the declared claim replaces. Disable-offload estimates carry
+        # zeroed VRAM claims and stay untouched.
+        result = copy.deepcopy(claim)
+        full_offload_item = result.resource_claim_estimate.items[-1]
+        for attr in ("uma", "nonuma"):
+            total = sum(getattr(vram, attr) for vram in full_offload_item.vrams)
+            if total <= 0:
+                continue
+            factor = declared / total
+            for item in result.resource_claim_estimate.items:
+                for vram in item.vrams:
+                    setattr(vram, attr, int(getattr(vram, attr) * factor))
+        return result
 
     async def _get_or_calculate_model_resource_claim(
         self, cache, cache_key, tensor_split=None, rpc=None
