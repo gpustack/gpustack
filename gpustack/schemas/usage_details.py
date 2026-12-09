@@ -63,42 +63,13 @@ class UsageDetailsScopeParams(BaseModel):
         return value
 
 
-class UsageDetailsFilters(UsageDetailsScopeParams):
-    """The entity filters the list and the export narrow the rows with."""
+class RequestAttributeValidators:
+    """Validation for the filters that describe the request itself.
 
-    route_id: Optional[int] = None
-    api_key_id: Optional[int] = None
-    # Only meaningful in ``all`` scope; rejected in ``self`` scope.
-    user_id: Optional[int] = None
-    # The deployment that served the request, by its name snapshot. The id
-    # is optional on the row (a provider may be served without one), so the
-    # name is the key that is always present.
-    model_name: Optional[str] = None
-    # The external provider, if the route fell through to one.
-    provider_id: Optional[int] = None
-    cluster_id: Optional[int] = None
-    # Exact match on the gateway's ``x-request-id`` — the id a user quotes
-    # to ask about one request.
-    request_id: Optional[str] = None
-    operation: Optional[OperationEnum] = None
-    status_code: Optional[int] = None
-    # The outcome by class rather than by code: ``success`` is 2xx,
-    # ``failure`` anything from 4xx up. Intersects with ``status_code``.
-    status: Optional[str] = None
-    # The request path. ``*`` and ``?`` are glob wildcards (``/v1/*`` for
-    # every version-one endpoint); any other value is an exact match. Covers
-    # the endpoints ``operation`` does not classify. Blank means "no filter",
-    # so a cleared input box is not a query for the empty path.
-    request_path: Optional[str] = None
-    # The HTTP method (``POST``), upper-cased here so a lower-case value
-    # from the caller matches what the gateway stored.
-    request_method: Optional[str] = None
-    # One tag to match (``tags[tag_key]`` as text against ``tag_value``), for
-    # the configured ``attributionHeaders``. ``*`` and ``?`` in the value are
-    # glob wildcards; any other value is an exact match. Flat rather than a
-    # nested object so the pair travels in a GET query string; both or neither.
-    tag_key: Optional[str] = None
-    tag_value: Optional[str] = None
+    A plain mixin, so a reader over the same rows offers the same filters
+    with the same rules without inheriting the audit list's entity filters.
+    See ``gpustack.schemas.usage_requests``.
+    """
 
     @model_validator(mode="after")
     def validate_tag_pair(self) -> "UsageDetailsFilters":
@@ -157,6 +128,68 @@ class UsageDetailsFilters(UsageDetailsScopeParams):
         if not value.strip():
             raise ValueError("request_id must not be blank")
         return value.strip()
+
+
+class ExportShapeValidators:
+    """Validation for ``format`` / ``split`` on a single-table export."""
+
+    @field_validator("format")
+    @classmethod
+    def validate_format(cls, value: str) -> str:
+        if value not in USAGE_EXPORT_FORMATS:
+            raise ValueError(
+                f"Unsupported format: {value}. "
+                f"Expected one of: {', '.join(sorted(USAGE_EXPORT_FORMATS))}"
+            )
+        return value
+
+    @field_validator("split")
+    @classmethod
+    def validate_split(cls, value: Optional[str]) -> Optional[str]:
+        # An unrecognized value must not read as "no split": the caller asked
+        # for a way around the row limit and would otherwise get a plain
+        # over-limit refusal with nothing pointing at the word it sent.
+        if value is not None and value not in USAGE_EXPORT_SPLITS:
+            raise ValueError(f"Unsupported split: {value}")
+        return value
+
+
+class UsageDetailsFilters(UsageDetailsScopeParams, RequestAttributeValidators):
+    """The entity filters the list and the export narrow the rows with."""
+
+    route_id: Optional[int] = None
+    api_key_id: Optional[int] = None
+    # Only meaningful in ``all`` scope; rejected in ``self`` scope.
+    user_id: Optional[int] = None
+    # The deployment that served the request, by its name snapshot. The id
+    # is optional on the row (a provider may be served without one), so the
+    # name is the key that is always present.
+    model_name: Optional[str] = None
+    # The external provider, if the route fell through to one.
+    provider_id: Optional[int] = None
+    cluster_id: Optional[int] = None
+    # Exact match on the gateway's ``x-request-id`` — the id a user quotes
+    # to ask about one request.
+    request_id: Optional[str] = None
+    operation: Optional[OperationEnum] = None
+    status_code: Optional[int] = None
+    # The outcome by class rather than by code: ``success`` is 2xx,
+    # ``failure`` anything from 4xx up. Intersects with ``status_code``.
+    status: Optional[str] = None
+    # The request path. ``*`` and ``?`` are glob wildcards (``/v1/*`` for
+    # every version-one endpoint); any other value is an exact match. Covers
+    # the endpoints ``operation`` does not classify. Blank means "no filter",
+    # so a cleared input box is not a query for the empty path.
+    request_path: Optional[str] = None
+    # The HTTP method (``POST``), upper-cased here so a lower-case value
+    # from the caller matches what the gateway stored.
+    request_method: Optional[str] = None
+    # One tag to match (``tags[tag_key]`` as text against ``tag_value``), for
+    # the configured ``attributionHeaders``. ``*`` and ``?`` in the value are
+    # glob wildcards; any other value is an exact match. Flat rather than a
+    # nested object so the pair travels in a GET query string; both or neither.
+    tag_key: Optional[str] = None
+    tag_value: Optional[str] = None
 
 
 class UsageDetailsListParams(UsageDetailsFilters):
@@ -302,7 +335,7 @@ class UsageDetailsMetaResponse(BaseModel):
     tags: List[UsageDetailsTagOption] = Field(default_factory=list)
 
 
-class UsageDetailsExportRequest(UsageDetailsFilters):
+class UsageDetailsExportRequest(UsageDetailsFilters, ExportShapeValidators):
     """``/details/export`` and ``/details/export/estimate`` payload.
 
     Same filters as the list, so the file and the page come from one
@@ -313,23 +346,3 @@ class UsageDetailsExportRequest(UsageDetailsFilters):
 
     format: str = USAGE_EXPORT_FORMAT_XLSX
     split: Optional[str] = None
-
-    @field_validator("format")
-    @classmethod
-    def validate_format(cls, value: str) -> str:
-        if value not in USAGE_EXPORT_FORMATS:
-            raise ValueError(
-                f"Unsupported format: {value}. "
-                f"Expected one of: {', '.join(sorted(USAGE_EXPORT_FORMATS))}"
-            )
-        return value
-
-    @field_validator("split")
-    @classmethod
-    def validate_split(cls, value: Optional[str]) -> Optional[str]:
-        # An unrecognized value must not read as "no split": the caller asked
-        # for a way around the row limit and would otherwise get a plain
-        # over-limit refusal with nothing pointing at the word it sent.
-        if value is not None and value not in USAGE_EXPORT_SPLITS:
-            raise ValueError(f"Unsupported split: {value}")
-        return value

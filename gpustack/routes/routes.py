@@ -43,6 +43,7 @@ from gpustack.routes import (
     workers,
     usage,
     usage_details,
+    usage_requests,
     resource_usage,
     resource_monitoring,
     cloud_credentials,
@@ -192,6 +193,10 @@ v1_base_router.include_router(usage.router, prefix="/usage", tags=["Usage"])
 # cannot see a whole Org's usage — an ordinary user, and a worker / cluster
 # service account — since a detail row names the API key behind each call.
 v1_base_router.include_router(usage_details.router, prefix="/usage", tags=["Usage"])
+# A user's own requests, over the same rows as the audit list. Open to every
+# user: the rows are pinned to the caller and the item carries nothing about
+# the serving side or anybody else.
+v1_base_router.include_router(usage_requests.router, prefix="/usage", tags=["Usage"])
 v1_base_router.include_router(resource_usage.router, prefix="/usage", tags=["Usage"])
 v1_base_router.include_router(
     me_orgs.router,

@@ -39,7 +39,16 @@ import logging
 from dataclasses import dataclass
 from functools import partial
 from math import ceil
-from typing import Annotated, Any, AsyncIterator, Dict, List, Optional, Sequence
+from typing import (
+    Annotated,
+    Any,
+    AsyncIterator,
+    Callable,
+    Dict,
+    List,
+    Optional,
+    Sequence,
+)
 
 from fastapi import APIRouter, Query
 from sqlalchemy import Select, String, case, cast, func, literal, select, type_coerce
@@ -245,28 +254,41 @@ def _scope_conditions(
     return conditions
 
 
-def _filter_conditions(params: UsageDetailsFilters, model: Any) -> List[Any]:
-    """The caller's filters, as plain equality on the row's own columns.
+def _date_conditions(params: Any, model: Any) -> List[Any]:
+    """The required date range, on the row's ``date`` column."""
+    return [model.date >= params.start_date, model.date <= params.end_date]
 
-    Only intersects with the scope: a filter naming an entity outside the
-    caller's scope simply matches nothing, so it cannot widen visibility.
+
+def _entity_filters(params: Any, model: Any, filters: Sequence[tuple]) -> List[Any]:
+    """Plain equality for the filters that name one row column.
+
+    ``filters`` pairs a column with the query parameter carrying its value, so
+    a reader over a narrower row can leave out the columns it does not show.
     """
-    conditions: List[Any] = [
-        model.date >= params.start_date,
-        model.date <= params.end_date,
-    ]
-    for column_name, value in (
-        ("model_route_id", params.route_id),
-        ("api_key_id", params.api_key_id),
-        ("user_id", params.user_id),
-        ("request_id", params.request_id),
-        ("status_code", params.status_code),
-        ("model_name", params.model_name),
-        ("provider_id", params.provider_id),
-        ("cluster_id", params.cluster_id),
-    ):
+    conditions: List[Any] = []
+    for column_name, param_name in filters:
+        value = getattr(params, param_name)
         if value is not None:
             conditions.append(getattr(model, column_name) == value)
+    return conditions
+
+
+# Column → query parameter, for every entity the audit list filters by.
+_ENTITY_FILTERS = (
+    ("model_route_id", "route_id"),
+    ("api_key_id", "api_key_id"),
+    ("user_id", "user_id"),
+    ("request_id", "request_id"),
+    ("status_code", "status_code"),
+    ("model_name", "model_name"),
+    ("provider_id", "provider_id"),
+    ("cluster_id", "cluster_id"),
+)
+
+
+def _outcome_filters(params: Any, model: Any) -> List[Any]:
+    """The request's own attributes: endpoint, outcome class, operation, tag."""
+    conditions: List[Any] = []
     if params.request_path is not None:
         conditions.append(_text_match(model.request_path, params.request_path))
     if params.request_method is not None:
@@ -296,6 +318,19 @@ def _filter_conditions(params: UsageDetailsFilters, model: Any) -> List[Any]:
             _text_match(model.tags[params.tag_key].as_string(), params.tag_value)
         )
     return conditions
+
+
+def _filter_conditions(params: UsageDetailsFilters, model: Any) -> List[Any]:
+    """The caller's filters.
+
+    Only intersects with the scope: a filter naming an entity outside the
+    caller's scope simply matches nothing, so it cannot widen visibility.
+    """
+    return (
+        _date_conditions(params, model)
+        + _entity_filters(params, model, _ENTITY_FILTERS)
+        + _outcome_filters(params, model)
+    )
 
 
 def _text_match(column: Any, pattern: str) -> Any:
@@ -378,34 +413,31 @@ def _request_time(rows: Any):
     )
 
 
-def _build_details_query(
+def _build_statements(
+    params: Any,
     user: User,
     ctx: TenantContext,
-    params: UsageDetailsScopeParams,
+    effective_scope: str,
     *,
+    filters: Callable[[Any], List[Any]],
     with_filters: bool = True,
 ) -> DetailsQuery:
-    """Resolve scope, check permission and build the detail statements.
+    """The statements behind one read of ``model_usage_details``.
+
+    Carries no permission decision of its own: the caller has already decided
+    who gets in and which scope they get, and hands the row filters in as a
+    function so a reader over fewer columns can match them its own way.
 
     ``with_filters=False`` yields the scope-and-date-range-only statements
     the filter options are derived from, so an option never names an entity
     whose rows the caller cannot see.
     """
-    _assert_details_readable(user, ctx)
-    effective_scope = _resolve_details_scope(user, ctx, params)
-    if (
-        effective_scope == USAGE_SCOPE_SELF
-        and getattr(params, "user_id", None) is not None
-        and params.user_id != user.id
-    ):
-        raise ForbiddenException(message="No permission to filter by user")
 
     def conditions(model: Any) -> List[Any]:
         clauses = _scope_conditions(params, user, ctx, effective_scope, model)
-        date_range = [model.date >= params.start_date, model.date <= params.end_date]
         if with_filters:
-            return clauses + _filter_conditions(params, model)
-        return clauses + date_range
+            return clauses + _date_conditions(params, model) + filters(model)
+        return clauses + _date_conditions(params, model)
 
     hot = _row_select(ModelUsageDetails, False, conditions(ModelUsageDetails))
     # Rows dated before the cutoff may sit in either table until the sweep
@@ -453,6 +485,33 @@ def _build_details_query(
         items_statement=items_statement,
         effective_scope=effective_scope,
         includes_archive=includes_archive,
+    )
+
+
+def _build_details_query(
+    user: User,
+    ctx: TenantContext,
+    params: UsageDetailsScopeParams,
+    *,
+    with_filters: bool = True,
+) -> DetailsQuery:
+    """Resolve scope, check permission and build the detail statements."""
+    _assert_details_readable(user, ctx)
+    effective_scope = _resolve_details_scope(user, ctx, params)
+    if (
+        effective_scope == USAGE_SCOPE_SELF
+        and getattr(params, "user_id", None) is not None
+        and params.user_id != user.id
+    ):
+        raise ForbiddenException(message="No permission to filter by user")
+    return _build_statements(
+        params,
+        user,
+        ctx,
+        effective_scope,
+        filters=lambda model: _entity_filters(params, model, _ENTITY_FILTERS)
+        + _outcome_filters(params, model),
+        with_filters=with_filters,
     )
 
 
@@ -597,6 +656,27 @@ class _EntityExistence:
 def _mark_deleted(options: List[UsageDetailsEntity], existing: set) -> None:
     for option in options:
         option.deleted = option.id not in existing
+
+
+async def _tag_options(session, tags_column: Any) -> List[UsageDetailsTagOption]:
+    """Every ``key: value`` tag pair that appears in the visible rows.
+
+    Distinct tag documents, flattened into pairs here: DISTINCT over the
+    column is portable, DISTINCT over key/value pairs is not (jsonb_each /
+    JSON_TABLE exist on one side only). The set of distinct tag
+    combinations is the set of distinct clients, not of requests, so it
+    stays small next to the row count.
+    """
+    tag_rows = await _get_rows(
+        session, select(tags_column).where(tags_column.is_not(None)).distinct()
+    )
+    # Each row is a one-column Row; unpack it so the JSON document, not the
+    # Row wrapper (whose ``items`` is its own method), is what gets iterated.
+    tags: Dict[tuple, UsageDetailsTagOption] = {}
+    for (document,) in tag_rows:
+        for key, value in (document or {}).items():
+            tags.setdefault((key, value), UsageDetailsTagOption(key=key, value=value))
+    return list(tags.values())
 
 
 @router.get("/details", response_model=UsageDetailsResponse)
@@ -746,20 +826,7 @@ async def get_usage_details_meta(
     )
     status_codes = [r[0] for r in code_rows]
 
-    # Distinct tag documents, flattened into pairs here: DISTINCT over the
-    # column is portable, DISTINCT over key/value pairs is not (jsonb_each /
-    # JSON_TABLE exist on one side only). The set of distinct tag
-    # combinations is the set of distinct clients, not of requests, so it
-    # stays small next to the row count.
-    tag_rows = await _get_rows(
-        session, select(rows.c.tags).where(rows.c.tags.is_not(None)).distinct()
-    )
-    # Each row is a one-column Row; unpack it so the JSON document, not the
-    # Row wrapper (whose ``items`` is its own method), is what gets iterated.
-    tags: Dict[tuple, UsageDetailsTagOption] = {}
-    for (document,) in tag_rows:
-        for key, value in (document or {}).items():
-            tags.setdefault((key, value), UsageDetailsTagOption(key=key, value=value))
+    tags = await _tag_options(session, rows.c.tags)
 
     return UsageDetailsMetaResponse(
         routes=routes,
@@ -769,25 +836,57 @@ async def get_usage_details_meta(
         providers=providers,
         clusters=clusters,
         status_codes=status_codes,
-        tags=list(tags.values()),
+        tags=tags,
     )
 
 
-async def _stream_details_rows(
-    session, query: DetailsQuery
+class _DetailItemBuilder:
+    """Turns projected rows into the items the audit list returns, over a run.
+
+    The consumer-tenant names come from the enrichment session, which is a
+    second connection: it cannot be the one holding the export cursor open.
+    What each id resolved to, and which entities still exist, is remembered
+    for the rest of the run.
+    """
+
+    def __init__(self) -> None:
+        self._org_info: Dict[int, tuple] = {}
+        self._checked_orgs: set = set()
+        self._existence = _EntityExistence()
+
+    async def __call__(self, rows, session) -> List[UsageDetailsItem]:
+        missing = {
+            r.consumer_principal_id
+            for r in rows
+            if r.consumer_principal_id is not None
+            and r.consumer_principal_id not in self._checked_orgs
+        }
+        if missing:
+            self._org_info.update(
+                await _organization_info_by_id(session, list(missing))
+            )
+            self._checked_orgs |= missing
+        items = [_build_item(row, self._org_info) for row in rows]
+        await self._existence.resolve(session, items)
+        return items
+
+
+async def _stream_rows(
+    session,
+    query: DetailsQuery,
+    build_items: Callable,
+    to_row: Callable,
+    label: str,
 ) -> AsyncIterator[Sequence[Any]]:
     """Yield export rows straight off a server-side cursor.
 
-    Rows are turned into the same :class:`UsageDetailsItem` the list returns
-    first, so an exported number is produced by exactly the code that
-    produced the one on screen. The consumer-tenant names come from a second
-    connection, which cannot be the one holding the cursor open; what each
-    id resolved to is remembered for the rest of the run.
+    Rows are turned into the same items the list returns first, so an
+    exported number is produced by exactly the code that produced the one on
+    screen. ``build_items`` does that on the enrichment session — a second
+    connection, since the first holds the cursor open — and may keep what it
+    resolved from one batch to the next.
     """
     timer = ExportStageTimer()
-    org_info: Dict[int, tuple] = {}
-    checked_orgs: set = set()
-    existence = _EntityExistence()
     rows_out = 0
     batches = 0
 
@@ -803,24 +902,10 @@ async def _stream_details_rows(
                 batches += 1
                 batch_rows = list(partition)
                 with timer.stage("enrich"):
-                    missing = {
-                        r.consumer_principal_id
-                        for r in batch_rows
-                        if r.consumer_principal_id is not None
-                        and r.consumer_principal_id not in checked_orgs
-                    }
-                    if missing:
-                        org_info.update(
-                            await _organization_info_by_id(
-                                enrich_session, list(missing)
-                            )
-                        )
-                        checked_orgs |= missing
+                    items = await build_items(batch_rows, enrich_session)
                 with timer.stage("build"):
-                    items = [_build_item(row, org_info) for row in batch_rows]
-                    await existence.resolve(enrich_session, items)
                     for item in items:
-                        yield details_export_row(item)
+                        yield to_row(item)
                         rows_out += 1
         finally:
             # Reached on the normal end of the stream and on an abandoned
@@ -829,12 +914,23 @@ async def _stream_details_rows(
             await result.close()
 
     logger.info(
-        "usage details export streamed: rows=%d batches=%d orgs=%d %s",
+        "%s export streamed: rows=%d batches=%d %s",
+        label,
         rows_out,
         batches,
-        len(checked_orgs),
         timer.summary(),
     )
+
+
+async def _stream_details_rows(
+    session, query: DetailsQuery
+) -> AsyncIterator[Sequence[Any]]:
+    """The audit list's export rows."""
+    builder = _DetailItemBuilder()
+    async for row in _stream_rows(
+        session, query, builder, details_export_row, "usage details"
+    ):
+        yield row
 
 
 async def _export_plan(
@@ -846,47 +942,42 @@ async def _export_plan(
     return query, summary
 
 
-@router.post("/details/export")
-async def export_usage_details(
-    session: SessionDep,
-    user: CurrentUserDep,
-    ctx: TenantContextDep,
-    request: UsageDetailsExportRequest,
+async def _export_query_response(
+    request, *, prefix, sheet_key, total, columns, stream, context
 ):
-    """Stream the full filtered result set as a downloadable file."""
-    query, summary = await _export_plan(session, user, ctx, request)
-    total = summary.requests
+    """One single-table export as a download, under the shared row limit.
+
+    Decides nothing about who gets in or what is read: the statements behind
+    ``stream`` and the row count are the caller's, and this only wraps them
+    in the file the export flow delivers.
+    """
 
     def plans() -> List[ExportSheetPlan]:
         return [
             ExportSheetPlan(
-                key=DETAILS_EXPORT_SHEET_KEY,
+                key=sheet_key,
                 name=None,
-                columns=build_details_export_columns(),
+                columns=columns,
                 total=total,
-                rows=partial(_stream_details_rows, session, query),
+                rows=partial(stream),
             )
         ]
-
-    context = trailer_context(query.effective_scope, ctx.current_principal_id)
 
     if total > envs.USAGE_EXPORT_MAX_ROWS:
         if request.split == USAGE_EXPORT_SPLIT_AUTO:
             return split_export_response(
                 plans(),
                 request=request,
-                prefix=EXPORT_FILE_PREFIX,
+                prefix=prefix,
                 context=context,
                 limit=envs.USAGE_EXPORT_MAX_ROWS,
             )
         members = sum(
-            export_split_plan(
-                {DETAILS_EXPORT_SHEET_KEY: total}, envs.USAGE_EXPORT_MAX_ROWS
-            ).values()
+            export_split_plan({sheet_key: total}, envs.USAGE_EXPORT_MAX_ROWS).values()
         )
         raise export_too_large(
             request,
-            DETAILS_EXPORT_SHEET_KEY,
+            sheet_key,
             total,
             envs.USAGE_EXPORT_MAX_ROWS,
             split_parts=(
@@ -897,9 +988,29 @@ async def export_usage_details(
     return await export_response(
         plans(),
         request=request,
-        prefix=EXPORT_FILE_PREFIX,
+        prefix=prefix,
         export_format=effective_export_format(request.format, [total]),
         context=context,
+    )
+
+
+@router.post("/details/export")
+async def export_usage_details(
+    session: SessionDep,
+    user: CurrentUserDep,
+    ctx: TenantContextDep,
+    request: UsageDetailsExportRequest,
+):
+    """Stream the full filtered result set as a downloadable file."""
+    query, summary = await _export_plan(session, user, ctx, request)
+    return await _export_query_response(
+        request,
+        prefix=EXPORT_FILE_PREFIX,
+        sheet_key=DETAILS_EXPORT_SHEET_KEY,
+        total=summary.requests,
+        columns=build_details_export_columns(),
+        stream=partial(_stream_details_rows, session, query),
+        context=trailer_context(query.effective_scope, ctx.current_principal_id),
     )
 
 
