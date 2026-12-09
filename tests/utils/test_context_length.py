@@ -966,44 +966,52 @@ def test_sglang_pure_sliding_window_uses_full_token_cache():
 
 
 def test_hybrid_swa_respects_engine_disable_flags():
-    hybrid = _cfg(
+    # Gemma 3 4B layout: 34 layers (5:1 sliding:full), 4 KV heads, head_dim=256,
+    # bf16. SGLang does not include Gemma 3 in its hybrid-SWA allowlist and
+    # allocates full KV cache for all layers (~17 GiB at 128K), whereas vLLM
+    # applies hybrid SWA pooling unless --disable-hybrid-kv-cache-manager is set.
+    gemma3 = _cfg(
         model_type="gemma3_text",
-        num_hidden_layers=12,
-        num_attention_heads=16,
+        num_hidden_layers=34,
+        num_attention_heads=8,
         num_key_value_heads=4,
-        head_dim=128,
+        head_dim=256,
         sliding_window=1024,
-        layer_types=["full_attention"] * 2 + ["sliding_attention"] * 10,
+        layer_types=(["sliding_attention"] * 5 + ["full_attention"]) * 5
+        + ["sliding_attention"] * 4,
         max_position_embeddings=131072,
         torch_dtype="bfloat16",
     )
-    full_kv = 12 * 4 * 256 * 2 * 65536
+    full_kv_128k = 34 * 4 * 512 * 2 * 131072
 
-    # Both engines apply hybrid SWA reduction by default.
     sg_default = estimate_request_kv_cache_bytes_per_gpu(
-        hybrid, 65536, backend_family=BackendEnum.SGLANG
+        gemma3, 131072, backend_family=BackendEnum.SGLANG
     )
     vllm_default = estimate_request_kv_cache_bytes_per_gpu(
-        hybrid, 65536, backend_family=BackendEnum.VLLM
+        gemma3, 131072, backend_family=BackendEnum.VLLM
     )
-    assert sg_default == vllm_default
-    assert sg_default < full_kv
+    assert sg_default == full_kv_128k
+    assert vllm_default < full_kv_128k
 
-    # Disabling hybrid SWA/KV manager falls back to full-token cache.
-    sg_disabled = estimate_request_kv_cache_bytes_per_gpu(
-        hybrid,
-        65536,
-        backend_family=BackendEnum.SGLANG,
-        backend_parameters=["--disable-hybrid-swa-memory"],
+    # With an 8 GiB KV budget, SGLang needs ~17 GiB for 128K (4.25 GiB for 32K,
+    # 8.5 GiB at 2x margin) and must step down to 16K rather than recommending 128K.
+    assert (
+        recommend_context_length(
+            gemma3,
+            available_kv_bytes_per_gpu=8 * GIB,
+            backend_family=BackendEnum.SGLANG,
+        )
+        == 16384
     )
+
+    # Disabling hybrid KV manager on vLLM also falls back to full-token cache.
     vllm_disabled = estimate_request_kv_cache_bytes_per_gpu(
-        hybrid,
-        65536,
+        gemma3,
+        131072,
         backend_family=BackendEnum.VLLM,
         backend_parameters=["--disable-hybrid-kv-cache-manager"],
     )
-    assert sg_disabled == full_kv
-    assert vllm_disabled == full_kv
+    assert vllm_disabled == full_kv_128k
 
 
 def test_vllm_mla_disable_env_falls_back_to_uncompressed_mha():
@@ -1084,31 +1092,24 @@ def test_untyped_hybrid_per_layer_config_uses_hybrid_sliding_flag():
     seq_len = 65536
     full_kv = 8 * 4 * 256 * 2 * seq_len
 
-    # SGLang default retains hybrid SWA reduction (not treated as pure sliding).
+    # vLLM applies hybrid SWA reduction by default; SGLang sizes conservatively as full.
     sg_default = estimate_request_kv_cache_bytes_per_gpu(
         cfg, seq_len, backend_family=BackendEnum.SGLANG
     )
     vllm_default = estimate_request_kv_cache_bytes_per_gpu(
         cfg, seq_len, backend_family=BackendEnum.VLLM
     )
-    assert sg_default == vllm_default
-    assert sg_default < full_kv
+    assert sg_default == full_kv
+    assert vllm_default < full_kv
 
-    # Disabling hybrid KV manager on vLLM or hybrid SWA on SGLang uses full-token KV.
+    # Disabling hybrid KV manager on vLLM also falls back to full-token KV.
     vllm_disabled = estimate_request_kv_cache_bytes_per_gpu(
         cfg,
         seq_len,
         backend_family=BackendEnum.VLLM,
         backend_parameters=["--disable-hybrid-kv-cache-manager"],
     )
-    sg_disabled = estimate_request_kv_cache_bytes_per_gpu(
-        cfg,
-        seq_len,
-        backend_family=BackendEnum.SGLANG,
-        backend_parameters=["--disable-hybrid-swa-memory"],
-    )
     assert vllm_disabled == full_kv
-    assert sg_disabled == full_kv
 
 
 def test_run_command_memory_utilization_tightens_regular_gpu_kv_budget():
@@ -1202,7 +1203,7 @@ def test_hybrid_disable_flags_follow_last_wins_semantics():
                 "--disable-hybrid-swa-memory=false",
             ],
         )
-        == swa_kv
+        == full_kv
     )
 
 
@@ -1486,3 +1487,88 @@ def test_candidate_min_physical_gpu_total_filters_by_gpu_type_on_mixed_vendor_wo
     assert tp == 1
     assert pp == 2
     assert avail > 20 * GIB
+
+
+def test_vllm_config_file_disables_auto_context_length():
+    model = Model(
+        name="m",
+        source=SourceEnum.HUGGING_FACE,
+        huggingface_repo_id="org/model",
+        backend=BackendEnum.VLLM,
+        categories=[CategoryEnum.LLM],
+    )
+    assert not is_context_length_applicable(
+        model, BackendEnum.VLLM, launch_args=["--config", "/etc/vllm.yaml"]
+    )
+    assert not is_context_length_applicable(
+        model, BackendEnum.VLLM, launch_args=["--config=/etc/vllm.yaml"]
+    )
+
+
+def test_recommend_context_length_steps_below_8k_when_8k_cannot_fit():
+    # Llama 3.1 8B BF16: 1x 8K request = 1 GiB, 1x 4K = 512 MiB, 1x 2K = 256 MiB,
+    # 1x 1K = 128 MiB. Never recommend 8K when even a single 8K request overflows.
+    cfg = _cfg(
+        num_hidden_layers=32,
+        num_attention_heads=32,
+        num_key_value_heads=8,
+        head_dim=128,
+        max_position_embeddings=131072,
+        torch_dtype="bfloat16",
+    )
+    assert (
+        recommend_context_length(cfg, available_kv_bytes_per_gpu=512 * 1024**2) == 4096
+    )
+    assert (
+        recommend_context_length(cfg, available_kv_bytes_per_gpu=300 * 1024**2) == 2048
+    )
+    assert (
+        recommend_context_length(cfg, available_kv_bytes_per_gpu=150 * 1024**2) == 1024
+    )
+    assert (
+        recommend_context_length(cfg, available_kv_bytes_per_gpu=64 * 1024**2) is None
+    )
+    assert recommend_context_length(cfg, available_kv_bytes_per_gpu=0) is None
+    assert recommend_context_length(cfg, available_kv_bytes_per_gpu=-1 * GIB) is None
+
+
+def test_vllm_managed_lb_and_executor_params_match_worker_parallelism():
+    # Managed external LB on 2 nodes x 1 GPU replicates weights across both cards
+    # (dp=2, tp=1, pp=1), rather than splitting via Ray pp=2.
+    weight = 16 * GIB
+    vram_claim = int(weight * 1.2) + 2 * GIB
+    sub = ModelInstanceSubordinateWorker(
+        worker_id=2,
+        gpu_indexes=[0],
+        computed_resource_claim=ComputedResourceClaim(vram={0: int(24 * GIB * 0.9)}),
+    )
+    cand = SimpleNamespace(
+        worker=SimpleNamespace(id=1),
+        gpu_indexes=[0],
+        computed_resource_claim=ComputedResourceClaim(vram={0: int(24 * GIB * 0.9)}),
+        estimated_vram_claim=vram_claim,
+        subordinate_workers=[sub],
+    )
+    avail_lb, tp_lb, pp_lb = estimate_available_kv_bytes_per_gpu(
+        cand,
+        ["--data-parallel-external-lb"],
+        BackendEnum.VLLM,
+        backend=BackendEnum.VLLM,
+    )
+    expected_full_weight = int(24 * GIB * 0.9) - int(weight * 1.05 + 2 * GIB)
+    assert (tp_lb, pp_lb) == (1, 1)
+    assert abs(avail_lb - expected_full_weight) < 1024
+
+    # Worker model_executor_backend reads model.backend_parameters, not run_command.
+    # Custom image with --distributed-executor-backend=ray only in run_command still
+    # launches MP dp_only (tp=1, pp=1, full weights per GPU).
+    avail_exec, tp_exec, pp_exec = estimate_available_kv_bytes_per_gpu(
+        cand,
+        ["--distributed-executor-backend=ray"],
+        BackendEnum.VLLM,
+        backend=BackendEnum.VLLM,
+        image_name="vllm/vllm-openai:v0.18.0",
+        executor_parameters=[],
+    )
+    assert (tp_exec, pp_exec) == (1, 1)
+    assert abs(avail_exec - expected_full_weight) < 1024
