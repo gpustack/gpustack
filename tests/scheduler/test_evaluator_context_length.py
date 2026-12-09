@@ -1112,18 +1112,20 @@ async def test_simulate_replica_candidates_homogeneous_multi_gpu_catches_tighter
 
 @pytest.mark.asyncio
 async def test_simulate_replica_candidates_beyond_16_stops_at_floor(monkeypatch):
-    # No 16-placement cap: catches a tighter placement at replica 18 and stops
-    # immediately once the floor (8192) is reached rather than continuing to 25.
+    # Catches a tighter placement at replica 18 and stops immediately once the
+    # minimum context floor (1024) is reached rather than continuing to 25.
     cfg = _fake_config(max_pos=131072, layers=32, kv_heads=8, head_dim=128)
     cand_80g = _candidate(vram_gib=80, weight_gib=8.5, pretrained_config=cfg)
-    cand_16g = _candidate(vram_gib=16, weight_gib=8.5, pretrained_config=cfg)
+    # 12.4 GiB usable VRAM with 8.5 GiB weights (~10.925 GiB non-KV) leaves
+    # ~0.23 GiB KV -> fits 1024 (128 MiB) but not 2048 (256 MiB).
+    cand_tight = _candidate(vram_gib=12.4, weight_gib=8.5, pretrained_config=cfg)
     calls = 0
 
     async def _fake_find_candidate(*args, **kwargs):
         nonlocal calls
         calls += 1
         if calls == 17:
-            return cand_16g, []
+            return cand_tight, []
         return cand_80g, []
 
     monkeypatch.setattr(evaluator.scheduler, "find_candidate", _fake_find_candidate)
@@ -1162,7 +1164,7 @@ async def test_simulate_replica_candidates_beyond_16_stops_at_floor(monkeypatch)
         simulate_replicas=_sim,
     )
     assert calls == 17
-    assert result.default_spec.backend_parameters == ["--max-model-len=8192"]
+    assert result.default_spec.backend_parameters == ["--max-model-len=1024"]
 
 
 @pytest.mark.asyncio
@@ -2126,4 +2128,181 @@ async def test_is_at_floor_stops_when_simulated_replica_has_explicit_limit(
         simulate_replicas=_sim,
     )
     assert find_calls == 1
+    assert result.default_spec is None
+
+
+def test_model_allocations_key_tracks_per_gpu_vram_occupancy():
+    # On a mixed-GPU worker (80 GiB GPU0 + 24 GiB GPU1), occupying GPU0 must
+    # change the evaluation cache key even when RAM claim is 0 so cached 128K
+    # recommendations are never reused once only the 24 GiB card remains free.
+    worker = SimpleNamespace(
+        id=1,
+        status=SimpleNamespace(memory=SimpleNamespace(is_unified_memory=False)),
+    )
+    mi_gpu0 = SimpleNamespace(
+        worker_id=1,
+        gpu_type="cuda",
+        gpu_indexes=[0],
+        computed_resource_claim=ComputedResourceClaim(vram={0: 72 * GIB}, ram=0),
+        distributed_servers=None,
+    )
+    mi_gpu1 = SimpleNamespace(
+        worker_id=1,
+        gpu_type="cuda",
+        gpu_indexes=[1],
+        computed_resource_claim=ComputedResourceClaim(vram={1: 20 * GIB}, ram=0),
+        distributed_servers=None,
+    )
+    key_idle = evaluator._model_allocations_key([worker], [], include_cpu=False)
+    key_gpu0 = evaluator._model_allocations_key([worker], [mi_gpu0], include_cpu=False)
+    key_gpu1 = evaluator._model_allocations_key([worker], [mi_gpu1], include_cpu=False)
+    assert key_idle != key_gpu0
+    assert key_gpu0 != key_gpu1
+    assert key_gpu0[1]["vram"] == {"cuda:0": 72 * GIB}
+
+
+@pytest.mark.asyncio
+async def test_simulate_replica_candidates_truncation_caps_at_fallback(monkeypatch):
+    # When replicas > 64 and all 64 simulated placements fit 128K without hitting
+    # the cluster floor, simulation truncates and conservatively caps the shared
+    # recommendation at 8K rather than extrapolating 128K to replica 65+.
+    cfg = _fake_config(max_pos=131072, layers=32, kv_heads=8, head_dim=128)
+    cand_80g = _candidate(vram_gib=80, weight_gib=8.5, pretrained_config=cfg)
+    calls = 0
+
+    async def _fake_find(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return cand_80g, []
+
+    monkeypatch.setattr(evaluator.scheduler, "find_candidate", _fake_find)
+    model = ModelSpec(
+        source=SourceEnum.HUGGING_FACE,
+        huggingface_repo_id="org/llama-8b-fp8",
+        backend=BackendEnum.VLLM,
+        categories=[CategoryEnum.LLM],
+        replicas=65,
+        backend_parameters=None,
+    )
+    result = ModelEvaluationResult()
+
+    async def _sim(is_at_floor=None):
+        return await evaluator._simulate_replica_candidates(
+            config=SimpleNamespace(),
+            session=SimpleNamespace(),
+            model=model,
+            first_candidate=cand_80g,
+            cluster_workers=[SimpleNamespace(id=1, name="w1", cluster_id=1)],
+            cluster_model_instances=[],
+            resource_view=None,
+            backend_families={},
+            families_by_owner={},
+            is_at_floor=is_at_floor,
+        )
+
+    await evaluator._apply_context_length_evaluation(
+        model=model,
+        result=result,
+        candidate=cand_80g,
+        candidates_by_role=None,
+        user_supplied_backend_parameters=False,
+        backend_families={},
+        simulate_replicas=_sim,
+    )
+    assert calls == evaluator._MAX_CONTEXT_REPLICA_SIMULATIONS - 1
+    assert result.default_spec is not None
+    assert result.default_spec.backend_parameters == ["--max-model-len=8192"]
+
+
+@pytest.mark.asyncio
+async def test_builtin_auto_version_custom_default_uses_mp_parallelism(monkeypatch):
+    # Built-in vLLM with Auto version whose custom default_version is 0.18.0-custom
+    # launches MP dp_only on 2 nodes x 1 GPU (full weights per GPU), not Ray pp=2.
+    from gpustack.schemas.inference_backend import BackendSourceEnum
+    from gpustack.schemas.models import ModelInstanceSubordinateWorker
+
+    cfg = _fake_config(max_pos=131072, layers=32, kv_heads=8, head_dim=128)
+    weight_gib = 16
+    vram_claim = int(weight_gib * GIB * 1.2) + 2 * GIB
+    cand = ModelInstanceScheduleCandidate(
+        worker=SimpleNamespace(id=1, name="w1", cluster_id=1),
+        gpu_indexes=[0],
+        computed_resource_claim=ComputedResourceClaim(
+            vram={0: int(24 * GIB * 0.9)}, ram=4 * GIB
+        ),
+        subordinate_workers=[
+            ModelInstanceSubordinateWorker(
+                worker_id=2,
+                gpu_indexes=[0],
+                computed_resource_claim=ComputedResourceClaim(
+                    vram={0: int(24 * GIB * 0.9)}, ram=4 * GIB
+                ),
+            )
+        ],
+        estimated_vram_claim=vram_claim,
+        pretrained_config=cfg,
+    )
+    custom_default = SimpleNamespace(
+        built_in_frameworks=None,
+        run_command=None,
+        entrypoint=None,
+    )
+    definition = SimpleNamespace(
+        backend_source=BackendSourceEnum.BUILT_IN,
+        default_run_command=None,
+        default_entrypoint=None,
+        version_configs=SimpleNamespace(root={"0.18.0-custom": custom_default}),
+        get_version_config=lambda v: (custom_default, "0.18.0-custom"),
+        get_container_entrypoint=lambda v: None,
+        get_backend_env=lambda v: {},
+    )
+    monkeypatch.setattr(
+        evaluator, "load_backend_definition", AsyncMock(return_value=definition)
+    )
+    model = ModelSpec(
+        source=SourceEnum.HUGGING_FACE,
+        huggingface_repo_id="org/llama-8b",
+        backend=BackendEnum.VLLM,
+        backend_version=None,
+        image_name=None,
+        categories=[CategoryEnum.LLM],
+        backend_parameters=None,
+    )
+    result = ModelEvaluationResult()
+    await evaluator._apply_context_length_evaluation(
+        model=model,
+        result=result,
+        candidate=cand,
+        candidates_by_role=None,
+        user_supplied_backend_parameters=False,
+        backend_families={},
+        session=SimpleNamespace(exec=AsyncMock()),
+    )
+    # Under MP dp_only (tp=1, pp=1): 24*0.9 - (16*1.05 + 2) = 2.8 GiB KV -> 8192.
+    # Under Ray (tp=1, pp=2): half weights & half KV per GPU -> would recommend 65536.
+    assert result.default_spec is not None
+    assert result.default_spec.backend_parameters == ["--max-model-len=8192"]
+
+
+@pytest.mark.asyncio
+async def test_vllm_config_yaml_in_run_command_skips_recommendation():
+    cfg = _fake_config(max_pos=131072, layers=32, kv_heads=8, head_dim=128)
+    cand = _candidate(vram_gib=80, weight_gib=8.5, pretrained_config=cfg)
+    model = ModelSpec(
+        source=SourceEnum.HUGGING_FACE,
+        huggingface_repo_id="org/llama-8b-fp8",
+        backend=BackendEnum.VLLM,
+        categories=[CategoryEnum.LLM],
+        run_command="vllm serve {{model_path}} --config /etc/vllm/serve.yaml",
+        backend_parameters=None,
+    )
+    result = ModelEvaluationResult()
+    await evaluator._apply_context_length_evaluation(
+        model=model,
+        result=result,
+        candidate=cand,
+        candidates_by_role=None,
+        user_supplied_backend_parameters=False,
+        backend_families={},
+    )
     assert result.default_spec is None

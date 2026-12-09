@@ -111,7 +111,7 @@ from gpustack.utils.gpu import (
 from gpustack.scheduler.offer_slot import _stand_in_for
 from gpustack.utils.command import flatten_to_argv
 from gpustack.utils.context_length import (
-    FALLBACK_CONTEXT_LENGTH,
+    MIN_CONTEXT_LENGTH,
     estimate_available_kv_bytes_per_gpu,
     get_context_length_param_name,
     has_explicit_context_length,
@@ -427,12 +427,40 @@ def cache_service_verdict_key(service: Optional[CacheService]) -> Optional[str]:
 
 def _model_allocations_key(
     workers: List[Worker], model_instances: List[ModelInstance], *, include_cpu: bool
-) -> Dict[int, Dict[str, int]]:
-    allocated = compute_workers_allocated(model_instances, (w.id for w in workers))
-    key = {}
+) -> Dict[int, Dict[str, Any]]:
+    worker_ids = [w.id for w in workers]
+    allocated = compute_workers_allocated(model_instances, worker_ids)
+    vram_by_worker: Dict[int, Dict[str, int]] = {wid: {} for wid in worker_ids}
+
+    def _record_vram(wid: Optional[int], gpu_type: Optional[str], claim: Any) -> None:
+        if wid not in vram_by_worker or claim is None or not claim.vram:
+            return
+        bucket = vram_by_worker[wid]
+        prefix = gpu_type or ""
+        for idx, used in claim.vram.items():
+            if used:
+                slot = f"{prefix}:{idx}"
+                bucket[slot] = bucket.get(slot, 0) + int(used)
+
+    for mi in model_instances:
+        mi_gpu_type = getattr(mi, "gpu_type", None)
+        _record_vram(
+            mi.worker_id, mi_gpu_type, getattr(mi, "computed_resource_claim", None)
+        )
+        dist = getattr(mi, "distributed_servers", None)
+        for sw in getattr(dist, "subordinate_workers", None) or []:
+            _record_vram(
+                sw.worker_id,
+                getattr(sw, "gpu_type", None) or mi_gpu_type,
+                getattr(sw, "computed_resource_claim", None),
+            )
+
+    key: Dict[int, Dict[str, Any]] = {}
     for worker in workers:
         claim = allocated[worker.id]
-        fields = {"ram": claim.ram}
+        fields: Dict[str, Any] = {"ram": claim.ram}
+        if vram_by_worker[worker.id]:
+            fields["vram"] = vram_by_worker[worker.id]
         memory = getattr(getattr(worker, "status", None), "memory", None)
         if getattr(memory, "is_unified_memory", False):
             fields["unified_vram"] = sum(claim.vram.values())
@@ -1869,10 +1897,10 @@ async def _simulate_replica_candidates(
     backend_families: Dict[str, str],
     families_by_owner: ScopedBackendFamilies,
     is_at_floor: Optional[Callable[[ModelInstanceScheduleCandidate], bool]] = None,
-) -> List[ModelInstanceScheduleCandidate]:
+) -> List[Optional[ModelInstanceScheduleCandidate]]:
     """Simulate placements for remaining replicas to size shared context safely."""
     replicas = int(model.replicas or 1)
-    candidates: List[ModelInstanceScheduleCandidate] = [first_candidate]
+    candidates: List[Optional[ModelInstanceScheduleCandidate]] = [first_candidate]
     if replicas <= 1 or not getattr(first_candidate, "gpu_indexes", None):
         # vGPU / GPU Instance Type pools have uniform slice VRAM and do not
         # consume simulated stand-in slots inside VGPUResourceFitSelector.
@@ -1932,6 +1960,7 @@ async def _simulate_replica_candidates(
     )
     try:
         remaining = min(replicas - 1, _MAX_CONTEXT_REPLICA_SIMULATIONS - 1)
+        truncated = replicas > _MAX_CONTEXT_REPLICA_SIMULATIONS
         for _ in range(remaining):
             next_view = (
                 resource_view.with_model_instances(hypothetical)
@@ -1949,9 +1978,11 @@ async def _simulate_replica_candidates(
                 families_by_owner=families_by_owner,
             )
             if next_candidate is None or next_candidate.overcommit:
+                truncated = False
                 break
             candidates.append(next_candidate)
             if is_at_floor is not None and is_at_floor(next_candidate):
+                truncated = False
                 break
             if first_gpu_info is not None and _is_single_gpu_cluster_floor(
                 _candidate_single_gpu_info(next_candidate),
@@ -1959,10 +1990,16 @@ async def _simulate_replica_candidates(
                 uniform_gpu_spec,
                 family,
             ):
+                truncated = False
                 break
             hypothetical.append(
                 _context_stand_in(next_candidate, sim_model, backend_family=family)
             )
+        if truncated:
+            # Unsimulated tail replicas remain beyond the 64-replica cap; append
+            # a None entry so sizing conservatively caps at the 8K fallback
+            # rather than extrapolating a higher tier from the simulated prefix.
+            candidates.append(None)
     finally:
         if cfg_token is not None:
             _CACHED_PRETRAINED_CONFIG.reset(cfg_token)
@@ -2011,6 +2048,7 @@ class _ResolvedLaunchTemplate:
     backend_parameters: List[str]
     role_name: Optional[str] = None
     resolvable: bool = True
+    resolved_version: Optional[str] = None
 
 
 def _extract_definition_launch_config(
@@ -2019,8 +2057,8 @@ def _extract_definition_launch_config(
     version: Optional[str],
     family_backend: bool,
     image_name: Optional[str] = None,
-) -> Tuple[List[str], Optional[str], Dict[str, Any]]:
-    """Extract ``(entrypoint_args, run_command, backend_env)`` from a definition."""
+) -> Tuple[List[str], Optional[str], Dict[str, Any], Optional[str]]:
+    """Extract ``(entrypoint_args, run_command, backend_env, resolved_custom_version)``."""
     version_config = None
     resolved_version = version
     try:
@@ -2060,21 +2098,28 @@ def _extract_definition_launch_config(
             backend_env = {}
 
     run_command: Optional[str] = None
-    if (
-        (version or family_backend or (resolved_version and not image_name))
-        and version_config
+    is_custom_version = bool(
+        version_config
         and (
             version_config.built_in_frameworks is None
             or family_backend
             or getattr(definition, "backend_source", None)
             == BackendSourceEnum.COMMUNITY
         )
-    ):
+    )
+    if (
+        version or family_backend or (resolved_version and not image_name)
+    ) and is_custom_version:
         run_command = version_config.run_command
     if not run_command and family_backend:
         run_command = getattr(definition, "default_run_command", None)
 
-    return entrypoint_args, run_command, backend_env
+    resolved_custom_version = (
+        resolved_version
+        if (not version and not image_name and resolved_version and is_custom_version)
+        else None
+    )
+    return entrypoint_args, run_command, backend_env, resolved_custom_version
 
 
 async def _load_launch_template(
@@ -2091,6 +2136,7 @@ async def _load_launch_template(
     run_command = getattr(spec, "run_command", None)
     entrypoint_args: List[str] = []
     backend_env: Dict[str, Any] = {}
+    resolved_version: Optional[str] = None
     spec_env = dict(getattr(spec, "env", None) or {})
     resolved_owner = (
         getattr(spec, "owner_principal_id", None)
@@ -2128,7 +2174,7 @@ async def _load_launch_template(
             )
 
         if definition is not None:
-            def_entrypoint, def_run_command, backend_env = (
+            def_entrypoint, def_run_command, backend_env, resolved_version = (
                 _extract_definition_launch_config(
                     definition,
                     backend_name,
@@ -2151,6 +2197,7 @@ async def _load_launch_template(
         backend_parameters=list(spec.backend_parameters or []),
         role_name=role_name,
         resolvable=True,
+        resolved_version=resolved_version,
     )
 
 
@@ -2348,9 +2395,12 @@ def _recommend_from_entries(
                 family,
                 env=effective_env,
                 backend=getattr(spec, "backend", None),
-                backend_version=getattr(spec, "backend_version", None),
+                backend_version=(
+                    getattr(spec, "backend_version", None) or template.resolved_version
+                ),
                 image_name=getattr(spec, "image_name", None),
                 workers=workers,
+                executor_parameters=getattr(spec, "backend_parameters", None),
             )
         else:
             avail_kv, tp, pp = None, 1, 1
@@ -2417,22 +2467,32 @@ async def _apply_context_length_evaluation(
             if cfg is None:
                 return False
             cand_args, cand_resolvable = _render_launch_args(template, model, cand)
-            if not cand_resolvable or has_explicit_context_length(cand_args, family):
+            if (
+                not cand_resolvable
+                or not is_context_length_applicable(
+                    model, family, launch_args=cand_args
+                )
+                or has_explicit_context_length(cand_args, family)
+            ):
                 return True
             rec = _recommend_from_entries(
                 cfg,
                 [(model, family, cand, template, cand_args)],
                 workers=workers,
             )
-            return rec is None or rec <= FALLBACK_CONTEXT_LENGTH
+            return rec is None or rec <= MIN_CONTEXT_LENGTH
 
         simulated = await simulate_replicas(_is_at_floor)
         if len(simulated) > 1:
             sim_entries = []
             for cand in simulated:
                 cand_args, cand_resolvable = _render_launch_args(template, model, cand)
-                if not cand_resolvable or has_explicit_context_length(
-                    cand_args, family
+                if (
+                    not cand_resolvable
+                    or not is_context_length_applicable(
+                        model, family, launch_args=cand_args
+                    )
+                    or has_explicit_context_length(cand_args, family)
                 ):
                     return
                 sim_entries.append((model, family, cand, template, cand_args))

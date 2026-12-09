@@ -33,9 +33,11 @@ from gpustack.utils.command import (
 )
 from gpustack.utils.model_config import get_hf_text_config, get_max_model_len
 from gpustack.utils.vllm_topology import (
+    managed_lb_parallelism,
     parse_user_parallelism,
     validate_multinode_topology,
     vllm_executor_parameter,
+    vllm_lb_mode,
 )
 
 logger = logging.getLogger(__name__)
@@ -43,6 +45,8 @@ logger = logging.getLogger(__name__)
 DEFAULT_MAX_CONTEXT_LENGTH = 131072
 FALLBACK_CONTEXT_LENGTH = 8192
 CONTEXT_LENGTH_TIERS: Tuple[int, ...] = (131072, 65536, 32768, 16384, 8192)
+SUB_FALLBACK_CONTEXT_LENGTH_TIERS: Tuple[int, ...] = (4096, 2048, 1024)
+MIN_CONTEXT_LENGTH = SUB_FALLBACK_CONTEXT_LENGTH_TIERS[-1]
 DEFAULT_CONCURRENCY_MARGIN = 2.0
 DEFAULT_CHUNKED_PREFILL_TOKENS = 8192
 
@@ -157,6 +161,10 @@ def is_context_length_applicable(
         )
         if find_bool_parameter(args, ["omni"], last_wins=True):
             return False
+        # vLLM CLI flags override values inside --config <file.yaml>, and
+        # evaluation cannot read worker-local YAML files.
+        if find_parameter(args, ["config"]) is not None:
+            return False
     return True
 
 
@@ -226,6 +234,21 @@ def _resolve_vllm_executor_backend(
     return resolve_executor_backend(None, backend_version, image_name)
 
 
+def _resolve_vllm_managed_lb_parallelism(
+    params: List[str],
+    total_gpus: int,
+    per_node_gpus: Optional[Sequence[int]],
+) -> Optional[Tuple[int, int, int]]:
+    try:
+        if vllm_lb_mode(params) == "internal":
+            return None
+        counts = list(per_node_gpus) if per_node_gpus else total_gpus
+        topology = managed_lb_parallelism(params, counts)
+        return topology.tp, topology.pp, max(1, topology.tp * topology.pp)
+    except ValueError:
+        return None
+
+
 def _resolve_vllm_parallelism(
     params: List[str],
     total_gpus: int,
@@ -233,12 +256,20 @@ def _resolve_vllm_parallelism(
     backend: Optional[str],
     backend_version: Optional[str],
     image_name: Optional[str],
+    executor_params: Optional[Sequence[str]] = None,
 ) -> Tuple[int, int, int]:
+    managed_lb = _resolve_vllm_managed_lb_parallelism(params, total_gpus, per_node_gpus)
+    if managed_lb is not None:
+        return managed_lb
+
     parsed = parse_user_parallelism(params, last_wins=True)
     pcp = max(1, parsed.pcp or 1)
     if per_node_gpus and len(per_node_gpus) > 1:
         executor = _resolve_vllm_executor_backend(
-            params, backend, backend_version, image_name
+            list(executor_params) if executor_params is not None else params,
+            backend,
+            backend_version,
+            image_name,
         )
         if executor == "mp":
             try:
@@ -327,6 +358,7 @@ def resolve_candidate_parallelism(
     backend: Optional[str] = None,
     backend_version: Optional[str] = None,
     image_name: Optional[str] = None,
+    executor_parameters: Optional[Sequence[str]] = None,
 ) -> Tuple[int, int, int]:
     """Resolve ``(attn_tp_size, pp_size, weight_mp_size)`` for ``num_gpus`` cards.
 
@@ -338,7 +370,13 @@ def resolve_candidate_parallelism(
     total_gpus = max(1, num_gpus)
     if backend_family == BackendEnum.VLLM:
         attn_tp, pp, weight_mp = _resolve_vllm_parallelism(
-            params, total_gpus, per_node_gpus, backend, backend_version, image_name
+            params,
+            total_gpus,
+            per_node_gpus,
+            backend,
+            backend_version,
+            image_name,
+            executor_params=executor_parameters,
         )
     elif backend_family == BackendEnum.SGLANG:
         attn_tp, pp, weight_mp = _resolve_sglang_parallelism(
@@ -501,6 +539,7 @@ def estimate_available_kv_bytes_per_gpu(
     backend_version: Optional[str] = None,
     image_name: Optional[str] = None,
     workers: Optional[Sequence[Any]] = None,
+    executor_parameters: Optional[Sequence[str]] = None,
 ) -> Tuple[Optional[int], int, int]:
     """Estimate per-GPU KV cache memory budget and return ``(kv_bytes, tp, pp)``.
 
@@ -521,6 +560,7 @@ def estimate_available_kv_bytes_per_gpu(
         backend=backend,
         backend_version=backend_version,
         image_name=image_name,
+        executor_parameters=executor_parameters,
     )
 
     model_parallel_size = max(1, weight_mp_size)
@@ -705,22 +745,17 @@ def _resolve_kv_cache_mode(
       enabled, and disables hybrid KV caching by default for chunked local
       attention unless ``--no-disable-hybrid-kv-cache-manager`` (or
       ``--disable-hybrid-kv-cache-manager=false``) is explicitly passed.
-    - SGLang allocates full-token KV caches for pure sliding-window models (such
-      as Mistral 7B v0.1) and chunked local attention models, and disables hybrid
-      SWA pooling when ``--disable-hybrid-swa-memory`` is passed.
+    - SGLang restricts hybrid SWA memory pooling to an internal per-version
+      architecture allowlist (excluding e.g. Gemma 2/3) and allocates full-token
+      KV caches for pure sliding-window and chunked local attention models, so
+      all SWA and chunked layers are sized as full attention on SGLang.
     """
     params = list(backend_parameters or [])
     use_mla = not (
         backend_family != BackendEnum.SGLANG and _is_env_truthy(env, "VLLM_MLA_DISABLE")
     )
     if backend_family == BackendEnum.SGLANG:
-        allow_pure_sliding = False
-        allow_hybrid_sliding = not find_bool_parameter(
-            params,
-            ["disable-hybrid-swa-memory", "disable_hybrid_swa_memory"],
-            last_wins=True,
-        )
-        return use_mla, allow_pure_sliding, allow_hybrid_sliding, False
+        return use_mla, False, False, False
 
     if backend_family == BackendEnum.VLLM:
         explicit_disable = _vllm_explicit_disable_hybrid_kv_cache_manager(params)
@@ -1154,6 +1189,8 @@ def recommend_context_length(
 
     if available_kv_bytes_per_gpu is None:
         return min(native_max, fallback)
+    if available_kv_bytes_per_gpu <= 0:
+        return None
 
     upper_bound = min(cap, native_max)
     candidates: List[int] = []
@@ -1161,6 +1198,7 @@ def recommend_context_length(
         candidates.append(upper_bound)
     candidates.extend(tier for tier in CONTEXT_LENGTH_TIERS if tier <= upper_bound)
 
+    last_req_kv: Optional[int] = None
     for tier in candidates:
         req_kv = estimate_request_kv_cache_bytes_per_gpu(
             pretrained_config,
@@ -1174,7 +1212,32 @@ def recommend_context_length(
         )
         if req_kv is None:
             return min(native_max, fallback)
+        last_req_kv = req_kv
         if req_kv == 0 or req_kv * concurrency_margin <= available_kv_bytes_per_gpu:
             return tier
 
-    return min(native_max, fallback)
+    # Keep the 8K floor when a single 8K request still fits; otherwise step down
+    # to smaller power-of-two tiers so evaluation never recommends a length that
+    # cannot fit even one request in the KV cache pool.
+    if last_req_kv is not None and last_req_kv <= available_kv_bytes_per_gpu:
+        return min(native_max, fallback)
+
+    for tier in SUB_FALLBACK_CONTEXT_LENGTH_TIERS:
+        if tier > upper_bound:
+            continue
+        req_kv = estimate_request_kv_cache_bytes_per_gpu(
+            pretrained_config,
+            tier,
+            tp_size=tp_size,
+            pp_size=pp_size,
+            kv_cache_dtype=kv_cache_dtype,
+            backend_family=backend_family,
+            env=env,
+            backend_parameters=backend_parameters,
+        )
+        if req_kv is None:
+            return None
+        if req_kv == 0 or req_kv <= available_kv_bytes_per_gpu:
+            return tier
+
+    return None
