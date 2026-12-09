@@ -193,20 +193,29 @@ async def relay(
     reader: IOConnection,
     writer: IOConnection,
     name: str,
+    coalesce_seconds: float = 0,
 ) -> None:
     """Relay data from ``reader`` to ``writer`` until EOF or error.
 
     Reads in 8 KiB chunks and writes each to the writer. Closes the writer
     when the reader signals EOF (empty bytes) or raises an exception.
+
+    With ``coalesce_seconds``, each write is followed by that pause before the
+    next read, which then takes up to 64 KiB: what arrived during the pause
+    is forwarded as one write. A read that finds nothing still returns as soon
+    as data arrives, so the first chunk after a quiet spell is never delayed.
     """
+    read_size = 65536 if coalesce_seconds > 0 else 8192
     try:
         while True:
-            data = await reader.read(8192)
+            data = await reader.read(read_size)
             if not data:
                 logger.trace(f"{name}: read EOF")
                 break
             logger.trace(f"{name}: forwarding {len(data)} bytes")
             await writer.write(data)
+            if coalesce_seconds > 0:
+                await asyncio.sleep(coalesce_seconds)
     except Exception as e:
         logger.error(f"{name}: error {e}")
     finally:
@@ -222,8 +231,13 @@ async def tunnel(
     response_relay: Optional[
         Callable[[IOConnection, IOConnection], Coroutine[Any, Any, None]]
     ] = None,
+    response_coalesce_seconds: float = 0,
 ) -> None:
-    """Tunnel data between client and remote connections"""
+    """Tunnel data between client and remote connections.
+
+    ``response_coalesce_seconds`` batches the remote-to-client direction of the
+    default relay; see ``relay``.
+    """
     if request is not None:
         logger.trace(
             f"[{name}] client->remote: Sending initial request data through tunnel:\n{request[:500]}..."
@@ -237,7 +251,11 @@ async def tunnel(
                 status_code=502, detail="Failed to send initial request data"
             )
     if response_relay is None:
-        response_relay = partial(relay, name=f"[{name}] remote->client")
+        response_relay = partial(
+            relay,
+            name=f"[{name}] remote->client",
+            coalesce_seconds=response_coalesce_seconds,
+        )
     await asyncio.gather(
         response_relay(remote_connection, client_connection),
         relay(client_connection, remote_connection, f"[{name}] client->remote"),

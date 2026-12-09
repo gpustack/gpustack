@@ -58,6 +58,12 @@ DB_IDLE_IN_TRANSACTION_SESSION_TIMEOUT_SECONDS = int(
 PROXY_TIMEOUT = int(os.getenv("GPUSTACK_PROXY_TIMEOUT_SECONDS", 1800))
 # Backstop on the wait for the first body chunk of a streaming response.
 PROXY_TTFT_TIMEOUT = int(os.getenv("GPUSTACK_PROXY_TTFT_TIMEOUT_SECONDS", 300))
+# How long a worker holds a tunnel session's response before reading the next
+# chunk, so the chunks that arrive meanwhile travel as one tunnel message. A
+# streaming engine writes every token separately, and the server-side cost of
+# the tunnel is per message. The first chunk after a quiet spell is never
+# held: only output already arriving back to back is batched. 0 disables it.
+TUNNEL_COALESCE_MS = float(os.getenv("GPUSTACK_TUNNEL_COALESCE_MS", 5))
 # Inter-chunk budget, applied only once a streaming response has started.
 PROXY_STREAM_IDLE_TIMEOUT = int(
     os.getenv("GPUSTACK_PROXY_STREAM_IDLE_TIMEOUT_SECONDS", 60)
