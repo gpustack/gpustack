@@ -54,7 +54,11 @@ def _local():
     "gpus, backend_version",
     [
         ((("nvidia", None),), None),
+        ((("nvidia", None),), "0.21.0"),
+        ((("nvidia", None),), "0.34.0"),
         ((("amd", None),), None),
+        ((("amd", None),), "0.21.0"),
+        ((("amd", None),), "0.34.0"),
         ((("ascend", "Ascend910B3"),), None),
         ((("ascend", "Ascend910B3"),), "0.23.0"),
         # One capable NPU in the cluster is enough: the deployment can land
@@ -71,9 +75,17 @@ def test_supported_targets_report_no_incompatibility(gpus, backend_version):
     )
 
 
-def test_ascend_backend_version_below_floor_is_reported():
+@pytest.mark.parametrize(
+    "gpu",
+    [
+        ("nvidia", None),
+        ("amd", None),
+        ("ascend", "Ascend910B3"),
+    ],
+)
+def test_backend_version_below_floor_is_reported(gpu):
     message = evaluate_local_extended_kv_cache(
-        _model(_local(), "0.20.2"), [_worker(("ascend", "Ascend910B3"))]
+        _model(_local(), "0.20.2"), [_worker(gpu)]
     )
 
     assert message is not None
@@ -178,16 +190,21 @@ def test_cache_not_locally_enabled_reports_nothing(extended_kv_cache):
     )
 
 
+@pytest.mark.parametrize(
+    "mode, gpu",
+    [
+        ("vllm-nixl", ("nvidia", None)),
+        ("vllm-nixl", ("amd", None)),
+        ("vllm-ascend-mooncake", ("ascend", "Ascend910B3")),
+    ],
+)
 @pytest.mark.parametrize("version", ["0.20.2", "0.20.2-custom", None])
-def test_pd_explicit_engine_range_is_advisory_for_local_cache(version):
+def test_pd_explicit_engine_range_is_advisory_for_local_cache(mode, gpu, version):
     from gpustack.schemas.models import DisaggregationSpec
 
     model = _model(_local(), version)
-    model.disaggregation = DisaggregationSpec(mode="vllm-ascend-mooncake")
-    assert (
-        evaluate_local_extended_kv_cache(model, [_worker(("ascend", "Ascend910B3"))])
-        is None
-    )
+    model.disaggregation = DisaggregationSpec(mode=mode)
+    assert evaluate_local_extended_kv_cache(model, [_worker(gpu)]) is None
 
 
 def test_pd_advisory_engine_range_keeps_accelerator_incompatibility():

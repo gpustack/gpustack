@@ -2,9 +2,9 @@
 
 ``evaluate_hybrid_model_kv_cache`` answers the check the UI runs before a
 deploy. It is a warning the user may deploy through, so what it stays silent
-about matters as much as what it reports: the local mode is refused because
-no setting makes its connector serve a hybrid model, while an LMCache service
-is reported only until it carries the settings a hybrid model needs.
+about matters as much as what it reports: vLLM's local offload connector
+supports hybrid models natively and needs no warning, while a shared LMCache
+service is reported only until it carries the settings a hybrid model needs.
 """
 
 import types
@@ -40,7 +40,9 @@ OWNER = 42
 @pytest.mark.parametrize("role_only", [False, True])
 async def test_hybrid_verdict_checks_the_effective_vllm_family(monkeypatch, role_only):
     _patch_config(monkeypatch)
-    model = _model(_local(), backend="community-vllm")
+    _patch_provider(monkeypatch)
+    service = _service()
+    model = _model(_shared(service.id), backend="community-vllm")
     if role_only:
         model.backend = BackendEnum.SGLANG
         model.extended_kv_cache = None
@@ -48,18 +50,18 @@ async def test_hybrid_verdict_checks_the_effective_vllm_family(monkeypatch, role
             RoleSpec(
                 name="prefill",
                 backend="community-vllm",
-                extended_kv_cache=_local(),
+                extended_kv_cache=_shared(service.id),
             ),
             RoleSpec(name="decode"),
         ]
     backend_families = {"community-vllm": BackendEnum.VLLM}
 
     compatible, messages = await evaluator.evaluate_hybrid_model_kv_cache(
-        None, model, [_worker("nvidia")], None, backend_families=backend_families
+        None, model, [_worker("nvidia")], service, backend_families=backend_families
     )
 
     assert not compatible
-    assert "cannot run with the local extended KV cache" in messages[0]
+    assert evaluator.LMCACHE_HYBRID_SERVICE_NOTE in messages[0]
 
 
 def _model(ext, backend=BackendEnum.VLLM, gpu_ids=None, owner_principal_id=OWNER):
@@ -184,9 +186,10 @@ async def test_cache_not_enabled_reports_nothing(monkeypatch, ext):
 @pytest.mark.asyncio
 async def test_plain_model_reports_nothing(monkeypatch):
     _patch_config(monkeypatch, PLAIN_CONFIG)
+    _patch_provider(monkeypatch)
 
     compatible, messages = await evaluator.evaluate_hybrid_model_kv_cache(
-        None, _model(_local()), [_worker("nvidia")]
+        None, _model(_shared()), [_worker("nvidia")], _service()
     )
 
     assert (compatible, messages) == (True, [])
@@ -197,64 +200,24 @@ async def test_unreadable_config_reports_nothing(monkeypatch):
     """A gated repo or an offline hub must not turn into a claim about the
     model's architecture."""
     _patch_config(monkeypatch, raises=ValueError("no config"))
+    _patch_provider(monkeypatch)
 
     compatible, messages = await evaluator.evaluate_hybrid_model_kv_cache(
-        None, _model(_local()), [_worker("nvidia")]
+        None, _model(_shared()), [_worker("nvidia")], _service()
     )
 
     assert (compatible, messages) == (True, [])
 
 
 @pytest.mark.asyncio
-async def test_local_mode_is_refused(monkeypatch):
-    _patch_config(monkeypatch)
+@pytest.mark.parametrize("vendor", ["nvidia", "amd", "ascend"])
+async def test_local_mode_reports_nothing(monkeypatch, vendor):
+    """vLLM local extended KV cache uses SimpleCPUOffloadConnector, which
+    supports vLLM's hybrid memory allocator across CUDA, ROCm and Ascend."""
+    _patch_config_unreachable(monkeypatch)
 
     compatible, messages = await evaluator.evaluate_hybrid_model_kv_cache(
-        None, _model(_local()), [_worker("nvidia")]
-    )
-
-    assert compatible is False
-    assert "cannot run with the local extended KV cache" in messages[0]
-    assert evaluator.HYBRID_MODEL_DOC_URL in messages[0]
-
-
-@pytest.mark.asyncio
-async def test_local_mode_on_ascend_only_candidates_reports_nothing(monkeypatch):
-    """Ascend runs the connector vllm-ascend ships rather than LMCache, and
-    that path was not what was observed failing."""
-    _patch_config(monkeypatch)
-
-    compatible, messages = await evaluator.evaluate_hybrid_model_kv_cache(
-        None, _model(_local()), [_worker("ascend")]
-    )
-
-    assert (compatible, messages) == (True, [])
-
-
-@pytest.mark.asyncio
-async def test_local_mode_on_a_mixed_fleet_reports_nothing(monkeypatch):
-    """The candidates are not the placement: the label, GPU-type and
-    backend-framework filters run later, so one Ascend candidate is a
-    placement this cannot rule out. Reporting a deployment that would have
-    run costs more than staying quiet about one that will not."""
-    _patch_config(monkeypatch)
-
-    compatible, messages = await evaluator.evaluate_hybrid_model_kv_cache(
-        None, _model(_local()), [_worker("ascend"), _worker("nvidia", name="worker-2")]
-    )
-
-    assert (compatible, messages) == (True, [])
-
-
-@pytest.mark.asyncio
-async def test_local_mode_without_candidate_gpus_reports_nothing(monkeypatch):
-    """A pinned GPU whose worker was filtered out, or a fleet with no GPUs.
-    Scheduling reports either accurately — and it never gets to, because a
-    verdict here returns from the evaluation before scheduling runs."""
-    _patch_config(monkeypatch)
-
-    compatible, messages = await evaluator.evaluate_hybrid_model_kv_cache(
-        None, _model(_local(), gpu_ids=["worker-down:cuda:0"]), [_worker("nvidia")]
+        None, _model(_local()), [_worker(vendor)]
     )
 
     assert (compatible, messages) == (True, [])
@@ -543,13 +506,21 @@ async def test_an_unknown_provider_reports_nothing(monkeypatch):
 @pytest.mark.parametrize(
     "model, service",
     [
+        (_model(_local(), backend=BackendEnum.VLLM), None),
         (_model(_local(), backend=BackendEnum.SGLANG), None),
         (_model(_shared(), backend=BackendEnum.SGLANG), _service()),
         (_model(_shared()), None),
         (_model(_shared()), _service(provider_name="Mooncake")),
         (_model(ExtendedKVCacheConfig(enabled=False)), None),
     ],
-    ids=["sglang_local", "sglang_shared", "no_service", "other_provider", "disabled"],
+    ids=[
+        "vllm_local",
+        "sglang_local",
+        "sglang_shared",
+        "no_service",
+        "other_provider",
+        "disabled",
+    ],
 )
 async def test_a_deployment_with_no_verdict_to_give_reads_no_config(
     monkeypatch, model, service
