@@ -12,7 +12,8 @@ returns, so an exported number is produced by exactly the code that produced
 the one on screen.
 """
 
-from typing import Any, Dict, List, Sequence
+import json
+from typing import Any, Dict, List, Optional, Sequence
 
 from gpustack.schemas.usage import (
     USAGE_METRIC_INPUT_CACHED_TOKENS,
@@ -36,6 +37,9 @@ DETAILS_EXPORT_COLUMNS = (
     ("status_code", "Status Code"),
     ("completed", "Completed"),
     ("operation", "Operation"),
+    ("request_method", "Method"),
+    ("request_path", "Request Path"),
+    ("tags", "Tags"),
     ("duration_ms", "Duration (ms)"),
     ("ttft_ms", "TTFT (ms)"),
     ("model_name", "Deployment"),
@@ -77,6 +81,15 @@ def _entity_value(item: UsageDetailsItem, entity_attr: str, field: str) -> Any:
     return getattr(entity, field, None)
 
 
+def _tags_cell(tags: Dict[str, str]) -> Optional[str]:
+    """The tags as one compact JSON document with sorted keys, or an empty
+    cell when the request carried none — so two rows with the same tags
+    compare equal as text and a consumer parses one cell, not N columns."""
+    if not tags:
+        return None
+    return json.dumps(tags, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+
+
 def details_export_row(item: UsageDetailsItem) -> Sequence[Any]:
     """Flatten one item into file-column order.
 
@@ -92,6 +105,12 @@ def details_export_row(item: UsageDetailsItem) -> Sequence[Any]:
         "status_code": item.status_code,
         "completed": item.completed,
         "operation": getattr(operation, "value", operation),
+        "request_path": item.request_path,
+        "request_method": item.request_method,
+        # One cell holding the whole object: the keys are whatever the
+        # operator configured, so a column per key is not possible here, and
+        # a JSON document is what a script consuming the file can read.
+        "tags": _tags_cell(item.tags),
         "duration_ms": item.duration_ms,
         "ttft_ms": item.ttft_ms,
         "model_name": item.model_name,

@@ -1,4 +1,4 @@
-"""``model_usage_details.status_code`` — the v2.4.0 bundle's first change.
+"""``model_usage_details.status_code`` — one step of the v2.4.0 bundle.
 
 The column has to land on the hot AND the archive table (the archiver's bulk
 ``INSERT ... SELECT`` requires identical layouts), every pre-existing row has
@@ -24,7 +24,7 @@ TABLES = ("model_usage_details", "model_usage_details_archive")
 _path = (
     Path(__file__).resolve().parents[2]
     / "gpustack/migrations/versions"
-    / "2026_12_01_1000-e85130031cae_v2_4_0_database_changes.py"
+    / "2026_11_26_1000-b6e37a509d24_v2_4_0_database_changes.py"
 )
 
 
@@ -39,17 +39,49 @@ def _load():
 @pytest.fixture
 def migration(monkeypatch):
     module = _load()
-    monkeypatch.setattr(module, "op", MagicMock())
-    monkeypatch.setattr(module, "table_exists", lambda name: True)
+    op = MagicMock()
+    # One context manager per ``batch_alter_table`` call, remembering its
+    # table: a shared return value would pool every step's ``add_column``
+    # calls into one list and the per-step assertions below could not tell
+    # them apart.
+    batches = []
+
+    def _batch(table_name, *args, **kwargs):
+        context = MagicMock()
+        context.table_name = table_name
+        batches.append(context)
+        return context
+
+    op.batch_alter_table.side_effect = _batch
+    monkeypatch.setattr(module, "op", op)
+    module._batches = batches
+    # Only the detail tables exist, so the bundle's other steps stay out of
+    # the call counts this file asserts on.
+    monkeypatch.setattr(module, "table_exists", lambda name: name in TABLES)
     monkeypatch.setattr(module, "column_exists", lambda *args: False)
     return module
 
 
-def _added_column(migration, index):
-    """The column the ``index``-th ``batch_alter_table`` block added."""
-    table_name = migration.op.batch_alter_table.call_args_list[index].args[0]
-    batch_op = migration.op.batch_alter_table.return_value.__enter__.return_value
-    return table_name, batch_op.add_column.call_args.args[0]
+def _added_columns(migration):
+    """``(table_name, column)`` for every column the upgrade added."""
+    return [
+        (context.table_name, call.args[0])
+        for context in migration._batches
+        for call in context.__enter__.return_value.add_column.call_args_list
+    ]
+
+
+def _dropped_columns(migration):
+    """``(table_name, column_name)`` for every column the downgrade dropped."""
+    return [
+        (context.table_name, call.args[0])
+        for context in migration._batches
+        for call in context.__enter__.return_value.drop_column.call_args_list
+    ]
+
+
+def _columns_named(migration, name):
+    return [column for _, column in _added_columns(migration) if column.name == name]
 
 
 def test_revision_follows_the_current_head():
@@ -59,9 +91,13 @@ def test_revision_follows_the_current_head():
 def test_upgrade_adds_the_column_to_both_tables(migration):
     migration.upgrade()
 
-    tables = [call.args[0] for call in migration.op.batch_alter_table.call_args_list]
-    assert sorted(tables) == sorted(TABLES)
-    # One backfill per table.
+    tables = {
+        table
+        for table, column in _added_columns(migration)
+        if column.name == "status_code"
+    }
+    assert tables == set(TABLES)
+    # One backfill per table, from the status-code step alone.
     assert migration.op.execute.call_count == len(TABLES)
 
 
@@ -69,9 +105,9 @@ def test_upgrade_adds_the_column_to_both_tables(migration):
 def test_column_is_not_null_with_a_failure_default(migration, dialect):
     migration.upgrade()
 
-    for index in range(len(TABLES)):
-        _, column = _added_column(migration, index)
-        assert column.name == "status_code"
+    columns = _columns_named(migration, "status_code")
+    assert len(columns) == len(TABLES)
+    for column in columns:
         assert not column.nullable
         ddl = str(CreateColumn(column).compile(dialect=dialect))
         assert "NOT NULL" in ddl
@@ -106,10 +142,55 @@ def test_upgrade_skips_what_already_exists(
     migration.upgrade()
 
     if has_table and not has_column:
-        assert migration.op.batch_alter_table.call_count == len(TABLES)
+        assert len(_columns_named(migration, "status_code")) == len(TABLES)
+        assert len(_columns_named(migration, "request_path")) == len(TABLES)
+        assert len(_columns_named(migration, "request_method")) == len(TABLES)
+        assert len(_columns_named(migration, "tags")) == len(TABLES)
     else:
         migration.op.batch_alter_table.assert_not_called()
         migration.op.execute.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "column_name", ["status_code", "request_path", "request_method", "tags"]
+)
+def test_upgrade_finds_only_the_missing_column(migration, monkeypatch, column_name):
+    """A database that already carries the other columns (they were folded
+    into the bundle one at a time) gets the missing one and nothing else."""
+    present = {"status_code", "request_path", "request_method", "tags"} - {column_name}
+    monkeypatch.setattr(migration, "column_exists", lambda table, name: name in present)
+
+    migration.upgrade()
+
+    added = _added_columns(migration)
+    assert {column.name for _, column in added} == {column_name}
+    assert {table for table, _ in added} == set(TABLES)
+    # The status-code backfill only runs with the status-code column.
+    assert migration.op.execute.call_count == (
+        len(TABLES) if column_name == "status_code" else 0
+    )
+
+
+@pytest.mark.parametrize("dialect", [postgresql.dialect(), mysql.dialect()])
+def test_request_path_is_a_nullable_string(migration, dialect):
+    migration.upgrade()
+
+    columns = _columns_named(migration, "request_path")
+    assert len(columns) == len(TABLES)
+    for column in columns:
+        assert column.nullable
+        assert "VARCHAR(255)" in str(CreateColumn(column).compile(dialect=dialect))
+
+
+@pytest.mark.parametrize("dialect", [postgresql.dialect(), mysql.dialect()])
+def test_request_method_is_a_short_nullable_string(migration, dialect):
+    migration.upgrade()
+
+    columns = _columns_named(migration, "request_method")
+    assert len(columns) == len(TABLES)
+    for column in columns:
+        assert column.nullable
+        assert "VARCHAR(16)" in str(CreateColumn(column).compile(dialect=dialect))
 
 
 @pytest.mark.parametrize("has_column", [True, False])
@@ -120,10 +201,38 @@ def test_downgrade_drops_the_column_only_where_present(
 
     migration.downgrade()
 
-    batch_ops = migration.op.batch_alter_table.return_value.__enter__.return_value
-    assert batch_ops.drop_column.call_count == len(TABLES) * int(has_column)
+    dropped = _dropped_columns(migration)
+    assert len(dropped) == len(TABLES) * 4 * int(has_column)
     if has_column:
-        batch_ops.drop_column.assert_called_with("status_code")
+        assert {table for table, _ in dropped} == set(TABLES)
+        assert {name for _, name in dropped} == {
+            "status_code",
+            "request_path",
+            "request_method",
+            "tags",
+        }
+
+
+@pytest.mark.parametrize(
+    "dialect_name,dialect",
+    [("postgresql", postgresql.dialect()), ("mysql", mysql.dialect())],
+)
+def test_tags_is_a_nullable_json_object(migration, monkeypatch, dialect_name, dialect):
+    """JSONB on the PostgreSQL dialect (DISTINCT over the column needs an
+    equality operator, which ``json`` lacks there), JSON on MySQL — nullable
+    on both tables either way."""
+    bind = MagicMock()
+    bind.dialect.name = dialect_name
+    monkeypatch.setattr(migration.op, "get_bind", lambda: bind)
+
+    migration.upgrade()
+
+    columns = _columns_named(migration, "tags")
+    assert len(columns) == len(TABLES)
+    for column in columns:
+        assert column.nullable
+        ddl = str(CreateColumn(column).compile(dialect=dialect))
+        assert ("JSONB" if dialect_name == "postgresql" else "JSON") in ddl
 
 
 def _legacy_details_table(metadata, table_name):

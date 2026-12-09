@@ -50,10 +50,13 @@ from gpustack.api.exceptions import ForbiddenException
 from gpustack.api.tenant import TenantContext, bypass_tenant_filter
 from gpustack.schemas.api_keys import ApiKey
 from gpustack.schemas.common import Pagination, UTCDateTime
+from gpustack.schemas.clusters import Cluster
+from gpustack.schemas.model_provider import ModelProvider
 from gpustack.schemas.model_usage import OperationEnum
 from gpustack.schemas.model_routes import ModelRoute
 from gpustack.schemas.model_usage_details import (
     USAGE_STATUS_OK,
+    USAGE_STATUS_SUCCESS,
     ModelUsageDetails,
     ModelUsageDetailsArchive,
 )
@@ -74,6 +77,7 @@ from gpustack.schemas.usage_details import (
     UsageDetailsResponse,
     UsageDetailsScopeParams,
     UsageDetailsSummary,
+    UsageDetailsTagOption,
 )
 from gpustack.schemas.users import User
 from gpustack.server.db import async_session
@@ -131,6 +135,9 @@ _ROW_COLUMNS = (
     "request_id",
     "upstream_response_id",
     "operation",
+    "request_path",
+    "request_method",
+    "tags",
     "ttft_ms",
     "user_id",
     "user_name",
@@ -139,6 +146,7 @@ _ROW_COLUMNS = (
     "model_route_id",
     "model_route_name",
     "consumer_principal_id",
+    "provider_id",
     "provider_name",
     "provider_type",
     "cluster_id",
@@ -249,12 +257,73 @@ def _filter_conditions(params: UsageDetailsFilters, model: Any) -> List[Any]:
         ("api_key_id", params.api_key_id),
         ("user_id", params.user_id),
         ("request_id", params.request_id),
-        ("operation", params.operation),
         ("status_code", params.status_code),
+        ("model_name", params.model_name),
+        ("provider_id", params.provider_id),
+        ("cluster_id", params.cluster_id),
     ):
         if value is not None:
             conditions.append(getattr(model, column_name) == value)
+    if params.request_path is not None:
+        conditions.append(_text_match(model.request_path, params.request_path))
+    if params.request_method is not None:
+        conditions.append(model.request_method == params.request_method)
+    if params.status is not None:
+        # 2xx is success; 3xx never reaches this table (the proxy follows
+        # redirects upstream) so the complement is simply "4xx or up".
+        code = model.status_code
+        conditions.append(
+            code < 400 if params.status == USAGE_STATUS_SUCCESS else code >= 400
+        )
+    if params.operation is not None:
+        # Compared as text, on both tables. The hot table's ``operation`` is a
+        # string column and the archive's is the native enum (the two were
+        # created by different revisions), so an enum-typed parameter matches
+        # one table and is a type error on the other; the stored label is the
+        # enum member's name on both.
+        conditions.append(cast(model.operation, String) == params.operation.name)
+    if params.tag_key is not None:
+        # One JSON key, compared as text: ``tags ->> 'k'`` on PostgreSQL /
+        # openGauss and ``JSON_UNQUOTE(JSON_EXTRACT(tags, '$."k"'))`` on MySQL /
+        # OceanBase. ``as_string`` is the generic JSON type's portable form of
+        # "this element as text", which is what keeps this off the dialect
+        # branch. A value with ``*`` / ``?`` is a glob; without either it is
+        # an exact match.
+        conditions.append(
+            _text_match(model.tags[params.tag_key].as_string(), params.tag_value)
+        )
     return conditions
+
+
+def _text_match(column: Any, pattern: str) -> Any:
+    """A column against a user-typed pattern: a glob if it has wildcards.
+
+    ``*`` and ``?`` make it a glob; anything else is an exact match, so a
+    path with no wildcards in it cannot accidentally match more than the
+    one the caller named.
+    """
+    if '*' in pattern or '?' in pattern:
+        return column.like(glob_to_like(pattern), escape='\\')
+    return column == pattern
+
+
+def glob_to_like(pattern: str) -> str:
+    """A shell-style glob as a SQL ``LIKE`` pattern.
+
+    ``*`` matches any run of characters and ``?`` one character; everything
+    else — including LIKE's own ``%`` and ``_`` and the escape character — is
+    matched literally, so a user agent string such as ``python-requests/2.*``
+    means what it reads as.
+    """
+    out = []
+    for char in pattern:
+        if char == '*':
+            out.append('%')
+        elif char == '?':
+            out.append('_')
+        else:
+            out.append(('\\' + char) if char in ('\\', '%', '_') else char)
+    return ''.join(out)
 
 
 def _row_select(model: Any, archived: bool, conditions: Sequence[Any]) -> Select:
@@ -428,6 +497,9 @@ def _build_item(row: Any, org_info_by_id: Dict[int, tuple]) -> UsageDetailsItem:
         request_id=row.request_id,
         upstream_response_id=row.upstream_response_id,
         operation=_operation_from_label(row.operation),
+        request_path=row.request_path,
+        request_method=row.request_method,
+        tags=dict(row.tags) if row.tags else {},
         model_id=row.model_id,
         model_name=row.model_name,
         route=entity(row.model_route_id, name=row.model_route_name),
@@ -620,7 +692,70 @@ async def get_usage_details_meta(
             users, await _existing_entity_ids(session, Principal, [u.id for u in users])
         )
 
-    return UsageDetailsMetaResponse(routes=routes, api_keys=api_keys, users=users)
+    # The serving side: external providers and clusters, each also a filter
+    # option. Names are the row's snapshot (a renamed entity leaves its old
+    # name on its old rows, as routes do), the first per id wins, and a
+    # deleted one is tagged the way the route options are.
+    async def _named_options(id_col, name_col, live_model) -> List[UsageDetailsEntity]:
+        option_rows = await _get_rows(
+            session,
+            select(id_col, name_col)
+            .where(id_col.is_not(None))
+            .distinct()
+            .order_by(name_col),
+        )
+        options: Dict[int, UsageDetailsEntity] = {}
+        for r in option_rows:
+            options.setdefault(r[0], UsageDetailsEntity(id=r[0], name=r[1]))
+        result = list(options.values())
+        _mark_deleted(
+            result, await _existing_entity_ids(session, live_model, list(options))
+        )
+        return result
+
+    providers = await _named_options(
+        rows.c.provider_id, rows.c.provider_name, ModelProvider
+    )
+    clusters = await _named_options(rows.c.cluster_id, rows.c.cluster_name, Cluster)
+
+    # Deployment names, in the order they are offered.
+    model_rows = await _get_rows(
+        session,
+        select(rows.c.model_name).distinct().order_by(rows.c.model_name),
+    )
+    models = [r[0] for r in model_rows]
+
+    # The codes that actually appear, for the status filter's captions.
+    code_rows = await _get_rows(
+        session, select(rows.c.status_code).distinct().order_by(rows.c.status_code)
+    )
+    status_codes = [r[0] for r in code_rows]
+
+    # Distinct tag documents, flattened into pairs here: DISTINCT over the
+    # column is portable, DISTINCT over key/value pairs is not (jsonb_each /
+    # JSON_TABLE exist on one side only). The set of distinct tag
+    # combinations is the set of distinct clients, not of requests, so it
+    # stays small next to the row count.
+    tag_rows = await _get_rows(
+        session, select(rows.c.tags).where(rows.c.tags.is_not(None)).distinct()
+    )
+    # Each row is a one-column Row; unpack it so the JSON document, not the
+    # Row wrapper (whose ``items`` is its own method), is what gets iterated.
+    tags: Dict[tuple, UsageDetailsTagOption] = {}
+    for (document,) in tag_rows:
+        for key, value in (document or {}).items():
+            tags.setdefault((key, value), UsageDetailsTagOption(key=key, value=value))
+
+    return UsageDetailsMetaResponse(
+        routes=routes,
+        api_keys=api_keys,
+        users=users,
+        models=models,
+        providers=providers,
+        clusters=clusters,
+        status_codes=status_codes,
+        tags=list(tags.values()),
+    )
 
 
 async def _stream_details_rows(

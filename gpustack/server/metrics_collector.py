@@ -2,7 +2,7 @@ import asyncio
 import logging
 import time
 from datetime import date, datetime, timezone, tzinfo
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from pydantic import BaseModel
 from sqlmodel import or_
@@ -105,6 +105,19 @@ class ModelUsageMetrics(BaseModel):
     # there is an id to quote. Not unique per row: a fallback pass is an
     # internal redirect of one downstream request and reports twice.
     request_id: Optional[str] = None
+    # The request's URI path as the proxy saw it (``/v1/chat/completions``).
+    # The fact ``operation`` is classified from: a report carrying a path but
+    # no operation gets one derived on ingest, and a path the enum does not
+    # know still lands on the row.
+    request_path: Optional[str] = None
+    # The HTTP method the caller used (``POST``), beside the path.
+    request_method: Optional[str] = None
+    # Caller-supplied attribution recorded as tags (the plugin's
+    # ``attributionHeaders``: user agent, app id, …). Not constrained to str
+    # here: a header value that arrived as a JSON number would otherwise fail
+    # the whole report and lose the row; ``_bounded_tags`` takes the printed
+    # form and bounds it.
+    attributes: Optional[Dict[str, Any]] = None
     # The model's own id for the response (``chatcmpl-…`` / ``resp_…`` /
     # ``msg_…``), taken verbatim from the upstream body.
     upstream_response_id: Optional[str] = None
@@ -123,10 +136,6 @@ class ModelUsageMetrics(BaseModel):
     # None when the gateway report doesn't carry it; middleware-fed metrics
     # always populate it so per-operation rollups survive unification.
     operation: Optional[OperationEnum] = None
-    # The gateway plugin reports the endpoint it saw rather than an
-    # operation; ``operation`` is derived from these before buffering.
-    request_path: Optional[str] = None
-    request_method: Optional[str] = None
     # Tenant identifier sourced from the gateway's X-Organization-Id header
     # (configurable via the token-usage plugin's ``organizationIDHeader``).
     organization_id: Optional[str] = None
@@ -176,6 +185,44 @@ def _bounded_reported_id(value: Optional[str], field: str) -> Optional[str]:
 # usage with it, and the re-buffering makes every later flush fail identically
 # until the buffer cap evicts the row.
 _TTFT_MS_UPPER_BOUND = 2**31
+
+
+# Tags are caller-controlled text (a user agent string, an app-id header), so
+# the row's size is bounded on ingest rather than trusted: a tag past the
+# per-value cap is dropped like an oversized id (a truncated value would
+# answer a filter wrongly), and past the per-row cap the extra tags are
+# dropped with the rest kept — the row is still attributable.
+_MAX_TAG_VALUE_CHARS = 1024
+_MAX_TAGS_PER_ROW = 16
+
+
+def _bounded_tags(tags: Optional[Dict[str, Any]]) -> Optional[Dict[str, str]]:
+    if not tags:
+        return None
+    bounded: Dict[str, str] = {}
+    for key, raw in tags.items():
+        if len(bounded) >= _MAX_TAGS_PER_ROW:
+            logger.warning(
+                "Gateway usage report carried %d tags, over the %d kept per row; "
+                "the rest are dropped.",
+                len(tags),
+                _MAX_TAGS_PER_ROW,
+            )
+            break
+        # JSON allows a number or a nested object where a string was meant;
+        # the column is text, so the value is taken in its printed form.
+        value = None if raw is None else str(raw)
+        if value is None or len(value) > _MAX_TAG_VALUE_CHARS:
+            logger.warning(
+                "Gateway usage report carried tag %r of %s characters, over the "
+                "%d the row holds; storing it as absent.",
+                key,
+                "none" if value is None else len(value),
+                _MAX_TAG_VALUE_CHARS,
+            )
+            continue
+        bounded[str(key)] = value
+    return bounded or None
 
 
 def _bounded_ttft_ms(value: Optional[int]) -> Optional[int]:
@@ -1025,6 +1072,15 @@ async def store_usage_metrics(
                         upstream_response_id=_bounded_reported_id(
                             metric.upstream_response_id, "upstream_response_id"
                         ),
+                        request_path=_bounded_reported_id(
+                            metric.request_path, "request_path"
+                        ),
+                        request_method=(
+                            metric.request_method.upper()
+                            if metric.request_method
+                            else None
+                        ),
+                        tags=_bounded_tags(metric.attributes),
                         # Audit timestamps still pinned to the request's
                         # wall-clock so the row's lifecycle stamps don't
                         # drift by the flush interval.
