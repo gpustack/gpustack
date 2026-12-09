@@ -30,9 +30,9 @@ class StreamingResponseWithStatusCode(StreamingResponse):
 
         async def send_with_state(message) -> None:
             nonlocal started
+            await send(message)
             if message["type"] == "http.response.start":
                 started = True
-            await send(message)
 
         await super().__call__(scope, receive, send_with_state)
         if started:
