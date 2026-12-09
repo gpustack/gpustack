@@ -39,6 +39,7 @@ from gpustack.gateway.utils import (
     async_video_regexes,
     default_mcp_bridge_name,
     model_route_ingress_prefix,
+    shared_object_lock,
     openai_model_prefixes,
     anthropic_model_exact,
     apply_ai_proxy_override,
@@ -227,6 +228,13 @@ def _redis_registry_from_config(
 
 
 async def ensure_mcp_resources(cfg: Config, api_client: k8s_client.ApiClient):
+    async with shared_object_lock(
+        "McpBridge", cfg.gateway_namespace, default_mcp_bridge_name
+    ):
+        await _ensure_mcp_resources_locked(cfg, api_client)
+
+
+async def _ensure_mcp_resources_locked(cfg: Config, api_client: k8s_client.ApiClient):
     api = gw_client.NetworkingHigressIoV1Api(api_client)
     # use default name for embedded mode
     gateway_namespace = cfg.gateway_namespace

@@ -1,3 +1,4 @@
+import asyncio
 import re
 import logging
 import copy
@@ -79,6 +80,25 @@ from gpustack.api.exceptions import ForbiddenException, NotFoundException
 from gpustack.websocket_proxy.message import ServerInfo, RegisteredClientInfo
 
 logger = logging.getLogger(__name__)
+
+# The gateway's embedded apiserver checks resourceVersion on a replace, but
+# not atomically: two replaces carrying the same version that arrive together
+# are both accepted, and the later one drops what the earlier one wrote.
+# Several objects are shared by concurrent reconciles -- every deployment's
+# registries live in one McpBridge, every deployment's ai-proxy entry in one
+# WasmPlugin -- so their read-modify-write is serialized per object here. The
+# controllers that write them all run in this process.
+_shared_object_locks: Dict[Tuple[str, str, str], asyncio.Lock] = {}
+
+
+def shared_object_lock(kind: str, namespace: str, name: str) -> asyncio.Lock:
+    """Return the lock serializing read-modify-write of one gateway object."""
+    key = (kind, namespace, name)
+    lock = _shared_object_locks.get(key)
+    if lock is None:
+        lock = _shared_object_locks[key] = asyncio.Lock()
+    return lock
+
 
 default_mcp_bridge_name = "default"
 gpustack_ai_proxy_name = "gpustack-ai-proxy"
@@ -898,6 +918,31 @@ async def ensure_mcp_bridge(
     to_delete_proxies_prefix: Optional[str] = None,
     to_delete_proxies_names: Optional[List[str]] = None,
 ):
+    async with shared_object_lock("McpBridge", namespace, mcp_bridge_name):
+        await _ensure_mcp_bridge_locked(
+            client=client,
+            namespace=namespace,
+            mcp_bridge_name=mcp_bridge_name,
+            desired_registries=desired_registries,
+            to_delete_prefix=to_delete_prefix,
+            to_delete_names=to_delete_names,
+            desired_proxies=desired_proxies,
+            to_delete_proxies_prefix=to_delete_proxies_prefix,
+            to_delete_proxies_names=to_delete_proxies_names,
+        )
+
+
+async def _ensure_mcp_bridge_locked(
+    client: NetworkingHigressIoV1Api,
+    namespace: str,
+    mcp_bridge_name: str,
+    desired_registries: List[McpBridgeRegistry],
+    to_delete_prefix: Optional[str] = None,
+    to_delete_names: Optional[List[str]] = None,
+    desired_proxies: List[McpBridgeProxy] = None,
+    to_delete_proxies_prefix: Optional[str] = None,
+    to_delete_proxies_names: Optional[List[str]] = None,
+):
     existing_bridge = None
     try:
         mcpbridge_dict = await client.get_mcpbridge(namespace, mcp_bridge_name)
@@ -1458,6 +1503,23 @@ async def ensure_model_ingress(
 
 @retry(stop=stop_after_attempt(5), wait=wait_fixed(2))
 async def ensure_wasm_plugin(
+    api: ExtensionsHigressIoV1Api,
+    name: str,
+    namespace: str,
+    spec_diff: Callable[[Optional[WasmPluginSpec]], WasmPluginSpec],
+    extra_labels: Optional[Dict[str, str]] = None,
+):
+    async with shared_object_lock("WasmPlugin", namespace, name):
+        await _ensure_wasm_plugin_locked(
+            api=api,
+            name=name,
+            namespace=namespace,
+            spec_diff=spec_diff,
+            extra_labels=extra_labels,
+        )
+
+
+async def _ensure_wasm_plugin_locked(
     api: ExtensionsHigressIoV1Api,
     name: str,
     namespace: str,
@@ -2324,48 +2386,51 @@ async def cleanup_ai_proxy_config(
     ) -> bool:
         return _match_rule_provider_id(rule) in kept_provider_ids
 
-    try:
-        extensions_api = ExtensionsHigressIoV1Api(k8s_client.ApiClient(k8s_config))
-        ai_proxy_data = await extensions_api.get_wasmplugin(
-            namespace=namespace,
-            name=gpustack_ai_proxy_name,
-        )
-        existing_plugin = WasmPlugin.model_validate(ai_proxy_data)
-        default_config = existing_plugin.spec.defaultConfig or {}
-        current_providers = default_config.get("providers", [])
-        filtered_providers = [
-            p for p in current_providers if p.get("id") and p.get("id") in ids_to_keep
-        ]
-        default_config["providers"] = filtered_providers
-        # The operator's whitelisted settings ride this write too, so removing
-        # one from config.yaml is recycled even if no model event reconciles
-        # the CR afterwards.
-        apply_ai_proxy_override(default_config, cfg)
-        existing_plugin.spec.defaultConfig = default_config
-        filtered_provider_ids = {
-            p.get("id") for p in filtered_providers if p.get("id") is not None
-        }
-        filtered_rules = []
-        for rule in existing_plugin.spec.matchRules or []:
-            if should_keep_rule(rule, filtered_provider_ids):
-                filtered_rules.append(rule)
-            else:
-                logger.info(
-                    f"Removing ai proxy rule with provider "
-                    f"{_match_rule_provider_id(rule)} and ingress {rule.ingress} "
-                    "as its route, deployment or provider no longer exists."
-                )
-        existing_plugin.spec.matchRules = filtered_rules
-        await extensions_api.edit_wasmplugin(
-            namespace=namespace,
-            name=gpustack_ai_proxy_name,
-            body=existing_plugin,
-        )
-    except k8s_client.ApiException as e:
-        logger.error(
-            f"Failed to cleanup gpustack AI proxy wasmplugin {gpustack_ai_proxy_name}: {e}"
-        )
-        raise
+    async with shared_object_lock("WasmPlugin", namespace, gpustack_ai_proxy_name):
+        try:
+            extensions_api = ExtensionsHigressIoV1Api(k8s_client.ApiClient(k8s_config))
+            ai_proxy_data = await extensions_api.get_wasmplugin(
+                namespace=namespace,
+                name=gpustack_ai_proxy_name,
+            )
+            existing_plugin = WasmPlugin.model_validate(ai_proxy_data)
+            default_config = existing_plugin.spec.defaultConfig or {}
+            current_providers = default_config.get("providers", [])
+            filtered_providers = [
+                p
+                for p in current_providers
+                if p.get("id") and p.get("id") in ids_to_keep
+            ]
+            default_config["providers"] = filtered_providers
+            # The operator's whitelisted settings ride this write too, so removing
+            # one from config.yaml is recycled even if no model event reconciles
+            # the CR afterwards.
+            apply_ai_proxy_override(default_config, cfg)
+            existing_plugin.spec.defaultConfig = default_config
+            filtered_provider_ids = {
+                p.get("id") for p in filtered_providers if p.get("id") is not None
+            }
+            filtered_rules = []
+            for rule in existing_plugin.spec.matchRules or []:
+                if should_keep_rule(rule, filtered_provider_ids):
+                    filtered_rules.append(rule)
+                else:
+                    logger.info(
+                        f"Removing ai proxy rule with provider "
+                        f"{_match_rule_provider_id(rule)} and ingress {rule.ingress} "
+                        "as its route, deployment or provider no longer exists."
+                    )
+            existing_plugin.spec.matchRules = filtered_rules
+            await extensions_api.edit_wasmplugin(
+                namespace=namespace,
+                name=gpustack_ai_proxy_name,
+                body=existing_plugin,
+            )
+        except k8s_client.ApiException as e:
+            logger.error(
+                f"Failed to cleanup gpustack AI proxy wasmplugin {gpustack_ai_proxy_name}: {e}"
+            )
+            raise
 
 
 # Generic-proxy router plugin: defaultConfig.aliasNameMapping is a flat
