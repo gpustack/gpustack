@@ -3297,10 +3297,7 @@ def test_error_state_surfaces_workload_state_message():
     update_model_instance.assert_called_once_with(
         model_instance.id,
         state=ModelInstanceStateEnum.ERROR,
-        state_message=(
-            "Inference server exited or unhealthy. "
-            "Allocate failed due to no enough sliced units"
-        ),
+        state_message="Allocate failed due to no enough sliced units",
     )
 
 
@@ -3335,8 +3332,10 @@ def test_error_state_falls_back_to_generic_message():
     )
 
 
-def _workload_exit(name="default", exit_code=None, reason=""):
-    return SimpleNamespace(name=name, exit_code=exit_code, reason=reason)
+def _workload_exit(name="default", exit_code=None, reason="", started_at=""):
+    return SimpleNamespace(
+        name=name, exit_code=exit_code, reason=reason, started_at=started_at
+    )
 
 
 def test_error_state_surfaces_the_container_exit_code():
@@ -3358,7 +3357,11 @@ def test_error_state_surfaces_the_container_exit_code():
     workload = SimpleNamespace(
         state="Failed",
         state_message="Error",
-        exits=[_workload_exit(exit_code=7, reason="Error")],
+        exits=[
+            _workload_exit(
+                exit_code=7, reason="Error", started_at="2026-01-01T00:00:01Z"
+            )
+        ],
     )
 
     with (
@@ -3371,7 +3374,7 @@ def test_error_state_surfaces_the_container_exit_code():
     update_model_instance.assert_called_once_with(
         model_instance.id,
         state=ModelInstanceStateEnum.ERROR,
-        state_message="Inference server exited or unhealthy. Error (exit code 7)",
+        state_message="Inference workload stopped serving. Error (exit code 7)",
     )
 
 
