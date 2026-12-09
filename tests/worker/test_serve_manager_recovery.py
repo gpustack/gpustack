@@ -1248,23 +1248,38 @@ def test_external_recovery_requires_running_workload(legacy_external_recovery, s
         state.clients[0].model_instances.update.assert_not_called()
 
 
-def test_external_recovery_retries_after_failed_write(legacy_external_recovery):
+def test_external_recovery_retries_after_failed_write(
+    legacy_external_recovery, monkeypatch
+):
     state = legacy_external_recovery
     manager = state.managers[0]
     client = state.clients[0]
+    client.models.get.return_value.restart_on_error = True
+    state.instance.last_restart_time = datetime.now(timezone.utc)
     queued = state.instance.model_copy(deep=True)
     manager._error_model_instances[queued.id] = queued
+    manager._restart_backoff_counts[queued.id] = 6
+    observe_running = MagicMock(wraps=manager._restart_tracker.observe_running)
+    monkeypatch.setattr(manager._restart_tracker, "observe_running", observe_running)
     persist = client.model_instances.update.side_effect
     client.model_instances.update.side_effect = httpx.ConnectError("write unavailable")
 
     manager.sync_model_instances_state()
-    assert state.instance.state == ModelInstanceStateEnum.ERROR
+    client.model_instances.update.assert_called_once()
+    assert manager._restart_backoff_counts[queued.id] == 6
     assert manager._error_model_instances[queued.id] is queued
+    observe_running.assert_not_called()
 
     client.model_instances.update.side_effect = persist
+    manager._restart_error_model_instance(queued)
+    assert state.instance.state == ModelInstanceStateEnum.ERROR
+    client.model_instances.update.assert_called_once()
+
     manager.sync_model_instances_state()
     assert state.instance.state == ModelInstanceStateEnum.RUNNING
     assert queued.id not in manager._error_model_instances
+    assert queued.id not in manager._restart_backoff_counts
+    observe_running.assert_called_once_with(queued.id)
 
 
 def test_custom_recovery_without_probe_matches_initial_readiness(
@@ -1567,6 +1582,23 @@ def test_propagated_error_recovery_respects_coordinate_mode(
         state.health.assert_not_called()
         state.clients[0].model_instances.update.assert_not_called()
         assert state.instance == before
+
+
+def test_errored_legacy_group_waits_for_server_recovery(recovery):
+    instance = recovery.instance
+    instance.backend = BackendEnum.VLLM
+    instance.state = ModelInstanceStateEnum.ERROR
+    instance.state_message = "Inference workload stopped serving. (exit code 0)"
+    servers = instance.distributed_servers
+    servers.group_recovery = True
+    servers.subordinate_workers[0].state = ModelInstanceStateEnum.RUNNING
+    assert servers.legacy_stop is None
+
+    recovery.managers[0].sync_model_instances_state()
+
+    recovery.health.assert_not_called()
+    recovery.clients[0].model_instances.report_workloads.assert_not_called()
+    recovery.clients[0].model_instances.update.assert_not_called()
 
 
 @pytest.mark.parametrize(
