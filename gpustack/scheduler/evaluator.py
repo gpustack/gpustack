@@ -130,7 +130,10 @@ from gpustack.utils.hybrid_attention import (
     HYBRID_MODEL_DOC_URL,
     is_hybrid_attention,
 )
-from gpustack.utils.vllm_kv_cache import ascend_local_kv_cache_unsupported_reason
+from gpustack.utils.vllm_kv_cache import (
+    is_vllm_local_kv_cache_vendor_supported,
+    vllm_local_kv_cache_unsupported_reason,
+)
 from gpustack.utils.hub import (
     auth_check,
     get_hugging_face_model_min_gguf_path,
@@ -1299,21 +1302,12 @@ def evaluate_local_extended_kv_cache(
     disaggregation = getattr(model, "disaggregation", None)
     backend_version = None if disaggregation else get_engine_version(model)
 
-    def ascend_reason(gpu) -> Optional[str]:
-        return ascend_local_kv_cache_unsupported_reason(
+    def unsupported_reason(gpu) -> Optional[str]:
+        return vllm_local_kv_cache_unsupported_reason(
+            gpu.vendor,
             gpu.arch_family,
             backend_version,
         )
-
-    def supported(gpu) -> bool:
-        if gpu.vendor in (
-            ManufacturerEnum.NVIDIA.value,
-            ManufacturerEnum.AMD.value,
-        ):
-            return True
-        if gpu.vendor == ManufacturerEnum.ASCEND.value:
-            return ascend_reason(gpu) is None
-        return False
 
     gpus = candidate_gpus(model, workers)
     if not gpus:
@@ -1322,16 +1316,17 @@ def evaluate_local_extended_kv_cache(
         # and this check runs before it — a verdict here would take its place.
         return None
 
-    if any(supported(gpu) for gpu in gpus):
+    if any(unsupported_reason(gpu) is None for gpu in gpus):
         return None
 
-    # Every reason among the candidates, not the first one: a 310P beside a
-    # 910B on a version below the floor blocks for two different reasons, and
-    # acting on one of them alone leaves the deployment where it was.
+    # Every reason among the supported-vendor candidates, not the first one: a
+    # 310P beside a 910B on a version below the floor blocks for two different
+    # reasons, and acting on one of them alone leaves the deployment where it
+    # was.
     reasons = {
-        ascend_reason(gpu)
+        unsupported_reason(gpu)
         for gpu in gpus
-        if gpu.vendor == ManufacturerEnum.ASCEND.value
+        if is_vllm_local_kv_cache_vendor_supported(gpu.vendor)
     }
     reasons.discard(None)
     if reasons:
@@ -1352,16 +1347,15 @@ async def evaluate_hybrid_model_kv_cache(
     *,
     backend_families: Optional[Mapping[str, str]] = None,
 ) -> Tuple[bool, List[str]]:
-    """Report a hybrid-attention model whose extended KV cache cannot work
+    """Report a hybrid-attention model whose shared LMCache service cannot work
     as configured.
 
     Hybrid models (recurrent Mamba / linear-attention layers beside full
-    attention) need a connector built for them, and a shared one needs its
-    cache service configured for the model's block size. Neither is
-    something the platform can arrange on the user's behalf: the block size
-    comes out of the engine's own startup, so this reports what to do while
-    the deployment is still being configured rather than guessing at
-    runtime.
+    attention) need a shared LMCache service configured for the model's block
+    size. That is not something the platform can arrange on the user's behalf:
+    the block size comes out of the engine's own startup, so this reports what
+    to do while the deployment is still being configured rather than guessing
+    at runtime.
 
     The verdict errs toward silence — an unreadable config, a backend or
     accelerator this was never observed on, a provider declaring no caveat,
@@ -1379,7 +1373,7 @@ async def evaluate_hybrid_model_kv_cache(
             service,
             backend_family=get_backend_family(effective, backend_families),
         ):
-            candidates.append((effective, service))
+            candidates.append(service)
     if not candidates:
         return True, []
 
@@ -1402,12 +1396,8 @@ async def evaluate_hybrid_model_kv_cache(
     if not is_hybrid_attention(pretrained_config):
         return True, []
 
-    for effective, service in candidates:
-        message = (
-            evaluate_local_hybrid_kv_cache(effective, workers)
-            if effective.extended_kv_cache.is_local()
-            else await evaluate_shared_hybrid_kv_cache(session, service)
-        )
+    for service in candidates:
+        message = await evaluate_shared_hybrid_kv_cache(session, service)
         if message:
             return False, [message]
     return True, []
@@ -1424,8 +1414,8 @@ def hybrid_verdict_possible(
     Answered from the spec and the already-resolved service, ahead of
     reading the model's config: that read is a local cache hit on the happy
     path but a hub round-trip on a cold or evicted one, and a deployment
-    the checks below can only stay silent about — an SGLang backend, a
-    service from another provider — should not pay for it on every
+    the checks below can only stay silent about — a local cache, an SGLang
+    backend, a service from another provider — should not pay for it on every
     evaluation that misses the cache.
     """
     family = require_backend_family(get_backend(model), backend_family)
@@ -1433,14 +1423,12 @@ def hybrid_verdict_possible(
     if not (ext and ext.enabled) or is_gguf_model(model):
         return False
 
-    # Both verdicts are about vLLM's connectors. SGLang's in-process mode
-    # runs its own hierarchical cache, and its LMCache adapter has not been
-    # run against a hybrid model.
-    if family != BackendEnum.VLLM:
+    # The verdict is about vLLM's shared LMCache connector. vLLM's local
+    # SimpleCPUOffloadConnector supports vLLM's hybrid memory allocator,
+    # SGLang's in-process mode runs its own hierarchical cache, and SGLang's
+    # LMCache adapter has not been run against a hybrid model.
+    if family != BackendEnum.VLLM or ext.is_local():
         return False
-
-    if ext.is_local():
-        return True
 
     # None means the spec names no service, or names one its Org cannot see
     # (``visible_cache_service`` resolves both). Another provider's
@@ -1448,45 +1436,6 @@ def hybrid_verdict_possible(
     return (
         cache_service is not None
         and (cache_service.provider_name or "").lower() == LMCACHE_PROVIDER_NAME.lower()
-    )
-
-
-def evaluate_local_hybrid_kv_cache(
-    model: ModelSpecBase,
-    workers: List[Worker],
-) -> Optional[str]:
-    """Why a hybrid-attention model cannot run vLLM's local extended KV
-    cache. ``None`` when the verdict does not apply to this deployment.
-
-    The in-process connector does not declare support for vLLM's hybrid
-    memory allocator, so the engine turns the allocator off and then has to
-    unify every layer onto one cache spec — which the recurrent and
-    full-attention layers have none in common. No setting changes that, so
-    the message points at the shared mode instead of at a knob.
-    """
-    gpus = candidate_gpus(model, workers)
-    if not gpus:
-        # Nothing to judge: a pinned GPU whose worker was filtered out, or a
-        # fleet with no GPUs at all. Scheduling reports either accurately,
-        # and a verdict here would take its place — this check returns
-        # before scheduling ever runs.
-        return None
-
-    if any(gpu.vendor == ManufacturerEnum.ASCEND.value for gpu in gpus):
-        # An Ascend placement runs the connector vllm-ascend ships rather
-        # than this one. The label, GPU-type and backend-framework filters
-        # are not replayed here, so one Ascend candidate is a placement this
-        # cannot rule out — and reporting a deployment that would have run
-        # costs more than staying quiet about one that will not.
-        return None
-
-    return (
-        "Hybrid-attention models (recurrent layers beside full attention) "
-        "cannot run with the local extended KV cache: its connector does "
-        "not support vLLM's hybrid memory allocator, so the engine turns "
-        "the allocator off and fails to start. Attach the deployment to a "
-        "cache service configured for the model instead, or turn extended "
-        f"KV cache off. See the {_doc_link()}."
     )
 
 

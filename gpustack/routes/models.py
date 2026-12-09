@@ -1595,7 +1595,7 @@ def _drop_local_only_cache_knobs(declarations: List[_CacheDeclaration]) -> None:
     into host memory, and only a "local" cache has one. In "shared" mode the
     cache is a separate service with its own memory, which both worker
     backends say outright by returning before they apply either knob —
-    `vllm.py`'s `_set_lmcache_env` never sets `LMCACHE_MAX_LOCAL_CPU_SIZE`,
+    `vllm.py` never passes `cpu_bytes_to_use_per_rank` in shared mode,
     `sglang.py` never passes `--hicache-ratio`.
 
     Left on the row they are not merely inert. The scheduler books host RAM

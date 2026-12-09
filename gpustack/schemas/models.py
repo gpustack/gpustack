@@ -1145,7 +1145,9 @@ class ModelSpecBase(SQLModel, ModelSource):
         schema_extra={"json_schema_extra": {"deprecated": True}},
     )
 
-    # Extended KV Cache configuration. Maps to LMCache in vLLM, and to SGLang's native HiCache (LMCache in shared mode).
+    # Extended KV Cache configuration. Maps to vLLM's SimpleCPUOffloadConnector in local
+    # mode (or a cache service in shared mode), and to SGLang's native HiCache
+    # (LMCache in shared mode).
     extended_kv_cache: Optional[ExtendedKVCacheConfig] = Field(
         sa_type=pydantic_column_type(ExtendedKVCacheConfig), default=None
     )
