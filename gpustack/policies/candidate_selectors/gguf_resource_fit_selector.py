@@ -616,6 +616,23 @@ class GGUFResourceFitSelector(ScheduleCandidatesSelector):
             ):
                 return True
 
+            if candidate_func == self.find_multi_worker_multi_gpu_candidates:
+                # The parameter splits the GPUs of one worker, while a
+                # multi-worker combination mixes RPC servers and local GPUs
+                # in one split that the parameter cannot express. Extending
+                # the positional semantics there has no faithful mapping,
+                # so the path is skipped and the estimate never validates an
+                # allocation the runtime would not make.
+                self._event_collector.add(
+                    EventLevelEnum.WARNING,
+                    EVENT_ACTION_DISTRIBUTED_DEPLOYMENT,
+                    f"The parameter --tensor-split {self._param_tensor_split} splits the GPUs "
+                    "of a single worker and cannot express a split across workers, so the "
+                    "distributed deployment is skipped.",
+                    reason=EVENT_REASON_INVALID_BACKEND_PARAMETER,
+                )
+                return True
+
     def _should_skip_for_manual_scheduling(self, candidate_func) -> bool:
         # Skip conditions for manual scheduling.
         if self._selected_gpu_ids:
