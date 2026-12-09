@@ -179,11 +179,11 @@ GPUStack は Worker が報告する CPU 容量から他の PD Router の予約�
 
 | モード | キャッシュなし | プロセス内キャッシュ | キャッシュサービス |
 | --- | --- | --- | --- |
-| `vllm-nixl`（NVIDIA の既定） | `NixlConnector` | `NixlConnector` + `LMCacheConnectorV1` | Prefill のみ：`NixlConnector` + LMCache。LMCache のみ |
-| `vllm-mooncake`（NVIDIA） | `MooncakeConnector` | `MooncakeConnector` + `LMCacheConnectorV1` | `MooncakeConnector` + `MooncakeStoreConnector`。Mooncake のみ |
+| `vllm-nixl`（NVIDIA の既定） | `NixlConnector` | `NixlConnector` + `SimpleCPUOffloadConnector` | Prefill のみ：`NixlConnector` + LMCache。LMCache のみ |
+| `vllm-mooncake`（NVIDIA） | `MooncakeConnector` | `MooncakeConnector` + `SimpleCPUOffloadConnector` | `MooncakeConnector` + `MooncakeStoreConnector`。Mooncake のみ |
 | `vllm-ascend-mooncake` | モデルに応じて選択する Mooncake PD コネクター | PD コネクター + `SimpleCPUOffloadConnector` | PD コネクター + `AscendStoreConnector`。Mooncake のみ |
 
-プロセス内 LMCache の子コネクターは、両方のロールで `kv_both` を使用します。NIXL で共有 LMCache を使用できるのは Prefill だけです。MP コネクターは、MultiConnector がリクエストの読み込みを NIXL に割り当てた場合でも、キャッシュ済みプレフィックスを読み込むことがあり、2 回目の非同期完了で Decode がクラッシュする可能性があります（[vLLM #53049](https://github.com/vllm-project/vllm/issues/53049)）。NVIDIA Mooncake Store は Prefill で `kv_both`、Decode で `kv_consumer` を使用します。Ascend Store は Prefill で `kv_producer`、Decode で `kv_consumer` を使用します。これらの構成は、[vLLM 0.29 Mooncake Store](https://docs.vllm.ai/en/v0.29.0/features/mooncake_store_connector_usage/#disaggregated-prefill-decode-xpyd) と [vLLM-Ascend 0.23 KV pool](https://docs.vllm.ai/projects/ascend/en/v0.23.0/user_guide/feature_guide/kv_pool.html) に従います。
+プロセス内の `SimpleCPUOffloadConnector` 子コネクターは、両方のロールで `kv_both` を使用します。NIXL で共有 LMCache を使用できるのは Prefill だけです。MP コネクターは、MultiConnector がリクエストの読み込みを NIXL に割り当てた場合でも、キャッシュ済みプレフィックスを読み込むことがあり、2 回目の非同期完了で Decode がクラッシュする可能性があります（[vLLM #53049](https://github.com/vllm-project/vllm/issues/53049)）。NVIDIA Mooncake Store は Prefill で `kv_both`、Decode で `kv_consumer` を使用します。Ascend Store は Prefill で `kv_producer`、Decode で `kv_consumer` を使用します。これらの構成は、[vLLM 0.29 Mooncake Store](https://docs.vllm.ai/en/v0.29.0/features/mooncake_store_connector_usage/#disaggregated-prefill-decode-xpyd) と [vLLM-Ascend 0.23 KV pool](https://docs.vllm.ai/projects/ascend/en/v0.23.0/user_guide/feature_guide/kv_pool.html) に従います。
 
 Ascend は、Qwen3、GLM-5、DeepSeek V3.1 などの標準 KV レイアウトでは `MooncakeConnectorV1`、DeepSeek V4、V4 Flash、V4 Pro などのハイブリッドレイアウトでは `MooncakeHybridConnector` を選択します。選択はデプロイ名ではなく、圧縮 Attention や再帰層を含む事前学習構成を参照します。両ロールは保存された同じ選択を使用します。レイアウトメタデータを取得できない場合は、ハイブリッドコネクターが標準レイアウトへのフォールバックを処理します。GPUStack は、デプロイのモデル入力に対する選択を保持するため、あるメンバーの起動後にメタデータが利用可能になっても、別のメンバーが異なるコネクターを使用することはありません。
 

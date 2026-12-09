@@ -183,11 +183,11 @@ GPUStack 用 Worker 上报的 CPU 总量减去其他 PD Router 的预留量，�
 
 | 模式 | 无缓存 | 进程内缓存 | 缓存服务 |
 | --- | --- | --- | --- |
-| `vllm-nixl`（NVIDIA 默认） | `NixlConnector` | `NixlConnector` + `LMCacheConnectorV1` | 仅 prefill：`NixlConnector` + LMCache；仅支持 LMCache |
-| `vllm-mooncake`（NVIDIA） | `MooncakeConnector` | `MooncakeConnector` + `LMCacheConnectorV1` | `MooncakeConnector` + `MooncakeStoreConnector`；仅支持 Mooncake |
+| `vllm-nixl`（NVIDIA 默认） | `NixlConnector` | `NixlConnector` + `SimpleCPUOffloadConnector` | 仅 prefill：`NixlConnector` + LMCache；仅支持 LMCache |
+| `vllm-mooncake`（NVIDIA） | `MooncakeConnector` | `MooncakeConnector` + `SimpleCPUOffloadConnector` | `MooncakeConnector` + `MooncakeStoreConnector`；仅支持 Mooncake |
 | `vllm-ascend-mooncake` | 根据模型选择的 Mooncake PD 连接器 | PD 连接器 + `SimpleCPUOffloadConnector` | PD 连接器 + `AscendStoreConnector`；仅支持 Mooncake |
 
-进程内 LMCache 子连接器在两个角色上都使用 `kv_both`。对于 NIXL，共享 LMCache 仅支持 prefill。即使 MultiConnector 将请求的加载分配给 NIXL，其 MP 连接器仍可能加载缓存前缀；第二次异步完成可能使 decode 崩溃（[vLLM #53049](https://github.com/vllm-project/vllm/issues/53049)）。NVIDIA Mooncake Store 在 prefill 上使用 `kv_both`，在 decode 上使用 `kv_consumer`。昇腾 Store 在 prefill 上使用 `kv_producer`，在 decode 上使用 `kv_consumer`。这些配置遵循 [vLLM 0.29 Mooncake Store](https://docs.vllm.ai/en/v0.29.0/features/mooncake_store_connector_usage/#disaggregated-prefill-decode-xpyd) 和 [vLLM-Ascend 0.23 KV pool](https://docs.vllm.ai/projects/ascend/en/v0.23.0/user_guide/feature_guide/kv_pool.html)。
+进程内 `SimpleCPUOffloadConnector` 子连接器在两个角色上都使用 `kv_both`。对于 NIXL，共享 LMCache 仅支持 prefill。即使 MultiConnector 将请求的加载分配给 NIXL，其 MP 连接器仍可能加载缓存前缀；第二次异步完成可能使 decode 崩溃（[vLLM #53049](https://github.com/vllm-project/vllm/issues/53049)）。NVIDIA Mooncake Store 在 prefill 上使用 `kv_both`，在 decode 上使用 `kv_consumer`。昇腾 Store 在 prefill 上使用 `kv_producer`，在 decode 上使用 `kv_consumer`。这些配置遵循 [vLLM 0.29 Mooncake Store](https://docs.vllm.ai/en/v0.29.0/features/mooncake_store_connector_usage/#disaggregated-prefill-decode-xpyd) 和 [vLLM-Ascend 0.23 KV pool](https://docs.vllm.ai/projects/ascend/en/v0.23.0/user_guide/feature_guide/kv_pool.html)。
 
 昇腾为标准 KV 布局选择 `MooncakeConnectorV1`，包括 Qwen3、GLM-5 和 DeepSeek V3.1；为 DeepSeek V4、V4 Flash 和 V4 Pro 等混合布局选择 `MooncakeHybridConnector`。选择依据是预训练配置，包括压缩注意力和循环层，而非部署名称。两个角色使用同一份保存的选择。如果布局元数据不可用，混合连接器负责回退处理标准布局。GPUStack 会针对部署的模型输入保留此选择，避免某成员启动后元数据才变得可用，导致其他成员使用不同连接器。
 
