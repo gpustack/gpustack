@@ -27,10 +27,13 @@ RAM_CLAIM = 300 * 1024 * 1024
 SINGLE_LAYER_VRAM = 2 * GiB
 ZERO_LAYER_VRAM = 500 * 1024 * 1024
 
-# The 4090 GPUs (indexes 0, 1, 3, 7) of linux_nvidia_21_4090_24gx4_3060_12gx4
-# hold 24 GiB each; the 3060 GPUs (indexes 4, 5, 6) hold 12 GiB, and another
-# instance claims 12 GiB on GPU 2, so a 4-way split must pick 0, 1, 3, 7.
+# The 4090 GPUs (indexes 0, 1, 2, 3, 7) of linux_nvidia_21_4090_24gx4_3060_12gx4
+# hold 24 GiB each and the 3060 GPUs (indexes 4, 5, 6) hold 12 GiB. Another
+# instance claims 12 GiB on GPU 2, so the first four GPUs by index are
+# 0, 1, 2, 3 with GPU 2 down to 12 GiB: a positional split pairs weight 2
+# with the weakened GPU, which a free-VRAM pairing would have avoided.
 NVIDIA_21_4090_VRAM = 25769803776
+NVIDIA_21_3060_VRAM = 12884901888
 
 
 def _layer_memory(nonuma: int, handle_layers=None) -> LayerMemoryEstimate:
@@ -90,11 +93,14 @@ def _split_full_estimate(weights, total_vram: int) -> Estimate:
     )
 
 
-def _split_partial_estimate(claims, layers: int) -> Estimate:
+def _split_layered_estimate(weights, total_vram: int, layers: int) -> Estimate:
     """
     The estimate for a partial offload across a split: items indexed by the
-    offload layer count, as the estimator reports them step by step.
+    offload layer count, with per-GPU claims proportional to the split
+    weights, as the estimator reports them step by step.
     """
+    total = sum(weights)
+    claims = [int(total_vram * (w / total)) for w in weights]
     items = []
     for i in range(layers + 1):
         vrams = [_layer_memory(int(claim * i / layers)) for claim in claims]
@@ -134,8 +140,8 @@ def _claim_side_effect(single_gpu: Estimate, split):
 
 def _occupied_gpu_2_worker():
     """
-    Worker 21 with another instance claiming 12 GiB on GPU 2, so the four
-    24 GiB GPUs (indexes 0, 1, 3, 7) are the ones a split must select.
+    Worker 21 with another instance claiming 12 GiB on GPU 2, so the first
+    four GPUs by index are 0, 1, 2, 3 with GPU 2 limited to 12 GiB.
     """
     worker = linux_nvidia_21_4090_24gx4_3060_12gx4()
     mis = [
@@ -169,7 +175,7 @@ def _model_backend_parameters(tensor_split: str) -> dict:
     }
 
 
-def test_tensor_split_weights_parse_as_sorted_floats():
+def test_tensor_split_weights_parse_in_user_order():
     m = new_model(
         1,
         "test",
@@ -178,10 +184,27 @@ def test_tensor_split_weights_parse_as_sorted_floats():
         backend_parameters=["--tensor-split=0.25,0.25,1,1"],
     )
     selector = GGUFResourceFitSelector(m, [], resource_view=ResourceView([]))
-    assert selector._param_tensor_split_weights == [1.0, 1.0, 0.25, 0.25]
+    assert selector._param_tensor_split_weights == [0.25, 0.25, 1.0, 1.0]
 
 
-def test_generate_combinations_given_tensor_split_selects_gpus_by_free_vram():
+def test_tensor_split_malformed_weights_are_ignored():
+    """
+    A value that does not parse disables the parameter entirely, so the
+    model schedules normally instead of failing on every scheduling pass.
+    """
+    m = new_model(
+        1,
+        "test",
+        1,
+        huggingface_repo_id="test/test",
+        backend_parameters=["--tensor-split=1,oops,2"],
+    )
+    selector = GGUFResourceFitSelector(m, [], resource_view=ResourceView([]))
+    assert selector._param_tensor_split is None
+    assert selector._param_tensor_split_weights is None
+
+
+def test_generate_combinations_given_tensor_split_selects_gpus_by_index():
     m = new_model(
         1,
         "test",
@@ -197,7 +220,7 @@ def test_generate_combinations_given_tensor_split_selects_gpus_by_free_vram():
 
     combinations = selector._generate_combinations_given_tensor_split(allocatable)
 
-    assert combinations == [((1, 24 * GiB), (3, 24 * GiB), (0, 16 * GiB))]
+    assert combinations == [((0, 16 * GiB), (1, 24 * GiB), (2, 8 * GiB))]
 
 
 @pytest.mark.asyncio
@@ -205,10 +228,11 @@ async def test_tensor_split_ratio_scale_equivalence(config):
     """
     Scaling every --tensor-split weight by the same positive factor keeps the
     scheduling decision: the ratios 10,11,11,12 and their byte-scaled
-    equivalent select the same GPUs with the same claims.
+    equivalent select the same GPUs with the same claims. The GPUs are the
+    first four by index, where llama.cpp applies the weights positionally.
     """
     worker, mis = _occupied_gpu_2_worker()
-    full_vram = 80 * GiB
+    full_vram = 40 * GiB
     claim = _claim_side_effect(
         _single_gpu_estimate(full_vram),
         lambda weights: _split_full_estimate(weights, full_vram),
@@ -218,12 +242,12 @@ async def test_tensor_split_ratio_scale_equivalence(config):
         {
             "offload_layers": TOTAL_LAYERS,
             "worker_id": worker.id,
-            "gpu_indexes": [0, 1, 3, 7],
+            "gpu_indexes": [0, 1, 2, 3],
             "vram": {
-                0: 23427094341,
-                1: 21474836480,
-                3: 21474836480,
-                7: 19522578618,
+                0: 9761289309,
+                1: 10737418240,
+                2: 10737418240,
+                3: 11713547170,
             },
             "ram": RAM_CLAIM,
             "tensor_split": None,
@@ -251,7 +275,7 @@ async def test_tensor_split_ratio_scale_equivalence(config):
 async def test_tensor_split_fractional_weights_schedule(config):
     """Fractional weights produce a scheduling decision instead of a crash."""
     worker, mis = _occupied_gpu_2_worker()
-    full_vram = 50 * GiB
+    full_vram = 25 * GiB
     claim = _claim_side_effect(
         _single_gpu_estimate(full_vram),
         lambda weights: _split_full_estimate(weights, full_vram),
@@ -268,18 +292,43 @@ async def test_tensor_split_fractional_weights_schedule(config):
         {
             "offload_layers": TOTAL_LAYERS,
             "worker_id": worker.id,
-            "gpu_indexes": [0, 1, 3, 7],
+            "gpu_indexes": [0, 1, 2, 3],
             "vram": {
-                0: 21474836480,
-                1: 21474836480,
-                3: 5368709120,
-                7: 5368709120,
+                0: 2684354560,
+                1: 2684354560,
+                2: 10737418240,
+                3: 10737418240,
             },
             "ram": RAM_CLAIM,
             "tensor_split": None,
         }
     ]
     compare_candidates(candidates, expected_candidates)
+
+
+@pytest.mark.asyncio
+async def test_tensor_split_positional_mismatch_is_rejected(config):
+    """
+    A large weight whose positional GPU holds little free VRAM is rejected:
+    llama.cpp would put the large share there and run out of memory, so the
+    rejection matches the runtime. The GPUs' VRAM sum covers the model, so
+    only the positional per-GPU check fails.
+    """
+    worker, mis = _occupied_gpu_2_worker()
+    full_vram = 40 * GiB
+    claim = _claim_side_effect(
+        _single_gpu_estimate(full_vram),
+        lambda weights: _split_full_estimate(weights, full_vram),
+    )
+
+    _, candidates = await _select_candidates(
+        [worker],
+        mis,
+        claim,
+        **_model_backend_parameters("1,1,3,1"),
+    )
+
+    assert candidates == []
 
 
 @pytest.mark.asyncio
@@ -304,33 +353,68 @@ async def test_tensor_split_impossible_config_is_rejected(config):
 
 
 @pytest.mark.asyncio
-async def test_tensor_split_insufficient_single_gpu_is_rejected(config):
+async def test_tensor_split_estimator_receives_user_order_weights(config):
     """
-    A split whose largest share exceeds every single GPU is rejected even
-    though the GPUs' VRAM sum covers the model.
+    The estimator receives the user's weights in the user's order, scaled by
+    their largest value, so its per-GPU claims line up with the positional
+    device mapping and no weight reaches a byte-sized magnitude.
     """
     worker, mis = _occupied_gpu_2_worker()
-    full_vram = 80 * GiB
-    claim = _claim_side_effect(
-        _single_gpu_estimate(full_vram),
-        lambda weights: _split_full_estimate(weights, full_vram),
-    )
+    full_vram = 30 * GiB
+    received_splits = []
+
+    def split(weights):
+        received_splits.append(list(weights))
+        return _split_full_estimate(weights, full_vram)
+
+    claim = _claim_side_effect(_single_gpu_estimate(full_vram), split)
 
     _, candidates = await _select_candidates(
         [worker],
         mis,
         claim,
-        **_model_backend_parameters("3,1,1,1"),
+        **_model_backend_parameters("1,3,2"),
     )
 
-    assert candidates == []
+    assert received_splits == [[1 / 3, 1.0, 2 / 3]]
+    assert len(candidates) == 1
+    assert candidates[0].gpu_indexes == [0, 1, 2]
+
+
+@pytest.mark.asyncio
+async def test_tensor_split_mixed_magnitude_weights_scale_down(config):
+    """
+    Weights of a byte-sized magnitude reach the estimator scaled by their
+    largest value, so the estimator command builder cannot mistake them for
+    system-computed VRAM and rewrite their proportions.
+    """
+    worker, mis = _occupied_gpu_2_worker()
+    full_vram = 20 * GiB
+    received_splits = []
+
+    def split(weights):
+        received_splits.append(list(weights))
+        return _split_full_estimate(weights, full_vram)
+
+    claim = _claim_side_effect(_single_gpu_estimate(full_vram), split)
+
+    _, candidates = await _select_candidates(
+        [worker],
+        mis,
+        claim,
+        **_model_backend_parameters("1e9,1,1"),
+    )
+
+    assert received_splits == [[1.0, 1e-09, 1e-09]]
+    assert len(candidates) == 1
+    assert candidates[0].gpu_indexes == [0, 1, 2]
 
 
 @pytest.mark.asyncio
 async def test_tensor_split_partial_offloading_with_gpu_layers(config):
     """
     Fractional weights with a pinned layer count schedule a partial offload
-    across the GPUs selected by free VRAM.
+    across the first GPUs by index, with the positional per-GPU claims.
     """
     worker, mis = _occupied_gpu_2_worker()
     single = _single_gpu_estimate(
@@ -338,10 +422,9 @@ async def test_tensor_split_partial_offloading_with_gpu_layers(config):
         layers=40,
         layer_vram=60 * GiB,
     )
-    split_claims = [20 * GiB, 20 * GiB, 5 * GiB, 5 * GiB]
     claim = _claim_side_effect(
         single,
-        lambda weights: _split_partial_estimate(split_claims, 40),
+        lambda weights: _split_layered_estimate(weights, 25 * GiB, 40),
     )
 
     _, candidates = await _select_candidates(
@@ -356,16 +439,48 @@ async def test_tensor_split_partial_offloading_with_gpu_layers(config):
         {
             "offload_layers": 40,
             "worker_id": worker.id,
-            "gpu_indexes": [0, 1, 3, 7],
+            "gpu_indexes": [0, 1, 2, 3],
             "vram": {
-                0: 20 * GiB,
-                1: 20 * GiB,
-                3: 5 * GiB,
-                7: 5 * GiB,
+                0: 2684354560,
+                1: 2684354560,
+                2: 10737418240,
+                3: 10737418240,
             },
             "ram": RAM_CLAIM,
             "tensor_split": None,
         }
+    ]
+    compare_candidates(candidates, expected_candidates)
+
+
+@pytest.mark.asyncio
+async def test_tensor_split_malformed_weights_schedule_normally(config):
+    """
+    A malformed --tensor-split value is ignored and the model schedules
+    normally, including the single GPU path the parameter would skip.
+    """
+    worker, mis = _occupied_gpu_2_worker()
+    claim = _claim_side_effect(
+        _single_gpu_estimate(20 * GiB),
+        lambda weights: _split_full_estimate(weights, 20 * GiB),
+    )
+
+    _, candidates = await _select_candidates(
+        [worker],
+        mis,
+        claim,
+        **_model_backend_parameters("1,oops,2"),
+    )
+
+    expected_candidates = [
+        {
+            "offload_layers": TOTAL_LAYERS,
+            "worker_id": worker.id,
+            "gpu_indexes": [gpu_index],
+            "vram": {gpu_index: 20 * GiB},
+            "ram": RAM_CLAIM,
+        }
+        for gpu_index in [0, 1, 3, 7]
     ]
     compare_candidates(candidates, expected_candidates)
 

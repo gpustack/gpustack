@@ -107,7 +107,9 @@ def test_extend_command_keeps_flash_attention_off_for_auto():
         # accepts them as given, fractions included.
         ([12.0, 11.0, 11.0, 10.0], ['--tensor-split', '12.0,11.0,11.0,10.0']),
         ([0.25, 0.25, 1.0, 1.0], ['--tensor-split', '0.25,0.25,1.0,1.0']),
-        # Byte-scale weights are converted to MiB to prevent overflow.
+        # System-computed VRAM splits arrive at a byte-sized magnitude and
+        # are converted to MiB to prevent overflow; user weights arrive from
+        # the selector scaled below that magnitude.
         (
             [51539607552.0, 47244640256.0, 47244640256.0, 42949672960.0],
             ['--tensor-split', '49152,45056,45056,40960'],
