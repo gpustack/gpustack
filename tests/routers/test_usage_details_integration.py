@@ -87,6 +87,9 @@ def _detail(
     cluster_id=None,
     provider_name=None,
     cluster_name=None,
+    operation="chat_completion",
+    image_count=0,
+    image_pixel_count=0,
 ):
     stamp = datetime(2026, day.month, day.day, 12)
     return dict(
@@ -113,7 +116,9 @@ def _detail(
         prompt_cached_token_count=0,
         completed=status == 200,
         status_code=status,
-        operation="chat_completion",
+        operation=operation,
+        image_count=image_count,
+        image_pixel_count=image_pixel_count,
         started_at=stamp,
         completed_at=stamp,
         ttft_ms=100,
@@ -209,7 +214,13 @@ async def app_and_engine():
                         status=200,
                         provider_id=300,
                         provider_name="OpenAI",
-                        tokens=7,
+                        # An archived image generation: no tokens, metered in
+                        # the images it produced and the pixels they cover.
+                        tokens=0,
+                        operation="image_generation",
+                        image_count=4,
+                        image_pixel_count=4 * 1024 * 1024,
+                        request_path="/v1/images/generations",
                     )
                 ),
                 # Bob's personal-scope traffic: a different tenant entirely.
@@ -291,11 +302,19 @@ async def test_a_range_past_the_cutoff_reads_hot_and_archive_without_duplicates(
     assert page1["summary"] == {
         "requests": 4,
         "failed_requests": 1,
-        "input_tokens": 67,
+        "input_tokens": 60,
         "input_cached_tokens": 0,
-        "output_tokens": 134,
-        "total_tokens": 201,
+        "output_tokens": 120,
+        "total_tokens": 180,
+        "image_count": 4,
+        "image_pixels": 4 * 1024 * 1024,
     }
+    # The archived row is the image request; its units survive the archive.
+    archived = page2["items"][1]
+    assert archived["operation"] == "image_generation"
+    assert archived["image_count"] == 4
+    assert archived["image_pixels"] == 4 * 1024 * 1024
+    assert [item["image_count"] for item in page1["items"]] == [0, 0]
 
 
 @pytest.mark.asyncio
@@ -459,6 +478,8 @@ async def test_estimate_reports_the_row_count_and_columns(app_and_engine):
         "input_tokens",
         "request_id",
         "organization_name",
+        "image_count",
+        "image_pixels",
     }
 
 
@@ -488,6 +509,11 @@ async def test_csv_export_streams_every_visible_row_once(app_and_engine):
     assert [row[1] for row in rows] == ["req-1", "req-2", "req-3"]
     status_index = header.index("Status Code")
     assert [row[status_index] for row in rows] == ["200", "500", "200"]
+    # The image units sit under the breakdown export's own column titles.
+    images_index = header.index("Images Generated")
+    pixels_index = header.index("Image Pixels")
+    assert [row[images_index] for row in rows] == ["0", "0", "4"]
+    assert [row[pixels_index] for row in rows] == ["0", "0", str(4 * 1024 * 1024)]
     assert trailer[0].startswith("# rows=3 scope=all organization=10")
 
 
@@ -550,8 +576,9 @@ async def test_tag_filter_accepts_a_glob_for_the_value(app_and_engine):
         # Exact without wildcards.
         ({"request_path": "/v1/chat/completions"}, [1]),
         ({"request_path": "/v1/embeddings"}, []),
-        # A glob: every version-one endpoint.
-        ({"request_path": "/v1/*"}, [1]),
+        # A glob: every version-one endpoint — the archived image request
+        # included, since its path was recorded.
+        ({"request_path": "/v1/*"}, [1, 3]),
         ({"request_path": "/v1/*/completions"}, [1]),
         # An underscore is a literal in a glob, not a wildcard.
         ({"request_path": "/v1/chat_*"}, []),

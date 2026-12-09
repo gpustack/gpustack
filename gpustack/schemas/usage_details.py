@@ -239,6 +239,11 @@ class UsageDetailsItem(BaseModel):
     input_cached_tokens: int = 0
     output_tokens: int = 0
     total_tokens: int = 0
+    # Image generation carries no token block: what it consumed is the
+    # images it produced and the pixels they cover (width x height summed
+    # over the images). Zero on every other request.
+    image_count: int = 0
+    image_pixels: int = 0
     ttft_ms: Optional[int] = None
     # Whether the row was read from the archive table — i.e. it is past the
     # hot-table retention window.
@@ -259,6 +264,9 @@ class UsageDetailsSummary(BaseModel):
     input_cached_tokens: int = 0
     output_tokens: int = 0
     total_tokens: int = 0
+    # The image units over the same set, named as the breakdown names them.
+    image_count: int = 0
+    image_pixels: int = 0
 
 
 class UsageDetailsResponse(BaseModel):

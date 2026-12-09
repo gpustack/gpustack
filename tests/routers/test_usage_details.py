@@ -411,6 +411,8 @@ def _row(**overrides):
         "prompt_token_count": 10,
         "completion_token_count": 5,
         "prompt_cached_token_count": 1,
+        "image_count": 0,
+        "image_pixel_count": 0,
         "archived": True,
     }
     fields.update(overrides)
@@ -474,3 +476,36 @@ def test_export_row_follows_the_declared_column_order():
     assert values["archived"] is True
     # The key's public identifier is on the API, not in the file.
     assert "access_key" not in values
+
+
+def test_an_image_request_is_metered_in_images_and_pixels():
+    # An image response carries no token block; the row's quantities are the
+    # images produced and the pixels they cover.
+    item = _build_item(
+        _row(
+            operation="image_generation",
+            prompt_token_count=0,
+            completion_token_count=0,
+            image_count=4,
+            image_pixel_count=4 * 1024 * 1024,
+        ),
+        {},
+    )
+
+    assert item.total_tokens == 0
+    assert item.image_count == 4 and item.image_pixels == 4 * 1024 * 1024
+
+    # The file carries them under the breakdown export's own column titles.
+    values = dict(zip(details_export_column_keys(), details_export_row(item)))
+    assert values["image_count"] == 4
+    assert values["image_pixels"] == 4 * 1024 * 1024
+
+    # And the summary sums them over the filtered set like the tokens.
+    admin = _admin_ctx()
+    sql = _sql(
+        _build_details_query(
+            admin.user, admin, UsageDetailsListParams(**RANGE)
+        ).summary_statement
+    )
+    assert "sum(usage_details_rows.image_count), 0) AS image_count" in sql
+    assert "sum(usage_details_rows.image_pixel_count), 0) AS image_pixels" in sql

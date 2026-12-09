@@ -158,6 +158,9 @@ _ROW_COLUMNS = (
     "prompt_token_count",
     "completion_token_count",
     "prompt_cached_token_count",
+    # Image generation is metered in images and pixels rather than tokens.
+    "image_count",
+    "image_pixel_count",
 )
 
 
@@ -433,6 +436,10 @@ def _build_details_query(
         func.coalesce(
             func.sum(rows.c.prompt_token_count + rows.c.completion_token_count), 0
         ).label("total_tokens"),
+        # The units an image request is metered in, summed like the tokens;
+        # named as the breakdown names them so the two read alike.
+        func.coalesce(func.sum(rows.c.image_count), 0).label("image_count"),
+        func.coalesce(func.sum(rows.c.image_pixel_count), 0).label("image_pixels"),
     ).select_from(rows)
 
     # The request time is projected alongside the row's own columns so the
@@ -459,6 +466,8 @@ def _summary_from_row(row: Any) -> UsageDetailsSummary:
         input_cached_tokens=int(getattr(row, "input_cached_tokens", 0) or 0),
         output_tokens=int(getattr(row, "output_tokens", 0) or 0),
         total_tokens=int(getattr(row, "total_tokens", 0) or 0),
+        image_count=int(getattr(row, "image_count", 0) or 0),
+        image_pixels=int(getattr(row, "image_pixels", 0) or 0),
     )
 
 
@@ -479,6 +488,10 @@ def _build_item(row: Any, org_info_by_id: Dict[int, tuple]) -> UsageDetailsItem:
     )
     prompt_tokens = int(row.prompt_token_count or 0)
     completion_tokens = int(row.completion_token_count or 0)
+    # An image request carries no token block: what it consumed is the
+    # images it produced and the pixels they cover.
+    image_count = int(row.image_count or 0)
+    image_pixels = int(row.image_pixel_count or 0)
 
     def entity(entity_id: Any, **fields: Any) -> Optional[UsageDetailsEntity]:
         if entity_id is None:
@@ -523,6 +536,8 @@ def _build_item(row: Any, org_info_by_id: Dict[int, tuple]) -> UsageDetailsItem:
         input_cached_tokens=int(row.prompt_cached_token_count or 0),
         output_tokens=completion_tokens,
         total_tokens=prompt_tokens + completion_tokens,
+        image_count=image_count,
+        image_pixels=image_pixels,
         ttft_ms=row.ttft_ms,
         archived=bool(row.archived),
     )
