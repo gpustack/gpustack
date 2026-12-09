@@ -238,6 +238,13 @@ def test_filters_are_plain_equality_on_the_row():
         request_id="req-1",
         status_code=USAGE_STATUS_ERROR,
         operation="chat_completion",
+        model_name="qwen",
+        provider_id=5,
+        cluster_id=6,
+        # Folded to upper case by the validator, as the gateway stores it.
+        request_method="post",
+        tag_key="user-agent",
+        tag_value="curl*",
     )
 
     sql = _compile(params, admin.user, admin)
@@ -248,10 +255,42 @@ def test_filters_are_plain_equality_on_the_row():
         "model_usage_details.user_id = 7",
         "model_usage_details.request_id = 'req-1'",
         "model_usage_details.status_code = 500",
-        "model_usage_details.operation = 'CHAT_COMPLETION'",
+        # Both tables' stored label is the enum member's name, and the
+        # comparison is as text so one statement serves the hot table's
+        # string column and the archive's native enum alike.
+        "CAST(model_usage_details.operation AS VARCHAR) = 'CHAT_COMPLETION'",
+        "model_usage_details.model_name = 'qwen'",
+        "model_usage_details.provider_id = 5",
+        "model_usage_details.cluster_id = 6",
+        "model_usage_details.request_method = 'POST'",
         "model_usage_details.date >= ",
     ):
         assert fragment in sql
+
+
+def test_text_filters_match_by_glob_or_exactly_and_tags_by_key():
+    admin = _admin_ctx()
+
+    def sql_for(**filters):
+        params = UsageDetailsListParams(**RANGE, **filters)
+        return _compile(params, admin.user, admin)
+
+    # A path with wildcards is a LIKE; without either it is an exact match,
+    # so a plain path cannot match more than the one the caller named.
+    glob = sql_for(request_path="/v1/*")
+    assert "model_usage_details.request_path LIKE '/v1/" in glob
+    assert " ESCAPE " in glob
+    exact = sql_for(request_path="/v1/chat/completions")
+    assert "model_usage_details.request_path = '/v1/chat/completions'" in exact
+
+    # The outcome class is a range on the two-valued code.
+    assert "model_usage_details.status_code < 400" in sql_for(status="success")
+    assert "model_usage_details.status_code >= 400" in sql_for(status="failure")
+
+    # One JSON key pulled out as text; the value is a glob when it has one.
+    tag = sql_for(tag_key="user-agent", tag_value="curl*")
+    assert "model_usage_details.tags ->> 'user-agent' AS VARCHAR" in tag
+    assert "LIKE 'curl" in tag
 
 
 def test_summary_counts_failures_next_to_the_token_sums():
@@ -352,6 +391,9 @@ def _row(**overrides):
         "request_id": None,
         "upstream_response_id": None,
         "operation": None,
+        "request_path": "/v1/chat/completions",
+        "request_method": "POST",
+        "tags": None,
         "ttft_ms": 120,
         "model_id": 1,
         "model_name": "qwen",

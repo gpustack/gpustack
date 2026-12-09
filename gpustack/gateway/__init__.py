@@ -40,6 +40,7 @@ from gpustack.gateway.utils import (
     openai_model_prefixes,
     anthropic_model_exact,
     apply_ai_proxy_override,
+    attribution_headers,
     gpustack_ai_proxy_name,
     gpustack_generic_proxy_router_name,
     mcp_ingress_equal,
@@ -679,6 +680,10 @@ def token_usage_plugin(cfg: Config) -> Tuple[str, WasmPluginSpec]:
             'header_add': {
                 GATEWAY_AUTH_TOKEN_HEADER: cfg.get_derived_gateway_token(),
             },
+            # Which request headers land on each usage-detail row as tags.
+            # The operator's list when configured, else the client's user
+            # agent — see ``attribution_headers``.
+            'attributionHeaders': attribution_headers(cfg),
         },
         defaultConfigDisable=False,
         failStrategy="FAIL_OPEN",

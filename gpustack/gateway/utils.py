@@ -1826,6 +1826,73 @@ class AiProxyOverride(BaseModel):
     )
 
 
+class AttributionHeaderSpec(BaseModel):
+    """One ``attributionHeaders[]`` entry: a request header and the tag name
+    its value is stored under. ``attribute`` is optional — absent, the plugin
+    stores the value under the header's own (lower-cased) name, which is
+    what the default does for the user agent."""
+
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+
+    header: str = Field(min_length=1)
+    # A tag key, so: no whitespace, and it starts with a letter or digit.
+    attribute: Optional[str] = Field(
+        default=None, pattern=r"^[A-Za-z0-9][A-Za-z0-9_.-]*$"
+    )
+
+
+class TokenUsageOverride(BaseModel):
+    """``gateway_plugin["gpustack-token-usage"].config``.
+
+    Shaped like the CR's ``defaultConfig``. ``attribution_headers`` is the
+    list of request headers recorded as tags on every usage-detail row
+    (``user_agent``, an app id, …). A header is read from the request as the
+    caller sent it, so it is attribution the caller controls: never list a
+    header an access decision trusts.
+    """
+
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+
+    attribution_headers: Optional[List[AttributionHeaderSpec]] = Field(
+        default=None, alias="attributionHeaders"
+    )
+
+
+# Recorded unless the operator replaces the list: the client's user agent
+# is the first question asked of an audit row ("what was calling us"), and
+# unlike an end-user header it asserts nothing about who the caller is. No
+# ``attribute``: the tag is stored under the header's own name, ``user-agent``.
+DEFAULT_ATTRIBUTION_HEADERS = [AttributionHeaderSpec(header="user-agent")]
+
+
+def token_usage_override(cfg: Optional[Config]) -> TokenUsageOverride:
+    entry = plugin_entry("gpustack-token-usage", cfg)
+    if entry is None or not entry.config:
+        return TokenUsageOverride()
+    try:
+        return TokenUsageOverride.model_validate(entry.config)
+    except ValidationError as e:
+        locations = ", ".join(
+            ".".join(str(part) for part in error["loc"]) for error in e.errors()
+        )
+        raise ValueError(
+            "Invalid gateway_plugin.gpustack-token-usage.config: "
+            f"unsupported or misspelled field(s): {locations}"
+        ) from e
+
+
+def attribution_headers(cfg: Optional[Config]) -> List[Dict[str, str]]:
+    """The ``attributionHeaders`` CR value: the operator's list, else the default."""
+    override = token_usage_override(cfg)
+    specs = override.attribution_headers
+    if specs is None:
+        specs = DEFAULT_ATTRIBUTION_HEADERS
+    # An unset ``attribute`` is left out of the CR rather than sent as null:
+    # the plugin then stores under the header's own name, and the rendered
+    # config reads the way an operator would write it.
+    return [spec.model_dump(exclude_none=True) for spec in specs]
+
+
 def ai_proxy_override(cfg: Optional[Config]) -> AiProxyOverride:
     entry = plugin_entry(ai_proxy_plugin_name, cfg)
     if entry is None or not entry.config:

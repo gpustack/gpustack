@@ -23,6 +23,8 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 from gpustack.api.exceptions import register_handlers
 from gpustack.routes import usage_details as usage_details_routes
 from gpustack.schemas.api_keys import ApiKey
+from gpustack.schemas.clusters import Cluster
+from gpustack.schemas.model_provider import ModelProvider
 from gpustack.schemas.model_routes import ModelRoute
 from gpustack.schemas.model_usage_details import (
     ModelUsageDetails,
@@ -78,6 +80,13 @@ def _detail(
     route_id,
     status,
     tokens,
+    tags=None,
+    request_path=None,
+    request_method=None,
+    provider_id=None,
+    cluster_id=None,
+    provider_name=None,
+    cluster_name=None,
 ):
     stamp = datetime(2026, day.month, day.day, 12)
     return dict(
@@ -89,6 +98,10 @@ def _detail(
         model_name=f"model-{route_id}",
         model_route_id=route_id,
         model_route_name=f"route-{route_id}",
+        provider_id=provider_id,
+        provider_name=provider_name,
+        cluster_id=cluster_id,
+        cluster_name=cluster_name,
         owner_principal_id=99,
         consumer_principal_id=consumer_id,
         api_key_id=key_id,
@@ -105,6 +118,9 @@ def _detail(
         completed_at=stamp,
         ttft_ms=100,
         request_id=f"req-{row_id}",
+        tags=tags,
+        request_path=request_path,
+        request_method=request_method,
         created_at=stamp,
         updated_at=stamp,
     )
@@ -134,6 +150,8 @@ async def app_and_engine():
             Principal,
             ModelRoute,
             ApiKey,
+            Cluster,
+            ModelProvider,
         ):
             await conn.run_sync(table.__table__.create)
 
@@ -156,7 +174,12 @@ async def app_and_engine():
                         key_id=200,
                         route_id=100,
                         status=200,
+                        provider_id=300,
+                        provider_name="OpenAI",
                         tokens=10,
+                        tags={"user-agent": "curl/8.4.0", "app_id": "web"},
+                        request_path="/v1/chat/completions",
+                        request_method="POST",
                     )
                 ),
                 ModelUsageDetails(
@@ -169,6 +192,8 @@ async def app_and_engine():
                         key_id=201,
                         route_id=101,
                         status=500,
+                        cluster_id=400,
+                        cluster_name="gpu-cluster",
                         tokens=0,
                     )
                 ),
@@ -182,6 +207,8 @@ async def app_and_engine():
                         key_id=200,
                         route_id=100,
                         status=200,
+                        provider_id=300,
+                        provider_name="OpenAI",
                         tokens=7,
                     )
                 ),
@@ -355,6 +382,51 @@ async def test_meta_lists_only_the_visible_entities_and_flags_deleted_ones(
     assert keys[200]["user_name"] == "alice"
     assert [option["id"] for option in body["users"]] == [1]
     assert body["status_codes"] == [200, 500]
+    assert body["models"] == ["model-100", "model-101"]
+    # No live provider or cluster rows exist in this fixture, so both are
+    # offered and tagged deleted rather than dropped.
+    assert [(o["id"], o["name"], o["deleted"]) for o in body["providers"]] == [
+        (300, "OpenAI", True)
+    ]
+    assert [(o["id"], o["name"], o["deleted"]) for o in body["clusters"]] == [
+        (400, "gpu-cluster", True)
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "filters,expected_ids",
+    [
+        ({"model_name": "model-100"}, [1, 3]),
+        ({"provider_id": 300}, [1, 3]),
+        ({"cluster_id": 400}, [2]),
+        # 2xx is success; everything from 4xx up is failure.
+        ({"status": "success"}, [1, 3]),
+        ({"status": "failure"}, [2]),
+        ({"status": "success", "model_name": "model-101"}, []),
+    ],
+)
+async def test_serving_side_and_status_filters_narrow_the_list(
+    app_and_engine, filters, expected_ids
+):
+    client, state = app_and_engine
+    state["ctx"] = _org_owner_ctx(1, "alice", org_id=10)
+
+    body = (await client.get("/usage/details", params={**FULL_RANGE, **filters})).json()
+
+    assert [item["id"] for item in body["items"]] == expected_ids
+
+
+@pytest.mark.asyncio
+async def test_an_unknown_status_class_is_refused(app_and_engine):
+    client, state = app_and_engine
+    state["ctx"] = _org_owner_ctx(1, "alice", org_id=10)
+
+    response = await client.get(
+        "/usage/details", params={**FULL_RANGE, "status": "pending"}
+    )
+
+    assert response.status_code == 422
 
 
 @pytest.mark.asyncio
@@ -417,3 +489,112 @@ async def test_csv_export_streams_every_visible_row_once(app_and_engine):
     status_index = header.index("Status Code")
     assert [row[status_index] for row in rows] == ["200", "500", "200"]
     assert trailer[0].startswith("# rows=3 scope=all organization=10")
+
+
+@pytest.mark.asyncio
+async def test_meta_offers_every_distinct_tag_pair_and_the_tag_filter_narrows_to_it(
+    app_and_engine,
+):
+    """The rows come back as one-column Rows; the meta has to unpack the JSON
+    document out of the Row before iterating it (a Row's ``items`` is its own
+    method, not the document's)."""
+    client, state = app_and_engine
+    state["ctx"] = _org_owner_ctx(1, "alice", org_id=10)
+
+    body = (await client.get("/usage/details/meta", params=FULL_RANGE)).json()
+
+    assert sorted((tag["key"], tag["value"]) for tag in body["tags"]) == [
+        ("app_id", "web"),
+        ("user-agent", "curl/8.4.0"),
+    ]
+
+    # The tag filter is a JSON key compared as text, over hot and archive alike.
+    body = (
+        await client.get(
+            "/usage/details",
+            params={**FULL_RANGE, "tag_key": "user-agent", "tag_value": "curl/8.4.0"},
+        )
+    ).json()
+    assert [item["id"] for item in body["items"]] == [1]
+    assert body["items"][0]["request_path"] == "/v1/chat/completions"
+
+
+@pytest.mark.asyncio
+async def test_tag_filter_accepts_a_glob_for_the_value(app_and_engine):
+    client, state = app_and_engine
+    state["ctx"] = _org_owner_ctx(1, "alice", org_id=10)
+
+    body = (
+        await client.get(
+            "/usage/details",
+            params={**FULL_RANGE, "tag_key": "user-agent", "tag_value": "curl/*"},
+        )
+    ).json()
+
+    assert [item["id"] for item in body["items"]] == [1]
+
+    # A glob that matches nothing is an empty page, not an error.
+    body = (
+        await client.get(
+            "/usage/details",
+            params={**FULL_RANGE, "tag_key": "user-agent", "tag_value": "node-*"},
+        )
+    ).json()
+    assert body["items"] == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "path,expected_ids",
+    [
+        # Exact without wildcards.
+        ({"request_path": "/v1/chat/completions"}, [1]),
+        ({"request_path": "/v1/embeddings"}, []),
+        # A glob: every version-one endpoint.
+        ({"request_path": "/v1/*"}, [1]),
+        ({"request_path": "/v1/*/completions"}, [1]),
+        # An underscore is a literal in a glob, not a wildcard.
+        ({"request_path": "/v1/chat_*"}, []),
+        ({"request_path": "/v1/?hat/completions"}, [1]),
+        # A blank path is no filter at all, not a query for the empty path.
+        ({"request_path": ""}, [1, 2, 3]),
+        ({"request_path": "   "}, [1, 2, 3]),
+    ],
+)
+async def test_request_path_filter_is_exact_or_glob_and_blank_is_no_filter(
+    app_and_engine, path, expected_ids
+):
+    client, state = app_and_engine
+    state["ctx"] = _org_owner_ctx(1, "alice", org_id=10)
+
+    body = (await client.get("/usage/details", params={**FULL_RANGE, **path})).json()
+
+    assert [item["id"] for item in body["items"]] == expected_ids
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "method,expected_ids",
+    [
+        # Exact, and case-insensitive: the gateway stores upper-case, and a
+        # caller's ``post`` is folded to the same value before comparing.
+        ({"request_method": "POST"}, [1]),
+        ({"request_method": "post"}, [1]),
+        ({"request_method": "GET"}, []),
+        # Blank is no filter, and a row recorded before the method was
+        # captured reads as absent rather than as the empty string.
+        ({"request_method": ""}, [1, 2, 3]),
+        ({"request_method": "   "}, [1, 2, 3]),
+    ],
+)
+async def test_request_method_filter_is_exact_and_folded_to_upper_case(
+    app_and_engine, method, expected_ids
+):
+    client, state = app_and_engine
+    state["ctx"] = _org_owner_ctx(1, "alice", org_id=10)
+
+    body = (await client.get("/usage/details", params={**FULL_RANGE, **method})).json()
+
+    assert [item["id"] for item in body["items"]] == expected_ids
+    for item in body["items"]:
+        assert item["request_method"] == ("POST" if item["id"] == 1 else None)

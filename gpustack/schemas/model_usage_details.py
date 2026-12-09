@@ -1,8 +1,8 @@
 from datetime import date, datetime
-from typing import ClassVar, Optional
+from typing import ClassVar, Dict, Optional
 
 from pydantic import ConfigDict
-from sqlalchemy import BigInteger, Boolean, Column, Integer, false
+from sqlalchemy import JSON, BigInteger, Boolean, Column, Integer, false
 from sqlmodel import Field, SQLModel
 
 from gpustack.mixins import BaseModelMixin
@@ -16,6 +16,12 @@ from gpustack.schemas.model_usage import OperationEnum
 USAGE_STATUS_OK = 200
 USAGE_STATUS_ERROR = 500
 USAGE_STATUS_CODES = (USAGE_STATUS_OK, USAGE_STATUS_ERROR)
+
+# The outcome classes the audit page filters by: ``success`` is a 2xx response,
+# ``failure`` anything from 4xx up (client refused, upstream error, timeout).
+USAGE_STATUS_SUCCESS = "success"
+USAGE_STATUS_FAILURE = "failure"
+USAGE_DETAILS_STATUSES = (USAGE_STATUS_SUCCESS, USAGE_STATUS_FAILURE)
 
 
 class ModelUsageDetails(SQLModel, BaseModelMixin, table=True):
@@ -147,6 +153,23 @@ class ModelUsageDetails(SQLModel, BaseModelMixin, table=True):
     # mints none, when the endpoint returns no JSON at all (TTS, image), and
     # when no response arrived.
     upstream_response_id: Optional[str] = Field(default=None)
+    # The request's URI path as the proxy saw it (``/v1/chat/completions``),
+    # i.e. the OpenAI-compatible endpoint that was called. The FACT behind
+    # ``operation``: the operation is a classification of the path, so it is
+    # stored as the raw path and the operation is derived from it at ingest.
+    # A new endpoint therefore lands here with a path and no operation rather
+    # than as nothing — the row stays attributable while the enum catches up.
+    request_path: Optional[str] = Field(default=None)
+    # The HTTP method the caller used (``POST``), upper-cased at the gateway.
+    # Recorded beside the path: the two together name the endpoint.
+    request_method: Optional[str] = Field(default=None)
+    # Caller-supplied attribution (the gateway plugin's ``attributionHeaders``:
+    # user agent, app id, …) as a JSON object. Free-form on purpose: the
+    # operator picks the headers, so the keys are data rather than columns.
+    # NULL when the request carried none of the configured headers.
+    tags: Optional[Dict[str, str]] = Field(
+        default=None, sa_column=Column(JSON, nullable=True)
+    )
 
     model_config = ConfigDict(protected_namespaces=())
 
@@ -234,5 +257,22 @@ class ModelUsageDetailsArchive(SQLModel, BaseModelMixin, table=True):
     # that only worked before archival would be the wrong half of the feature.
     request_id: Optional[str] = Field(default=None, index=True)
     upstream_response_id: Optional[str] = Field(default=None)
+    # The request's URI path as the proxy saw it (``/v1/chat/completions``),
+    # i.e. the OpenAI-compatible endpoint that was called. The FACT behind
+    # ``operation``: the operation is a classification of the path, so it is
+    # stored as the raw path and the operation is derived from it at ingest.
+    # A new endpoint therefore lands here with a path and no operation rather
+    # than as nothing — the row stays attributable while the enum catches up.
+    request_path: Optional[str] = Field(default=None)
+    # The HTTP method the caller used (``POST``), upper-cased at the gateway.
+    # Recorded beside the path: the two together name the endpoint.
+    request_method: Optional[str] = Field(default=None)
+    # Caller-supplied attribution (the gateway plugin's ``attributionHeaders``:
+    # user agent, app id, …) as a JSON object. Free-form on purpose: the
+    # operator picks the headers, so the keys are data rather than columns.
+    # NULL when the request carried none of the configured headers.
+    tags: Optional[Dict[str, str]] = Field(
+        default=None, sa_column=Column(JSON, nullable=True)
+    )
 
     model_config = ConfigDict(protected_namespaces=())

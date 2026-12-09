@@ -10,13 +10,16 @@ row IS the entity, so filters are plain ids rather than the breakdown's
 """
 
 from datetime import date as Date, datetime
-from typing import List, Optional
+from typing import Dict, List, Optional
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 from gpustack.schemas.common import Pagination
 from gpustack.schemas.model_usage import OperationEnum
-from gpustack.schemas.model_usage_details import USAGE_STATUS_CODES
+from gpustack.schemas.model_usage_details import (
+    USAGE_DETAILS_STATUSES,
+    USAGE_STATUS_CODES,
+)
 from gpustack.schemas.usage import (
     USAGE_EXPORT_FORMAT_XLSX,
     USAGE_EXPORT_FORMATS,
@@ -67,11 +70,43 @@ class UsageDetailsFilters(UsageDetailsScopeParams):
     api_key_id: Optional[int] = None
     # Only meaningful in ``all`` scope; rejected in ``self`` scope.
     user_id: Optional[int] = None
+    # The deployment that served the request, by its name snapshot. The id
+    # is optional on the row (a provider may be served without one), so the
+    # name is the key that is always present.
+    model_name: Optional[str] = None
+    # The external provider, if the route fell through to one.
+    provider_id: Optional[int] = None
+    cluster_id: Optional[int] = None
     # Exact match on the gateway's ``x-request-id`` — the id a user quotes
     # to ask about one request.
     request_id: Optional[str] = None
     operation: Optional[OperationEnum] = None
     status_code: Optional[int] = None
+    # The outcome by class rather than by code: ``success`` is 2xx,
+    # ``failure`` anything from 4xx up. Intersects with ``status_code``.
+    status: Optional[str] = None
+    # The request path. ``*`` and ``?`` are glob wildcards (``/v1/*`` for
+    # every version-one endpoint); any other value is an exact match. Covers
+    # the endpoints ``operation`` does not classify. Blank means "no filter",
+    # so a cleared input box is not a query for the empty path.
+    request_path: Optional[str] = None
+    # The HTTP method (``POST``), upper-cased here so a lower-case value
+    # from the caller matches what the gateway stored.
+    request_method: Optional[str] = None
+    # One tag to match (``tags[tag_key]`` as text against ``tag_value``), for
+    # the configured ``attributionHeaders``. ``*`` and ``?`` in the value are
+    # glob wildcards; any other value is an exact match. Flat rather than a
+    # nested object so the pair travels in a GET query string; both or neither.
+    tag_key: Optional[str] = None
+    tag_value: Optional[str] = None
+
+    @model_validator(mode="after")
+    def validate_tag_pair(self) -> "UsageDetailsFilters":
+        if (self.tag_key is None) != (self.tag_value is None):
+            raise ValueError("tag_key and tag_value must be given together")
+        if self.tag_key is not None and not self.tag_key.strip():
+            raise ValueError("tag_key must not be blank")
+        return self
 
     @field_validator("status_code")
     @classmethod
@@ -82,6 +117,37 @@ class UsageDetailsFilters(UsageDetailsScopeParams):
                 f"{', '.join(str(code) for code in USAGE_STATUS_CODES)}"
             )
         return value
+
+    @field_validator("status")
+    @classmethod
+    def validate_status(cls, value: Optional[str]) -> Optional[str]:
+        if value is not None and value not in USAGE_DETAILS_STATUSES:
+            raise ValueError(
+                f"Unsupported status: {value}. Expected one of: "
+                f"{', '.join(USAGE_DETAILS_STATUSES)}"
+            )
+        return value
+
+    @field_validator("model_name")
+    @classmethod
+    def validate_model_name(cls, value: Optional[str]) -> Optional[str]:
+        if value is not None and not value.strip():
+            raise ValueError("model_name must not be blank")
+        return value.strip() if value is not None else None
+
+    @field_validator("request_path")
+    @classmethod
+    def validate_request_path(cls, value: Optional[str]) -> Optional[str]:
+        if value is None or not value.strip():
+            return None
+        return value.strip()
+
+    @field_validator("request_method")
+    @classmethod
+    def validate_request_method(cls, value: Optional[str]) -> Optional[str]:
+        if value is None or not value.strip():
+            return None
+        return value.strip().upper()
 
     @field_validator("request_id")
     @classmethod
@@ -148,6 +214,16 @@ class UsageDetailsItem(BaseModel):
     request_id: Optional[str] = None
     upstream_response_id: Optional[str] = None
     operation: Optional[OperationEnum] = None
+    # The endpoint that was called (``/v1/chat/completions``). Present even
+    # when ``operation`` is not: the operation is derived from the path.
+    request_path: Optional[str] = None
+    # The HTTP method the caller used (``POST``); null on rows recorded
+    # before the method was captured.
+    request_method: Optional[str] = None
+    # Caller-supplied attribution (the configured ``attributionHeaders``),
+    # e.g. ``{"user-agent": "curl/8.4.0"}``. Empty when the request carried
+    # none of them.
+    tags: Dict[str, str] = Field(default_factory=dict)
     model_id: Optional[int] = None
     model_name: str
     route: Optional[UsageDetailsEntity] = None
@@ -191,6 +267,13 @@ class UsageDetailsResponse(BaseModel):
     items: List[UsageDetailsItem]
 
 
+class UsageDetailsTagOption(BaseModel):
+    """One ``key: value`` tag pair that appears in the caller's visible rows."""
+
+    key: str
+    value: str
+
+
 class UsageDetailsMetaResponse(BaseModel):
     """Filter options for the audit page.
 
@@ -202,7 +285,13 @@ class UsageDetailsMetaResponse(BaseModel):
     routes: List[UsageDetailsEntity] = Field(default_factory=list)
     api_keys: List[UsageDetailsEntity] = Field(default_factory=list)
     users: List[UsageDetailsEntity] = Field(default_factory=list)
-    status_codes: List[int] = Field(default_factory=lambda: list(USAGE_STATUS_CODES))
+    status_codes: List[int] = Field(default_factory=list)
+    # Deployment names, providers and clusters that appear in the rows; each
+    # is also a filter option.
+    models: List[str] = Field(default_factory=list)
+    providers: List[UsageDetailsEntity] = Field(default_factory=list)
+    clusters: List[UsageDetailsEntity] = Field(default_factory=list)
+    tags: List[UsageDetailsTagOption] = Field(default_factory=list)
 
 
 class UsageDetailsExportRequest(UsageDetailsFilters):
