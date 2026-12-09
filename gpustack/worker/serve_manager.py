@@ -108,6 +108,7 @@ from gpustack.worker.port_reservations import (
 from gpustack.schemas.models import (
     BackendEnum,
     Model,
+    ModelPublic,
     ModelUpdate,
     ModelInstance,
     ModelInstanceUpdate,
@@ -2637,14 +2638,8 @@ class ServeManager(ContainerLogPersister):
                                 merged_meta.update(meta)
                                 if merged_meta != model.meta:
                                     # Versioned PD deployments merge observations on the server.
-                                    self._update_model(
-                                        model.id,
-                                        meta=(
-                                            meta
-                                            if model_instance.pd_revision_id is not None
-                                            or model.pd_revision_state is not None
-                                            else merged_meta
-                                        ),
+                                    self._update_model_meta(
+                                        model_instance, model, meta, merged_meta
                                     )
                         elif subordinate_state["should_update"]:
                             patch_dict = {
@@ -2727,6 +2722,34 @@ class ServeManager(ContainerLogPersister):
                     model_instance.name,
                     type(e).__name__,
                 )
+
+    def _update_model_meta(
+        self,
+        model_instance: ModelInstance,
+        model: Model,
+        meta: dict,
+        merged_meta: dict,
+    ) -> None:
+        if model_instance.pd_revision_id is not None:
+            self._update_model(model.id, meta=meta)
+            return
+        if model.disaggregation is None:
+            self._update_model(model.id, meta=merged_meta)
+            return
+        # Watch-cached ModelPublic entries omit pd_revision_status; read an
+        # uncached snapshot so legacy unbound PD instances detect server-side
+        # revision state and reuse that read for the update.
+        try:
+            m_public = self._clientset.models.get(id=model.id, use_cache=False)
+        except NotFoundException:
+            logger.warning(f"Model with ID {model.id} not found when trying to update.")
+            return
+        meta_to_send = (
+            meta
+            if m_public.pd_revision_status is not None
+            else {**(m_public.meta or {}), **meta}
+        )
+        self._update_model(model.id, model_public=m_public, meta=meta_to_send)
 
     @staticmethod
     def _get_main_worker_distributed_state(
@@ -5339,17 +5362,28 @@ class ServeManager(ContainerLogPersister):
         self._stop_model_instance(mi, clear_restart_backoff=False)
         self._start_model_instance(mi)
 
-    def _update_model(self, id: int, **kwargs):
+    def _update_model(
+        self,
+        id: int,
+        *,
+        model_public: Optional[ModelPublic] = None,
+        **kwargs,
+    ):
         """
         Update model instance with given fields.
 
         Args:
             id: The ID of the model instance to update.
+            model_public: Optional pre-fetched ModelPublic to avoid a duplicate read.
             **kwargs: The fields to update, group by field name and value.
         """
 
         try:
-            m_public = self._clientset.models.get(id=id)
+            m_public = (
+                model_public
+                if model_public is not None
+                else self._clientset.models.get(id=id)
+            )
 
             m = ModelUpdate(**m_public.model_dump())
             for key, value in kwargs.items():

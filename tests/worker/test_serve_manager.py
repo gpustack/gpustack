@@ -5762,37 +5762,62 @@ def test_independent_backend_readiness_uses_the_engine_route(
     )
 
 
-@pytest.mark.parametrize("has_revision_state", [False, True])
+@pytest.mark.parametrize("has_revision_status", [False, True])
+@pytest.mark.parametrize("role", [None, "prefill"])
 def test_legacy_disaggregated_model_sends_merged_meta_unless_server_merges(
-    has_revision_state,
+    has_revision_status,
+    role,
 ):
     from gpustack.schemas.models import (
         DisaggregationSpec,
+        ModelPublic,
         PDModeEnum,
-        PDRevisionState,
+        PDRevisionStatus,
+        RoleSpec,
     )
 
     manager, clientset = _build_serve_manager()
-    model = new_model(
+    raw_model = new_model(
         1,
         "pd-legacy",
         huggingface_repo_id="example/model",
         backend=BackendEnum.VLLM,
         disaggregation=DisaggregationSpec(mode=PDModeEnum.VLLM_NIXL),
+        roles=(
+            [RoleSpec(name="prefill"), RoleSpec(name="decode")]
+            if role is not None
+            else None
+        ),
         meta={"existing": "from-other-worker"},
     )
-    if has_revision_state:
-        model.pd_revision_state = PDRevisionState(
-            running_revision_id=1, execution_id="exec-1"
-        )
     mi = new_model_instance(
         1, "pd-legacy-1", 1, worker_id=1, state=ModelInstanceStateEnum.STARTING
     )
     mi.worker_ip = "10.0.0.1"
     mi.port = 8000
+    mi.role = role
+    base_payload = {
+        **raw_model.model_dump(),
+        "created_at": "2026-12-09T00:00:00Z",
+        "updated_at": "2026-12-09T00:00:00Z",
+    }
+    # Watch-cached entries never populate pd_revision_status; only uncached
+    # GET /v2/models/{id} does.
+    cached_model = ModelPublic.model_validate(
+        {**base_payload, "pd_revision_status": None}
+    )
+    fresh_model = ModelPublic.model_validate(
+        {
+            **base_payload,
+            "pd_revision_status": (
+                PDRevisionStatus(saved_revision=1) if has_revision_status else None
+            ),
+        }
+    )
     clientset.model_instances.list.return_value = SimpleNamespace(items=[mi])
-    clientset.models.get.return_value = model
-    manager._model_cache_by_instance[mi.id] = model
+    clientset.models.get.side_effect = lambda id, use_cache=True: (
+        cached_model if use_cache else fresh_model
+    )
 
     with (
         patch(
@@ -5803,7 +5828,6 @@ def test_legacy_disaggregated_model_sends_merged_meta_unless_server_merges(
         patch.object(manager, "_ensure_container_log_persistence"),
         patch.object(manager, "_get_health_check_path", return_value="/health"),
         patch.object(manager, "_report_model_instance"),
-        patch.object(manager, "_update_model") as update_model,
         patch(
             "gpustack.worker.serve_manager.get_meta_from_running_instance",
             return_value={"n_ctx": 4096},
@@ -5815,10 +5839,24 @@ def test_legacy_disaggregated_model_sends_merged_meta_unless_server_merges(
 
     expected = (
         {"n_ctx": 4096}
-        if has_revision_state
+        if has_revision_status
         else {"existing": "from-other-worker", "n_ctx": 4096}
     )
-    update_model.assert_called_once_with(model.id, meta=expected)
+    clientset.models.update.assert_called_once()
+    assert clientset.models.update.call_args.kwargs["id"] == cached_model.id
+    assert clientset.models.update.call_args.kwargs["model_update"].meta == expected
+    # Exactly one uncached GET is performed and reused for the update
+    # (no follow-up models.get call inside _update_model).
+    uncached_gets = [
+        c
+        for c in clientset.models.get.call_args_list
+        if c.kwargs.get("use_cache") is False
+    ]
+    assert len(uncached_gets) == 1
+    assert clientset.models.get.call_args_list[-1].kwargs == {
+        "id": cached_model.id,
+        "use_cache": False,
+    }
 
 
 def test_motor_process_ready_bypasses_proxy_env():

@@ -16,6 +16,8 @@ from gpustack.schemas.models import (
     ModelInstanceStateEnum,
     ModelInstanceSubordinateWorker,
     Model,
+    ModelPublic,
+    PDRevisionStatus,
 )
 from gpustack.schemas.principals import PrincipalType
 from gpustack.server.services import ModelInstanceService
@@ -108,6 +110,60 @@ def recovery(monkeypatch, config):
         serve_manager, "get_meta_from_running_instance", lambda *args, **kwargs: {}
     )
     return state
+
+
+@pytest.mark.parametrize("versioned", [False, True])
+def test_started_instance_reports_running_when_model_metadata_changes(
+    recovery, monkeypatch, versioned
+):
+    from gpustack.schemas.models import DisaggregationSpec, PDModeEnum
+
+    instance = recovery.instance
+    instance.state = ModelInstanceStateEnum.STARTING
+    instance.distributed_servers = None
+    client = recovery.clients[0]
+    original = client.models.get.return_value
+    base = {
+        **original.model_dump(),
+        "created_at": instance.created_at,
+        "updated_at": instance.updated_at,
+        "meta": {"input_modalities": ["text"]},
+        "disaggregation": (
+            DisaggregationSpec(mode=PDModeEnum.VLLM_NIXL) if versioned else None
+        ),
+    }
+    cached = ModelPublic.model_validate({**base, "pd_revision_status": None})
+    fresh = ModelPublic.model_validate(
+        {
+            **base,
+            "pd_revision_status": (
+                PDRevisionStatus(saved_revision=1) if versioned else None
+            ),
+        }
+    )
+    client.models.get.side_effect = lambda id, use_cache=True: (
+        cached if use_cache else fresh
+    )
+    observed = {"max_model_len": 32768}
+    monkeypatch.setattr(serve_manager, "is_ready", lambda *args, **kwargs: True)
+    monkeypatch.setattr(
+        serve_manager,
+        "get_meta_from_running_instance",
+        lambda *args, **kwargs: observed,
+    )
+
+    recovery.managers[0].sync_model_instances_state()
+
+    assert recovery.instance.state == ModelInstanceStateEnum.RUNNING
+    client.models.update.assert_called_once()
+    expected = observed if versioned else {"input_modalities": ["text"], **observed}
+    assert client.models.update.call_args.kwargs["model_update"].meta == expected
+    uncached_gets = [
+        call
+        for call in client.models.get.call_args_list
+        if call.kwargs.get("use_cache") is False
+    ]
+    assert len(uncached_gets) == (1 if versioned else 0)
 
 
 def test_cached_role_resolves_family_without_changing_current_recovery_round(
