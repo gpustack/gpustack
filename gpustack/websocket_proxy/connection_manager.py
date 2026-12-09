@@ -9,6 +9,8 @@ import urllib.parse
 import uuid
 from typing import Optional, Dict, TYPE_CHECKING, Union, Protocol
 
+from gpustack import envs
+
 if TYPE_CHECKING:
     from websockets.client import ClientConnection
     from websockets.server import ServerConnection
@@ -231,6 +233,7 @@ class ClientConnectionManager:
                         connection,
                         target_connection,
                         name="ClientConnectionManager Tunnel",
+                        response_coalesce_seconds=envs.TUNNEL_COALESCE_MS / 1000,
                     )
                 except Exception as e:
                     logger.error(f"[ClientConnectionManager] Tunnel error: {e}")
