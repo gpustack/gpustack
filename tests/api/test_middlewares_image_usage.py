@@ -549,3 +549,28 @@ async def test_unknown_image_chunk_with_usage_is_forwarded_not_metered(
     # Its usage does not end the stream, so nothing is metered.
     assert captured_metrics == []
     assert "does not match the schema" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_final_frame_items_with_finish_reason_count_once(captured_metrics):
+    frame = _omni_final_frame(2)
+    for index, item in enumerate(frame["data"]):
+        item.update(index=index, finish_reason="stop")
+    await _meter(ImageRequestParams(n=3, size="512x512"), [frame, "[DONE]"])
+
+    (metric,) = captured_metrics
+    assert metric.image_count == 2
+
+
+@pytest.mark.asyncio
+async def test_request_without_any_size_meters_no_pixels(captured_metrics):
+    # SGLang renders 1024x1024 here, other backends differ; the response's
+    # size is the reliable source (gpustack-higress-plugin#84).
+    await _meter(
+        ImageRequestParams.from_mapping({"n": 2}),
+        [_omni_final_frame(2), "[DONE]"],
+    )
+
+    (metric,) = captured_metrics
+    assert metric.image_count == 2
+    assert metric.image_pixel_count == 0
