@@ -168,13 +168,24 @@ class GGUFResourceFitSelector(ScheduleCandidatesSelector):
             if self._param_tensor_split:
                 # llama.cpp parses --tensor-split values as relative split
                 # weights with std::stof, not as byte sizes, so any positive
-                # float list is valid input. The weights are kept sorted
-                # descending to pair with the GPUs holding the most
-                # allocatable VRAM.
-                self._param_tensor_split_weights = sorted(
-                    (float(x) for x in self._param_tensor_split.split(",")),
-                    reverse=True,
-                )
+                # float list is valid input. The weights stay in the user's
+                # order because llama.cpp maps them to the devices in that
+                # order.
+                try:
+                    self._param_tensor_split_weights = [
+                        float(x) for x in self._param_tensor_split.split(",")
+                    ]
+                except ValueError:
+                    # A malformed value would fail every scheduling pass, so
+                    # ignore the parameter entirely and schedule without the
+                    # split.
+                    logger.warning(
+                        f"Ignoring the invalid tensor split parameter "
+                        f"{self._param_tensor_split} of model "
+                        f"{model.name or model.readable_source}"
+                    )
+                    self._param_tensor_split = None
+                    self._param_tensor_split_weights = None
 
             _param_gpu_layers = find_parameter(
                 model.backend_parameters, ["ngl", "gpu-layers", "n-gpu-layers"]
@@ -1867,20 +1878,19 @@ class GGUFResourceFitSelector(ScheduleCandidatesSelector):
 
         llama.cpp treats --tensor-split values as relative split weights
         instead of VRAM bytes, so the combination carries each GPU's
-        allocatable VRAM like every other combination. The GPUs are sorted by
-        allocatable VRAM descending to pair with the weights, which are
-        sorted the same way, so the largest weight goes to the GPU with the
-        most free VRAM.
+        allocatable VRAM like every other combination. llama.cpp maps weight
+        i to device i in device enumeration order, which is the GPU index
+        order, and with more devices than weights only the first devices
+        participate, so the combination is the first GPUs by index in that
+        order and the per-GPU check validates weight i against GPU i.
 
         Example:
             Given: tensor_split = "1,5,8", allocatable.vram = {0: 16, 1: 24, 2: 8}
-            Output: [((1, 24), (0, 16), (2, 8))]
+            Output: [((0, 16), (1, 24), (2, 8))]
         """
         n_split = len(self._param_tensor_split_weights)
-        sorted_gpus = sorted(
-            allocatable.vram.items(), key=lambda item: item[1], reverse=True
-        )
-        selected_gpus = sorted_gpus[:n_split]
+        gpus_by_index = sorted(allocatable.vram.items(), key=lambda item: item[0])
+        selected_gpus = gpus_by_index[:n_split]
         if len(selected_gpus) < n_split:
             return []
         gpu_combinations = [
@@ -1893,12 +1903,20 @@ class GGUFResourceFitSelector(ScheduleCandidatesSelector):
         Get the tensor splitting passed to the estimator for a combination.
 
         The splitting follows each GPU's allocatable VRAM, unless the user
-        set --tensor-split, in which case it is the user's relative split
-        weights, which are sorted descending like the combination's GPUs so
-        the estimator's per-GPU claims line up with them.
+        set --tensor-split, in which case it is the user's split weights in
+        the user's order, so the estimator's per-GPU claims line up with the
+        positional device mapping llama.cpp applies at runtime. The weights
+        are scaled by their largest value: the estimator command builder
+        reads values of a byte-sized magnitude as system-computed VRAM and
+        rewrites them, while a common positive factor leaves the split
+        unchanged for the estimator.
         """
         if self._param_tensor_split:
-            return self._param_tensor_split_weights
+            weights = self._param_tensor_split_weights
+            factor = max(weights)
+            if factor > 0:
+                return [weight / factor for weight in weights]
+            return weights
         return [value[-1] for value in gpu_combination]
 
     def _get_claim_tensor_split(self, tensor_splitting: List) -> Optional[List[int]]:
