@@ -418,7 +418,7 @@ def test_packaged_qwen_image_edit_covers_ascend_and_nvidia(catalog_file, vendor)
     assert len(specs) == 1
     spec = specs[0]
     assert spec.backend == "vLLM"
-    assert spec.backend_version
+    assert spec.backend_version == ("0.20.2" if vendor == "ascend" else "0.22.1")
     assert "--omni" in spec.backend_parameters
     if vendor == "ascend":
         assert spec.gpu_filters.vendor == ["ascend"]
