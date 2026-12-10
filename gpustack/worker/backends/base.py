@@ -1503,6 +1503,30 @@ class InferenceServer(ABC):
                 )
         return resources
 
+    def _should_enable_rdma(
+        self, resources: Optional[ContainerResources] = None
+    ) -> bool:
+        """
+        Return whether the workload container should declare RDMA device and
+        locked-memory injection.
+        """
+        source_model = getattr(self, "_model_spec", None) or getattr(
+            self, "_model", None
+        )
+        role_name = getattr(getattr(self, "_model_instance", None), "role", None)
+        if source_model is not None and role_takes_no_accelerator(
+            source_model, role_name
+        ):
+            return False
+        if resources is not None:
+            return any(k not in ("cpu", "memory") for k in resources)
+        if (
+            getattr(getattr(self, "_model", None), "gpu_type_selector", None)
+            is not None
+        ):
+            return True
+        return bool(self._get_selected_gpu_devices())
+
     def _get_accelerator_free_resources(
         self, resources: ContainerResources
     ) -> ContainerResources:

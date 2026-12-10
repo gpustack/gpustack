@@ -77,6 +77,7 @@ from gpustack.utils.vllm_topology import (
 )
 from gpustack.utils.version import version_in_range
 from gpustack.utils.model_config import get_hf_text_config
+from gpustack.utils.runtime import set_container_rdma
 from gpustack.utils.template import render_values
 from gpustack.validation.pd.effective import (
     NIXL_SIDE_CHANNEL_ENV,
@@ -355,6 +356,8 @@ class VLLMServer(InferenceServer):
             files=self._get_configured_files(),
             ports=ports,
         )
+        if self._should_enable_rdma(resources):
+            set_container_rdma(run_container)
 
         executor_backend = "mp" if managed else self._executor_backend()
 
