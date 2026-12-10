@@ -687,18 +687,22 @@ def test_a_group_carries_its_request_priority_target():
     assert providers[0]["requestPriorityTarget"] == "sglang"
 
 
-def _model(backend, roles=None):
-    return Model(
+def _model(backend, roles=None, **overrides):
+    fields = dict(
         id=7,
         name="llama",
         source="local_path",
         local_path="/models/llama",
         backend=backend,
+        # A release that schedules by priority; the cases below move it.
+        backend_version="0.11.0",
         backend_parameters=[],
         replicas=1,
         cluster_id=3,
         roles=roles,
     )
+    fields.update(overrides)
+    return Model(**fields)
 
 
 @pytest.mark.parametrize(
@@ -708,8 +712,10 @@ def _model(backend, roles=None):
         ("SGLang", None, "sglang"),
         ("MindIE", None, None),
         ("llama-box", None, None),
-        # An independent backend is known by the family it declares.
-        ("vendor-vllm", {"vendor-vllm": "vLLM"}, "vllm"),
+        # An independent backend is known by the family it declares, but its
+        # version names an image rather than a release: whether that engine
+        # schedules by priority is unknown, so none is delivered.
+        ("vendor-vllm", {"vendor-vllm": "vLLM"}, None),
         ("vendor-engine", {"vendor-engine": "MindIE"}, None),
     ],
 )
@@ -720,6 +726,55 @@ def test_an_ordinary_deployment_is_scheduled_by_its_own_engine(
     knows; anything else must get no target, or the request would carry a
     member that engine may reject."""
     assert request_priority_target(_model(backend), backend_families) == expected
+
+
+@pytest.mark.parametrize(
+    "overrides, expected",
+    [
+        ({}, "vllm"),
+        # An explicit choice of the policy is still priority scheduling.
+        ({"backend_parameters": ["--scheduling-policy", "priority"]}, "vllm"),
+        # Pinned to another policy, in either spelling: vLLM rejects a
+        # non-zero priority there, so none may be carried into the request.
+        ({"backend_parameters": ["--scheduling-policy", "fcfs"]}, None),
+        ({"backend_parameters": ["--scheduling-policy=fcfs"]}, None),
+        # Seeded by the deployment's run command, which the worker finds in
+        # the arguments it assembles.
+        ({"run_command": "vllm serve --scheduling-policy fcfs"}, None),
+        # A release without the policy, or one whose version is unknown.
+        ({"backend_version": "0.9.1"}, None),
+        ({"backend_version": None}, None),
+        # Started without the policy.
+        ({"backend_parameters": ["--omni"]}, None),
+    ],
+)
+def test_a_vllm_engine_gets_a_target_only_if_it_schedules_by_priority(
+    overrides, expected
+):
+    """The gateway must not deliver a priority the engine will refuse. The
+    worker decides whether to inject the flag from the same facts, so the two
+    cannot disagree about what the engine runs with."""
+    assert request_priority_target(_model("vLLM", **overrides)) == expected
+
+
+def test_an_engine_roles_own_parameters_decide_for_it():
+    """A role's overrides are the engine's: prefill pinned to ``fcfs`` inside
+    an otherwise priority-scheduled group leaves that group untranslated."""
+    model = _model(
+        "vLLM Router",
+        roles=[
+            RoleSpec(name="router"),
+            RoleSpec(
+                name="prefill",
+                backend="vLLM",
+                backend_version="0.11.0",
+                backend_parameters=["--scheduling-policy", "fcfs"],
+            ),
+            RoleSpec(name="decode", backend="vLLM", backend_version="0.11.0"),
+        ],
+    )
+
+    assert request_priority_target(model) is None
 
 
 @pytest.mark.parametrize(
@@ -741,12 +796,21 @@ def test_an_ordinary_deployment_is_scheduled_by_its_own_engine(
 def test_a_disaggregated_deployment_is_scheduled_by_its_engines(
     router, prefill, decode, expected
 ):
+    # A role that names a backend owns its version too, so a known release is
+    # stated with it; one left at Auto is the unknown-version case.
+    def role(name, backend):
+        return RoleSpec(
+            name=name,
+            backend=backend,
+            backend_version="0.11.0" if backend == "vLLM" else None,
+        )
+
     model = _model(
         router,
         roles=[
             RoleSpec(name="router"),
-            RoleSpec(name="prefill", backend=prefill),
-            RoleSpec(name="decode", backend=decode),
+            role("prefill", prefill) if prefill else RoleSpec(name="prefill"),
+            role("decode", decode) if decode else RoleSpec(name="decode"),
         ],
     )
 

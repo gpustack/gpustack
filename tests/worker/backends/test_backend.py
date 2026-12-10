@@ -1847,6 +1847,33 @@ def test_vllm_priority_scheduling_arguments(
 
 
 @pytest.mark.parametrize(
+    "backend_parameters, launch_arguments, expected",
+    [
+        # A run command already seeded a policy: appending another would
+        # override it, since the engine keeps the last.
+        ([], ["vllm", "serve", "--scheduling-policy", "fcfs"], []),
+        ([], ["vllm", "serve", "--scheduling-policy=fcfs"], []),
+        # The deployment's own flags come after the seeded command, so they
+        # are the ones the engine runs with.
+        (
+            ["--scheduling-policy", "priority"],
+            ["--scheduling-policy", "fcfs"],
+            [],
+        ),
+    ],
+)
+def test_vllm_priority_scheduling_respects_a_seeded_command(
+    backend_parameters, launch_arguments, expected
+):
+    assert (
+        get_vllm_priority_scheduling_arguments(
+            backend_parameters, "0.11.1", launch_arguments
+        )
+        == expected
+    )
+
+
+@pytest.mark.parametrize(
     "backend_parameters, backend_version, expected",
     [
         # Unknown version: do not inject (we cannot version-gate it).

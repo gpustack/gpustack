@@ -10,9 +10,10 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+from sqlalchemy.exc import IntegrityError
 
 from gpustack.api.auth import get_admin_user
-from gpustack.api.exceptions import NotFoundException
+from gpustack.api.exceptions import ConflictException, NotFoundException
 from gpustack.routes import api_key_request_priorities as routes
 from gpustack.schemas.api_key_request_priorities import (
     APIKeyRequestPriority,
@@ -129,8 +130,66 @@ async def test_granting_again_replaces_rather_than_duplicates(monkeypatch):
 
     assert not store.created
     update.assert_awaited_once()
-    assert update.await_args.args[1] == {"priority": 7, "granted_by": 1}
+    assert update.await_args.args[1] == {
+        "priority": 7,
+        "granted_by": 1,
+        "deleted_at": None,
+    }
     assert store.invalidated == [5]
+
+
+@pytest.mark.asyncio
+async def test_a_soft_deleted_grant_is_taken_back_over(monkeypatch):
+    """The key allows one row, revoked or not. A soft-deleted grant has to be
+    revived -- otherwise creating beside it breaks on the unique constraint."""
+    revoked = APIKeyRequestPriority(
+        id=90,
+        api_key_id=5,
+        priority=50,
+        deleted_at=datetime(2026, 1, 1),
+        created_at=datetime(2026, 1, 1),
+        updated_at=datetime(2026, 1, 1),
+    )
+    store = _Store(_key(), grant=revoked)
+    store.install(monkeypatch)
+    update = AsyncMock()
+    monkeypatch.setattr(APIKeyRequestPriority, "update", update)
+
+    await routes.set_api_key_request_priority(
+        session=object(),
+        key_id=5,
+        grant_in=APIKeyRequestPriorityUpdate(priority=9),
+        admin=ADMIN,
+    )
+
+    assert not store.created
+    assert update.await_args.args[1]["deleted_at"] is None
+    assert update.await_args.args[1]["priority"] == 9
+
+
+@pytest.mark.asyncio
+async def test_a_grant_racing_another_one_on_the_same_key_is_a_conflict(monkeypatch):
+    """Two admins granting at once: the loser's insert fails on the one-row
+    constraint. That is a conflict to re-read after, not a 500."""
+    store = _Store(_key())
+    store.install(monkeypatch)
+
+    async def create(session, source, **kwargs):
+        raise IntegrityError("INSERT", {}, Exception("unique"))
+
+    monkeypatch.setattr(APIKeyRequestPriority, "create", create)
+    session = SimpleNamespace(rollback=AsyncMock())
+
+    with pytest.raises(ConflictException):
+        await routes.set_api_key_request_priority(
+            session=session,
+            key_id=5,
+            grant_in=APIKeyRequestPriorityUpdate(priority=1),
+            admin=ADMIN,
+        )
+
+    session.rollback.assert_awaited_once()
+    assert not store.invalidated
 
 
 @pytest.mark.asyncio

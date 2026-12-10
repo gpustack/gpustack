@@ -738,6 +738,50 @@ def backend_version_in_range(
     return version_in_range(version, version_range) is True
 
 
+# The first vLLM release whose V1 engine schedules by request priority.
+VLLM_PRIORITY_SCHEDULING_FROM = "0.9.2"
+
+
+def vllm_scheduling_policy(
+    backend_parameters: Optional[List[str]], argv: Optional[List[str]] = None
+) -> Optional[str]:
+    """The ``--scheduling-policy`` the user chose, lower-cased, or ``None``.
+
+    ``backend_parameters`` are the deployment's own flags and win; ``argv`` is
+    a command line that was already seeded with a policy -- a version's or a
+    deployment's run command -- and answers only when the flags do not, which
+    is the order the engine itself resolves them in.
+    """
+    policy = find_last_parameter(backend_parameters, ["scheduling-policy"])
+    if policy is None and argv:
+        policy = find_last_parameter(argv, ["scheduling-policy"], tokenized=True)
+    return policy.lower() if policy is not None else None
+
+
+def vllm_schedules_by_priority(
+    backend_parameters: Optional[List[str]],
+    backend_version: Optional[str],
+    argv: Optional[List[str]] = None,
+) -> bool:
+    """Whether a vLLM engine so configured schedules by request priority.
+
+    True of a release that has the policy and was not told to use another
+    one: GPUStack starts such an engine on ``priority``, and a request
+    carrying a priority is honoured. False of an older release, or of one
+    pinned to ``fcfs`` -- and there a non-zero priority is not ignored but
+    rejected, which is why the reader of this has to agree with the writer.
+
+    Shared by the worker, which injects the flag, and the gateway, which
+    decides whether a priority may be carried into the request at all.
+    """
+    if not backend_version_in_range(
+        backend_version, f">={VLLM_PRIORITY_SCHEDULING_FROM}"
+    ):
+        return False
+    policy = vllm_scheduling_policy(backend_parameters, argv)
+    return policy is None or policy == "priority"
+
+
 def should_default_to_ray(
     backend_version: Optional[str], image_name: Optional[str] = None
 ) -> bool:

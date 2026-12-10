@@ -54,6 +54,8 @@ from gpustack.utils.command import (
     extend_args_no_exist,
     format_backend_parameters,
     resolve_executor_backend,
+    vllm_schedules_by_priority,
+    vllm_scheduling_policy,
 )
 from gpustack.utils.envs import sanitize_env
 from gpustack.utils.hybrid_attention import is_hybrid_attention
@@ -1611,7 +1613,9 @@ class VLLMServer(InferenceServer):
         if not ctx.is_omni:
             arguments.extend(
                 get_priority_scheduling_arguments(
-                    self._model.backend_parameters, get_engine_version(self._model)
+                    self._model.backend_parameters,
+                    get_engine_version(self._model),
+                    launch_arguments=arguments,
                 )
             )
         arguments.extend(self._build_ray_distributed_arguments(ctx))
@@ -2331,7 +2335,9 @@ def get_cache_report_arguments(
 
 
 def get_priority_scheduling_arguments(
-    backend_parameters: List[str], backend_version: Optional[str] = None
+    backend_parameters: List[str],
+    backend_version: Optional[str] = None,
+    launch_arguments: Optional[List[str]] = None,
 ) -> List[str]:
     """
     Auto-inject `--scheduling-policy priority` so the engine honors the
@@ -2343,12 +2349,19 @@ def get_priority_scheduling_arguments(
     without one stay on priority 0, and equal priorities fall back to FCFS,
     so traffic that uses no priority is scheduled as before.
 
+    ``launch_arguments`` is the command line as already assembled -- the
+    versioned run command included -- so a policy seeded there is respected
+    too.
     Priority scheduling reached the V1 engine in vLLM 0.9.2; earlier V1
-    builds have no such policy. A `--scheduling-policy` the user passed wins:
-    an operator who chooses `fcfs` here opts the deployment out.
+    builds have no such policy. A policy the user chose wins wherever they
+    wrote it -- in the backend parameters, or in a run command that already
+    seeded the arguments -- and is not duplicated: appended later, ``priority``
+    would silently override it.
     """
-    if not backend_version_in_range(backend_version, ">=0.9.2"):
+    if not vllm_schedules_by_priority(
+        backend_parameters, backend_version, launch_arguments
+    ):
         return []
-    if find_parameter(backend_parameters, ["scheduling-policy"]) is not None:
+    if vllm_scheduling_policy(backend_parameters, launch_arguments) is not None:
         return []
     return ["--scheduling-policy", "priority"]

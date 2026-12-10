@@ -12,9 +12,10 @@ replaces it, and revoking it returns the key to its owner's default priority.
 import logging
 
 from fastapi import APIRouter, Depends, Response, status
+from sqlalchemy.exc import IntegrityError
 
 from gpustack.api.auth import get_admin_user
-from gpustack.api.exceptions import NotFoundException
+from gpustack.api.exceptions import ConflictException, NotFoundException
 from gpustack.schemas.api_keys import ApiKey
 from gpustack.schemas.api_key_request_priorities import (
     APIKeyRequestPriority,
@@ -67,20 +68,36 @@ async def set_api_key_request_priority(
 ):
     """Set the key's priority, replacing any earlier grant."""
     key = await _live_key(session, key_id)
-    grant = await _live_grant(session, key_id)
+    # Any earlier grant, a revoked one included: the key allows a single
+    # row, so a soft-deleted one has to be taken back over rather than
+    # collided with.
+    grant = await APIKeyRequestPriority.one_by_fields(session, {"api_key_id": key_id})
     if grant is None:
-        grant = await APIKeyRequestPriority.create(
-            session,
-            APIKeyRequestPriority(
-                api_key_id=key.id,
-                owner_principal_id=key.owner_principal_id,
-                priority=grant_in.priority,
-                granted_by=admin.id,
-            ),
-        )
+        try:
+            grant = await APIKeyRequestPriority.create(
+                session,
+                APIKeyRequestPriority(
+                    api_key_id=key.id,
+                    owner_principal_id=key.owner_principal_id,
+                    priority=grant_in.priority,
+                    granted_by=admin.id,
+                ),
+            )
+        except IntegrityError as e:
+            # Two grants racing on one key: the loser learns of the winner
+            # here. Its row is the answer, not an error to retry past.
+            await session.rollback()
+            raise ConflictException(
+                message="Api key request priority was set concurrently; read it again"
+            ) from e
     else:
         await grant.update(
-            session, {"priority": grant_in.priority, "granted_by": admin.id}
+            session,
+            {
+                "priority": grant_in.priority,
+                "granted_by": admin.id,
+                "deleted_at": None,
+            },
         )
     await APIKeyRequestPriorityService(session).invalidate(key.id)
     return _to_public(grant)

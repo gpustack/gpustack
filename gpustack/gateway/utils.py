@@ -51,7 +51,11 @@ from gpustack.schemas.models import (
     RoleNameEnum,
     RoleSpec,
     get_backend_family,
+    get_engine_version,
+    is_omni_model,
+    role_effective_model,
 )
+from gpustack.utils.command import safe_split, vllm_schedules_by_priority
 from gpustack.utils.model_instance_workers import (
     ModelInstanceEndpoint,
     get_model_instance_workloads,
@@ -190,25 +194,57 @@ def request_priority_target(
     a mixed group gets no translation at all rather than a value that is right
     for some of its members. Nothing is lost beyond the priority itself: the
     request still goes through, on the engine's baseline.
+
+    Belonging to such a family is necessary, not sufficient: the engine also
+    has to be started so that it schedules by priority. A vLLM deployment
+    pinned to ``fcfs`` rejects a non-zero priority outright, so for it no
+    target is rendered -- the same fact the worker reads to decide whether to
+    inject the flag.
     """
     engines = [
         role
         for role in model.roles or []
         if role.name not in (RoleNameEnum.ROUTER.value, RoleNameEnum.KV_CONDUCTOR.value)
     ]
-    if engines:
-        families = [
-            _known_backend_family(model, backend_families, role) for role in engines
-        ]
-    else:
-        families = [_known_backend_family(model, backend_families)]
     targets = {
-        _REQUEST_PRIORITY_TARGETS.get(family.lower()) if family else None
-        for family in families
+        _engine_priority_target(model, backend_families, role)
+        for role in (engines or [None])
     }
     if len(targets) == 1 and None not in targets:
         return targets.pop()
     return None
+
+
+def _engine_priority_target(
+    model: Model,
+    backend_families: Optional[Mapping[str, str]],
+    role: Optional[RoleSpec],
+) -> Optional[str]:
+    """The ``requestPriorityTarget`` of one engine, or ``None`` for none."""
+    family = _known_backend_family(model, backend_families, role)
+    if family is None:
+        return None
+    target = _REQUEST_PRIORITY_TARGETS.get(family.lower())
+    if target != "vllm":
+        return target
+    # The role's own overrides, where it has any: version, parameters and
+    # command are the engine's, not the deployment's.
+    engine = role_effective_model(model, role.name) if role is not None else model
+    # A run command is read for a policy the worker will find in the
+    # arguments it seeds; a version's own run command is not visible here.
+    argv = safe_split(engine.run_command) if engine.run_command else None
+    # Read first, because it also settles the two cases where the engine
+    # cannot be vouched for at all: a release too old for the policy, and a
+    # version that is unknown -- an independent backend's, or a role's left
+    # at Auto. The worker injects the flag on the same answer.
+    if not vllm_schedules_by_priority(
+        engine.backend_parameters, get_engine_version(engine), argv
+    ):
+        return None
+    if is_omni_model(engine):
+        # Started without the policy, and not known to take a priority.
+        return None
+    return target
 
 
 def _known_backend_family(
