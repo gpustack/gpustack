@@ -37,6 +37,7 @@ from gpustack.routes import (
     proxy,
     request_traces,
     source_probe,
+    system_diagnostics,
     update,
     user_groups,
     users,
@@ -488,6 +489,12 @@ tenant_routers = model_routers + [
 
 # Platform-only routers — admin can manage globally; non-admin gets 403.
 admin_routers = [
+    {
+        "router": system_diagnostics.router,
+        "prefix": "/system",
+        "tags": ["System Diagnostics"],
+        "include_in_schema": _EXTENDED_API_IN_SCHEMA,
+    },
     {
         'router': artifact_storage.router,
         'prefix': '/artifact-storage',

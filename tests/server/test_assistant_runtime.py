@@ -1,6 +1,8 @@
 import asyncio
 import json
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
+from uuid import uuid4
 
 import httpx
 import pytest
@@ -38,6 +40,7 @@ from gpustack.server import (
     assistant_optimization,
     assistant_router,
     assistant_runtime,
+    assistant_source,
 )
 from gpustack.server.assistant_model import AssistantModelSession
 from gpustack.server.assistant_runtime import run_assistant_chat
@@ -892,6 +895,61 @@ async def test_activity_correlates_parallel_calls_and_commits_visible_process(
     assert reply.message == "Final answer."
 
 
+@pytest.mark.asyncio
+async def test_activity_log_scope_and_excerpt_exclude_query_and_log_text(monkeypatch):
+    owner = _owner()
+    emit = AsyncMock()
+    name = "get_model_instance_logs"
+    result = {
+        "instance_id": 42,
+        "available": True,
+        "log_round": "previous",
+        "kept_lines": 80,
+        "truncated": True,
+        "text": "private log body",
+    }
+    monkeypatch.setattr(owner, "_execute_tool", AsyncMock(return_value=result))
+
+    async def stream(messages, info):
+        if _returns(messages):
+            yield "Done."
+        else:
+            yield {
+                0: DeltaToolCall(
+                    name=name,
+                    json_args=(
+                        '{"instance_id":42,"log_round":"previous",'
+                        '"keyword":"private query"}'
+                    ),
+                )
+            }
+
+    await run_assistant_chat(
+        owner,
+        _session(stream_function=stream),
+        "fixture",
+        _chat(mode="troubleshoot"),
+        emit,
+    )
+    events = [call.args for call in emit.await_args_list]
+    assert events[0] == (
+        "tool",
+        {
+            "name": name,
+            "call_id": "1:0",
+            "scope": {"instance_id": 42, "log_round": "previous"},
+        },
+    )
+    assert events[1][1]["summary"] == {
+        "kind": "logs",
+        "instance_id": 42,
+        "log_round": "previous",
+        "kept_lines": 80,
+        "truncated": True,
+    }
+    assert "private" not in str(events)
+
+
 @pytest.mark.parametrize("total", [0, 2])
 def test_activity_distinguishes_empty_deployments_from_missing_summary(total):
     name = "get_deployments"
@@ -977,6 +1035,48 @@ def test_activity_projects_business_results(name, result, expected):
         "ok": True,
         "summary": expected,
     }
+
+
+def test_activity_preserves_partial_log_failures_and_reports_unavailable_metrics():
+    logs = {
+        "instance_id": 42,
+        "log_round": "current",
+        "kept_lines": 8,
+        "previous_logs": {
+            "available": False,
+            "error": "Log fetch timed out.",
+            "text": "private",
+        },
+    }
+    step = _tool_step_result("get_model_instance_logs", logs)
+    assert not step["ok"]
+    assert step["error"] == "Log fetch timed out."
+    assert step["error_kind"] == "timeout"
+    assert step["summary"] == {
+        "kind": "logs",
+        "instance_id": 42,
+        "log_round": "current",
+        "kept_lines": 8,
+        "previous_error": "Log fetch timed out.",
+    }
+    logs.update(
+        error="Current log failed.", previous_logs={"kept_lines": 43, "truncated": True}
+    )
+    step = _tool_step_result("get_model_instance_logs", logs)
+    assert not step["ok"]
+    assert step["summary"]["previous_lines"] == 43
+    assert step["summary"]["previous_truncated"]
+    metrics = _tool_step_result(
+        "get_model_metrics",
+        {"available": False, "warnings": ["monitoring_unavailable"]},
+    )
+    assert not metrics["ok"]
+    assert metrics["error_kind"] == "unavailable"
+    denied = _tool_step_result(
+        "get_model_metrics", {"error": "GPUStack API returned HTTP 403: token=private"}
+    )
+    assert denied["error_kind"] == "forbidden"
+    assert "private" not in str(denied)
 
 
 def test_activity_summary_limits_fields_and_preserves_catalog_scope():
@@ -1250,6 +1350,65 @@ async def test_read_tools_overlap_and_stateful_tools_are_sequential(monkeypatch)
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("admin", [False, True])
+async def test_enable_capabilities_expands_next_turn_and_persists(
+    monkeypatch, classifier, admin
+):
+    classifier.return_value = ModelResponse(parts=[TextPart('{"domains": []}')])
+    owner = _owner()
+    owner.ctx.is_platform_admin = admin
+    executions = AsyncMock(return_value={"available": True})
+    monkeypatch.setattr(owner, "_read_evidence", executions)
+    requests = 0
+
+    def reply(messages, info):
+        nonlocal requests
+        requests += 1
+        names = [tool.name for tool in info.function_tools]
+        if requests == 1:
+            assert names == [*assistant_router.BASE_TOOLS, "enable_capabilities"]
+            return ModelResponse(
+                parts=[
+                    _call(
+                        "enable_capabilities",
+                        "enable",
+                        domains=["optimize", "admin_ops"],
+                    )
+                ]
+            )
+        active = ("optimize", "admin_ops") if admin else ("optimize",)
+        assert "get_model_metrics" in names
+        assert ("inspect_gpustack_source" in names) == admin
+        assert names == assistant_router.select_domain_tools(active)
+        if requests == 2:
+            assert _returns(messages)[0].content["active_domains"] == list(active)
+            return ModelResponse(
+                parts=[_call("get_model_metrics", "metrics", model_id=1)]
+            )
+        return ModelResponse(parts=[TextPart("Done.")])
+
+    chat = _chat("Check capabilities.", conversation_id=uuid4())
+    await run_assistant_chat(owner, _session(reply), "fixture", chat)
+    executions.assert_awaited_once()
+    followup = chat.model_copy(
+        update={
+            "messages": [
+                *chat.messages,
+                chat.messages[0].model_copy(update={"content": "Continue"}),
+            ]
+        }
+    )
+    decision = await assistant_router.route_chat_domains(
+        _session(reply),
+        followup,
+        {},
+        is_admin=admin,
+        caller_key=assistant_runtime._caller_key(owner),
+    )
+    assert decision.domains == (("optimize", "admin_ops") if admin else ("optimize",))
+
+
+@pytest.mark.asyncio
 async def test_compaction_keeps_latest_two_rounds_and_history(monkeypatch):
     owner = _owner()
     payloads = [
@@ -1303,6 +1462,116 @@ async def test_compaction_keeps_latest_two_rounds_and_history(monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "name,field",
+    [
+        ("inspect_gpustack_source", "keyword"),
+        ("search_docs", "query"),
+        ("read_doc", "location"),
+    ],
+)
+async def test_budgets_and_dedup_reserved_before_await(monkeypatch, name, field):
+    owner = _owner()
+    owner.ctx.is_platform_admin = True
+    handler = AsyncMock(return_value={"available": True})
+    if name == "inspect_gpustack_source":
+        monkeypatch.setattr(assistant_source, name, handler)
+    else:
+        monkeypatch.setattr(assistant_docs, f"{name}_async", handler)
+    calls = [
+        _call(
+            name,
+            str(i),
+            **{field: word},
+            **({"mode": "keyword"} if name == "inspect_gpustack_source" else {}),
+        )
+        for i, word in enumerate(["one", "one", "two", "three"])
+    ]
+
+    async def emit(*_args):
+        await asyncio.sleep(0)
+
+    # Direct policy execution isolates budget reservation from model streaming.
+    policy = assistant_runtime._AssistantPolicy(
+        owner, None, _chat(), ("admin_ops",), "caller", "fixture", None, {}, emit
+    )
+    policy._prepare_activity(calls, SimpleNamespace(messages=[]))
+    results = await asyncio.gather(
+        *[
+            policy.execute(
+                call.tool_name,
+                SimpleNamespace(tool_call_id=call.tool_call_id, retry=0, max_retries=1),
+                **call.args,
+            )
+            for call in calls
+        ]
+    )
+    assert handler.await_count == 2
+    assert "Duplicate tool call" in results[1]["error"]
+    assert results[-1] == (
+        assistant_runtime._SOURCE_BUDGET_RESULT
+        if name == "inspect_gpustack_source"
+        else assistant_runtime._DOC_BUDGET_RESULT
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("rounds", [1, 3])
+async def test_validation_failure_respects_round_and_tool_limits(monkeypatch, rounds):
+    emit = AsyncMock()
+    if rounds > 1:
+        monkeypatch.setattr(assistant_runtime, "_DOC_CALLS_PER_TOOL", 1)
+
+    async def stream(messages, info):
+        if _returns(messages):
+            result = _returns(messages)[0]
+            assert result.outcome != "retried"
+            assert "retry" not in result.content.get("next_action", "")
+            yield "No docs were checked."
+            return
+        yield {0: DeltaToolCall(name="search_docs", json_args='{"query":""}')}
+
+    reply = await run_assistant_chat(
+        _owner(),
+        _session(stream_function=stream),
+        "fixture",
+        _chat(max_tool_rounds=rounds),
+        emit,
+    )
+    (step,) = [
+        call.args[1] for call in emit.await_args_list if call.args[0] == "tool_result"
+    ]
+    assert not step["ok"] and "retryable" not in step
+    assert reply.notice == ("tool_budget" if rounds == 1 else None)
+
+
+@pytest.mark.asyncio
+async def test_validation_retry_reports_field_constraints(monkeypatch):
+    owner = _owner()
+    lookup = AsyncMock(return_value={"available": True})
+    monkeypatch.setattr(assistant_source, "lookup_runtime_config", lookup)
+    requests = 0
+
+    def reply(messages, info):
+        nonlocal requests
+        requests += 1
+        if requests == 1:
+            return ModelResponse(
+                parts=[_call("lookup_runtime_config", "bad", query="port", limit=21)]
+            )
+        if requests == 2:
+            retry = json.dumps(messages[-1].parts[0].content)
+            assert "limit" in retry and "less than or equal to 20" in retry
+            return ModelResponse(
+                parts=[_call("lookup_runtime_config", "ok", query="port")]
+            )
+        return ModelResponse(parts=[TextPart("Done.")])
+
+    await run_assistant_chat(owner, _session(reply), "fixture", _chat())
+    lookup.assert_awaited_once_with(query="port", kind="all", limit=8)
+
+
+@pytest.mark.asyncio
 async def test_compaction_does_not_modify_prior_history_or_recent_rounds():
     owner = _owner()
     policy = assistant_runtime._AssistantPolicy(
@@ -1330,3 +1599,39 @@ async def test_compaction_does_not_modify_prior_history_or_recent_rounds():
     assert compacted.messages[1].parts[0].content["compacted"]
     assert compacted.messages[2:] == messages[2:]
     assert all(message.parts[0].content == {"text": "x" * 2000} for message in messages)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("domains", [[], ["troubleshoot", "optimize"], ["deploy"]])
+async def test_real_classifier_request_is_separate_from_main_model(
+    monkeypatch, domains
+):
+    from pydantic_ai.direct import model_request
+
+    monkeypatch.setattr(assistant_router, "model_request", model_request)
+    owner = _owner()
+    clusters = AsyncMock(return_value=[{"id": 1, "name": "Only cluster"}])
+    monkeypatch.setattr(owner, "_deployable_clusters", clusters)
+    phases = []
+
+    def reply(messages, info):
+        if not info.function_tools:
+            phases.append("classifier")
+            assert (
+                "Classify the user's current GPUStack task"
+                in messages[0].parts[0].content
+            )
+            return ModelResponse(parts=[TextPart(json.dumps({"domains": domains}))])
+        phases.append("assistant")
+        assert [
+            tool.name for tool in info.function_tools
+        ] == assistant_router.select_domain_tools(domains)
+        assert "Current context" not in info.instructions
+        if "deploy" in domains:
+            assert "Only cluster" in messages[-1].parts[0].content
+        return ModelResponse(parts=[TextPart("Done.")])
+
+    result = await run_assistant_chat(owner, _session(reply), "fixture", _chat())
+    assert result.message == "Done."
+    assert phases == ["classifier", "assistant"]
+    assert clusters.await_count == (1 if "deploy" in domains else 0)

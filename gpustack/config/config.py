@@ -213,6 +213,9 @@ class Config(WorkerConfig, BaseSettings):
                              the source address.
         disable_builtin_observability: Disable embedded Grafana and Prometheus services.
         log_otlp_endpoint: Full OTLP/HTTP logs URL to enable structured log collection and export.
+        log_query_url: Loki HTTP base URL for querying exported system logs.
+        log_query_authorization: Authorization header for HTTPS Loki queries.
+        log_query_ca_file: Custom CA bundle for HTTPS Loki queries.
         disable_tracing: Disable GPUStack-managed trace export and embedded Tempo.
         trace_otlp_endpoint: OTLP/gRPC host:port for exporting traces to an external receiver.
         trace_advertise_endpoint: OTLP/gRPC host:port to include in Worker registration when the default address is unreachable from Workers.
@@ -388,6 +391,9 @@ class Config(WorkerConfig, BaseSettings):
     log_otlp_authorization: Optional[SecretStr] = Field(default=None, repr=False)
     log_otlp_ca_file: Optional[str] = None
     log_pod_release: Optional[str] = None
+    log_query_url: Optional[str] = None
+    log_query_authorization: Optional[SecretStr] = Field(default=None, repr=False)
+    log_query_ca_file: Optional[str] = None
     disable_tracing: bool = False
     trace_otlp_endpoint: Optional[str] = None
     trace_advertise_endpoint: Optional[str] = None
@@ -595,6 +601,39 @@ class Config(WorkerConfig, BaseSettings):
         ):
             raise ValueError("trace_query_url must be an HTTP(S) base URL")
         return value
+
+    @field_validator("log_query_url")
+    @classmethod
+    def _validate_log_query_url(cls, value: Optional[str]) -> Optional[str]:
+        try:
+            value = cls._validate_trace_query_url(value)
+            if value is None:
+                return None
+            if (
+                urlparse(value).port != 0
+                and "?" not in value
+                and "#" not in value
+                and not any(char.isspace() or ord(char) < 32 for char in value)
+            ):
+                return value
+        except ValueError:
+            pass
+        raise ValueError("log_query_url must be an HTTP(S) base URL")
+
+    @model_validator(mode="after")
+    def _validate_log_query_security(self):
+        authorization = (
+            self.log_query_authorization.get_secret_value()
+            if self.log_query_authorization
+            else ""
+        )
+        if any(ord(char) < 32 or ord(char) == 127 for char in authorization):
+            raise ValueError("Invalid log query Authorization header")
+        if (authorization or self.log_query_ca_file) and not (
+            self.log_query_url and urlparse(self.log_query_url).scheme == "https"
+        ):
+            raise ValueError("Log query authentication and custom CAs require HTTPS")
+        return self
 
     @field_validator("trusted_proxy_cidrs")
     @classmethod
@@ -1144,6 +1183,10 @@ class Config(WorkerConfig, BaseSettings):
         if self.use_builtin_tempo():
             return f"https://127.0.0.1:{self.builtin_tempo_http_port}"
         return None
+
+    def get_log_query_url(self) -> Optional[str]:
+        """Return the explicitly configured Loki query endpoint."""
+        return self.log_query_url
 
     def get_trace_ingest_url(self) -> Optional[str]:
         """Return the platform OTLP/HTTP receiver used by authenticated Worker ingest."""

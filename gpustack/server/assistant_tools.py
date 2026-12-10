@@ -62,6 +62,9 @@ from gpustack.server import (
     assistant_docs,
     assistant_optimization,
     assistant_router,
+    assistant_source,
+    assistant_system_diagnosis,
+    assistant_tracing,
 )
 from gpustack.server.assistant_config import (
     PARAMETER_DESCRIPTION,
@@ -302,8 +305,51 @@ class _AskUserQuestions(_Arguments):
         return questions
 
 
-class _InstanceInspect(_Arguments):
+class _LogRoundQuery(_Arguments):
+    log_round: assistant_diagnosis.LogRound = Field(
+        default="auto",
+        description=(
+            "Auto reads current logs and checks for the previous attempt. "
+            "Select current or previous to read only that attempt."
+        ),
+    )
+
+
+class _InstanceInspect(_LogRoundQuery):
     instance_id: int = Field(gt=0)
+
+
+class _ModelDiagnosticsQuery(_LogRoundQuery):
+    model_id: Optional[int] = Field(default=None, gt=0)
+    instance_id: Optional[int] = Field(default=None, gt=0)
+    include_logs: bool = True
+    include_metrics: bool = True
+
+    @model_validator(mode="after")
+    def require_target(self):
+        if self.model_id is None and self.instance_id is None:
+            raise ValueError("Specify model_id or instance_id.")
+        return self
+
+
+class _RuntimeConfigLookup(_Arguments):
+    query: str = Field(min_length=1, max_length=200)
+    kind: Optional[Literal["all", "config", "env", "cli"]] = "all"
+    limit: int = Field(default=8, ge=1, le=20)
+
+
+class _SourceInspectQuery(_Arguments):
+    mode: Literal["location", "error_text", "keyword"] = "error_text"
+    location: Optional[str] = Field(default=None, max_length=260)
+    error_text: Optional[str] = Field(default=None, max_length=500)
+    keyword: Optional[str] = Field(default=None, max_length=200)
+    limit: int = Field(default=3, ge=1, le=5)
+
+    @model_validator(mode="after")
+    def require_query(self):
+        if not (getattr(self, self.mode) or "").strip():
+            raise ValueError(f"Specify {self.mode} for mode={self.mode}.")
+        return self
 
 
 class _EnableCapabilities(_Arguments):
@@ -322,6 +368,55 @@ class _ResourceMetricsQuery(_Arguments):
     worker_id: Optional[int] = Field(default=None, gt=0)
     gpu_device_id: Optional[str] = None
     window: str = "1h"
+
+
+class _RequestTraceInspect(_Arguments):
+    model_id: Optional[int] = Field(default=None, gt=0)
+    trace_id: Optional[str] = Field(default=None, max_length=64)
+    entry_span_id: Optional[str] = Field(default=None, max_length=32)
+    request_id: Optional[str] = Field(default=None, max_length=255)
+    trace_url: Optional[str] = Field(
+        default=None, max_length=512, validation_alias=AliasChoices("trace_url", "url")
+    )
+
+
+class _RequestTraceLookup(_Arguments):
+    model_id: int = Field(gt=0)
+    query: Optional[str] = Field(
+        default=None, max_length=255, validation_alias=AliasChoices("query", "q")
+    )
+    outcome: Optional[Literal["success", "error", "cancelled", "unknown"]] = None
+    instance_id: Optional[int] = Field(default=None, gt=0)
+    window: str = "24h"
+    start: Optional[int] = Field(default=None, ge=0)
+    end: Optional[int] = Field(default=None, ge=0)
+    limit: int = Field(default=10, ge=1, le=10)
+
+
+class _ModelMetricsQuery(_Arguments):
+    model_id: int = Field(gt=0)
+    window: str = "1h"
+    instance_ids: Optional[list[int]] = Field(default=None, max_length=50)
+    role: Literal["all", "prefill", "decode", "router"] = "all"
+    start: Optional[float] = Field(default=None, ge=0)
+    end: Optional[float] = Field(default=None, ge=0)
+
+
+class _SystemLogsQuery(_Arguments):
+    service: Literal[
+        "all", "gpustack.server", "gpustack.worker", "higress", "gpustack.engine"
+    ] = "all"
+    severity: Optional[Literal["ERROR", "WARNING", "INFO"]] = None
+    request_id: Optional[str] = Field(default=None, max_length=128)
+    trace_id: Optional[str] = Field(default=None, max_length=32)
+    worker_id: Optional[int] = Field(default=None, gt=0)
+    model_id: Optional[int] = Field(default=None, gt=0)
+    model_instance_id: Optional[int] = Field(default=None, gt=0)
+    keyword: Optional[str] = Field(default=None, max_length=120)
+    window: str = "15m"
+    start: Optional[float] = Field(default=None, ge=0, allow_inf_nan=False)
+    end: Optional[float] = Field(default=None, ge=0, allow_inf_nan=False)
+    limit: int = Field(default=80, ge=1, le=100)
 
 
 class _BenchmarkQuery(_Arguments):
@@ -393,6 +488,7 @@ class _BenchmarkProposal(_BenchmarkOptions):
 OWNER_ONLY_TOOLS = frozenset(
     {
         "get_deployments",
+        "inspect_model_diagnostics",
         "inspect_model_instance",
         "get_model_instance_logs",
         "get_cache_services",
@@ -405,9 +501,14 @@ OWNER_ONLY_TOOLS = frozenset(
         "propose_model_change",
         "plan_benchmark",
         "propose_benchmark",
+        "inspect_request_trace",
+        "lookup_request_traces",
+        "get_model_metrics",
     }
 )
-ADMIN_ONLY_TOOLS = frozenset()
+ADMIN_ONLY_TOOLS = frozenset(
+    {"inspect_system_health", "query_system_logs", "inspect_gpustack_source"}
+)
 UI_ONLY_TOOLS = frozenset(
     {
         "ask_user_questions",
@@ -425,6 +526,19 @@ _TOOLS = {
         _DocsSearch,
     ),
     "read_doc": ("Read a section by location or /help/ URL.", _DocRead),
+    "lookup_runtime_config": (
+        "Look up static runtime config, environment variables, and CLI definitions.",
+        _RuntimeConfigLookup,
+    ),
+    "inspect_gpustack_source": (
+        "Inspect allowlisted GPUStack source by location, error or keyword. "
+        "Platform admin only.",
+        _SourceInspectQuery,
+    ),
+    "inspect_model_diagnostics": (
+        "Inspect model failures with instance, placement, log and available metrics evidence.",
+        _ModelDiagnosticsQuery,
+    ),
     "enable_capabilities": (
         "Load extra tool domains only when the request needs tools not currently available.",
         _EnableCapabilities,
@@ -456,6 +570,32 @@ _TOOLS = {
     "get_resource_metrics": (
         "Summarize historical metrics for a worker or GPU device.",
         _ResourceMetricsQuery,
+    ),
+    "inspect_request_trace": (
+        "Inspect one request trace by trace_id, request_id, or Request Tracing URL "
+        "to break down gateway, proxy, router, queue, prefill, and decode latency.",
+        _RequestTraceInspect,
+    ),
+    "lookup_request_traces": (
+        "Look up a model's request traces by exact request_id/trace_id or inspect "
+        "one bounded recent page (max 10) optionally filtered by outcome or instance_id.",
+        _RequestTraceLookup,
+    ),
+    "get_model_metrics": (
+        "Summarize historical inference runtime metrics (TTFT, TPOT, latency "
+        "percentiles, queue depth, KV cache, preemptions, prefix cache) for a model.",
+        _ModelMetricsQuery,
+    ),
+    "inspect_system_health": (
+        "Inspect GPUStack control-plane health (database, event bus saturation, "
+        "unhealthy workers/instances, and observability capabilities). Platform admin only.",
+        _Arguments,
+    ),
+    "query_system_logs": (
+        "Query exported GPUStack platform logs (server, worker, higress, engine) "
+        "via structured filters when GPUSTACK_LOG_QUERY_URL is configured. "
+        "Platform admin only.",
+        _SystemLogsQuery,
     ),
     "get_benchmarks": (
         "List benchmarks, inspect a run, or compare it with a baseline run.",
@@ -1183,9 +1323,17 @@ class AssistantTools:
                 "next_action": "Introduce the questions with a short plain-language message.",
             }
         if name in (
+            "lookup_runtime_config",
+            "inspect_gpustack_source",
+            "inspect_model_diagnostics",
             "inspect_model_instance",
             "get_model_instance_logs",
             "get_resource_metrics",
+            "inspect_request_trace",
+            "lookup_request_traces",
+            "get_model_metrics",
+            "inspect_system_health",
+            "query_system_logs",
             "get_benchmarks",
         ):
             return await self._read_evidence(api, name, args)
@@ -1220,6 +1368,33 @@ class AssistantTools:
             "guide": assistant_docs.DEPLOYMENT_GUIDES[args.topic],
         }
 
+    def _record_source(self, path, summary):
+        self.sources[path] = AssistantSource(name=f"/v2{path}", summary=summary)
+
+    async def _model_diagnostics(self, api, args):
+        async def metrics_fetcher(model_id):
+            return await assistant_optimization.fetch_model_metrics(
+                model_id=model_id,
+                window="1h",
+                role="all",
+                read_json=partial(self._read_v2, api),
+            )
+
+        async with self._platform_api(stream=True) as log_api:
+            return await assistant_diagnosis.inspect_model_diagnostics(
+                api,
+                **args.model_dump(),
+                read_json=self._read,
+                secrets_fn=self._secrets,
+                gpu_summary=_gpu_summary,
+                worker_summary=_worker_summary,
+                record_source=self._record_source,
+                log_api=log_api,
+                metrics_fetcher=(
+                    metrics_fetcher if _can_use_provider(self.ctx) else None
+                ),
+            )
+
     async def _model_config(self, api: httpx.AsyncClient, model_id: int) -> dict:
         if not _can_use_provider(self.ctx):
             return {
@@ -1233,13 +1408,16 @@ class AssistantTools:
             role.pop("run_command", None)
         return redact_config(result, self._secrets(row), diagnostic=True)
 
-    def _record_source(self, path, summary):
-        self.sources[path] = AssistantSource(name=f"/v2{path}", summary=summary)
-
     async def _read_v2(self, api, path, *, params=None):
         return await self._read(api, path.removeprefix("/v2"), params=params)
 
     async def _read_evidence(self, api, name, args):
+        if name == "lookup_runtime_config":
+            return await assistant_source.lookup_runtime_config(**args.model_dump())
+        if name == "inspect_gpustack_source":
+            return await assistant_source.inspect_gpustack_source(**args.model_dump())
+        if name == "inspect_model_diagnostics":
+            return await self._model_diagnostics(api, args)
         read_json = partial(self._read_v2, api)
         if name == "get_resource_metrics":
             return await assistant_optimization.fetch_resource_metrics(
@@ -1251,6 +1429,28 @@ class AssistantTools:
                 read_json=read_json,
                 secrets_fn=self._secrets,
             )
+        if name == "inspect_request_trace":
+            return await assistant_tracing.fetch_request_trace(
+                **args.model_dump(), read_json=read_json
+            )
+        if name == "lookup_request_traces":
+            return await assistant_tracing.lookup_request_traces(
+                **args.model_dump(), read_json=read_json
+            )
+        if name == "get_model_metrics":
+            return await assistant_optimization.fetch_model_metrics(
+                **args.model_dump(), read_json=read_json
+            )
+        if name == "inspect_system_health":
+            return await assistant_system_diagnosis.fetch_system_health(
+                read_json=read_json
+            )
+
+        if name == "query_system_logs":
+            return await assistant_system_diagnosis.fetch_system_logs(
+                **args.model_dump(), read_json=read_json, secrets=self._secrets({})
+            )
+
         async with self._platform_api(stream=True) as log_api:
             if name == "get_model_instance_logs":
                 instance = await self._read(api, f"/model-instances/{args.instance_id}")
@@ -1263,7 +1463,7 @@ class AssistantTools:
                 )
             return await assistant_diagnosis.inspect_model_instance(
                 api,
-                args.instance_id,
+                **args.model_dump(),
                 log_api=log_api,
                 read_json=self._read_v2,
                 secrets_fn=self._secrets,
