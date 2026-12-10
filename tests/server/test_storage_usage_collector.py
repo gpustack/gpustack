@@ -1,18 +1,33 @@
 """Tests for ``StorageUsageCollector`` — volume window extraction + lifecycle
 dispatch (PV meters from created to deleted, no attach split)."""
 
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock, patch
 
 import pytest
+import pytest_asyncio
+from sqlalchemy.ext.asyncio import create_async_engine
+from sqlmodel import select
+from sqlmodel.ext.asyncio.session import AsyncSession
 
 import gpustack.server.storage_usage_collector as sc
+from gpustack.schemas.gpu_instance_persistent_volume_types import (
+    GPUInstancePersistentVolumeType,
+    GPUInstancePersistentVolumeTypeSpec,
+)
+from gpustack.schemas.metered_usage import (
+    METER_STORAGE_CAPACITY,
+    UNIT_MIB_SECONDS,
+    MeteredUsage,
+    MeteredUsageArchive,
+)
 from gpustack.schemas.resource_events import (
     EVENT_TYPE_ATTACHED,
     EVENT_TYPE_CREATED,
     EVENT_TYPE_DELETED,
     RESOURCE_TYPE_PERSISTENT_VOLUME,
     ResourceEvent,
+    ResourceEventArchive,
 )
 from gpustack.server.storage_usage_collector import (
     StorageUsageCollector,
@@ -29,7 +44,7 @@ def make_pv_event(
     resource_name: str = "pv-models",
     capacity: str = "200Gi",
     storage_type: str = "ssd",
-    volume_type_id: int = 5,
+    volume_type_id: int | None = 5,
 ) -> ResourceEvent:
     return ResourceEvent(
         occurred_at=occurred_at,
@@ -431,3 +446,184 @@ async def test_create_installs_new_volume_when_pending_tail_settle_fails():
     assert c._open[88] is not old_vol
     assert c._open[88].window_start == recreated_at
     logger.exception.assert_called_once()
+
+
+@pytest_asyncio.fixture
+async def storage_ledger(monkeypatch):
+    engine = create_async_engine("sqlite+aiosqlite://")
+
+    def session():
+        return AsyncSession(engine, expire_on_commit=False)
+
+    try:
+        async with engine.begin() as conn:
+            for table in (
+                ResourceEvent,
+                ResourceEventArchive,
+                MeteredUsage,
+                MeteredUsageArchive,
+                GPUInstancePersistentVolumeType,
+            ):
+                await conn.run_sync(table.__table__.create)
+        monkeypatch.setattr(sc, "async_session", session)
+        monkeypatch.setattr(sc, "_utc_now", lambda: datetime(2026, 5, 26, 10, 25))
+        yield session
+    finally:
+        await engine.dispose()
+
+
+def _storage_type(id, category):
+    spec = (
+        {"nfs": {"server": "server.invalid", "share": "/models"}}
+        if category == "nfs"
+        else {"s3": {"endpoint": "https://storage.invalid"}}
+    )
+    return GPUInstancePersistentVolumeType(
+        id=id,
+        owner_principal_id=1,
+        name="ssd",
+        spec=GPUInstancePersistentVolumeTypeSpec.model_validate(spec),
+        created_at=datetime(2026, 5, 25, 10),
+    )
+
+
+def _storage_row(table, start, minutes, category="nfs"):
+    return table(
+        id=1 if table is MeteredUsageArchive else None,
+        owner_principal_id=1,
+        resource_id=88,
+        resource_type=RESOURCE_TYPE_PERSISTENT_VOLUME,
+        resource_name="pv-current-name",
+        resource_display_name="Current display name",
+        sku=f"volume--{category}--ssd",
+        meter_key=METER_STORAGE_CAPACITY,
+        unit=UNIT_MIB_SECONDS,
+        quantity=minutes * 60 * 1024,
+        bucket_start=start,
+        settled_until=start + timedelta(minutes=minutes),
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "case,volume_type_id,expected_minutes",
+    [
+        ("original-type", 5, 15),
+        ("removed-with-hot-history", 5, 15),
+        ("removed-with-cold-history", 5, 10),
+        ("removed-no-history", 5, 0),
+        ("reused-id-no-history", 5, 0),
+        ("legacy-with-history", None, 15),
+        ("legacy-no-history", None, 0),
+    ],
+)
+async def test_startup_recovers_only_the_historical_pv_sku(
+    storage_ledger, case, volume_type_id, expected_minutes
+):
+    start = datetime(2026, 5, 26, 10)
+    close = start + timedelta(minutes=15)
+    table = MeteredUsageArchive if "cold" in case else MeteredUsage
+    if case == "original-type":
+        pv_type = _storage_type(5, "nfs")
+    elif case == "reused-id-no-history":
+        pv_type = _storage_type(5, "s3")
+        pv_type.created_at = close + timedelta(minutes=1)
+    else:
+        pv_type = _storage_type(6, "s3")
+    async with storage_ledger() as session:
+        session.add_all(
+            [
+                make_pv_event(
+                    occurred_at=start,
+                    event_type=EVENT_TYPE_CREATED,
+                    volume_type_id=volume_type_id,
+                    capacity="1Gi",
+                ),
+                make_pv_event(occurred_at=close, event_type=EVENT_TYPE_DELETED),
+                pv_type,
+            ]
+        )
+        if "with-" in case:
+            session.add(_storage_row(table, start, 10))
+        await session.commit()
+
+    collector = StorageUsageCollector()
+    await collector._reconcile_open_volumes()
+
+    async with storage_ledger() as session:
+        rows = (await session.exec(select(table))).all()
+        if table is MeteredUsageArchive:
+            assert (await session.exec(select(MeteredUsage))).all() == []
+        if not expected_minutes:
+            assert rows == []
+            assert 88 in collector._closed_windows
+        else:
+            assert [(row.sku, row.quantity) for row in rows] == [
+                ("volume--nfs--ssd", expected_minutes * 60 * 1024)
+            ]
+            if "with-" in case:
+                assert rows[0].resource_name == "pv-current-name"
+                assert rows[0].resource_display_name == "Current display name"
+
+
+@pytest.mark.asyncio
+async def test_startup_replay_leaves_conflicting_historical_storage_skus_intact(
+    storage_ledger,
+):
+    start = datetime(2026, 5, 26, 10)
+    close = start + timedelta(minutes=15)
+    async with storage_ledger() as session:
+        session.add_all(
+            [
+                make_pv_event(
+                    occurred_at=start, event_type=EVENT_TYPE_CREATED, capacity="1Gi"
+                ),
+                make_pv_event(occurred_at=close, event_type=EVENT_TYPE_DELETED),
+                _storage_type(6, "s3"),
+                _storage_row(MeteredUsage, start, 10),
+                _storage_row(MeteredUsage, start, 10, category="s3"),
+            ]
+        )
+        await session.commit()
+
+    collector = StorageUsageCollector()
+    await collector._reconcile_open_volumes()
+
+    assert 88 in collector._closed_windows
+    async with storage_ledger() as session:
+        rows = (await session.exec(select(MeteredUsage))).all()
+        assert {row.sku: row.quantity for row in rows} == {
+            "volume--nfs--ssd": 600 * 1024,
+            "volume--s3--ssd": 600 * 1024,
+        }
+
+
+@pytest.mark.asyncio
+async def test_active_pv_startup_resumes_from_its_own_sku_in_hot_and_cold_tables(
+    storage_ledger,
+):
+    start = datetime(2026, 5, 26, 9)
+    current = start + timedelta(hours=1)
+    async with storage_ledger() as session:
+        session.add_all(
+            [
+                make_pv_event(
+                    occurred_at=start, event_type=EVENT_TYPE_CREATED, capacity="1Gi"
+                ),
+                _storage_type(5, "nfs"),
+                _storage_row(MeteredUsageArchive, start, 60),
+                _storage_row(MeteredUsage, current, 10, category="s3"),
+            ]
+        )
+        await session.commit()
+
+    collector = StorageUsageCollector()
+    await collector._reconcile_open_volumes()
+    await collector._tick_once()
+
+    async with storage_ledger() as session:
+        rows = (await session.exec(select(MeteredUsage))).all()
+        nfs = [row for row in rows if row.sku == "volume--nfs--ssd"]
+        assert [(row.bucket_start, row.quantity) for row in nfs] == [
+            (current.replace(tzinfo=timezone.utc), 25 * 60 * 1024)
+        ]

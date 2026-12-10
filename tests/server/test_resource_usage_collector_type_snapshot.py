@@ -12,7 +12,7 @@ that no test elsewhere would catch:
 
 import logging
 from contextlib import asynccontextmanager
-from datetime import datetime
+from datetime import datetime, timedelta
 from decimal import Decimal
 from fnmatch import fnmatch
 from unittest.mock import patch
@@ -37,14 +37,19 @@ from gpustack.schemas.gpu_instance_types import (
 from gpustack.schemas.metered_usage import (
     METER_INSTANCE_UPTIME,
     MeteredUsage,
+    MeteredUsageArchive,
 )
 from gpustack.schemas.resource_events import (
+    EVENT_TYPE_PHASE_LEFT_METERED,
     EVENT_TYPE_PHASE_TO_METERED,
+    RESOURCE_TYPE_CPU_INSTANCE,
     RESOURCE_TYPE_GPU_INSTANCE,
     ResourceEvent,
+    ResourceEventArchive,
 )
 from gpustack.server.resource_usage_collector import (
     SKU_SOURCE_DESCRIPTION,
+    SKU_SOURCE_TYPE_NAME,
     SKU_SOURCE_TYPE_SNAPSHOT,
     ResourceUsageCollector,
     _open_window_from_event,
@@ -156,6 +161,9 @@ async def catalog_session():
     async with engine.begin() as conn:
         await conn.run_sync(GPUInstanceType.__table__.create)
         await conn.run_sync(MeteredUsage.__table__.create)
+        await conn.run_sync(MeteredUsageArchive.__table__.create)
+        await conn.run_sync(ResourceEvent.__table__.create)
+        await conn.run_sync(ResourceEventArchive.__table__.create)
     # ``expire_on_commit=False``: these tests read the rows they just committed
     # (e.g. ``row.snapshot``), and an expired attribute would trigger a lazy
     # reload from a sync context, which async SQLAlchemy cannot service.
@@ -1103,6 +1111,399 @@ async def test_shape_revised_mid_window_does_not_double_count(catalog_session):
     assert len(rows) == 2
     assert sum(r.quantity for r in rows) == 2700  # 45 min, counted once
     assert sorted(r.quantity for r in rows) == [900, 1800]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("state", ["active", "closed", "sealed", "archived"])
+async def test_restart_counts_only_unsettled_seconds_after_shape_change(
+    catalog_session, monkeypatch, state
+):
+    start = datetime(2026, 8, 5, 10)
+    checkpoint = start + timedelta(minutes=10)
+    end = start + timedelta(minutes=15)
+    row = make_type(profiles=[("1g.10gb", 9728)])
+    opening = make_event(
+        type_snapshot=row.snapshot,
+        resources={
+            "accelerator": "1",
+            "accelerator_partitioned_profile": "1g.10gb",
+        },
+        occurred_at=start,
+    )
+    catalog_session.add(row)
+    catalog_session.add(opening)
+    await catalog_session.commit()
+    window = _open_window_from_event(opening)
+    await _resolve_instance_type(catalog_session, window)
+    await _settle(catalog_session, window, checkpoint)
+
+    row.status = make_type(profiles=[("1g.10gb", 10240)]).status
+    if state != "active":
+        catalog_session.add(
+            ResourceEvent(
+                resource_type=opening.resource_type,
+                resource_id=opening.resource_id,
+                resource_name=opening.resource_name,
+                event_type=EVENT_TYPE_PHASE_LEFT_METERED,
+                occurred_at=end,
+            )
+        )
+    if state in {"sealed", "archived"}:
+        prior = (await catalog_session.exec(select(MeteredUsage))).one()
+        prior.sealed_at = end + timedelta(hours=2)
+        if state == "archived":
+            catalog_session.add(MeteredUsageArchive.model_validate(prior))
+            await catalog_session.delete(prior)
+    await catalog_session.commit()
+
+    monkeypatch.setattr(rc, "_utc_now", lambda: end)
+    monkeypatch.setattr(rc, "async_session", lambda: _yield(catalog_session))
+    for _ in range(2):
+        restarted = ResourceUsageCollector()
+        await restarted._reconcile_open_windows()
+        await restarted._tick_once()
+
+    rows = (await catalog_session.exec(select(MeteredUsage))).all()
+    archive = (await catalog_session.exec(select(MeteredUsageArchive))).all()
+    counts = {usage.sku_count: usage.quantity for usage in rows}
+    if state == "active":
+        assert counts == {Decimal("0.119"): 600, Decimal("0.125"): 300}
+    elif state == "closed":
+        assert counts == {Decimal("0.119"): 900}
+    elif state == "sealed":
+        assert counts == {Decimal("0.119"): 600}
+    else:
+        assert counts == {}
+        assert [(r.sku_count, r.quantity) for r in archive] == [(Decimal("0.119"), 600)]
+
+
+@pytest.mark.asyncio
+async def test_recovered_profile_rate_is_consistent_in_a_new_hour(
+    catalog_session, monkeypatch
+):
+    start = datetime(2026, 8, 5, 10, 50)
+    checkpoint = start + timedelta(minutes=5)
+    end = start + timedelta(minutes=15)
+    row = make_type(profiles=[("1g.10gb", 9728)])
+    opening = make_event(
+        type_snapshot=row.snapshot,
+        resources={"accelerator": "1", "accelerator_partitioned_profile": "1g.10gb"},
+        occurred_at=start,
+    )
+    closing = ResourceEvent(
+        resource_type=opening.resource_type,
+        resource_id=opening.resource_id,
+        resource_name=opening.resource_name,
+        event_type=EVENT_TYPE_PHASE_LEFT_METERED,
+        occurred_at=end,
+    )
+    catalog_session.add_all([row, opening, closing])
+    await catalog_session.commit()
+    window = _open_window_from_event(opening)
+    await _resolve_instance_type(catalog_session, window)
+    await _settle(catalog_session, window, checkpoint)
+
+    row.status = make_type(profiles=[("1g.10gb", 10240)]).status
+    await catalog_session.commit()
+    monkeypatch.setattr(rc, "_utc_now", lambda: end)
+    monkeypatch.setattr(rc, "async_session", lambda: _yield(catalog_session))
+    await ResourceUsageCollector()._reconcile_open_windows()
+
+    rows = (
+        await catalog_session.exec(
+            select(MeteredUsage).order_by(MeteredUsage.bucket_start)
+        )
+    ).all()
+    assert [(r.quantity, r.sku_count) for r in rows] == [
+        (600, Decimal("0.119")),
+        (300, Decimal("0.119")),
+    ]
+    assert rows[1].dimensions["slice_share_milli"] == 119
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("catalog_changed", [False, True])
+async def test_profile_with_no_billed_history_requires_unchanged_catalog(
+    catalog_session, monkeypatch, catalog_changed
+):
+    start = datetime(2026, 8, 5, 10)
+    end = start + timedelta(minutes=15)
+    row = make_type(profiles=[("1g.10gb", 9728)])
+    row.updated_at = end if catalog_changed else start - timedelta(minutes=1)
+    opening = make_event(
+        type_snapshot=row.snapshot,
+        resources={"accelerator": "1", "accelerator_partitioned_profile": "1g.10gb"},
+        occurred_at=start,
+    )
+    closing = ResourceEvent(
+        resource_type=opening.resource_type,
+        resource_id=opening.resource_id,
+        resource_name=opening.resource_name,
+        event_type=EVENT_TYPE_PHASE_LEFT_METERED,
+        occurred_at=end,
+    )
+    catalog_session.add_all([row, opening, closing])
+    await catalog_session.commit()
+    monkeypatch.setattr(rc, "_utc_now", lambda: end)
+    monkeypatch.setattr(rc, "async_session", lambda: _yield(catalog_session))
+    collector = ResourceUsageCollector()
+    await collector._reconcile_open_windows()
+
+    rows = (await catalog_session.exec(select(MeteredUsage))).all()
+    assert [(r.quantity, r.sku_count) for r in rows] == (
+        [] if catalog_changed else [(900, Decimal("0.119"))]
+    )
+    assert not collector._closed_windows
+
+
+@pytest.mark.asyncio
+async def test_active_restart_resumes_after_archived_usage(
+    catalog_session, monkeypatch
+):
+    start = datetime(2026, 8, 5, 10)
+    next_hour = start + timedelta(hours=1)
+    now = next_hour + timedelta(minutes=5)
+    opening = make_event(
+        type_snapshot=None, resources={"accelerator": "1"}, occurred_at=start
+    )
+    catalog_session.add(ResourceEventArchive.model_validate(opening, update={"id": 1}))
+    await _settle(catalog_session, _open_window_from_event(opening), next_hour)
+    prior = (await catalog_session.exec(select(MeteredUsage))).one()
+    prior.sealed_at = now
+    catalog_session.add(MeteredUsageArchive.model_validate(prior))
+    await catalog_session.delete(prior)
+    await catalog_session.commit()
+
+    monkeypatch.setattr(rc, "_utc_now", lambda: now)
+    monkeypatch.setattr(rc, "async_session", lambda: _yield(catalog_session))
+    restarted = ResourceUsageCollector()
+    await restarted._reconcile_open_windows()
+    await restarted._tick_once()
+
+    live = (await catalog_session.exec(select(MeteredUsage))).one()
+    archived = (await catalog_session.exec(select(MeteredUsageArchive))).one()
+    assert live.bucket_start.replace(tzinfo=None) == next_hour
+    assert live.quantity == 300
+    assert archived.quantity == 3600
+
+
+@pytest.mark.asyncio
+async def test_restart_recovers_close_when_newer_window_billed_under_other_sku(
+    catalog_session, monkeypatch
+):
+    start = datetime(2026, 8, 5, 10)
+    checkpoint = start + timedelta(minutes=10)
+    close = start + timedelta(minutes=15)
+    reopen = start + timedelta(minutes=20)
+    now = start + timedelta(minutes=25)
+    old_type = make_type(name="old-gpu-flavor")
+    new_type = make_type(name="new-gpu-flavor")
+    old = make_event(
+        type_snapshot=old_type.snapshot,
+        type_name=old_type.name,
+        resources={"accelerator": "1"},
+        occurred_at=start,
+    )
+    new = make_event(
+        type_snapshot=new_type.snapshot,
+        type_name=new_type.name,
+        resources={"accelerator": "2"},
+        occurred_at=reopen,
+    )
+    closing = ResourceEvent(
+        resource_type=old.resource_type,
+        resource_id=old.resource_id,
+        resource_name=old.resource_name,
+        occurred_at=close,
+        event_type=EVENT_TYPE_PHASE_LEFT_METERED,
+    )
+    catalog_session.add_all([old_type, new_type, old, closing, new])
+    await catalog_session.commit()
+    old_window = _open_window_from_event(old)
+    new_window = _open_window_from_event(new)
+    assert old_window.sku != new_window.sku
+    await _resolve_instance_type(catalog_session, old_window)
+    await _resolve_instance_type(catalog_session, new_window)
+    await _settle(catalog_session, old_window, checkpoint)
+    await _settle(catalog_session, new_window, now)
+
+    monkeypatch.setattr(rc, "_utc_now", lambda: now)
+    monkeypatch.setattr(rc, "async_session", lambda: _yield(catalog_session))
+    restarted = ResourceUsageCollector()
+    await restarted._reconcile_open_windows()
+    await restarted._tick_once()
+
+    rows = (await catalog_session.exec(select(MeteredUsage))).all()
+    assert {r.sku: r.quantity for r in rows} == {
+        old_window.sku: 900,
+        new_window.sku: 300,
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ledger_tier", ["hot", "sealed", "archive"])
+async def test_restart_respects_legacy_usage_under_different_sku(
+    catalog_session, monkeypatch, ledger_tier
+):
+    start = datetime(2026, 8, 5, 10)
+    checkpoint = start + timedelta(minutes=10)
+    close = start + timedelta(minutes=15)
+    flavor = make_type()
+    opening = make_event(
+        type_snapshot=flavor.snapshot,
+        resources={"accelerator": "1"},
+        occurred_at=start,
+    )
+    closing = ResourceEvent(
+        resource_type=opening.resource_type,
+        resource_id=opening.resource_id,
+        resource_name=opening.resource_name,
+        occurred_at=close,
+        event_type=EVENT_TYPE_PHASE_LEFT_METERED,
+    )
+    catalog_session.add_all([flavor, opening, closing])
+    legacy_sku = "legacy-gpu-flavor"
+    ledger = MeteredUsageArchive if ledger_tier == "archive" else MeteredUsage
+    prior = ledger(
+        id=1,
+        meter_key=METER_INSTANCE_UPTIME,
+        resource_type=opening.resource_type,
+        resource_id=opening.resource_id,
+        resource_name=opening.resource_name,
+        bucket_start=start,
+        sku=legacy_sku,
+        sku_count=1,
+        quantity=600,
+        unit="seconds",
+        settled_until=checkpoint,
+        sealed_at=None if ledger_tier == "hot" else close + timedelta(hours=1),
+        # Live collection refreshes dimensions on an existing rollup row.
+        # Its marker cannot establish which windows originally filled the row.
+        dimensions={"sku_source": SKU_SOURCE_TYPE_NAME},
+    )
+    catalog_session.add(prior)
+    await catalog_session.commit()
+
+    monkeypatch.setattr(rc, "_utc_now", lambda: close)
+    monkeypatch.setattr(rc, "async_session", lambda: _yield(catalog_session))
+    for _ in range(2):
+        await ResourceUsageCollector()._reconcile_open_windows()
+
+    rows = (await catalog_session.exec(select(MeteredUsage))).all()
+    expected = {
+        "hot": {legacy_sku: 600, flavor.snapshot: 300},
+        "sealed": {legacy_sku: 600},
+        "archive": {},
+    }
+    assert {row.sku: row.quantity for row in rows} == expected[ledger_tier]
+    await catalog_session.refresh(prior)
+    assert prior.settled_until.replace(tzinfo=None) == checkpoint
+    assert prior.dimensions == {"sku_source": SKU_SOURCE_TYPE_NAME}
+    assert prior.quantity == 600
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("restart", [False, True], ids=["live", "restart"])
+async def test_unbillable_close_does_not_delay_reopened_instance(
+    catalog_session, monkeypatch, caplog, restart
+):
+    start = datetime(2026, 8, 5, 10)
+    close = start + timedelta(minutes=15)
+    reopen = close + timedelta(minutes=5)
+    now = reopen + timedelta(minutes=5)
+    flavor = make_type()
+    invalid = make_event(
+        type_snapshot=flavor.snapshot,
+        resources={"cpu": "4", "ram": "16Gi"},
+        occurred_at=start,
+    )
+    closed = ResourceEvent(
+        resource_type=invalid.resource_type,
+        resource_id=invalid.resource_id,
+        resource_name=invalid.resource_name,
+        occurred_at=close,
+        event_type=EVENT_TYPE_PHASE_LEFT_METERED,
+    )
+    valid = make_event(
+        type_snapshot=flavor.snapshot,
+        resources={"accelerator": "1"},
+        occurred_at=reopen,
+    )
+    catalog_session.add_all([flavor, invalid, closed, valid])
+    await catalog_session.commit()
+
+    monkeypatch.setattr(rc, "_utc_now", lambda: now)
+    monkeypatch.setattr(rc, "async_session", lambda: _yield(catalog_session))
+    collector = ResourceUsageCollector()
+    if restart:
+        await collector._reconcile_open_windows()
+    else:
+        for event in (invalid, closed, valid):
+            await collector._handle_event(event)
+    await collector._tick_once()
+
+    row = (await catalog_session.exec(select(MeteredUsage))).one()
+    assert row.sku == flavor.snapshot
+    assert row.sku_count == 1
+    assert row.quantity == 300
+    assert "deferring settlement" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_restart_waits_for_catalog_before_settling_cpu_tail(
+    catalog_session, monkeypatch
+):
+    start = datetime(2026, 8, 5, 10)
+    checkpoint = start + timedelta(minutes=10)
+    end = start + timedelta(minutes=15)
+    flavor = _cpu_type()
+    catalog_session.add(flavor)
+    opening = make_event(
+        type_snapshot=flavor.snapshot,
+        type_name=flavor.name,
+        resources={"cpu": "2", "ram": "4Gi"},
+        occurred_at=start,
+    )
+    opening.resource_type = RESOURCE_TYPE_CPU_INSTANCE
+    catalog_session.add(opening)
+    await catalog_session.commit()
+    window = _open_window_from_event(opening)
+    await _resolve_instance_type(catalog_session, window)
+    await _settle(catalog_session, window, checkpoint)
+    catalog_session.add(
+        ResourceEvent(
+            resource_type=opening.resource_type,
+            resource_id=opening.resource_id,
+            resource_name=opening.resource_name,
+            event_type=EVENT_TYPE_PHASE_LEFT_METERED,
+            occurred_at=end,
+        )
+    )
+    await catalog_session.delete(flavor)
+    await catalog_session.commit()
+
+    monkeypatch.setattr(rc, "_utc_now", lambda: end + timedelta(hours=2))
+    monkeypatch.setattr(
+        rc,
+        "async_session",
+        lambda: AsyncSession(catalog_session.bind, expire_on_commit=False),
+    )
+    restarted = ResourceUsageCollector()
+    await restarted._reconcile_open_windows()
+    await restarted._tick_once()
+    prior = (await catalog_session.exec(select(MeteredUsage))).one()
+    assert prior.sku_count == 2
+    assert prior.quantity == 600
+    assert prior.sealed_at is None
+
+    catalog_session.add(_cpu_type())
+    await catalog_session.commit()
+    await restarted._tick_once()
+    await catalog_session.refresh(prior)
+    assert prior.sku_count == 2
+    assert prior.quantity == 900
+    assert prior.settled_until.replace(tzinfo=None) == end
+    assert prior.sealed_at is not None
 
 
 @pytest.mark.asyncio

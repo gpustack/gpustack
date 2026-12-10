@@ -22,9 +22,11 @@ from gpustack.schemas.resource_events import (
     EVENT_TYPE_DELETED,
     EVENT_TYPE_PHASE_LEFT_METERED,
     EVENT_TYPE_PHASE_TO_METERED,
+    RESOURCE_TYPE_CPU_INSTANCE,
     RESOURCE_TYPE_GPU_INSTANCE,
     RESOURCE_TYPE_PERSISTENT_VOLUME,
     ResourceEvent,
+    ResourceEventArchive,
 )
 
 
@@ -192,16 +194,28 @@ async def events_session():
     engine = create_async_engine("sqlite+aiosqlite://")
     async with engine.begin() as conn:
         await conn.run_sync(ResourceEvent.__table__.create)
+        await conn.run_sync(ResourceEventArchive.__table__.create)
     async with AsyncSession(engine) as s:
         yield s
     await engine.dispose()
 
 
-def _row(occurred_at, event_type, rid=1, phase=None):
-    return ResourceEvent(
+def _row(
+    occurred_at,
+    event_type,
+    rid=1,
+    phase=None,
+    *,
+    event_id=None,
+    resource_type=RESOURCE_TYPE_GPU_INSTANCE,
+    archived=False,
+):
+    table = ResourceEventArchive if archived else ResourceEvent
+    return table(
+        id=event_id,
         occurred_at=occurred_at,
         event_type=event_type,
-        resource_type=RESOURCE_TYPE_GPU_INSTANCE,
+        resource_type=resource_type,
         resource_id=rid,
         resource_name="g11",
         phase=phase,
@@ -233,6 +247,67 @@ async def test_warmup_no_duplicate_metered_after_restart(events_session):
     types = await _drive(logger_, [_evt(EventType.UPDATED, "Ready", rid=1)])
     assert EVENT_TYPE_PHASE_TO_METERED not in types
     assert EVENT_TYPE_CREATED not in types
+
+
+@pytest.mark.asyncio
+async def test_warmup_recovers_archived_active_resources(events_session):
+    opened_at = datetime(2026, 5, 26, 10)
+    events_session.add_all(
+        [
+            _row(
+                opened_at,
+                EVENT_TYPE_PHASE_TO_METERED,
+                event_id=1,
+                phase="Ready",
+                archived=True,
+            ),
+            _row(
+                opened_at,
+                EVENT_TYPE_CREATED,
+                event_id=2,
+                resource_type=RESOURCE_TYPE_PERSISTENT_VOLUME,
+                archived=True,
+            ),
+        ]
+    )
+    await events_session.commit()
+
+    logger_ = ResourceEventLogger()
+    with patch.object(rel, "async_session", lambda: _yield(events_session)):
+        await logger_._warmup_state()
+
+    assert logger_._instance_metered == {1: True}
+    assert logger_._instance_created == {1}
+    assert logger_._volume_created == {1}
+    assert await _drive(logger_, [_evt(EventType.UPDATED, "Ready", rid=1)]) == []
+
+
+@pytest.mark.asyncio
+async def test_warmup_uses_latest_event_across_archive_and_instance_types(
+    events_session,
+):
+    opened_at = datetime(2026, 5, 26, 10)
+    closed_at = datetime(2026, 5, 26, 11)
+    events_session.add_all(
+        [
+            _row(opened_at, EVENT_TYPE_PHASE_TO_METERED, event_id=1),
+            _row(
+                closed_at,
+                EVENT_TYPE_PHASE_LEFT_METERED,
+                event_id=2,
+                resource_type=RESOURCE_TYPE_CPU_INSTANCE,
+                archived=True,
+            ),
+        ]
+    )
+    await events_session.commit()
+
+    logger_ = ResourceEventLogger()
+    with patch.object(rel, "async_session", lambda: _yield(events_session)):
+        await logger_._warmup_state()
+
+    assert logger_._instance_metered == {1: False}
+    assert logger_._instance_metadata[1]["resource_type"] == RESOURCE_TYPE_CPU_INSTANCE
 
 
 @pytest.mark.asyncio
