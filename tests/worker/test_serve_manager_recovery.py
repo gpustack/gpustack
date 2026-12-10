@@ -394,6 +394,302 @@ def test_legacy_group_failure_waits_for_real_stops_then_starts_one_round(
 
 
 @pytest.mark.parametrize(
+    "subordinate_state",
+    [
+        ModelInstanceStateEnum.PENDING,
+        ModelInstanceStateEnum.SCHEDULED,
+        ModelInstanceStateEnum.DOWNLOADING,
+        ModelInstanceStateEnum.INITIALIZING,
+    ],
+)
+def test_unlaunched_follower_absence_is_not_reported_as_a_failure(
+    recovery, monkeypatch, subordinate_state
+):
+    """A follower waiting for its turn has no workload by design.
+
+    INITIALIZE_LATER launches followers one at a time behind the main worker,
+    so while the instance is already STARTING the followers further down the
+    list have not been launched and own no container yet. INITIALIZING is one of
+    those pre-launch states: the start path has recorded no pid for it yet.
+    Its absence is neither reported as a failure nor left unlaunched.
+    """
+    instance = recovery.instance
+    instance.state = ModelInstanceStateEnum.STARTING
+    member = instance.distributed_servers.subordinate_workers[0]
+    member.state = subordinate_state
+    assert member.pid is None
+    recovery.workload = None
+    follower = recovery.managers[1]
+    start = MagicMock()
+    monkeypatch.setattr(follower, "_start_model_instance", start)
+
+    follower.sync_model_instances_state()
+
+    recovery.clients[1].model_instances.update.assert_not_called()
+    start.assert_called_once()
+
+
+def test_launched_follower_with_missing_workload_still_fails(recovery):
+    """Once a launch is recorded, a missing workload is a real failure.
+
+    The pid is that record: the start path writes it as the process is spawned,
+    so a member that has one is past the window where absence is expected.
+    """
+    instance = recovery.instance
+    instance.state = ModelInstanceStateEnum.STARTING
+    member = instance.distributed_servers.subordinate_workers[0]
+    member.state = ModelInstanceStateEnum.INITIALIZING
+    member.pid = 4242
+    recovery.workload = None
+
+    recovery.managers[1].sync_model_instances_state()
+
+    recovery.clients[1].model_instances.update.assert_called_once()
+    member = recovery.instance.distributed_servers.subordinate_workers[0]
+    assert member.state == ModelInstanceStateEnum.ERROR
+    assert member.state_message.startswith(serve_manager._WORKLOAD_FAILED_MESSAGE)
+
+
+@pytest.mark.parametrize(
+    "member_state",
+    [
+        ModelInstanceStateEnum.ERROR,
+        ModelInstanceStateEnum.RUNNING,
+        ModelInstanceStateEnum.UNREACHABLE,
+    ],
+)
+def test_absent_follower_in_a_post_launch_state_is_still_a_failure(
+    recovery, member_state
+):
+    """Only a pre-launch state explains a missing workload.
+
+    A member that already ran, or already failed, is not excused by a missing
+    pid: the workload really is gone and the reconciler reports it.
+    """
+    instance = recovery.instance
+    instance.state = ModelInstanceStateEnum.STARTING
+    member = instance.distributed_servers.subordinate_workers[0]
+    member.state = member_state
+    member.pid = None
+    recovery.workload = None
+
+    recovery.managers[1].sync_model_instances_state()
+
+    recovery.clients[1].model_instances.update.assert_called_once()
+    assert (
+        recovery.instance.distributed_servers.subordinate_workers[0].state
+        == ModelInstanceStateEnum.ERROR
+    )
+
+
+def test_running_instance_does_not_excuse_an_unlaunched_follower(recovery):
+    """A RUNNING instance has every member RUNNING.
+
+    A member that never launched under it is an inconsistency, and skipping it
+    would leave the row PENDING forever with nothing reporting the problem.
+    """
+    instance = recovery.instance
+    instance.state = ModelInstanceStateEnum.RUNNING
+    instance.distributed_servers.subordinate_workers[0].state = (
+        ModelInstanceStateEnum.INITIALIZING
+    )
+    recovery.workload = None
+
+    recovery.managers[1].sync_model_instances_state()
+
+    recovery.clients[1].model_instances.update.assert_called_once()
+    assert (
+        recovery.instance.distributed_servers.subordinate_workers[0].state
+        == ModelInstanceStateEnum.ERROR
+    )
+
+
+def test_absent_follower_reports_the_absence_instead_of_the_instance(recovery):
+    """A follower that lost its container names itself, not the whole group.
+
+    Writing the shared instance row hides which node owns the problem, and it is
+    that row which then drives every other member to ERROR.
+    """
+    instance = recovery.instance
+    instance.state = ModelInstanceStateEnum.STARTING
+    member = instance.distributed_servers.subordinate_workers[0]
+    member.state = ModelInstanceStateEnum.INITIALIZING
+    member.pid = 4242
+    recovery.workload = None
+
+    recovery.managers[1].sync_model_instances_state()
+
+    update = recovery.clients[1].model_instances.update.call_args.kwargs['model_update']
+    assert update.state == ModelInstanceStateEnum.STARTING
+    member = update.distributed_servers.subordinate_workers[0]
+    assert member.state == ModelInstanceStateEnum.ERROR
+    assert member.state_message
+
+
+@pytest.mark.parametrize(
+    "subordinate_state",
+    [
+        ModelInstanceStateEnum.PENDING,
+        ModelInstanceStateEnum.SCHEDULED,
+        ModelInstanceStateEnum.DOWNLOADING,
+        ModelInstanceStateEnum.INITIALIZING,
+    ],
+)
+def test_created_replay_starts_a_member_with_no_recorded_launch(
+    recovery, monkeypatch, subordinate_state
+):
+    """A replay adopts a member that has never recorded a launch.
+
+    The member is launched, not reported as failed, in every pre-launch state,
+    including under the group recovery policy that turns a recovery into an
+    ERROR report.
+    """
+    instance = recovery.instance
+    instance.state = ModelInstanceStateEnum.STARTING
+    # Group recovery applies to a built-in engine only, and it is that policy
+    # which turns a recovery into a member ERROR report.
+    instance.backend = BackendEnum.VLLM
+    instance.distributed_servers.group_recovery = True
+    member = instance.distributed_servers.subordinate_workers[0]
+    member.state = subordinate_state
+    member.pid = None
+    recovery.workload = None
+    follower = recovery.managers[1]
+    start = MagicMock()
+    monkeypatch.setattr(follower, "_start_model_instance", start)
+
+    follower._dispatch_model_instance_event(
+        Event(type=EventType.CREATED, data=instance)
+    )
+
+    start.assert_called_once()
+    assert (
+        recovery.instance.distributed_servers.subordinate_workers[0].state
+        == subordinate_state
+    )
+
+
+def test_created_replay_waits_for_the_member_ahead_of_it(recovery, monkeypatch):
+    """Followers launch in list order, so a replay keeps that order too."""
+    instance = recovery.instance
+    instance.state = ModelInstanceStateEnum.STARTING
+    ahead = ModelInstanceSubordinateWorker(
+        worker_id=3,
+        worker_name="worker-3",
+        worker_ip="10.0.0.3",
+        state=ModelInstanceStateEnum.INITIALIZING,
+    )
+    instance.distributed_servers.subordinate_workers.insert(0, ahead)
+    instance.distributed_servers.subordinate_workers[1].state = (
+        ModelInstanceStateEnum.PENDING
+    )
+    recovery.workload = None
+    follower = recovery.managers[1]
+    start = MagicMock()
+    monkeypatch.setattr(follower, "_start_model_instance", start)
+
+    follower._dispatch_model_instance_event(
+        Event(type=EventType.CREATED, data=instance)
+    )
+
+    start.assert_not_called()
+
+
+def test_created_replay_leaves_a_launched_follower_alone(recovery, monkeypatch):
+    """The replay only adopts a member that has not recorded a launch."""
+    instance = recovery.instance
+    instance.state = ModelInstanceStateEnum.STARTING
+    member = instance.distributed_servers.subordinate_workers[0]
+    member.state = ModelInstanceStateEnum.INITIALIZING
+    member.pid = 4242
+    recovery.workload = None
+    follower = recovery.managers[1]
+    start = MagicMock()
+    monkeypatch.setattr(follower, "_start_model_instance", start)
+
+    follower._dispatch_model_instance_event(
+        Event(type=EventType.CREATED, data=instance)
+    )
+
+    start.assert_not_called()
+
+
+def test_created_replay_leaves_a_failed_instance_to_the_error_path(
+    recovery, monkeypatch
+):
+    """A replay must not start a follower whose instance has already failed."""
+    instance = recovery.instance
+    instance.state = ModelInstanceStateEnum.ERROR
+    instance.distributed_servers.subordinate_workers[0].state = (
+        ModelInstanceStateEnum.PENDING
+    )
+    recovery.workload = None
+    follower = recovery.managers[1]
+    start = MagicMock()
+    monkeypatch.setattr(follower, "_start_model_instance", start)
+
+    follower._dispatch_model_instance_event(
+        Event(type=EventType.CREATED, data=instance)
+    )
+
+    start.assert_not_called()
+    assert instance.id in follower._error_model_instances
+
+
+def test_sync_starts_an_unlaunched_follower_whose_turn_has_come(recovery, monkeypatch):
+    """The reconciler cannot rely on a replay to launch the member.
+
+    A member can miss the UPDATED event announcing its turn while the stream
+    stays up, so an unlaunched member whose predecessors are done is started
+    here instead of being skipped for as long as the instance lives.
+
+    The group-recovery launch gate sits below ``_start_model_instance``, so the
+    start path is left intact here: stubbing it would let a gate that rejects a
+    state ``_awaits_first_launch`` accepts keep the member unlaunched.
+    """
+    instance = recovery.instance
+    instance.state = ModelInstanceStateEnum.STARTING
+    instance.backend = BackendEnum.VLLM
+    instance.distributed_servers.group_recovery = True
+    instance.distributed_servers.subordinate_workers[0].state = (
+        ModelInstanceStateEnum.INITIALIZING
+    )
+    recovery.workload = None
+    follower = recovery.managers[1]
+    launch = MagicMock()
+    monkeypatch.setattr(follower, "_launch_model_instance", launch)
+
+    follower.sync_model_instances_state()
+
+    launch.assert_called_once()
+
+
+def test_sync_keeps_waiting_while_a_member_ahead_is_not_ready(recovery, monkeypatch):
+    """A member is not launched ahead of the member before it."""
+    instance = recovery.instance
+    instance.state = ModelInstanceStateEnum.STARTING
+    ahead = ModelInstanceSubordinateWorker(
+        worker_id=3,
+        worker_name="worker-3",
+        worker_ip="10.0.0.3",
+        state=ModelInstanceStateEnum.INITIALIZING,
+    )
+    instance.distributed_servers.subordinate_workers.insert(0, ahead)
+    instance.distributed_servers.subordinate_workers[1].state = (
+        ModelInstanceStateEnum.PENDING
+    )
+    recovery.workload = None
+    follower = recovery.managers[1]
+    start = MagicMock()
+    monkeypatch.setattr(follower, "_start_model_instance", start)
+
+    follower.sync_model_instances_state()
+
+    start.assert_not_called()
+    recovery.clients[1].model_instances.update.assert_not_called()
+
+
+@pytest.mark.parametrize(
     "mode",
     [
         DistributedServerCoordinateModeEnum.INITIALIZE_LATER,

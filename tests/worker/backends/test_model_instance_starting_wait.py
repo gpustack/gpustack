@@ -41,6 +41,24 @@ def test_main_worker_stops_waiting_when_starting_cannot_be_reached(state):
         _server(worker_id=1)._stop_when_starting(_event(state))
 
 
+@pytest.mark.parametrize("worker_id", [1, 2])
+def test_waiting_records_why_it_stopped(worker_id, caplog):
+    """The raised error carries no message, so the log is the only record."""
+    server = _server(worker_id=worker_id)
+    event = Event(
+        type=EventType.UPDATED,
+        data={
+            "state": ModelInstanceStateEnum.ERROR,
+            "state_message": "Inference server exited or unhealthy.",
+        },
+    )
+
+    with pytest.raises(ModelInstanceStateError):
+        server._stop_when_starting(event)
+
+    assert "Inference server exited or unhealthy." in caplog.text
+
+
 @pytest.mark.parametrize(
     "state",
     [ModelInstanceStateEnum.RUNNING, ModelInstanceStateEnum.UNREACHABLE],
