@@ -1,5 +1,6 @@
 import itertools
 import logging
+import math
 import os
 import copy
 import time
@@ -155,6 +156,26 @@ class GGUFResourceFitSelector(ScheduleCandidatesSelector):
         self._single_worker_multi_gpus_partial_offload_resource_claim_cache = {}
         self._cache_max_size = 50
 
+    @staticmethod
+    def _parse_tensor_split_weights(tensor_split: str) -> Optional[List[float]]:
+        """
+        Parse the --tensor-split values as llama.cpp split weights.
+
+        Returns None when a value does not parse or the weights cannot
+        describe a split: non-finite or negative values, and a list without
+        a positive weight. A zero weight is allowed for a device that holds
+        no share, as llama.cpp does.
+        """
+        try:
+            weights = [float(x) for x in tensor_split.split(",")]
+        except ValueError:
+            return None
+        if not all(math.isfinite(weight) and weight >= 0 for weight in weights):
+            return None
+        if not any(weight > 0 for weight in weights):
+            return None
+        return weights
+
     def _initialize_model_parameters(self, model: Model):
         """Initialize model parameters."""
         self._param_tensor_split = None
@@ -171,12 +192,9 @@ class GGUFResourceFitSelector(ScheduleCandidatesSelector):
                 # float list is valid input. The weights stay in the user's
                 # order because llama.cpp maps them to the devices in that
                 # order.
-                try:
-                    self._param_tensor_split_weights = [
-                        float(x) for x in self._param_tensor_split.split(",")
-                    ]
-                except ValueError:
-                    # A malformed value would fail every scheduling pass, so
+                weights = self._parse_tensor_split_weights(self._param_tensor_split)
+                if weights is None:
+                    # An unusable value would fail every scheduling pass, so
                     # ignore the parameter entirely and schedule without the
                     # split.
                     logger.warning(
@@ -185,7 +203,8 @@ class GGUFResourceFitSelector(ScheduleCandidatesSelector):
                         f"{model.name or model.readable_source}"
                     )
                     self._param_tensor_split = None
-                    self._param_tensor_split_weights = None
+                else:
+                    self._param_tensor_split_weights = weights
 
             _param_gpu_layers = find_parameter(
                 model.backend_parameters, ["ngl", "gpu-layers", "n-gpu-layers"]
@@ -1931,9 +1950,7 @@ class GGUFResourceFitSelector(ScheduleCandidatesSelector):
         if self._param_tensor_split:
             weights = self._param_tensor_split_weights
             factor = max(weights)
-            if factor > 0:
-                return [weight / factor for weight in weights]
-            return weights
+            return [weight / factor for weight in weights]
         return [value[-1] for value in gpu_combination]
 
     def _get_claim_tensor_split(self, tensor_splitting: List) -> Optional[List[int]]:
