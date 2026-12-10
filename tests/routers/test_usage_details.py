@@ -23,7 +23,11 @@ from gpustack.routes.usage_details import (
     _operation_from_label,
 )
 from gpustack.schemas.model_usage import OperationEnum
-from gpustack.schemas.model_usage_details import USAGE_STATUS_ERROR, USAGE_STATUS_OK
+from gpustack.schemas.model_usage_details import (
+    USAGE_STATUS_ERROR,
+    USAGE_STATUS_OK,
+    ModelUsageDetails,
+)
 from gpustack.schemas.principals import OrgRole, PrincipalType
 from gpustack.schemas.usage_details import (
     UsageDetailsExportRequest,
@@ -35,7 +39,6 @@ from gpustack.utils.usage_details_export import (
 )
 
 RANGE = {"start_date": date(2026, 11, 1), "end_date": date(2026, 11, 30)}
-CUTOFF = datetime(2026, 6, 1)
 
 
 def _user(user_id=7, is_admin=False):
@@ -80,7 +83,9 @@ def test_a_manager_asking_for_self_scope_is_pinned_to_their_own_rows():
     assert "model_usage_details.user_id = 7" in sql
     # Their rows, and only those charged to the Org they are managing in.
     assert "model_usage_details.consumer_principal_id = 10" in sql
-    assert "model_usage_details_archive" not in sql
+    # The archive is read under the same pin, not left out of a narrow query.
+    assert "model_usage_details_archive.user_id = 7" in sql
+    assert "model_usage_details_archive.consumer_principal_id = 10" in sql
 
 
 def test_org_owner_all_scope_is_pinned_to_the_consumer_org():
@@ -130,20 +135,14 @@ def test_an_ordinary_user_is_refused_whatever_scope_they_ask_for(make_ctx):
 
 
 @pytest.mark.parametrize(
-    "start,expects_archive",
-    [
-        (date(2026, 5, 31), True),
-        # The boundary date reads both: the sweep moves rows by timestamp, so
-        # part of that day may already be in the archive.
-        (date(2026, 6, 1), True),
-        (date(2026, 6, 2), False),
-        (date(2026, 11, 1), False),
-    ],
+    "start",
+    [date(2026, 5, 31), date(2026, 6, 1), date(2026, 6, 2), date(2026, 11, 1)],
 )
-def test_only_a_range_past_the_cutoff_reads_the_archive(
-    monkeypatch, start, expects_archive
-):
-    monkeypatch.setattr(usage_details, "archive_cutoff", lambda: CUTOFF)
+def test_every_range_reads_both_tables_whatever_the_cutoff(start):
+    # The cutoff cannot say whether the archive holds rows in range: the
+    # sweep moves them by timestamp, it may not have run, and raising the
+    # retention moves it back over rows already archived. So it is not
+    # consulted, and the archive is always read under the same predicate.
     admin = _admin_ctx()
 
     query = _build_details_query(
@@ -153,20 +152,18 @@ def test_only_a_range_past_the_cutoff_reads_the_archive(
     )
     sql = _sql(query.items_statement)
 
-    assert query.includes_archive is expects_archive
-    assert ("model_usage_details_archive" in sql) is expects_archive
-    assert ("UNION ALL" in sql) is expects_archive
+    assert "UNION ALL" in sql
+    assert "model_usage_details_archive.date >=" in sql
 
 
 def test_the_union_projects_operation_as_text_on_both_sides(monkeypatch):
     # The two tables do not hold ``operation`` as one type: the hot column
     # is a string and the archive's the native enum. A UNION requires each
     # column to have a single type, and PostgreSQL refuses the pair.
-    monkeypatch.setattr(usage_details, "archive_cutoff", lambda: CUTOFF)
     admin = _admin_ctx()
 
     sql = _compile(
-        UsageDetailsListParams(start_date=date(2026, 5, 1), end_date=CUTOFF.date()),
+        UsageDetailsListParams(start_date=date(2026, 5, 1), end_date=date(2026, 6, 30)),
         admin.user,
         admin,
     )
@@ -518,3 +515,67 @@ def test_an_image_request_is_metered_in_images_and_pixels():
     )
     assert "sum(usage_details_rows.image_count), 0) AS image_count" in sql
     assert "sum(usage_details_rows.image_pixel_count), 0) AS image_pixels" in sql
+
+
+class _Cursor:
+    """What ``session.stream`` hands back, over a fixed set of rows."""
+
+    closed = False
+
+    def __init__(self, documents, consumed):
+        self._documents = documents
+        self._consumed = consumed
+
+    def __aiter__(self):
+        async def generate():
+            for document in self._documents:
+                self._consumed.append(document)
+                yield (document,)
+
+        return generate()
+
+    async def close(self):
+        _Cursor.closed = True
+
+
+class _StreamingSession:
+    statement = None
+
+    def __init__(self, documents, consumed):
+        self._documents = documents
+        self._consumed = consumed
+
+    async def stream(self, statement):
+        _StreamingSession.statement = statement
+        return _Cursor(self._documents, self._consumed)
+
+
+@pytest.mark.asyncio
+async def test_tag_options_are_bounded_and_read_off_a_cursor(monkeypatch):
+    # A caller controls their own user agent, so a caller who varies it on
+    # every request makes every tag document distinct. The options are a
+    # pick-list: capped in the statement, in a stable order, and never
+    # collected whole before they are counted.
+    monkeypatch.setattr(usage_details, "_MAX_TAG_DOCUMENTS", 3)
+    monkeypatch.setattr(usage_details, "_MAX_TAG_PAIRS", 2)
+    consumed = []
+    documents = ['{"a": "1", "b": "2", "c": "3"}', "null", '{"d": "4"}']
+
+    options = await usage_details._tag_options(
+        _StreamingSession(documents, consumed), ModelUsageDetails.tags
+    )
+
+    sql = str(
+        _StreamingSession.statement.compile(
+            dialect=postgresql.dialect(), compile_kwargs={"literal_binds": True}
+        )
+    )
+    assert "DISTINCT" in sql and "ORDER BY" in sql and "LIMIT 3" in sql
+    assert [(option.key, option.value) for option in options] == [
+        ("a", "1"),
+        ("b", "2"),
+    ]
+    # JSON ``null`` is a document without tags, not an error; and the cursor
+    # is closed on the way out.
+    assert consumed == documents
+    assert _Cursor.closed is True
