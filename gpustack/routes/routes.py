@@ -36,6 +36,7 @@ from gpustack.routes import (
     probes,
     proxy,
     request_traces,
+    skills,
     source_probe,
     system_diagnostics,
     update,
@@ -672,6 +673,8 @@ api_router.include_router(
     benchmark_proxy_router,
     prefix=f"{versioned_prefix}/benchmark-proxy",
 )
+# Only bundled public skill documentation is served here, with no cluster or tenant data.
+api_router.include_router(skills.router, include_in_schema=False)
 
 api_router.include_router(management_router)
 api_router.include_router(inference_router)
