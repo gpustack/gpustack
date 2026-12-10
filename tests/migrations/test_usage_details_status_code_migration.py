@@ -82,6 +82,20 @@ def _dropped_columns(migration):
     ]
 
 
+def _final_status_columns(migration):
+    """What the status-code column is made of once the backfill is done."""
+    return [
+        sa.Column(
+            "status_code",
+            call.kwargs["existing_type"],
+            nullable=call.kwargs["nullable"],
+            server_default=call.kwargs["server_default"],
+        )
+        for context in migration._batches
+        for call in context.__enter__.return_value.alter_column.call_args_list
+    ]
+
+
 def _columns_named(migration, name):
     return [column for _, column in _added_columns(migration) if column.name == name]
 
@@ -103,17 +117,66 @@ def test_upgrade_adds_the_column_to_both_tables(migration):
     assert migration.op.execute.call_count == len(TABLES)
 
 
-@pytest.mark.parametrize("dialect", [postgresql.dialect(), mysql.dialect()])
-def test_column_is_not_null_with_a_failure_default(migration, dialect):
+def test_the_column_lands_nullable_and_without_a_default(migration):
+    # MySQL and OceanBase commit the add on its own. A default there would
+    # stamp 500 on every past success before the backfill could tell them
+    # apart, and NOT NULL would refuse the add outright.
     migration.upgrade()
 
     columns = _columns_named(migration, "status_code")
+    assert len(columns) == len(TABLES)
+    for column in columns:
+        assert column.nullable
+        assert column.server_default is None
+
+
+@pytest.mark.parametrize("dialect", [postgresql.dialect(), mysql.dialect()])
+def test_the_column_ends_not_null_with_a_failure_default(migration, dialect):
+    # Only once the backfill has given every row an outcome: an unknown
+    # outcome must not read as a success, since billing gates per-request
+    # charges on it.
+    migration.upgrade()
+
+    columns = _final_status_columns(migration)
     assert len(columns) == len(TABLES)
     for column in columns:
         assert not column.nullable
         ddl = str(CreateColumn(column).compile(dialect=dialect))
         assert "NOT NULL" in ddl
         assert "DEFAULT 500" in ddl
+
+
+def test_add_backfill_and_constraint_run_in_that_order_on_each_table(migration):
+    # Each table is carried through all three steps before the next one is
+    # started: a database that commits DDL mid-way resumes from the top, and
+    # a table must never be left between the add and the backfill.
+    # The steps are recorded as they happen: a MagicMock's global call log
+    # does not order the calls made on the contexts it handed out.
+    steps = []
+
+    def _batch(table_name, *args, **kwargs):
+        context = MagicMock()
+        inner = context.__enter__.return_value
+        inner.add_column.side_effect = lambda column: steps.append(
+            ("add", table_name, column.name)
+        )
+        inner.alter_column.side_effect = lambda name, **_: steps.append(
+            ("constraint", table_name, name)
+        )
+        return context
+
+    migration.op.batch_alter_table.side_effect = _batch
+    migration.op.execute.side_effect = lambda statement: steps.append(
+        ("backfill", None, None)
+    )
+
+    migration.upgrade()
+
+    status_code_steps = [
+        kind for kind, _, name in steps if name == "status_code" or kind == "backfill"
+    ]
+
+    assert status_code_steps == ["add", "backfill", "constraint"] * len(TABLES)
 
 
 @pytest.mark.parametrize("dialect", [postgresql.dialect(), mysql.dialect()])
@@ -130,6 +193,9 @@ def test_backfill_maps_completed_to_200_and_everything_else_to_500(migration, di
         assert "CASE" in sql.upper()
         assert "completed" in sql
         assert "200" in sql and "500" in sql
+        # Only the rows without an outcome: a resumed upgrade finishes the
+        # backfill, and one over a migrated table overwrites nothing.
+        assert "status_code IS NULL" in sql
 
 
 @pytest.mark.parametrize(
@@ -148,6 +214,13 @@ def test_upgrade_skips_what_already_exists(
         assert len(_columns_named(migration, "request_path")) == len(TABLES)
         assert len(_columns_named(migration, "request_method")) == len(TABLES)
         assert len(_columns_named(migration, "tags")) == len(TABLES)
+    elif has_column:
+        # The column is already there: none is added, the backfill still runs
+        # (it matches nothing on a finished table and finishes an interrupted
+        # one), and the constraint is restated.
+        assert not _columns_named(migration, "status_code")
+        assert migration.op.execute.call_count == len(TABLES)
+        assert len(_final_status_columns(migration)) == len(TABLES)
     else:
         migration.op.batch_alter_table.assert_not_called()
         migration.op.execute.assert_not_called()
@@ -167,10 +240,9 @@ def test_upgrade_finds_only_the_missing_column(migration, monkeypatch, column_na
     added = _added_columns(migration)
     assert {column.name for _, column in added} == {column_name}
     assert {table for table, _ in added} == set(TABLES)
-    # The status-code backfill only runs with the status-code column.
-    assert migration.op.execute.call_count == (
-        len(TABLES) if column_name == "status_code" else 0
-    )
+    # The backfill runs on every start of the revision, whatever is missing:
+    # it is what resumes an upgrade interrupted after the column landed.
+    assert migration.op.execute.call_count == len(TABLES)
 
 
 @pytest.mark.parametrize("dialect", [postgresql.dialect(), mysql.dialect()])
@@ -357,4 +429,63 @@ def test_backfill_runs_and_replays_on_a_real_database(table_name):
 
     # Replaying must find the columns and the indexes and do nothing rather
     # than fail.
+
+
+def _legacy_row(row_id, completed):
+    return {
+        "id": row_id,
+        "completed": completed,
+        "prompt_token_count": 10,
+        "date": date(2026, 11, 1),
+        "user_id": 7,
+        "consumer_principal_id": 7,
+    }
+
+
+@pytest.mark.parametrize("table_name", TABLES)
+def test_a_backfill_interrupted_after_the_column_landed_is_finished_on_resume(
+    table_name,
+):
+    """MySQL and OceanBase commit the add on its own, so the column can exist
+    with every row still without an outcome. The next start must fill those
+    rows, not read the column as finished."""
+    module = _load()
+    engine = sa.create_engine("sqlite://")
+    metadata = sa.MetaData()
+    table = _legacy_details_table(metadata, table_name)
+    table.append_column(sa.Column("status_code", sa.Integer, nullable=True))
+    metadata.create_all(engine)
+
+    with engine.begin() as conn:
+        conn.execute(
+            sa.insert(table),
+            [_legacy_row(1, True), _legacy_row(2, False)],
+        )
+
+    def run_upgrade():
+        with engine.begin() as conn:
+            with Operations.context(MigrationContext.configure(conn)):
+                module.upgrade()
+
+    def outcomes():
+        with engine.connect() as conn:
+            return dict(
+                conn.execute(sa.select(table.c.id, sa.text("status_code"))).all()
+            )
+
+    run_upgrade()
+
+    assert outcomes() == {1: 200, 2: 500}
+    column = next(
+        c
+        for c in sa.inspect(engine).get_columns(table_name)
+        if c["name"] == "status_code"
+    )
+    assert column["nullable"] is False
+
+    # A finished backfill is not applied over rows that already have one.
+    run_upgrade()
+
+    assert outcomes() == {1: 200, 2: 500}
+
     run_upgrade()

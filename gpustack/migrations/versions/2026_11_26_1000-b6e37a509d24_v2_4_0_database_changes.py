@@ -23,6 +23,12 @@ Bundles the pre-release schema changes for v2.4.0:
    have to stay column-identical — archival is a bulk ``INSERT ... SELECT`` —
    so the column lands on both or the archiver refuses to start.
 
+   The column lands nullable and without a default, the backfill fills only
+   the rows without an outcome, and it is made NOT NULL afterwards: on the
+   databases whose DDL commits on its own, an upgrade interrupted between
+   two of those steps resumes on the next start rather than leaving past
+   successes marked as failures.
+
 4. ``model_usage_details.request_path`` / ``model_usage_details_archive.request_path``:
    the request's URI path (``/v1/chat/completions``). The operation is a
    classification of the path; storing the path lets a new endpoint be
@@ -139,37 +145,56 @@ def _downgrade_image_usage_columns() -> None:
 
 
 def _upgrade_usage_details_status_code() -> None:
+    # Three steps that each stand on their own. PostgreSQL and openGauss run
+    # the whole revision in one transaction, but MySQL and OceanBase commit
+    # DDL on its own, so an upgrade interrupted between two steps leaves a
+    # database that the next start resumes from the top. "The column exists"
+    # must therefore not be read as "the rows were backfilled".
     for table_name in _DETAIL_TABLES:
-        if not table_exists(table_name) or column_exists(table_name, 'status_code'):
+        if not table_exists(table_name):
             continue
-        with op.batch_alter_table(table_name, schema=None) as batch_op:
-            batch_op.add_column(
-                sa.Column(
-                    'status_code',
-                    sa.Integer(),
-                    nullable=False,
-                    # An integer literal, not a string: every supported
-                    # database renders ``DEFAULT 500`` for an INT column and
-                    # none has to coerce it.
-                    server_default=sa.text(str(_STATUS_ERROR)),
+        if not column_exists(table_name, 'status_code'):
+            with op.batch_alter_table(table_name, schema=None) as batch_op:
+                # Nullable, and without a server default: every existing row
+                # gets NULL — "outcome not yet known" — which is exactly what
+                # the backfill keys on. A default here would stamp 500 on
+                # every past success before the backfill could tell them apart.
+                batch_op.add_column(
+                    sa.Column('status_code', sa.Integer(), nullable=True)
                 )
-            )
-        # Backfill from the completion flag. One UPDATE per table expressed
-        # through SQLAlchemy so the boolean comparison renders for every
-        # supported dialect without branching on ``dialect.name``; ``completed``
-        # is NOT NULL, so there is no third branch to cover.
+        # Only the rows still without an outcome, so a replay after an
+        # interruption finishes the backfill instead of skipping it, and one
+        # over a fully migrated table writes nothing. The outcome comes from
+        # the completion flag: one UPDATE per table expressed through
+        # SQLAlchemy so the boolean comparison renders for every supported
+        # dialect without branching on ``dialect.name``; ``completed`` is NOT
+        # NULL, so there is no third branch to cover.
         table = sa.table(
             table_name,
             sa.column('completed', sa.Boolean()),
             sa.column('status_code', sa.Integer()),
         )
         op.execute(
-            table.update().values(
+            table.update()
+            .where(table.c.status_code.is_(None))
+            .values(
                 status_code=sa.case(
                     (table.c.completed.is_(True), _STATUS_OK), else_=_STATUS_ERROR
                 )
             )
         )
+        # NOT NULL with a ``500`` server default once no row is without an
+        # outcome. Repeated on a replay: a no-op where it already holds.
+        with op.batch_alter_table(table_name, schema=None) as batch_op:
+            batch_op.alter_column(
+                'status_code',
+                existing_type=sa.Integer(),
+                nullable=False,
+                # An integer literal, not a string: every supported database
+                # renders ``DEFAULT 500`` for an INT column and none has to
+                # coerce it.
+                server_default=sa.text(str(_STATUS_ERROR)),
+            )
 
 
 def _downgrade_usage_details_status_code() -> None:
