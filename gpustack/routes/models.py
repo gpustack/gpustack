@@ -28,6 +28,7 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 
 from gpustack import envs
 from gpustack.api.streaming import tenant_streaming
+from gpustack.api.management_audit import ManagementAudit
 from gpustack.api.exceptions import (
     AlreadyExistsException,
     HTTPException,
@@ -2193,69 +2194,82 @@ async def _create_model_route(
     response_model=ModelPublic,
 )
 async def create_model(
-    session: SessionDep, ctx: TenantContextDep, model_in: ModelCreate
+    session: SessionDep,
+    ctx: TenantContextDep,
+    model_in: ModelCreate,
+    request: Request = None,
 ):
-    if model_in.cluster_id is None:
-        # The column is NOT NULL, so an omitted cluster_id would only surface
-        # after the insert fails, as a bare 500. The requirement lives on this
-        # route rather than the schema because import entries share
-        # ModelCreate and resolve their cluster by name during import
-        # planning, which can legitimately parse without one.
-        raise BadRequestException(message="cluster_id is required to create a model")
-    target_org_id, cluster = await _resolve_target_org(
-        ctx, session, model_in.cluster_id
-    )
-    plan = None
-    if model_in.pd_plan_commit is not None:
-        if getattr(getattr(ctx, "user", None), "kind", None) == PrincipalType.SYSTEM:
-            raise ForbiddenException(message="Workers cannot commit a PD preview")
-        await assert_cluster_belongs_to_org(
-            ctx, session, model_in.cluster_id, target_org_id, cluster=cluster
+    with ManagementAudit(ctx, "model.create", request) as audit:
+        if model_in.cluster_id is None:
+            # The column is NOT NULL, so an omitted cluster_id would only surface
+            # after the insert fails, as a bare 500. The requirement lives on this
+            # route rather than the schema because import entries share
+            # ModelCreate and resolve their cluster by name during import
+            # planning, which can legitimately parse without one.
+            raise BadRequestException(
+                message="cluster_id is required to create a model"
+            )
+        target_org_id, cluster = await _resolve_target_org(
+            ctx, session, model_in.cluster_id
         )
-        pd_probe = await prepare_pd_plan_probe(
-            session,
-            model_in,
-            owner_principal_id=target_org_id,
-            cluster_id=model_in.cluster_id,
+        audit.bind_tenant(target_org_id)
+        plan = None
+        if model_in.pd_plan_commit is not None:
+            if (
+                getattr(getattr(ctx, "user", None), "kind", None)
+                == PrincipalType.SYSTEM
+            ):
+                raise ForbiddenException(message="Workers cannot commit a PD preview")
+            await assert_cluster_belongs_to_org(
+                ctx, session, model_in.cluster_id, target_org_id, cluster=cluster
+            )
+            pd_probe = await prepare_pd_plan_probe(
+                session,
+                model_in,
+                owner_principal_id=target_org_id,
+                cluster_id=model_in.cluster_id,
+            )
+            plan = await confirm_pd_plan(
+                session,
+                model_in,
+                await pd_commit_context(session, None),
+                owner_principal_id=target_org_id,
+                cluster_id=model_in.cluster_id,
+                probe=pd_probe,
+            )
+        plan_options = {"plan": plan} if plan is not None else {}
+        await _check_model_create(
+            session, ctx, model_in, target_org_id, cluster, **plan_options
         )
-        plan = await confirm_pd_plan(
-            session,
-            model_in,
-            await pd_commit_context(session, None),
-            owner_principal_id=target_org_id,
-            cluster_id=model_in.cluster_id,
-            probe=pd_probe,
-        )
-    plan_options = {"plan": plan} if plan is not None else {}
-    await _check_model_create(
-        session, ctx, model_in, target_org_id, cluster, **plan_options
-    )
 
-    try:
-        model = await _persist_model_create(
-            session,
-            model_in,
-            target_org_id,
-            getattr(getattr(ctx, "user", None), "id", None),
-            **plan_options,
-        )
-        await session.commit()
-        if model_in.enable_model_route:
-            await revoke_model_access_cache(session=session)
-    except BadRequestException:
-        await session.rollback()
-        raise
-    except Exception as e:
-        await session.rollback()
-        # Exception messages can contain SQL parameters, including configuration.
-        logger.error(
-            "Failed to create model: %s\n%s",
-            type(e).__name__,
-            "".join(traceback.format_tb(e.__traceback__)),
-        )
-        raise InternalServerErrorException(message="Failed to create model") from None
+        try:
+            model = await _persist_model_create(
+                session,
+                model_in,
+                target_org_id,
+                getattr(getattr(ctx, "user", None), "id", None),
+                **plan_options,
+            )
+            await session.commit()
+            audit.record("committed", resource=model)
+            if model_in.enable_model_route:
+                await revoke_model_access_cache(session=session)
+        except BadRequestException:
+            await session.rollback()
+            raise
+        except Exception as e:
+            await session.rollback()
+            # Exception messages can contain SQL parameters, including configuration.
+            logger.error(
+                "Failed to create model: %s\n%s",
+                type(e).__name__,
+                "".join(traceback.format_tb(e.__traceback__)),
+            )
+            raise InternalServerErrorException(
+                message="Failed to create model"
+            ) from None
 
-    return model
+        return model
 
 
 async def _models_to_export(
@@ -3142,20 +3156,29 @@ async def _prepare_model_update_pd_probe(
     response_model=ModelPublic,
 )
 async def update_model(
-    session: SessionDep, ctx: TenantContextDep, id: int, model_in: ModelUpdate
+    session: SessionDep,
+    ctx: TenantContextDep,
+    id: int,
+    model_in: ModelUpdate,
+    request: Request = None,
 ):
-    pd_probe = await _prepare_model_update_pd_probe(session, ctx, id, model_in)
-    if (
-        model_in.pd_plan_commit is not None
-        and getattr(getattr(ctx, "user", None), "kind", None) != PrincipalType.SYSTEM
-        and hasattr(session, "rollback")
-    ):
-        # End any implicit read transaction opened by the pre-lock probe so
-        # MySQL REPEATABLE READ begins a fresh MVCC snapshot at lock_model.
-        await session.rollback()
-    model = await lock_model(session, ctx, id)
-    options = {"pd_probe": pd_probe} if pd_probe is not None else {}
-    return await save_model_update(session, ctx, model, model_in, **options)
+    with ManagementAudit(ctx, "model.update", request, id) as audit:
+        pd_probe = await _prepare_model_update_pd_probe(session, ctx, id, model_in)
+        if (
+            model_in.pd_plan_commit is not None
+            and getattr(getattr(ctx, "user", None), "kind", None)
+            != PrincipalType.SYSTEM
+            and hasattr(session, "rollback")
+        ):
+            # End any implicit read transaction opened by the pre-lock probe so
+            # MySQL REPEATABLE READ begins a fresh MVCC snapshot at lock_model.
+            await session.rollback()
+        model = await lock_model(session, ctx, id)
+        audit.bind_owner(model)
+        options = {"pd_probe": pd_probe} if pd_probe is not None else {}
+        return await save_model_update(
+            session, ctx, model, model_in, audit=audit, **options
+        )
 
 
 async def save_model_update(
@@ -3164,6 +3187,7 @@ async def save_model_update(
     model: Model,
     model_in: ModelUpdate,
     *,
+    audit: Optional[ManagementAudit] = None,
     rollback_revision: Optional[ModelRevision] = None,
     restart: bool = False,
     pd_probe: Optional[PDModelProbe] = None,
@@ -3177,7 +3201,10 @@ async def save_model_update(
         if is_system and model.pd_revision_state is not None:
             # Stopped and legacy deployments have no execution either, and a
             # Worker's whole-object snapshot must not rewrite their spec.
-            return await _save_pd_worker_metadata(session, user, model, model_in)
+            result = await _save_pd_worker_metadata(session, user, model, model_in)
+            if audit is not None:
+                audit.record("committed", resource=result)
+            return result
         confirm_options = {"pd_probe": pd_probe} if pd_probe is not None else {}
         plan = await _confirm_pd_model_update(
             session, ctx, model, model_in, **confirm_options
@@ -3229,6 +3256,8 @@ async def save_model_update(
             await _restart_after_save(session, model, saved)
         else:
             await session.commit()
+        if audit is not None:
+            audit.record("committed", resource=model)
     except HTTPException:
         await session.rollback()
         raise
@@ -3645,7 +3674,11 @@ async def _apply_model_update(
     responses={202: {"model": ModelRestartResult}},
 )
 async def restart_model(
-    session: SessionDep, ctx: TenantContextDep, id: int, response: Response = None
+    session: SessionDep,
+    ctx: TenantContextDep,
+    id: int,
+    response: Response = None,
+    request: Request = None,
 ):
     """Restart all instances on the current deployment configuration.
 
@@ -3658,130 +3691,143 @@ async def restart_model(
     deleted_instances list and a message explaining the pending stop barrier.
     Repeated requests cannot retire replacements while old managed rows still
     carry stop requests. There is no role-specific restart parameter."""
-    model = await Model.one_by_id(session, id, for_update=True)
-    assert_resource_visible(ctx, model, not_found_message="Model not found")
-    if model.deleted_at is not None:
-        raise ConflictException(
-            message="The model is being deleted; wait for its workloads to stop."
-        )
-
-    target = await model_spec_digest(session, model)
-    instances = await ModelInstance.all_by_fields(
-        session, fields={"model_id": model.id, "deleted_at": None}
-    )
-
-    revision_state = model.pd_revision_state
-    if not instances and (revision_state is None or model.replicas == 0):
-        return ModelRestartResult(
-            spec_digest=target,
-            restarted=False,
-            completed=True,
-            phase="completed",
-            observe_url=f"/v2/models/{id}",
-            message="No instances to restart; the model has none running.",
-        )
-
-    if _restart_in_flight(model, instances):
-        # Tearing down again here would delete the replacements the previous
-        # restart just created, and cost the group a second full startup.
-        raise ConflictException(
-            message="A restart is already in progress for this model: its "
-            "members are still being rebuilt. Retry once it is running again."
-        )
-
-    failed = [
-        instance.name
-        for instance in instances
-        if instance.state == ModelInstanceStateEnum.ERROR
-    ]
-    restart_fields = await _restart_fields(session, model)
-
-    if not instances:
-        await ModelService(session).update(model, restart_fields)
-        return _accepted_pd_restart(
-            response, id, target, "Restart accepted for the saved PD revision."
-        )
-
-    if any(requires_model_instance_stop_barrier(instance) for instance in instances):
-        try:
-            await ModelService(session).stop_instances(model, instances, restart_fields)
-        except HTTPException:
-            raise
-        except Exception as exc:
-            raise InternalServerErrorException(
-                message=f"Failed to restart model: {exc}"
+    with ManagementAudit(ctx, "model.restart", request, id) as audit:
+        model = await Model.one_by_id(session, id, for_update=True)
+        assert_resource_visible(ctx, model, not_found_message="Model not found")
+        audit.bind_owner(model)
+        if model.deleted_at is not None:
+            raise ConflictException(
+                message="The model is being deleted; wait for its workloads to stop."
             )
-        return _accepted_pd_restart(
-            response,
-            id,
-            target,
-            "Restart accepted; waiting for all old workloads to stop before rebuilding.",
+
+        target = await model_spec_digest(session, model)
+        instances = await ModelInstance.all_by_fields(
+            session, fields={"model_id": model.id, "deleted_at": None}
         )
 
-    # No short-circuit on a converged group. Returning `restarted: false`
-    # when the members already carry the target digest reads as "converge to
-    # the current spec, and a converged group has nothing to converge".
-    #
-    # That would make the button mean two different things depending on the
-    # row. Only a group's members are stamped with a `spec_digest` — a
-    # role-less deployment's instances carry None, `{None} != {target}` is
-    # always true, and so a plain model would always rebuild while a PD group
-    # on its current spec answered with a sentence and did nothing. Same menu
-    # entry, same wording, opposite behaviour — and the half that does nothing
-    # would be the half whose members are hardest to cycle by hand.
-    #
-    # Between making both idempotent and making both act, act wins: "restart"
-    # is the word on the menu, and the state an operator reaches for it in —
-    # a wedged process that is RUNNING as far as the control plane knows — is
-    # exactly the one a digest comparison cannot see. `deleted_instances` in
-    # the result still reports what was actually torn down, so a caller that
-    # cares can tell.
-    #
-    # No thrash risk: this endpoint is only ever reached by an explicit
-    # request. Automatic recovery of a crashed member is the worker's, and it
-    # has its own crash-loop brake.
+        revision_state = model.pd_revision_state
+        if not instances and (revision_state is None or model.replicas == 0):
+            audit.record("no_op", resource=model)
+            return ModelRestartResult(
+                spec_digest=target,
+                restarted=False,
+                completed=True,
+                phase="completed",
+                observe_url=f"/v2/models/{id}",
+                message="No instances to restart; the model has none running.",
+            )
 
-    # Marked before the teardown, not after: if the process dies between the
-    # two, a guard left on is recoverable (it lapses) while a guard never set
-    # leaves the replacements exposed to the next click.
-    restart_state = restart_fields.get("pd_revision_state")
-    await ModelService(session).update(model, restart_fields)
-    restart_started = model.restarting_since
+        if _restart_in_flight(model, instances):
+            # Tearing down again here would delete the replacements the previous
+            # restart just created, and cost the group a second full startup.
+            raise ConflictException(
+                message="A restart is already in progress for this model: its "
+                "members are still being rebuilt. Retry once it is running again."
+            )
 
-    try:
-        deleted = await ModelInstanceService(session).batch_delete(list(instances))
-    except Exception as e:
-        # Nothing was torn down, so there are no replacements to protect and no
-        # reason to make the operator wait out the lapse. Released explicitly
-        # rather than left to expire: the failure they now have to retry is the
-        # worst moment to answer the retry with a 409.
-        # Rollback expires model attributes and releases the original row lock.
-        # A later request may own a different guard by the time we read it again.
-        current = await Model.one_by_id(session, id, for_update=True, refresh=True)
-        if current is not None and current.restarting_since == restart_started:
-            restore_fields: Dict[str, Any] = {"restarting_since": None}
-            if restart_state is not None and current.pd_revision_state == restart_state:
-                restore_fields["pd_revision_state"] = revision_state
-            await ModelService(session).update(current, restore_fields)
-        if isinstance(e, HTTPException):
-            raise
-        raise InternalServerErrorException(message=f"Failed to restart model: {e}")
+        failed = [
+            instance.name
+            for instance in instances
+            if instance.state == ModelInstanceStateEnum.ERROR
+        ]
+        restart_fields = await _restart_fields(session, model)
 
-    # Rebuilding is left to replica convergence rather than done here: it is
-    # the one place that knows a group forms its GPU roles atomically and holds
-    # the router back until they run, and duplicating that here would be a
-    # second implementation of the rule that matters most.
-    if response is not None:
-        response.status_code = 202
-    return ModelRestartResult(
-        completed=False,
-        phase="restarting",
-        observe_url=f"/v2/models/{id}",
-        spec_digest=target,
-        restarted=True,
-        deleted_instances=deleted,
-        message=_restart_message(failed),
-    )
+        if not instances:
+            await ModelService(session).update(model, restart_fields)
+            audit.record("accepted", resource=model)
+            return _accepted_pd_restart(
+                response, id, target, "Restart accepted for the saved PD revision."
+            )
+
+        if any(
+            requires_model_instance_stop_barrier(instance) for instance in instances
+        ):
+            try:
+                await ModelService(session).stop_instances(
+                    model, instances, restart_fields
+                )
+            except HTTPException:
+                raise
+            except Exception as exc:
+                raise InternalServerErrorException(
+                    message=f"Failed to restart model: {exc}"
+                )
+            audit.record("accepted", resource=model)
+            return _accepted_pd_restart(
+                response,
+                id,
+                target,
+                "Restart accepted; waiting for all old workloads to stop before rebuilding.",
+            )
+
+        # No short-circuit on a converged group. Returning `restarted: false`
+        # when the members already carry the target digest reads as "converge to
+        # the current spec, and a converged group has nothing to converge".
+        #
+        # That would make the button mean two different things depending on the
+        # row. Only a group's members are stamped with a `spec_digest` — a
+        # role-less deployment's instances carry None, `{None} != {target}` is
+        # always true, and so a plain model would always rebuild while a PD group
+        # on its current spec answered with a sentence and did nothing. Same menu
+        # entry, same wording, opposite behaviour — and the half that does nothing
+        # would be the half whose members are hardest to cycle by hand.
+        #
+        # Between making both idempotent and making both act, act wins: "restart"
+        # is the word on the menu, and the state an operator reaches for it in —
+        # a wedged process that is RUNNING as far as the control plane knows — is
+        # exactly the one a digest comparison cannot see. `deleted_instances` in
+        # the result still reports what was actually torn down, so a caller that
+        # cares can tell.
+        #
+        # No thrash risk: this endpoint is only ever reached by an explicit
+        # request. Automatic recovery of a crashed member is the worker's, and it
+        # has its own crash-loop brake.
+
+        # Marked before the teardown, not after: if the process dies between the
+        # two, a guard left on is recoverable (it lapses) while a guard never set
+        # leaves the replacements exposed to the next click.
+        restart_state = restart_fields.get("pd_revision_state")
+        await ModelService(session).update(model, restart_fields)
+        restart_started = model.restarting_since
+
+        try:
+            deleted = await ModelInstanceService(session).batch_delete(list(instances))
+        except Exception as e:
+            # Nothing was torn down, so there are no replacements to protect and no
+            # reason to make the operator wait out the lapse. Released explicitly
+            # rather than left to expire: the failure they now have to retry is the
+            # worst moment to answer the retry with a 409.
+            # Rollback expires model attributes and releases the original row lock.
+            # A later request may own a different guard by the time we read it again.
+            current = await Model.one_by_id(session, id, for_update=True, refresh=True)
+            if current is not None and current.restarting_since == restart_started:
+                restore_fields: Dict[str, Any] = {"restarting_since": None}
+                if (
+                    restart_state is not None
+                    and current.pd_revision_state == restart_state
+                ):
+                    restore_fields["pd_revision_state"] = revision_state
+                await ModelService(session).update(current, restore_fields)
+            if isinstance(e, HTTPException):
+                raise
+            raise InternalServerErrorException(message=f"Failed to restart model: {e}")
+
+        # Rebuilding is left to replica convergence rather than done here: it is
+        # the one place that knows a group forms its GPU roles atomically and holds
+        # the router back until they run, and duplicating that here would be a
+        # second implementation of the rule that matters most.
+        audit.record("accepted", resource=model)
+        if response is not None:
+            response.status_code = 202
+        return ModelRestartResult(
+            completed=False,
+            phase="restarting",
+            observe_url=f"/v2/models/{id}",
+            spec_digest=target,
+            restarted=True,
+            deleted_instances=deleted,
+            message=_restart_message(failed),
+        )
 
 
 def _accepted_pd_restart(
@@ -3861,24 +3907,31 @@ def _restart_message(failed: List[str]) -> str:
     responses={202: {"description": "Cleanup is pending"}},
 )
 async def delete_model(
-    session: SessionDep, ctx: TenantContextDep, id: int, response: Response = None
+    session: SessionDep,
+    ctx: TenantContextDep,
+    id: int,
+    response: Response = None,
+    request: Request = None,
 ) -> None:
-    model = await Model.one_by_id(
-        session,
-        id,
-        for_update=True,
-        options=[
-            selectinload(Model.instances),
-            selectinload(Model.model_route_targets),
-        ],
-    )
-    assert_resource_visible(ctx, model, not_found_message="Model not found")
+    with ManagementAudit(ctx, "model.delete", request, id) as audit:
+        model = await Model.one_by_id(
+            session,
+            id,
+            for_update=True,
+            options=[
+                selectinload(Model.instances),
+                selectinload(Model.model_route_targets),
+            ],
+        )
+        assert_resource_visible(ctx, model, not_found_message="Model not found")
+        audit.bind_owner(model)
 
-    try:
-        completed = await ModelService(session).delete(model)
-    except HTTPException:
-        raise
-    except Exception as e:
-        raise InternalServerErrorException(message=f"Failed to delete model: {e}")
-    if response is not None and not completed:
-        response.status_code = 202
+        try:
+            completed = await ModelService(session).delete(model)
+        except HTTPException:
+            raise
+        except Exception as e:
+            raise InternalServerErrorException(message=f"Failed to delete model: {e}")
+        audit.record("committed" if completed else "accepted")
+        if response is not None and not completed:
+            response.status_code = 202

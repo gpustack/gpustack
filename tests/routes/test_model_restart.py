@@ -19,6 +19,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from fastapi.openapi.utils import get_openapi
 
 from gpustack import envs
 from gpustack.api.exceptions import (
@@ -32,6 +33,7 @@ from gpustack.routes.models import (
     restart_model,
 )
 from gpustack.schemas.model_revisions import ModelRevision
+from gpustack.routes.routes import management_router
 from gpustack.schemas.models import (
     DistributedServers,
     Model,
@@ -540,14 +542,20 @@ async def test_independent_sglang_restart_rechecks_family_after_stop(
         assert source['computed_resource_claim'].ram == 1024
 
 
-def test_the_endpoint_takes_no_role_parameter():
-    """ "Restart only the decodes" is precisely the request that produces the
-    cross-generation window, and the strongest rejection is to have no way to
-    express it."""
-    import inspect
+def test_the_endpoint_has_no_role_selection():
+    routes = [
+        route for route in management_router.routes if route.endpoint is restart_model
+    ]
+    schema = get_openapi(title="GPUStack", version="1", routes=routes)
+    operation = schema["paths"]["/v2/models/{id}/restart"]["post"]
 
-    params = set(inspect.signature(restart_model).parameters)
-    assert params == {"session", "ctx", "id", "response"}
+    params = {
+        (param["in"], param["name"])
+        for param in operation["parameters"]
+        if param["in"] in {"path", "query"}
+    }
+    assert params == {("path", "id")}
+    assert "requestBody" not in operation
 
 
 @pytest.mark.parametrize('action', ['idle', 'restarting', 'stopping'])

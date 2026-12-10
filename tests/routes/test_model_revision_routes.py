@@ -1,4 +1,6 @@
 from copy import deepcopy
+import json
+import logging
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -561,6 +563,35 @@ async def test_bound_pd_cannot_change_clusters_without_new_preview(
 
 
 @pytest.mark.asyncio
+async def test_rollback_audits_the_actual_commit(setup, save_boundary, caplog):
+    caplog.set_level(logging.INFO, logger="gpustack.api.management_audit")
+
+    async def commit():
+        assert not caplog.records
+
+    setup.session.commit.side_effect = commit
+    await routes.rollback_model(
+        setup.session, setup.ctx, 1, ModelRollbackRequest(target_revision=1)
+    )
+
+    setup.session.commit.assert_awaited_once()
+    events = [
+        json.loads(record.getMessage())
+        for record in caplog.records
+        if record.name == "gpustack.api.management_audit"
+    ]
+    assert len(events) == 1
+    event = events[0]
+    assert event["action"] == "model.rollback"
+    assert event["result"] == "committed"
+    assert event["actor_id"] == 99
+    assert event["tenant_id"] == 5
+    assert event["resource_id"] == 1
+    assert event["target_revision"] == 1
+    assert "historical" not in caplog.text
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("failing_stage", ["validation", "history", "commit"])
 async def test_failed_update_rolls_back_without_logging_payload(
     setup, save_boundary, monkeypatch, failing_stage, caplog
@@ -594,6 +625,7 @@ async def test_failed_update_rolls_back_without_logging_payload(
 
 @pytest.mark.asyncio
 async def test_create_failure_logs_stack_without_payload(setup, monkeypatch, caplog):
+    caplog.set_level(logging.INFO, logger="gpustack.api.management_audit")
     monkeypatch.setattr(
         model_routes, "_resolve_target_org", AsyncMock(return_value=(5, None))
     )
@@ -614,6 +646,16 @@ async def test_create_failure_logs_stack_without_payload(setup, monkeypatch, cap
     assert "fixture-sensitive-input" not in error.value.message
     assert "in create_model" in caplog.text
     assert "ValueError" in caplog.text
+    event = json.loads(
+        next(
+            record.getMessage()
+            for record in caplog.records
+            if record.name == "gpustack.api.management_audit"
+        )
+    )
+    assert event["action"] == "model.create"
+    assert event["result"] == "failed"
+    assert event["status_code"] == 500
 
 
 @pytest.mark.asyncio
