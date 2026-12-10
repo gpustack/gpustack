@@ -34,7 +34,6 @@ from gpustack.schemas.principals import OrgRole, Principal, PrincipalType
 from gpustack.server.deps import get_current_user, get_session, get_tenant_context
 
 NOW = datetime(2026, 12, 1, 0, 0, 0)
-CUTOFF = datetime(2026, 6, 1)
 FULL_RANGE = {"start_date": "2026-04-01", "end_date": "2026-11-30"}
 HOT_RANGE = {"start_date": "2026-06-01", "end_date": "2026-11-30"}
 
@@ -262,10 +261,7 @@ async def app_and_engine():
         async with AsyncSession(engine) as session:
             yield session
 
-    with (
-        patch.object(usage_details_routes, "async_session", _enrichment_session),
-        patch.object(usage_details_routes, "archive_cutoff", lambda: CUTOFF),
-    ):
+    with patch.object(usage_details_routes, "async_session", _enrichment_session):
         async with AsyncClient(
             transport=ASGITransport(app=app), base_url="http://test"
         ) as client:
@@ -274,7 +270,7 @@ async def app_and_engine():
 
 
 @pytest.mark.asyncio
-async def test_a_range_past_the_cutoff_reads_hot_and_archive_without_duplicates(
+async def test_a_range_reads_hot_and_archive_without_duplicates(
     app_and_engine,
 ):
     client, _ = app_and_engine
@@ -318,7 +314,7 @@ async def test_a_range_past_the_cutoff_reads_hot_and_archive_without_duplicates(
 
 
 @pytest.mark.asyncio
-async def test_a_range_inside_the_window_reads_the_hot_table_alone(app_and_engine):
+async def test_a_range_inside_the_window_shows_only_the_rows_in_it(app_and_engine):
     client, _ = app_and_engine
 
     body = (await client.get("/usage/details", params=HOT_RANGE)).json()

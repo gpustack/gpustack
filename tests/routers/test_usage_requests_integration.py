@@ -9,6 +9,7 @@ a file that carries what the page shows and nothing else.
 
 import csv
 import io
+import json
 from contextlib import asynccontextmanager
 from datetime import date
 from types import SimpleNamespace
@@ -32,7 +33,6 @@ from gpustack.schemas.model_usage_details import (
 from gpustack.schemas.principals import Principal, PrincipalType
 from gpustack.server.deps import get_current_user, get_session, get_tenant_context
 from tests.routers.test_usage_details_integration import (
-    CUTOFF,
     NOW,
     _ctx,
     _detail,
@@ -154,6 +154,26 @@ async def app_and_engine():
                 ),
                 # Alice, straight to a deployment of her own.
                 ModelUsageDetails(**_direct_request(2)),
+                # Alice, through a route that was deleted before the row was
+                # written: the id is kept and the name is not, so the
+                # deployment behind it must not stand in for the route.
+                ModelUsageDetails(
+                    **{
+                        **_detail(
+                            5,
+                            day=date(2026, 11, 4),
+                            user_id=1,
+                            user_name="alice",
+                            consumer_id=1,
+                            key_id=200,
+                            route_id=9,
+                            status=500,
+                            tokens=0,
+                        ),
+                        "model_name": "qwen3.8-27b",
+                        "model_route_name": None,
+                    }
+                ),
                 # Alice's archived image generation.
                 ModelUsageDetailsArchive(
                     **_detail(
@@ -208,10 +228,7 @@ async def app_and_engine():
         async with AsyncSession(engine) as session:
             yield session
 
-    with (
-        patch.object(audit_routes, "async_session", _enrichment_session),
-        patch.object(audit_routes, "archive_cutoff", lambda: CUTOFF),
-    ):
+    with patch.object(audit_routes, "async_session", _enrichment_session):
         async with AsyncClient(
             transport=ASGITransport(app=app), base_url="http://test"
         ) as client:
@@ -236,11 +253,11 @@ async def test_a_user_sees_their_own_rows_across_the_hot_table_and_the_archive(
 
     # Newest first across both tables; Bob's row is not among them.
     order = [i["request_id"] for i in page1["items"] + page2["items"]]
-    assert order == ["req-1", "req-2", "req-3"]
-    assert page1["pagination"] == {"page": 1, "perPage": 2, "total": 3, "totalPage": 2}
+    assert order == ["req-5", "req-1", "req-2", "req-3"]
+    assert page1["pagination"] == {"page": 1, "perPage": 2, "total": 4, "totalPage": 2}
     assert page1["summary"] == {
-        "requests": 3,
-        "failed_requests": 1,
+        "requests": 4,
+        "failed_requests": 2,
         "input_tokens": 17,
         "input_cached_tokens": 0,
         "output_tokens": 34,
@@ -266,6 +283,12 @@ async def test_a_user_sees_their_own_rows_across_the_hot_table_and_the_archive(
     # The key was deleted; its id and name survive, flagged.
     assert direct["api_key"] == {"id": 201, "name": "key-201", "deleted": True}
 
+    # The route's name did not survive: shown by its id, and the deployment
+    # that answered (qwen3.8-27b) is nowhere on the item.
+    gone = by_request["req-5"]
+    assert gone["model"] == "#9"
+    assert "qwen3.8-27b" not in json.dumps(gone)
+
     archived = by_request["req-3"]
     assert archived["operation"] == "image_generation"
     assert archived["image_count"] == 4
@@ -273,14 +296,14 @@ async def test_a_user_sees_their_own_rows_across_the_hot_table_and_the_archive(
 
 
 @pytest.mark.asyncio
-async def test_a_range_inside_the_window_reads_the_hot_table_alone(app_and_engine):
+async def test_a_range_inside_the_window_shows_only_the_rows_in_it(app_and_engine):
     client, state = app_and_engine
     state["ctx"] = _personal_ctx(1, "alice")
 
     body, _ = await _page(client, HOT_RANGE)
 
-    assert [i["request_id"] for i in body["items"]] == ["req-1", "req-2"]
-    assert body["pagination"]["total"] == 2
+    assert [i["request_id"] for i in body["items"]] == ["req-5", "req-1", "req-2"]
+    assert body["pagination"]["total"] == 3
 
 
 @pytest.mark.asyncio
@@ -309,7 +332,7 @@ async def test_meta_offers_only_the_callers_own_options(app_and_engine):
             {"id": 201, "name": "key-201", "deleted": True},
         ],
         # The names the list shows, not the deployments behind the routes.
-        "models": ["qwen-direct", "route-100"],
+        "models": ["#9", "qwen-direct", "route-100"],
         "status_codes": [200, 500],
         "tags": [{"key": "user-agent", "value": "curl/8.4.0"}],
     }
@@ -323,6 +346,9 @@ async def test_meta_offers_only_the_callers_own_options(app_and_engine):
         ("qwen-direct", ["req-2"]),
         # The deployment behind the route is not a name the caller addressed.
         ("model-100", []),
+        # The deployment behind a route whose name did not survive.
+        ("qwen3.8-27b", []),
+        ("#9", ["req-5"]),
     ],
 )
 async def test_the_model_filter_matches_the_name_shown_not_what_answered(
@@ -404,14 +430,15 @@ async def test_csv_export_streams_the_callers_own_rows_and_nothing_else(app_and_
     assert header[:4] == ["Time", "Request ID", "Response ID", "Status Code"]
     # The file carries what the page shows: no serving side, no other party.
     assert not WITHHELD_HEADERS & set(header)
-    assert [row[1] for row in rows] == ["req-1", "req-2", "req-3"]
+    assert [row[1] for row in rows] == ["req-5", "req-1", "req-2", "req-3"]
     model_index = header.index("Model")
     assert [row[model_index] for row in rows] == [
+        "#9",
         "route-100",
         "qwen-direct",
         "route-100",
     ]
-    assert trailer[0].startswith("# rows=3 scope=self")
+    assert trailer[0].startswith("# rows=4 scope=self")
 
 
 @pytest.mark.asyncio
@@ -425,7 +452,7 @@ async def test_estimate_reports_the_callers_own_row_count_and_the_reduced_column
 
     assert response.status_code == 200
     body = response.json()
-    assert body["total"] == 3 and body["sheets"][0]["total"] == 3
+    assert body["total"] == 4 and body["sheets"][0]["total"] == 4
     assert body["sheets"][0]["key"] == "requests"
     keys = {column["key"] for column in body["sheets"][0]["columns"]}
     assert {"model", "api_key_name", "request_id", "image_count"} <= keys

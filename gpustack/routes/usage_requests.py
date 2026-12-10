@@ -35,7 +35,7 @@ from math import ceil
 from typing import Annotated, Any, AsyncIterator, Dict, List
 
 from fastapi import APIRouter, Query
-from sqlalchemy import case, select
+from sqlalchemy import String, case, cast, func, literal, select
 
 from gpustack.api.exceptions import ForbiddenException
 from gpustack.api.tenant import TenantContext
@@ -109,15 +109,39 @@ def _assert_requests_readable(user: User, ctx: TenantContext) -> None:
         raise ForbiddenException(message="Only a user can list their own requests")
 
 
+def _id_label(route_id: Any):
+    # ``'#' || id`` on PostgreSQL / openGauss and ``CONCAT('#', id)`` on
+    # MySQL / OceanBase: SQLAlchemy renders its own for each.
+    return literal("#", String) + cast(route_id, String)
+
+
 def _displayed_model(model: Any):
     """The name the caller addressed: the route's, else the deployment's.
 
     A routed request names the deployment that actually answered in
     ``model_name``; which deployment (or external provider) sits behind a
     route is what an operator configures, not what the caller asked for.
+
+    A route deleted before the row was written leaves its id on the row and
+    no name. That is still a routed request, so it is shown by its id —
+    ``#<id>``, the way a deleted entity is shown elsewhere — and never by
+    the deployment behind it.
     """
-    route = model.model_route_name
-    return case((route.is_not(None) & (route != ""), route), else_=model.model_name)
+    route_id, route_name = model.model_route_id, model.model_route_name
+    return case(
+        (
+            route_id.is_not(None),
+            func.coalesce(func.nullif(route_name, ""), _id_label(route_id)),
+        ),
+        else_=model.model_name,
+    )
+
+
+def _shown_model(row: Any) -> str:
+    """``_displayed_model`` on a projected row, by the same rule."""
+    if row.model_route_id is not None:
+        return row.model_route_name or f"#{row.model_route_id}"
+    return row.model_name
 
 
 def _build_requests_query(
@@ -172,7 +196,7 @@ def _build_request_item(row: Any) -> UsageRequestItem:
         request_path=row.request_path,
         request_method=row.request_method,
         tags=dict(row.tags) if row.tags else {},
-        model=row.model_route_name or row.model_name,
+        model=_shown_model(row),
         api_key=(
             UsageRequestKey(id=row.api_key_id, name=row.api_key_name)
             if row.api_key_id is not None

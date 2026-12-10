@@ -114,23 +114,22 @@ def test_an_org_members_rows_are_their_own_within_their_org():
     assert "consumer_principal_id IS NULL" not in sql
 
 
-def test_a_range_past_the_cutoff_reads_the_archive_too(monkeypatch):
-    from gpustack.routes import usage_details
-
-    monkeypatch.setattr(usage_details, "archive_cutoff", lambda: datetime(2026, 6, 1))
+def test_every_range_reads_both_tables():
+    # For the same reason as the audit list: the retention cutoff cannot say
+    # whether the archive holds rows in range, so it is not consulted.
     user = _user(7)
     ctx = _ctx(user, principal_id=7)
 
-    query = _build_requests_query(
-        user,
-        ctx,
-        UsageRequestsListParams(
-            start_date=date(2026, 5, 1), end_date=date(2026, 11, 30)
-        ),
-    )
+    for start in (date(2026, 5, 1), date(2026, 11, 1)):
+        query = _build_requests_query(
+            user,
+            ctx,
+            UsageRequestsListParams(start_date=start, end_date=date(2026, 11, 30)),
+        )
+        sql = _sql(query)
 
-    assert query.includes_archive is True
-    assert "model_usage_details_archive" in _sql(query)
+        assert "UNION ALL" in sql
+        assert "model_usage_details_archive.user_id = 7" in sql
 
 
 @pytest.mark.parametrize("is_admin", [False, True])
@@ -319,6 +318,24 @@ def test_a_direct_call_is_shown_by_its_deployment_and_a_keyless_one_by_nothing()
 
     assert direct.model == "model-100"
     assert direct.api_key is None
+
+
+def test_a_route_deleted_before_the_row_was_written_is_named_by_its_id():
+    # The collector keeps the route's id and has no name for it. That is
+    # still a routed request, so the deployment behind the route — which is
+    # in ``model_name`` — must not stand in for the name the caller used.
+    gone = _build_request_item(_row(model_route_name=None, model_name="hidden"))
+
+    assert gone.model == "#100"
+    # The list's filter and options read the same rule, by the same SQL.
+    params = UsageRequestsListParams(**RANGE, model_name="#100")
+
+    sql = _sql(_build_requests_query(_user(7), _ctx(_user(7), 7), params))
+
+    assert "model_route_id IS NOT NULL" in sql
+    assert "= '#100'" in sql
+    # And only a request that was never routed is named by its deployment.
+    assert "ELSE model_usage_details.model_name END" in sql
 
 
 def test_the_file_row_follows_the_declared_column_order():

@@ -20,13 +20,15 @@ Three things this module has to get right, in order of consequence:
 * **Rows live in two tables.** Rows past ``USAGE_DETAILS_RETENTION_MONTHS``
   are moved to ``model_usage_details_archive``; the move is a transaction, so
   an id is in exactly one table at a time and the UNION below never
-  duplicates. The sweep moves rows by timestamp, so on the cutoff's own day
-  the earlier rows may already be in the archive while the later ones are
-  still hot — and a sweep that has not run yet (or a server that just
-  started) leaves due rows in the hot table. "Old enough to be archived"
-  therefore cannot be read as "is archived": a range that starts on or
-  before the cutoff's date reads both tables, and only a range wholly inside
-  the window reads the hot table alone.
+  duplicates. Every read unions both under one predicate, rather than
+  deciding from the retention cutoff whether the archive can hold rows in
+  range. It cannot tell: the sweep moves rows by timestamp, so the cutoff's
+  own day is split between the two tables; a sweep that has not run yet (or
+  a server that just started) leaves due rows in the hot table; and raising
+  the retention months moves the cutoff back over rows that were already
+  archived. Each case would silently drop requests from the list, the
+  totals, the options and the export. The archive is indexed on ``date``,
+  so the half of the union that matches nothing is an index range scan.
 
 * **A detail row names an API key, and the trail is a management view.** It
   is open only to callers who may see a whole Org's usage — a platform
@@ -95,7 +97,6 @@ from gpustack.schemas.usage_details import (
 from gpustack.schemas.users import User
 from gpustack.server.db import async_session
 from gpustack.server.deps import CurrentUserDep, SessionDep, TenantContextDep
-from gpustack.server.usage_details_archiver import archive_cutoff
 from gpustack.routes.usage import (
     _can_use_all_scope,
     _existing_entity_ids,
@@ -193,7 +194,6 @@ class DetailsQuery:
     summary_statement: Select
     items_statement: Select
     effective_scope: str
-    includes_archive: bool
 
 
 def _assert_details_readable(user: User, ctx: TenantContext) -> None:
@@ -442,21 +442,15 @@ def _build_statements(
             return clauses + _date_conditions(params, model) + filters(model)
         return clauses + _date_conditions(params, model)
 
-    hot = _row_select(ModelUsageDetails, False, conditions(ModelUsageDetails))
-    # The sweep moves rows by timestamp, so on the cutoff's own day part of
-    # the rows may already be in the archive and part still in the hot table,
-    # and a sweep that has not run yet leaves due rows where they are. The
-    # boundary date therefore reads both tables as well; rows dated after it
-    # can only be in the hot one.
-    includes_archive = params.start_date <= archive_cutoff().date()
-    if includes_archive:
-        base = hot.union_all(
-            _row_select(
-                ModelUsageDetailsArchive, True, conditions(ModelUsageDetailsArchive)
-            )
+    # Both tables, always — see the module docstring for why the cutoff
+    # cannot decide this.
+    base = _row_select(
+        ModelUsageDetails, False, conditions(ModelUsageDetails)
+    ).union_all(
+        _row_select(
+            ModelUsageDetailsArchive, True, conditions(ModelUsageDetailsArchive)
         )
-    else:
-        base = hot
+    )
     rows = base.subquery("usage_details_rows")
 
     summary_statement = select(
@@ -490,7 +484,6 @@ def _build_statements(
         summary_statement=summary_statement,
         items_statement=items_statement,
         effective_scope=effective_scope,
-        includes_archive=includes_archive,
     )
 
 
@@ -676,26 +669,58 @@ async def _tag_options(session, tags_column: Any) -> List[UsageDetailsTagOption]
     jsonb_each / JSON_TABLE exist on one side only), while one document always
     renders as one text within a column. DISTINCT over key/value pairs is not
     an option either, so the pairs are flattened here. The set of distinct tag
-    combinations is the set of distinct clients, not of requests, so it stays
-    small next to the row count.
+    combinations is the set of distinct clients, not of requests, so it
+    usually stays small next to the row count — but a caller controls their
+    own user agent, and one who varies it on every request makes every
+    document distinct. The options are a pick-list, so they are bounded and
+    streamed rather than collected whole.
     """
-    tag_rows = await _get_rows(
-        session,
-        select(cast(tags_column, String).label("tags"))
+    document = cast(tags_column, String)
+    statement = (
+        select(document.label("tags"))
         .where(tags_column.is_not(None))
-        .distinct(),
+        .distinct()
+        # In text order, so the subset a limit leaves is the same from one
+        # call to the next.
+        .order_by(document)
+        .limit(_MAX_TAG_DOCUMENTS)
     )
     tags: Dict[tuple, UsageDetailsTagOption] = {}
-    for (document,) in tag_rows:
-        # Each row is a one-column Row; unpack it so the JSON text, not the
-        # Row wrapper (whose ``items`` is its own method), is what is parsed.
-        # A row written with no tags holds JSON ``null`` rather than SQL NULL
-        # (the ORM stores a Python ``None`` that way), so ``IS NOT NULL`` does
-        # not filter it and the parsed document is nothing to iterate.
-        pairs = (json.loads(document) or {}) if document else {}
-        for key, value in pairs.items():
-            tags.setdefault((key, value), UsageDetailsTagOption(key=key, value=value))
+    documents = 0
+    # Off a cursor: the documents are caller-influenced, so they are never
+    # collected before they are counted.
+    result = await session.stream(statement)
+    try:
+        async for row in result:
+            # Each row is a one-column Row; unpack it so the JSON text, not
+            # the Row wrapper (whose ``items`` is its own method), is what is
+            # parsed. A row written with no tags holds JSON ``null`` rather
+            # than SQL NULL (the ORM stores a Python ``None`` that way), which
+            # ``IS NOT NULL`` does not filter: nothing to iterate, not an
+            # error.
+            pairs = (json.loads(row[0]) or {}) if row[0] else {}
+            documents += 1
+            for key, value in pairs.items():
+                if len(tags) < _MAX_TAG_PAIRS:
+                    tags.setdefault(
+                        (key, value), UsageDetailsTagOption(key=key, value=value)
+                    )
+    finally:
+        await result.close()
+    if documents >= _MAX_TAG_DOCUMENTS or len(tags) >= _MAX_TAG_PAIRS:
+        logger.warning(
+            "usage tag options truncated: %d documents, %d pairs; the filter "
+            "offers a subset of the tags in range",
+            documents,
+            len(tags),
+        )
     return list(tags.values())
+
+
+# What the tag filter offers at most. A pick-list longer than this is not
+# one anybody picks from, and the documents are caller-influenced.
+_MAX_TAG_DOCUMENTS = 1000
+_MAX_TAG_PAIRS = 2000
 
 
 @router.get("/details", response_model=UsageDetailsResponse)
