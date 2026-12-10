@@ -152,3 +152,27 @@ async def test_an_oversized_path_is_stored_as_absent(session):
 
     (row,) = (await session.exec(select(ModelUsageDetails))).all()
     assert row.request_path is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "method,expected",
+    [
+        ("post", "POST"),
+        ("patch", "PATCH"),
+        # Longer than the column: dropped, since a flush that fails on one row
+        # re-buffers the whole batch and would stop usage persisting.
+        ("X" * 17, None),
+        (None, None),
+    ],
+)
+async def test_a_method_is_stored_upper_cased_and_one_too_long_is_dropped(
+    session, method, expected
+):
+    gateway_metrics_buffer.clear()
+    gateway_details_buffer.clear()
+    await accumulate_gateway_metrics([_metric(request_method=method)])
+    await flush_gateway_metrics()
+
+    (row,) = (await session.exec(select(ModelUsageDetails))).all()
+    assert row.request_method == expected

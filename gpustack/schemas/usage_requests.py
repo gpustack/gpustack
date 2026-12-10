@@ -81,13 +81,6 @@ class UsageRequestsFilters(UsageRequestsParams, RequestAttributeValidators):
     tag_key: Optional[str] = None
     tag_value: Optional[str] = None
 
-    @field_validator("model_name")
-    @classmethod
-    def validate_model_name(cls, value: Optional[str]) -> Optional[str]:
-        if value is not None and not value.strip():
-            raise ValueError("model_name must not be blank")
-        return value.strip() if value is not None else None
-
 
 class UsageRequestsListParams(UsageRequestsFilters):
     page: int = Field(default=1, ge=1)
