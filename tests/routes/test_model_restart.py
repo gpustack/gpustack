@@ -131,6 +131,41 @@ async def _restart(model, instances):
 
 
 @pytest.mark.asyncio
+async def test_restart_checks_saved_configuration_before_retiring_instances(
+    monkeypatch,
+):
+    from fastapi import Request
+    from gpustack.routes import models
+
+    model = _model()
+    model.created_at = model.updated_at = datetime.now(timezone.utc)
+    fingerprint = models._configuration_fingerprint(
+        models.ModelPublic.model_validate(model)
+    )
+    model.backend_parameters = ["--max-model-len=8192"]
+    lookup = AsyncMock(return_value=model)
+    instances = AsyncMock(return_value=[])
+    monkeypatch.setattr(Model, "one_by_id", lookup)
+    monkeypatch.setattr(models, "assert_resource_visible", MagicMock())
+    monkeypatch.setattr(ModelInstance, "all_by_fields", instances)
+    request = Request(
+        {
+            "type": "http",
+            "headers": [
+                (b"x-gpustack-expected-configuration-fingerprint", fingerprint.encode())
+            ],
+        }
+    )
+    session = MagicMock()
+    with pytest.raises(ConflictException) as exc:
+        await restart_model(session, MagicMock(), model.id, request=request)
+    assert exc.value.details == {"code": "model_configuration_changed"}
+    lookup.assert_awaited_once_with(session, model.id, for_update=True)
+    instances.assert_not_awaited()
+    assert model.restarting_since is None
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("pd", [False, True])
 async def test_restart_only_waits_for_physical_stop_for_pd(pd):
     model = _model(roles=_pd_roles() if pd else None)
@@ -603,8 +638,11 @@ async def test_error_model_restart_progress_survives_get_and_watch(monkeypatch, 
     monkeypatch.setattr(models, 'model_members_stale', AsyncMock(return_value=False))
     monkeypatch.setattr(models, 'is_lora_list_stale', lambda _: False)
     public = await models.get_model(MagicMock(), MagicMock(), model.id)
-    event = Event(type=EventType.UPDATED, data=public)
+    event = Event(type=EventType.UPDATED, data=ModelPublic.model_validate(model))
+    await models._add_watch_fingerprint(event)
     watched = ModelPublic.model_validate_json(event.data.model_dump_json())
+    assert watched.configuration_fingerprint == public.configuration_fingerprint
+    assert len(public.configuration_fingerprint) == 64
     for snapshot in (public, watched):
         assert snapshot.restarting_since == model.restarting_since
         assert snapshot.restarting_since is not None
@@ -615,9 +653,13 @@ async def test_error_model_restart_progress_survives_get_and_watch(monkeypatch, 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('completed', [False, True])
 @pytest.mark.parametrize('error', [False, True])
-async def test_model_delete_retains_null_body_and_status(monkeypatch, completed, error):
+@pytest.mark.parametrize("fingerprint", [None, "matching", "stale"])
+async def test_model_delete_retains_null_body_and_status(
+    monkeypatch, completed, error, fingerprint
+):
     import httpx
     from fastapi import FastAPI
+    from gpustack.api.exceptions import register_handlers
     from gpustack.routes import models
     from gpustack.schemas.models import (
         ModelPublic,
@@ -630,6 +672,13 @@ async def test_model_delete_retains_null_body_and_status(monkeypatch, completed,
     model.created_at = model.updated_at = datetime.now(timezone.utc)
     if error:
         model.state = ModelStateEnum.ERROR
+    headers = {}
+    if fingerprint is not None:
+        headers["X-GPUStack-Expected-Configuration-Fingerprint"] = (
+            models._configuration_fingerprint(ModelPublic.model_validate(model))
+        )
+    if fingerprint == "stale":
+        model.replicas += 1
 
     async def remove_model(row):
         if not completed:
@@ -637,7 +686,8 @@ async def test_model_delete_retains_null_body_and_status(monkeypatch, completed,
         return completed
 
     remove = AsyncMock(side_effect=remove_model)
-    monkeypatch.setattr(models.Model, 'one_by_id', AsyncMock(return_value=model))
+    lookup = AsyncMock(return_value=model)
+    monkeypatch.setattr(models.Model, 'one_by_id', lookup)
     monkeypatch.setattr(models, 'model_members_stale', AsyncMock(return_value=False))
     monkeypatch.setattr(models, 'is_lora_list_stale', lambda _: False)
     monkeypatch.setattr(models, 'assert_resource_visible', lambda *_a, **_kw: None)
@@ -645,13 +695,20 @@ async def test_model_delete_retains_null_body_and_status(monkeypatch, completed,
         models, 'ModelService', lambda _: SimpleNamespace(delete=remove)
     )
     app = FastAPI()
+    register_handlers(app)
     app.include_router(models.router, prefix='/models')
     app.dependency_overrides[get_session] = lambda: MagicMock()
     app.dependency_overrides[get_tenant_context] = lambda: MagicMock()
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url='http://test'
     ) as client:
-        response = await client.delete('/models/1')
+        response = await client.delete('/models/1', headers=headers)
+        assert lookup.await_args.kwargs["for_update"] is True
+        if fingerprint == "stale":
+            assert response.status_code == 409, response.text
+            remove.assert_not_awaited()
+            assert model.deleted_at is None
+            return
         if not completed:
             observed = await client.get('/models/1')
             assert observed.status_code == 200

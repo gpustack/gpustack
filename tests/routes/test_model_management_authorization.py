@@ -204,6 +204,7 @@ def test_create_model_audit_correlates_request(
     assert event["client_source"] == "assistant"
     assert event["action"] == "model.create"
     assert event["resource_id"] == response.json()["id"] == 42
+    assert len(response.json()["configuration_fingerprint"]) == 64
     assert event["result"] == "committed"
     assert event["config"]["cluster_id"] == 2
     assert "fixture-secret" not in caplog.text
@@ -230,3 +231,72 @@ def test_create_model_audit_correlates_request(
     assert response.status_code == 200
     management_api.session.commit.assert_awaited_once()
     management_api.session.rollback.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    "change", ["replicas", "worker_selector", "status", "empty_updated_at"]
+)
+def test_scale_checks_locked_configuration(management_api, monkeypatch, change):
+    _authenticate(management_api, "owner")
+    now = datetime.now(timezone.utc)
+    payload = dict(
+        name="qwen",
+        source="huggingface",
+        huggingface_repo_id="org/model",
+    )
+    model = Model(
+        **payload,
+        id=42,
+        replicas=1,
+        cluster_id=2,
+        owner_principal_id=10,
+        created_at=now,
+        updated_at=now,
+    )
+    monkeypatch.setattr(Model, "one_by_id", AsyncMock(return_value=model))
+    monkeypatch.setattr(models, "model_members_stale", AsyncMock(return_value=False))
+    monkeypatch.setattr(models, "pd_revision_status", AsyncMock(return_value=None))
+    lock = AsyncMock(return_value=model)
+    monkeypatch.setattr(models, "lock_model", lock)
+
+    async def apply_scale(session, ctx, model, model_in, **kwargs):
+        model.replicas = model_in.replicas
+        return model
+
+    save = AsyncMock(side_effect=apply_scale)
+    monkeypatch.setattr(models, "save_model_update", save)
+    with TestClient(management_api.app) as client:
+        fingerprint = client.get("/v2/models/42").json()["configuration_fingerprint"]
+        headers = {"X-GPUStack-Expected-Configuration-Fingerprint": fingerprint}
+        if change == "empty_updated_at":
+            headers["X-GPUStack-Expected-Updated-At"] = ""
+        elif change == "replicas":
+            model.replicas = 3
+        elif change == "worker_selector":
+            model.worker_selector = {"pool": "moved"}
+        else:
+            model.ready_replicas = 1
+            model.updated_at = datetime.now(timezone.utc)
+        response = client.put(
+            "/v2/models/42",
+            json={**payload, "replicas": 0},
+            headers=headers,
+        )
+        if change == "status":
+            latest = client.get("/v2/models/42").json()
+    lock.assert_awaited_once()
+    if change == "status":
+        assert response.status_code == 200
+        assert latest["replicas"] == 0
+        assert latest["configuration_fingerprint"] != fingerprint
+        assert (
+            response.json()["configuration_fingerprint"]
+            == latest["configuration_fingerprint"]
+        )
+        save.assert_awaited_once()
+    else:
+        assert response.status_code == 409
+        if change != "empty_updated_at":
+            assert response.json()["details"]["code"] == "model_configuration_changed"
+        save.assert_not_awaited()
+        management_api.session.commit.assert_not_awaited()

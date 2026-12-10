@@ -3,6 +3,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from starlette.datastructures import State
 from fastapi import FastAPI, Request
 from httpx import ASGITransport, AsyncClient
 
@@ -43,6 +44,7 @@ def _stub_resolution(monkeypatch, *, route):
 
 def _request():
     request = MagicMock()
+    request.state = State()
     request.url.path = "/v1-openai/chat/completions"
     request.receive = AsyncMock(side_effect=asyncio.Event().wait)
     return request

@@ -19,12 +19,15 @@ from gpustack.api.exceptions import (
 )
 from gpustack.api.tenant import (
     TenantContext,
+    assert_cluster_visible,
     assert_org_owned_writable,
     bypass_tenant_filter,
     cluster_scoped_system,
+    tenant_list_conditions,
     validate_owner_principal,
 )
 from gpustack.schemas import Worker
+from gpustack.schemas.clusters import Cluster
 from gpustack.schemas.common import Pagination
 from gpustack.schemas.principals import PrincipalType
 from gpustack.schemas.inference_backend import (
@@ -490,12 +493,22 @@ async def list_backend_configs(  # noqa: C901
     """
     items = []
 
+    worker_fields = {"deleted_at": None}
+    worker_conditions = []
+    if cluster_id and cluster_id > 0:
+        cluster = await Cluster.one_by_id(session, cluster_id)
+        assert_cluster_visible(ctx, cluster, not_found_message="Cluster not found")
+        if cluster.deleted_at is not None:
+            raise NotFoundException(message="Cluster not found")
+        worker_fields["cluster_id"] = cluster_id
+    elif ctx is not None:
+        worker_conditions = tenant_list_conditions(ctx, Worker)
+
     # Process all backends from database (includes both built-in and custom backends)
     try:
-        if cluster_id and cluster_id > 0:
-            workers = await Worker.all_by_field(session, "cluster_id", cluster_id)
-        else:
-            workers = await Worker.all(session)
+        workers = await Worker.all_by_fields(
+            session, worker_fields, extra_conditions=worker_conditions
+        )
 
         overrides = await RunnerOverrideEntry.all(session)
 

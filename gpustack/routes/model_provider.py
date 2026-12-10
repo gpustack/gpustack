@@ -2,7 +2,6 @@ import asyncio
 import httpx
 import logging
 import hashlib
-import re
 from urllib.parse import urlparse
 from typing import List, Dict, Any, Optional, Union
 from datetime import datetime, timezone
@@ -30,6 +29,8 @@ from gpustack.schemas.model_provider import (
     ProviderModel,
     OpenAIConfig,
     V1_MODELS_URI,
+    get_openai_output_token_limit,
+    requires_qwen_thinking,
 )
 from gpustack.routes.plugins.decision_service.providers import (
     DECISION_PROVIDER_TYPES,
@@ -64,10 +65,6 @@ from openai.pagination import SyncPage
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
-
-# OpenAI rejects `max_tokens` on reasoning models: the o-series and gpt >= 5.
-# Keep the ai-proxy prefix list in gpustack-higress-plugins in sync.
-REASONING_MODEL_RE = re.compile(r"^(?:o\d+|gpt-(?:[5-9]|\d{2,}))")
 
 
 def _is_provider_default_endpoint(config, endpoint: Optional[str]) -> bool:
@@ -804,14 +801,6 @@ async def get_models_from_specific_provider(
     )
 
 
-def _get_model_output_token_dict(model_name: str) -> Dict[str, Any]:
-    name = model_name.lower().rsplit("/", 1)[-1]
-    max_token_key = (
-        "max_completion_tokens" if REASONING_MODEL_RE.match(name) else "max_tokens"
-    )
-    return {max_token_key: 16}
-
-
 @router.post(
     "/test-model",
     response_model=TestProviderModelResult,
@@ -834,7 +823,11 @@ async def try_model_with_provider(
         None if _is_provider_default_endpoint(input.config, endpoint) else endpoint,
         input.proxy_url,
     )
-    max_output_token_dict = _get_model_output_token_dict(input.model_name)
+    max_output_token_dict = (
+        {"max_tokens": 16}
+        if input.config.type == ModelProviderTypeEnum.CLAUDE
+        else get_openai_output_token_limit(input.config, input.model_name, 16)
+    )
     data = {
         "model": input.model_name,
         "messages": [{"role": "user", "content": "Ping"}],
@@ -845,14 +838,7 @@ async def try_model_with_provider(
         proxy=input.proxy_url,
         trust_env=True,
     ) as client:
-        headers = {}
-        if input.config.type == ModelProviderTypeEnum.CLAUDE:
-            headers["X-API-Key"] = input.api_token
-            headers["anthropic-version"] = (
-                getattr(input.config, "claudeVersion", None) or ANTHROPIC_API_VERSION
-            )
-        else:
-            headers["Authorization"] = f"Bearer {input.api_token}"
+        headers = input.config.get_chat_headers(input.api_token)
         for attempt in range(2):
             try:
                 response = await client.post(
@@ -866,7 +852,9 @@ async def try_model_with_provider(
             except httpx.HTTPStatusError as exc:
                 if (
                     attempt == 0
-                    and _is_thinking_restricted_qwen_rejection(input.config.type, exc)
+                    and requires_qwen_thinking(
+                        input.config.type, exc.response.status_code, exc.response.text
+                    )
                     and "enable_thinking" not in data
                 ):
                     # A thinking-only Qwen model (e.g. qwen3.7-max) rejects the
@@ -884,23 +872,6 @@ async def try_model_with_provider(
                 raise InternalServerErrorException(
                     message=f"Network error: {exc.__class__.__name__}: {exc}"
                 )
-
-
-def _is_thinking_restricted_qwen_rejection(
-    provider_type: ModelProviderTypeEnum, exc: httpx.HTTPStatusError
-) -> bool:
-    """Whether a failed ping should be retried with ``enable_thinking`` set.
-
-    Only the one rejection DashScope words as a thinking-mode restriction
-    qualifies, and only for the Qwen provider -- anything else (bad token,
-    quota, a non-thinking model) answers the same on a retry, so the first
-    error is reported as-is.
-    """
-    return (
-        provider_type == ModelProviderTypeEnum.QWEN
-        and exc.response.status_code == 400
-        and "enable_thinking" in exc.response.text
-    )
 
 
 # The decision-service ping question: two synthetic candidates, so the

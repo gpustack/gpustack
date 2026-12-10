@@ -20,7 +20,11 @@ from gpustack.schemas.models import (
     PDRevisionStatus,
 )
 from gpustack.schemas.pd_mode_resolution import PDDeploymentPlan
-from gpustack.schemas.model_revisions import ModelRevision
+from gpustack.schemas.model_revisions import ModelRevision, ModelRollbackPreview
+from gpustack.schemas.deployment_document import (
+    DeploymentChange,
+    deployment_config_view,
+)
 
 # An explicit projection keeps new runtime fields out of saved configuration.
 REVISION_FIELDS = (
@@ -84,6 +88,46 @@ def _normalize_spec(
         adapter["lora_name"] = adapter["lora_name"].removeprefix(f"{model_name}:")
     for role in data.get("roles") or []:
         _normalize_spec(role, model_name, inherited=True)
+
+
+def rollback_spec(current: Dict[str, Any], spec: Dict[str, Any]) -> Dict[str, Any]:
+    # Absent fields carry no historical value; preserve their live configuration.
+    return {
+        **current,
+        **{field: spec[field] for field in REVISION_FIELDS if field in spec},
+    }
+
+
+def build_rollback_preview(
+    model: ModelBase,
+    latest: ModelRevision,
+    target: ModelRevision,
+    status: Optional[PDRevisionStatus],
+) -> ModelRollbackPreview:
+    """Compare saved deployment inputs and frozen plans without writing history."""
+    current = deployment_spec(model)
+    desired = rollback_spec(current, target.spec)
+    changes = [
+        DeploymentChange(
+            field=field, current=current.get(field), desired=desired.get(field)
+        )
+        for field in REVISION_FIELDS
+        if current.get(field) != desired.get(field)
+    ]
+    plan_changed = latest.plan != target.plan
+    return ModelRollbackPreview(
+        current_revision=latest.revision,
+        target_revision=target.revision,
+        running_revision=status.running_revision if status else None,
+        apply_target_revision=status.target_revision if status else None,
+        current=deployment_config_view(current),
+        desired=deployment_config_view(desired),
+        changes=changes,
+        changed=bool(changes) or plan_changed,
+        plan_changed=plan_changed,
+        current_plan=public_pd_plan(latest.plan),
+        target_plan=public_pd_plan(target.plan),
+    )
 
 
 async def lock_model(session: AsyncSession, ctx: TenantContext, model_id: int) -> Model:

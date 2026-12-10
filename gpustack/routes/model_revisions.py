@@ -1,7 +1,7 @@
 """History operations scoped to an authorized model deployment."""
 
 import math
-from typing import Annotated, Any, Dict, Optional
+from typing import Annotated, Optional
 
 from fastapi import APIRouter, Depends, Query, Request, Response
 from pydantic import ValidationError
@@ -15,11 +15,9 @@ from gpustack.api.exceptions import (
     ForbiddenException,
     NotFoundException,
 )
+from gpustack.routes.models import ModelWriteResponse
 from gpustack.schemas.common import Pagination
-from gpustack.schemas.deployment_document import (
-    DeploymentChange,
-    deployment_config_view,
-)
+from gpustack.schemas.deployment_document import deployment_config_view
 from gpustack.schemas.model_revisions import (
     ModelRevision,
     ModelRevisionPublic,
@@ -38,7 +36,7 @@ from gpustack.schemas.models import (
 from gpustack.schemas.principals import PrincipalType
 from gpustack.server.deps import SessionDep, TenantContextDep
 from gpustack.server.model_revisions import (
-    REVISION_FIELDS,
+    build_rollback_preview,
     deployment_spec,
     ensure_baseline,
     lock_model,
@@ -47,6 +45,7 @@ from gpustack.server.model_revisions import (
     prepare_history_read,
     protected_pd_revisions,
     public_pd_plan,
+    rollback_spec,
 )
 
 
@@ -59,14 +58,6 @@ async def require_history_user(ctx: TenantContextDep) -> None:
 
 
 router = APIRouter(dependencies=[Depends(require_history_user)])
-
-
-def _rollback_spec(model: Model, spec: Dict[str, Any]) -> Dict[str, Any]:
-    # Absent fields carry no historical value; preserve their live configuration.
-    return {
-        **deployment_spec(model),
-        **{field: spec[field] for field in REVISION_FIELDS if field in spec},
-    }
 
 
 async def _find_revision(
@@ -215,35 +206,13 @@ async def preview_model_rollback(
     model = await lock_model(session, ctx, id)
     latest = await ensure_baseline(session, model)
     target = await _find_revision(session, id, body.target_revision, for_update=True)
-    current = deployment_spec(model)
-    desired = _rollback_spec(model, target.spec)
-    changes = [
-        DeploymentChange(
-            field=field, current=current.get(field), desired=desired.get(field)
-        )
-        for field in REVISION_FIELDS
-        if current.get(field) != desired.get(field)
-    ]
-    plan_changed = latest.plan != target.plan
     status = await _rollback_runtime_status(session, model)
-    result = ModelRollbackPreview(
-        current_revision=latest.revision,
-        target_revision=target.revision,
-        running_revision=status.running_revision if status else None,
-        apply_target_revision=status.target_revision if status else None,
-        current=deployment_config_view(current),
-        desired=deployment_config_view(desired),
-        changes=changes,
-        changed=bool(changes) or plan_changed,
-        plan_changed=plan_changed,
-        current_plan=public_pd_plan(latest.plan),
-        target_plan=public_pd_plan(target.plan),
-    )
+    result = build_rollback_preview(model, latest, target, status)
     await session.commit()
     return result
 
 
-@router.post("/{id}/rollback", response_model=ModelPublic)
+@router.post("/{id}/rollback", response_model=ModelWriteResponse)
 async def rollback_model(
     session: SessionDep,
     ctx: TenantContextDep,
@@ -263,7 +232,7 @@ async def rollback_model(
         target = await _find_revision(
             session, id, body.target_revision, for_update=True
         )
-        desired = _rollback_spec(model, target.spec)
+        desired = rollback_spec(deployment_spec(model), target.spec)
         # A plain revision turns PD off and needs no plan; a PD revision saved
         # before plans were recorded cannot be executed by a versioned deployment.
         if (
@@ -272,7 +241,8 @@ async def rollback_model(
             and desired.get("disaggregation") is not None
         ):
             raise ConflictException(
-                message="This revision has no recorded execution plan. Preview and save the desired deployment configuration."
+                message="This revision has no recorded execution plan. "
+                "Preview and save the desired deployment configuration."
             )
         if target.plan is not None:
             _assert_rollback_plan_executable(model, target)

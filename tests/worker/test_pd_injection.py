@@ -731,7 +731,7 @@ def test_a_json_parameter_keeps_its_quotes_through_rendering():
     }
 
 
-def test_non_pd_deploy_takes_the_same_path_it_takes_today():
+def test_standalone_deployment_keeps_backend_settings():
     model = _model(mode=None, backend_parameters=["--max-model-len", "8192"])
     backend = _backend(model, _instance())
 
