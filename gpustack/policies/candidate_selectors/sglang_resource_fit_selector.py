@@ -2,7 +2,6 @@ import logging
 from collections import defaultdict
 from dataclasses import replace
 from typing import Dict, List, Optional, Tuple
-from transformers.utils import strtobool
 
 from gpustack.utils.inference_backend import ScopedBackendFamilies
 from gpustack.policies.base import ModelInstanceScheduleCandidate
@@ -48,7 +47,10 @@ from gpustack.utils.command import (
     find_int_parameter,
 )
 from gpustack.utils.unit import byte_to_gib, byte_to_mib
-from gpustack.utils.model_instance_workers import sglang_parallelism
+from gpustack.utils.model_instance_workers import (
+    sglang_parallelism,
+    sglang_speculative_algorithm,
+)
 
 
 def reserve_sglang_smg_ram(
@@ -228,40 +230,17 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
             model.backend_parameters
         )
 
-        enable_mixed_chunk_param = find_parameter(
-            model.backend_parameters, ["enable-mixed-chunk"]
-        )
-        enable_mixed_chunk = (
-            strtobool(enable_mixed_chunk_param)
-            if enable_mixed_chunk_param is not None
-            else False
-        )
-
         nnodes = self._get_nnodes()
         if self._tp_size or self._pp_size:
             world_size = int(self._tp_size or 1) * int(self._pp_size or 1)
             if world_size % nnodes != 0:
                 raise ValueError(f"tp-size {world_size} must be divisible by nnodes")
 
-        _speculative_algorithm = find_parameter(
-            model.backend_parameters, ["speculative-algorithm"]
-        )
-        if self._pp_size and int(self._pp_size) > 1:
-            if _speculative_algorithm is not None or enable_mixed_chunk:
-                # We don't need to check overlap schedule. SGLang ignore this conflict and proceed.
-                # Ref: https://github.com/sgl-project/sglang/blob/64480ec7124b8c23d9560746ca20415bfaf97a8e/python/sglang/srt/server_args.py#L1548-L1553
-                raise ValueError(
-                    "Pipeline parallelism is not compatible with overlap schedule, speculative decoding, mixed chunked prefill."
-                )
-
         if self._dp_size and int(self._dp_size) > 1 and nnodes != 1:
             if not _enable_dp_attention:
                 raise ValueError(
                     "multi-node data parallel is not supported unless dp attention!"
                 )
-
-        if _speculative_algorithm is not None and enable_mixed_chunk:
-            raise ValueError("enable_mixed_chunk is required for speculative decoding")
 
         if message := self._check_tp_size_divisibility(self._tp_size):
             raise ValueError(message + " Consider adjusting your tp-size value.")
@@ -1108,9 +1087,7 @@ class MemFractionStaticCalculator:
         self._dp_size, _, self._enable_dp_attention = sglang_parallelism(
             model.backend_parameters
         )
-        self._speculative_algorithm = find_parameter(
-            model.backend_parameters, ["speculative-algorithm"]
-        )
+        self._speculative_algorithm = sglang_speculative_algorithm(model)
         self._tp_size = (
             find_int_parameter(
                 model.backend_parameters, ["tp-size", "tensor-parallel-size", "tp"]
