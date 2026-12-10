@@ -92,6 +92,7 @@ dependencies = [
     "protobuf",
     "opentelemetry-sdk>=1.45.2",
     "opentelemetry-exporter-otlp-proto-grpc>=1.45.2",
+    "mcp>=2.3.0",
 ]
 
 [dependency-groups]
@@ -137,6 +138,12 @@ artifacts = [
     "gpustack/ui",
     "gpustack/third_party"
 ]
+
+[tool.hatch.build.targets.wheel.force-include]
+"skills" = "gpustack/skills"
+
+[tool.hatch.build.targets.sdist.force-include]
+"skills" = "skills"
 
 [tool.black]
 line-length = 88

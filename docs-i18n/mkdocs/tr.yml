@@ -54,6 +54,7 @@ nav_translations:
   Single Sign-On (SSO) Authentication: Tek Oturum Açma (SSO) Kimlik Doğrulaması
   Observability: Gözlemlenebilirlik
   Benchmarking: Performans Ölçümü
+  Assistant: Asistan
   Using Models: Modelleri Kullanma
   Using Large Language Models: Büyük Dil Modellerini Kullanma
   Using Vision Language Models: Görsel Dil Modellerini Kullanma
@@ -65,6 +66,8 @@ nav_translations:
   Tutorials: Öğreticiler
   Integrations: Entegrasyonlar
   Inference APIs: Çıkarım API'leri
+  MCP Server: MCP Sunucusu
+  Agent Skills: Ajan Becerileri
   Integrate with Claude Code: Claude Code ile Entegrasyon
   Integrate with Dify: Dify ile entegrasyon
   Integrate with RAGFlow: RAGFlow ile entegrasyon

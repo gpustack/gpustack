@@ -519,6 +519,22 @@ UI_ONLY_TOOLS = frozenset(
 )
 DOC_TOOLS = ("search_docs", "read_doc")
 SOURCE_TOOLS = ("inspect_gpustack_source",)
+OPEN_WORLD_TOOLS = frozenset(
+    {
+        # Evaluation can fetch Hugging Face or ModelScope metadata.
+        "plan_deployment",
+        "evaluate_deployment",
+        "propose_model_change",
+        # Observability queries can use external Loki, Prometheus, or Tempo.
+        "query_system_logs",
+        "get_model_metrics",
+        "get_resource_metrics",
+        "get_benchmarks",
+        "inspect_model_diagnostics",
+        "inspect_request_trace",
+        "lookup_request_traces",
+    }
+)
 
 _TOOLS = {
     "search_docs": (

@@ -8,6 +8,7 @@ from typing import Optional
 import aiohttp
 from fastapi import FastAPI
 from fastapi_cdn_host import patch_docs
+from starlette.routing import Route
 
 from fastapi.middleware.cors import CORSMiddleware
 from gpustack.api import exceptions, middlewares
@@ -20,6 +21,7 @@ from gpustack.observability.request_traces import TempoQueryClient
 from gpustack.routes import ui
 from gpustack.routes.routes import api_router, inference_router
 from gpustack.schemas.config import GatewayModeEnum
+from gpustack.server.assistant_mcp import AssistantMCP
 from gpustack.utils.forwarded import ForwardedHostPortMiddleware
 from gpustack.security import JWTManager
 from gpustack.gateway.utils import worker_websocket_connect_callback
@@ -52,6 +54,7 @@ def create_app(cfg: Config) -> FastAPI:
     inference_access_enabled = native_inference and bool(
         cfg.effective_trace_otlp_endpoint or log_access
     )
+    assistant_mcp = AssistantMCP(cfg)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -86,11 +89,14 @@ def create_app(cfg: Config) -> FastAPI:
                 # Managed ingest must have valid credentials before serving requests.
                 ingest_client = _tempo_http_client(cfg.get_trace_tls_dir())
                 app.state.tempo_ingest_client = ingest_client
-            async with inference_tracing(
-                cfg.effective_trace_otlp_endpoint if native_inference else None,
-                "server",
-                tls_dir=cfg.get_trace_tls_dir(),
-            ) as tracer:
+            async with (
+                assistant_mcp.run(),
+                inference_tracing(
+                    cfg.effective_trace_otlp_endpoint if native_inference else None,
+                    "server",
+                    tls_dir=cfg.get_trace_tls_dir(),
+                ) as tracer,
+            ):
                 app.state.inference_tracer = tracer
                 yield
         finally:
@@ -111,6 +117,7 @@ def create_app(cfg: Config) -> FastAPI:
         redoc_url=None if (cfg and cfg.disable_openapi_docs) else "/redoc",
         openapi_url=None if (cfg and cfg.disable_openapi_docs) else "/openapi.json",
     )
+    app.router.routes.append(Route("/mcp", endpoint=assistant_mcp))
     # Before patch_docs: it auto-mounts its own plain StaticFiles at /static
     # unless that path is already taken, and whichever mount lands first wins
     # every request under it. Registering ours first means the docs assets

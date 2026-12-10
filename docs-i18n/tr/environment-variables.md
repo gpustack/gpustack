@@ -119,6 +119,9 @@ Bir ağ geçidi eklentisinin **inside** yapılandırmasıyla sonuçlanan ayarlar
 | `GPUSTACK_TRACE_ADVERTISE_ENDPOINT` | Yeni Worker kayıt komutlarında duyurulan harici OTLP/gRPC alıcısının `host:port` adresi. Yerleşik Tempo kullanımı da dahil olmak üzere, Sunucunun iz alım API'si etkin olduğunda GPUStack bu ayarı yok sayar. | — | Sunucu |
 | `GPUSTACK_TRACE_QUERY_URL` | Dağıtım ayrıntılarından izleri sorgulamak için Tempo'nun HTTP(S) temel URL'si. | — | Sunucu |
 | `GPUSTACK_LOG_OTLP_ENDPOINT` | `http://<collector-host>:4318/v1/logs` gibi tam OTLP/HTTP günlük alım URL'si. Ayarlandığında yapılandırılmış günlük aktarımı etkinleşir. | — | Sunucu & Worker |
+| `GPUSTACK_LOG_QUERY_URL` | `GET /v2/system/logs` ve `query_system_logs` Asistan/MCP aracı üzerinden aktarılan platform günlüklerini sorgulamak için Loki HTTP(S) temel URL'si. Bkz. [Sistem Sağlığı ve Aktarılan Günlük Sorguları](user-guide/observability.md#system-health-and-exported-log-queries). | — | Sunucu |
+| `GPUSTACK_LOG_QUERY_AUTHORIZATION` | HTTPS Loki günlük sorguları için `Authorization` başlık değeri. `GPUSTACK_LOG_QUERY_URL` değerinin `https://` kullanmasını gerektirir. | — | Sunucu |
+| `GPUSTACK_LOG_QUERY_CA_FILE` | HTTPS Loki günlük sorgularını doğrulamak için özel CA paketi yolu. `GPUSTACK_LOG_QUERY_URL` değerinin `https://` kullanmasını gerektirir. | — | Sunucu |
 | `GPUSTACK_LOG_REDACT_PATTERNS` | Aktarılan günlüklerde eşleşmeleri maskelemek için boş olmayan RE2 desenlerinden oluşan bir JSON dizisi. Bkz. [Aktarılan Günlükleri Maskeleme](user-guide/observability.md#redact-exported-logs). | `[]` | Sunucu & Worker |
 
 ### İz Depolama Yapılandırması { #trace-storage-configuration }

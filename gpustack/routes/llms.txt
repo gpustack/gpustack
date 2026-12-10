@@ -1,0 +1,31 @@
+# GPUStack
+
+> GPUStack manages GPU clusters and serves AI models. External agents can inspect deployments, plan changes and troubleshoot through the read-only MCP server.
+
+For `/mcp` and `/v2`, use a key with `management` or `*` scope. Send
+`Authorization: Bearer $GPUSTACK_API_KEY` or `X-API-Key: $GPUSTACK_API_KEY`.
+Platform Administrators without a fixed organization can select one with
+`X-Organization-Id`. Never ask users to paste API keys into chat.
+
+Before any mutating REST call, show the target organization, resource, proposed
+changes and expected impact. Wait for explicit user confirmation for each call.
+
+## External agent setup
+
+For Claude Code, Codex, OpenClaw or Antigravity, resolve links against this server.
+Read the skill online for read-only work. To install it locally, save the four files
+below in your agent's skills directory under `gpustack-model-management/`, keeping
+the three reference files in `references/`.
+
+- [Read-only MCP server](/mcp): Configure Streamable HTTP with the management key and use `tools/list` to check available tools.
+
+## Model management guides
+
+- [Model management skill](/skills/gpustack-model-management/SKILL.md): Plan, deploy, scale and troubleshoot models with approval before writes.
+- [API reference](/skills/gpustack-model-management/references/api.md): Check MCP parameters, REST requests and permissions.
+- [Operational gotchas](/skills/gpustack-model-management/references/gotchas.md): Check readiness, retry safety and configuration pitfalls.
+- [OpenClaw setup](/skills/gpustack-model-management/references/openclaw.md): Install the skill and configure a GPUStack model provider.
+
+## Product documentation
+
+- [GPUStack help](/help/): Browse the documentation or use `search_docs`, `read_doc` and `lookup_runtime_config` through `/mcp`.
