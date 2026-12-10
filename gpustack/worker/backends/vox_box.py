@@ -5,6 +5,7 @@ from typing import Optional, List, Dict, Tuple
 from gpustack.schemas.models import ModelInstanceDeploymentMetadata
 from gpustack.utils.command import extend_args_no_exist, format_backend_parameters
 from gpustack.utils.envs import sanitize_env
+from gpustack.utils.runtime import set_container_rdma
 from gpustack.worker.backends.base import InferenceServer
 
 from gpustack_runtime.deployer import (
@@ -117,6 +118,8 @@ class VoxBoxServer(InferenceServer):
             mounts=mounts,
             ports=ports,
         )
+        if self._should_enable_rdma(resources):
+            set_container_rdma(run_container)
 
         host_ipc = self._host_ipc_enabled()
         shm_size = self._resolve_shm_size(

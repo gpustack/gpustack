@@ -22,6 +22,7 @@ from gpustack_runtime.envs import to_bool
 from gpustack.schemas.models import ModelInstanceDeploymentMetadata
 from gpustack.utils.command import find_parameter, format_backend_parameters
 from gpustack.utils.envs import sanitize_env
+from gpustack.utils.runtime import set_container_rdma
 from gpustack.worker.backends.base import InferenceServer, is_ascend_310p
 
 logger = logging.getLogger(__name__)
@@ -1911,6 +1912,8 @@ class AscendMindIEServer(InferenceServer):
             files=config_files,
             ports=ports,
         )
+        if self._should_enable_rdma(resources):
+            set_container_rdma(run_container)
 
         host_ipc = self._host_ipc_enabled()
         shm_size = self._resolve_shm_size(
