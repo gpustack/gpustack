@@ -1,8 +1,11 @@
 """Provider and route management reject cluster and worker credentials."""
 
 from contextlib import asynccontextmanager
+from datetime import datetime, timezone
+import json
+import logging
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -11,8 +14,9 @@ import pytest
 from gpustack.api.auth import get_current_user
 from gpustack.api.exceptions import register_handlers
 from gpustack.api.tenant import TenantContext, get_tenant_context
-from gpustack.routes import benchmarks, model_provider, model_routes
+from gpustack.routes import benchmarks, model_provider, model_routes, models
 from gpustack.routes.routes import management_router
+from gpustack.schemas.models import Model
 from gpustack.schemas.principals import OrgRole, PrincipalType
 from gpustack.server.db import get_session
 
@@ -138,3 +142,91 @@ def test_runtime_callbacks_still_admit_service_accounts(
         response = client.request(method, f"/v2/benchmarks/2/{suffix}", json=payload)
     assert response.status_code == 404
     management_api.lookup.assert_awaited_once()
+
+
+@pytest.mark.parametrize("kind,expected", [("owner", 200), ("member", 403)])
+def test_create_model_audit_correlates_request(
+    management_api, monkeypatch, caplog, kind, expected
+):
+    _authenticate(management_api, kind)
+    now = datetime.now(timezone.utc)
+    saved = Model(
+        id=42,
+        name="audit-fixture",
+        source="huggingface",
+        huggingface_repo_id="org/model",
+        cluster_id=2,
+        owner_principal_id=10,
+        created_at=now,
+        updated_at=now,
+    )
+    monkeypatch.setattr(
+        models, "_resolve_target_org", AsyncMock(return_value=(10, None))
+    )
+    monkeypatch.setattr(models, "_check_model_create", AsyncMock())
+    persist = AsyncMock(return_value=saved)
+    monkeypatch.setattr(models, "_persist_model_create", persist)
+    correlation_id = "58b22218-a907-423b-b323-a7d6478bf731"
+    caplog.set_level(logging.INFO, logger="gpustack.api.management_audit")
+    with TestClient(management_api.app) as client:
+        response = client.post(
+            "/v2/models",
+            json={
+                "name": "audit-fixture",
+                "source": "huggingface",
+                "huggingface_repo_id": "org/model",
+                "cluster_id": 2,
+                "env": {"TOKEN": "fixture-secret"},
+            },
+            headers={
+                "X-GPUStack-Source": "assistant",
+                "X-GPUStack-Correlation-Id": correlation_id,
+                "X-GPUStack-Actor-Id": "999",
+            },
+        )
+    assert response.status_code == expected
+    events = [
+        json.loads(record.getMessage())
+        for record in caplog.records
+        if record.name == "gpustack.api.management_audit"
+    ]
+    if kind == "member":
+        persist.assert_not_awaited()
+        management_api.session.commit.assert_not_awaited()
+        assert events == []
+        return
+
+    management_api.session.commit.assert_awaited_once()
+    assert [event["client_correlation_id"] for event in events] == [correlation_id]
+    event = events[0]
+    assert event["actor_id"] == 7
+    assert event["tenant_id"] == 10
+    assert event["client_source"] == "assistant"
+    assert event["action"] == "model.create"
+    assert event["resource_id"] == response.json()["id"] == 42
+    assert event["result"] == "committed"
+    assert event["config"]["cluster_id"] == 2
+    assert "fixture-secret" not in caplog.text
+
+    # Logging failure cannot turn a committed create into a retryable response.
+    management_api.session.commit.reset_mock()
+    with (
+        patch.object(
+            logging.getLogger("gpustack.api.management_audit"),
+            "info",
+            side_effect=OSError("logging sink unavailable"),
+        ),
+        TestClient(management_api.app) as client,
+    ):
+        response = client.post(
+            "/v2/models",
+            json={
+                "name": "audit-fixture",
+                "source": "huggingface",
+                "huggingface_repo_id": "org/model",
+                "cluster_id": 2,
+            },
+        )
+    assert response.status_code == 200
+    management_api.session.commit.assert_awaited_once()
+    management_api.session.rollback.assert_not_awaited()

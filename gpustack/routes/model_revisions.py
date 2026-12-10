@@ -3,11 +3,12 @@
 import math
 from typing import Annotated, Any, Dict, Optional
 
-from fastapi import APIRouter, Depends, Query, Response
+from fastapi import APIRouter, Depends, Query, Request, Response
 from pydantic import ValidationError
 from sqlalchemy import delete, func
 from sqlmodel import select
 
+from gpustack.api.management_audit import ManagementAudit
 from gpustack.api.exceptions import (
     BadRequestException,
     ConflictException,
@@ -248,39 +249,52 @@ async def rollback_model(
     ctx: TenantContextDep,
     id: int,
     body: ModelRollbackRequest,
+    request: Request = None,
 ) -> ModelPublic:
     from gpustack.routes.models import save_model_update
 
-    model = await lock_model(session, ctx, id)
-    latest = await ensure_baseline(session, model)
-    await _check_rollback_preview(session, model, latest, body)
-    target = await _find_revision(session, id, body.target_revision, for_update=True)
-    desired = _rollback_spec(model, target.spec)
-    # A plain revision turns PD off and needs no plan; a PD revision saved
-    # before plans were recorded cannot be executed by a versioned deployment.
-    if (
-        latest.plan is not None
-        and target.plan is None
-        and desired.get("disaggregation") is not None
-    ):
-        raise ConflictException(
-            message="This revision has no recorded execution plan. Preview and save the desired deployment configuration."
+    with ManagementAudit(
+        ctx, "model.rollback", request, id, target_revision=body.target_revision
+    ) as audit:
+        model = await lock_model(session, ctx, id)
+        audit.bind_owner(model)
+        latest = await ensure_baseline(session, model)
+        await _check_rollback_preview(session, model, latest, body)
+        target = await _find_revision(
+            session, id, body.target_revision, for_update=True
         )
-    if target.plan is not None:
-        _assert_rollback_plan_executable(model, target)
-    # Identity, access settings and retention always come from the live resource.
-    data = model.model_dump(include=set(ModelUpdate.model_fields))
-    data.update(desired)
-    try:
-        model_in = ModelUpdate.model_validate(data)
-    except ValidationError:
-        raise BadRequestException(
-            message="Historical deployment configuration is invalid"
-        ) from None
-    options = {"restart": True} if body.restart else {}
-    return await save_model_update(
-        session, ctx, model, model_in, rollback_revision=target, **options
-    )
+        desired = _rollback_spec(model, target.spec)
+        # A plain revision turns PD off and needs no plan; a PD revision saved
+        # before plans were recorded cannot be executed by a versioned deployment.
+        if (
+            latest.plan is not None
+            and target.plan is None
+            and desired.get("disaggregation") is not None
+        ):
+            raise ConflictException(
+                message="This revision has no recorded execution plan. Preview and save the desired deployment configuration."
+            )
+        if target.plan is not None:
+            _assert_rollback_plan_executable(model, target)
+        # Identity, access settings and retention always come from the live resource.
+        data = model.model_dump(include=set(ModelUpdate.model_fields))
+        data.update(desired)
+        try:
+            model_in = ModelUpdate.model_validate(data)
+        except ValidationError:
+            raise BadRequestException(
+                message="Historical deployment configuration is invalid"
+            ) from None
+        options = {"restart": True} if body.restart else {}
+        return await save_model_update(
+            session,
+            ctx,
+            model,
+            model_in,
+            rollback_revision=target,
+            audit=audit,
+            **options,
+        )
 
 
 @router.delete("/{id}/revisions/{revision}", status_code=204)
