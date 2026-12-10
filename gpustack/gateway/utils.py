@@ -19,7 +19,7 @@ from typing import (
 )
 from tenacity import retry, stop_after_attempt, wait_fixed
 from fastapi import HTTPException
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 from starlette.datastructures import Headers
 from gpustack.config.config import Config
 from gpustack.gateway.plugins import plugin_entry
@@ -1826,11 +1826,30 @@ class AiProxyOverride(BaseModel):
     )
 
 
+# Headers whose value must never be recorded as a usage tag, whatever an
+# operator lists: the standard carriers of a credential, and GPUStack's own
+# ``X-GPUStack-*`` namespace — the auth token ``token_usage_plugin`` injects,
+# the identity the ext-auth plugin asserts once it has verified a key, and
+# whatever else is added there later. A recorded tag is returned by the
+# audit API and written into exports, so a value that authenticates a caller
+# must not be able to reach either through a configuration entry.
+_CREDENTIAL_HEADERS = frozenset(
+    {"authorization", "proxy-authorization", "cookie", "set-cookie", "x-api-key"}
+)
+_GATEWAY_HEADER_PREFIX = "x-gpustack-"
+
+
 class AttributionHeaderSpec(BaseModel):
     """One ``attributionHeaders[]`` entry: a request header and the tag name
     its value is stored under. ``attribute`` is optional — absent, the plugin
     stores the value under the header's own (lower-cased) name, which is
-    what the default does for the user agent."""
+    what the default does for the user agent.
+
+    A header is read from the request as the caller sent it, so it is
+    attribution the caller controls: it can assert nothing about who they
+    are, and a header that carries a credential is refused here rather than
+    trusted to an operator's judgement.
+    """
 
     model_config = ConfigDict(extra="forbid", populate_by_name=True)
 
@@ -1840,6 +1859,17 @@ class AttributionHeaderSpec(BaseModel):
         default=None, pattern=r"^[A-Za-z0-9][A-Za-z0-9_.-]*$"
     )
 
+    @model_validator(mode="after")
+    def _refuse_credential_headers(self) -> "AttributionHeaderSpec":
+        # HTTP header names are case-insensitive, so the comparison is too.
+        name = self.header.strip().lower()
+        if name in _CREDENTIAL_HEADERS or name.startswith(_GATEWAY_HEADER_PREFIX):
+            raise ValueError(
+                f"header {self.header!r} carries a credential or is the "
+                "gateway's own; it cannot be recorded as a usage tag"
+            )
+        return self
+
 
 class TokenUsageOverride(BaseModel):
     """``gateway_plugin["gpustack-token-usage"].config``.
@@ -1847,8 +1877,8 @@ class TokenUsageOverride(BaseModel):
     Shaped like the CR's ``defaultConfig``. ``attribution_headers`` is the
     list of request headers recorded as tags on every usage-detail row
     (``user_agent``, an app id, …). A header is read from the request as the
-    caller sent it, so it is attribution the caller controls: never list a
-    header an access decision trusts.
+    caller sent it, so it is attribution the caller controls: a header that
+    carries a credential is refused, not trusted to the operator.
     """
 
     model_config = ConfigDict(extra="forbid", populate_by_name=True)
@@ -1872,12 +1902,15 @@ def token_usage_override(cfg: Optional[Config]) -> TokenUsageOverride:
     try:
         return TokenUsageOverride.model_validate(entry.config)
     except ValidationError as e:
-        locations = ", ".join(
-            ".".join(str(part) for part in error["loc"]) for error in e.errors()
+        # Each problem with where it is and what is wrong with it: an entry
+        # is refused for more than one reason, and "which field" alone does
+        # not tell an operator what to change.
+        problems = "; ".join(
+            ".".join(str(part) for part in error["loc"]) + ": " + error["msg"]
+            for error in e.errors()
         )
         raise ValueError(
-            "Invalid gateway_plugin.gpustack-token-usage.config: "
-            f"unsupported or misspelled field(s): {locations}"
+            "Invalid gateway_plugin.gpustack-token-usage.config: " + problems
         ) from e
 
 

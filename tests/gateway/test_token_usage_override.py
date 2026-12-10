@@ -73,6 +73,67 @@ def test_invalid_config_names_the_offending_field(config):
         attribution_headers(_cfg(config))
 
 
+# A recorded tag is returned by the audit API and written into exports, so a
+# header whose value authenticates the caller must not reach either through
+# a configuration entry — whatever its case, and however it is spelled.
+@pytest.mark.parametrize(
+    "header",
+    [
+        "authorization",
+        "Authorization",
+        "AUTHORIZATION",
+        "proxy-authorization",
+        "cookie",
+        " Cookie ",
+        "set-cookie",
+        "x-api-key",
+        # The gateway's own namespace: the auth token this very plugin is
+        # handed, the identity ext-auth asserts once it has verified a key,
+        # and anything added under it later.
+        "X-GPUStack-Auth-Token",
+        "x-gpustack-access-key",
+        "X-GPUStack-Something-New",
+    ],
+)
+def test_a_header_that_carries_a_credential_is_refused(header):
+    with pytest.raises(ValueError, match="carries a credential"):
+        attribution_headers(_cfg({"attributionHeaders": [{"header": header}]}))
+
+
+def test_the_refusal_names_the_entry_and_says_why():
+    # "Which field" alone does not tell an operator what to change: the
+    # entry's location and the reason are both in the message.
+    with pytest.raises(ValueError, match="attributionHeaders.1: .*'Cookie'"):
+        attribution_headers(
+            _cfg(
+                {
+                    "attributionHeaders": [
+                        {"header": "user-agent"},
+                        {"header": "Cookie"},
+                    ]
+                }
+            )
+        )
+
+
+def test_every_header_the_gateway_trusts_is_in_the_refused_namespace():
+    # The standard credential carriers are refused by name and GPUStack's own
+    # headers by namespace. A header the gateway trusts that is spelled
+    # outside that namespace would not be refused, so this fails when one is
+    # added rather than letting it slip through.
+    from gpustack.api import auth
+
+    trusted = [
+        value
+        for name, value in vars(auth).items()
+        if name.startswith("GATEWAY_") and name.endswith("_HEADER")
+    ]
+
+    assert trusted
+    for header in trusted:
+        assert header.lower().startswith("x-gpustack-")
+
+
 def test_default_list_is_a_copy():
     # A caller mutating what it got back must not move the module default.
     attribution_headers(None)[0]["header"] = "x-other"
