@@ -630,6 +630,47 @@ async def test_model_env_vram_claim_overrides_the_estimate(config):
 
 
 @pytest.mark.asyncio
+async def test_model_env_vram_claim_scales_the_split_proportions(config):
+    """
+    GPUSTACK_MODEL_VRAM_CLAIM scales a split estimate's per-GPU claims to
+    the declared total while keeping the split proportions: the estimator
+    totals the split at 40 GiB, whose GPU 2 share does not fit, and the
+    declared 25 GiB brings every share down proportionally.
+    """
+    worker, mis = _occupied_gpu_2_worker()
+    claim = _claim_side_effect(
+        _single_gpu_estimate(40 * GiB),
+        lambda weights: _split_full_estimate(weights, 40 * GiB),
+    )
+
+    _, candidates = await _select_candidates(
+        [worker],
+        mis,
+        claim,
+        backend_parameters=["--tensor-split=0.25,0.25,1,1"],
+        cpu_offloading=False,
+        env={"GPUSTACK_MODEL_VRAM_CLAIM": str(25 * GiB)},
+    )
+
+    expected_candidates = [
+        {
+            "offload_layers": TOTAL_LAYERS,
+            "worker_id": worker.id,
+            "gpu_indexes": [0, 1, 2, 3],
+            "vram": {
+                0: 2684354560,
+                1: 2684354560,
+                2: 10737418240,
+                3: 10737418240,
+            },
+            "ram": RAM_CLAIM,
+            "tensor_split": None,
+        }
+    ]
+    compare_candidates(candidates, expected_candidates)
+
+
+@pytest.mark.asyncio
 async def test_model_env_vram_claim_absent_keeps_the_estimate(config):
     """Without GPUSTACK_MODEL_VRAM_CLAIM the estimator's claim decides."""
     worker = linux_nvidia_1_4090_24gx1()
