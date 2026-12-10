@@ -68,7 +68,11 @@ from gpustack.gateway.utils import ensure_wasm_plugin, route_ingress_names_for_p
 from gpustack.schemas.api_keys import ApiKey, PermissionScope
 from gpustack.schemas.config import GatewayModeEnum
 from gpustack.schemas.model_routes import AccessPolicyEnum, ModelRoute
-from gpustack.schemas.principals import Principal, PrincipalType
+from gpustack.schemas.principals import (
+    Principal,
+    PrincipalType,
+    resolve_request_priority,
+)
 from gpustack.security import gateway_digest, is_legacy_token_access_key
 from gpustack.server.bus import EventType, event_field
 from gpustack.server.db import async_session
@@ -84,8 +88,9 @@ logger = logging.getLogger(__name__)
 # entry as a key entry that carries the flag errs toward leaving room -- which
 # is the direction that matters, since the cost of underestimating is a refused
 # write rather than a smaller table. The two policy values render to the same
-# width, so one rule size covers both.
-KEY_ENTRY_BYTES = 135
+# width, so one rule size covers both. The key figure also covers a request
+# priority: ``"priority":2147483647`` is the widest it can render.
+KEY_ENTRY_BYTES = 160
 MATCH_RULE_BYTES = 170
 
 # The route policies whose authorization verdict the gateway can reproduce from
@@ -124,7 +129,7 @@ def split_cr_budget(budget: int, public_route_count: int) -> Tuple[int, int]:
     policy that got one, rested on there being orders of magnitude fewer routes
     than keys. AUTHED is the default policy, so that premise is gone: at ~170
     bytes a rule against the default 1.1 MB budget, 2000 routes cut the key
-    table by about 41% and ~6500 reduce it to nothing.
+    table by about 30% and ~6800 reduce it to nothing.
 
     What settles the order is that the two overflows are not equivalent:
 
@@ -322,6 +327,15 @@ async def build_local_auth_tables(
     is the same write, on the same immediate flush, as withdrawing the entry --
     see :func:`gateway_key_unrestricted`.
 
+    An entry may also carry ``priority``, the caller's inference request
+    priority with the key's grant resolved against its owner's default. The
+    plugin reads it from the entry on every request rather than from a marker,
+    so a priority changed here takes effect on the next request. It decides
+    only how soon a request is scheduled, never whether it is admitted, so
+    nothing about it is security-sensitive: a stale copy costs a caller the
+    wrong place in a queue until the next pass, and an absent one costs it the
+    engine's baseline.
+
     Excluded, and each for its own reason:
 
     * **SYSTEM principals.** Not merely a CR-exposure concern. A cluster's
@@ -369,7 +383,10 @@ async def build_local_auth_tables(
     # :func:`gateway_key_unrestricted` folds into one bit; only their emptiness
     # is read, never their contents. ``Principal.kind`` is selected as well as
     # filtered on because that predicate needs the value, not just the
-    # exclusion the WHERE below already applies.
+    # exclusion the WHERE below already applies. Both request priorities are
+    # selected because the entry carries the grant resolved against the
+    # owner's default, and the grant alone cannot say whether a key with
+    # none of it inherits one.
     statement = (
         select(
             ApiKey.id,
@@ -380,7 +397,9 @@ async def build_local_auth_tables(
             ApiKey.is_custom,
             ApiKey.scope,
             ApiKey.allowed_model_names,
+            ApiKey.request_priority,
             Principal.kind,
+            Principal.request_priority,
         )
         .join(Principal, Principal.id == ApiKey.user_id)
         .where(
@@ -428,7 +447,9 @@ async def build_local_auth_tables(
         is_custom,
         scope,
         allowed_model_names,
+        key_priority,
         principal_kind,
+        user_priority,
     ) in rows:
         publishable = gateway_digest_publishable(is_custom, digest)
         if not publishable and not gateway_ref_eligible(is_custom):
@@ -460,6 +481,11 @@ async def build_local_auth_tables(
         # bytes of the shared budget per entry to say what silence says.
         if gateway_key_unrestricted(scope, allowed_model_names, principal_kind):
             entry["unrestricted"] = True
+        # Emitted only when one is configured, like ``unrestricted``: absent
+        # already means "no priority" to the plugin.
+        priority = resolve_request_priority(key_priority, user_priority)
+        if priority is not None:
+            entry["priority"] = priority
         if publishable:
             gateway_digest_value = gateway_digest(digest)
             if gateway_digest_value is None:
@@ -647,6 +673,9 @@ class GatewayAuthReconciler:
         # that just restarted may be the one that missed the deletion.
         self._flush_now.set()
         await asyncio.gather(
+            # Keys are an input too, not just members: a priority granted to
+            # or revoked from one changes its entry, in the lowering direction
+            # included, so the change has to reach the tables promptly.
             self._watch(ApiKey, "api_key"),
             # Principals are an input too, not just an owner: deactivating one,
             # or deleting it outside the ORM's cascade, takes its keys out of

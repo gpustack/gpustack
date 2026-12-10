@@ -45,6 +45,10 @@ UI 还将密码长度限制为 6–64 个字符。
 4. 根据需要更新属性。
 5. 单击 `Save` 按钮。
 
+## 请求优先级 { #request-priority }
+
+平台管理员可以通过 API 为用户设置默认的**推理请求优先级**：即用户上的 `request_priority` 字段，一个非负整数，数值越大表示越紧急。它决定该用户的请求在同一模型等待队列中的顺序。API 密钥可以为其自身的请求覆盖该值；优先级如何解析以及在哪里生效，请参阅[API 密钥管理](api-key-management.md#request-priority)。
+
 ## 停用用户 { #deactivate-user }
 
 1. 进入 `Users` 页面。

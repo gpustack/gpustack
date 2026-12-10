@@ -56,6 +56,15 @@ class ApiKey(ApiKeyBase, BaseModelMixin, table=True):
     )
     id: Optional[int] = Field(default=None, primary_key=True)
     access_key: str = Field(unique=True, index=True)
+    # The inference request priority granted to this key, overriding its
+    # owner's default; NULL means no grant, and the key inherits it. Declared
+    # here rather than on ``ApiKeyUpdate``, which ``ApiKeyBase`` extends, so
+    # that it is outside the key's create and update payloads: a priority is a
+    # place in a queue other callers are waiting in, and is granted by an
+    # administrator rather than chosen by the key's owner.
+    request_priority: Optional[int] = Field(
+        default=None, sa_column=Column(Integer, nullable=True)
+    )
     hashed_secret_key: str = Field(unique=True)
     # Second verifier for the *same* plaintext, ``sha256$<salt>$<hash>``, issued
     # only for secrets this server generated (see
@@ -161,6 +170,10 @@ class ApiKeyPublic(ApiKeyBase):
     # the wire/UI typically renders this as "Global" or "All
     # Organizations".
     owner_principal_id: Optional[int] = None
+    # The priority granted to the key, ``None`` when it inherits its owner's
+    # default. Read with the key, like ``owner_principal_id``; the only way
+    # to change it is the administrator-only request-priority endpoint.
+    request_priority: Optional[int] = None
     created_at: datetime
     updated_at: datetime
     expires_at: Optional[datetime] = None

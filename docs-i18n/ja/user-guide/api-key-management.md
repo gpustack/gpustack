@@ -52,6 +52,44 @@ GPUStack は API キーによる認証に対応しています。各 GPUStack �
 
     変更は 1 分以内に有効になります。
 
+## リクエスト優先度 { #request-priority }
+
+ユーザー、またはそのユーザーの API キーのいずれかに、**推論リクエスト優先度**を持たせることができます。これは 0 以上の整数で、値が大きいほど緊急度が高いことを意味します。レイテンシに敏感な呼び出し元や業務上重要な呼び出し元を、同じモデルを共有するバックグラウンド処理より前に並べることができます。
+
+- ユーザーのデフォルトはそのユーザーの `request_priority` で、プラットフォーム管理者が API から設定します。
+- API キーには、その所有者のデフォルトを上書きする優先度を**付与**できます。付与された優先度は、そのキーで行われるリクエストにのみ適用されます。付与のないキーはデフォルトを継承します。
+- 付与は専用のエンドポイントから行われ、呼び出せるのはプラットフォーム管理者のみです。キーの作成・更新エンドポイントには優先度のフィールドがないため、キーの所有者が自分で設定することはできません。優先度は他の呼び出し元も待っているキューの中での位置であるため、自分で選ぶものではなく付与されるものです。
+- 優先度が設定されていない場合、リクエストはこれまでどおりエンジン自身のベースラインでスケジューリングされます。
+- キーの優先度はキーとともに `request_priority` として返されます。`null` は所有者のデフォルトを継承することを意味します。キーを参照できる人なら誰でも読み取れますが、変更できるのはプラットフォーム管理者のみです。
+- 優先度が適用されるのは API ゲートウェイです。ゲートウェイが無効で、GPUStack Server に直接届くリクエストは優先度付けされません。
+
+優先度は vLLM と SGLang のデプロイに適用され、かつデプロイメントがエンジン自身のバックエンドパラメーターで優先度スケジューリングを有効にしている場合に限られます。GPUStack が代わりに有効にすることはないため、エンジンのデフォルトのスケジューリング動作はそのまま維持されます。
+
+- vLLM: `--scheduling-policy priority` (vLLM 0.9.2 以降)
+- SGLang: `--enable-priority-scheduling` (SGLang 0.5.3 以降)
+
+このパラメーターがないデプロイはデフォルトのスケジューリングのままとなり、その呼び出し元に割り当てられた優先度は適用されません。リクエスト自体は通常どおり処理されます。その他のバックエンドは優先度を無視します。
+
+すでに稼働中のデプロイは、インスタンスを再起動するまで以前のスケジューリングのまま動作します。パラメーターを追加した後はインスタンスを再起動してください。
+
+優先度が決めるのは、待機中のリクエストがスケジューリングされる順序だけです。モデルへのアクセス権を与えるものではなく、エンジン自身のスケジューラーの動作を超えて実行中のリクエストを横取りすることもありません。
+
+```bash
+# Give a user a default priority of 10.
+curl -X PUT -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  http://127.0.0.1:80/v1/users/2 \
+  -d '{"username": "alice", "full_name": "Alice", "is_admin": false, "is_active": true, "request_priority": 10}'
+
+# Grant one of their API keys a higher priority. Setting it again replaces it.
+curl -X PUT -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  http://127.0.0.1:80/v1/api-keys/42/request-priority \
+  -d '{"priority": 50}'
+
+# Revoke it; the key goes back to inheriting the user's default.
+curl -X DELETE -H "Authorization: Bearer $TOKEN" \
+  http://127.0.0.1:80/v1/api-keys/42/request-priority
+```
+
 ## API キーの削除 { #delete-api-key }
 
 1. `Access Control` > `API Keys` ページに移動します。

@@ -22,6 +22,7 @@ from gpustack.api.auth import (
     GATEWAY_ASSERTED_ACCESS_KEY_HEADER,
     GATEWAY_ASSERTED_KEY_REF_HEADER,
     GATEWAY_AUTH_TOKEN_HEADER,
+    GATEWAY_REQUEST_PRIORITY_HEADER,
 )
 from gpustack.gateway import (
     ai_statistics_override,
@@ -445,6 +446,7 @@ class TestTransformerPlugin:
             GATEWAY_AUTH_TOKEN_HEADER,
             GATEWAY_ASSERTED_ACCESS_KEY_HEADER,
             GATEWAY_ASSERTED_KEY_REF_HEADER,
+            GATEWAY_REQUEST_PRIORITY_HEADER,
         } <= removed
 
     def test_runs_before_ext_auth(self):

@@ -19,10 +19,11 @@ from gpustack.gateway.utils import (
     model_ai_proxy_plugin_spec,
     model_ai_proxy_provider_id,
     provider_id_prefix,
+    request_priority_target,
 )
 
 from gpustack.schemas.model_provider import ModelProvider
-from gpustack.schemas.models import Model
+from gpustack.schemas.models import Model, RoleSpec
 
 ROUTE_A = "default/ai-route-route-1.internal"
 ROUTE_A_FALLBACK = "default/ai-route-route-1.fallback.internal"
@@ -657,3 +658,250 @@ def test_none_config_and_default_config_are_tolerated():
         (None, (ROUTE_B,), ()),
         ("gpustack-model-5", (), ("model-5-1.static",)),
     ]
+
+
+def test_request_priority_target_is_only_written_when_the_engine_takes_one():
+    targeted = ai_proxy_model_provider_config(
+        "gpustack-model-7", request_priority_target="vllm"
+    )
+
+    assert targeted["requestPriorityTarget"] == "vllm"
+    # Absent rather than empty: an empty value is not one ai-proxy recognises,
+    # and it would log the provider up as misconfigured on every parse.
+    assert "requestPriorityTarget" not in ai_proxy_model_provider_config(
+        "gpustack-model-7"
+    )
+
+
+def test_a_group_carries_its_request_priority_target():
+    providers, _rules = model_ai_proxy_plugin_spec(
+        groups=[
+            ModelAIProxyGroup(
+                model_id=9,
+                service_names={"model-9-1.static"},
+                request_priority_target="sglang",
+            )
+        ]
+    )
+
+    assert providers[0]["requestPriorityTarget"] == "sglang"
+
+
+def _model(backend, roles=None, **overrides):
+    fields = dict(
+        id=7,
+        name="llama",
+        source="local_path",
+        local_path="/models/llama",
+        backend=backend,
+        backend_version="0.11.0",
+        backend_parameters=[],
+        replicas=1,
+        cluster_id=3,
+        roles=roles,
+    )
+    fields.update(overrides)
+    return Model(**fields)
+
+
+# The parameters that turn priority scheduling on in each engine family.
+def _turned_on(backend):
+    if backend == "vLLM":
+        return ["--scheduling-policy", "priority"]
+    if backend == "SGLang":
+        return ["--enable-priority-scheduling"]
+    return []
+
+
+@pytest.mark.parametrize(
+    "backend, backend_families, expected",
+    [
+        # Left on the engine's default: no priority is carried in.
+        ("vLLM", None, None),
+        ("SGLang", None, None),
+        ("MindIE", None, None),
+        ("llama-box", None, None),
+        # An independent backend is known by the family it declares, but the
+        # form ai-proxy translates into is the built-in engine's, so none is
+        # delivered.
+        ("vendor-vllm", {"vendor-vllm": "vLLM"}, None),
+        ("vendor-engine", {"vendor-engine": "MindIE"}, None),
+    ],
+)
+def test_an_ordinary_deployment_is_scheduled_by_its_own_engine(
+    backend, backend_families, expected
+):
+    """ai-proxy can only translate a priority for an engine whose form it
+    knows; anything else must get no target, or the request would carry a
+    member that engine may reject."""
+    assert request_priority_target(_model(backend), backend_families) == expected
+
+
+@pytest.mark.parametrize(
+    "overrides, expected",
+    [
+        # GPUStack does not turn the policy on: a deployment that names none
+        # runs the engine's default, which refuses a non-zero priority.
+        ({}, None),
+        # Turned on by the operator, in either spelling, or by the run command
+        # the engine is started with.
+        ({"backend_parameters": ["--scheduling-policy", "priority"]}, "vllm"),
+        ({"backend_parameters": ["--scheduling_policy=priority"]}, "vllm"),
+        ({"run_command": "vllm serve --scheduling-policy priority"}, "vllm"),
+        # Pinned to another policy: vLLM rejects a non-zero priority there, so
+        # none may be carried into the request.
+        ({"backend_parameters": ["--scheduling-policy", "fcfs"]}, None),
+        ({"backend_parameters": ["--scheduling-policy=fcfs"]}, None),
+        ({"backend_parameters": ["--scheduling_policy", "fcfs"]}, None),
+        ({"run_command": "vllm serve --scheduling_policy fcfs"}, None),
+        # The deployment's own flags come after its run command, so they are
+        # the ones the engine runs with.
+        (
+            {
+                "run_command": "vllm serve --scheduling-policy priority",
+                "backend_parameters": ["--scheduling-policy", "fcfs"],
+            },
+            None,
+        ),
+        # Not known to take a priority.
+        ({"backend_parameters": ["--scheduling-policy", "priority", "--omni"]}, None),
+    ],
+)
+def test_a_vllm_engine_gets_a_target_only_if_priority_scheduling_is_turned_on(
+    overrides, expected
+):
+    """The gateway must not deliver a priority the engine will refuse, and
+    does not switch the policy on for the operator: the engine is asked only
+    when its own deployment did."""
+    assert request_priority_target(_model("vLLM", **overrides)) == expected
+
+
+@pytest.mark.parametrize(
+    "backend_parameters, expected",
+    [
+        ([], None),
+        (["--enable-priority-scheduling"], "sglang"),
+        (["--enable_priority_scheduling"], "sglang"),
+        (["--enable-priority-scheduling=true"], "sglang"),
+        (["--enable-priority-scheduling", "false"], None),
+        (
+            ["--enable-priority-scheduling=false", "--enable-priority-scheduling"],
+            "sglang",
+        ),
+        (["--enable-priority-scheduling", "--enable-priority-scheduling=0"], None),
+    ],
+)
+def test_an_sglang_engine_gets_a_target_only_if_priority_scheduling_is_turned_on(
+    backend_parameters, expected
+):
+    """SGLang drops a priority unless the deployment turned scheduling by it
+    on; the last value of the flag is the one the engine runs with."""
+    assert (
+        request_priority_target(_model("SGLang", backend_parameters=backend_parameters))
+        == expected
+    )
+
+
+def test_an_sglang_engine_reads_the_flag_from_its_run_command():
+    assert (
+        request_priority_target(
+            _model(
+                "SGLang",
+                run_command="python -m sglang.launch_server --enable-priority-scheduling",
+            )
+        )
+        == "sglang"
+    )
+
+
+def test_an_sglang_engines_own_flag_beats_its_run_commands():
+    """The deployment's flags are passed after its run command, so they are
+    the ones the engine runs with: turned off there, a run command that
+    happens to carry the flag does not make the engine priority-scheduled."""
+    assert (
+        request_priority_target(
+            _model(
+                "SGLang",
+                backend_parameters=["--enable-priority-scheduling", "false"],
+                run_command="python -m sglang.launch_server --enable-priority-scheduling",
+            )
+        )
+        is None
+    )
+
+
+def test_an_engine_roles_own_parameters_decide_for_it():
+    """A role's overrides are the engine's: prefill left on the engine's
+    default inside an otherwise priority-scheduled group leaves that group
+    untranslated."""
+
+    def engine(name, parameters):
+        return RoleSpec(
+            name=name,
+            backend="vLLM",
+            backend_version="0.11.0",
+            backend_parameters=parameters,
+        )
+
+    on = ["--scheduling-policy", "priority"]
+
+    both_on = _model(
+        "vLLM Router",
+        roles=[RoleSpec(name="router"), engine("prefill", on), engine("decode", on)],
+    )
+    assert request_priority_target(both_on) == "vllm"
+
+    for name, parameters in (
+        ("prefill", ["--scheduling-policy", "fcfs"]),
+        ("decode", None),
+    ):
+        engines = {"prefill": engine("prefill", on), "decode": engine("decode", on)}
+        engines[name] = engine(name, parameters)
+        model = _model(
+            "vLLM Router", roles=[RoleSpec(name="router"), *engines.values()]
+        )
+        assert request_priority_target(model) is None
+
+
+@pytest.mark.parametrize(
+    "router, prefill, decode, expected",
+    [
+        ("vLLM Router", "vLLM", "vLLM", "vllm"),
+        ("SGLang Router", "SGLang", "SGLang", "sglang"),
+        # A router of a priority-aware family forwards to engines that are
+        # not: it does not schedule, so it gets no say.
+        ("vLLM", "MindIE", "MindIE", None),
+        # Mixed engines: right for some members of the group is wrong for
+        # the others, so neither is told.
+        ("vLLM Router", "vLLM", "SGLang", None),
+        ("vLLM Router", "vLLM", "MindIE", None),
+        # A role with no backend of its own inherits the deployment's.
+        ("SGLang", None, None, "sglang"),
+    ],
+)
+def test_a_disaggregated_deployment_is_scheduled_by_its_engines(
+    router, prefill, decode, expected
+):
+    def role(name, backend):
+        # A role that names a backend owns its parameters too, so each engine
+        # is the one that turned the policy on for itself.
+        return RoleSpec(
+            name=name,
+            backend=backend,
+            backend_version="0.11.0" if backend == "vLLM" else None,
+            backend_parameters=_turned_on(backend) or None,
+        )
+
+    model = _model(
+        router,
+        backend_parameters=(
+            ["--enable-priority-scheduling"] if (prefill or decode) is None else []
+        ),
+        roles=[
+            RoleSpec(name="router"),
+            role("prefill", prefill) if prefill else RoleSpec(name="prefill"),
+            role("decode", decode) if decode else RoleSpec(name="decode"),
+        ],
+    )
+
+    assert request_priority_target(model) == expected
