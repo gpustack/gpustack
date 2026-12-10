@@ -20,10 +20,13 @@ Three things this module has to get right, in order of consequence:
 * **Rows live in two tables.** Rows past ``USAGE_DETAILS_RETENTION_MONTHS``
   are moved to ``model_usage_details_archive``; the move is a transaction, so
   an id is in exactly one table at a time and the UNION below never
-  duplicates. A range that starts before the cutoff reads both — a sweep
-  that has not run yet (or a server that just started) leaves due rows in
-  the hot table, so "old enough to be archived" cannot be read as "is
-  archived". A range inside the window reads the hot table alone.
+  duplicates. The sweep moves rows by timestamp, so on the cutoff's own day
+  the earlier rows may already be in the archive while the later ones are
+  still hot — and a sweep that has not run yet (or a server that just
+  started) leaves due rows in the hot table. "Old enough to be archived"
+  therefore cannot be read as "is archived": a range that starts on or
+  before the cutoff's date reads both tables, and only a range wholly inside
+  the window reads the hot table alone.
 
 * **A detail row names an API key, and the trail is a management view.** It
   is open only to callers who may see a whole Org's usage — a platform
@@ -35,6 +38,7 @@ Three things this module has to get right, in order of consequence:
   apart on who gets in.
 """
 
+import json
 import logging
 from dataclasses import dataclass
 from functools import partial
@@ -162,7 +166,6 @@ _ROW_COLUMNS = (
     "cluster_name",
     "api_key_id",
     "api_key_name",
-    "access_key",
     "api_key_is_custom",
     "prompt_token_count",
     "completion_token_count",
@@ -440,9 +443,12 @@ def _build_statements(
         return clauses + _date_conditions(params, model)
 
     hot = _row_select(ModelUsageDetails, False, conditions(ModelUsageDetails))
-    # Rows dated before the cutoff may sit in either table until the sweep
-    # moves them; rows dated after it can only be in the hot one.
-    includes_archive = params.start_date < archive_cutoff().date()
+    # The sweep moves rows by timestamp, so on the cutoff's own day part of
+    # the rows may already be in the archive and part still in the hot table,
+    # and a sweep that has not run yet leaves due rows where they are. The
+    # boundary date therefore reads both tables as well; rows dated after it
+    # can only be in the hot one.
+    includes_archive = params.start_date <= archive_cutoff().date()
     if includes_archive:
         base = hot.union_all(
             _row_select(
@@ -580,7 +586,6 @@ def _build_item(row: Any, org_info_by_id: Dict[int, tuple]) -> UsageDetailsItem:
             name=row.api_key_name,
             user_id=row.user_id,
             user_name=row.user_name,
-            access_key=row.access_key,
         ),
         user=entity(row.user_id, name=row.user_name),
         organization=entity(
@@ -603,7 +608,12 @@ def _build_item(row: Any, org_info_by_id: Dict[int, tuple]) -> UsageDetailsItem:
 
 
 async def _org_info_for(session, rows) -> Dict[int, tuple]:
-    ids = [r.consumer_principal_id for r in rows if r.consumer_principal_id is not None]
+    # A page repeats the same few tenants on most of its rows.
+    ids = list(
+        dict.fromkeys(
+            r.consumer_principal_id for r in rows if r.consumer_principal_id is not None
+        )
+    )
     if not ids:
         return {}
     return await _organization_info_by_id(session, ids)
@@ -661,20 +671,29 @@ def _mark_deleted(options: List[UsageDetailsEntity], existing: set) -> None:
 async def _tag_options(session, tags_column: Any) -> List[UsageDetailsTagOption]:
     """Every ``key: value`` tag pair that appears in the visible rows.
 
-    Distinct tag documents, flattened into pairs here: DISTINCT over the
-    column is portable, DISTINCT over key/value pairs is not (jsonb_each /
-    JSON_TABLE exist on one side only). The set of distinct tag
-    combinations is the set of distinct clients, not of requests, so it
-    stays small next to the row count.
+    The distinct documents are taken as text: DISTINCT over a JSON column is
+    not portable (PostgreSQL's ``json`` has no equality operator, and
+    jsonb_each / JSON_TABLE exist on one side only), while one document always
+    renders as one text within a column. DISTINCT over key/value pairs is not
+    an option either, so the pairs are flattened here. The set of distinct tag
+    combinations is the set of distinct clients, not of requests, so it stays
+    small next to the row count.
     """
     tag_rows = await _get_rows(
-        session, select(tags_column).where(tags_column.is_not(None)).distinct()
+        session,
+        select(cast(tags_column, String).label("tags"))
+        .where(tags_column.is_not(None))
+        .distinct(),
     )
-    # Each row is a one-column Row; unpack it so the JSON document, not the
-    # Row wrapper (whose ``items`` is its own method), is what gets iterated.
     tags: Dict[tuple, UsageDetailsTagOption] = {}
     for (document,) in tag_rows:
-        for key, value in (document or {}).items():
+        # Each row is a one-column Row; unpack it so the JSON text, not the
+        # Row wrapper (whose ``items`` is its own method), is what is parsed.
+        # A row written with no tags holds JSON ``null`` rather than SQL NULL
+        # (the ORM stores a Python ``None`` that way), so ``IS NOT NULL`` does
+        # not filter it and the parsed document is nothing to iterate.
+        pairs = (json.loads(document) or {}) if document else {}
+        for key, value in pairs.items():
             tags.setdefault((key, value), UsageDetailsTagOption(key=key, value=value))
     return list(tags.values())
 

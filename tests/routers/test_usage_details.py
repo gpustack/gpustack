@@ -131,7 +131,14 @@ def test_an_ordinary_user_is_refused_whatever_scope_they_ask_for(make_ctx):
 
 @pytest.mark.parametrize(
     "start,expects_archive",
-    [(date(2026, 5, 31), True), (date(2026, 6, 1), False), (date(2026, 11, 1), False)],
+    [
+        (date(2026, 5, 31), True),
+        # The boundary date reads both: the sweep moves rows by timestamp, so
+        # part of that day may already be in the archive.
+        (date(2026, 6, 1), True),
+        (date(2026, 6, 2), False),
+        (date(2026, 11, 1), False),
+    ],
 )
 def test_only_a_range_past_the_cutoff_reads_the_archive(
     monkeypatch, start, expects_archive
@@ -404,7 +411,6 @@ def _row(**overrides):
         "user_name": "alice",
         "api_key_id": 4,
         "api_key_name": "key",
-        "access_key": "ak",
         "provider_name": None,
         "provider_type": None,
         "cluster_name": "c1",
@@ -426,7 +432,10 @@ def test_item_duration_is_derived_from_the_two_stamps():
     assert item.total_tokens == 15
     assert item.archived is True
     assert item.organization.name == "acme" and item.organization.deleted is False
-    assert item.api_key.access_key == "ak"
+    # The key is named by id and name; its access key is half of a bearer
+    # credential and is not on the response.
+    assert item.api_key.id == 4 and item.api_key.name == "key"
+    assert "access_key" not in item.api_key.model_dump()
     assert item.ttft_ms == 120
 
 

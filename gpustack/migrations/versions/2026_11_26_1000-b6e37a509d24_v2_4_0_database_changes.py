@@ -38,6 +38,11 @@ Bundles the pre-release schema changes for v2.4.0:
    e.g. the user agent) as a JSON object. The keys are whatever the operator
    configured, so they are data rather than columns. Nullable, no backfill.
 
+6. Indexes on both per-request tables for the reads the audit list and a
+   user's own requests make: every one is bounded by the required date range,
+   and then narrowed to one consumer tenant or to one user. ``date``;
+   ``(consumer_principal_id, date)``; ``(user_id, date)``.
+
 Revision ID: b6e37a509d24
 Revises: f8c4a291bd65
 Create Date: 2026-11-26 10:00:00.000000
@@ -48,9 +53,8 @@ from typing import Sequence, Union
 
 from alembic import op
 import sqlalchemy as sa
-from sqlalchemy.dialects import postgresql
 
-from gpustack.migrations.utils import column_exists, table_exists
+from gpustack.migrations.utils import column_exists, index_exists, table_exists
 
 revision: str = 'b6e37a509d24'
 down_revision: Union[str, None] = 'f8c4a291bd65'
@@ -91,9 +95,11 @@ def upgrade() -> None:
     _upgrade_usage_details_request_path()
     _upgrade_usage_details_request_method()
     _upgrade_usage_details_tags()
+    _upgrade_usage_details_indexes()
 
 
 def downgrade() -> None:
+    _downgrade_usage_details_indexes()
     _downgrade_usage_details_tags()
     _downgrade_usage_details_request_method()
     _downgrade_usage_details_request_path()
@@ -212,18 +218,16 @@ def _downgrade_usage_details_request_method() -> None:
 
 
 def _upgrade_usage_details_tags() -> None:
-    # JSONB on PostgreSQL / openGauss and JSON on MySQL / OceanBase: the two
-    # connect under two dialect names, both of which support their variant.
-    # JSONB rather than JSON on the PostgreSQL side because the meta endpoint
-    # takes DISTINCT over this column and the ``json`` type has no equality
-    # operator there. No backfill, for the same reason as ``request_path``.
-    bind = op.get_bind()
-    json_type = postgresql.JSONB() if bind.dialect.name == "postgresql" else sa.JSON()
+    # The same JSON type as every other JSON column, on every supported
+    # database. The filter options take their DISTINCT over the column cast to
+    # text rather than over the JSON value, so nothing here depends on the
+    # database having an equality operator for JSON (PostgreSQL's ``json`` has
+    # none). No backfill, for the same reason as ``request_path``.
     for table_name in _DETAIL_TABLES:
         if not table_exists(table_name) or column_exists(table_name, 'tags'):
             continue
         with op.batch_alter_table(table_name, schema=None) as batch_op:
-            batch_op.add_column(sa.Column('tags', json_type, nullable=True))
+            batch_op.add_column(sa.Column('tags', sa.JSON(), nullable=True))
 
 
 def _downgrade_usage_details_tags() -> None:
@@ -231,3 +235,33 @@ def _downgrade_usage_details_tags() -> None:
         if table_exists(table_name) and column_exists(table_name, 'tags'):
             with op.batch_alter_table(table_name, schema=None) as batch_op:
                 batch_op.drop_column('tags')
+
+
+# Name suffix → columns. A read is always bounded by the date range and then
+# narrowed to one consumer tenant (the audit list for an Org) or to one user
+# (their own requests); the platform-wide read has the date column alone.
+_DETAIL_INDEXES = (
+    ('date', ['date']),
+    ('consumer_date', ['consumer_principal_id', 'date']),
+    ('user_date', ['user_id', 'date']),
+)
+
+
+def _upgrade_usage_details_indexes() -> None:
+    for table_name in _DETAIL_TABLES:
+        if not table_exists(table_name):
+            continue
+        for suffix, columns in _DETAIL_INDEXES:
+            name = f'ix_{table_name}_{suffix}'
+            if not index_exists(table_name, name):
+                op.create_index(name, table_name, columns)
+
+
+def _downgrade_usage_details_indexes() -> None:
+    for table_name in _DETAIL_TABLES:
+        if not table_exists(table_name):
+            continue
+        for suffix, _ in _DETAIL_INDEXES:
+            name = f'ix_{table_name}_{suffix}'
+            if index_exists(table_name, name):
+                op.drop_index(name, table_name=table_name)
