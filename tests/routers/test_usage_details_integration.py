@@ -342,7 +342,8 @@ async def test_items_carry_the_audit_fields_the_page_shows(app_and_engine):
     assert item["time"].startswith("2026-11-01T12:00:00")
     assert item["input_tokens"] == 0 and item["total_tokens"] == 0
     assert item["route"]["id"] == 101 and item["route"]["deleted"] is True
-    assert item["api_key"]["id"] == 201 and item["api_key"]["access_key"] == "ak201"
+    assert item["api_key"]["id"] == 201 and item["api_key"]["name"] == "key-201"
+    assert "access_key" not in item["api_key"]
     assert item["organization"]["id"] == 10
     assert item["organization"]["name"] == "acme"
 

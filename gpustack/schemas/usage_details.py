@@ -225,10 +225,8 @@ class UsageDetailsEntity(BaseModel):
     name: Optional[str] = None
     user_id: Optional[int] = None
     user_name: Optional[str] = None
-    # API keys only: the key's public identifier (what the bearer presents),
-    # carried so the audit page can show the same label the Usage page does.
-    # Never the secret.
-    access_key: Optional[str] = None
+    # The key's access key is not here: it is half of a bearer credential,
+    # and the page names a key by id and name alone.
     deleted: bool = False
 
 

@@ -8,6 +8,7 @@ database that already carries it.
 """
 
 import importlib.util
+from datetime import date
 from pathlib import Path
 from unittest.mock import MagicMock
 
@@ -59,6 +60,7 @@ def migration(monkeypatch):
     # the call counts this file asserts on.
     monkeypatch.setattr(module, "table_exists", lambda name: name in TABLES)
     monkeypatch.setattr(module, "column_exists", lambda *args: False)
+    monkeypatch.setattr(module, "index_exists", lambda *args: False)
     return module
 
 
@@ -213,18 +215,12 @@ def test_downgrade_drops_the_column_only_where_present(
         }
 
 
-@pytest.mark.parametrize(
-    "dialect_name,dialect",
-    [("postgresql", postgresql.dialect()), ("mysql", mysql.dialect())],
-)
-def test_tags_is_a_nullable_json_object(migration, monkeypatch, dialect_name, dialect):
-    """JSONB on the PostgreSQL dialect (DISTINCT over the column needs an
-    equality operator, which ``json`` lacks there), JSON on MySQL — nullable
-    on both tables either way."""
-    bind = MagicMock()
-    bind.dialect.name = dialect_name
-    monkeypatch.setattr(migration.op, "get_bind", lambda: bind)
-
+@pytest.mark.parametrize("dialect", [postgresql.dialect(), mysql.dialect()])
+def test_tags_is_the_same_json_type_on_every_dialect(migration, dialect):
+    """Plain JSON wherever it lands. The filter options take their DISTINCT
+    over the column cast to text, so nothing depends on the database having an
+    equality operator for JSON (PostgreSQL's ``json`` has none) or on a
+    dialect-specific type."""
     migration.upgrade()
 
     columns = _columns_named(migration, "tags")
@@ -232,7 +228,61 @@ def test_tags_is_a_nullable_json_object(migration, monkeypatch, dialect_name, di
     for column in columns:
         assert column.nullable
         ddl = str(CreateColumn(column).compile(dialect=dialect))
-        assert ("JSONB" if dialect_name == "postgresql" else "JSON") in ddl
+        assert "JSON" in ddl and "JSONB" not in ddl
+
+
+def test_every_read_of_the_detail_tables_is_indexed(migration):
+    """Each list is bounded by the required date range and then narrowed to
+    one consumer tenant or to one user, on the hot table and on the archive
+    alike."""
+    migration.upgrade()
+
+    created = {
+        (call.args[0], call.args[1], tuple(call.args[2]))
+        for call in migration.op.create_index.call_args_list
+    }
+
+    assert created == {
+        (f"ix_{table}_{suffix}", table, tuple(columns))
+        for table in TABLES
+        for suffix, columns in migration._DETAIL_INDEXES
+    }
+    for _, columns in migration._DETAIL_INDEXES:
+        # The range column leads every composite, or ends one that starts
+        # with the tenant it narrows to.
+        assert columns[-1] == "date"
+
+
+@pytest.mark.parametrize("exists", [True, False])
+def test_an_index_is_created_only_where_missing(migration, monkeypatch, exists):
+    monkeypatch.setattr(migration, "index_exists", lambda *args: exists)
+
+    migration.upgrade()
+
+    if exists:
+        migration.op.create_index.assert_not_called()
+    else:
+        assert migration.op.create_index.call_count == len(TABLES) * len(
+            migration._DETAIL_INDEXES
+        )
+
+
+def test_downgrade_drops_the_indexes(migration, monkeypatch):
+    monkeypatch.setattr(migration, "column_exists", lambda *args: True)
+    monkeypatch.setattr(migration, "index_exists", lambda *args: True)
+
+    migration.downgrade()
+
+    dropped = {
+        (call.args[0], call.kwargs["table_name"])
+        for call in migration.op.drop_index.call_args_list
+    }
+
+    assert dropped == {
+        (f"ix_{table}_{suffix}", table)
+        for table in TABLES
+        for suffix, _ in migration._DETAIL_INDEXES
+    }
 
 
 def _legacy_details_table(metadata, table_name):
@@ -242,6 +292,10 @@ def _legacy_details_table(metadata, table_name):
         sa.Column("id", sa.Integer, primary_key=True),
         sa.Column("completed", sa.Boolean, nullable=False),
         sa.Column("prompt_token_count", sa.Integer, nullable=False),
+        # What the indexes are built on.
+        sa.Column("date", sa.Date, nullable=False),
+        sa.Column("user_id", sa.Integer, nullable=True),
+        sa.Column("consumer_principal_id", sa.Integer, nullable=True),
     )
 
 
@@ -259,8 +313,22 @@ def test_backfill_runs_and_replays_on_a_real_database(table_name):
         conn.execute(
             sa.insert(metadata.tables[table_name]),
             [
-                {"id": 1, "completed": True, "prompt_token_count": 10},
-                {"id": 2, "completed": False, "prompt_token_count": 20},
+                {
+                    "id": 1,
+                    "completed": True,
+                    "prompt_token_count": 10,
+                    "date": date(2026, 11, 1),
+                    "user_id": 7,
+                    "consumer_principal_id": 7,
+                },
+                {
+                    "id": 2,
+                    "completed": False,
+                    "prompt_token_count": 20,
+                    "date": date(2026, 11, 2),
+                    "user_id": None,
+                    "consumer_principal_id": None,
+                },
             ],
         )
 
@@ -279,5 +347,14 @@ def test_backfill_runs_and_replays_on_a_real_database(table_name):
         )
     assert rows == {1: 200, 2: 500}
 
-    # Replaying must find the column and do nothing rather than fail.
+    with engine.connect() as conn:
+        index_names = {
+            index["name"] for index in sa.inspect(conn).get_indexes(table_name)
+        }
+    assert {
+        f"ix_{table_name}_{suffix}" for suffix, _ in module._DETAIL_INDEXES
+    } <= index_names
+
+    # Replaying must find the columns and the indexes and do nothing rather
+    # than fail.
     run_upgrade()

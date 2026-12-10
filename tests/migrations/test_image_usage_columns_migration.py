@@ -23,6 +23,7 @@ def migration(monkeypatch):
     monkeypatch.setattr(module, "op", MagicMock())
     monkeypatch.setattr(module, "table_exists", lambda name: True)
     monkeypatch.setattr(module, "column_exists", lambda *args: False)
+    monkeypatch.setattr(module, "index_exists", lambda *args: False)
     return module
 
 
