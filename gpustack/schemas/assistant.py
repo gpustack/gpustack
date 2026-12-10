@@ -4,6 +4,7 @@ Tool argument schemas live in server.assistant_tools.
 """
 
 from typing import Any, Annotated, List, Literal, Optional, Union
+from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -155,7 +156,10 @@ class AssistantMessage(BaseModel):
 class AssistantChatRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    messages: List[AssistantMessage] = Field(min_length=1)
+    conversation_id: Optional[UUID] = None
+    messages: List[AssistantMessage] = Field(
+        min_length=1, max_length=MAX_CONTEXT_MESSAGES, fail_fast=True
+    )
     context: Optional[AssistantContext] = None
     mentions: List[AssistantMention] = Field(default_factory=list, max_length=3)
     selection: AssistantModel
@@ -173,9 +177,9 @@ class AssistantChatRequest(BaseModel):
 
     @model_validator(mode="after")
     def validate_image_budget(self):
-        if sum(
-            len(image) for message in self.message_window for image in message.images
-        ) > (4 * MAX_IMAGE_URL_LENGTH):
+        if sum(len(image) for message in self.messages for image in message.images) > (
+            4 * MAX_IMAGE_URL_LENGTH
+        ):
             raise ValueError("Images exceed the conversation attachment limit")
         return self
 

@@ -5,6 +5,7 @@ from fastapi import APIRouter, Depends, Request
 from gpustack.routes import (
     api_keys,
     artifact_storage,
+    assistant,
     auth,
     cache_providers,
     cacerts,
@@ -387,6 +388,7 @@ worker_client_router.add_api_route(
 # Tenant-aware routers: any logged-in user can hit them; the handlers
 # filter by TenantContext (owner_principal_id / cluster visibility).
 tenant_routers = model_routers + [
+    {"router": assistant.router, "prefix": "/assistant", "tags": ["Assistant"]},
     {"router": resource_monitoring.router, "tags": ["Resource Monitoring"]},
     {
         "router": model_revisions.router,
