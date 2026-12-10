@@ -1394,7 +1394,7 @@ class MemFractionStaticCalculator:
         """
         Get the min GPU memory of input workers
         """
-        use_manual = self._model.gpu_selector is not None
+        use_manual = bool(self._model.gpu_selector and self._model.gpu_selector.gpu_ids)
         totals: List[int] = []
         for worker in workers:
             if not worker.status or not worker.status.gpu_devices:
@@ -1408,7 +1408,7 @@ class MemFractionStaticCalculator:
                     self._gpu_type, {}
                 ).get(worker.name)
 
-                if self._model.gpu_selector.gpus_per_replica:
+                if selected is not None and self._model.gpu_selector.gpus_per_replica:
                     allocatable = self._resource_view.allocatable(
                         worker, self._gpu_type
                     )

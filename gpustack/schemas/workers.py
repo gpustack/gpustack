@@ -7,6 +7,7 @@ from pydantic import (
     BaseModel,
     PositiveInt,
     field_validator,
+    model_validator,
     Field as PydanticField,
 )
 from urllib.parse import urlparse
@@ -179,6 +180,26 @@ class GPUDeviceStatus(GPUDeviceInfo):
     `WorkerStatus.topology_facts` is derived from these and is what the
     scheduler reads.
     """
+
+
+class GPUMaintenance(BaseModel):
+    enabled: bool = False
+    message: Optional[str] = None
+
+
+class GPUDeviceConfig(BaseModel):
+    uuid: Optional[str] = None
+    type: Optional[str] = None
+    index: Optional[int] = None
+    labels: Dict[str, str] = Field(default_factory=dict)
+    maintenance: Optional[GPUMaintenance] = None
+
+
+class GPUDeviceStatusPublic(GPUDeviceStatus):
+    model_config = ConfigDict(from_attributes=True)
+
+    labels: Dict[str, str] = Field(default_factory=dict)
+    maintenance: Optional[GPUMaintenance] = Field(default=None)
 
 
 GPUDevicesStatus = List[GPUDeviceStatus]
@@ -366,6 +387,10 @@ class WorkerStatus(SystemInfo):
         )
 
 
+class WorkerPublicStatus(WorkerStatus):
+    gpu_devices: Optional[List[GPUDeviceStatusPublic]] = Field(default=None)
+
+
 class WorkerStatusStored(BaseModel):
     advertise_address: Optional[str] = None
     hostname: str
@@ -463,6 +488,16 @@ class WorkerBase(WorkerCreate):
             "automatic selection."
         ),
     )
+    # Administrator-managed per-GPU control-plane configuration (labels and
+    # maintenance), stored separately from worker-reported status so frequent
+    # status flushes never overwrite operator changes.
+    gpu_device_configs: Optional[Dict[str, GPUDeviceConfig]] = Field(
+        default=None,
+        sa_column=Column(
+            pydantic_column_type(Dict[str, GPUDeviceConfig]), nullable=True
+        ),
+    )
+
     state: WorkerStateEnum = WorkerStateEnum.NOT_READY
     heartbeat_time: Optional[datetime] = Field(
         sa_column=Column(UTCDateTime), default=None
@@ -681,8 +716,20 @@ class WorkerPublic(
         ),
     )
 
+    status: Optional[WorkerPublicStatus] = None
+    gpu_device_configs: Optional[Dict[str, GPUDeviceConfig]] = Field(
+        default=None, exclude=True
+    )
     worker_uuid: Optional[str] = Field(default=None, exclude=True)
     machine_id: Optional[str] = Field(default=None, exclude=True)
+
+    @model_validator(mode="after")
+    def _merge_gpu_device_configs(self) -> "WorkerPublic":
+        if self.status is not None and self.status.gpu_devices:
+            from gpustack.utils.gpu_config import apply_gpu_configs_to_status_model
+
+            apply_gpu_configs_to_status_model(self.status, self.gpu_device_configs)
+        return self
 
 
 class WorkerRegistrationPublic(WorkerPublic):

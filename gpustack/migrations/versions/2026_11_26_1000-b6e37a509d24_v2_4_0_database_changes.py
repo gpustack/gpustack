@@ -1,7 +1,8 @@
 """v2.4.0 database changes.
 
-Add the inference backend family and benchmark env, and meter image
-generation in images and pixels on the model usage tables.
+Add the inference backend family, benchmark env, per-GPU worker device
+configs, and meter image generation in images and pixels on the model
+usage tables.
 
 Revision ID: b6e37a509d24
 Revises: f8c4a291bd65
@@ -34,6 +35,10 @@ def upgrade() -> None:
         op.add_column('inference_backends', sa.Column('backend_family', sa.String(255), nullable=True))
     if table_exists('benchmarks') and not column_exists('benchmarks', 'env'):
         op.add_column('benchmarks', sa.Column('env', sa.JSON(), nullable=True))
+    if table_exists('workers') and not column_exists('workers', 'gpu_device_configs'):
+        op.add_column(
+            'workers', sa.Column('gpu_device_configs', sa.JSON(), nullable=True)
+        )
 
     _upgrade_image_usage_columns()
 
@@ -41,6 +46,8 @@ def upgrade() -> None:
 def downgrade() -> None:
     _downgrade_image_usage_columns()
 
+    if table_exists('workers') and column_exists('workers', 'gpu_device_configs'):
+        op.drop_column('workers', 'gpu_device_configs')
     if table_exists('benchmarks') and column_exists('benchmarks', 'env'):
         op.drop_column('benchmarks', 'env')
     if table_exists('inference_backends') and column_exists('inference_backends', 'backend_family'):

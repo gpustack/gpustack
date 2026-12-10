@@ -76,6 +76,7 @@ from gpustack.server.cache_services import resolve_instance_cache_config_safe
 from gpustack.server.cache_service_resources import cache_ram_by_worker
 from gpustack.server.worker_allocated_cache import (
     invalidate_cache_workers_ram,
+    invalidate_worker_gpu_configs,
     invalidate_workers_allocated,
 )
 from gpustack.utils.usage_snapshots import propagate_user_rename
@@ -602,6 +603,13 @@ class PrincipalService:
         return result
 
 
+def _gpu_configs_history_changed(history) -> bool:
+    attr_history = history.gpu_device_configs.history
+    return bool(attr_history.deleted) or any(
+        val is not None for val in attr_history.added
+    )
+
+
 class WorkerService:
     def __init__(self, session: AsyncSession):
         self.session = session
@@ -666,6 +674,15 @@ class WorkerService:
         self, worker: Worker, source: Union[dict, SQLModel, None] = None, **kwargs
     ):
         history = inspect(worker).attrs
+        gpu_configs_changed = (
+            (isinstance(source, dict) and "gpu_device_configs" in source)
+            or (
+                source is not None
+                and not isinstance(source, dict)
+                and hasattr(source, "gpu_device_configs")
+            )
+            or _gpu_configs_history_changed(history)
+        )
         old_key = (
             (
                 history.cluster_id.history.deleted[0]
@@ -686,6 +703,8 @@ class WorkerService:
             await delete_cache_by_key(
                 self.get_by_cluster_id_name, cluster_id, name, sync_coordinator=False
             )
+        if gpu_configs_changed:
+            await invalidate_worker_gpu_configs([worker.id])
         return result
 
     async def batch_update(
@@ -698,8 +717,11 @@ class WorkerService:
             return 0
 
         old_keys = []
+        gpu_configs_changed_ids = []
         for worker in workers:
             history = inspect(worker).attrs
+            if _gpu_configs_history_changed(history):
+                gpu_configs_changed_ids.append(worker.id)
             old_keys.append(
                 (
                     (
@@ -728,6 +750,9 @@ class WorkerService:
                     name,
                     sync_coordinator=False,
                 )
+
+        if gpu_configs_changed_ids:
+            await invalidate_worker_gpu_configs(gpu_configs_changed_ids)
 
         return updated
 
@@ -785,6 +810,7 @@ class WorkerService:
             worker_name,
             sync_coordinator=False,
         )
+        await invalidate_worker_gpu_configs([worker_id])
         return result
 
 

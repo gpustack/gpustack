@@ -38,7 +38,14 @@ from gpustack.api.exceptions import HTTPException
 from gpustack.client.worker_filesystem_client import WorkerFilesystemClient
 from gpustack.config.config import Config
 from gpustack.policies.base import ModelInstanceScheduleCandidate
-from gpustack.policies.worker_filters.label_matching_filter import LabelMatchingFilter
+from gpustack.policies.worker_filters.gpu_schedulability_filter import (
+    GPUSchedulabilityFilter,
+)
+from gpustack.policies.worker_filters.label_matching_filter import (
+    LabelMatchingFilter,
+    label_matching,
+)
+from gpustack.utils.gpu_config import get_gpu_labels, is_gpu_in_maintenance
 from gpustack import envs
 from gpustack.routes.models import validate_model_in
 from gpustack.policies.utils import _CACHED_ESTIMATE_VRAM
@@ -1199,6 +1206,70 @@ async def set_gguf_model_file_path(config: Config, model: ModelSpec):
         )
 
 
+async def _schedulable_environment_workers(
+    model: ModelSpec, workers: List[Worker]
+) -> List[Worker]:
+    """Project workers to the schedulable GPU subset considered by environment checks."""
+    gpu_roles = [
+        role
+        for role in (model.roles or [])
+        if not role_takes_no_accelerator(model, role.name)
+    ]
+    if not gpu_roles:
+        filtered, _ = await GPUSchedulabilityFilter(model).filter(workers)
+        return filtered
+
+    allowed_by_worker: Dict[int, Dict[tuple, GPUDeviceStatus]] = {}
+    for role in gpu_roles:
+        role_selector = (
+            role.gpu_selector if role.gpu_selector is not None else model.gpu_selector
+        )
+        effective = model.model_copy(update={"gpu_selector": role_selector})
+        for idx, worker in enumerate(workers):
+            role_workers, _ = await GPUSchedulabilityFilter(effective).filter([worker])
+            if not role_workers:
+                continue
+            devices = (
+                role_workers[0].status and role_workers[0].status.gpu_devices
+            ) or []
+            slot_map = allowed_by_worker.setdefault(idx, {})
+            for gpu in devices:
+                gpu_type = getattr(gpu, "type", None)
+                gpu_index = getattr(gpu, "index", None)
+                slot_key = (
+                    (gpu_type, gpu_index)
+                    if gpu_type is not None or gpu_index is not None
+                    else (id(gpu),)
+                )
+                slot_map[slot_key] = gpu
+
+    result: List[Worker] = []
+    for idx, worker in enumerate(workers):
+        if idx not in allowed_by_worker:
+            continue
+        original_devices = (worker.status and worker.status.gpu_devices) or []
+        merged_devices = list(allowed_by_worker[idx].values())
+        if (
+            worker.status is None
+            or not merged_devices
+            or len(merged_devices) == len(original_devices)
+        ):
+            result.append(worker)
+        elif hasattr(worker, "model_copy") and hasattr(worker.status, "model_copy"):
+            result.append(
+                worker.model_copy(
+                    update={
+                        "status": worker.status.model_copy(
+                            update={"gpu_devices": merged_devices}
+                        )
+                    }
+                )
+            )
+        else:
+            result.append(worker)
+    return result
+
+
 async def evaluate_environment(
     model: ModelSpec,
     workers: List[Worker],
@@ -1211,9 +1282,10 @@ async def evaluate_environment(
         for role in roles
         if role is None or not role_takes_no_accelerator(model, role.name)
     }
+    effective_workers = await _schedulable_environment_workers(model, workers)
 
     if BackendEnum.ASCEND_MINDIE in families and not any_gpu_match(
-        workers, lambda gpu: gpu.vendor == ManufacturerEnum.ASCEND.value
+        effective_workers, lambda gpu: gpu.vendor == ManufacturerEnum.ASCEND.value
     ):
         return False, [
             "The Ascend MindIE backend requires Ascend NPUs but none are available."
@@ -1222,15 +1294,15 @@ async def evaluate_environment(
     if (
         BackendEnum.SGLANG in families
         and all_gpu_match(
-            workers, lambda gpu: gpu.vendor == ManufacturerEnum.NVIDIA.value
+            effective_workers, lambda gpu: gpu.vendor == ManufacturerEnum.NVIDIA.value
         )
         and not any_gpu_match(
-            workers,
+            effective_workers,
             lambda gpu: compare_compute_capability(gpu.compute_capability, "8.0") >= 0,
         )
     ):
         # Ref: https://github.com/sgl-project/sglang/issues/6006
-        gpu = find_one_gpu(workers)
+        gpu = find_one_gpu(effective_workers)
         return False, [
             "The SGLang backend requires NVIDIA GPUs with compute capability 8.0 or higher "
             "(e.g., A100/SM80, H100/SM90, RTX 3090/SM86). "
@@ -1263,16 +1335,23 @@ def candidate_gpus(
     down the evaluation.
     """
     selector = model.gpu_selector
-    selected = set(selector.gpu_ids or []) if selector else set()
+    selected = set(getattr(selector, "gpu_ids", None) or []) if selector else set()
+    label_selector = getattr(selector, "label_selector", None) if selector else None
 
     gpus: List[GPUDeviceStatus] = []
     for worker in workers:
         if not worker.status or not worker.status.gpu_devices:
             continue
         for gpu in worker.status.gpu_devices:
+            if is_gpu_in_maintenance(worker, gpu):
+                continue
             if (
                 selected
                 and make_gpu_id(worker.name, gpu.type, gpu.index) not in selected
+            ):
+                continue
+            if label_selector and not label_matching(
+                label_selector, get_gpu_labels(worker, gpu)
             ):
                 continue
             gpus.append(gpu)

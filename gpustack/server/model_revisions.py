@@ -75,6 +75,9 @@ def _normalize_spec(
     for field in ("worker_selector", "env", "backend_parameters", "lora_list", "roles"):
         if not inherited and field in data and not data[field]:
             data[field] = None
+    gpu_selector = data.get("gpu_selector")
+    if isinstance(gpu_selector, dict) and not gpu_selector.get("label_selector"):
+        gpu_selector["label_selector"] = None
     for adapter in data.get("lora_list") or []:
         adapter.pop("path", None)
         adapter.pop("model_file_id", None)
