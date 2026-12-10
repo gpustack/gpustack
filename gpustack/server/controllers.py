@@ -5716,6 +5716,10 @@ async def sync_model_ai_proxy(
                         session, model.cluster_id
                     ),
                     native_anthropic_api=model.native_anthropic_api,
+                    request_priority_target=mcp_handler.request_priority_target(
+                        model,
+                        await load_model_backend_families(session, model),
+                    ),
                 )
                 group.service_names.update(
                     {registry.get_service_name() for _, _, registry in destinations}

@@ -56,6 +56,44 @@ GPUStack, API anahtarlarını kullanarak kimlik doğrulamayı destekler. Her GPU
 
     Değişiklikler bir dakika içinde geçerli olacaktır.
 
+## İstek Önceliği { #request-priority }
+
+Bir kullanıcı veya API anahtarlarından biri, bir **çıkarım isteği önceliği** taşıyabilir: negatif olmayan bir tam sayıdır ve daha büyük değer daha acil anlamına gelir. Gecikmeye duyarlı veya iş açısından kritik çağıranların, aynı modeli paylaşan arka plan işlerinin önüne geçmesini sağlar.
+
+- Kullanıcı için varsayılan değer, kullanıcının `request_priority` alanıdır; platform yöneticisi tarafından API üzerinden ayarlanır.
+- Bir API anahtarına, sahibinin varsayılanını o anahtarla yapılan istekler için geçersiz kılan bir öncelik **verilebilir**. Öncelik verilmemiş bir anahtar varsayılanı miras alır.
+- Verme işlemi kendi uç noktası üzerinden yapılır ve yalnızca platform yöneticileri çağırabilir. Anahtarın oluşturma ve güncelleme uç noktalarında öncelik alanı yoktur; bu nedenle anahtarın sahibi kendisine öncelik veremez. Öncelik, diğer çağıranların da beklediği bir kuyruktaki yerdir; bu yüzden seçilmez, verilir.
+- Öncelik yapılandırılmamışsa istek, daha önce olduğu gibi motorun kendi temel hattında planlanır.
+- Anahtarın önceliği, anahtarla birlikte `request_priority` olarak döndürülür; `null`, anahtarın sahibinin varsayılanını miras aldığı anlamına gelir. Anahtarı görebilen herkes okuyabilir; yalnızca platform yöneticileri değiştirebilir.
+- Öncelik API ağ geçidinde uygulanır. Ağ geçidi devre dışıken sunucuya doğrudan ulaşan istekler önceliklendirilmez.
+
+Öncelik, vLLM ve SGLang dağıtımlarına uygulanır ve yalnızca dağıtım, motorun kendi arka uç parametrelerinde öncelik planlamasını açmışsa geçerlidir. GPUStack bunu sizin için açmaz; böylece motorun varsayılan planlama davranışı olduğu gibi kalır.
+
+- vLLM: `--scheduling-policy priority` (vLLM 0.9.2 ve sonrası)
+- SGLang: `--enable-priority-scheduling` (SGLang 0.5.3 ve sonrası)
+
+Bu parametre olmayan bir dağıtım varsayılan planlamasını korur ve çağıranlarına atanan öncelik ona uygulanmaz; istekler yine de işlenir. Diğer motorlar bunu yok sayar.
+
+Zaten çalışan bir dağıtım, örnekleri yeniden başlatılana kadar önceki planlamasıyla çalışmaya devam eder; bu nedenle parametreyi ekledikten sonra örnekleri yeniden başlatın.
+
+Öncelik yalnızca bekleyen isteklerin planlanma sırasını belirler. Modele erişim izni vermez ve motorun kendi zamanlayıcısının ötesinde çalışmakta olan istekleri ön kesmez.
+
+```bash
+# Give a user a default priority of 10.
+curl -X PUT -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  http://127.0.0.1:80/v1/users/2 \
+  -d '{"username": "alice", "full_name": "Alice", "is_admin": false, "is_active": true, "request_priority": 10}'
+
+# Grant one of their API keys a higher priority. Setting it again replaces it.
+curl -X PUT -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  http://127.0.0.1:80/v1/api-keys/42/request-priority \
+  -d '{"priority": 50}'
+
+# Revoke it; the key goes back to inheriting the user's default.
+curl -X DELETE -H "Authorization: Bearer $TOKEN" \
+  http://127.0.0.1:80/v1/api-keys/42/request-priority
+```
+
 ## API Anahtarını Sil { #delete-api-key }
 
 1. `Access Control` > `API Keys` sayfasına gidin.

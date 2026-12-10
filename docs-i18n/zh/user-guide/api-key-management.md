@@ -56,6 +56,44 @@ GPUStack 支持使用 API 密钥进行身份验证。每位 GPUStack 用户都�
 
     更改将在一分钟内生效。
 
+## 请求优先级 { #request-priority }
+
+用户或其某个 API 密钥可以携带**推理请求优先级**：一个非负整数，数值越大表示越紧急。它让对延迟敏感或业务关键的调用方，排在共享同一模型的后台任务之前。
+
+- 用户的默认值是该用户的 `request_priority`，由平台管理员通过 API 设置。
+- 可以为 API 密钥**授予**一个优先级，用它覆盖其所属用户的默认值，仅作用于使用该密钥发起的请求。未被授予的密钥继承默认值。
+- 授予通过独立的端点进行，且仅平台管理员可以调用。密钥的创建和更新端点没有优先级字段，因此密钥的持有者无法自行设置。优先级是其他调用方也在排队的队列中的位置，因此只能被授予，不能自行选择。
+- 未配置优先级时，请求按引擎自身的基线调度，与之前相同。
+- 密钥的优先级随密钥一起返回（`request_priority`），`null` 表示继承所属用户的默认值。能看到密钥的人都能读到它，但只有平台管理员能修改。
+- 优先级在 API 网关处生效。网关禁用时，直连 GPUStack Server 的请求不会被排定优先级。
+
+优先级适用于 vLLM 和 SGLang 部署，且仅当部署在引擎自身的后端参数中开启了优先级调度时才生效。GPUStack 不会替你开启，因此引擎默认的调度行为保持不变：
+
+- vLLM: `--scheduling-policy priority` (vLLM 0.9.2 及更高版本)
+- SGLang: `--enable-priority-scheduling` (SGLang 0.5.3 及更高版本)
+
+未设置该参数的部署保持默认调度，为其调用方分配的优先级不会应用到它上面；请求仍会正常处理。其他后端会忽略它。
+
+已在运行的部署在实例重启之前仍沿用之前的调度策略，因此添加该参数后需要重启实例。
+
+优先级只决定等待中的请求被调度的顺序。它从不授予对模型的访问权限，也不会在引擎自身调度器之外抢占正在运行的请求。
+
+```bash
+# Give a user a default priority of 10.
+curl -X PUT -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  http://127.0.0.1:80/v1/users/2 \
+  -d '{"username": "alice", "full_name": "Alice", "is_admin": false, "is_active": true, "request_priority": 10}'
+
+# Grant one of their API keys a higher priority. Setting it again replaces it.
+curl -X PUT -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  http://127.0.0.1:80/v1/api-keys/42/request-priority \
+  -d '{"priority": 50}'
+
+# Revoke it; the key goes back to inheriting the user's default.
+curl -X DELETE -H "Authorization: Bearer $TOKEN" \
+  http://127.0.0.1:80/v1/api-keys/42/request-priority
+```
+
 ## 删除 API 密钥 { #delete-api-key }
 
 1. 进入 `Access Control` > `API Keys` 页面。

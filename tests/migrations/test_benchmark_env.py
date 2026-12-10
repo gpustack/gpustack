@@ -33,7 +33,15 @@ def db(tmp_path, monkeypatch):
     ctx = MigrationContext.configure(connection)
     ops = Operations(ctx)
     monkeypatch.setattr(migration, "op", ops)
-    monkeypatch.setattr(migration, "table_exists", lambda name: name == "benchmarks")
+    # ``benchmarks`` is created by hand above; anything else the revision
+    # touches -- a table it creates, in particular -- is answered by the
+    # database, so a second run sees what the first one made.
+    monkeypatch.setattr(
+        migration,
+        "table_exists",
+        lambda name: name == "benchmarks"
+        or name in sa.inspect(connection).get_table_names(),
+    )
     monkeypatch.setattr(
         migration,
         "column_exists",

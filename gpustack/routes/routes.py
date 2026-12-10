@@ -3,6 +3,7 @@ import os
 from fastapi import APIRouter, Depends, Request
 
 from gpustack.routes import (
+    api_key_request_priorities,
     api_keys,
     artifact_storage,
     auth,
@@ -475,6 +476,14 @@ admin_routers = [
         'tags': ['Benchmark Archive Capacity'],
     },
     {"router": users.router, "prefix": "/users", "tags": ["Users"]},
+    # The request-priority grant of an API key: administrator-only, and
+    # mounted apart from the key's own authed router on purpose -- it is the
+    # whole of "who may give a key a priority".
+    {
+        "router": api_key_request_priorities.router,
+        "prefix": "/api-keys",
+        "tags": ["API Keys"],
+    },
     {
         "router": organizations.router,
         "prefix": "/organizations",

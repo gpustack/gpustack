@@ -45,6 +45,10 @@ Kullanıcı arayüzü ayrıca şifreleri 6-64 karakterle sınırlandırır.
 4. Nitelikleri gerektiği gibi güncelleyin.
 5. `Save` düğmesine tıklayın.
 
+## İstek Önceliği { #request-priority }
+
+Platform yöneticisi, API üzerinden bir kullanıcıya varsayılan bir **çıkarım isteği önceliği** verebilir: kullanıcının `request_priority` alanı, negatif olmayan bir tam sayıdır ve daha büyük değer daha acil anlamına gelir. Kullanıcının isteklerinin aynı modelde bekleyen istekler arasındaki sırasını belirler. Bir API anahtarı, kendi istekleri için bunu geçersiz kılabilir; önceliğin nasıl çözüldüğü ve nerede uygulandığı için [API Anahtarı Yönetimi](api-key-management.md#request-priority) sayfasına bakın.
+
 ## Kullanıcıyı Devre Dışı Bırak { #deactivate-user }
 
 1. `Users` sayfasına gidin.

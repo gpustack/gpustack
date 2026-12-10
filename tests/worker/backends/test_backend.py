@@ -1818,6 +1818,55 @@ def test_sglang_cache_report_arguments(backend_parameters, backend_version, expe
 
 
 @pytest.mark.parametrize(
+    "backend_parameters, present",
+    [
+        # GPUStack leaves the engine on its own scheduling policy. The flag
+        # is the operator's to pass, and is never added for them.
+        ([], False),
+        (["--scheduling-policy", "priority"], True),
+    ],
+)
+def test_the_launch_command_carries_the_priority_policy_only_if_the_user_passed_it(
+    backend_parameters, present
+):
+    """A priority is carried into a request only where the deployment turned
+    the policy on itself; the command line adds nothing it was not given."""
+    backend = VLLMServer.__new__(VLLMServer)
+    backend.inference_backend = None
+    backend._model_path = "/models/llm"
+    backend._worker = types.SimpleNamespace(ip="192.168.50.10")
+    backend._model_instance = types.SimpleNamespace(
+        model_name="llm",
+        distributed_servers=None,
+        gpu_indexes=[],
+        ports=[4000],
+        computed_resource_claim=None,
+        mounted_loras=None,
+    )
+    backend._model = types.SimpleNamespace(
+        name="llm",
+        backend=BackendEnum.VLLM,
+        backend_parameters=backend_parameters,
+        backend_version="0.11.1",
+        image_name=None,
+        categories=[],
+        extended_kv_cache=None,
+        speculative_config=None,
+    )
+    backend._backend_family = None
+    backend._derive_max_model_len = lambda: None
+    backend._get_speculative_arguments = lambda: []
+    backend._get_selected_gpu_devices = lambda: [
+        types.SimpleNamespace(vendor="NVIDIA", arch_family=None)
+    ]
+
+    arguments, injected = backend._build_command_args(port=4000, is_distributed=False)
+
+    assert ("--scheduling-policy" in arguments) is present
+    assert "--scheduling-policy" not in injected
+
+
+@pytest.mark.parametrize(
     "backend_name, backend_version, expected_error, expected_message",
     [
         (BackendEnum.SGLANG, None, RuntimeError, "workload setup reached"),

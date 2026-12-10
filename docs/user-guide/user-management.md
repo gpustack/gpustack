@@ -41,6 +41,10 @@ The UI additionally limits passwords to 6–64 characters.
 4. Update the attributes as needed.
 5. Click the `Save` button.
 
+## Request Priority
+
+A platform admin can give a user a default **inference request priority** through the API: the `request_priority` field on the user, a non-negative integer where a larger value means more urgent. It orders the user's requests among those waiting at the same model. An API key can override it for its own requests; see [API Key Management](api-key-management.md#request-priority) for how the priority is resolved and where it applies.
+
 ## Deactivate User
 
 1. Navigate to the `Users` page.

@@ -738,6 +738,64 @@ def backend_version_in_range(
     return version_in_range(version, version_range) is True
 
 
+# How vLLM spells its scheduling policy flag, both ways round.
+VLLM_SCHEDULING_POLICY_FLAGS = ["scheduling-policy", "scheduling_policy"]
+
+# How SGLang spells the flag that turns priority scheduling on.
+SGLANG_PRIORITY_SCHEDULING_FLAGS = [
+    "enable-priority-scheduling",
+    "enable_priority_scheduling",
+]
+
+
+def vllm_priority_scheduling_enabled(
+    backend_parameters: Optional[List[str]], argv: Optional[List[str]] = None
+) -> bool:
+    """Whether the deployment started a vLLM engine on priority scheduling.
+
+    True only where the user chose the ``priority`` policy. GPUStack does not
+    choose it for them: an engine started without it keeps the engine's own
+    baseline, and there a request carrying a non-zero priority is not ignored
+    but rejected. So the gateway, which reads this, carries no priority into
+    such a deployment.
+
+    The policy is read from the deployment's own flags, and then from a
+    command line already seeded with one -- the deployment's run command --
+    which answers only when the flags do not, as the engine resolves them.
+    Both spellings are read: vLLM takes ``--scheduling_policy`` as readily as
+    ``--scheduling-policy``.
+    """
+    policy = find_last_parameter(backend_parameters, VLLM_SCHEDULING_POLICY_FLAGS)
+    if policy is None and argv:
+        policy = find_last_parameter(argv, VLLM_SCHEDULING_POLICY_FLAGS, tokenized=True)
+    return policy is not None and policy.lower() == "priority"
+
+
+def sglang_priority_scheduling_enabled(
+    backend_parameters: Optional[List[str]], argv: Optional[List[str]] = None
+) -> bool:
+    """Whether the deployment turned priority scheduling on in SGLang.
+
+    On only where the user passed ``--enable-priority-scheduling``. Like the
+    vLLM policy, it is read from the deployment's own flags, and from a seeded
+    command only when the flags do not mention it -- the engine is started
+    with the flags after that command, so theirs is the value it runs with.
+    The last value within one source wins. A bare flag turns it on; one set
+    to a false value turns it off. Without it SGLang drops the priority of a
+    request on the floor, so the gateway delivers none there.
+    """
+    for source, tokenized in ((backend_parameters, False), (argv, True)):
+        values = [
+            value
+            for key, value in _iter_param_pairs(source or [], tokenized=tokenized)
+            if key in SGLANG_PRIORITY_SCHEDULING_FLAGS
+        ]
+        if values:
+            value = values[-1]
+            return value is None or value.lower() not in _FALSY_VALUES
+    return False
+
+
 def should_default_to_ray(
     backend_version: Optional[str], image_name: Optional[str] = None
 ) -> bool:

@@ -163,6 +163,26 @@ class PrincipalType(str, Enum):
     SYSTEM = "system"
 
 
+# Largest inference request priority that may be configured. The gateway hands
+# the value to ai-proxy, which accepts a non-negative 32-bit integer and
+# negates it for vLLM, the engine that schedules the lower value first.
+REQUEST_PRIORITY_MAX = 2**31 - 1
+
+
+def resolve_request_priority(
+    key_priority: Optional[int], user_priority: Optional[int]
+) -> Optional[int]:
+    """The priority a request runs with, or None when none is configured.
+
+    A value on the API key overrides its owner's default; a key without one
+    inherits it. One definition on purpose: the gateway's tables and
+    ``/token-auth`` each have to arrive at the same number for the same
+    caller, or the priority a request runs with would depend on which of them
+    happened to carry it.
+    """
+    return user_priority if key_priority is None else key_priority
+
+
 class OrgRole(str, Enum):
     # Two-tier Org membership model: OWNER can manage the Org's infra
     # (resources, members, settings); MEMBER is a plain consumer. The
@@ -285,6 +305,16 @@ class PrincipalBase(SQLModel):
     is_active: bool = Field(default=True, nullable=False)
     avatar_url: Optional[str] = Field(
         default=None, sa_column=Column(Text, nullable=True)
+    )
+
+    # Default inference request priority of a USER: how urgently the inference
+    # backends should schedule this user's requests. A non-negative integer,
+    # larger meaning more urgent; NULL means no priority is configured, which
+    # leaves the request on the engine's own baseline. An API key may override
+    # it with a grant of its own (``ApiKey.request_priority``). Meaningful only
+    # on USER rows and inert on the other kinds.
+    request_priority: Optional[int] = Field(
+        default=None, sa_column=Column(Integer, nullable=True)
     )
 
     def model_post_init(self, __context) -> None:

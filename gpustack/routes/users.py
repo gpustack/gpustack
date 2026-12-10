@@ -184,6 +184,7 @@ async def create_user(session: SessionDep, user_in: UserCreate):
             is_admin=user_in.is_admin,
             is_active=user_in.is_active,
             source=source,
+            request_priority=user_in.request_priority,
         )
         # Admin additionally joins the platform Org as OWNER; regular
         # users do NOT auto-join — admin can add them later if shared

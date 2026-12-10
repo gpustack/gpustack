@@ -21,6 +21,7 @@ from gpustack.api.auth import (
     GATEWAY_ASSERTED_ACCESS_KEY_HEADER,
     GATEWAY_ASSERTED_KEY_REF_HEADER,
     GATEWAY_AUTH_TOKEN_HEADER,
+    GATEWAY_REQUEST_PRIORITY_HEADER,
 )
 from gpustack.config.config import Config
 from gpustack.schemas.config import GatewayModeEnum
@@ -508,6 +509,13 @@ def transformer_plugin(cfg: Config) -> Tuple[str, WasmPluginSpec]:
                     ),
                     HeaderRule(
                         key=GATEWAY_ASSERTED_KEY_REF_HEADER,
+                    ),
+                    # The request priority is the server's to publish, on
+                    # ``/token-auth``, and the gateway's to turn into the
+                    # engine's scheduling input: a client-supplied copy would
+                    # let a caller schedule itself ahead of everyone.
+                    HeaderRule(
+                        key=GATEWAY_REQUEST_PRIORITY_HEADER,
                     ),
                     HeaderRule(
                         key=consumer_header,
