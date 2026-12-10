@@ -174,6 +174,51 @@ async def fetch_resource_metrics(
     return result
 
 
+async def fetch_model_metrics(
+    *,
+    model_id: int,
+    window: str = '1h',
+    instance_ids: Optional[list[int]] = None,
+    role: str = 'all',
+    start: Optional[float] = None,
+    end: Optional[float] = None,
+    read_json: ReadJSON,
+) -> dict:
+    """Summarize engine metrics for an authorized model and time range.
+
+    Args:
+        model_id: Deployment to read.
+        window: Relative lookback when no absolute range is specified.
+        instance_ids: Optional subset of the deployment's instances.
+        role: Instance role to include.
+        start: Optional Unix timestamp for the beginning of the range.
+        end: Optional Unix timestamp for the end of the range.
+        read_json: Authorized platform API reader.
+
+    Returns:
+        Monitoring summary and model, filter, and time range context.
+    """
+    if type(model_id) is not int or model_id <= 0:
+        raise ValueError('model_id must be a positive integer.')
+    if start is None and end is None:
+        parse_window(window)
+
+    params = {'window': window, 'role': role}
+    if instance_ids is not None:
+        params['instance_ids'] = ','.join(map(str, instance_ids))
+    params.update(_project({'start': start, 'end': end}, ('start', 'end')))
+    data = await _read_metrics(read_json, f'/v2/models/{model_id}/metrics', params)
+
+    return {
+        'model_id': model_id,
+        'window': window,
+        'role': role,
+        **_project({'instance_ids': instance_ids}, ('instance_ids',)),
+        **_project(data, ('start', 'end', 'history_scope')),
+        **_monitoring_summary(data),
+    }
+
+
 def _headline_metrics(row: dict) -> dict:
     metrics = {
         field: row[field]
