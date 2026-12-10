@@ -216,6 +216,20 @@ def _normalize_param_format(
 #   - Cache token details require MindIE >= 2.3.0, GPUStack does not auto-inject any cache-related flag for MindIE.
 
 
+def _reporting_worker_id(server) -> Optional[int]:
+    """Whose member entry a state report from this server owns.
+
+    The constructor records the launch worker before anything that can raise,
+    so a report still has an owner when resolving `worker` from the Server did
+    not succeed.
+    """
+    launch_worker_id = getattr(server, "_launch_worker_id", None)
+    if launch_worker_id is not None:
+        return launch_worker_id
+    worker = getattr(server, "_worker", None)
+    return getattr(worker, "id", None)
+
+
 class InferenceServer(ABC):
     _backend_family: Optional[str] = None
     _model_path: Optional[str] = None
@@ -261,6 +275,11 @@ class InferenceServer(ABC):
         setup_logging(debug=cfg.debug)
         setup_runtime_logging()
         set_global_config(cfg)
+
+        # The launch worker id is recorded before anything that can raise, so a
+        # failure report still knows whose member entry it owns. `self._worker`
+        # is resolved from the Server and may not be available yet.
+        self._launch_worker_id = worker_id
 
         try:
             self._clientset = clientset
@@ -339,11 +358,20 @@ class InferenceServer(ABC):
             error_message = f"Failed to initialize: {e}"
             logger.error(error_message)
             try:
-                patch_dict = {
-                    "state_message": error_message,
-                    "state": ModelInstanceStateEnum.ERROR,
-                }
-                self._update_model_instance(mi.id, **patch_dict)
+                # A follower owns only its own entry in `distributed_servers`.
+                # Writing the shared instance row instead would fail the whole
+                # group and name the wrong owner. The worker id comes from this
+                # constructor's argument, which is set before anything above
+                # can raise; `self._worker` is read from the Server and may not
+                # be resolved yet.
+                if mi.worker_id == worker_id:
+                    patch_dict = {
+                        "state_message": error_message,
+                        "state": ModelInstanceStateEnum.ERROR,
+                    }
+                    self._update_model_instance(mi.id, **patch_dict)
+                else:
+                    self._update_subordinate_worker_error(error_message)
             except Exception as ue:
                 logger.error(f"Failed to update model instance: {ue}")
             sys.exit(1)
@@ -370,6 +398,14 @@ class InferenceServer(ABC):
                 data = current.model_dump()
         state = data["state"]
         if state == ModelInstanceStateEnum.ERROR:
+            # Record the reason the wait stopped; the raised error carries no
+            # message, so without this line the exit is unexplained in the log.
+            logger.warning(
+                "Model instance %s is ERROR while waiting for STARTING on worker %s: %s",
+                self._model_instance.name,
+                self._worker.id,
+                data.get("state_message") or "no message",
+            )
             raise ModelInstanceStateError()
         # The instance is already past STARTING, which it will not re-enter
         # without a new launch. While this process is alive the worker skips
@@ -497,7 +533,7 @@ class InferenceServer(ABC):
             return self._clientset.model_instances.report_workloads(
                 id=id,
                 report=build_member_state_report(
-                    self._model_instance, self._worker.id, **kwargs
+                    self._model_instance, _reporting_worker_id(self), **kwargs
                 ),
             )
         mi_public = self._clientset.model_instances.get(id=id)
@@ -570,7 +606,7 @@ class InferenceServer(ABC):
             (
                 i
                 for i, sw in enumerate(mi.distributed_servers.subordinate_workers)
-                if sw.worker_id == self._worker.id
+                if sw.worker_id == _reporting_worker_id(self)
             ),
         )
         mi.distributed_servers.subordinate_workers[sw_pos].state = (

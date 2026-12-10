@@ -170,6 +170,18 @@ _IMAGE_PULL_BLOCKED_REASONS = {
     "RegistryUnavailable",
 }
 
+# Member states in which this worker has not launched its follower yet.
+# INITIALIZE_LATER starts followers one at a time behind the main worker, so a
+# member in one of these states owns no workload and its absence is expected.
+# Kept apart from the start path's own tuple: adding a state here must not move
+# a recovery into the initial-start branch and skip its backoff.
+_MEMBER_NOT_YET_LAUNCHED_STATES = (
+    ModelInstanceStateEnum.PENDING,
+    ModelInstanceStateEnum.SCHEDULED,
+    ModelInstanceStateEnum.DOWNLOADING,
+    ModelInstanceStateEnum.INITIALIZING,
+)
+
 _RANK_HEALTH_CONCURRENCY = 4
 _MANAGED_TASK_CONCURRENCY = 4
 
@@ -2452,6 +2464,13 @@ class ServeManager(ContainerLogPersister):
                 ):
                     continue
 
+                # The instance is already STARTING once the main worker publishes
+                # its ports, and followers further down the list have still not
+                # been launched at that point. That absence is the expected state,
+                # not a crashed engine. It is settled against the workload below,
+                # so a member that already errored keeps flowing through recovery.
+                awaits_first_launch = self._awaits_first_launch(model_instance)
+
                 # Skip if the workload is still launching.
                 # Use deployment metadata name for subordinate workers (e.g., "model-f0")
                 # since their workload name differs from the model instance name.
@@ -2504,6 +2523,24 @@ class ServeManager(ContainerLogPersister):
                     logger.trace(
                         f"Model instance {model_instance.name} workload is still launching. Skipping sync."
                     )
+                    continue
+
+                if not workload and awaits_first_launch:
+                    if self._predecessors_ready(model_instance):
+                        # Its turn has come but no launch was recorded: the
+                        # event that announces it was not acted on. Start it
+                        # here rather than leaving the member unlaunched for as
+                        # long as the instance stays STARTING.
+                        logger.trace(
+                            f"Model instance {model_instance.name} has no workload "
+                            "on this worker and its turn has come. Starting it."
+                        )
+                        self._start_or_restart_subordinate(model_instance)
+                    else:
+                        logger.trace(
+                            f"Model instance {model_instance.name} has no workload "
+                            "on this worker before its first launch. Skipping sync."
+                        )
                     continue
 
                 # Update model instance state to ERROR if the workload is not existed, unhealthy, inactive or failed.
@@ -3777,19 +3814,14 @@ class ServeManager(ContainerLogPersister):
                     f"Model instance {mi.name} waits for main worker {mi.worker_ip} to be initialized."
                 )
                 return
-            # FIXME: This is a temporary solution to prevent the main worker from being unable to start due to phantom reads.
-            #        We confirm whether the operation should be performed by checking the state of the earlier subordinate worker.
-            for sw in mi.distributed_servers.subordinate_workers:
-                if sw.worker_id == self._worker_id:
-                    break
-                if sw.state not in [
-                    ModelInstanceStateEnum.RUNNING,
-                    ModelInstanceStateEnum.ERROR,
-                ]:
-                    logger.info(
-                        f"Model instance {mi.name} waits for previous subordinate worker {sw.worker_ip} to be ready."
-                    )
-                    return
+            # Followers launch in list order, each only after the one ahead of
+            # it is running, so a member never starts before its turn.
+            if not self._predecessors_ready(mi):
+                logger.info(
+                    f"Model instance {mi.name} waits for the subordinate "
+                    "workers ahead of this one to be ready."
+                )
+                return
 
         if event.type == EventType.DELETED:
             # Teardown is left to the periodic reap in sync_model_instances_state,
@@ -3830,6 +3862,16 @@ class ServeManager(ContainerLogPersister):
         if event.type == EventType.CREATED:
             # Only handle CREATED if this is the assigned worker
             if not is_main_worker:
+                # A watch reconnect replays every existing instance as CREATED,
+                # so a follower that missed the UPDATED event announcing its turn
+                # would otherwise wait forever. An ERROR instance belongs to the
+                # recovery queue; a member that has not recorded a launch is
+                # adopted by the start path, which treats it as a first start.
+                if mi.state == ModelInstanceStateEnum.ERROR:
+                    self._error_model_instances[mi.id] = mi
+                    return
+                if self._awaits_first_launch(mi):
+                    self._start_or_restart_subordinate(mi)
                 return
             if mi.state == ModelInstanceStateEnum.RUNNING:
                 logger.warning(
@@ -3878,6 +3920,75 @@ class ServeManager(ContainerLogPersister):
             self._model_instance_by_instance_id[mi.id] = mi
         return True
 
+    def _local_subordinate(
+        self, mi: ModelInstance
+    ) -> Optional[ModelInstanceSubordinateWorker]:
+        """This worker's entry in a distributed instance, or None."""
+        servers = mi.distributed_servers
+        if not servers or not servers.subordinate_workers:
+            return None
+        return next(
+            (
+                sw
+                for sw in servers.subordinate_workers
+                if sw.worker_id == self._worker_id
+            ),
+            None,
+        )
+
+    def _predecessors_ready(self, mi: ModelInstance) -> bool:
+        """Are the members ahead of this one done starting?
+
+        INITIALIZE_LATER launches followers in list order, each waiting for the
+        previous one, so a member may launch only after every earlier member has
+        reached RUNNING or ERROR. The event path applies the same gate; reading
+        it again here keeps a launch from jumping the queue.
+        """
+        for sw in mi.distributed_servers.subordinate_workers or []:
+            if sw.worker_id == self._worker_id:
+                return True
+            if sw.state not in (
+                ModelInstanceStateEnum.RUNNING,
+                ModelInstanceStateEnum.ERROR,
+            ):
+                return False
+        return False
+
+    def _awaits_first_launch(self, mi: ModelInstance) -> bool:
+        """Is this worker's member still waiting for its turn to start?
+
+        Only INITIALIZE_LATER starts followers one at a time, after the main
+        worker, so only there is a missing workload expected before the first
+        launch. RUN_FIRST launches followers first; absence there is a failure.
+
+        The window is the main worker's STARTING: that is when it has published
+        its ports and the followers further down the list have not been launched
+        yet. Outside that window a missing workload is a failure: nothing is
+        waiting to launch this member.
+
+        Within that window the absence is judged on the member entry: the pid is
+        the record of a launch attempt for this generation, cleared by the Server
+        when a new one starts and written by the start path as the process is
+        spawned, before any container exists. A member without a pid and still in
+        a pre-launch state was never started here, so the missing workload means
+        "not created yet" and not "gone".
+        """
+        if mi.distributed_servers is None:
+            return False
+        if (
+            mi.distributed_servers.mode
+            != DistributedServerCoordinateModeEnum.INITIALIZE_LATER
+        ):
+            return False
+        if mi.state != ModelInstanceStateEnum.STARTING:
+            return False
+        subordinate = self._local_subordinate(mi)
+        return (
+            subordinate is not None
+            and subordinate.pid is None
+            and subordinate.state in _MEMBER_NOT_YET_LAUNCHED_STATES
+        )
+
     def _start_or_restart_subordinate(self, mi: ModelInstance) -> None:
         """Start a follower, respecting the deployment's recovery policy."""
         if get_model_instance_workloads(mi) is not None:
@@ -3899,10 +4010,21 @@ class ServeManager(ContainerLogPersister):
             for worker in mi.distributed_servers.subordinate_workers
             if worker.worker_id == self._worker_id
         )
-        initial_start = not workload and subordinate.state in (
-            ModelInstanceStateEnum.PENDING,
-            ModelInstanceStateEnum.SCHEDULED,
-            ModelInstanceStateEnum.DOWNLOADING,
+        # A member with no recorded launch has not run yet, whatever its state
+        # says, so this is a first start. Calling it a recovery instead would
+        # report the member as failed under the group recovery policy, which is
+        # the failure this path has to avoid for a follower still waiting.
+        initial_start = not workload and (
+            subordinate.state
+            in (
+                ModelInstanceStateEnum.PENDING,
+                ModelInstanceStateEnum.SCHEDULED,
+                ModelInstanceStateEnum.DOWNLOADING,
+            )
+            or (
+                subordinate.pid is None
+                and subordinate.state in _MEMBER_NOT_YET_LAUNCHED_STATES
+            )
         )
         if self._uses_group_recovery(mi) and not initial_start:
             if self._is_provisioning(mi):
@@ -4564,10 +4686,21 @@ class ServeManager(ContainerLogPersister):
             for w in current.distributed_servers.subordinate_workers
             if w.worker_id == self._worker_id
         )
-        return subordinate.state in (
+        if subordinate.state in (
             ModelInstanceStateEnum.PENDING,
             ModelInstanceStateEnum.SCHEDULED,
             ModelInstanceStateEnum.DOWNLOADING,
+        ):
+            return True
+        # A member that recorded no launch has never been started in this
+        # generation, whatever state it carries, so its turn has not come yet
+        # only until it is started. `_awaits_first_launch` accepts the same
+        # record; rejecting a state it treats as waiting for the first launch
+        # (INITIALIZING included) would leave the follower unlaunched while the
+        # instance stays STARTING.
+        return (
+            subordinate.pid is None
+            and subordinate.state in _MEMBER_NOT_YET_LAUNCHED_STATES
         )
 
     def _launch_model_instance(self, mi: ModelInstance):  # noqa: C901
