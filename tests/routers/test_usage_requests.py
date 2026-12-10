@@ -149,6 +149,9 @@ def test_every_system_principal_is_refused_the_server_token_included(is_admin):
     "overrides",
     [
         {"scope": "all"},
+        # ``self`` is the scope the rows are pinned to, and it is still not
+        # a parameter: the endpoint takes none, rather than one it ignores.
+        {"scope": "self"},
         {"route_id": 3},
         {"user_id": 8},
         # The caller's own id is not a filter here either: the rows are
@@ -225,12 +228,14 @@ def test_the_item_carries_nothing_about_the_serving_side_or_anybody_else():
     assert not WITHHELD_PROPERTIES & set(schemas["UsageRequestItem"]["properties"])
     # The key is an id and a name — never the access key, never its user.
     assert set(schemas["UsageRequestKey"]["properties"]) == {"id", "name", "deleted"}
-    # No route, provider, cluster or user options to pick from.
+    # No route, provider, cluster or user options to pick from; the tag
+    # options say when they are a subset.
     assert set(schemas["UsageRequestsMeta"]["properties"]) == {
         "api_keys",
         "models",
         "status_codes",
         "tags",
+        "tags_truncated",
     }
 
 
@@ -239,15 +244,19 @@ def test_the_filters_take_no_management_parameter():
     parameters = document["paths"]["/usage/requests"]["get"]["parameters"]
     names = {p["name"] for p in parameters}
 
-    assert not {"route_id", "user_id", "provider_id", "cluster_id"} & names
-    assert names >= {"start_date", "end_date", "api_key_id", "model_name", "request_id"}
+    # ``scope`` included: the rows are always the caller's own, so the
+    # parameter is not offered at all rather than accepted and unread.
+    withheld = {"scope", "route_id", "user_id", "provider_id", "cluster_id"}
+    assert not withheld & names
+    taken = {"start_date", "end_date", "api_key_id", "model_name", "request_id"}
+    assert taken <= names
 
     body = document["paths"]["/usage/requests/export"]["post"]["requestBody"]["content"]
     export_schema = document["components"]["schemas"][
         body["application/json"]["schema"]["$ref"].split("/")[-1]
     ]
     export_names = set(export_schema["properties"])
-    assert not {"route_id", "user_id", "provider_id", "cluster_id"} & export_names
+    assert not withheld & export_names
     assert {"format", "split"} <= export_names
 
 

@@ -126,6 +126,9 @@ def _displayed_model(model: Any):
     no name. That is still a routed request, so it is shown by its id —
     ``#<id>``, the way a deleted entity is shown elsewhere — and never by
     the deployment behind it.
+
+    This is the SQL half of one rule; :func:`_shown_model` is its Python
+    half, and the two are edited together.
     """
     route_id, route_name = model.model_route_id, model.model_route_name
     return case(
@@ -138,7 +141,13 @@ def _displayed_model(model: Any):
 
 
 def _shown_model(row: Any) -> str:
-    """``_displayed_model`` on a projected row, by the same rule."""
+    """``_displayed_model`` on a projected row, by the same rule.
+
+    The Python half of :func:`_displayed_model`; a change to one is a change
+    to the other, or the list and its summary would disagree on the name
+    shown. ``test_the_model_shown_is_one_rule_in_sql_and_in_python`` holds
+    the two side by side.
+    """
     if row.model_route_id is not None:
         return row.model_route_name or f"#{row.model_route_id}"
     return row.model_name
@@ -295,7 +304,8 @@ async def get_usage_requests_meta(
 
     Takes the date range alone: these options are what the filters are chosen
     from, so accepting the filters here would hide every option but the
-    selected one.
+    selected one. ``tags`` is a bounded subset of the pairs in range, and
+    ``tags_truncated`` says when it is one.
     """
     query = _build_requests_query(user, ctx, params, with_filters=False)
     rows = query.rows
@@ -327,11 +337,14 @@ async def get_usage_requests_meta(
         session, select(rows.c.status_code).distinct().order_by(rows.c.status_code)
     )
 
+    tags, tags_truncated = await _tag_options(session, rows.c.tags)
+
     return UsageRequestsMeta(
         api_keys=keys,
         models=[r[0] for r in model_rows],
         status_codes=[r[0] for r in code_rows],
-        tags=await _tag_options(session, rows.c.tags),
+        tags=tags,
+        tags_truncated=tags_truncated,
     )
 
 

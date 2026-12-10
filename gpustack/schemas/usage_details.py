@@ -30,23 +30,22 @@ from gpustack.schemas.usage import (
 )
 
 
-class UsageDetailsScopeParams(BaseModel):
-    """The date range and scope every details endpoint shares.
+class UsageDateRangeParams(BaseModel):
+    """The required date range every per-request read is bounded by.
 
     ``start_date`` / ``end_date`` bound the ``date`` column on BOTH the hot
     and the archive table, and are required: without a bound a list would
     sort the whole audit history, which grows by one row per request. The
-    filter-options endpoint takes these alone — it derives the options, so
+    filter-options endpoints take these alone — they derive the options, so
     accepting them as inputs would only hide every option but the selected.
+
+    No ``scope`` here: a reader whose rows are always the caller's own
+    inherits this and refuses the parameter, rather than accepting a value
+    it would ignore (see ``gpustack.schemas.usage_requests``).
     """
 
     start_date: Date
     end_date: Date
-    # Same meaning as the breakdown for those who may read this list —
-    # platform admins and Org owners; anyone else is refused. ``all`` is the
-    # current Org's rows (every Org's, for a platform admin without a pinned
-    # one), ``self`` the caller's own.
-    scope: str = USAGE_SCOPE_ALL
 
     @field_validator("end_date")
     @classmethod
@@ -54,6 +53,18 @@ class UsageDetailsScopeParams(BaseModel):
         if error := usage_date_range_error(info.data.get("start_date"), value):
             raise ValueError(error)
         return value
+
+
+class UsageDetailsScopeParams(UsageDateRangeParams):
+    """The date range and the scope every details endpoint shares.
+
+    Same meaning as the breakdown for those who may read this list —
+    platform admins and Org owners; anyone else is refused. ``all`` is the
+    current Org's rows (every Org's, for a platform admin without a pinned
+    one), ``self`` the caller's own.
+    """
+
+    scope: str = USAGE_SCOPE_ALL
 
     @field_validator("scope")
     @classmethod
@@ -331,6 +342,12 @@ class UsageDetailsMetaResponse(BaseModel):
     providers: List[UsageDetailsEntity] = Field(default_factory=list)
     clusters: List[UsageDetailsEntity] = Field(default_factory=list)
     tags: List[UsageDetailsTagOption] = Field(default_factory=list)
+    # ``tags`` is a bounded subset of the pairs in range: the documents are
+    # caller-influenced, so one who varies a header on every request would
+    # otherwise make the pick-list as long as the history. True when pairs
+    # were left out, so the page can say it offers a subset — a tag filter
+    # typed by hand still matches every row, the bound is on the options.
+    tags_truncated: bool = False
 
 
 class UsageDetailsExportRequest(UsageDetailsFilters, ExportShapeValidators):

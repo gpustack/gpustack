@@ -8,6 +8,7 @@ covered by ``test_usage_details_integration.py``.
 
 from datetime import date, datetime
 from types import SimpleNamespace
+from time import monotonic
 from unittest.mock import MagicMock
 
 import pytest
@@ -558,10 +559,12 @@ async def test_tag_options_are_bounded_and_read_off_a_cursor(monkeypatch):
     # collected whole before they are counted.
     monkeypatch.setattr(usage_details, "_MAX_TAG_DOCUMENTS", 3)
     monkeypatch.setattr(usage_details, "_MAX_TAG_PAIRS", 2)
+    monkeypatch.setattr(_Cursor, "closed", False)
+    monkeypatch.setattr(usage_details, "_tag_options_warned_at", None)
     consumed = []
     documents = ['{"a": "1", "b": "2", "c": "3"}', "null", '{"d": "4"}']
 
-    options = await usage_details._tag_options(
+    options, truncated = await usage_details._tag_options(
         _StreamingSession(documents, consumed), ModelUsageDetails.tags
     )
 
@@ -570,12 +573,86 @@ async def test_tag_options_are_bounded_and_read_off_a_cursor(monkeypatch):
             dialect=postgresql.dialect(), compile_kwargs={"literal_binds": True}
         )
     )
-    assert "DISTINCT" in sql and "ORDER BY" in sql and "LIMIT 3" in sql
+    # One document past the cap is asked for, so its arrival proves a subset.
+    assert "DISTINCT" in sql and "ORDER BY" in sql and "LIMIT 4" in sql
     assert [(option.key, option.value) for option in options] == [
         ("a", "1"),
         ("b", "2"),
     ]
+    # Three documents and three pairs: the pairs were what ran out.
+    assert truncated is True
     # JSON ``null`` is a document without tags, not an error; and the cursor
     # is closed on the way out.
     assert consumed == documents
     assert _Cursor.closed is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "documents,expected_options,expected_truncated,expected_consumed",
+    [
+        # A fourth document arrives: the cap is proof of a subset.
+        (
+            ['{"a": "1"}', '{"b": "2"}', '{"c": "3"}', '{"d": "4"}'],
+            [("a", "1"), ("b", "2"), ("c", "3")],
+            True,
+            ['{"a": "1"}', '{"b": "2"}', '{"c": "3"}', '{"d": "4"}'],
+        ),
+        # Exactly at the cap, with nothing past it: the whole set, not a
+        # subset that is reported as one.
+        (
+            ['{"a": "1"}', '{"b": "2"}', '{"c": "3"}'],
+            [("a", "1"), ("b", "2"), ("c", "3")],
+            False,
+            ['{"a": "1"}', '{"b": "2"}', '{"c": "3"}'],
+        ),
+        ([], [], False, []),
+    ],
+)
+async def test_tag_options_say_when_they_are_a_subset(
+    monkeypatch,
+    documents,
+    expected_options,
+    expected_truncated,
+    expected_consumed,
+):
+    monkeypatch.setattr(usage_details, "_MAX_TAG_DOCUMENTS", 3)
+    monkeypatch.setattr(usage_details, "_MAX_TAG_PAIRS", 10)
+    monkeypatch.setattr(_Cursor, "closed", False)
+    consumed = []
+
+    options, truncated = await usage_details._tag_options(
+        _StreamingSession(documents, consumed), ModelUsageDetails.tags
+    )
+
+    assert [(option.key, option.value) for option in options] == expected_options
+    assert truncated is expected_truncated
+    # Nothing past the cap is read once there is proof of more.
+    assert consumed == expected_consumed
+    assert _Cursor.closed is True
+
+
+@pytest.mark.asyncio
+async def test_the_truncation_warning_is_logged_once_an_hour_at_most(
+    monkeypatch, caplog
+):
+    # A client that varies a header on every request trips this on each meta
+    # call, so it is not logged per call.
+    monkeypatch.setattr(usage_details, "_tag_options_warned_at", None)
+    warn = usage_details._warn_tag_options_truncated
+
+    with caplog.at_level("WARNING", logger="gpustack.routes.usage_details"):
+        warn(1001, 2000)
+        warn(1002, 2000)
+
+        assert len(caplog.records) == 1
+        assert "subset of the tags in range" in caplog.records[0].getMessage()
+
+        monkeypatch.setattr(
+            usage_details,
+            "_tag_options_warned_at",
+            monotonic() - usage_details._TAG_OPTIONS_WARN_INTERVAL - 1,
+        )
+        warn(1003, 2000)
+
+        assert len(caplog.records) == 2
