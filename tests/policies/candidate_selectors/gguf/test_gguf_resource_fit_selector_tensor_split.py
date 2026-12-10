@@ -187,21 +187,49 @@ def test_tensor_split_weights_parse_in_user_order():
     assert selector._param_tensor_split_weights == [0.25, 0.25, 1.0, 1.0]
 
 
-def test_tensor_split_malformed_weights_are_ignored():
+@pytest.mark.parametrize(
+    'tensor_split',
+    [
+        # A value that does not parse as a float.
+        '1,oops,2',
+        # Non-finite values would reach the estimator as NaN and fail it.
+        'nan,1',
+        'inf,1',
+        # A split without a positive weight has no proportions.
+        '0,0',
+        # A negative value describes no share of the model.
+        '-1,2',
+    ],
+)
+def test_tensor_split_unusable_weights_are_ignored(tensor_split):
     """
-    A value that does not parse disables the parameter entirely, so the
-    model schedules normally instead of failing on every scheduling pass.
+    A value that does not parse, or weights that cannot describe a split,
+    disables the parameter entirely, so the model schedules normally
+    instead of failing every scheduling pass.
     """
     m = new_model(
         1,
         "test",
         1,
         huggingface_repo_id="test/test",
-        backend_parameters=["--tensor-split=1,oops,2"],
+        backend_parameters=[f"--tensor-split={tensor_split}"],
     )
     selector = GGUFResourceFitSelector(m, [], resource_view=ResourceView([]))
     assert selector._param_tensor_split is None
     assert selector._param_tensor_split_weights is None
+
+
+def test_tensor_split_zero_weight_is_valid():
+    """A zero weight leaves a device without a share, as llama.cpp does."""
+    m = new_model(
+        1,
+        "test",
+        1,
+        huggingface_repo_id="test/test",
+        backend_parameters=["--tensor-split=1,0"],
+    )
+    selector = GGUFResourceFitSelector(m, [], resource_view=ResourceView([]))
+    assert selector._param_tensor_split_weights == [1.0, 0.0]
 
 
 def test_generate_combinations_given_tensor_split_selects_gpus_by_index():
