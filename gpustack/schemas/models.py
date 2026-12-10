@@ -1524,6 +1524,10 @@ class ModelPublic(
     restarting_since: Optional[datetime] = None
     # Populated only by the detail endpoint; None on list responses.
     has_stale_lora_instances: Optional[bool] = None
+    # Detail, write and watch responses bind a confirmation to the saved spec.
+    configuration_fingerprint: Optional[str] = PydanticField(
+        default=None, json_schema_extra={"readOnly": True}
+    )
     pd_revision_status: Optional[PDRevisionStatus] = None
     pd_running_plan: Optional[PDPlanSummary] = None
 
@@ -2829,7 +2833,7 @@ class ServeLogOptionsResponse(BaseModel):
         # Map the highest restart_count to previous=False (current),
         # the second highest to previous=True.
         entries = []
-        for i, c in enumerate(counts):
+        for i, _ in enumerate(counts):
             entries.append({"previous": i > 0, "started_at": None})
         return {**data, "restarts": entries}
 

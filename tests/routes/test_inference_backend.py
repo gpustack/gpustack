@@ -358,7 +358,9 @@ async def test_list_backend_configs_reports_database_failures(monkeypatch, faili
 
     for model in (Worker, RunnerOverrideEntry, InferenceBackend):
         monkeypatch.setattr(model, "all", AsyncMock(return_value=[]))
-    monkeypatch.setattr(failing, "all", AsyncMock(side_effect=RuntimeError(db_error)))
+    monkeypatch.setattr(Worker, "all_by_fields", AsyncMock(return_value=[]))
+    method = "all_by_fields" if failing is Worker else "all"
+    monkeypatch.setattr(failing, method, AsyncMock(side_effect=RuntimeError(db_error)))
 
     with pytest.raises(InternalServerErrorException) as e:
         await ib_route.list_backend_configs(session=None, ctx=None)
@@ -510,7 +512,7 @@ async def test_backend_options_expose_the_same_command_defaults_as_worker_resolu
         '_fetch_visible_backend_rows',
         AsyncMock(return_value=[platform, owner]),
     )
-    monkeypatch.setattr(Worker, 'all', AsyncMock(return_value=[]))
+    monkeypatch.setattr(Worker, 'all_by_fields', AsyncMock(return_value=[]))
     monkeypatch.setattr(RunnerOverrideEntry, 'all', AsyncMock(return_value=[]))
     response = await ib_route.list_backend_configs(None, _org_ctx(42))
     item = next(
@@ -647,7 +649,7 @@ async def test_kv_conductor_is_not_exposed_as_standalone_backend(monkeypatch):
     monkeypatch.setattr(
         ib_route, '_fetch_visible_backend_rows', AsyncMock(return_value=rows)
     )
-    monkeypatch.setattr(Worker, 'all', AsyncMock(return_value=[]))
+    monkeypatch.setattr(Worker, 'all_by_fields', AsyncMock(return_value=[]))
     monkeypatch.setattr(RunnerOverrideEntry, 'all', AsyncMock(return_value=[]))
     monkeypatch.setattr(
         ib_route,

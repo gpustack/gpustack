@@ -94,7 +94,8 @@ def is_docker_env() -> bool:
     return os.path.exists("/.dockerenv")
 
 
-def _redact_url_credentials(value: str) -> str:
+def redact_url_credentials(value: str) -> str:
+    """Hide URL userinfo without changing addresses, paths or query strings."""
     return _URL_CREDENTIALS_RE.sub(r"\1***@", value)
 
 
@@ -117,7 +118,7 @@ def sanitize_env(env: Dict[str, str]) -> Dict[str, str]:
         "_pass",
     )
     return {
-        k: _redact_url_credentials(v) if isinstance(v, str) else v
+        k: redact_url_credentials(v) if isinstance(v, str) else v
         for k, v in env.items()
         if not k.startswith(prefixes)
         and not k.endswith(suffixes)

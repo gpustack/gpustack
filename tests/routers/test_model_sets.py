@@ -1,6 +1,18 @@
+from contextlib import asynccontextmanager
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
+
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
 import pytest
+from sqlmodel import select
+
+from gpustack.api import auth, tenant
+from gpustack.api.exceptions import register_handlers
 from gpustack.routes.draft_models import get_draft_models
 from gpustack.routes.model_sets import filter_specs_by_gpu, get_model_sets
+from gpustack.routes.routes import management_router
+from gpustack.schemas.clusters import Cluster
 from gpustack.schemas.common import ListParams
 from gpustack.schemas.gpu_devices import GPUDevice
 from gpustack.schemas.model_sets import (
@@ -10,6 +22,8 @@ from gpustack.schemas.model_sets import (
     ModelSpec,
 )
 from gpustack.schemas.models import SourceEnum
+from gpustack.schemas.principals import OrgRole, PrincipalType
+from gpustack.server.db import get_session
 
 
 def make_model_spec(**kwargs):
@@ -302,6 +316,180 @@ async def test_search_with_no_match_is_empty():
     result = await call(search="nonexistent-model")
     assert result.items == []
     assert result.pagination.total == 0
+
+
+@pytest.fixture
+def model_specs_api(monkeypatch):
+    app = FastAPI()
+    register_handlers(app)
+    app.include_router(management_router)
+    user = SimpleNamespace(id=7, kind=PrincipalType.USER, is_admin=False)
+    org = SimpleNamespace(id=10, kind=PrincipalType.ORG, deleted_at=None)
+    tenant_session = Mock(
+        exec=AsyncMock(
+            side_effect=[
+                Mock(
+                    scalars=Mock(
+                        return_value=Mock(all=Mock(return_value=[OrgRole.MEMBER]))
+                    )
+                ),
+                Mock(all=Mock(return_value=[])),
+                Mock(all=Mock(return_value=[(5, 20)])),
+                Mock(first=Mock(return_value=org)),
+            ]
+        )
+    )
+
+    @asynccontextmanager
+    async def open_tenant_session():
+        yield tenant_session
+
+    monkeypatch.setattr(auth, "async_session", open_tenant_session)
+    monkeypatch.setattr(
+        tenant, "get_authenticated_principal_id", AsyncMock(return_value=90)
+    )
+    app.dependency_overrides[auth.get_current_user] = lambda: user
+
+    session = Mock(exec=AsyncMock(return_value=Mock(all=Mock(return_value=[]))))
+    app.dependency_overrides[get_session] = lambda: session
+    cluster_lookup = AsyncMock(
+        side_effect=lambda _session, cluster_id: {
+            1: SimpleNamespace(id=1, owner_principal_id=10, deleted_at=None),
+            2: SimpleNamespace(id=2, owner_principal_id=20, deleted_at=None),
+            4: SimpleNamespace(id=4, owner_principal_id=10, deleted_at=object()),
+            5: SimpleNamespace(id=5, owner_principal_id=20, deleted_at=None),
+        }.get(cluster_id)
+    )
+    monkeypatch.setattr(Cluster, "one_by_id", cluster_lookup)
+
+    filters_310p = GPUFilters(vendor=["ascend"], vendor_variant="310p")
+    specs = [
+        make_model_spec(mode="standard", gpu_filters=filters_310p),
+        make_model_spec(
+            mode="standard",
+            gpu_filters=GPUFilters(vendor=["ascend"], vendor_variant="910b"),
+        ),
+        make_model_spec(mode="latency", gpu_filters=filters_310p),
+    ]
+    monkeypatch.setattr(
+        "gpustack.routes.model_sets.get_catalog_model_set_specs",
+        AsyncMock(return_value=specs),
+    )
+
+    with TestClient(app) as client:
+        yield client, user, session, cluster_lookup
+
+
+@pytest.mark.parametrize(
+    "cluster_id", [2, 3, 0, 4], ids=["invisible", "missing", "zero", "deleted"]
+)
+def test_model_specs_rejects_cluster_before_gpu_query(model_specs_api, cluster_id):
+    client, _, session, cluster_lookup = model_specs_api
+    response = client.get(
+        "/v2/model-sets/1/specs",
+        headers={"X-Organization-Id": "10"},
+        params={"cluster_id": cluster_id},
+    )
+
+    assert response.status_code == 404
+    assert response.json()["message"] == "Cluster not found"
+    cluster_lookup.assert_awaited_once_with(session, cluster_id)
+    session.exec.assert_not_awaited()
+
+
+def test_model_specs_shared_cluster_keeps_gpu_owner_filter(model_specs_api):
+    client, _, session, _ = model_specs_api
+    response = client.get(
+        "/v2/model-sets/1/specs",
+        headers={"X-Organization-Id": "10"},
+        params={"cluster_id": 5},
+    )
+    assert response.status_code == 200
+    assert response.json()["items"] == []
+    (statement,) = session.exec.await_args.args
+    assert statement.compare(
+        select(GPUDevice).where(
+            GPUDevice.cluster_id == 5, GPUDevice.owner_principal_id == 10
+        )
+    )
+
+
+@pytest.mark.parametrize(
+    "is_admin, org_id, cluster_id",
+    [
+        (False, 10, None),
+        (False, 10, 1),
+        (True, 10, None),
+        (True, None, None),
+        (True, None, 2),
+    ],
+    ids=["org", "explicit-visible", "admin-org", "admin-all", "admin-explicit"],
+)
+def test_model_specs_uses_visible_gpus(model_specs_api, is_admin, org_id, cluster_id):
+    client, user, session, cluster_lookup = model_specs_api
+    user.is_admin = is_admin
+    headers = {"X-Organization-Id": str(org_id)} if org_id is not None else {}
+    query = {"page": 2, "perPage": 1}
+    expected_statement = select(GPUDevice)
+    if cluster_id is not None:
+        query["cluster_id"] = cluster_id
+        expected_statement = expected_statement.where(
+            GPUDevice.cluster_id == cluster_id
+        )
+    if org_id is not None:
+        expected_statement = expected_statement.where(
+            GPUDevice.owner_principal_id == org_id
+        )
+
+    gpus = [
+        GPUDevice(
+            cluster_id=1,
+            owner_principal_id=10,
+            vendor="ascend",
+            arch_family="Ascend910B2",
+        ),
+        GPUDevice(
+            cluster_id=2,
+            owner_principal_id=20,
+            vendor="ascend",
+            arch_family="Ascend310P3",
+        ),
+    ]
+    session.exec.return_value.all.return_value = [
+        gpu
+        for gpu in gpus
+        if (cluster_id is None or gpu.cluster_id == cluster_id)
+        and (org_id is None or gpu.owner_principal_id == org_id)
+    ]
+
+    response = client.get("/v2/model-sets/1/specs", headers=headers, params=query)
+
+    assert response.status_code == 200
+    session.exec.assert_awaited_once()
+    (statement,) = session.exec.await_args.args
+    assert statement.compare(expected_statement)
+    if cluster_id is None:
+        cluster_lookup.assert_not_awaited()
+    else:
+        cluster_lookup.assert_awaited_once_with(session, cluster_id)
+    data = response.json()
+    expected_specs = (
+        [("standard", ["910b"])]
+        if org_id is not None
+        else [
+            ("latency", ["310p"]),
+            ("standard", ["310p"]),
+        ]
+    )
+    assert [
+        (item["mode"], item["gpu_filters"]["vendor_variant"]) for item in data["items"]
+    ] == expected_specs
+    assert data["pagination"] == {
+        "page": 2,
+        "perPage": 1,
+        "total": len(expected_specs),
+        "totalPage": len(expected_specs),
+    }
 
 
 # --- /draft-models: same catalog, same matching --------------------------------

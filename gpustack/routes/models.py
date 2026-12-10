@@ -1,5 +1,7 @@
 import asyncio
 import aiohttp
+import hashlib
+import json
 import logging
 import math
 import traceback
@@ -19,7 +21,7 @@ from typing import (
 )
 from uuid import uuid4
 from fastapi import APIRouter, Depends, Query, Request, Response
-from pydantic import BaseModel
+from pydantic import AfterValidator, BaseModel
 from fastapi.responses import RedirectResponse, StreamingResponse
 from gpustack_runtime.detector import ManufacturerEnum
 from sqlalchemy.orm import selectinload
@@ -61,6 +63,7 @@ from gpustack.monitoring.time_range import (
 )
 from gpustack.schemas.inference_backend import (
     is_built_in_backend,
+    canonical_builtin_backend_name,
     is_custom_backend,
 )
 from gpustack.schemas.models import (
@@ -112,6 +115,7 @@ from gpustack.api.tenant import (
     tenant_list_conditions,
 )
 from gpustack.server.db import async_session
+from gpustack.server.bus import Event
 from gpustack.server.deps import (
     ListParamsDep,
     SessionDep,
@@ -271,6 +275,7 @@ async def get_models(
                 fields=fields,
                 fuzzy_fields=fuzzy_fields,
                 filter_func=_make_model_watch_filter(categories, state),
+                event_transform=_add_watch_fingerprint,
             ),
             media_type="text/event-stream",
         )
@@ -345,6 +350,41 @@ async def get_model_adapters(
     return await list_adapters_for_base(session, base, ctx=ctx, q=q, limit=limit)
 
 
+def _configuration_fingerprint(model: ModelPublic) -> str:
+    """Bind the deployment target and desired replicas, excluding runtime status."""
+    spec = deployment_spec(model)
+    spec.update(name=model.name, cluster_id=model.cluster_id)
+    return hashlib.sha256(json.dumps(spec, sort_keys=True).encode()).hexdigest()
+
+
+def _with_fingerprint(public: ModelPublic) -> ModelPublic:
+    public.configuration_fingerprint = _configuration_fingerprint(public)
+    return public
+
+
+# Compute on the validated write response, without hashing every row of a list.
+ModelWriteResponse = Annotated[ModelPublic, AfterValidator(_with_fingerprint)]
+
+
+async def _add_watch_fingerprint(event: Event) -> None:
+    if isinstance(event.data, ModelPublic):
+        _with_fingerprint(event.data)
+
+
+def _check_configuration(request: Optional[Request], model: Model) -> None:
+    """Check the caller's precondition on the authorized, locked row."""
+    if request is None:
+        return
+    expected = request.headers.get("x-gpustack-expected-configuration-fingerprint")
+    if expected is not None and expected != _configuration_fingerprint(
+        ModelPublic.model_validate(model)
+    ):
+        raise ConflictException(
+            message="Model changed after the proposal. Request a new proposal.",
+            details={"code": "model_configuration_changed"},
+        )
+
+
 @router.get("/{id}", response_model=ModelPublic)
 async def get_model(
     session: SessionDep,
@@ -353,7 +393,7 @@ async def get_model(
 ):
     model = await Model.one_by_id(session, id, options=[selectinload(Model.instances)])
     assert_resource_visible(ctx, model, not_found_message="Model not found")
-    public = ModelPublic.model_validate(model)
+    public = _with_fingerprint(ModelPublic.model_validate(model))
     # Recovery reads this before starting a member. Controller-maintained
     # status can lag a saved edit or a deployment stop/start cycle.
     public.stale = await model_members_stale(
@@ -1980,6 +2020,7 @@ async def _validate_model_spec(
     *,
     backend_families: Optional[Mapping[str, str]] = None,
     plan_verified: bool = False,
+    for_evaluation: bool = False,
 ) -> None:
     """Validate the spec itself, independent of whether it is new or replaces
     an existing row.
@@ -1991,6 +2032,8 @@ async def _validate_model_spec(
         model_in.scaling_schedule, allow_override=True
     )
     validation = {"plan_verified": True} if plan_verified else {}
+    if for_evaluation:
+        validation["for_evaluation"] = True
     backend_families = await validate_model_in(
         session,
         model_in,
@@ -2018,6 +2061,7 @@ async def _check_model_create(
     cluster: Optional[Cluster],
     *,
     plan: Optional[PDDeploymentPlan] = None,
+    for_evaluation: bool = False,
 ) -> None:
     """Run every pre-insert check for a new model without writing anything.
 
@@ -2032,6 +2076,8 @@ async def _check_model_create(
     )
     await _assert_model_name_available(session, model_in, target_org_id)
     validation = {"plan_verified": True} if plan is not None else {}
+    if for_evaluation:
+        validation["for_evaluation"] = True
     await _validate_model_spec(session, model_in, target_org_id, **validation)
 
 
@@ -2191,7 +2237,7 @@ async def _create_model_route(
 
 @router.post(
     "",
-    response_model=ModelPublic,
+    response_model=ModelWriteResponse,
 )
 async def create_model(
     session: SessionDep,
@@ -3153,7 +3199,7 @@ async def _prepare_model_update_pd_probe(
 
 @router.put(
     "/{id}",
-    response_model=ModelPublic,
+    response_model=ModelWriteResponse,
 )
 async def update_model(
     session: SessionDep,
@@ -3175,6 +3221,17 @@ async def update_model(
             await session.rollback()
         model = await lock_model(session, ctx, id)
         audit.bind_owner(model)
+        _check_configuration(request, model)
+        expected = (
+            request.headers.get("x-gpustack-expected-updated-at") if request else None
+        )
+        if expected is not None and (
+            not model.updated_at
+            or expected.replace("Z", "+00:00") != model.updated_at.isoformat()
+        ):
+            raise ConflictException(
+                message="Model changed after the proposal. Request a new proposal."
+            )
         options = {"pd_probe": pd_probe} if pd_probe is not None else {}
         return await save_model_update(
             session, ctx, model, model_in, audit=audit, **options
@@ -3583,10 +3640,13 @@ async def _apply_model_update(
     # against its replacement settings, while preserving fields explicitly
     # supplied in the request.
     fields_set = model_in.model_fields_set
+    if "backend" in fields_set and model_in.backend != model.backend:
+        model_in.backend = canonical_builtin_backend_name(model_in.backend)
     backend_switched = (
         "backend" in fields_set
         and model_in.backend is not None
-        and model_in.backend != model.backend
+        and canonical_builtin_backend_name(model_in.backend)
+        != canonical_builtin_backend_name(model.backend)
     )
     if "backend" not in fields_set:
         object.__setattr__(model_in, "backend", model.backend)
@@ -3612,6 +3672,7 @@ async def _apply_model_update(
     # fields being changed. object.__setattr__ keeps backfilled values out of
     # the persisted patch.
     for field in (
+        "replicas",
         "gpu_type_selector",
         "gpu_selector",
         "cluster_id",
@@ -3633,7 +3694,8 @@ async def _apply_model_update(
     )
     # Server-side assignment, after validation: validation must see the replica
     # count the caller submitted, not the schedule-driven one.
-    apply_scaling_schedule_baseline(model_in)
+    if "scaling_schedule" in fields_set:
+        apply_scaling_schedule_baseline(model_in)
     await validate_shared_kv_cache(
         session,
         model_in,
@@ -3700,6 +3762,7 @@ async def restart_model(
                 message="The model is being deleted; wait for its workloads to stop."
             )
 
+        _check_configuration(request, model)
         target = await model_spec_digest(session, model)
         instances = await ModelInstance.all_by_fields(
             session, fields={"model_id": model.id, "deleted_at": None}
@@ -3881,6 +3944,11 @@ def _restart_in_flight(
         for instance in instances or []
     ):
         return True
+    return restart_guard_active(since)
+
+
+def restart_guard_active(since: datetime) -> bool:
+    """Check the bounded startup guard. Draining workloads also block the write."""
     if since.tzinfo is None:
         since = since.replace(tzinfo=timezone.utc)
     age = (datetime.now(timezone.utc) - since).total_seconds()
@@ -3926,6 +3994,7 @@ async def delete_model(
         assert_resource_visible(ctx, model, not_found_message="Model not found")
         audit.bind_owner(model)
 
+        _check_configuration(request, model)
         try:
             completed = await ModelService(session).delete(model)
         except HTTPException:
