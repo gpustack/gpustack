@@ -15,42 +15,32 @@ schemas is the whole definition of what a user may see of their own traffic.
 from datetime import datetime
 from typing import Dict, List, Optional
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field
 
 from gpustack.schemas.common import Pagination
 from gpustack.schemas.model_usage import OperationEnum
-from gpustack.schemas.usage import (
-    USAGE_EXPORT_FORMAT_XLSX,
-    USAGE_SCOPE_SELF,
-)
+from gpustack.schemas.usage import USAGE_EXPORT_FORMAT_XLSX
 from gpustack.schemas.usage_details import (
     ExportShapeValidators,
     RequestAttributeValidators,
-    UsageDetailsScopeParams,
+    UsageDateRangeParams,
     UsageDetailsSummary,
     UsageDetailsTagOption,
 )
 
 
-class UsageRequestsParams(UsageDetailsScopeParams):
+class UsageRequestsParams(UsageDateRangeParams):
     """The date range every own-requests endpoint shares.
 
-    ``scope`` is not a choice here: the rows are the caller's own, always, so
-    the parameter is pinned to ``self`` and any other value is refused. An
-    unknown parameter is refused too — a reader this narrow should not accept
-    a filter it then ignores.
+    ``scope`` is not a field at all: the rows are the caller's own, always,
+    and the statements are pinned to that whatever parameters arrive. With
+    ``extra="forbid"`` a ``scope`` of any value — ``self`` included — is a
+    422 rather than a parameter the endpoint takes and does not read. An
+    unknown parameter is refused for the same reason: a reader this narrow
+    should not accept a filter it then ignores.
     """
 
     model_config = ConfigDict(extra="forbid")
-
-    scope: str = USAGE_SCOPE_SELF
-
-    @field_validator("scope")
-    @classmethod
-    def validate_scope_is_self(cls, value: str) -> str:
-        if value != USAGE_SCOPE_SELF:
-            raise ValueError("scope is always self on this endpoint")
-        return value
 
 
 class UsageRequestsFilters(UsageRequestsParams, RequestAttributeValidators):
@@ -155,7 +145,10 @@ class UsageRequestsMeta(BaseModel):
     # The names the list shows, which is what ``model_name`` filters on.
     models: List[str] = Field(default_factory=list)
     status_codes: List[int] = Field(default_factory=list)
+    # ``tags`` is a bounded subset of the caller's pairs in range; see the
+    # audit meta's ``tags_truncated``.
     tags: List[UsageDetailsTagOption] = Field(default_factory=list)
+    tags_truncated: bool = False
 
 
 class UsageRequestsExportRequest(UsageRequestsFilters, ExportShapeValidators):

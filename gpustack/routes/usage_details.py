@@ -45,6 +45,7 @@ import logging
 from dataclasses import dataclass
 from functools import partial
 from math import ceil
+from time import monotonic
 from typing import (
     Annotated,
     Any,
@@ -54,6 +55,7 @@ from typing import (
     List,
     Optional,
     Sequence,
+    Tuple,
 )
 
 from fastapi import APIRouter, Query
@@ -661,7 +663,9 @@ def _mark_deleted(options: List[UsageDetailsEntity], existing: set) -> None:
         option.deleted = option.id not in existing
 
 
-async def _tag_options(session, tags_column: Any) -> List[UsageDetailsTagOption]:
+async def _tag_options(
+    session, tags_column: Any
+) -> Tuple[List[UsageDetailsTagOption], bool]:
     """Every ``key: value`` tag pair that appears in the visible rows.
 
     The distinct documents are taken as text: DISTINCT over a JSON column is
@@ -674,6 +678,11 @@ async def _tag_options(session, tags_column: Any) -> List[UsageDetailsTagOption]
     own user agent, and one who varies it on every request makes every
     document distinct. The options are a pick-list, so they are bounded and
     streamed rather than collected whole.
+
+    Returns the pairs and whether any was left out: one document past the
+    cap is read on purpose, so the flag is set only when the subset really
+    is one. The caller is told through the meta response, since a tag filter
+    typed by hand matches rows the pick-list does not offer.
     """
     document = cast(tags_column, String)
     statement = (
@@ -683,15 +692,20 @@ async def _tag_options(session, tags_column: Any) -> List[UsageDetailsTagOption]
         # In text order, so the subset a limit leaves is the same from one
         # call to the next.
         .order_by(document)
-        .limit(_MAX_TAG_DOCUMENTS)
+        .limit(_MAX_TAG_DOCUMENTS + 1)
     )
     tags: Dict[tuple, UsageDetailsTagOption] = {}
     documents = 0
+    truncated = False
     # Off a cursor: the documents are caller-influenced, so they are never
     # collected before they are counted.
     result = await session.stream(statement)
     try:
         async for row in result:
+            if documents >= _MAX_TAG_DOCUMENTS:
+                # The document past the cap: proof of more, not an option.
+                truncated = True
+                break
             # Each row is a one-column Row; unpack it so the JSON text, not
             # the Row wrapper (whose ``items`` is its own method), is what is
             # parsed. A row written with no tags holds JSON ``null`` rather
@@ -705,22 +719,39 @@ async def _tag_options(session, tags_column: Any) -> List[UsageDetailsTagOption]
                     tags.setdefault(
                         (key, value), UsageDetailsTagOption(key=key, value=value)
                     )
+                else:
+                    truncated = True
     finally:
         await result.close()
-    if documents >= _MAX_TAG_DOCUMENTS or len(tags) >= _MAX_TAG_PAIRS:
-        logger.warning(
-            "usage tag options truncated: %d documents, %d pairs; the filter "
-            "offers a subset of the tags in range",
-            documents,
-            len(tags),
-        )
-    return list(tags.values())
+    if truncated:
+        _warn_tag_options_truncated(documents, len(tags))
+    return list(tags.values()), truncated
 
 
 # What the tag filter offers at most. A pick-list longer than this is not
 # one anybody picks from, and the documents are caller-influenced.
 _MAX_TAG_DOCUMENTS = 1000
 _MAX_TAG_PAIRS = 2000
+
+# The truncation warning is request-scoped, and a client that varies a header
+# on every request trips it on each meta call. Logged this often at most.
+_TAG_OPTIONS_WARN_INTERVAL = 3600
+_tag_options_warned_at: Optional[float] = None
+
+
+def _warn_tag_options_truncated(documents: int, pairs: int) -> None:
+    global _tag_options_warned_at
+    now = monotonic()
+    last = _tag_options_warned_at
+    if last is not None and now - last < _TAG_OPTIONS_WARN_INTERVAL:
+        return
+    _tag_options_warned_at = now
+    logger.warning(
+        "usage tag options truncated: %d documents, %d pairs; the filter "
+        "offers a subset of the tags in range",
+        documents,
+        pairs,
+    )
 
 
 @router.get("/details", response_model=UsageDetailsResponse)
@@ -870,7 +901,7 @@ async def get_usage_details_meta(
     )
     status_codes = [r[0] for r in code_rows]
 
-    tags = await _tag_options(session, rows.c.tags)
+    tags, tags_truncated = await _tag_options(session, rows.c.tags)
 
     return UsageDetailsMetaResponse(
         routes=routes,
@@ -881,6 +912,7 @@ async def get_usage_details_meta(
         clusters=clusters,
         status_codes=status_codes,
         tags=tags,
+        tags_truncated=tags_truncated,
     )
 
 

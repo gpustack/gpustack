@@ -335,7 +335,27 @@ async def test_meta_offers_only_the_callers_own_options(app_and_engine):
         "models": ["#9", "qwen-direct", "route-100"],
         "status_codes": [200, 500],
         "tags": [{"key": "user-agent", "value": "curl/8.4.0"}],
+        # Every pair of the caller's in range is offered.
+        "tags_truncated": False,
     }
+
+
+@pytest.mark.asyncio
+async def test_the_model_shown_is_one_rule_in_sql_and_in_python(app_and_engine):
+    client, state = app_and_engine
+    state["ctx"] = _personal_ctx(1, "alice")
+
+    # The list names a request in Python (``_shown_model``) and the meta
+    # options in SQL (``_displayed_model``): over the same rows, on a route
+    # whose name survived, one whose did not, and a direct call, both must
+    # give the same set of names.
+    body, _ = await _page(client, FULL_RANGE)
+    meta = (await client.get("/usage/requests/meta", params=FULL_RANGE)).json()
+
+    # A route is named once per row on the list and once in the options.
+    shown = {item["model"] for item in body["items"]}
+
+    assert sorted(shown) == meta["models"] == ["#9", "qwen-direct", "route-100"]
 
 
 @pytest.mark.asyncio
@@ -371,6 +391,7 @@ async def test_the_model_filter_matches_the_name_shown_not_what_answered(
         {"provider_id": 300},
         {"cluster_id": 400},
         {"scope": "all"},
+        {"scope": "self"},
         {"not_a_filter": 1},
     ],
 )
