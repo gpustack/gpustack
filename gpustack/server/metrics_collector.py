@@ -263,6 +263,25 @@ def _resolve_status_code(metric: ModelUsageMetrics) -> int:
     return USAGE_STATUS_OK if metric.completed else USAGE_STATUS_ERROR
 
 
+# ``request_method`` is a short token, and the column is 16 characters.
+_MAX_REQUEST_METHOD_CHARS = 16
+
+
+def _bounded_request_method(value: Optional[str]) -> Optional[str]:
+    """The reported method, upper-cased, or ``None`` if it could not be stored.
+
+    The method comes off the wire like the ids beside it, and a long or
+    non-standard token would overflow the column and fail the whole row —
+    which, since the flush re-buffers the batch, would stop usage
+    persisting for good. Dropped rather than truncated: a shortened method
+    is not a method anyone called, where an absent one reads as not recorded.
+    """
+    if not value:
+        return None
+    method = value.upper()
+    return method if len(method) <= _MAX_REQUEST_METHOD_CHARS else None
+
+
 def _unixmilli_to_naive_utc(ms: Optional[int]) -> Optional[datetime]:
     """Convert a UnixMilli stamp to naive UTC, or None if absent / non-positive.
 
@@ -1075,11 +1094,7 @@ async def store_usage_metrics(
                         request_path=_bounded_reported_id(
                             metric.request_path, "request_path"
                         ),
-                        request_method=(
-                            metric.request_method.upper()
-                            if metric.request_method
-                            else None
-                        ),
+                        request_method=_bounded_request_method(metric.request_method),
                         tags=_bounded_tags(metric.attributes),
                         # Audit timestamps still pinned to the request's
                         # wall-clock so the row's lifecycle stamps don't
