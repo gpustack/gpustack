@@ -61,6 +61,7 @@ from gpustack.server import (
     assistant_diagnosis,
     assistant_docs,
     assistant_optimization,
+    assistant_router,
 )
 from gpustack.server.assistant_config import (
     PARAMETER_DESCRIPTION,
@@ -305,6 +306,12 @@ class _InstanceInspect(_Arguments):
     instance_id: int = Field(gt=0)
 
 
+class _EnableCapabilities(_Arguments):
+    domains: List[Literal["troubleshoot", "deploy", "optimize", "admin_ops"]] = Field(
+        min_length=1, max_length=4
+    )
+
+
 class _InstanceLogs(_InstanceInspect):
     tail: Optional[int] = Field(default=None, ge=1, le=2000)
     container: Optional[str] = None
@@ -406,9 +413,11 @@ UI_ONLY_TOOLS = frozenset(
         "ask_user_questions",
         "propose_deployment",
         "propose_benchmark",
+        "enable_capabilities",
     }
 )
 DOC_TOOLS = ("search_docs", "read_doc")
+SOURCE_TOOLS = ("inspect_gpustack_source",)
 
 _TOOLS = {
     "search_docs": (
@@ -416,6 +425,10 @@ _TOOLS = {
         _DocsSearch,
     ),
     "read_doc": ("Read a section by location or /help/ URL.", _DocRead),
+    "enable_capabilities": (
+        "Load extra tool domains only when the request needs tools not currently available.",
+        _EnableCapabilities,
+    ),
     "inspect_cluster_context": (
         "Read deployable clusters, GPUs, backend versions, and optional model or PD context.",
         _ClusterContext,
@@ -494,6 +507,17 @@ _TOOLS = {
         _ModelChange,
     ),
 }
+
+
+def _chat_mode(chat: AssistantChatRequest) -> str:
+    if chat.mode and chat.mode != "auto":
+        return chat.mode
+    kinds = {mention.kind for mention in chat.mentions}
+    if "catalog" in kinds and "deployment" not in kinds:
+        return "deploy"
+    if "deployment" in kinds and "catalog" not in kinds:
+        return "deployment_ops"
+    return "auto"
 
 
 def _catalog_match_rank(row: dict, query: str) -> Optional[int]:
@@ -808,6 +832,38 @@ class AssistantTools:
             ),
             headers=self.headers,
         )
+
+    def _static_prompt(self, chat, domains, model, config):
+        locale = (chat.locale or "").strip().replace("_", "-")
+        # Only interpolate locale tags into system instructions.
+        if not re.fullmatch(r"[a-zA-Z]{2,8}(?:-[a-zA-Z0-9]{1,8})*", locale):
+            locale = "en-US"
+        return assistant_router.compose_system_prompt(
+            domains,
+            can_propose=_can_use_provider(self.ctx),
+            is_org_member=self.ctx.org_role == OrgRole.MEMBER,
+            is_local_qwen=_use_local_qwen_template(model, config),
+            locale=locale,
+        )
+
+    async def _build_chat_context(self, api, chat):
+        context = await self._page_context(api, chat.context) if chat.context else {}
+        if chat.mentions:
+            mentions = await self._hydrate_mentions(api, chat, context)
+            if mentions:
+                context["mentions"] = mentions
+        if _chat_mode(chat) == "deploy":
+            await self._add_deployable_cluster_hint(api, context)
+        return context
+
+    async def _add_deployable_cluster_hint(self, api, context):
+        if _can_use_provider(self.ctx):
+            try:
+                clusters = await self._deployable_clusters(api)
+                if len(clusters) == 1:
+                    context["deployable_cluster"] = clusters[0]
+            except httpx.HTTPError:
+                pass
 
     async def list_mentions(self, query: Optional[str] = None) -> AssistantMentions:
         q = (query or "").strip()
