@@ -32,8 +32,6 @@ ZERO_LAYER_VRAM = 500 * 1024 * 1024
 # instance claims 12 GiB on GPU 2, so the first four GPUs by index are
 # 0, 1, 2, 3 with GPU 2 down to 12 GiB: a positional split pairs weight 2
 # with the weakened GPU, which a free-VRAM pairing would have avoided.
-NVIDIA_21_4090_VRAM = 25769803776
-NVIDIA_21_3060_VRAM = 12884901888
 
 
 def _layer_memory(nonuma: int, handle_layers=None) -> LayerMemoryEstimate:
@@ -378,6 +376,69 @@ async def test_tensor_split_impossible_config_is_rejected(config):
 
     assert candidates == []
     assert any("VRAM" in message for message in selector.get_messages())
+
+
+@pytest.mark.asyncio
+async def test_tensor_split_estimated_once_for_full_offloading(config):
+    """
+    The tensor split yields the same combination for every gpu count, so
+    the full offloading path consults the estimator once even when the
+    split fails the capacity checks.
+    """
+    worker, mis = _occupied_gpu_2_worker()
+    full_vram = 40 * GiB
+    received_splits = []
+
+    def split(weights):
+        received_splits.append(list(weights))
+        return _split_full_estimate(weights, full_vram)
+
+    claim = _claim_side_effect(_single_gpu_estimate(full_vram), split)
+
+    _, candidates = await _select_candidates(
+        [worker],
+        mis,
+        claim,
+        **_model_backend_parameters("1,1,3,1"),
+    )
+
+    assert candidates == []
+    # One call for the user weights; the refusal advice calls the estimator
+    # with the worker's VRAM list instead, which carries no user weights.
+    assert [w for w in received_splits if len(w) == 4] == [[1 / 3, 1 / 3, 1.0, 1 / 3]]
+
+
+@pytest.mark.asyncio
+async def test_tensor_split_estimated_once_for_partial_offloading(config):
+    """
+    The partial offloading path also consults the estimator once: the
+    combination is the same for every gpu count, and repeating the count
+    would only re-run the estimator and append the same candidate again.
+    """
+    worker, mis = _occupied_gpu_2_worker()
+    # The single GPU full offload claim exceeds the split GPUs' total, so
+    # the full offloading path stops at its precheck without consulting the
+    # split estimator.
+    received_splits = []
+
+    def split(weights):
+        received_splits.append(list(weights))
+        return _split_layered_estimate(weights, 25 * GiB, 40)
+
+    claim = _claim_side_effect(_single_gpu_estimate(120 * GiB), split)
+
+    _, candidates = await _select_candidates(
+        [worker],
+        mis,
+        claim,
+        backend_parameters=["--tensor-split=0.25,0.25,1,1"],
+        cpu_offloading=True,
+    )
+
+    assert [w for w in received_splits if len(w) == 4] == [[0.25, 0.25, 1.0, 1.0]]
+    assert len(candidates) == 1
+    assert candidates[0].gpu_indexes == [0, 1, 2, 3]
+    assert candidates[0].computed_resource_claim.offload_layers == 40
 
 
 @pytest.mark.asyncio

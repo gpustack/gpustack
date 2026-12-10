@@ -952,6 +952,12 @@ class GGUFResourceFitSelector(ScheduleCandidatesSelector):
             if candidates:
                 break
 
+            if self._param_tensor_split:
+                # The tensor split yields the same combination for every gpu
+                # count, so a larger count cannot find a new candidate and
+                # would only repeat the estimator call.
+                break
+
         logger.debug(
             f"Qualified {len(candidates)} candidates for worker: {worker.name}"
         )
@@ -1351,6 +1357,13 @@ class GGUFResourceFitSelector(ScheduleCandidatesSelector):
                 if equal_vram and i > 0:
                     # Skip subsequent combinations because they have same vram
                     break
+
+            if self._param_tensor_split:
+                # The tensor split yields the same combination for every gpu
+                # count, so a larger count cannot find a new candidate and
+                # would only repeat the estimator call and append the same
+                # candidate again.
+                break
 
             if (
                 previous_max_offload_layers
