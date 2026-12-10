@@ -19,10 +19,11 @@ from gpustack.gateway.utils import (
     model_ai_proxy_plugin_spec,
     model_ai_proxy_provider_id,
     provider_id_prefix,
+    request_priority_target,
 )
 
 from gpustack.schemas.model_provider import ModelProvider
-from gpustack.schemas.models import Model
+from gpustack.schemas.models import Model, RoleSpec
 
 ROUTE_A = "default/ai-route-route-1.internal"
 ROUTE_A_FALLBACK = "default/ai-route-route-1.fallback.internal"
@@ -657,3 +658,96 @@ def test_none_config_and_default_config_are_tolerated():
         (None, (ROUTE_B,), ()),
         ("gpustack-model-5", (), ("model-5-1.static",)),
     ]
+
+
+def test_request_priority_target_is_only_written_when_the_engine_takes_one():
+    targeted = ai_proxy_model_provider_config(
+        "gpustack-model-7", request_priority_target="vllm"
+    )
+
+    assert targeted["requestPriorityTarget"] == "vllm"
+    # Absent rather than empty: an empty value is not one ai-proxy recognises,
+    # and it would log the provider up as misconfigured on every parse.
+    assert "requestPriorityTarget" not in ai_proxy_model_provider_config(
+        "gpustack-model-7"
+    )
+
+
+def test_a_group_carries_its_request_priority_target():
+    providers, _rules = model_ai_proxy_plugin_spec(
+        groups=[
+            ModelAIProxyGroup(
+                model_id=9,
+                service_names={"model-9-1.static"},
+                request_priority_target="sglang",
+            )
+        ]
+    )
+
+    assert providers[0]["requestPriorityTarget"] == "sglang"
+
+
+def _model(backend, roles=None):
+    return Model(
+        id=7,
+        name="llama",
+        source="local_path",
+        local_path="/models/llama",
+        backend=backend,
+        backend_parameters=[],
+        replicas=1,
+        cluster_id=3,
+        roles=roles,
+    )
+
+
+@pytest.mark.parametrize(
+    "backend, backend_families, expected",
+    [
+        ("vLLM", None, "vllm"),
+        ("SGLang", None, "sglang"),
+        ("MindIE", None, None),
+        ("llama-box", None, None),
+        # An independent backend is known by the family it declares.
+        ("vendor-vllm", {"vendor-vllm": "vLLM"}, "vllm"),
+        ("vendor-engine", {"vendor-engine": "MindIE"}, None),
+    ],
+)
+def test_an_ordinary_deployment_is_scheduled_by_its_own_engine(
+    backend, backend_families, expected
+):
+    """ai-proxy can only translate a priority for an engine whose form it
+    knows; anything else must get no target, or the request would carry a
+    member that engine may reject."""
+    assert request_priority_target(_model(backend), backend_families) == expected
+
+
+@pytest.mark.parametrize(
+    "router, prefill, decode, expected",
+    [
+        ("vLLM Router", "vLLM", "vLLM", "vllm"),
+        ("SGLang Router", "SGLang", "SGLang", "sglang"),
+        # A router of a priority-aware family forwards to engines that are
+        # not: it does not schedule, so it gets no say.
+        ("vLLM", "MindIE", "MindIE", None),
+        # Mixed engines: right for some members of the group is wrong for
+        # the others, so neither is told.
+        ("vLLM Router", "vLLM", "SGLang", None),
+        ("vLLM Router", "vLLM", "MindIE", None),
+        # A role with no backend of its own inherits the deployment's.
+        ("SGLang", None, None, "sglang"),
+    ],
+)
+def test_a_disaggregated_deployment_is_scheduled_by_its_engines(
+    router, prefill, decode, expected
+):
+    model = _model(
+        router,
+        roles=[
+            RoleSpec(name="router"),
+            RoleSpec(name="prefill", backend=prefill),
+            RoleSpec(name="decode", backend=decode),
+        ],
+    )
+
+    assert request_priority_target(model) == expected

@@ -9,7 +9,11 @@ from gpustack.api.exceptions import (
     UnauthorizedException,
     BadRequestException,
 )
-from gpustack.server.services import ModelRouteService, UserService
+from gpustack.server.services import (
+    APIKeyRequestPriorityService,
+    ModelRouteService,
+    UserService,
+)
 from gpustack.schemas.api_keys import ApiKey
 from gpustack.schemas.users import User
 from gpustack.schemas.models import AccessPolicyEnum
@@ -27,8 +31,10 @@ from gpustack.api.auth import (
     is_policy_rejection,
     GATEWAY_ASSERTED_KEY_REF_HEADER,
     GATEWAY_DOWNSTREAM_CONN_HEADER,
+    GATEWAY_REQUEST_PRIORITY_HEADER,
 )
 from gpustack.security import JWTManager, AUTH_CACHE_HEADER, is_legacy_token_access_key
+from gpustack.schemas.principals import resolve_request_priority
 from gpustack.server.gateway_auth_reconciler import gateway_ref_indexable
 
 logger = logging.getLogger(__name__)
@@ -70,6 +76,29 @@ def _build_consumer(access_key: Optional[str], user: User) -> str:
     if is_legacy_token_access_key(access_key):
         return f"gpustack-{user.id}"
     return f"{access_key}.gpustack-{user.id}"
+
+
+def _priority_headers(priority: Optional[int]) -> dict:
+    """The response headers carrying ``priority``, empty when there is none.
+
+    Absent rather than ``0``: the gateway treats a header that is present as
+    the caller's configured priority, and ``0`` is one of those -- a caller
+    with no priority stays on the engine's own baseline instead.
+    """
+    if priority is None:
+        return {}
+    return {GATEWAY_REQUEST_PRIORITY_HEADER: str(priority)}
+
+
+async def _granted_priority(session, api_key) -> Optional[int]:
+    """The priority granted to this key, or None without a grant.
+
+    A request that carried no key -- a cookie session, or anonymous on a
+    PUBLIC route -- has no grant to look up.
+    """
+    if api_key is None or api_key.id is None:
+        return None
+    return await APIKeyRequestPriorityService(session).granted_priority(api_key.id)
 
 
 async def _resolve_caller(
@@ -167,7 +196,16 @@ async def server_auth(
                     )
                     return Response(
                         status_code=200,
-                        headers={"X-Mse-Consumer": data["consumer"]},
+                        headers={
+                            "X-Mse-Consumer": data["consumer"],
+                            # The priority rides the marker so a cache hit
+                            # answers with it too. Bounded by the marker's
+                            # lifetime: a priority changed on the server
+                            # reaches a cached caller within five minutes,
+                            # while a caller in the gateway's own tables
+                            # reads it live from there.
+                            **_priority_headers(data.get("priority")),
+                        },
                     )
                 # Model matches but the connection binding does not, so the
                 # marker is not honoured and the request falls through to normal
@@ -234,6 +272,17 @@ async def server_auth(
             raise ForbiddenException(
                 message=f"Not allowed to access model {model_name}"
             )
+    # The caller's inference request priority, for the gateway to hand to
+    # ai-proxy. Published on every answer for an identified caller, table
+    # entry or not: a key awaiting its digest has no entry to read from.
+    priority = (
+        resolve_request_priority(
+            await _granted_priority(session, api_key),
+            getattr(user, "request_priority", None),
+        )
+        if user is not None
+        else None
+    )
     # No ``token`` claim: the upstream credential is held statically by
     # ai-proxy's ``apiTokens`` and no longer travels per request.
     #
@@ -249,6 +298,7 @@ async def server_auth(
             "consumer": consumer,
             "model": model_name,
             "conn": request_conn,
+            **({"priority": priority} if priority is not None else {}),
         },
         expires_delta=timedelta(minutes=5),
     )
@@ -261,6 +311,7 @@ async def server_auth(
     headers = {
         "X-Mse-Consumer": consumer,
         AUTH_CACHE_HEADER: cache_token,
+        **_priority_headers(priority),
     }
     if (
         not identity_asserted

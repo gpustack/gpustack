@@ -1608,6 +1608,12 @@ class VLLMServer(InferenceServer):
                 self._model.backend_parameters, get_engine_version(self._model)
             )
         )
+        if not ctx.is_omni:
+            arguments.extend(
+                get_priority_scheduling_arguments(
+                    self._model.backend_parameters, get_engine_version(self._model)
+                )
+            )
         arguments.extend(self._build_ray_distributed_arguments(ctx))
         arguments.extend(self._build_mp_multinode_arguments(ctx))
         cache_args = self._build_extended_kv_cache_arguments(ctx)
@@ -2322,3 +2328,27 @@ def get_cache_report_arguments(
     ):
         return []
     return ["--enable-prompt-tokens-details"]
+
+
+def get_priority_scheduling_arguments(
+    backend_parameters: List[str], backend_version: Optional[str] = None
+) -> List[str]:
+    """
+    Auto-inject `--scheduling-policy priority` so the engine honors the
+    inference request priority a user or API key carries.
+
+    It has to be on for the feature to work at all: without it vLLM rejects
+    any request whose priority is not 0, so a priority assigned in GPUStack
+    would break that caller's requests instead of ordering them. Requests
+    without one stay on priority 0, and equal priorities fall back to FCFS,
+    so traffic that uses no priority is scheduled as before.
+
+    Priority scheduling reached the V1 engine in vLLM 0.9.2; earlier V1
+    builds have no such policy. A `--scheduling-policy` the user passed wins:
+    an operator who chooses `fcfs` here opts the deployment out.
+    """
+    if not backend_version_in_range(backend_version, ">=0.9.2"):
+        return []
+    if find_parameter(backend_parameters, ["scheduling-policy"]) is not None:
+        return []
+    return ["--scheduling-policy", "priority"]

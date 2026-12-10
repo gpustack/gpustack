@@ -90,6 +90,11 @@ from gpustack.schemas.user_passwords import (  # noqa: F401  table registration
     UserPassword,
 )
 from gpustack.schemas.api_keys import ApiKey, ApiKeyCreate, ApiKeyPublic, ApiKeysPublic
+from gpustack.schemas.api_key_request_priorities import (  # noqa: F401  table registration
+    APIKeyRequestPriority,
+    APIKeyRequestPriorityPublic,
+    APIKeyRequestPriorityUpdate,
+)
 from gpustack.schemas.system_load import SystemLoad
 from gpustack.schemas.model_usage import ModelUsage
 from gpustack.schemas.model_usage_details import (

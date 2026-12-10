@@ -580,6 +580,12 @@ class SGLangServer(InferenceServer):
         )
         arguments.extend(cache_report_arguments)
 
+        arguments.extend(
+            get_priority_scheduling_arguments(
+                self._model.backend_parameters, get_engine_version(self._model)
+            )
+        )
+
         # Add multimodal argument if needed
         if is_multimodal_model(self._get_model_architecture()):
             arguments.append("--enable-multimodal")
@@ -1143,3 +1149,29 @@ def get_cache_report_arguments(
     if find_bool_parameter(backend_parameters, ["enable-cache-report"]):
         return []
     return ["--enable-cache-report"]
+
+
+def get_priority_scheduling_arguments(
+    backend_parameters: List[str], backend_version: Optional[str] = None
+) -> List[str]:
+    """
+    Auto-inject `--enable-priority-scheduling` so the engine honors the
+    inference request priority a user or API key carries. Without it SGLang
+    ignores the priority.
+
+    Requests without one share the default priority, so traffic that uses no
+    priority is scheduled as before.
+
+    The flag arrived in SGLang v0.5.3. A user-passed
+    `--enable-priority-scheduling` wins in either spelling: an operator who
+    sets it to false opts the deployment out.
+    """
+    if not backend_version_in_range(backend_version, ">=0.5.3"):
+        return []
+    if find_parameter(
+        backend_parameters, ["enable-priority-scheduling"]
+    ) is not None or find_bool_parameter(
+        backend_parameters, ["enable-priority-scheduling"]
+    ):
+        return []
+    return ["--enable-priority-scheduling"]

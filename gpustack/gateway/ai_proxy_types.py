@@ -77,6 +77,10 @@ class AIProxyDefaultConfig(CustomConfig):
     # ``apiTokens: []``, or ai-proxy stops falling back to the inbound
     # ``Authorization`` header.
     apiTokens: Optional[List[str]] = None
+    # Which engine the provider fronts, and so how ai-proxy delivers the
+    # caller's request priority: ``vllm`` or ``sglang``. Omitted for anything
+    # else, which tells ai-proxy to do nothing with it.
+    requestPriorityTarget: Optional[str] = None
     failover: FailoverConfig = Field(default_factory=FailoverConfig)
     retryOnFailure: EnableState = Field(default_factory=EnableState)
     type: ModelProviderTypeEnum

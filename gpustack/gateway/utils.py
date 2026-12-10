@@ -16,6 +16,7 @@ from typing import (
     Literal,
     Callable,
     Set,
+    Mapping,
 )
 from tenacity import retry, stop_after_attempt, wait_fixed
 from fastapi import HTTPException
@@ -47,6 +48,9 @@ from gpustack.schemas.models import (
     Model,
     ModelInstance,
     ModelInstancePublic,
+    RoleNameEnum,
+    RoleSpec,
+    get_backend_family,
 )
 from gpustack.utils.model_instance_workers import (
     ModelInstanceEndpoint,
@@ -156,9 +160,72 @@ class ModelAIProxyGroup:
     # is settled per instance, so a deployment spread over mismatched images
     # has to answer once for all of them.
     native_anthropic_api: bool = False
+    # The engine family ai-proxy should deliver the caller's request priority
+    # to, or None for a deployment it cannot be scheduled by. See
+    # :func:`request_priority_target`.
+    request_priority_target: Optional[str] = None
 
     def provider_id(self) -> str:
         return model_ai_proxy_provider_id(self.model_id)
+
+
+# Engine families whose scheduler accepts a request priority, mapped to the
+# ``requestPriorityTarget`` value ai-proxy expects for each. vLLM and SGLang
+# are the two it knows how to translate into.
+_REQUEST_PRIORITY_TARGETS = {"vllm": "vllm", "sglang": "sglang"}
+
+
+def request_priority_target(
+    model: Model, backend_families: Optional[Mapping[str, str]] = None
+) -> Optional[str]:
+    """The ``requestPriorityTarget`` of a deployment, or ``None`` for none.
+
+    Answered for the engines that finally schedule the request. A disaggregated
+    deployment is entered through its router, which only forwards, so there the
+    prefill and decode roles decide; an ordinary deployment has no engine roles
+    and its own backend decides.
+
+    ``None`` unless every engine belongs to one priority-aware family. An
+    engine that does not take a priority may reject a request carrying one, so
+    a mixed group gets no translation at all rather than a value that is right
+    for some of its members. Nothing is lost beyond the priority itself: the
+    request still goes through, on the engine's baseline.
+    """
+    engines = [
+        role
+        for role in model.roles or []
+        if role.name not in (RoleNameEnum.ROUTER.value, RoleNameEnum.KV_CONDUCTOR.value)
+    ]
+    if engines:
+        families = [
+            _known_backend_family(model, backend_families, role) for role in engines
+        ]
+    else:
+        families = [_known_backend_family(model, backend_families)]
+    targets = {
+        _REQUEST_PRIORITY_TARGETS.get(family.lower()) if family else None
+        for family in families
+    }
+    if len(targets) == 1 and None not in targets:
+        return targets.pop()
+    return None
+
+
+def _known_backend_family(
+    model: Model,
+    backend_families: Optional[Mapping[str, str]],
+    role: Optional[RoleSpec] = None,
+) -> Optional[str]:
+    """The role's engine family, or ``None`` when it cannot be named.
+
+    An independent backend whose definition was not resolved has no family to
+    answer for. That is one more engine a priority cannot be translated for,
+    not an error: the caller treats it like any other unaware engine.
+    """
+    try:
+        return get_backend_family(model, backend_families, role)
+    except ValueError:
+        return None
 
 
 @dataclass
@@ -1877,6 +1944,7 @@ def ai_proxy_model_provider_config(
     id: str,
     api_tokens: Optional[List[str]] = None,
     native_anthropic_api: bool = False,
+    request_priority_target: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Build an openai-type provider entry for a self-hosted upstream.
 
@@ -1896,11 +1964,16 @@ def ai_proxy_model_provider_config(
     unrecognized path passes through untouched (headers included) — the model
     name mapping upstream of ai-proxy already settled the route-name to
     served-name translation.
+
+    ``request_priority_target`` names the engine the upstream runs, which is
+    what lets ai-proxy turn the caller's request priority into that engine's
+    scheduling input. Omitted, ai-proxy leaves the priority alone.
     """
     return ai_proxy_types.AIProxyDefaultConfig(
         type=ModelProviderTypeEnum.OPENAI,
         id=id,
         apiTokens=api_tokens or None,
+        requestPriorityTarget=request_priority_target,
         capabilities=_ai_proxy_anthropic_capabilities if native_anthropic_api else None,
         failover=ai_proxy_types.FailoverConfig(enabled=False),
         retryOnFailure=ai_proxy_types.EnableState(enabled=False),
@@ -1933,6 +2006,7 @@ def model_ai_proxy_plugin_spec(
                 provider_id,
                 api_tokens=group.api_tokens,
                 native_anthropic_api=group.native_anthropic_api,
+                request_priority_target=group.request_priority_target,
             )
         )
         match_rules.append(

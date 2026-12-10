@@ -102,6 +102,8 @@ def _key(**overrides):
         "scope": [PermissionScope.ALL],
         "allowed_model_names": None,
         "principal_kind": PrincipalType.USER,
+        "request_priority": None,
+        "user_request_priority": None,
     }
     fields.update(overrides)
     return SimpleNamespace(**fields)
@@ -130,7 +132,9 @@ def _row(**overrides):
         k.is_custom,
         k.scope,
         k.allowed_model_names,
+        k.request_priority,
         k.principal_kind,
+        k.user_request_priority,
     )
 
 
@@ -369,6 +373,72 @@ async def test_keys_carry_the_user_id_for_local_consumer_rebuilding():
         "user_id": 7,
         "unrestricted": True,
     }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "key_priority, user_priority, expected",
+    [
+        # A value on the key wins over its owner's default, 0 included.
+        (50, 10, 50),
+        (0, 10, 0),
+        # No value on the key: the owner's default is inherited.
+        (None, 10, 10),
+        # Nothing configured anywhere: absent, which the plugin reads as "no
+        # priority". Written as absent rather than 0 -- 0 is a configured
+        # value that overrides an inherited default.
+        (None, None, None),
+    ],
+)
+async def test_an_entry_carries_the_priority_resolved_from_key_then_user(
+    key_priority, user_priority, expected
+):
+    """The plugin reads one number off the entry and never sees the user, so
+    the key-over-user decision has to be folded in before it is published."""
+    rows = [
+        _row(request_priority=key_priority, user_request_priority=user_priority),
+    ]
+
+    keys, _ = await build_local_auth_tables(_FakeSession(rows))
+
+    entry = keys["3192253c1f4a9b7e"]
+    assert entry.get("priority") == expected
+    assert ("priority" in entry) == (expected is not None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("allow_custom", [False, True])
+async def test_a_priority_is_published_to_whichever_table_holds_the_key(
+    monkeypatch, allow_custom
+):
+    """A custom key moves between ``refs`` and ``keys`` as the switch is
+    turned, and its priority has to move with it: a caller resolved through
+    either table must be schedulable by the priority configured for it."""
+    monkeypatch.setattr(envs, "GATEWAY_AUTH_ALLOW_CUSTOM_KEYS", allow_custom)
+    rows = [_row(id=2, access_key="ak-custom", is_custom=True, request_priority=7)]
+
+    keys, refs = await build_local_auth_tables(_FakeSession(rows))
+
+    if allow_custom:
+        assert [entry["priority"] for entry in keys.values()] == [7]
+        assert refs == {}
+    else:
+        assert [entry["priority"] for entry in refs.values()] == [7]
+        assert keys == {}
+
+
+@pytest.mark.asyncio
+async def test_the_grant_table_is_read_in_so_an_ungranted_key_still_appears(
+    monkeypatch,
+):
+    """The grant is joined on the key, not filtered: a key with no grant
+    inherits its owner's default and has to stay in the tables."""
+    session = _FakeSession([_row()])
+    await build_local_auth_tables(session)
+
+    rendered = str(session.statement)
+    assert "api_key_request_priorities" in rendered
+    assert "LEFT OUTER JOIN" in rendered
 
 
 @pytest.mark.asyncio
@@ -1113,7 +1183,9 @@ def test_keys_are_served_before_authed_rules():
     # Every key the cap admits is published, and only then do AUTHED rules get
     # a look in.
     assert authed_rules_budget(1_100_000, public_rules, entries) == 0
-    assert entries > 7_000
+    # Thousands of keys: the budget over one entry, an entry being sized to
+    # carry a digest, the unrestricted flag and a request priority.
+    assert entries > 6_000
 
 
 def test_authed_rules_get_what_the_keys_did_not_use():

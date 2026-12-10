@@ -68,6 +68,40 @@ GPUStack supports authentication using API keys. Each GPUStack user can generate
 
     Changes will take effect within one minute.
 
+## Request Priority
+
+A user, or one of their API keys, can carry an **inference request priority**: a non-negative integer where a larger value means more urgent. It lets latency-sensitive or business-critical callers go ahead of background work that shares the same model.
+
+- The default for a user is the user's `request_priority`, set through the API by a platform admin.
+- An API key can be **granted** a priority that overrides its owner's default for requests made with that key. A key with no grant inherits the default.
+- A grant is made through its own endpoint, and only platform admins can call it. The key's create and update endpoints have no priority field, so a key's owner cannot give it one. A priority is a place in a queue other callers are waiting in, so it is granted rather than chosen.
+- With no priority configured, a request is scheduled on the engine's own baseline, as before.
+- Priority is applied at the API gateway. Requests that reach the server directly, with the gateway disabled, are not prioritized.
+
+Priority applies to vLLM and SGLang deployments. GPUStack starts those engines with priority scheduling enabled (vLLM 0.9.2 and later, SGLang 0.5.3 and later), unless the deployment's backend parameters already set the flag itself. Other backends ignore it.
+
+A priority decides only the order in which waiting requests are scheduled. It never grants access to a model, and it does not preempt requests that are already running beyond what the engine's own scheduler does.
+
+```bash
+# Give a user a default priority of 10.
+curl -X PUT -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  http://127.0.0.1:80/v1/users/2 \
+  -d '{"username": "alice", "full_name": "Alice", "is_admin": false, "is_active": true, "request_priority": 10}'
+
+# Grant one of their API keys a higher priority. Setting it again replaces it.
+curl -X PUT -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  http://127.0.0.1:80/v1/api-keys/42/request-priority \
+  -d '{"priority": 50}'
+
+# Read the grant.
+curl -H "Authorization: Bearer $TOKEN" \
+  http://127.0.0.1:80/v1/api-keys/42/request-priority
+
+# Revoke it; the key goes back to inheriting the user's default.
+curl -X DELETE -H "Authorization: Bearer $TOKEN" \
+  http://127.0.0.1:80/v1/api-keys/42/request-priority
+```
+
 ## Delete API Key
 
 1. Navigate to the `Access Control` > `API Keys` page.

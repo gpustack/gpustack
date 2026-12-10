@@ -17,6 +17,7 @@ from gpustack.api.exceptions import (
 )
 
 from gpustack.schemas.api_keys import ApiKey
+from gpustack.schemas.api_key_request_priorities import APIKeyRequestPriority
 from gpustack.schemas.cache_services import (
     CacheService,
     CacheServiceInstance,
@@ -564,6 +565,45 @@ class APIKeyService:
         result = await api_key.delete(self.session)
         await delete_cache_by_key(self.get_by_access_key, api_key.access_key)
         return result
+
+
+# What :class:`APIKeyRequestPriorityService` caches for a key that holds no
+# grant. Negative, so it can never collide with a priority.
+NO_REQUEST_PRIORITY_GRANT = -1
+
+
+class APIKeyRequestPriorityService:
+    """The inference request priority granted to an API key.
+
+    The grant is read on the request path -- ``/token-auth`` and the server's
+    own inference proxy both resolve it -- so it is cached and every write
+    drops the entry. Without a grant is the common case, and ``locked_cached``
+    never stores ``None``, so the absence is cached as
+    :data:`NO_REQUEST_PRIORITY_GRANT` rather than costing a query a request.
+    """
+
+    def __init__(self, session: AsyncSession):
+        self.session = session
+
+    @locked_cached()
+    async def get_granted_priority(self, api_key_id: int) -> int:
+        """The granted priority, or :data:`NO_REQUEST_PRIORITY_GRANT`."""
+        grant = await APIKeyRequestPriority.one_by_fields(
+            self.session, {"api_key_id": api_key_id, "deleted_at": None}
+        )
+        if grant is None:
+            return NO_REQUEST_PRIORITY_GRANT
+        self.session.expunge(grant)
+        return grant.priority
+
+    async def granted_priority(self, api_key_id: int) -> Optional[int]:
+        """The granted priority, or ``None`` when the key holds no grant."""
+        priority = await self.get_granted_priority(api_key_id)
+        return None if priority == NO_REQUEST_PRIORITY_GRANT else priority
+
+    async def invalidate(self, api_key_id: int) -> None:
+        """Drop the cached grant after a write, on this server and the others."""
+        await delete_cache_by_key(self.get_granted_priority, api_key_id)
 
 
 class ClusterService:

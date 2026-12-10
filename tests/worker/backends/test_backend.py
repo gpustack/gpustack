@@ -45,6 +45,7 @@ from gpustack.worker.backends.sglang import (
     get_access_log_arguments as get_sglang_access_log_arguments,
     get_auto_parallelism_arguments as get_sglang_auto_parallelism_arguments,
     get_cache_report_arguments as get_sglang_cache_report_arguments,
+    get_priority_scheduling_arguments as get_sglang_priority_scheduling_arguments,
 )
 from gpustack.worker.backends.vllm import (
     VLLMServer,
@@ -52,6 +53,7 @@ from gpustack.worker.backends.vllm import (
     _round_up_vllm_lora_rank,
     get_access_log_arguments as get_vllm_access_log_arguments,
     get_cache_report_arguments as get_vllm_cache_report_arguments,
+    get_priority_scheduling_arguments as get_vllm_priority_scheduling_arguments,
 )
 from gpustack.worker.backends.vox_box import VoxBoxServer
 from gpustack.utils.vllm_topology import vllm_lb_mode, external_lb_parallelism
@@ -1815,6 +1817,99 @@ def test_sglang_cache_report_arguments(backend_parameters, backend_version, expe
         get_sglang_cache_report_arguments(backend_parameters, backend_version)
         == expected
     )
+
+
+@pytest.mark.parametrize(
+    "backend_parameters, backend_version, expected",
+    [
+        # Unknown version: do not inject (we cannot version-gate it).
+        (None, None, []),
+        # Before priority scheduling reached the V1 engine: skipped.
+        ([], "0.9.1", []),
+        # At/after the cutoff: injected, because without it vLLM rejects any
+        # request that carries a non-zero priority.
+        ([], "0.9.2", ["--scheduling-policy", "priority"]),
+        ([], "0.10.0", ["--scheduling-policy", "priority"]),
+        ([], "0.11.1-custom", ["--scheduling-policy", "priority"]),
+        ([], "0.16.0rc1-cu128-custom", ["--scheduling-policy", "priority"]),
+        # The user chose a policy: respected in either spelling.
+        (["--scheduling-policy", "fcfs"], "0.11.1", []),
+        (["--scheduling-policy=fcfs"], "0.11.1", []),
+    ],
+)
+def test_vllm_priority_scheduling_arguments(
+    backend_parameters, backend_version, expected
+):
+    assert (
+        get_vllm_priority_scheduling_arguments(backend_parameters, backend_version)
+        == expected
+    )
+
+
+@pytest.mark.parametrize(
+    "backend_parameters, backend_version, expected",
+    [
+        # Unknown version: do not inject (we cannot version-gate it).
+        (None, None, []),
+        # Below the v0.5.3 cutoff: the flag does not exist.
+        ([], "0.5.2", []),
+        ([], "nightly", []),
+        # At/after the cutoff: injected.
+        ([], "0.5.3", ["--enable-priority-scheduling"]),
+        ([], "0.5.8.post1", ["--enable-priority-scheduling"]),
+        # The user passed the flag, on or off: not duplicated, not overridden.
+        (["--enable-priority-scheduling"], "0.5.8.post1", []),
+        (["--enable-priority-scheduling=false"], "0.5.8.post1", []),
+        (["--enable-priority-scheduling", "false"], "0.5.8.post1", []),
+    ],
+)
+def test_sglang_priority_scheduling_arguments(
+    backend_parameters, backend_version, expected
+):
+    assert (
+        get_sglang_priority_scheduling_arguments(backend_parameters, backend_version)
+        == expected
+    )
+
+
+def test_the_launch_command_carries_the_priority_scheduling_flag_as_injected():
+    """The flag is GPUStack's, not the user's: it has to reach the engine's
+    argv, and be reported among the injected parameters so a snapshot of the
+    deployment shows where it came from."""
+    backend = VLLMServer.__new__(VLLMServer)
+    backend.inference_backend = None
+    backend._model_path = "/models/llm"
+    backend._worker = types.SimpleNamespace(ip="192.168.50.10")
+    backend._model_instance = types.SimpleNamespace(
+        model_name="llm",
+        distributed_servers=None,
+        gpu_indexes=[],
+        ports=[4000],
+        computed_resource_claim=None,
+        mounted_loras=None,
+    )
+    backend._model = types.SimpleNamespace(
+        name="llm",
+        backend=BackendEnum.VLLM,
+        backend_parameters=[],
+        backend_version="0.11.1",
+        image_name=None,
+        categories=[],
+        extended_kv_cache=None,
+        speculative_config=None,
+    )
+    backend._backend_family = None
+    backend._derive_max_model_len = lambda: None
+    backend._get_speculative_arguments = lambda: []
+    backend._get_selected_gpu_devices = lambda: [
+        types.SimpleNamespace(vendor="NVIDIA", arch_family=None)
+    ]
+
+    arguments, injected = backend._build_command_args(port=4000, is_distributed=False)
+
+    flag = arguments.index("--scheduling-policy")
+    assert arguments[flag : flag + 2] == ["--scheduling-policy", "priority"]
+    assert "--scheduling-policy" in injected
 
 
 @pytest.mark.parametrize(

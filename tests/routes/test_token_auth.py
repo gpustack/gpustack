@@ -29,6 +29,7 @@ from gpustack.api.auth import (
     GATEWAY_ASSERTED_KEY_REF_HEADER,
     GATEWAY_AUTH_TOKEN_HEADER,
     GATEWAY_DOWNSTREAM_CONN_HEADER,
+    GATEWAY_REQUEST_PRIORITY_HEADER,
 )
 from gpustack.api.exceptions import ForbiddenException, UnauthorizedException
 from gpustack.extension import Plugin, PluginContext
@@ -41,6 +42,34 @@ from gpustack.security import AUTH_CACHE_HEADER, JWTManager
 GATEWAY_TOKEN = "derived-gateway-token"
 ACCESS_KEY = "3192253c1f4a9b7e"
 MODEL = "my-org/qwen3-8b"
+
+# The request-priority grants the stubbed service below answers with, by key
+# id. Empty for every test that does not put one here.
+_grants = {}
+
+
+@pytest.fixture(autouse=True)
+def stub_grant_service(monkeypatch):
+    """Stand in for the grant lookup with the table above.
+
+    The endpoint reads the grant a key holds off its own table, through a
+    cached service; the tests hold the answer instead of a database, and
+    start each one from a table with no grants.
+    """
+
+    class _GrantService:
+        def __init__(self, session):
+            pass
+
+        async def granted_priority(self, api_key_id):
+            return _grants.get(api_key_id)
+
+    monkeypatch.setattr(
+        "gpustack.routes.token.APIKeyRequestPriorityService", _GrantService
+    )
+    _grants.clear()
+    yield
+    _grants.clear()
 
 
 def _request(headers):
@@ -258,6 +287,54 @@ async def test_anonymous_request_on_a_public_route_stays_anonymous(
     assert response.status_code == 200
     assert response.headers["X-Mse-Consumer"] == "none"
     assert GATEWAY_ASSERTED_KEY_REF_HEADER not in response.headers
+    # No caller, so nobody's priority to publish.
+    assert GATEWAY_REQUEST_PRIORITY_HEADER not in response.headers
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "key_priority, user_priority, expected",
+    [
+        (None, 10, "10"),
+        (50, 10, "50"),
+        (0, 10, "0"),
+        (None, None, None),
+    ],
+)
+async def test_the_priority_is_answered_resolved_from_key_then_user(
+    monkeypatch, route_policy, key_priority, user_priority, expected
+):
+    """The same number the gateway tables carry for this caller, resolved the
+    same way -- and on the marker too, since a cache hit answers from it."""
+    api_key = _api_key()
+    if key_priority is not None:
+        _grants[api_key.id] = key_priority
+    user = _principal(request_priority=user_priority)
+
+    async def _authenticate(request, **kwargs):
+        request.state.api_key = api_key
+        request.state.user = user
+        return user
+
+    monkeypatch.setattr("gpustack.routes.token.authenticate_request", _authenticate)
+
+    response = await server_auth(
+        _request(
+            {
+                GATEWAY_AUTH_TOKEN_HEADER: GATEWAY_TOKEN,
+                "authorization": f"Bearer gpustack_{ACCESS_KEY}_secret",
+                "x-higress-llm-model": MODEL,
+            }
+        ),
+        session=object(),
+    )
+
+    # Absent, not "0", for a caller with no priority.
+    assert response.headers.get(GATEWAY_REQUEST_PRIORITY_HEADER) == expected
+    marker = response.headers[AUTH_CACHE_HEADER]
+    decoded = JWTManager(secret_key="jwt-secret").decode_jwt_data(marker)
+    assert ("priority" in decoded) == (expected is not None)
+    assert decoded.get("priority") == (int(expected) if expected else None)
 
 
 def _with_plugin_contexts(request, plugin_cls):
@@ -449,10 +526,12 @@ async def test_the_marker_carries_no_upstream_credential(monkeypatch, route_poli
 CONN = "10.42.0.1:64586"
 
 
-def _mint_marker(monkeypatch, route_policy, conn=CONN):
+def _mint_marker(monkeypatch, route_policy, conn=CONN, priority=None):
     """Drive a legitimate authed call and return the server-signed marker it
     emits -- the same value the plugin puts on the upstream request."""
     api_key = _api_key()
+    if priority is not None:
+        _grants[api_key.id] = priority
     user = _principal()
 
     async def _authenticate(request, **kwargs):
@@ -508,6 +587,47 @@ async def test_a_marker_short_circuits_on_the_connection_it_was_minted_on(
 
     assert response.status_code == 200
     assert response.headers["X-Mse-Consumer"] == consumer
+
+
+@pytest.mark.asyncio
+async def test_a_cache_hit_answers_with_the_priority_of_its_marker(
+    monkeypatch, route_policy
+):
+    """The short-circuit returns before the caller is resolved, so the only
+    priority it can publish is the one the marker was minted with."""
+    marker, _ = await _mint_marker(monkeypatch, route_policy, priority=30)()
+
+    async def _reject(request, **kwargs):
+        raise AssertionError("short-circuit must return before authentication")
+
+    monkeypatch.setattr("gpustack.routes.token.authenticate_request", _reject)
+
+    response = await server_auth(
+        _request(
+            {
+                AUTH_CACHE_HEADER: marker,
+                "x-higress-llm-model": MODEL,
+                GATEWAY_DOWNSTREAM_CONN_HEADER: CONN,
+            }
+        ),
+        session=object(),
+    )
+
+    assert response.status_code == 200
+    assert response.headers[GATEWAY_REQUEST_PRIORITY_HEADER] == "30"
+
+
+@pytest.mark.asyncio
+async def test_a_marker_minted_without_a_priority_carries_none(
+    monkeypatch, route_policy
+):
+    """A caller with no priority must not come back from a cache hit with
+    one: the claim is left out of the marker rather than set to 0."""
+    marker, _ = await _mint_marker(monkeypatch, route_policy)()
+
+    claims = JWTManager(secret_key="jwt-secret").decode_jwt_data(marker)
+
+    assert "priority" not in claims
 
 
 @pytest.mark.asyncio
