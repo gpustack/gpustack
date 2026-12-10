@@ -1,6 +1,6 @@
 """Select the immutable PD revision owned by a deployment generation."""
 
-from typing import Optional, Sequence, Union
+from typing import Optional, Sequence, Set, Union
 
 from pydantic import ValidationError
 from sqlmodel.ext.asyncio.session import AsyncSession
@@ -13,30 +13,99 @@ from gpustack.schemas.models import (
     ModelPublic,
     ModelStateEnum,
     PDRevisionState,
+    PDRoleRollout,
 )
 from gpustack.server.model_revisions import (
     deployment_spec,
     execution_spec,
-    latest_revision,
     model_revision_by_id,
 )
+
+
+def active_role_rollout(model: Model) -> Optional[PDRoleRollout]:
+    """The role restart in progress in the running execution, if any.
+
+    A pending target starts a new execution of every role, which supersedes a
+    restart of some of them.
+    """
+    state = getattr(model, "pd_revision_state", None)
+    if state is None or state.target_revision_id is not None:
+        return None
+    return state.rollout
+
+
+def role_revision_id(
+    model: Model, role: Optional[str], default: Optional[int]
+) -> Optional[int]:
+    """The revision a new member of `role` is bound to.
+
+    Args:
+        model: The deployment that owns the member.
+        role: The member's role.
+        default: The revision of the generation the member joins.
+
+    Returns:
+        The role's own revision where a role restart gave it one, otherwise
+        the generation's.
+    """
+    state = getattr(model, "pd_revision_state", None)
+    if state is None or state.target_revision_id is not None:
+        return default
+    rollout = state.rollout
+    if rollout is None:
+        return state.role_revisions.get(role, default)
+    if role in rollout.roles:
+        return rollout.revision_id
+    return state.role_revisions.get(role, state.running_revision_id)
+
+
+def referenced_revision_ids(state: Optional[PDRevisionState]) -> Set[int]:
+    """Every revision the deployment's members may be bound to."""
+    if state is None:
+        return set()
+    revisions = {
+        state.running_revision_id,
+        state.target_revision_id,
+        *state.role_revisions.values(),
+    }
+    if state.rollout is not None:
+        revisions.add(state.rollout.revision_id)
+    return revisions - {None}
 
 
 def execution_revision_id(
     model: Model, members: Sequence[ModelInstance]
 ) -> Optional[int]:
-    """An existing generation keeps its binding even while an edit is pending."""
+    """An existing generation keeps its binding even while an edit is pending.
+
+    Role restarts leave the running execution's roles on different revisions
+    that agree on everything but the restarted roles' own settings. The
+    revision the deployment records as running describes the whole group.
+    """
     state = getattr(model, "pd_revision_state", None)
     if state is None:
         return None
-    if members:
-        revisions = {getattr(member, "pd_revision_id", None) for member in members}
-        if len(revisions) != 1:
-            raise ConflictException(
-                message="The PD group has conflicting revision bindings"
-            )
+    if not members:
+        return state.target_revision_id or state.running_revision_id
+    revisions = {getattr(member, "pd_revision_id", None) for member in members}
+    current = f"{model.id}-{state.execution_id}" if state.execution_id else None
+    if (
+        state.target_revision_id is None
+        and (state.rollout or state.role_revisions)
+        and None not in revisions
+        and all(member.group_id == current for member in members)
+    ):
+        # The running execution's own record outlives any one role's members.
+        return state.rollout.revision_id if state.rollout else state.running_revision_id
+    if len(revisions) == 1:
         return revisions.pop()
-    return state.target_revision_id or state.running_revision_id
+    if None in revisions or not (state.role_revisions or state.rollout):
+        raise ConflictException(
+            message="The PD group has conflicting revision bindings"
+        )
+    # A group superseded while its roles ran different revisions still stops
+    # as one group; its newest revision describes it.
+    return max(revisions)
 
 
 async def load_pd_execution_model(
@@ -82,6 +151,8 @@ def pd_state_after_reconcile(
                 "running_revision_id": None,
                 "target_revision_id": None,
                 "execution_id": None,
+                "role_revisions": {},
+                "rollout": None,
             }
         )
     target = binding.target_revision_id
@@ -100,6 +171,8 @@ def pd_state_after_reconcile(
                 "running_revision_id": target,
                 "last_successful_revision_id": target,
                 "target_revision_id": None,
+                "role_revisions": {},
+                "rollout": None,
             }
         )
     running = binding.running_revision_id
@@ -120,13 +193,20 @@ def bound_member_matches_current_generation(
 ) -> bool:
     """Check a member's immutable binding against the active execution."""
     state = model.pd_revision_state
-    return bool(
+    if not (
         state
         and state.execution_id
         and instance.pd_revision_id is not None
-        and instance.pd_revision_id
-        == (state.target_revision_id or state.running_revision_id)
         and instance.group_id == f"{model.id}-{state.execution_id}"
+    ):
+        return False
+    rollout = active_role_rollout(model)
+    if rollout is not None and getattr(instance, "id", None) in rollout.instance_ids:
+        return True
+    return instance.pd_revision_id == role_revision_id(
+        model,
+        getattr(instance, "role", None),
+        state.target_revision_id or state.running_revision_id,
     )
 
 
@@ -141,18 +221,7 @@ def bound_member_may_launch(model: Model, instance: ModelInstance) -> bool:
 async def bound_members_stale(
     session: AsyncSession, model: Model, members: Sequence[ModelInstance]
 ) -> Optional[bool]:
-    bound = {getattr(member, "pd_revision_id", None) for member in members}
-    if not bound or bound == {None}:
-        return None
-    latest = await latest_revision(session, model.id, for_update=False)
-    if latest is None or latest.plan is None or len(bound) != 1:
-        return True
-    revision_id = bound.pop()
-    if revision_id == latest.id:
-        return False
-    active = await model_revision_by_id(session, model.id, revision_id)
-    return (
-        active is None
-        or active.plan != latest.plan
-        or execution_spec(active.spec) != execution_spec(latest.spec)
-    )
+    from gpustack.server.pd.role_restart import bound_restart_scope
+
+    scope = await bound_restart_scope(session, model, members)
+    return None if scope is None else scope.stale

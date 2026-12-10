@@ -223,12 +223,15 @@ from gpustack.utils.model_source import get_draft_model_source
 from gpustack import envs
 from gpustack.server.db import async_session
 from gpustack.server.model_revisions import pd_revision_status
+from gpustack.server.pd.role_restart import bound_restart_scope
 from gpustack.server.pd.runtime import (
+    active_role_rollout,
     bound_member_may_launch,
     bound_members_stale,
     execution_revision_id,
     load_pd_execution_model,
     pd_state_after_reconcile,
+    role_revision_id,
 )
 from gpustack.server.services import (
     CacheServiceInstanceService,
@@ -2872,6 +2875,8 @@ async def _ensure_group_formed(
     backend_families: Dict[str, str],
     binding: Dict[str, Any],
 ) -> Optional[List[ModelInstance]]:
+    if not generation and await _forget_role_revisions(session, model, intent):
+        return None
     forming = _forming_group_roles(runtime_model, generation)
     if forming is None:
         return generation
@@ -3041,7 +3046,7 @@ async def _sync_replicas_per_role(
                     group_id,
                     generation_digest,
                     backend_families=backend_families,
-                    **binding,
+                    **_role_binding(model, role.name, binding),
                 )
                 for _ in range(role.replicas - len(have))
             ]
@@ -3067,7 +3072,172 @@ async def _sync_replicas_per_role(
     await _refresh_static_routers(
         session, runtime_model, generation, spec_moved or pending_bound_plan
     )
-    return _next_drain_due(generation)
+    # After the roles are filled, so a replacement is created before the next
+    # member of a role restart is taken out of service.
+    return await _role_rollout_due(session, model, runtime_model, generation, intent)
+
+
+def _role_binding(model: Model, role: str, binding: Dict[str, Any]) -> Dict[str, Any]:
+    """Bind a new member to the revision its role runs in a bound generation."""
+    if not binding:
+        return binding
+    revision_id = role_revision_id(model, role, binding["pd_revision_id"])
+    return {**binding, "pd_revision_id": revision_id}
+
+
+async def _forget_role_revisions(
+    session: AsyncSession, model: Model, intent: dict
+) -> bool:
+    """Let a group with no members form again on one revision.
+
+    Returns:
+        True if the deployment's revision state changed.
+    """
+    state = model.pd_revision_state
+    if (
+        state is None
+        or state.target_revision_id is not None
+        or not (state.role_revisions or state.rollout)
+    ):
+        return False
+    if not await _lock_replica_sync_intent(session, model, intent):
+        return True
+    await ModelService(session).update(
+        model,
+        {
+            "pd_revision_state": state.model_copy(
+                update={"role_revisions": {}, "rollout": None}
+            )
+        },
+    )
+    return True
+
+
+async def _advance_role_rollout(
+    session: AsyncSession,
+    model: Model,
+    runtime_model,
+    generation: List[ModelInstance],
+    intent: dict,
+) -> bool:
+    """Take the next member of a role restart out of service, or finish it.
+
+    One member of a role is replaced at a time, and only once every
+    replacement before it runs, so a role with several members keeps serving.
+    A drained member still counts toward its role, which holds its
+    replacement back until it has stopped: a restart never asks for more
+    accelerators than the role already holds. A replacement that fails to
+    start leaves the remaining members in service.
+
+    Returns:
+        True if the deployment's revision state changed and the pass has to
+        start over.
+    """
+    rollout = active_role_rollout(model)
+    if rollout is None:
+        return False
+    state = model.pd_revision_state
+    replaced = set(rollout.instance_ids)
+    desired = {role.name: role.replicas for role in runtime_model.roles}
+    for name in rollout.roles:
+        members = [i for i in generation if i.role == name]
+        old = [i for i in members if i.id in replaced]
+        fresh = [i for i in members if i.id not in replaced]
+        if (
+            len(members) < desired.get(name, 0)
+            or any(i.draining_since is not None for i in old)
+            or any(i.state != ModelInstanceStateEnum.RUNNING for i in fresh)
+        ):
+            return False
+        if not old:
+            continue
+        if fresh and not _replacements_admitted(model, name, desired[name]):
+            return False
+        if not await _lock_replica_sync_intent(session, model, intent):
+            return True
+        # A member that is not serving costs nothing to replace first.
+        victim = min(old, key=lambda i: i.state == ModelInstanceStateEnum.RUNNING)
+        if name == RoleNameEnum.ROUTER.value or not _soft_scale_down_enabled(
+            runtime_model
+        ):
+            await _release_and_delete(session, [victim])
+        else:
+            victim.draining_since = datetime.now(timezone.utc)
+            await victim.update(session)
+        logger.info(
+            f"Replacing {victim.name} (role '{name}') of model {model.name} "
+            f"for a restart of roles {', '.join(rollout.roles)}"
+        )
+        return False
+
+    revisions = {
+        name: (
+            rollout.revision_id
+            if name in rollout.roles
+            else state.role_revisions.get(name, state.running_revision_id)
+        )
+        for name in desired
+    }
+    if set(revisions.values()) == {rollout.revision_id}:
+        revisions = {}
+    if not await _lock_replica_sync_intent(session, model, intent):
+        return True
+    await ModelService(session).update(
+        model,
+        {
+            "pd_revision_state": state.model_copy(
+                update={
+                    "running_revision_id": rollout.revision_id,
+                    "last_successful_revision_id": rollout.revision_id,
+                    "role_revisions": revisions,
+                    "rollout": None,
+                }
+            )
+        },
+    )
+    logger.info(f"Restarted roles {', '.join(rollout.roles)} of model {model.name}")
+    return True
+
+
+def _replacements_admitted(model: Model, role: str, wanted: int) -> bool:
+    """Whether the router serves every member of an engine role.
+
+    The status pass counts a role's serving members and reconciles the router
+    with them in the same step. A count that includes the replacements
+    therefore dates the recorded outcome after they started serving; before
+    that, the outcome describes the members they replace.
+    """
+    if role == RoleNameEnum.ROUTER.value:
+        return True
+    status = (model.role_status or {}).get(role)
+    outcome = membership_outcome_for(model.id)
+    return bool(
+        status is not None
+        and status.ready >= wanted
+        and outcome is not None
+        and outcome.ok
+    )
+
+
+async def _role_rollout_due(
+    session: AsyncSession,
+    model: Model,
+    runtime_model,
+    generation: List[ModelInstance],
+    intent: dict,
+) -> Optional[float]:
+    """Advance a role restart and say when the group next needs a pass.
+
+    A role restart waits on replacements and on the router admitting them.
+    Member events normally wake the controller; reading again on a short
+    interval keeps a missed one from stranding the restart.
+    """
+    if await _advance_role_rollout(session, model, runtime_model, generation, intent):
+        return 0
+    due = _next_drain_due(generation)
+    if active_role_rollout(model) is None:
+        return due
+    return 5 if due is None else min(due, 5)
 
 
 def _next_drain_due(instances: List[ModelInstance]) -> Optional[float]:
@@ -5554,6 +5724,10 @@ async def sync_model_status(session: AsyncSession, model: Model) -> bool:  # noq
     # existed has None, and reading that as "differs" would mark every
     # pre-upgrade model stale on the first pass after an upgrade.
     stale = await model_members_stale(session, model, instances)
+    if stale and role_status:
+        scope = await bound_restart_scope(session, model, instances)
+        for name, status in role_status.items():
+            status.stale = scope is None or scope.full or name in scope.roles
 
     # Old managed rows retain the guard until their stop barrier is retired.
     # With no pending stop, serving or disabling the deployment releases it.

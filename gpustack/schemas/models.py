@@ -966,6 +966,13 @@ class RoleStatus(BaseModel):
     Defaults to 0, which is what a role that has never had a drain window
     reads back as."""
 
+    stale: bool = False
+    """The saved configuration differs from what this role's members run.
+
+    A deployment whose change is confined to roles that can be replaced on
+    their own marks only those roles; any other change marks every role, and
+    the whole group has to restart."""
+
 
 class DegradationReasonEnum(str, Enum):
     """Reasons a group is servable but worse than asked for.
@@ -1226,6 +1233,21 @@ class ModelBase(ModelSpecBase):
     access_policy: AccessPolicyEnum = Field(default=AccessPolicyEnum.AUTHED)
 
 
+class PDRoleRollout(BaseModel):
+    """A restart of some roles inside the running execution.
+
+    The group keeps its `execution_id`, and so its `group_id`: the members of
+    the other roles stay where they are and keep serving."""
+
+    roles: List[str]
+    """Roles being replaced, in the order they are replaced."""
+    revision_id: int
+    """The revision their replacements are bound to."""
+    instance_ids: List[int]
+    """The members that existed when the restart was requested. Each serves
+    until it is drained, whatever revision it is bound to."""
+
+
 class PDRevisionState(BaseModel):
     """References owned by the deployment's replica and apply controllers."""
 
@@ -1233,6 +1255,15 @@ class PDRevisionState(BaseModel):
     target_revision_id: Optional[int] = None
     last_successful_revision_id: Optional[int] = None
     execution_id: Optional[str] = None
+    role_revisions: Dict[str, int] = PydanticField(default_factory=dict)
+    """The revision each role's members are bound to, for roles that differ
+    from `running_revision_id`.
+
+    A member's binding is immutable, so a role restart leaves the untouched
+    roles on the revision they started with. Those revisions agree with the
+    running one on everything those roles launch from. Empty for a group
+    whose members all share one revision."""
+    rollout: Optional[PDRoleRollout] = None
 
 
 class Model(ModelBase, BaseModelMixin, table=True):
@@ -1438,6 +1469,12 @@ class ModelRestartResult(BaseModel):
     restarted: bool
     deleted_instances: List[str] = PydanticField(default_factory=list)
     message: Optional[str] = None
+
+
+class ModelRestartRequest(BaseModel):
+    roles: Optional[List[str]] = PydanticField(default=None, min_length=1)
+    """Restart only these roles of a PD deployment and keep the others
+    running. Omitted, the whole deployment restarts."""
 
 
 class PDRevisionStatus(BaseModel):
