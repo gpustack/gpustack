@@ -62,6 +62,7 @@ from gpustack.utils.vllm_topology import (
     normalize_vllm_parameters,
 )
 from gpustack.utils.model_config import get_hf_text_config
+from gpustack.utils.runtime import set_container_rdma
 from gpustack.utils.template import render_values
 from gpustack.worker.pd_injection import managed_pd_engine_id
 from gpustack.utils.model_instance_workers import get_model_instance_workloads
@@ -322,6 +323,8 @@ class VLLMServer(InferenceServer):
             files=self._get_configured_files(),
             ports=ports,
         )
+        if self._should_enable_rdma(resources):
+            set_container_rdma(run_container)
 
         executor_backend = resolve_executor_backend(
             self._model.backend_parameters,
