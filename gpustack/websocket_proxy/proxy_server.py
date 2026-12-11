@@ -65,6 +65,22 @@ HeaderRouter: TypeAlias = Callable[
 ]
 
 
+def _authority_host(authority: str) -> str:
+    """Return the host of a ``host[:port]`` authority.
+
+    IPv6 literals are bracketed when a port follows (``[2001:db8::1]:443``);
+    the brackets and port are dropped. An unbracketed value with several colons
+    is a bare IPv6 address and is returned as is.
+    """
+    authority = authority.strip()
+    if authority.startswith("["):
+        end = authority.find("]")
+        return authority[1:end] if end != -1 else authority
+    if authority.count(":") == 1:
+        return authority.partition(":")[0]
+    return authority
+
+
 async def _read_line(reader: asyncio.StreamReader) -> Optional[str]:
     """Read a line from the client"""
     try:
@@ -661,7 +677,7 @@ class HTTPSProxyServer:
         """Extract target IP/hostname from request"""
         if method == "CONNECT":
             # CONNECT target is the host:port (e.g., "example.com:443")
-            return uri.split(":")[0] if ":" in uri else uri
+            return _authority_host(uri)
         elif self.header_router:
             target_ip, _ = (
                 resolved_target
@@ -676,7 +692,7 @@ class HTTPSProxyServer:
         if parsed.hostname:
             return parsed.hostname
         # Fallback to Host header
-        return headers.get("host", "").split(":")[0] or None
+        return _authority_host(headers.get("host", "")) or None
 
     async def _handle_client(
         self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter

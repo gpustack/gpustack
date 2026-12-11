@@ -1087,3 +1087,22 @@ async def test_component_tunnel_disconnect_releases_upstream_stream():
                     break
             await asyncio.wait_for(closed.wait(), 2)
     route.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'method, uri, headers, expected',
+    [
+        ('CONNECT', 'example.com:443', {}, 'example.com'),
+        ('CONNECT', '10.0.0.2:443', {}, '10.0.0.2'),
+        ('CONNECT', '[2001:db8::1]:443', {}, '2001:db8::1'),
+        ('GET', '/v1/models', {'host': 'example.com:8080'}, 'example.com'),
+        ('GET', '/v1/models', {'host': '[2001:db8::1]:8080'}, '2001:db8::1'),
+        ('GET', '/v1/models', {'host': '[2001:db8::1]'}, '2001:db8::1'),
+        ('GET', 'http://[2001:db8::1]:8080/v1/models', {}, '2001:db8::1'),
+    ],
+)
+async def test_target_host_of_request(method, uri, headers, expected):
+    proxy = HTTPSProxyServer('127.0.0.1', 0, lambda target: None)
+
+    assert await proxy._get_target_ip(method, uri, headers) == expected
