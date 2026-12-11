@@ -2282,3 +2282,31 @@ def test_sglang_scheduler_uses_the_last_dp_alias():
         1,
         ['dp'],
     )
+
+
+def test_sglang_selector_ignores_count_only_gpu_selector_without_gpu_ids():
+    from gpustack.policies.candidate_selectors.base_candidate_selector import (
+        ModelParameters,
+    )
+    from gpustack.policies.candidate_selectors.sglang_resource_fit_selector import (
+        MemFractionStaticCalculator,
+    )
+
+    worker = linux_nvidia_4_4080_16gx4()
+    model = new_model(
+        1,
+        "count-only-sglang",
+        huggingface_repo_id="org/model",
+        backend=BackendEnum.SGLANG,
+        gpu_selector=GPUSelector(gpu_ids=None, gpus_per_replica=4),
+    )
+    calculator = MemFractionStaticCalculator(
+        model=model,
+        resource_view=ResourceView([]),
+        model_params=ModelParameters(),
+        gpu_type="cuda",
+        selected_gpu_indexes_by_gpu_type_and_worker={},
+    )
+
+    assert calculator._get_min_gpu_sum([worker]) > 0
+    assert calculator._get_max_tp_size() == 1
