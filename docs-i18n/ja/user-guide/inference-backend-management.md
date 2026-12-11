@@ -170,6 +170,10 @@ vllm serve Qwen/Qwen3.5-0.8B --tensor-parallel-size=2 --max-model-len=8192 --lor
 
 4. 「Save」をクリックして送信します。
 
+!!! note
+
+    マネージドルーティングを使用する場合、イメージに `sglang-router` 0.3.2 を含めてください。GPUStack は依存関係のメタデータが利用可能な場合に `sglang-router` のバージョンを検証し、メタデータが利用できない場合は起動を試みます。
+
 ## カスタム推論バックエンドの削除 { #delete-custom-inference-backend }
 
 1. Inference Backend ページで対象のバックエンドを探し、カード右上のドロップダウンメニューから「Delete」を選択します。

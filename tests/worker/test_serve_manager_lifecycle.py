@@ -4820,7 +4820,10 @@ def test_smg_stop_keeps_engine_and_port_claims(smg, worker_state):
 
 
 @pytest.mark.parametrize('public_model', [False, True])
-def test_smg_server_pending_attempt_creates_only_cpu_and_is_adopted(smg, public_model):
+@pytest.mark.parametrize('router_version', [None, '0.3.2'])
+def test_smg_server_pending_attempt_creates_only_cpu_and_is_adopted(
+    smg, public_model, router_version
+):
     s = smg
     if public_model:
         from gpustack.schemas.models import ModelPublic
@@ -4840,7 +4843,9 @@ def test_smg_server_pending_attempt_creates_only_cpu_and_is_adopted(smg, public_
     item.component.attempt = 1
     item.component.ready = False
     s.instance.state = ModelInstanceStateEnum.STARTING
-    engine = s.instance.distributed_servers.workloads[0].model_dump()
+    engine_workload = s.instance.distributed_servers.workloads[0]
+    engine_workload.component.router_version = router_version
+    engine = engine_workload.model_dump()
     s.serve._sync_managed_model_instance(s.instance)
     _finish_managed_tasks(s)
     s.serve._sync_managed_model_instance(s.instance)

@@ -170,6 +170,10 @@ These are essentially custom backends with a "community" source label, allowing 
 
 4. Click "Save" to submit.
 
+!!! note
+
+    For managed routing, include `sglang-router` 0.3.2 in the image. GPUStack verifies the `sglang-router` version when dependency metadata is available and attempts startup when metadata is unavailable.
+
 ## Delete Custom Inference Backend
 
 1. On the Inference Backend page, locate the target backend and select "Delete" from the card's top-right dropdown menu.
