@@ -587,10 +587,10 @@ async def validate_model_in(
 
     if (
         not pause_only
-        and model_in.gpu_selector is not None
-        and _max_intended_replicas(model_in) > 0
+        and effective.gpu_selector is not None
+        and _max_intended_replicas(effective) > 0
     ):
-        await validate_gpu_ids(session, model_in, cluster_id=cluster_id)
+        await validate_gpu_ids(session, effective, cluster_id=cluster_id, stored=stored)
 
     if is_custom_backend(model_in.backend):
         logger.info("Skip model validation for custom backend")
@@ -878,6 +878,7 @@ async def validate_gpu_ids(  # noqa: C901
     model_in: Union[ModelCreate, ModelUpdate, ModelSpecBase],
     *,
     cluster_id: Optional[int] = None,
+    stored: Optional[Model] = None,
 ):
     effective_cluster_id = (
         cluster_id if cluster_id is not None else getattr(model_in, "cluster_id", None)
@@ -890,12 +891,16 @@ async def validate_gpu_ids(  # noqa: C901
         and model_in.gpu_selector.gpus_per_replica is not None
         and getattr(model_in, "gpu_type_selector", None) is None
     ):
-        raise BadRequestException(
-            message=(
-                "gpu_selector.gpus_per_replica requires gpu_selector.gpu_ids. "
-                "Omit gpu_selector for automatic scheduling."
-            )
+        unchanged_stored = (
+            stored is not None and stored.gpu_selector == model_in.gpu_selector
         )
+        if not unchanged_stored:
+            raise BadRequestException(
+                message=(
+                    "gpu_selector.gpus_per_replica requires gpu_selector.gpu_ids. "
+                    "Omit gpu_selector for automatic scheduling."
+                )
+            )
 
     if gpu_ids and model_in.gpu_selector.gpus_per_replica:
         if len(gpu_ids) < model_in.gpu_selector.gpus_per_replica:

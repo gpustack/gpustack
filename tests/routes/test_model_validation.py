@@ -471,3 +471,47 @@ async def test_validate_gpu_layers_zero_handles_null_gpu_ids(monkeypatch):
         gpu_selector=GPUSelector(gpu_ids=None, gpus_per_replica=1),
     )
     await models_routes.validate_model_in(MagicMock(), model)
+
+
+@pytest.mark.asyncio
+async def test_stored_count_only_gpu_selector_allows_sparse_updates_and_rejects_changes(
+    monkeypatch,
+):
+    from gpustack.schemas.models import GPUSelector
+
+    monkeypatch.setattr(models, "validate_pd_config", AsyncMock())
+    stored = Model(
+        id=1,
+        name="legacy-count-only",
+        source=SourceEnum.LOCAL_PATH,
+        local_path="/models/qwen",
+        backend="vLLM",
+        replicas=0,
+        gpu_selector=GPUSelector(gpu_ids=None, gpus_per_replica=8),
+    )
+
+    # Sparse updates that do not alter the stored selector remain allowed.
+    for patch in ({"replicas": 1}, {"env": {"A": "1"}}):
+        incoming = ModelUpdate.model_validate(
+            {
+                "name": stored.name,
+                "source": stored.source,
+                "local_path": stored.local_path,
+                **patch,
+            }
+        )
+        await models.validate_model_in(MagicMock(), incoming, stored=stored)
+
+    # Changing a count-only selector without supplying gpu_ids is rejected.
+    changed = ModelUpdate.model_validate(
+        {
+            "name": stored.name,
+            "source": stored.source,
+            "local_path": stored.local_path,
+            "replicas": 1,
+            "gpu_selector": {"gpu_ids": None, "gpus_per_replica": 4},
+        }
+    )
+    with pytest.raises(BadRequestException) as exc_info:
+        await models.validate_model_in(MagicMock(), changed, stored=stored)
+    assert "gpu_selector.gpu_ids" in exc_info.value.message
