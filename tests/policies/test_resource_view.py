@@ -64,6 +64,7 @@ def test_retry_excludes_main_and_subordinate_claims_but_retains_other_workloads(
         subordinate_workers=[
             SimpleNamespace(
                 worker_id=2,
+                gpu_type=None,
                 computed_resource_claim=ComputedResourceClaim(
                     ram=0,
                     vram={1: 30},
@@ -100,6 +101,48 @@ def test_subordinate_claim_with_no_gpu_type_counts_against_every_gpu_type():
     view = ResourceView([gguf])
 
     assert view.allocated(2, "cuda") == Allocated(ram=0, vram={0: 30})
+
+
+def test_subordinate_gpu_type_wins_over_unset_parent_type():
+    # A retried placement clears the parent's gpu_type but leaves the typed
+    # subordinate claim in place. It still belongs to that subordinate's type.
+    instance = _instance(1)
+    instance.gpu_type = None
+    instance.worker_id = 9
+    instance.gpu_indexes = None
+    instance.distributed_servers = SimpleNamespace(
+        subordinate_workers=[
+            SimpleNamespace(
+                worker_id=2,
+                gpu_type="cuda",
+                computed_resource_claim=ComputedResourceClaim(ram=0, vram={0: 30}),
+            ),
+        ]
+    )
+    view = ResourceView([instance])
+
+    assert view.allocated(2, "cuda") == Allocated(ram=0, vram={0: 30})
+    assert view.allocated(2, "rocm") == Allocated(ram=0, vram={})
+    assert view.allocated(2) == Allocated(ram=0, vram={0: 30})
+
+
+def test_subordinate_without_gpu_type_uses_the_parent_type():
+    instance = _instance(1)
+    instance.worker_id = 9
+    instance.gpu_indexes = None
+    instance.distributed_servers = SimpleNamespace(
+        subordinate_workers=[
+            SimpleNamespace(
+                worker_id=2,
+                gpu_type=None,
+                computed_resource_claim=ComputedResourceClaim(ram=0, vram={0: 30}),
+            ),
+        ]
+    )
+    view = ResourceView([instance])
+
+    assert view.allocated(2, "cuda") == Allocated(ram=0, vram={0: 30})
+    assert view.allocated(2, "rocm") == Allocated(ram=0, vram={})
 
 
 def test_simulated_bindings_share_reservations_without_mutating_the_base_view():
@@ -295,7 +338,9 @@ def test_managed_worker_loss_keeps_main_and_headless_claims(task_state):
         workloads=[SimpleNamespace(worker_id=2, state=task_state)],
         subordinate_workers=[
             SimpleNamespace(
-                worker_id=2, computed_resource_claim=ComputedResourceClaim(vram={1: 30})
+                worker_id=2,
+                gpu_type=None,
+                computed_resource_claim=ComputedResourceClaim(vram={1: 30}),
             )
         ],
     )
