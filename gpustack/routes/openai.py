@@ -1067,6 +1067,23 @@ def _select_provider_http_client(
     return no_proxy_client
 
 
+def _build_provider_client_timeout(
+    provider: ModelProvider, stream: bool
+) -> aiohttp.ClientTimeout:
+    timeout_seconds = provider.timeout or envs.PROXY_TIMEOUT
+    connect_timeout = getattr(provider, "proxy_timeout", None) or timeout_seconds
+    if stream:
+        return aiohttp.ClientTimeout(
+            total=None,
+            connect=connect_timeout,
+            sock_read=timeout_seconds,
+        )
+    return aiohttp.ClientTimeout(
+        total=timeout_seconds,
+        connect=connect_timeout,
+    )
+
+
 async def _proxy_to_provider(
     request: Request,
     provider: ModelProvider,
@@ -1110,7 +1127,7 @@ async def _proxy_to_provider(
         auth_headers,
         add_stream_options=stream,
     )
-    timeout = aiohttp.ClientTimeout(total=provider.timeout or envs.PROXY_TIMEOUT)
+    timeout = _build_provider_client_timeout(provider, stream)
     client = _select_provider_http_client(request, provider, upstream_url)
     is_chat_completion = endpoint.lstrip("/") == "chat/completions"
 

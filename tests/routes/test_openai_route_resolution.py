@@ -836,3 +836,18 @@ async def test_iter_normalized_sse_frames_reassembles_crlf_and_utf8_splits():
     assert b'"choices":[]' in frames[2]
     assert b'"total_tokens":5' in frames[2]
     assert frames[3] == b"data: [DONE]\n\n"
+
+
+def test_build_provider_client_timeout_bounds_idle_read_for_streams():
+    """Streaming provider calls leave total=None and bound connect/sock_read so
+    long-lived active streams are not aborted at provider.timeout."""
+    provider = SimpleNamespace(timeout=120, proxy_timeout=15)
+
+    stream_timeout = openai_route._build_provider_client_timeout(provider, stream=True)
+    assert stream_timeout.total is None
+    assert stream_timeout.connect == 15
+    assert stream_timeout.sock_read == 120
+
+    unary_timeout = openai_route._build_provider_client_timeout(provider, stream=False)
+    assert unary_timeout.total == 120
+    assert unary_timeout.connect == 15

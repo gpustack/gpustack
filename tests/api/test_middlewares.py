@@ -628,12 +628,34 @@ def test_extract_response_usage_falls_back_when_envelope_omits_id():
     assert usage.total_tokens == 10
 
 
-def test_extract_response_usage_returns_none_on_invalid_usage_dict():
-    """Malformed or partial usage dicts never raise out of _extract_response_usage."""
+def test_extract_response_usage_returns_none_on_invalid_usage_dict(caplog):
+    """Malformed or partial usage dicts log only the error class and return None."""
     from openai.types.chat import ChatCompletion
 
     usage = middlewares._extract_response_usage(
         ChatCompletion,
-        {"choices": [], "usage": {"prompt_tokens": 4}},
+        {"choices": ["private-response-value"], "usage": {"prompt_tokens": 4}},
     )
     assert usage is None
+    (record,) = (r for r in caplog.records if r.name == middlewares.__name__)
+    assert "ValidationError" in record.getMessage()
+    assert "private-response-value" not in record.getMessage()
+
+
+def test_extract_response_usage_falls_back_when_schema_lacks_usage_attr():
+    """Response models without a typed usage attribute still extract a valid
+    provider usage block from the raw response dictionary."""
+    from pydantic import BaseModel
+
+    class _NoUsageResponse(BaseModel):
+        text: str
+
+    usage = middlewares._extract_response_usage(
+        _NoUsageResponse,
+        {
+            "text": "hello",
+            "usage": {"prompt_tokens": 3, "completion_tokens": 7, "total_tokens": 10},
+        },
+    )
+    assert usage is not None
+    assert usage.total_tokens == 10

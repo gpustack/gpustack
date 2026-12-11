@@ -355,17 +355,21 @@ def _parse_json_response_metrics(request: Request, response_class, response_dict
 def _extract_response_usage(response_class, response_dict):
     try:
         response_instance = response_class(**response_dict)
-        if hasattr(response_instance, "usage"):
-            return response_instance.usage
+        usage = getattr(response_instance, "usage", None)
+        if usage is not None:
+            return usage
     except Exception:
-        raw_usage = (
-            response_dict.get("usage") if isinstance(response_dict, dict) else None
-        )
-        if isinstance(raw_usage, dict):
-            try:
-                return CompletionUsage.model_validate(raw_usage)
-            except Exception:
-                pass
+        pass
+
+    raw_usage = response_dict.get("usage") if isinstance(response_dict, dict) else None
+    if isinstance(raw_usage, dict):
+        try:
+            return CompletionUsage.model_validate(raw_usage)
+        except Exception as e:
+            logger.warning(
+                "Failed to parse provider usage from response (%s)",
+                type(e).__name__,
+            )
     return None
 
 
