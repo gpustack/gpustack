@@ -14,7 +14,7 @@ from unittest.mock import MagicMock
 import pytest
 from fastapi import FastAPI
 from pydantic import ValidationError
-from sqlalchemy.dialects import postgresql
+from sqlalchemy.dialects import mysql, postgresql
 
 from gpustack.api.exceptions import ForbiddenException
 from gpustack.routes import usage_details
@@ -91,6 +91,10 @@ def _sql(statement):
             dialect=postgresql.dialect(), compile_kwargs={"literal_binds": True}
         )
     )
+
+
+def _dialect(name: str):
+    return mysql.dialect() if name == "mysql" else postgresql.dialect()
 
 
 def _compile(params, user, ctx, **kwargs):
@@ -602,10 +606,15 @@ class _Cursor:
 
 class _StreamingSession:
     statement = None
+    # The dialect the tag options are read under; a test sets it.
+    dialect = "postgresql"
 
     def __init__(self, documents, consumed):
         self._documents = documents
         self._consumed = consumed
+
+    def get_bind(self):
+        return SimpleNamespace(dialect=SimpleNamespace(name=self.dialect))
 
     async def stream(self, statement):
         _StreamingSession.statement = statement
@@ -691,6 +700,37 @@ async def test_tag_options_say_when_they_are_a_subset(
     # Nothing past the cap is read once there is proof of more.
     assert consumed == expected_consumed
     assert _Cursor.closed is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "dialect,needle",
+    [
+        # Case-insensitive collation: two documents that differ only in the
+        # case of a value would merge, while the tag filter keeps them apart.
+        ("mysql", "CAST(CAST(model_usage_details.tags AS CHAR) AS BINARY)"),
+        # Case-sensitive already; nothing added.
+        ("postgresql", "CAST(model_usage_details.tags AS VARCHAR)"),
+    ],
+)
+async def test_tag_documents_are_told_apart_the_way_the_filter_tells_them(
+    monkeypatch, dialect, needle
+):
+    monkeypatch.setattr(usage_details, "_MAX_TAG_DOCUMENTS", 10)
+    monkeypatch.setattr(usage_details, "_MAX_TAG_PAIRS", 10)
+    monkeypatch.setattr(_Cursor, "closed", False)
+    monkeypatch.setattr(_StreamingSession, "dialect", dialect)
+    documents = ['{"user-agent": "Python"}', '{"user-agent": "python"}']
+
+    options, truncated = await usage_details._tag_options(
+        _StreamingSession(documents, []), ModelUsageDetails.tags
+    )
+
+    sql = str(_StreamingSession.statement.compile(dialect=_dialect(dialect)))
+    assert needle in sql
+    assert "DISTINCT" in sql and needle in sql.split("ORDER BY")[1]
+    assert sorted(option.value for option in options) == ["Python", "python"]
+    assert truncated is False
 
 
 @pytest.mark.asyncio
