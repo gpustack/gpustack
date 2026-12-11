@@ -59,7 +59,17 @@ from typing import (
 )
 
 from fastapi import APIRouter, Query
-from sqlalchemy import Select, String, case, cast, func, literal, select, type_coerce
+from sqlalchemy import (
+    LargeBinary,
+    Select,
+    String,
+    case,
+    cast,
+    func,
+    literal,
+    select,
+    type_coerce,
+)
 
 from gpustack import envs
 from gpustack.api.auth import is_server_token_principal
@@ -706,6 +716,24 @@ def _mark_deleted(options: List[UsageDetailsEntity], existing: set) -> None:
         option.deleted = option.id not in existing
 
 
+def _tag_documents(tags_column: Any, session) -> Any:
+    """The tag column as the text its documents are told apart by.
+
+    One document always renders as one text within a column, on every
+    supported database. On MySQL and OceanBase that text comes out under the
+    connection's case-insensitive collation, so ``DISTINCT`` merges two
+    documents that differ only in the case of a value (``Python`` and
+    ``python``) and one of the two options is lost — while the tag filter,
+    which compares the JSON value itself, keeps them apart and matches only
+    the one that was asked for. The comparison is made binary there, so the
+    options and the filter agree.
+    """
+    document = cast(tags_column, String)
+    if session.get_bind().dialect.name == "mysql":
+        document = cast(document, LargeBinary)
+    return document
+
+
 async def _tag_options(
     session, tags_column: Any
 ) -> Tuple[List[UsageDetailsTagOption], bool]:
@@ -727,7 +755,7 @@ async def _tag_options(
     is one. The caller is told through the meta response, since a tag filter
     typed by hand matches rows the pick-list does not offer.
     """
-    document = cast(tags_column, String)
+    document = _tag_documents(tags_column, session)
     statement = (
         select(document.label("tags"))
         .where(tags_column.is_not(None))
