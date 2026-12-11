@@ -3,7 +3,7 @@
 from datetime import datetime
 from typing import Collection, Optional
 
-from sqlalchemy import case, func, union, union_all
+from sqlalchemy import func, union, union_all
 from sqlalchemy.orm import aliased
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
@@ -56,6 +56,8 @@ async def latest_lifecycle_events(
     resource_types: Collection[str],
     lifecycle_types: Collection[str],
     through: Optional[int] = None,
+    *,
+    resource_id: Optional[int] = None,
 ) -> list[ResourceEvent]:
     """Get the latest event for each resource in one family across both tables."""
     candidates = []
@@ -67,6 +69,8 @@ async def latest_lifecycle_events(
         )
         if through is not None:
             statement = statement.where(table.c.id <= through)
+        if resource_id is not None:
+            statement = statement.where(table.c.resource_id == resource_id)
         candidates.append(statement)
     candidate_ids = union_all(*candidates).subquery()
     ids = select(func.max(candidate_ids.c.event_id)).group_by(
@@ -96,27 +100,35 @@ async def recent_closed_windows(
             )
             for table in _EVENT_TABLES
         )
-    ).subquery("recent_closes")
+    ).cte("recent_closes")
     lifecycle_types = (opening_type, *close_types)
-    previous_ids = [
-        (
-            select(func.max(table.c.id))
-            .where(
-                *_lifecycle_filter(table, resource_types, lifecycle_types),
-                table.c.id < closes.c.id,
-                table.c.resource_id == closes.c.resource_id,
+    # Combine one predecessor lookup per table and take the greatest ID for
+    # each close. Aggregating the candidates avoids repeating correlated
+    # subqueries inside a CASE expression.
+    previous_ids = union_all(
+        *(
+            select(
+                closes.c.id.label("close_id"),
+                select(func.max(table.c.id))
+                .where(
+                    *_lifecycle_filter(table, resource_types, lifecycle_types),
+                    table.c.id < closes.c.id,
+                    table.c.resource_id == closes.c.resource_id,
+                )
+                .correlate(closes)
+                .scalar_subquery()
+                .label("open_id"),
             )
-            .correlate(closes)
-            .scalar_subquery()
+            for table in _EVENT_TABLES
         )
-        for table in _EVENT_TABLES
-    ]
-    live = func.coalesce(previous_ids[0], 0)
-    archived = func.coalesce(previous_ids[1], 0)
-    pairs = select(
-        closes.c.id.label("close_id"),
-        case((live > archived, live), else_=archived).label("open_id"),
-    ).cte("closed_window_events")
+    ).subquery("previous_lifecycle_ids")
+    pairs = (
+        select(
+            previous_ids.c.close_id, func.max(previous_ids.c.open_id).label("open_id")
+        )
+        .group_by(previous_ids.c.close_id)
+        .cte("closed_window_events")
+    )
     opening = _events_with_ids(select(pairs.c.open_id), "opening_event")
     closing = _events_with_ids(select(pairs.c.close_id), "closing_event")
     rows = await session.exec(

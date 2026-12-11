@@ -431,16 +431,20 @@ async def test_warmup_rehydrates_metadata_for_id_only_delete(events_session):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("archived", [False, True], ids=["live", "archived"])
 async def test_id_only_delete_recovers_metadata_from_db_after_failed_warmup(
     events_session,
+    archived,
 ):
     """If startup warmup failed (empty in-memory caches), an id-only DELETED
-    recovers the latest non-deleted row from resource_events so open metering
+    recovers the latest non-deleted lifecycle row so open metering
     windows still close with full attribution, while already-deleted or unseen
     resources remain skipped."""
+    table = ResourceEventArchive if archived else ResourceEvent
     events_session.add_all(
         [
-            ResourceEvent(
+            table(
+                id=1,
                 occurred_at=datetime(2026, 5, 26, 10, 0, 5),
                 event_type=EVENT_TYPE_PHASE_TO_METERED,
                 resource_type=RESOURCE_TYPE_GPU_INSTANCE,
@@ -451,7 +455,8 @@ async def test_id_only_delete_recovers_metadata_from_db_after_failed_warmup(
                 cluster_id=2,
                 phase="Ready",
             ),
-            ResourceEvent(
+            table(
+                id=2,
                 occurred_at=datetime(2026, 5, 26, 10, 0, 10),
                 event_type=EVENT_TYPE_DELETED,
                 resource_type=RESOURCE_TYPE_GPU_INSTANCE,
@@ -459,7 +464,8 @@ async def test_id_only_delete_recovers_metadata_from_db_after_failed_warmup(
                 resource_name="g-gone",
                 consumer_principal_id=5,
             ),
-            ResourceEvent(
+            table(
+                id=3,
                 occurred_at=datetime(2026, 5, 26, 10, 1, 0),
                 event_type=EVENT_TYPE_CREATED,
                 resource_type=RESOURCE_TYPE_PERSISTENT_VOLUME,
@@ -472,12 +478,17 @@ async def test_id_only_delete_recovers_metadata_from_db_after_failed_warmup(
     )
     await events_session.commit()
 
-    # Deliberately skip _warmup_state() to simulate a startup DB error.
     logger_ = ResourceEventLogger()
     with (
         patch.object(rel, "async_session", lambda: _yield(events_session)),
         patch.object(logger_, "_write_event", new=AsyncMock()) as write_event,
     ):
+        with patch.object(
+            events_session,
+            "exec",
+            new=AsyncMock(side_effect=RuntimeError("DB unavailable")),
+        ):
+            await logger_._warmup_state()
         for rid in (1, 2, 999):
             await logger_._handle_instance(
                 SimpleNamespace(
@@ -506,6 +517,105 @@ async def test_id_only_delete_recovers_metadata_from_db_after_failed_warmup(
     assert calls[2]["resource_name"] == "pv-data"
     assert calls[2]["consumer_principal_id"] == 6
     assert calls[2]["creator_id"] == 10
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "latest_type,latest_event,expected_events",
+    [
+        (
+            RESOURCE_TYPE_CPU_INSTANCE,
+            EVENT_TYPE_PHASE_TO_METERED,
+            [EVENT_TYPE_PHASE_LEFT_METERED, EVENT_TYPE_DELETED],
+        ),
+        (
+            RESOURCE_TYPE_CPU_INSTANCE,
+            EVENT_TYPE_PHASE_LEFT_METERED,
+            [EVENT_TYPE_DELETED],
+        ),
+        (RESOURCE_TYPE_CPU_INSTANCE, EVENT_TYPE_DELETED, []),
+        (RESOURCE_TYPE_PERSISTENT_VOLUME, EVENT_TYPE_CREATED, [EVENT_TYPE_DELETED]),
+        (RESOURCE_TYPE_PERSISTENT_VOLUME, EVENT_TYPE_DELETED, []),
+    ],
+)
+@pytest.mark.parametrize("location", ["archive", "live", "both"])
+async def test_id_only_delete_fallback_uses_latest_lifecycle_event(
+    events_session, latest_type, latest_event, expected_events, location
+):
+    at = datetime(2026, 5, 26, 10)
+    is_volume = latest_type == RESOURCE_TYPE_PERSISTENT_VOLUME
+    old_type = (
+        RESOURCE_TYPE_PERSISTENT_VOLUME if is_volume else RESOURCE_TYPE_GPU_INSTANCE
+    )
+    opening = EVENT_TYPE_CREATED if is_volume else EVENT_TYPE_PHASE_TO_METERED
+    events_session.add(
+        _row(
+            at, opening, event_id=1, resource_type=old_type, archived=location == "live"
+        )
+    )
+
+    for archived in (False, True):
+        if location != "both" and archived != (location == "archive"):
+            continue
+        event = _row(
+            at, latest_event, event_id=2, resource_type=latest_type, archived=archived
+        )
+        event.resource_name = (
+            "archive-copy" if archived and location == "both" else "latest"
+        )
+        event.consumer_principal_id = 42
+        event.creator_id = 9
+        if not is_volume:
+            event.cluster_id = 7
+        events_session.add(event)
+
+    # Same numeric resource ID in a different family and a different resource
+    # within the same family must not obscure the requested resource's history.
+    events_session.add_all(
+        [
+            _row(
+                at,
+                EVENT_TYPE_DELETED,
+                event_id=3,
+                resource_type=(
+                    RESOURCE_TYPE_GPU_INSTANCE
+                    if is_volume
+                    else RESOURCE_TYPE_PERSISTENT_VOLUME
+                ),
+                archived=True,
+            ),
+            _row(at, EVENT_TYPE_DELETED, rid=2, event_id=4, resource_type=latest_type),
+        ]
+    )
+    await events_session.commit()
+
+    logger_ = ResourceEventLogger()
+    with (
+        patch.object(rel, "async_session", lambda: _yield(events_session)),
+        patch.object(logger_, "_write_event", new=AsyncMock()) as write_event,
+    ):
+        with patch.object(
+            events_session,
+            "exec",
+            new=AsyncMock(side_effect=RuntimeError("DB unavailable")),
+        ):
+            await logger_._warmup_state()
+        handler = logger_._handle_volume if is_volume else logger_._handle_instance
+        await handler(
+            SimpleNamespace(
+                type=EventType.DELETED, data={"id": 1}, id=1, changed_fields={}
+            )
+        )
+
+    calls = [call.kwargs for call in write_event.await_args_list]
+    assert [c["event_type"] for c in calls] == expected_events
+    for c in calls:
+        assert c["resource_type"] == latest_type
+        assert c["resource_id"] == 1
+        assert c["resource_name"] == "latest"
+        assert c["consumer_principal_id"] == 42
+        assert c["creator_id"] == 9
+        assert c["cluster_id"] == (None if is_volume else 7)
 
 
 @pytest.mark.asyncio

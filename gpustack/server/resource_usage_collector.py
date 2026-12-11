@@ -213,28 +213,6 @@ async def _run_with_metering_startup(
         event_bus.unsubscribe(topic, subscriber)
 
 
-async def _archived_usage_bucket_exists(
-    session: AsyncSession,
-    meter_key: str,
-    resource_id: int,
-    bucket_start: datetime,
-    sku: str,
-    sku_count: Decimal,
-) -> bool:
-    row = await session.exec(
-        select(MeteredUsageArchive.id)
-        .where(
-            MeteredUsageArchive.meter_key == meter_key,
-            MeteredUsageArchive.resource_id == resource_id,
-            MeteredUsageArchive.bucket_start == bucket_start,
-            MeteredUsageArchive.sku == sku,
-            MeteredUsageArchive.sku_count == sku_count,
-        )
-        .limit(1)
-    )
-    return row.first() is not None
-
-
 def _utc_now() -> datetime:
     return datetime.now(timezone.utc).replace(tzinfo=None)
 
@@ -637,13 +615,22 @@ async def _resolve_instance_type(session, window: "_OpenWindow") -> None:  # noq
         # operator at all, in which case the table stays empty forever). Keep the
         # legacy-derived facets and retry; the sku is already correct either way,
         # since it IS the snapshot.
-        # The fallback is appropriate for live windows. A replay has no safe
-        # basis to assume the original billing rate also used that fallback.
-        if window.replaying_close:
-            window.sku_count = None
         # Mark the row so a hash sku sitting next to legacy-derived facets is
         # recognizable as degraded rather than looking like corrupt data.
         window.dimensions["type_unresolved"] = True
+        if window.replaying_close:
+            # Whole-card and ratio rates come entirely from the opening event.
+            if window.gpu_count > 0 and window.slice_mode != SLICE_MODE_PROFILE:
+                window.needs_type_lookup = False
+                logger.warning(
+                    "resource_usage_collector: instance type %s unavailable for "
+                    "resource_id=%s; settling with the recorded accelerator count/share",
+                    window.type_snapshot,
+                    window.resource_id,
+                )
+                return
+            # A CPU flavor or partition rate may depend on the missing catalog.
+            window.sku_count = None
         _give_up_or_retry(
             window,
             f"instance type {window.type_snapshot} not found in the catalog",
@@ -1110,6 +1097,15 @@ class ResourceUsageCollector:
 
     async def _settle_close(self, window: _OpenWindow) -> bool:
         if window.sku_count is None and not window.needs_type_lookup:
+            if not window.type_snapshot and window.slice_mode == SLICE_MODE_PROFILE:
+                logger.error(
+                    "resource_usage_collector: missing instance type snapshot for "
+                    "closed partition window resource_id=%s window_start=%s "
+                    "close_time=%s; cannot recover billed share",
+                    window.resource_id,
+                    window.window_start,
+                    window.closed_at,
+                )
             return True
         await self._settle_locked(window, window.closed_at)
         return window.sku_count is not None
@@ -1123,9 +1119,28 @@ class ResourceUsageCollector:
 
     async def _retry_closed_window(self, window: _OpenWindow) -> bool:
         try:
-            if window.needs_type_lookup and window.sku_count is None:
-                async with async_session() as session:
-                    await _resolve_instance_type(session, window)
+            if window.needs_type_lookup and (
+                not window.replaying_close or window.sku_count is None
+            ):
+                try:
+                    async with async_session() as session:
+                        if (
+                            window.replaying_close
+                            and not await self._has_writable_replay_tail(
+                                session, window
+                            )
+                        ):
+                            return True
+                        await _resolve_instance_type(session, window)
+                except Exception:
+                    if window.replaying_close or window.sku_count is None:
+                        raise
+                    # A live window with a usable fallback can still settle
+                    # when its catalog refresh fails.
+                    logger.exception(
+                        "resource_usage_collector: type lookup retry failed id=%s",
+                        window.resource_id,
+                    )
             if await self._settle_close(window):
                 return True
         except Exception:
@@ -1137,6 +1152,33 @@ class ResourceUsageCollector:
             return False
         self._log_dropped_close(window)
         return True
+
+    async def _has_writable_replay_tail(
+        self, session: AsyncSession, window: _OpenWindow
+    ) -> bool:
+        """Check each hourly segment without assuming an unresolved billing rate."""
+        start = max(window.window_start, window.settled_through or window.window_start)
+        discarded = 0
+        for bucket, seg_start, seg_end in iter_utc_hour_segments(
+            start, window.closed_at
+        ):
+            if not _clamped_seconds(seg_start, seg_end, None):
+                continue
+            writable, dropped = await self._replay_seconds(
+                session, window, None, bucket, seg_start, seg_end
+            )
+            if writable:
+                return True
+            discarded += dropped
+        if discarded:
+            logger.warning(
+                "resource_usage_collector: dropping %ss for finalized replay buckets "
+                "resource_id=%s close_time=%s",
+                discarded,
+                window.resource_id,
+                window.closed_at,
+            )
+        return False
 
     # ------------------------------------------------------------------
     # Periodic tick
@@ -1339,9 +1381,17 @@ class ResourceUsageCollector:
         ).first()
 
         if window.replaying_close:
-            add_seconds = await self._replay_seconds(
+            add_seconds, discarded = await self._replay_seconds(
                 session, window, row, bucket_start, seg_start, seg_end
             )
+            if discarded:
+                logger.warning(
+                    "resource_usage_collector: dropping %ss for finalized replay "
+                    "bucket resource_id=%s bucket_start=%s",
+                    discarded,
+                    window.resource_id,
+                    bucket_start,
+                )
         else:
             prior = _naive_utc(row.settled_until) if row is not None else None
             add_seconds = _clamped_seconds(seg_start, seg_end, prior)
@@ -1433,13 +1483,22 @@ class ResourceUsageCollector:
         bucket_start: datetime,
         seg_start: datetime,
         seg_end: datetime,
-    ) -> int:
+    ) -> tuple[int, int]:
+        """Return writable seconds and seconds discarded by finalization."""
         # The catalog can revise the count within a window. Other canonical
         # SKUs represent distinct catalog snapshots, but legacy rows can hold
         # seconds from multiple SKUs in one bucket. Display metadata can be
         # refreshed, so it does not establish a legacy row's provenance.
+        # Whole-card and ratio-sliced GPU counts, unlike catalog-dependent
+        # rates, are fixed by the opening snapshot for the entire window.
+        fixed_gpu_shape = (
+            window.type_snapshot
+            and window.gpu_count > 0
+            and window.slice_mode != SLICE_MODE_PROFILE
+        )
         billed_until = seg_start
         finalized = False
+        has_hot_target = row is not None
         for table in (MeteredUsage, MeteredUsageArchive):
             rows = await session.exec(
                 select(
@@ -1453,9 +1512,20 @@ class ResourceUsageCollector:
             for sku, count, cursor, sealed_at in rows:
                 if sku != window.sku and re.fullmatch(r"sha1:[0-9a-f]{40}", sku or ""):
                     continue
+                if fixed_gpu_shape and sku == window.sku and count != window.sku_count:
+                    continue
                 cutoff = _naive_utc(cursor)
                 if cutoff is not None:
                     billed_until = max(billed_until, cutoff)
+                # Without the count, a writable hot row for the same SKU may
+                # be the eventual exact key, even if another shape is final.
+                if (
+                    window.sku_count is None
+                    and table is MeteredUsage
+                    and sku == window.sku
+                    and sealed_at is None
+                ):
+                    has_hot_target = True
                 exact_shape = (sku, count) == (window.sku, window.sku_count)
                 if table is MeteredUsageArchive and exact_shape:
                     finalized = True
@@ -1465,13 +1535,6 @@ class ResourceUsageCollector:
                     finalized |= cutoff is not None and cutoff > seg_start
 
         seconds = _clamped_seconds(seg_start, seg_end, billed_until)
-        if row is None and finalized and seconds > 0:
-            logger.warning(
-                "resource_usage_collector: dropping %ss for finalized replay "
-                "bucket resource_id=%s bucket_start=%s",
-                seconds,
-                window.resource_id,
-                bucket_start,
-            )
-            return 0
-        return seconds
+        if not has_hot_target and finalized:
+            return 0, seconds
+        return seconds, 0

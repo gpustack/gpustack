@@ -28,8 +28,6 @@ import logging
 from datetime import datetime, timezone
 from typing import Any, Dict, Optional, Set, Tuple
 
-from sqlmodel import col, select
-
 from gpustack.schemas.gpu_instance_persistent_volumes import GPUInstancePersistentVolume
 from gpustack.schemas.gpu_instances import GPUInstance
 from gpustack.schemas.resource_events import (
@@ -58,6 +56,14 @@ from gpustack.utils.resource_usage import (
 )
 
 logger = logging.getLogger(__name__)
+_INSTANCE_RESOURCE_TYPES = (RESOURCE_TYPE_CPU_INSTANCE, RESOURCE_TYPE_GPU_INSTANCE)
+_INSTANCE_LIFECYCLE_TYPES = (
+    EVENT_TYPE_CREATED,
+    EVENT_TYPE_PHASE_TO_METERED,
+    EVENT_TYPE_PHASE_LEFT_METERED,
+    EVENT_TYPE_DELETED,
+)
+_VOLUME_LIFECYCLE_TYPES = (EVENT_TYPE_CREATED, EVENT_TYPE_DELETED)
 
 
 def _utc_now() -> datetime:
@@ -215,19 +221,14 @@ class ResourceEventLogger:
                 # separate ID space and only open or close once.
                 events = await latest_lifecycle_events(
                     session,
-                    (RESOURCE_TYPE_CPU_INSTANCE, RESOURCE_TYPE_GPU_INSTANCE),
-                    (
-                        EVENT_TYPE_CREATED,
-                        EVENT_TYPE_PHASE_TO_METERED,
-                        EVENT_TYPE_PHASE_LEFT_METERED,
-                        EVENT_TYPE_DELETED,
-                    ),
+                    _INSTANCE_RESOURCE_TYPES,
+                    _INSTANCE_LIFECYCLE_TYPES,
                 )
                 events.extend(
                     await latest_lifecycle_events(
                         session,
                         (RESOURCE_TYPE_PERSISTENT_VOLUME,),
-                        (EVENT_TYPE_CREATED, EVENT_TYPE_DELETED),
+                        _VOLUME_LIFECYCLE_TYPES,
                     )
                 )
         except Exception:
@@ -266,32 +267,21 @@ class ResourceEventLogger:
         metadata is missing (e.g. after a failed startup warmup)."""
         try:
             async with async_session() as session:
-                stmt = (
-                    select(ResourceEvent)
-                    .where(
-                        ResourceEvent.resource_id == rid,
-                        ResourceEvent.resource_type != RESOURCE_TYPE_PERSISTENT_VOLUME,
-                        ResourceEvent.event_type.in_(
-                            [
-                                EVENT_TYPE_CREATED,
-                                EVENT_TYPE_PHASE_TO_METERED,
-                                EVENT_TYPE_PHASE_LEFT_METERED,
-                                EVENT_TYPE_DELETED,
-                            ]
-                        ),
-                    )
-                    .order_by(col(ResourceEvent.id).desc())
-                    .limit(1)
+                events = await latest_lifecycle_events(
+                    session,
+                    _INSTANCE_RESOURCE_TYPES,
+                    _INSTANCE_LIFECYCLE_TYPES,
+                    resource_id=rid,
                 )
-                latest = (await session.exec(stmt)).first()
         except Exception:
             logger.exception(
                 "resource_event_logger: failed to look up metadata for instance %s",
                 rid,
             )
             return None
-        if latest is None or latest.event_type == EVENT_TYPE_DELETED:
+        if not events or events[0].event_type == EVENT_TYPE_DELETED:
             return None
+        latest = events[0]
         return (
             {
                 "resource_type": latest.resource_type,
@@ -308,27 +298,21 @@ class ResourceEventLogger:
         in-memory metadata is missing (e.g. after a failed startup warmup)."""
         try:
             async with async_session() as session:
-                stmt = (
-                    select(ResourceEvent)
-                    .where(
-                        ResourceEvent.resource_id == rid,
-                        ResourceEvent.resource_type == RESOURCE_TYPE_PERSISTENT_VOLUME,
-                        ResourceEvent.event_type.in_(
-                            [EVENT_TYPE_CREATED, EVENT_TYPE_DELETED]
-                        ),
-                    )
-                    .order_by(col(ResourceEvent.id).desc())
-                    .limit(1)
+                events = await latest_lifecycle_events(
+                    session,
+                    (RESOURCE_TYPE_PERSISTENT_VOLUME,),
+                    _VOLUME_LIFECYCLE_TYPES,
+                    resource_id=rid,
                 )
-                latest = (await session.exec(stmt)).first()
         except Exception:
             logger.exception(
                 "resource_event_logger: failed to look up metadata for volume %s",
                 rid,
             )
             return None
-        if latest is None or latest.event_type == EVENT_TYPE_DELETED:
+        if not events or events[0].event_type == EVENT_TYPE_DELETED:
             return None
+        latest = events[0]
         return {
             "name": latest.resource_name,
             "owner_principal_id": latest.consumer_principal_id,

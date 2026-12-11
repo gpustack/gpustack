@@ -13,9 +13,10 @@ double-counts.
 
 import asyncio
 import logging
-from collections import defaultdict, deque
+from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from decimal import Decimal
 from typing import Collection, Deque, Dict, Optional
 
 from sqlalchemy import func, union, union_all
@@ -43,7 +44,6 @@ from gpustack.server.resource_metering_events import (
 )
 from gpustack.server.resource_usage_collector import (
     _CLOSE_RECOVERY_LOOKBACK,
-    _archived_usage_bucket_exists,
     _clamped_seconds,
     _naive_utc,
     _run_with_metering_startup,
@@ -168,8 +168,11 @@ async def _resolve_storage_category(session, vol: _OpenVolume) -> Optional[str]:
     return _category_from_spec(vt.spec) if vt is not None else None
 
 
-async def _resolve_replay_storage_category(session, vol: _OpenVolume) -> str:
+async def _resolve_replay_storage_category(session, vol: _OpenVolume) -> Optional[str]:
     """Identify the SKU used by the historical window, independent of name reuse."""
+    if not vol.storage_type:
+        return None
+    first_bucket = vol.window_start.replace(minute=0, second=0, microsecond=0)
     categories = {
         volume_sku(category, vol.storage_type): category for category in ("nfs", "s3")
     }
@@ -179,11 +182,13 @@ async def _resolve_replay_storage_category(session, vol: _OpenVolume) -> str:
                 table.meter_key == METER_STORAGE_CAPACITY,
                 table.resource_id == vol.volume_id,
                 table.owner_principal_id == vol.owner_principal_id,
-                table.sku_count == 1,
+                table.sku_count == Decimal(1),
                 table.sku.in_(categories),
+                table.bucket_start >= first_bucket,
                 table.bucket_start < vol.closed_at,
                 table.settled_until > vol.window_start,
                 table.settled_until <= vol.closed_at,
+                table.quantity > 0,
             )
             for table in (MeteredUsage, MeteredUsageArchive)
         )
@@ -200,7 +205,80 @@ async def _resolve_replay_storage_category(session, vol: _OpenVolume) -> str:
             category = _category_from_spec(vt.spec)
             if category:
                 return category
-    raise ValueError("cannot determine the historical storage SKU")
+    return None
+
+
+async def _replay_bucket_seconds(
+    session,
+    vol: _OpenVolume,
+    sku: str,
+    row: Optional[MeteredUsage],
+    bucket_start: datetime,
+    seg_start: datetime,
+    seg_end: datetime,
+) -> int:
+    """Clamp against both SKU formats without bypassing finalization."""
+    billed_until = seg_start
+    finalized_as = missing_cursor_in = None
+    if row is not None:
+        cursor = _naive_utc(row.settled_until)
+        if cursor is not None:
+            billed_until = max(billed_until, cursor)
+        if row.sealed_at is not None:
+            finalized_as = "sealed"
+        if cursor is None and (row.quantity or finalized_as):
+            missing_cursor_in = finalized_as or "historical"
+
+    # Older storage rows used the type name verbatim as their SKU. Their
+    # cursors still cover this volume's usage, but cannot tell us its provisioner.
+    for table in (MeteredUsage, MeteredUsageArchive):
+        if _clamped_seconds(seg_start, seg_end, billed_until) == 0:
+            return 0
+        archived = table is MeteredUsageArchive
+        keys = (sku, vol.storage_type) if archived else (vol.storage_type,)
+        rows = await session.exec(
+            select(table.sku, table.settled_until, table.sealed_at).where(
+                table.meter_key == METER_STORAGE_CAPACITY,
+                table.resource_id == vol.volume_id,
+                table.bucket_start == bucket_start,
+                table.sku.in_(keys),
+                table.sku_count == Decimal(1),
+            )
+        )
+        for history_sku, settled_until, sealed_at in rows:
+            cursor = _naive_utc(settled_until)
+            source = "archived" if archived else "sealed" if sealed_at else "historical"
+            if cursor is None:
+                missing_cursor_in = source
+            else:
+                billed_until = max(billed_until, cursor)
+            if row is None and (archived or sealed_at is not None):
+                if history_sku == sku or cursor is None or cursor > seg_start:
+                    finalized_as = source
+
+    add_seconds = _clamped_seconds(seg_start, seg_end, billed_until)
+    if add_seconds <= 0:
+        return 0
+    if missing_cursor_in:
+        logger.warning(
+            "storage_usage_collector: missing settlement cursor for %s "
+            "bucket volume_id=%s bucket_start=%s; cannot recover tail",
+            missing_cursor_in,
+            vol.volume_id,
+            bucket_start,
+        )
+        return 0
+    if finalized_as:
+        logger.warning(
+            "storage_usage_collector: dropping %ss for %s "
+            "bucket volume_id=%s bucket_start=%s",
+            add_seconds,
+            finalized_as,
+            vol.volume_id,
+            bucket_start,
+        )
+        return 0
+    return add_seconds
 
 
 class StorageUsageCollector:
@@ -210,7 +288,7 @@ class StorageUsageCollector:
 
     def __init__(self) -> None:
         self._open: Dict[int, _OpenVolume] = {}
-        self._closed_windows: Dict[int, Deque[_OpenVolume]] = defaultdict(deque)
+        self._closed_windows: Dict[int, Deque[_OpenVolume]] = {}
         self._lock = asyncio.Lock()
 
     async def start(self) -> None:
@@ -228,6 +306,7 @@ class StorageUsageCollector:
         since = _utc_now() - _CLOSE_RECOVERY_LOOKBACK
         first_bucket = since.replace(minute=0, second=0, microsecond=0)
         open_volumes: Dict[int, _OpenVolume] = {}
+        closed_volumes: Dict[int, Deque[_OpenVolume]] = {}
         async with async_session() as session:
             watermark = await latest_lifecycle_event_id(
                 session, _RESOURCE_TYPES, _LIFECYCLE_TYPES
@@ -249,14 +328,15 @@ class StorageUsageCollector:
                     if vol is not None and vol.capacity_mib > 0:
                         vol.resume_from_ledger = True
                         open_volumes[vol.volume_id] = vol
-        self._open = open_volumes
         for opening, closing in closed:
             vol = _open_volume_from_event(opening)
             if vol is not None and vol.capacity_mib > 0:
                 vol.closed_at = _naive_utc(closing.occurred_at)
                 vol.settled_through = first_bucket
                 vol.replaying_close = True
-                self._closed_windows[vol.volume_id].append(vol)
+                closed_volumes.setdefault(vol.volume_id, deque()).append(vol)
+        self._open = open_volumes
+        self._closed_windows = closed_volumes
         for volume_id in list(self._closed_windows):
             await self._retry_previous_closes(volume_id)
         logger.info(
@@ -266,15 +346,15 @@ class StorageUsageCollector:
         return watermark
 
     async def _seed_settled_through(self, session, vol: _OpenVolume) -> None:
-        """Use only the resolved SKU's cursor, including archived hours."""
+        """Use the resolved and raw type SKU cursors, including archived hours."""
         sku = volume_sku(vol.storage_category, vol.storage_type)
         cursors = union_all(
             *(
                 select(func.max(table.settled_until).label("cursor")).where(
                     table.meter_key == METER_STORAGE_CAPACITY,
                     table.resource_id == vol.volume_id,
-                    table.sku == sku,
-                    table.sku_count == 1,
+                    table.sku.in_((sku, vol.storage_type)),
+                    table.sku_count == Decimal(1),
                 )
                 for table in (MeteredUsage, MeteredUsageArchive)
             )
@@ -291,7 +371,9 @@ class StorageUsageCollector:
                 if vol is not None and vol.capacity_mib > 0:
                     existing = self._open.get(vol.volume_id)
                     if existing is not None and existing.closed_at is not None:
-                        self._closed_windows[vol.volume_id].append(existing)
+                        self._closed_windows.setdefault(vol.volume_id, deque()).append(
+                            existing
+                        )
                     await self._retry_previous_closes(vol.volume_id)
                     self._open[vol.volume_id] = vol
                 return
@@ -433,6 +515,17 @@ class StorageUsageCollector:
                     )
                     vol.storage_category = await resolve(session, vol)
                     vol.category_resolved = True
+                    if vol.replaying_close and not vol.storage_category:
+                        logger.error(
+                            "storage_usage_collector: cannot establish historical storage SKU "
+                            "for volume_id=%s (type=%r type_id=%s) window_start=%s "
+                            "close_time=%s; skipping replay",
+                            vol.volume_id,
+                            vol.storage_type,
+                            vol.volume_type_id,
+                            vol.window_start,
+                            vol.closed_at,
+                        )
                 # A live volume always has a type (``spec.type_`` is required)
                 # whose provisioner resolves — the type can't be deleted while in
                 # use (FK RESTRICT) and a valid type always has nfs/s3. A missing
@@ -449,7 +542,7 @@ class StorageUsageCollector:
                             session, vol, bucket_start, seg_start, seg_end
                         )
                     await session.commit()
-                else:
+                elif not vol.replaying_close:
                     logger.warning(
                         "storage_usage_collector: missing storage type/category "
                         "for volume_id=%s (type=%r category=%r); skipping rollup",
@@ -490,8 +583,13 @@ class StorageUsageCollector:
             )
         ).first()
 
-        prior = _naive_utc(row.settled_until) if row is not None else None
-        add_seconds = _clamped_seconds(seg_start, seg_end, prior)
+        if vol.replaying_close:
+            add_seconds = await _replay_bucket_seconds(
+                session, vol, sku, row, bucket_start, seg_start, seg_end
+            )
+        else:
+            prior = _naive_utc(row.settled_until) if row is not None else None
+            add_seconds = _clamped_seconds(seg_start, seg_end, prior)
         delta_capacity = add_seconds * vol.capacity_mib
         dimensions = {
             "storage_type": vol.storage_type,
@@ -534,10 +632,6 @@ class StorageUsageCollector:
             return
 
         if add_seconds <= 0:
-            return
-        if vol.replaying_close and await _archived_usage_bucket_exists(
-            session, METER_STORAGE_CAPACITY, vol.volume_id, bucket_start, sku, 1
-        ):
             return
         session.add(
             MeteredUsage(
