@@ -1803,3 +1803,255 @@ async def test_boundary_cursor_normalizes_uppercase_and_leading_zeros():
 
     assert [row.trace_id for row in page.items] == ["9"]
     assert page.next_cursor is None
+
+
+@pytest.mark.asyncio
+async def test_detached_pd_router_subtrees_merge_into_platform_request():
+    """When a router drops its entry middleware span on cold start, its client
+    and engine spans reference a missing parent ID. List and detail projections
+    must attach those subtrees to the aligned platform branch instead of
+    splitting one request into separate detached engine rows."""
+    platform = [
+        _span(
+            "gpustack.higress",
+            1,
+            None,
+            "egress",
+            100,
+            6,
+            **{"gpustack.request_id": _REQUEST, "http.status_code": "200"},
+        ),
+        _span(
+            "gpustack.higress",
+            2,
+            1,
+            "router outbound|80||model-42-19.static egress",
+            100,
+            6,
+            **{"gpustack.request_id": _REQUEST},
+        ),
+        _span(
+            "gpustack.worker",
+            3,
+            2,
+            "POST inference proxy",
+            100,
+            5,
+            **{
+                "gpustack.model_id": 42,
+                "gpustack.model_instance_id": 19,
+                "gpustack.request_id": _REQUEST,
+                "http.route": "/v1/chat/completions",
+            },
+        ),
+    ]
+    router_resource = {
+        "attributes": _attributes(
+            **{
+                "service.name": "vllm-router",
+                "gpustack.model_id": "42",
+                "gpustack.engine_role": "router",
+                "gpustack.engine_instance_id": "19",
+            }
+        )
+    }
+    prefill_router = _span(
+        "vllm-router",
+        4,
+        99,
+        "POST /v1/chat/completions",
+        101,
+        2,
+        **{"vllm.request_phase": "prefill"},
+    )
+    prefill_router["resource"] = router_resource
+    prefill_engine = _span(
+        "vllm.prefill",
+        5,
+        4,
+        "llm_request",
+        101,
+        1,
+        **{
+            "gen_ai.usage.prompt_tokens": 18,
+            "gen_ai.latency.time_in_model_prefill": 0.25,
+        },
+    )
+    prefill_engine["resource"]["attributes"].extend(
+        _attributes(
+            **{
+                "gpustack.model_id": "42",
+                "gpustack.engine_role": "prefill",
+                "gpustack.engine_instance_id": "20",
+            }
+        )
+    )
+    decode_router = _span(
+        "vllm-router",
+        6,
+        99,
+        "POST /v1/chat/completions",
+        103,
+        2,
+        **{"vllm.request_phase": "decode"},
+    )
+    decode_router["resource"] = router_resource
+    decode_engine = _span(
+        "vllm.decode",
+        7,
+        6,
+        "llm_request",
+        103,
+        2,
+        **{
+            "gen_ai.usage.completion_tokens": 11,
+            "gen_ai.latency.time_in_model_decode": 0.5,
+            "gen_ai.latency.time_to_first_token": 0.1,
+        },
+    )
+    decode_engine["resource"]["attributes"].extend(
+        _attributes(
+            **{
+                "gpustack.model_id": "42",
+                "gpustack.engine_role": "decode",
+                "gpustack.engine_instance_id": "21",
+            }
+        )
+    )
+    batches = [
+        *platform,
+        prefill_router,
+        prefill_engine,
+        decode_router,
+        decode_engine,
+    ]
+    rows = await _trace_rows(_native_search_client(batches))
+    assert len(rows) == 1
+    row = rows[0]
+    assert row.observation_source == "platform"
+    assert row.request_id == _REQUEST
+    assert row.outcome == "success"
+    assert row.has_engine is True
+    assert row.engine_by_phase is not None
+    assert row.engine_by_phase.prefill.prefill_ms == 250
+    assert row.engine_by_phase.prefill.input_tokens == 18
+    assert row.engine_by_phase.decode.decode_ms == 500
+    assert row.engine_by_phase.decode.output_tokens == 11
+
+    detail = await get_request_trace(
+        _client({"batches": batches}), "http://tempo", 42, _TRACE, _REQUEST
+    )
+    assert detail is not None
+    assert detail.span_count == 7
+    assert {int(span.id, 16) for span in detail.spans} == {1, 2, 3, 4, 5, 6, 7}
+    assert detail.request == row
+
+
+@pytest.mark.asyncio
+async def test_detached_subtrees_align_by_start_and_skip_foreign_or_unaligned():
+    """Start-time alignment attaches a detached router subtree (even with an
+    inflated router end timestamp) to the first sequential request only, while
+    ignoring foreign-model spans and leaving non-overlapping subtrees separate."""
+    first = _span(
+        "gpustack.worker",
+        1,
+        None,
+        "POST inference proxy",
+        100,
+        4,
+        **{
+            "gpustack.model_id": 42,
+            "gpustack.model_instance_id": 19,
+            "gpustack.request_id": _REQUEST,
+            "http.response.status_code": 200,
+        },
+    )
+    second = _span(
+        "gpustack.worker",
+        2,
+        None,
+        "POST inference proxy",
+        120,
+        4,
+        **{
+            "gpustack.model_id": 42,
+            "gpustack.model_instance_id": 19,
+            "gpustack.request_id": _OTHER_REQUEST,
+            "http.response.status_code": 200,
+        },
+    )
+    # Detached router span starts inside the first request but closes late,
+    # overlapping the second request's window.
+    inflated_router = _span(
+        "vllm-router",
+        3,
+        99,
+        "POST /v1/chat/completions",
+        101,
+        40,
+        **{"vllm.request_phase": "decode"},
+    )
+    inflated_router["resource"]["attributes"].extend(
+        _attributes(
+            **{
+                "gpustack.model_id": "42",
+                "gpustack.engine_role": "router",
+                "gpustack.engine_instance_id": "19",
+            }
+        )
+    )
+    attached_engine = _span(
+        "vllm.decode",
+        4,
+        3,
+        "llm_request",
+        101,
+        2,
+        **{"gen_ai.usage.completion_tokens": 9},
+    )
+    attached_engine["resource"]["attributes"].extend(
+        _attributes(
+            **{
+                "gpustack.model_id": "42",
+                "gpustack.engine_role": "decode",
+                "gpustack.engine_instance_id": "21",
+            }
+        )
+    )
+    # Foreign model span inside the first window must never merge.
+    foreign_engine = _native_request("vllm", 5, 99, model_id=43)
+    # Non-overlapping detached span for the same model stays a separate row.
+    unaligned_engine = _span(
+        "vllm.decode",
+        6,
+        98,
+        "llm_request",
+        180,
+        2,
+        **{"gen_ai.usage.completion_tokens": 4},
+    )
+    unaligned_engine["resource"]["attributes"].extend(
+        _attributes(
+            **{
+                "gpustack.model_id": "42",
+                "gpustack.engine_role": "decode",
+                "gpustack.engine_instance_id": "21",
+            }
+        )
+    )
+    batches = [
+        first,
+        second,
+        inflated_router,
+        attached_engine,
+        foreign_engine,
+        unaligned_engine,
+    ]
+    rows = await _trace_rows(_native_search_client(batches))
+    by_req = {row.request_id: row for row in rows}
+    assert len(rows) == 3
+    assert by_req[_REQUEST].has_engine is True
+    assert by_req[_REQUEST].engine.output_tokens == 9
+    assert by_req[_OTHER_REQUEST].has_engine is False
+    assert by_req[None].observation_source == "engine"
+    assert by_req[None].engine.output_tokens == 4

@@ -423,6 +423,98 @@ def _independent_native_entry(
     return True
 
 
+def _matching_platform_branch(
+    root: _Span,
+    subtree: List[_Span],
+    requests: List[Tuple[_Span, List[_Span], List[_Span]]],
+    windows: List[Tuple[int, int]],
+) -> Optional[int]:
+    containing = [
+        index
+        for index, (start, end) in enumerate(windows)
+        if start <= root.start <= end
+    ]
+    if not containing:
+        sub_start = subtree[0].start
+        sub_end = max(span.start + span.duration for span in subtree)
+        containing = [
+            index
+            for index, (start, end) in enumerate(windows)
+            if sub_start <= end and sub_end >= start
+        ]
+    if len(containing) > 1:
+        subtree_instances = {
+            span.native_target[1] for span in subtree if span.native_target[1]
+        }
+        if subtree_instances:
+            by_instance = [
+                index
+                for index in containing
+                if subtree_instances
+                & {
+                    anchor.target[1]
+                    for anchor in requests[index][1]
+                    if anchor.target[1]
+                }
+            ]
+            if by_instance:
+                containing = by_instance
+    return containing[0] if len(containing) == 1 else None
+
+
+def _attach_detached_native_subtrees(
+    spans: List[_Span],
+    by_id: Dict[str, _Span],
+    children: Dict[Optional[str], List[_Span]],
+    model_id: int,
+    requests: List[Tuple[_Span, List[_Span], List[_Span]]],
+    covered: set[str],
+) -> None:
+    """Attach native/router subtrees whose parent span was dropped from the
+    trace to their matching platform branch when alignment is unambiguous."""
+    if not requests:
+        return
+    windows = [
+        (
+            branch[0].start,
+            max(span.start + span.duration for span in branch),
+        )
+        for _, _, branch in requests
+    ]
+    detached_roots = sorted(
+        (
+            span
+            for span in spans
+            if span.id not in covered
+            and span.service not in _PLATFORM
+            and span.parent_id
+            and span.parent_id not in by_id
+            and span.native_target[0] in (None, model_id)
+        ),
+        key=lambda span: (span.start, span.id),
+    )
+    attached: Dict[int, List[_Span]] = defaultdict(list)
+    for root in detached_roots:
+        subtree = _request_branch(root, [root], children, model_id, covered)
+        if not any(
+            span.native_target[0] == model_id and (span.native_source or span.is_engine)
+            for span in subtree
+        ):
+            continue
+        target_index = _matching_platform_branch(root, subtree, requests, windows)
+        if target_index is None:
+            continue
+        attached[target_index].extend(subtree)
+        covered.update(span.id for span in subtree)
+    for index, extra in attached.items():
+        entry, anchors, branch = requests[index]
+        requests[index] = (
+            entry,
+            anchors,
+            sorted([*branch, *extra], key=lambda span: (span.start, span.id)),
+        )
+
+
 def _requests(
     spans: List[_Span], model_id: int
 ) -> List[Tuple[_Span, List[_Span], List[_Span]]]:
@@ -439,6 +531,9 @@ def _requests(
         for entry, anchors in entries.values()
     ]
     covered = {span.id for _, _, branch in requests for span in branch}
+    _attach_detached_native_subtrees(
+        spans, by_id, children, model_id, requests, covered
+    )
     for entry in spans:
         if (
             entry.id not in covered
