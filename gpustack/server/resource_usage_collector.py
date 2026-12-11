@@ -52,7 +52,7 @@ from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Any, Awaitable, Callable, Collection, Dict, Optional
 
-from sqlalchemy import func, union
+from sqlalchemy import func, literal, union, union_all
 from sqlalchemy.exc import DBAPIError, InterfaceError, OperationalError
 from sqlalchemy.exc import TimeoutError as SQLAlchemyTimeoutError
 from sqlmodel import select
@@ -107,6 +107,9 @@ _INSTANCE_RESOURCE_TYPES = (RESOURCE_TYPE_GPU_INSTANCE, RESOURCE_TYPE_CPU_INSTAN
 _INSTANCE_CLOSE_TYPES = (EVENT_TYPE_PHASE_LEFT_METERED, EVENT_TYPE_DELETED)
 _INSTANCE_LIFECYCLE_TYPES = (EVENT_TYPE_PHASE_TO_METERED, *_INSTANCE_CLOSE_TYPES)
 _CLOSE_RECOVERY_LOOKBACK = timedelta(hours=24)
+_ReplayBucketRow = tuple[
+    Optional[str], Decimal, Optional[datetime], Optional[datetime], bool
+]
 
 # ``dimensions.sku_source`` — which source produced ``sku`` / the hardware
 # facets. Anything other than ``type_snapshot`` means the authoritative catalog
@@ -1158,14 +1161,22 @@ class ResourceUsageCollector:
     ) -> bool:
         """Check each hourly segment without assuming an unresolved billing rate."""
         start = max(window.window_start, window.settled_through or window.window_start)
+        segments = [
+            (bucket, seg_start, seg_end)
+            for bucket, seg_start, seg_end in iter_utc_hour_segments(
+                start, window.closed_at
+            )
+            if _clamped_seconds(seg_start, seg_end, None)
+        ]
+        if not segments:
+            return False
+        ledger = await self._read_replay_buckets(
+            session, window.resource_id, [bucket for bucket, _, _ in segments]
+        )
         discarded = 0
-        for bucket, seg_start, seg_end in iter_utc_hour_segments(
-            start, window.closed_at
-        ):
-            if not _clamped_seconds(seg_start, seg_end, None):
-                continue
-            writable, dropped = await self._replay_seconds(
-                session, window, None, bucket, seg_start, seg_end
+        for bucket, seg_start, seg_end in segments:
+            writable, dropped = self._replay_seconds(
+                window, ledger.get(bucket, ()), seg_start, seg_end
             )
             if writable:
                 return True
@@ -1381,8 +1392,15 @@ class ResourceUsageCollector:
         ).first()
 
         if window.replaying_close:
-            add_seconds, discarded = await self._replay_seconds(
-                session, window, row, bucket_start, seg_start, seg_end
+            ledger = await self._read_replay_buckets(
+                session, window.resource_id, (bucket_start,)
+            )
+            add_seconds, discarded = self._replay_seconds(
+                window,
+                ledger.get(bucket_start, ()),
+                seg_start,
+                seg_end,
+                has_hot_target=row is not None,
             )
             if discarded:
                 logger.warning(
@@ -1475,14 +1493,50 @@ class ResourceUsageCollector:
             )
         )
 
-    async def _replay_seconds(
-        self,
+    @staticmethod
+    async def _read_replay_buckets(
         session: AsyncSession,
+        resource_id: int,
+        bucket_starts: Collection[datetime],
+    ) -> dict[datetime, list[_ReplayBucketRow]]:
+        """Read both ledger tiers for this attempt, retaining each row's origin."""
+        query = union_all(
+            *(
+                select(
+                    table.bucket_start,
+                    table.sku,
+                    table.sku_count,
+                    table.settled_until,
+                    table.sealed_at,
+                    literal(archived).label("archived"),
+                ).where(
+                    table.meter_key == METER_INSTANCE_UPTIME,
+                    table.resource_id == resource_id,
+                    table.bucket_start.in_(bucket_starts),
+                )
+                for table, archived in (
+                    (MeteredUsage, False),
+                    (MeteredUsageArchive, True),
+                )
+            )
+        )
+        buckets: dict[datetime, list[_ReplayBucketRow]] = {}
+        for bucket, sku, count, cursor, sealed_at, archived in await session.exec(
+            query
+        ):
+            buckets.setdefault(_naive_utc(bucket), []).append(
+                (sku, count, cursor, sealed_at, archived)
+            )
+        return buckets
+
+    @staticmethod
+    def _replay_seconds(
         window: _OpenWindow,
-        row: Optional[MeteredUsage],
-        bucket_start: datetime,
+        rows: Collection[_ReplayBucketRow],
         seg_start: datetime,
         seg_end: datetime,
+        *,
+        has_hot_target: bool = False,
     ) -> tuple[int, int]:
         """Return writable seconds and seconds discarded by finalization."""
         # The catalog can revise the count within a window. Other canonical
@@ -1498,41 +1552,30 @@ class ResourceUsageCollector:
         )
         billed_until = seg_start
         finalized = False
-        has_hot_target = row is not None
-        for table in (MeteredUsage, MeteredUsageArchive):
-            rows = await session.exec(
-                select(
-                    table.sku, table.sku_count, table.settled_until, table.sealed_at
-                ).where(
-                    table.meter_key == METER_INSTANCE_UPTIME,
-                    table.resource_id == window.resource_id,
-                    table.bucket_start == bucket_start,
-                )
-            )
-            for sku, count, cursor, sealed_at in rows:
-                if sku != window.sku and re.fullmatch(r"sha1:[0-9a-f]{40}", sku or ""):
-                    continue
-                if fixed_gpu_shape and sku == window.sku and count != window.sku_count:
-                    continue
-                cutoff = _naive_utc(cursor)
-                if cutoff is not None:
-                    billed_until = max(billed_until, cutoff)
-                # Without the count, a writable hot row for the same SKU may
-                # be the eventual exact key, even if another shape is final.
-                if (
-                    window.sku_count is None
-                    and table is MeteredUsage
-                    and sku == window.sku
-                    and sealed_at is None
-                ):
-                    has_hot_target = True
-                exact_shape = (sku, count) == (window.sku, window.sku_count)
-                if table is MeteredUsageArchive and exact_shape:
-                    finalized = True
-                elif table is MeteredUsageArchive or sealed_at is not None:
-                    # An overlapping finalized shape can be part of this very
-                    # window. Do not bypass finalization by creating a new row.
-                    finalized |= cutoff is not None and cutoff > seg_start
+        for sku, count, cursor, sealed_at, archived in rows:
+            if sku != window.sku and re.fullmatch(r"sha1:[0-9a-f]{40}", sku or ""):
+                continue
+            if fixed_gpu_shape and sku == window.sku and count != window.sku_count:
+                continue
+            cutoff = _naive_utc(cursor)
+            if cutoff is not None:
+                billed_until = max(billed_until, cutoff)
+            # Without the count, a writable hot row for the same SKU may
+            # be the eventual exact key, even if another shape is final.
+            if (
+                window.sku_count is None
+                and not archived
+                and sku == window.sku
+                and sealed_at is None
+            ):
+                has_hot_target = True
+            exact_shape = (sku, count) == (window.sku, window.sku_count)
+            if archived and exact_shape:
+                finalized = True
+            elif archived or sealed_at is not None:
+                # An overlapping finalized shape can be part of this very
+                # window. Do not bypass finalization by creating a new row.
+                finalized |= cutoff is not None and cutoff > seg_start
 
         seconds = _clamped_seconds(seg_start, seg_end, billed_until)
         if not has_hot_target and finalized:

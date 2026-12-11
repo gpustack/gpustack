@@ -1818,6 +1818,50 @@ async def test_missing_catalog_close_checks_each_bucket_and_sku(
 
 
 @pytest.mark.asyncio
+async def test_pending_catalog_retry_reads_hourly_coverage_in_one_query(
+    catalog_session, monkeypatch
+):
+    checkpoint = _T0 + timedelta(hours=23)
+    close = checkpoint + timedelta(minutes=30)
+    flavor = _cpu_type()
+    opening = make_event(
+        type_snapshot=flavor.snapshot, resources={"cpu": "2", "ram": "4Gi"}
+    )
+    opening.resource_type = RESOURCE_TYPE_CPU_INSTANCE
+    catalog_session.add_all([flavor, opening, _close_event(opening, close)])
+    await catalog_session.commit()
+    window = _open_window_from_event(opening)
+    await _resolve_instance_type(catalog_session, window)
+    await _settle(catalog_session, window, checkpoint)
+    for row in (await catalog_session.exec(select(MeteredUsage))).all():
+        if row.bucket_start.hour % 2 == 0:
+            row.sealed_at = close
+            catalog_session.add(MeteredUsageArchive.model_validate(row))
+            await catalog_session.delete(row)
+    await catalog_session.delete(flavor)
+    await catalog_session.commit()
+
+    monkeypatch.setattr(rc, "_utc_now", lambda: close)
+    monkeypatch.setattr(rc, "async_session", lambda: _yield(catalog_session))
+    collector = ResourceUsageCollector()
+    await collector._reconcile_open_windows()
+    assert collector._closed_windows
+
+    for already_settled in (False, True):
+        if already_settled:
+            await _settle(catalog_session, window, close)
+        with patch.object(catalog_session, "exec", wraps=catalog_session.exec) as run:
+            await collector._tick_once()
+        ledger_reads = [
+            str(call.args[0])
+            for call in run.await_args_list
+            if str(call.args[0]).startswith("SELECT metered_usage")
+        ]
+        assert len(ledger_reads) == 1
+        assert bool(collector._closed_windows) is not already_settled
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "state", ["mixed-sealed", "duplicate-archive", "null", "earlier"]
 )
