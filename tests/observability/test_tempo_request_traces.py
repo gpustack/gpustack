@@ -654,7 +654,15 @@ def _projection_span(
                 _projection_span("b", "a", "router", 10, 100),
                 _projection_span("engine", "b", "vllm", 20, 10, "llm_request"),
             ],
-            {"a": 30, "b": 20},
+            {},
+        ),
+        (
+            [
+                _projection_span("a", "c", "gpustack.higress", 0, 100),
+                _projection_span("b", "a", "router", 10, 90),
+                _projection_span("c", "b", "router", 20, 80),
+            ],
+            {},
         ),
     ],
     ids=[
@@ -663,6 +671,7 @@ def _projection_span(
         "descendant-clock-skew",
         "trusted-end-before-start",
         "parent-cycle",
+        "parent-cycle-with-trusted-span",
     ],
 )
 def test_display_duration_clamp_handles_malformed_parent_graphs(spans, expected):

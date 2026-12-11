@@ -1193,6 +1193,9 @@ def _display_durations(spans: List[_Span], entry_id: str) -> Dict[str, int]:
                 continue
             visiting.add(span.id)
             pending.append((span, True))
+            if any(child.id in visiting for child in children[span.id]):
+                # Descendants are undefined in a parent cycle, so keep all reported durations.
+                return {}
             pending.extend(
                 (child, False)
                 for child in children[span.id]
@@ -1203,14 +1206,7 @@ def _display_durations(spans: List[_Span], entry_id: str) -> Dict[str, int]:
     for span in spans:
         if span.id == entry_id or span.status == "error" or _span_role(span) != "other":
             continue
-        trusted_end = max(
-            (
-                end
-                for child in children[span.id]
-                if (end := trusted_ends.get(child.id)) is not None
-            ),
-            default=None,
-        )
+        trusted_end = trusted_ends.get(span.id)
         reported_end = span.start + span.duration
         if trusted_end is not None and span.start < trusted_end < reported_end:
             durations[span.id] = trusted_end - span.start
