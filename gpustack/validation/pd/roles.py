@@ -261,7 +261,10 @@ def _reject_count_only_gpu_selectors(
         previous_role = find_role(stored, role.name) if stored else None
         if (
             previous_role is not None
-            and previous_role.gpu_selector == role.gpu_selector
+            and previous_role.gpu_selector is not None
+            and not previous_role.gpu_selector.gpu_ids
+            and previous_role.gpu_selector.gpus_per_replica
+            == role.gpu_selector.gpus_per_replica
         ):
             continue
         raise BadRequestException(

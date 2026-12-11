@@ -892,7 +892,11 @@ async def validate_gpu_ids(  # noqa: C901
         and getattr(model_in, "gpu_type_selector", None) is None
     ):
         unchanged_stored = (
-            stored is not None and stored.gpu_selector == model_in.gpu_selector
+            stored is not None
+            and stored.gpu_selector is not None
+            and not stored.gpu_selector.gpu_ids
+            and stored.gpu_selector.gpus_per_replica
+            == model_in.gpu_selector.gpus_per_replica
         )
         if not unchanged_stored:
             raise BadRequestException(
