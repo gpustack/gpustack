@@ -464,6 +464,12 @@ async def accumulate_gateway_metrics(metrics: List[ModelUsageMetrics]):
             # caller, and the audit trail isolated from one another.
             metric = incoming.model_copy()
             _sanitize_image_units(metric)
+            # Tags are caller-controlled text, so they are bounded here, before
+            # either buffer holds the row: the details buffer's cap counts
+            # rows, not what one row carries, and a failed flush re-queues
+            # exactly what is in it — an oversized value would otherwise sit
+            # in memory for as long as the database is unreachable.
+            metric.attributes = _bounded_tags(metric.attributes)
             if metric.operation is None:
                 metric.operation = operation_from_path(
                     metric.request_path, metric.request_method
@@ -473,6 +479,10 @@ async def accumulate_gateway_metrics(metrics: List[ModelUsageMetrics]):
             # per-row byte/chunk context needed for estimation later on.
             _estimate_partial_usage(metric)
             gateway_details_buffer.append(metric.model_copy())
+            # The rollup does not record tags — only the detail row, which
+            # holds its own copy — so the entry the flush merges into for the
+            # rest of the window does not carry them.
+            metric.attributes = None
             key = _make_buffer_key(metric)
             existing = gateway_metrics_buffer.get(key)
             if existing is None:

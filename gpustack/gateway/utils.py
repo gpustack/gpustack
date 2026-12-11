@@ -1827,14 +1827,23 @@ class AiProxyOverride(BaseModel):
 
 
 # Headers whose value must never be recorded as a usage tag, whatever an
-# operator lists: the standard carriers of a credential, and GPUStack's own
+# operator lists: the standard carriers of a credential, GPUStack's own
 # ``X-GPUStack-*`` namespace — the auth token ``token_usage_plugin`` injects,
 # the identity the ext-auth plugin asserts once it has verified a key, and
-# whatever else is added there later. A recorded tag is returned by the
-# audit API and written into exports, so a value that authenticates a caller
-# must not be able to reach either through a configuration entry.
+# whatever else is added there later — and the consumer the gateway derives
+# for Higress, which carries the caller's access key. A recorded tag is
+# returned by the audit API and written into exports, so a value that
+# authenticates a caller must not be able to reach either through a
+# configuration entry.
 _CREDENTIAL_HEADERS = frozenset(
-    {"authorization", "proxy-authorization", "cookie", "set-cookie", "x-api-key"}
+    {
+        "authorization",
+        "proxy-authorization",
+        "cookie",
+        "set-cookie",
+        "x-api-key",
+        "x-mse-consumer",
+    }
 )
 _GATEWAY_HEADER_PREFIX = "x-gpustack-"
 
