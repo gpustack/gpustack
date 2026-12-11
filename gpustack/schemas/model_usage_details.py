@@ -107,9 +107,14 @@ class ModelUsageDetails(SQLModel, BaseModelMixin, table=True):
     # (500). Two values on purpose: the audit page and billing reconciliation
     # need "did this request succeed", not the full HTTP status vocabulary, and
     # a 200 / 500 pair keeps the filter and the export column unambiguous.
-    status_code: int = Field(
-        default=USAGE_STATUS_ERROR,
-        sa_column=Column(Integer, nullable=False, server_default="500"),
+    #
+    # Nullable in the database, with no server default: during a rolling
+    # upgrade a replica on the previous release writes rows without the
+    # column, and those hold NULL — "outcome not recorded" — which the reads
+    # derive from ``completed``. Ingest always sets the value, and the Python
+    # default keeps a row built without it from reading as unknown.
+    status_code: Optional[int] = Field(
+        default=USAGE_STATUS_ERROR, sa_column=Column(Integer, nullable=True)
     )
     operation: Optional[OperationEnum] = Field(default=None)
     # Wall-clock anchors reported by the proxy (UnixMilli on the wire,
@@ -240,9 +245,11 @@ class ModelUsageDetailsArchive(SQLModel, BaseModelMixin, table=True):
         default=False,
         sa_column=Column(Boolean, nullable=False, server_default=false()),
     )
-    status_code: int = Field(
-        default=USAGE_STATUS_ERROR,
-        sa_column=Column(Integer, nullable=False, server_default="500"),
+    # Nullable with no server default, for the reason the hot table's is: an
+    # older replica's row arrives by the archiver's ``INSERT ... SELECT`` with
+    # NULL, and it is derived from ``completed`` where it is read.
+    status_code: Optional[int] = Field(
+        default=USAGE_STATUS_ERROR, sa_column=Column(Integer, nullable=True)
     )
     operation: Optional[OperationEnum] = Field(default=None)
     started_at: Optional[datetime] = Field(

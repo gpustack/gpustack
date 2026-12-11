@@ -196,7 +196,13 @@ def test_the_request_attributes_are_filtered_like_the_audit_list():
 
     for fragment in (
         "model_usage_details.api_key_id = 4",
-        "model_usage_details.status_code = 500",
+        # The outcome is the derived one — the column where it was recorded,
+        # ``completed`` where it was not — in the filter and in the union.
+        "coalesce(model_usage_details.status_code, CASE WHEN ("
+        "model_usage_details.completed IS true) THEN 200 ELSE 500 END) = 500",
+        "coalesce(model_usage_details_archive.status_code, CASE WHEN ("
+        "model_usage_details_archive.completed IS true) THEN 200 ELSE 500 END) "
+        "AS status_code",
         "model_usage_details.request_id = 'req-1'",
         "model_usage_details.request_method = 'POST'",
         "model_usage_details.request_path LIKE '/v1/",

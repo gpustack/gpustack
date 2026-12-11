@@ -4,7 +4,9 @@ The column has to land on the hot AND the archive table (the archiver's bulk
 ``INSERT ... SELECT`` requires identical layouts), every pre-existing row has
 to be backfilled from ``completed`` with the same rule ingest uses for a
 report without a code, and the whole step has to be safe to replay on a
-database that already carries it.
+database that already carries it. It stays nullable and without a default,
+since a replica on the previous release keeps writing rows without it during
+a rolling upgrade.
 """
 
 import importlib.util
@@ -82,20 +84,6 @@ def _dropped_columns(migration):
     ]
 
 
-def _final_status_columns(migration):
-    """What the status-code column is made of once the backfill is done."""
-    return [
-        sa.Column(
-            "status_code",
-            call.kwargs["existing_type"],
-            nullable=call.kwargs["nullable"],
-            server_default=call.kwargs["server_default"],
-        )
-        for context in migration._batches
-        for call in context.__enter__.return_value.alter_column.call_args_list
-    ]
-
-
 def _columns_named(migration, name):
     return [column for _, column in _added_columns(migration) if column.name == name]
 
@@ -130,24 +118,22 @@ def test_the_column_lands_nullable_and_without_a_default(migration):
         assert column.server_default is None
 
 
-@pytest.mark.parametrize("dialect", [postgresql.dialect(), mysql.dialect()])
-def test_the_column_ends_not_null_with_a_failure_default(migration, dialect):
-    # Only once the backfill has given every row an outcome: an unknown
-    # outcome must not read as a success, since billing gates per-request
-    # charges on it.
+def test_the_column_stays_nullable_with_no_default(migration):
+    # During a rolling upgrade a replica on the previous release writes rows
+    # without the column. A server default would stamp ``500`` on each of its
+    # successful requests for good — the backfill only revisits NULL rows —
+    # and NOT NULL would refuse the row outright. So the revision never
+    # tightens the column: a NULL outcome is derived from ``completed`` where
+    # the rows are read, and making it NOT NULL is left to a revision that
+    # ships once no older writer can remain.
     migration.upgrade()
 
-    columns = _final_status_columns(migration)
-    assert len(columns) == len(TABLES)
-    for column in columns:
-        assert not column.nullable
-        ddl = str(CreateColumn(column).compile(dialect=dialect))
-        assert "NOT NULL" in ddl
-        assert "DEFAULT 500" in ddl
+    for context in migration._batches:
+        context.__enter__.return_value.alter_column.assert_not_called()
 
 
-def test_add_backfill_and_constraint_run_in_that_order_on_each_table(migration):
-    # Each table is carried through all three steps before the next one is
+def test_add_and_backfill_run_in_that_order_on_each_table(migration):
+    # Each table is carried through both steps before the next one is
     # started: a database that commits DDL mid-way resumes from the top, and
     # a table must never be left between the add and the backfill.
     # The steps are recorded as they happen: a MagicMock's global call log
@@ -176,7 +162,7 @@ def test_add_backfill_and_constraint_run_in_that_order_on_each_table(migration):
         kind for kind, _, name in steps if name == "status_code" or kind == "backfill"
     ]
 
-    assert status_code_steps == ["add", "backfill", "constraint"] * len(TABLES)
+    assert status_code_steps == ["add", "backfill"] * len(TABLES)
 
 
 @pytest.mark.parametrize("dialect", [postgresql.dialect(), mysql.dialect()])
@@ -215,12 +201,11 @@ def test_upgrade_skips_what_already_exists(
         assert len(_columns_named(migration, "request_method")) == len(TABLES)
         assert len(_columns_named(migration, "tags")) == len(TABLES)
     elif has_column:
-        # The column is already there: none is added, the backfill still runs
-        # (it matches nothing on a finished table and finishes an interrupted
-        # one), and the constraint is restated.
+        # The column is already there: none is added, and the backfill still
+        # runs (it matches nothing on a finished table and finishes an
+        # interrupted one).
         assert not _columns_named(migration, "status_code")
         assert migration.op.execute.call_count == len(TABLES)
-        assert len(_final_status_columns(migration)) == len(TABLES)
     else:
         migration.op.batch_alter_table.assert_not_called()
         migration.op.execute.assert_not_called()
@@ -323,6 +308,22 @@ def test_every_read_of_the_detail_tables_is_indexed(migration):
         # The range column leads every composite, or ends one that starts
         # with the tenant it narrows to.
         assert columns[-1] == "date"
+
+
+def test_the_date_index_belongs_to_the_revision_that_created_the_tables(migration):
+    """v2.2 built ``ix_<table>_date`` on both tables, under this name. It is
+    therefore skipped on upgrade — and must not be dropped on downgrade, or
+    a rollback that continues past this revision would have v2.2's own
+    downgrade drop it a second time and fail."""
+    migration.upgrade()
+    migration.downgrade()
+
+    created = {call.args[0] for call in migration.op.create_index.call_args_list}
+    dropped = {call.args[0] for call in migration.op.drop_index.call_args_list}
+
+    for table in TABLES:
+        assert f"ix_{table}_date" not in created
+        assert f"ix_{table}_date" not in dropped
 
 
 @pytest.mark.parametrize("exists", [True, False])
@@ -481,11 +482,23 @@ def test_a_backfill_interrupted_after_the_column_landed_is_finished_on_resume(
         for c in sa.inspect(engine).get_columns(table_name)
         if c["name"] == "status_code"
     )
-    assert column["nullable"] is False
+    assert column["nullable"] is True
+    assert column["default"] is None
 
-    # A finished backfill is not applied over rows that already have one.
+    # A replica still on the previous release writes a row without the
+    # column after the upgrade: it lands NULL, not 500, and stays so — the
+    # reads derive the outcome from ``completed``.
+    with engine.begin() as conn:
+        conn.execute(sa.insert(table), [_legacy_row(3, True)])
+
+    assert outcomes() == {1: 200, 2: 500, 3: None}
+
+    # The next pass of the revision gives that row its outcome too, and is
+    # not applied over rows that already have one.
     run_upgrade()
 
-    assert outcomes() == {1: 200, 2: 500}
+    assert outcomes() == {1: 200, 2: 500, 3: 200}
 
     run_upgrade()
+
+    assert outcomes() == {1: 200, 2: 500, 3: 200}

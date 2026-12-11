@@ -89,6 +89,7 @@ def _detail(
     operation="chat_completion",
     image_count=0,
     image_pixel_count=0,
+    completed=None,
 ):
     stamp = datetime(2026, day.month, day.day, 12)
     return dict(
@@ -113,7 +114,7 @@ def _detail(
         prompt_token_count=tokens,
         completion_token_count=tokens * 2,
         prompt_cached_token_count=0,
-        completed=status == 200,
+        completed=(status == 200) if completed is None else completed,
         status_code=status,
         operation=operation,
         image_count=image_count,
@@ -234,6 +235,37 @@ async def app_and_engine():
                         route_id=100,
                         status=200,
                         tokens=50,
+                    )
+                ),
+                # Two rows a replica on the previous release wrote during a
+                # rolling upgrade: no outcome recorded, one completed and one
+                # not. Outside every other test's range.
+                ModelUsageDetails(
+                    **_detail(
+                        6,
+                        day=date(2026, 2, 1),
+                        user_id=1,
+                        user_name="alice",
+                        consumer_id=10,
+                        key_id=200,
+                        route_id=100,
+                        status=None,
+                        completed=True,
+                        tokens=5,
+                    )
+                ),
+                ModelUsageDetails(
+                    **_detail(
+                        7,
+                        day=date(2026, 2, 2),
+                        user_id=1,
+                        user_name="alice",
+                        consumer_id=10,
+                        key_id=200,
+                        route_id=100,
+                        status=None,
+                        completed=False,
+                        tokens=0,
                     )
                 ),
             ]
@@ -512,6 +544,75 @@ async def test_csv_export_streams_every_visible_row_once(app_and_engine):
     assert [row[images_index] for row in rows] == ["0", "0", "4"]
     assert [row[pixels_index] for row in rows] == ["0", "0", str(4 * 1024 * 1024)]
     assert trailer[0].startswith("# rows=3 scope=all organization=10")
+
+
+@pytest.mark.asyncio
+async def test_a_row_an_older_replica_wrote_without_an_outcome_is_classed_by_completed(
+    app_and_engine,
+):
+    # During a rolling upgrade a replica on the previous release writes rows
+    # without ``status_code``. Every read — the list, the totals, both status
+    # filters, the options and the export — gives them the outcome ingest
+    # would have: ``200`` when the request completed, ``500`` when it did not.
+    client, _ = app_and_engine
+    feb = {"start_date": "2026-02-01", "end_date": "2026-02-28"}
+
+    async def ids(**params):
+        body = (await client.get("/usage/details", params={**feb, **params})).json()
+        return sorted(item["id"] for item in body["items"]), body
+
+    item_ids, body = await ids()
+    assert item_ids == [6, 7]
+    assert {item["id"]: item["status_code"] for item in body["items"]} == {
+        6: 200,
+        7: 500,
+    }
+    assert body["summary"]["requests"] == 2
+    assert body["summary"]["failed_requests"] == 1
+
+    assert (await ids(status="success"))[0] == [6]
+    assert (await ids(status="failure"))[0] == [7]
+    assert (await ids(status_code=200))[0] == [6]
+    assert (await ids(status_code=500))[0] == [7]
+
+    meta = (await client.get("/usage/details/meta", params=feb)).json()
+    assert meta["status_codes"] == [200, 500]
+
+    response = await client.post("/usage/details/export", json={**feb, "format": "csv"})
+    lines = list(csv.reader(io.StringIO(response.content.decode("utf-8-sig"))))
+    status_index = lines[0].index("Status Code")
+    # Newest first: the failed request of the second day, then the completed.
+    assert [row[status_index] for row in lines[1:-1]] == ["500", "200"]
+
+
+@pytest.mark.asyncio
+async def test_the_export_stops_at_the_row_count_it_was_planned_with(
+    app_and_engine, monkeypatch
+):
+    # The count and the row cursor are two statements. A request committed in
+    # between is in the cursor and not in the count; the list is newest first,
+    # so it lands at the head. The file must still hold exactly the planned
+    # rows — never more than the limit, and its trailer must be true.
+    client, state = app_and_engine
+    state["ctx"] = _org_owner_ctx(1, "alice", org_id=10)
+    planned = usage_details_routes._export_plan
+
+    async def one_more_row_committed_after_the_count(session, user, ctx, request):
+        query, summary = await planned(session, user, ctx, request)
+        return query, summary.model_copy(update={"requests": summary.requests - 1})
+
+    monkeypatch.setattr(
+        usage_details_routes, "_export_plan", one_more_row_committed_after_the_count
+    )
+
+    response = await client.post(
+        "/usage/details/export", json={**FULL_RANGE, "format": "csv"}
+    )
+
+    lines = list(csv.reader(io.StringIO(response.content.decode("utf-8-sig"))))
+    # The newest planned rows; the oldest was pushed out by the newer one.
+    assert [row[1] for row in lines[1:-1]] == ["req-1", "req-2"]
+    assert lines[-1][0].startswith("# rows=2 scope=all organization=10")
 
 
 @pytest.mark.asyncio
