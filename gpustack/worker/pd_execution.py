@@ -66,7 +66,18 @@ def project_pd_execution_model(
         or plan.mode_spec.name != plan.mode
     ):
         raise ValueError("The bound PD recipe differs from the saved deployment mode")
-    roles = projected.roles or []
+    roles = list(projected.roles or [])
+    if (
+        RoleNameEnum.ROUTER.value in plan.roles
+        and plan.mode_spec.router is not None
+        and plan.mode_spec.router.protocol != PDRouterProtocolEnum.USER_PROVIDED
+        and not any(role.name == RoleNameEnum.ROUTER.value for role in roles)
+    ):
+        router = RoleSpec(name=RoleNameEnum.ROUTER.value, replicas=1)
+        if plan.roles[RoleNameEnum.ROUTER.value].resources is not None:
+            router.resources = plan.roles[RoleNameEnum.ROUTER.value].resources
+        roles.append(router)
+        projected.roles = roles
     conductor = next((role for role in roles if role.name == KV_CONDUCTOR_ROLE), None)
     if KV_CONDUCTOR_ROLE in plan.roles:
         managed_motor_events = (
