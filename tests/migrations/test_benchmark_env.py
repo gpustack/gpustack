@@ -33,7 +33,21 @@ def db(tmp_path, monkeypatch):
     ctx = MigrationContext.configure(connection)
     ops = Operations(ctx)
     monkeypatch.setattr(migration, "op", ops)
-    monkeypatch.setattr(migration, "table_exists", lambda name: name == "benchmarks")
+    # The bundle creates tables as well as columns, so what exists is read
+    # back from the database this fixture owns: alembic's helpers go through
+    # the module-level proxy, which is not active outside a migration run.
+    monkeypatch.setattr(
+        migration,
+        "table_exists",
+        lambda name: name in sa.inspect(connection).get_table_names(),
+    )
+    monkeypatch.setattr(
+        migration,
+        "index_exists",
+        lambda table, name: any(
+            index["name"] == name for index in sa.inspect(connection).get_indexes(table)
+        ),
+    )
     monkeypatch.setattr(
         migration,
         "column_exists",

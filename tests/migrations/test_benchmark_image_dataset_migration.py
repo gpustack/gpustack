@@ -13,7 +13,7 @@ def test_image_dataset_migration_preserves_old_rows_and_is_repeatable():
         "script_location",
         str(Path(__file__).resolve().parents[2] / "gpustack/migrations"),
     )
-    migration = ScriptDirectory.from_config(config).get_revision("e3a6148c0b25").module
+    migration = ScriptDirectory.from_config(config).get_revision("b6e37a509d24").module
     engine = sa.create_engine("sqlite://")
     with (
         engine.begin() as connection,

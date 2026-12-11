@@ -272,8 +272,8 @@ def test_v24_uses_one_revision_after_monitoring():
     from alembic.script import ScriptDirectory
 
     scripts = ScriptDirectory.from_config(v24_migration_config())
-    assert scripts.get_heads() == ["e3a6148c0b25"]
-    assert scripts.get_revision("e3a6148c0b25").down_revision == "b6e37a509d24"
+    assert scripts.get_heads() == ["b6e37a509d24"]
+    assert scripts.get_revision("b6e37a509d24").down_revision == "f8c4a291bd65"
 
 
 @pytest.mark.parametrize("dialect", [postgresql.dialect(), mysql.dialect()])
@@ -282,7 +282,7 @@ def test_v24_bundle_adds_only_missing_nullable_columns(monkeypatch, dialect):
     from sqlalchemy.schema import CreateColumn
 
     script = ScriptDirectory.from_config(v24_migration_config()).get_revision(
-        "e3a6148c0b25"
+        "b6e37a509d24"
     )
     migration = script.module
     existing_columns = {("models", "disaggregation")}
@@ -302,7 +302,13 @@ def test_v24_bundle_adds_only_missing_nullable_columns(monkeypatch, dialect):
 
     migration.upgrade()
     migration.upgrade()
+    # The nullable columns the bundle adds with a plain ``add_column``. The
+    # usage tables also get their image counters there, NOT NULL with a
+    # server default; they are tracked so the set arithmetic stays honest
+    # but are covered by test_image_usage_columns_migration.
     expected = {
+        ("inference_backends", "backend_family"): "VARCHAR(255)",
+        ("benchmarks", "env"): "JSON",
         ("models", "pd_revision_state"): "JSON",
         ("model_instances", "pd_revision_id"): "INTEGER",
         ("model_revisions", "plan"): "JSON",
@@ -310,9 +316,24 @@ def test_v24_bundle_adds_only_missing_nullable_columns(monkeypatch, dialect):
         ("model_instances", "adapter_state"): "JSON",
         ("benchmarks", "dataset_image"): "JSON",
     }
-    assert columns == existing_columns | set(expected)
-    assert op.add_column.call_count == len(expected)
-    for call in op.add_column.call_args_list:
+    usage_columns = {
+        (table, column)
+        for table in (
+            "model_usages",
+            "model_usage_details",
+            "model_usage_details_archive",
+        )
+        for column in ("image_count", "image_pixel_count")
+    }
+    assert columns == existing_columns | set(expected) | usage_columns
+
+    nullable = [
+        call
+        for call in op.add_column.call_args_list
+        if (call.args[0], call.args[1].name) in expected
+    ]
+    assert len(nullable) == len(expected)
+    for call in nullable:
         table, column = call.args
         assert column.nullable
         ddl = CreateColumn(column).compile(dialect=dialect)
@@ -321,7 +342,7 @@ def test_v24_bundle_adds_only_missing_nullable_columns(monkeypatch, dialect):
     migration.downgrade()
     migration.downgrade()
     assert columns == existing_columns
-    assert op.drop_column.call_count == len(expected)
+    assert op.drop_column.call_count == len(expected) + len(usage_columns)
 
 
 def test_v24_upgrade_preserves_unbound_pd_and_downgrade_restores_parent(tmp_path):
@@ -369,7 +390,7 @@ def test_v24_upgrade_preserves_unbound_pd_and_downgrade_restores_parent(tmp_path
                 connection.execute(
                     sa.text("SELECT version_num FROM alembic_version")
                 ).scalar_one()
-                == "e3a6148c0b25"
+                == "b6e37a509d24"
             )
             inspector = sa.inspect(connection)
             assert "router_image_sources" in inspector.get_table_names()
@@ -432,7 +453,9 @@ def test_v24_router_source_tables_create_missing_indexes_when_tables_preexist(tm
         )
         with engine.begin() as connection:
             metadata.create_all(connection)
-        command.stamp(config, "b6e37a509d24")
+        # The bundle runs from the previous release's head: the tables are
+        # already there, and it must only add what they lack.
+        command.stamp(config, "f8c4a291bd65")
         command.upgrade(config, "head")
 
         with engine.connect() as connection:
@@ -449,7 +472,7 @@ def test_v24_router_source_tables_create_missing_indexes_when_tables_preexist(tm
         with engine.begin() as connection:
             connection.execute(sa.text("DROP INDEX ix_router_image_sources_name"))
 
-        command.downgrade(config, "b6e37a509d24")
+        command.downgrade(config, "f8c4a291bd65")
         with engine.connect() as connection:
             inspector = sa.inspect(connection)
             assert "router_image_sources" not in inspector.get_table_names()
