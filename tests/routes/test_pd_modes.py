@@ -472,6 +472,38 @@ async def test_pd_preview_and_commit_forward_stored_for_unchanged_count_only_rol
     )
     assert preview.status == "satisfied"
     assert preview.preview_token
+    assert "kv_event_routing" in preview.available_features
+
+    # Import dry-run preview also forwards stored so re-importing over the same
+    # stored deployment keeps an unchanged count-only selector resolvable.
+    from gpustack.schemas.deployment_document import (
+        DeploymentActionEnum,
+        DeploymentImportRequest,
+        DeploymentPlanEntry,
+    )
+    from gpustack.schemas.models import ModelCreate
+
+    monkeypatch.setattr(models, "load_pd_deployment_resolution", resolve)
+    import_entry = DeploymentPlanEntry(
+        index=0,
+        name="legacy-pd",
+        action=DeploymentActionEnum.UPDATE,
+    )
+    import_request = DeploymentImportRequest(
+        content="name: legacy-pd", dry_run=True, versioned_pd=True
+    )
+    await models._prepare_import_pd_plan(
+        None,
+        import_request,
+        import_entry,
+        ModelCreate.model_validate(draft),
+        model,
+        12,
+    )
+    assert import_entry.errors == []
+    assert import_entry.pd_preview is not None
+    assert import_entry.pd_preview.status == "satisfied"
+    assert "kv_event_routing" in import_entry.pd_preview.available_features
 
     update = ModelUpdate.model_validate(
         {

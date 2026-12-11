@@ -1162,6 +1162,7 @@ def resolve_pd_deployment(  # noqa: C901
                 conductor_platforms=conductor_platforms,
                 catalog=catalog,
                 catalog_digest=digest,
+                stored=stored,
                 _compute_available_features=False,
                 _populate_previews=False,
             )
@@ -1762,7 +1763,7 @@ async def load_pd_deployment_resolution(
 ) -> PDDeploymentResolution:
     """Resolve against a cluster and owner that the caller has authorized."""
     if deployment.disaggregation is None:
-        return resolve_pd_deployment(deployment, set(), {}, {})
+        return resolve_pd_deployment(deployment, set(), {}, {}, stored=stored)
     workers, catalog, backends, overrides, role_catalog = (
         await _load_resolution_workers_and_catalogs(
             session,

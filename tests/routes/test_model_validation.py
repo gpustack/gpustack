@@ -608,8 +608,13 @@ async def test_stored_count_only_gpu_selector_allows_sparse_updates_and_rejects_
         gpu_selector=GPUSelector(gpu_ids=None, gpus_per_replica=8),
     )
 
-    # Sparse updates that do not alter the stored selector remain allowed.
-    for patch in ({"replicas": 1}, {"env": {"A": "1"}}):
+    # Sparse updates and equivalent empty-list echoes that do not alter the
+    # stored selector remain allowed.
+    for patch in (
+        {"replicas": 1},
+        {"env": {"A": "1"}},
+        {"replicas": 1, "gpu_selector": {"gpu_ids": [], "gpus_per_replica": 8}},
+    ):
         incoming = ModelUpdate.model_validate(
             {
                 "name": stored.name,

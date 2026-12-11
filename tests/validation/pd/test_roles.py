@@ -840,7 +840,11 @@ def test_pd_role_allows_unchanged_stored_count_only_selector_and_rejects_changes
         stored=stored,
     )
     scaled_roles = [
-        RoleSpec(name="prefill", replicas=2, gpu_selector=count_only),
+        RoleSpec(
+            name="prefill",
+            replicas=2,
+            gpu_selector=GPUSelector(gpu_ids=[], gpus_per_replica=8),
+        ),
         RoleSpec(name="decode"),
         RoleSpec(name="router", env={"LOG_LEVEL": "debug"}),
     ]
