@@ -435,7 +435,7 @@ def _matching_platform_branch(
         if start <= root.start <= end
     ]
     if not containing:
-        sub_start = min(span.start for span in subtree)
+        sub_start = subtree[0].start
         sub_end = max(span.start + span.duration for span in subtree)
         containing = [
             index
@@ -476,7 +476,7 @@ def _attach_detached_native_subtrees(
         return
     windows = [
         (
-            min(span.start for span in branch),
+            branch[0].start,
             max(span.start + span.duration for span in branch),
         )
         for _, _, branch in requests
@@ -495,8 +495,6 @@ def _attach_detached_native_subtrees(
     )
     attached: Dict[int, List[_Span]] = defaultdict(list)
     for root in detached_roots:
-        if root.id in covered:
-            continue
         subtree = _request_branch(root, [root], children, model_id, covered)
         if not any(
             span.native_target[0] == model_id and (span.native_source or span.is_engine)
