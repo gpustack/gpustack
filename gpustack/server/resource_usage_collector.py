@@ -45,12 +45,18 @@ only in memory.
 import asyncio
 import json
 import logging
+import re
+from collections import deque
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
-from typing import Any, Collection, Dict, Optional
-from sqlalchemy import func
+from typing import Any, Awaitable, Callable, Collection, Dict, Optional
+
+from sqlalchemy import func, literal, union, union_all
+from sqlalchemy.exc import DBAPIError, InterfaceError, OperationalError
+from sqlalchemy.exc import TimeoutError as SQLAlchemyTimeoutError
 from sqlmodel import select
+from sqlmodel.ext.asyncio.session import AsyncSession
 
 from gpustack import envs
 from gpustack.schemas.gpu_instance_persistent_volumes import (
@@ -61,6 +67,7 @@ from gpustack.schemas.metered_usage import (
     METER_INSTANCE_UPTIME,
     UNIT_SECONDS,
     MeteredUsage,
+    MeteredUsageArchive,
 )
 from gpustack.schemas.resource_events import (
     EVENT_TYPE_DELETED,
@@ -70,8 +77,13 @@ from gpustack.schemas.resource_events import (
     RESOURCE_TYPE_GPU_INSTANCE,
     ResourceEvent,
 )
-from gpustack.server.bus import EventType
+from gpustack.server.bus import Event, EventType, event_bus
 from gpustack.server.db import async_session
+from gpustack.server.resource_metering_events import (
+    latest_lifecycle_event_id,
+    latest_lifecycle_events,
+    recent_closed_windows,
+)
 from gpustack.utils.resource_usage import (
     SLICE_MODE_PROFILE,
     SLICE_MODE_WHOLE,
@@ -92,6 +104,12 @@ from gpustack.utils.resource_usage import (
 logger = logging.getLogger(__name__)
 
 _INSTANCE_RESOURCE_TYPES = (RESOURCE_TYPE_GPU_INSTANCE, RESOURCE_TYPE_CPU_INSTANCE)
+_INSTANCE_CLOSE_TYPES = (EVENT_TYPE_PHASE_LEFT_METERED, EVENT_TYPE_DELETED)
+_INSTANCE_LIFECYCLE_TYPES = (EVENT_TYPE_PHASE_TO_METERED, *_INSTANCE_CLOSE_TYPES)
+_CLOSE_RECOVERY_LOOKBACK = timedelta(hours=24)
+_ReplayBucketRow = tuple[
+    Optional[str], Decimal, Optional[datetime], Optional[datetime], bool
+]
 
 # ``dimensions.sku_source`` — which source produced ``sku`` / the hardware
 # facets. Anything other than ``type_snapshot`` means the authoritative catalog
@@ -123,6 +141,79 @@ _TYPE_LOOKUP_MAX_ATTEMPTS = 20
 # pending, so the hour is still open when the retry succeeds; they are sealed
 # on the first sealing pass after the window settles or is dropped.
 _CLOSE_SETTLE_MAX_ATTEMPTS = 288
+
+
+async def _run_with_metering_startup(
+    source: str,
+    resource_types: Collection[str],
+    lifecycle_types: Collection[str],
+    reconcile: Callable[[], Awaitable[int]],
+    handle_event: Callable[[ResourceEvent], Awaitable[None]],
+    run_tick: Callable[[], Awaitable[None]],
+) -> None:
+    def is_metering_event(event: Event) -> bool:
+        row = event.data
+        return (
+            isinstance(row, ResourceEvent)
+            and row.id is not None
+            and row.resource_type in resource_types
+            and row.event_type in lifecycle_types
+        )
+
+    async def dispatch(event: Event, watermark: int) -> None:
+        row = event.data
+        if row.id <= watermark:
+            return
+        try:
+            await handle_event(row)
+        except Exception:
+            logger.exception(
+                "%s: failed to handle event id=%s event_type=%s",
+                source,
+                row.id,
+                row.event_type,
+            )
+
+    async def consume(watermark: int) -> None:
+        while True:
+            await dispatch(await subscriber.receive(), watermark)
+
+    # Buffer live notifications while reading the durable snapshot. Snapshot
+    # IDs are scoped to the resource family: each logger loop writes its own
+    # family serially, but IDs in different families can commit out of order.
+    topic = ResourceEvent.__name__.lower()
+    subscriber = event_bus.subscribe(
+        topic,
+        source=source,
+        event_types=(EventType.CREATED,),
+        event_filter=is_metering_event,
+    )
+    try:
+        while True:
+            try:
+                watermark = await reconcile()
+                break
+            except (SQLAlchemyTimeoutError, OSError):
+                logger.exception("%s: startup reconcile failed, retrying", source)
+            except DBAPIError as exc:
+                if not (
+                    exc.connection_invalidated
+                    or isinstance(exc, (InterfaceError, OperationalError))
+                ):
+                    raise
+                logger.exception("%s: startup reconcile failed, retrying", source)
+            await asyncio.sleep(5)
+
+        # Apply closes already queued during recovery before the tick can
+        # advance an open window past its persisted end. Bound this drain to
+        # work already queued; new traffic should not delay ticks indefinitely.
+        for _ in range(subscriber.queue.qsize()):
+            await dispatch(await subscriber.receive(), watermark)
+        async with asyncio.TaskGroup() as tasks:
+            tasks.create_task(consume(watermark))
+            tasks.create_task(run_tick())
+    finally:
+        event_bus.unsubscribe(topic, subscriber)
 
 
 def _utc_now() -> datetime:
@@ -220,6 +311,7 @@ class _OpenWindow:
     settled_through: Optional[datetime] = field(default=None)
     closed_at: Optional[datetime] = field(default=None)
     close_settle_failures: int = field(default=0)
+    replaying_close: bool = field(default=False)
 
 
 def _clamped_seconds(
@@ -516,6 +608,11 @@ async def _resolve_instance_type(session, window: "_OpenWindow") -> None:  # noq
             )
         )
     ).first()
+    recovered_profile = False
+    if window.replaying_close and window.slice_mode == SLICE_MODE_PROFILE:
+        recovered_profile = await _resolve_replayed_profile(session, window, row)
+        if recovered_profile and (row is None or window.sku_count is None):
+            return
     if row is None:
         # The catalog has not projected this type yet (or the deployment has no
         # operator at all, in which case the table stays empty forever). Keep the
@@ -524,6 +621,19 @@ async def _resolve_instance_type(session, window: "_OpenWindow") -> None:  # noq
         # Mark the row so a hash sku sitting next to legacy-derived facets is
         # recognizable as degraded rather than looking like corrupt data.
         window.dimensions["type_unresolved"] = True
+        if window.replaying_close:
+            # Whole-card and ratio rates come entirely from the opening event.
+            if window.gpu_count > 0 and window.slice_mode != SLICE_MODE_PROFILE:
+                window.needs_type_lookup = False
+                logger.warning(
+                    "resource_usage_collector: instance type %s unavailable for "
+                    "resource_id=%s; settling with the recorded accelerator count/share",
+                    window.type_snapshot,
+                    window.resource_id,
+                )
+                return
+            # A CPU flavor or partition rate may depend on the missing catalog.
+            window.sku_count = None
         _give_up_or_retry(
             window,
             f"instance type {window.type_snapshot} not found in the catalog",
@@ -586,6 +696,8 @@ async def _resolve_instance_type(session, window: "_OpenWindow") -> None:  # noq
         ) // WHOLE_CARD_MILLI
 
     if window.slice_mode == SLICE_MODE_PROFILE:
+        if recovered_profile:
+            return
         _resolve_profile_share(window, detail, card_memory_mib)
         if window.share_milli is None:
             return
@@ -621,6 +733,66 @@ async def _resolve_instance_type(session, window: "_OpenWindow") -> None:  # noq
         )
         return
     window.needs_type_lookup = False
+
+
+async def _resolve_replayed_profile(
+    session: AsyncSession, window: _OpenWindow, instance_type: Optional[GPUInstanceType]
+) -> bool:
+    """Use an attributable billed share, or allow the unchanged catalog to resolve it."""
+    if window.gpu_count <= 0:
+        return False
+    first_bucket = window.window_start.replace(minute=0, second=0, microsecond=0)
+    candidates = union(
+        *(
+            select(table.sku_count, table.settled_until).where(
+                table.meter_key == METER_INSTANCE_UPTIME,
+                table.resource_id == window.resource_id,
+                table.sku == window.sku,
+                table.bucket_start >= first_bucket,
+                table.bucket_start < window.closed_at,
+                table.settled_until > window.window_start,
+                table.settled_until <= window.closed_at,
+                table.quantity > 0,
+                table.sku_count > 0,
+            )
+            for table in (MeteredUsage, MeteredUsageArchive)
+        )
+    ).subquery()
+    rows = (
+        await session.exec(
+            select(candidates.c.sku_count, candidates.c.settled_until)
+            .order_by(candidates.c.settled_until.desc())
+            .limit(2)
+        )
+    ).all()
+    if rows and (len(rows) == 1 or rows[0].settled_until != rows[1].settled_until):
+        count = rows[0].sku_count
+        share = count * WHOLE_CARD_MILLI / window.gpu_count
+        if 0 < share <= WHOLE_CARD_MILLI and share == int(share):
+            window.sku_count = count
+            window.share_milli = int(share)
+            window.dimensions["slice_share_milli"] = int(share)
+            window.dimensions.pop("vram_mib", None)
+            window.needs_type_lookup = False
+            return True
+    if not rows:
+        updated_at = _naive_utc(instance_type.updated_at) if instance_type else None
+        # Equal timestamps cannot prove order on backends with second precision.
+        if instance_type is None or (
+            updated_at is not None and updated_at < window.window_start
+        ):
+            return False
+
+    logger.error(
+        "resource_usage_collector: cannot establish historical partition share "
+        "for resource_id=%s window_start=%s close_time=%s; skipping replay",
+        window.resource_id,
+        window.window_start,
+        window.closed_at,
+    )
+    window.sku_count = None
+    window.needs_type_lookup = False
+    return True
 
 
 def _resolve_profile_share(
@@ -768,165 +940,126 @@ class ResourceUsageCollector:
 
     def __init__(self) -> None:
         self._open: Dict[int, _OpenWindow] = {}
-        # One mutex guards ``_open`` + rollup writes; tick and event paths can
-        # both touch the same instance. Contention is low.
+        self._closed_windows: Dict[int, deque[_OpenWindow]] = {}
+        # Tick and event paths share window state and rollup writes.
         self._lock = asyncio.Lock()
 
     async def start(self) -> None:
-        await self._reconcile_open_windows()
-        await asyncio.gather(self._run_events(), self._run_tick())
+        await _run_with_metering_startup(
+            self.SOURCE,
+            _INSTANCE_RESOURCE_TYPES,
+            _INSTANCE_LIFECYCLE_TYPES,
+            self._reconcile_open_windows,
+            self._handle_event,
+            self._run_tick,
+        )
 
-    async def _reconcile_open_windows(self) -> None:
-        """Rebuild in-memory open windows from ``resource_events`` on startup.
-
-        An instance that was already metered before this process started won't
-        produce a fresh event we're guaranteed to catch (subscribe-replay timing
-        / restart races), so seed ``_open`` from the latest lifecycle event per
-        resource: if it's a ``phase_to_metered`` with no later close, the window
-        is open. Per-row ``settled_until`` keeps the subsequent settle idempotent.
-        """
-        try:
-            # One session for the whole rebuild: the events query AND the
-            # settled_through seeding share it (seeding on a closed session
-            # would raise, get swallowed below, and silently skip the
-            # high-water resume — the very thing it exists to do).
-            async with async_session() as session:
-                # Latest lifecycle event per instance, reduced in SQL: id is the
-                # autoincrement append order, so MAX(id) per resource_id is the
-                # most recent — one row per resource instead of the full history.
-                # Instance ids are a single space here, so group by resource_id.
-                latest_ids = (
-                    select(func.max(ResourceEvent.id))
-                    .where(ResourceEvent.resource_type.in_(_INSTANCE_RESOURCE_TYPES))
-                    .where(
-                        ResourceEvent.event_type.in_(
-                            [
-                                EVENT_TYPE_PHASE_TO_METERED,
-                                EVENT_TYPE_PHASE_LEFT_METERED,
-                                EVENT_TYPE_DELETED,
-                            ]
-                        )
-                    )
-                    .group_by(ResourceEvent.resource_id)
-                )
-                events = (
-                    await session.exec(
-                        select(ResourceEvent).where(ResourceEvent.id.in_(latest_ids))
-                    )
-                ).all()
-                latest: Dict[int, ResourceEvent] = {}
-                for e in events:
-                    if e.resource_id is not None:
-                        latest[e.resource_id] = e  # one row per resource (latest)
-                for rid, e in latest.items():
-                    if e.event_type == EVENT_TYPE_PHASE_TO_METERED:
-                        window = _open_window_from_event(e)
-                        if window is not None:
-                            await _resolve_instance_type(session, window)
-                            await _resolve_persistent_mib(session, window)
-                            self._open[rid] = window
-                if self._open:
-                    await self._seed_settled_through(session)
-                    logger.info(
-                        "resource_usage_collector: reconciled %d open window(s) "
-                        "on startup",
-                        len(self._open),
-                    )
-        except Exception:
-            logger.exception("resource_usage_collector: startup reconcile failed")
-
-    async def _seed_settled_through(self, session) -> None:
-        """Seed each rebuilt window's ``settled_through`` from its row's persisted
-        high-water mark (``MAX(settled_until)``).
-
-        Without this, a restart resets ``settled_through`` to ``None`` and the
-        first settle re-iterates every hour back to ``window_start`` — for an
-        instance that's been metered for weeks that's hundreds of redundant
-        bucket lookups per restart. Resuming from the high-water mark skips the
-        already-settled history. Purely a startup perf hint: correctness still
-        rests on the per-row ``settled_until`` clamp, so a missing/stale value
-        is always safe (we just re-scan a bit more)."""
-        hwm_rows = (
-            await session.exec(
-                select(
-                    MeteredUsage.resource_id,
-                    func.max(MeteredUsage.settled_until),
-                )
-                .where(
-                    MeteredUsage.meter_key == METER_INSTANCE_UPTIME,
-                    MeteredUsage.resource_id.in_(list(self._open.keys())),
-                )
-                .group_by(MeteredUsage.resource_id)
+    async def _reconcile_open_windows(self) -> int:
+        """Restore active windows and settle recent closes before normal ticks."""
+        since = _utc_now() - _CLOSE_RECOVERY_LOOKBACK
+        first_bucket = since.replace(minute=0, second=0, microsecond=0)
+        opened: Dict[int, _OpenWindow] = {}
+        closed: Dict[int, deque[_OpenWindow]] = {}
+        async with async_session() as session:
+            watermark = await latest_lifecycle_event_id(
+                session, _INSTANCE_RESOURCE_TYPES, _INSTANCE_LIFECYCLE_TYPES
             )
-        ).all()
-        for rid, hwm in hwm_rows:
-            window = self._open.get(rid)
-            if window is not None and hwm is not None:
-                window.settled_through = _naive_utc(hwm)
+            pairs = await recent_closed_windows(
+                session,
+                _INSTANCE_RESOURCE_TYPES,
+                EVENT_TYPE_PHASE_TO_METERED,
+                _INSTANCE_CLOSE_TYPES,
+                since,
+                watermark,
+            )
+            latest = await latest_lifecycle_events(
+                session, _INSTANCE_RESOURCE_TYPES, _INSTANCE_LIFECYCLE_TYPES, watermark
+            )
+            for opening, closing in pairs:
+                window = await self._restore_window(
+                    session, opening, closed_at=_naive_utc(closing.occurred_at)
+                )
+                if window is not None:
+                    window.settled_through = first_bucket
+                    closed.setdefault(window.resource_id, deque()).append(window)
+            for event in latest:
+                if event.event_type != EVENT_TYPE_PHASE_TO_METERED:
+                    continue
+                window = await self._restore_window(session, event)
+                if window is not None:
+                    opened[window.resource_id] = window
+            await self._seed_settled_through(session, opened)
+
+        self._open = opened
+        self._closed_windows = closed
+        await self._drain_closed_windows()
+        logger.info(
+            "resource_usage_collector: restored %d open window(s), %d resource(s) "
+            "still awaiting close settlement",
+            len(opened),
+            len(closed),
+        )
+        return watermark
+
+    @staticmethod
+    async def _restore_window(
+        session: AsyncSession,
+        event: ResourceEvent,
+        *,
+        closed_at: Optional[datetime] = None,
+    ) -> Optional[_OpenWindow]:
+        window = _open_window_from_event(event)
+        if window is not None:
+            window.closed_at = closed_at
+            window.replaying_close = closed_at is not None
+            await _resolve_instance_type(session, window)
+            await _resolve_persistent_mib(session, window)
+        return window
+
+    async def _seed_settled_through(
+        self, session: AsyncSession, opened: Dict[int, _OpenWindow]
+    ) -> None:
+        """Restore the latest billed instant across all shapes and storage tiers."""
+        if not opened:
+            return
+        for table in (MeteredUsage, MeteredUsageArchive):
+            hwm_rows = (
+                await session.exec(
+                    select(table.resource_id, func.max(table.settled_until))
+                    .where(
+                        table.meter_key == METER_INSTANCE_UPTIME,
+                        table.resource_id.in_(opened),
+                    )
+                    .group_by(table.resource_id)
+                )
+            ).all()
+            for rid, hwm in hwm_rows:
+                window = opened[rid]
+                billed_until = _naive_utc(hwm)
+                # The type catalog can revise the billed share without a phase
+                # transition. Any shape can hold the current window's cursor.
+                if billed_until is not None and billed_until > (
+                    window.settled_through or window.window_start
+                ):
+                    window.settled_through = billed_until
 
     # ------------------------------------------------------------------
     # Event-driven path
     # ------------------------------------------------------------------
 
-    async def _run_events(self) -> None:
-        async for event in ResourceEvent.subscribe(source=self.SOURCE):
-            if event.type == EventType.HEARTBEAT:
-                continue
-            if event.data is None:
-                continue
-            resource_event: ResourceEvent = event.data
-            if resource_event.resource_type not in _INSTANCE_RESOURCE_TYPES:
-                continue
-            try:
-                await self._handle_event(resource_event)
-            except Exception:
-                logger.exception(
-                    "resource_usage_collector: failed to handle event id=%s "
-                    "event_type=%s",
-                    resource_event.id,
-                    resource_event.event_type,
-                )
-
     async def _handle_event(self, evt: ResourceEvent) -> None:
         async with self._lock:
             if evt.event_type == EVENT_TYPE_PHASE_TO_METERED:
                 # A window whose close could not be settled yet still holds its
-                # tail. Settle it before the new window replaces it: the per-row
-                # settled_until is a high-water mark, so hours must be written in
-                # time order. The new window is tracked even if this fails.
+                # tail. Keep the new window, but settle the old one first so the
+                # per-row high-water mark cannot skip its tail.
                 existing = self._open.get(evt.resource_id)
                 if existing is not None and existing.closed_at is not None:
-                    try:
-                        await self._settle_locked(existing, existing.closed_at)
-                        self._open.pop(existing.resource_id, None)
-                    except Exception:
-                        logger.exception(
-                            "resource_usage_collector: failed to settle pending "
-                            "closed window before reopening resource_id=%s; its tail "
-                            "from %s to %s is not billed",
-                            existing.resource_id,
-                            existing.settled_through or existing.window_start,
-                            existing.closed_at,
-                        )
-                window = _open_window_from_event(evt)
-                if window is not None:
-                    # Resolve the instance type (sku facets + the billed share)
-                    # and snapshot the persistent-volume size while the PV still
-                    # exists — one session for both.
-                    if window.needs_type_lookup or window.dimensions.get(
-                        "persistent_name"
-                    ):
-                        async with async_session() as session:
-                            await _resolve_instance_type(session, window)
-                            await _resolve_persistent_mib(session, window)
-                    # Replace any stale window (missed close during a crash);
-                    # the per-row settled_until absorbs the older time safely.
-                    self._open[window.resource_id] = window
+                    await self._preserve_close_before_reopen(existing)
+                await self._track_open_window(evt)
                 return
 
-            if evt.event_type in (EVENT_TYPE_PHASE_LEFT_METERED, EVENT_TYPE_DELETED):
-                if evt.resource_id is None:
-                    return
+            if evt.event_type in _INSTANCE_CLOSE_TYPES:
                 window = self._open.get(evt.resource_id)
                 if window is None:
                     return
@@ -935,8 +1068,128 @@ class ResourceUsageCollector:
                     window.closed_at = close_ts
                 # The periodic tick retries a failed tail settlement; a repeated
                 # close event also retries it, at the earliest close time seen.
-                await self._settle_locked(window, window.closed_at)
-                self._open.pop(evt.resource_id, None)
+                if window.resource_id not in self._closed_windows:
+                    if await self._settle_close(window):
+                        self._open.pop(window.resource_id, None)
+
+    async def _track_open_window(self, event: ResourceEvent) -> None:
+        window = _open_window_from_event(event)
+        if window is None:
+            return
+        if window.needs_type_lookup or window.dimensions.get("persistent_name"):
+            async with async_session() as session:
+                await _resolve_instance_type(session, window)
+                await _resolve_persistent_mib(session, window)
+        self._open[window.resource_id] = window
+
+    async def _preserve_close_before_reopen(self, window: _OpenWindow) -> None:
+        resource_id = window.resource_id
+        if resource_id not in self._closed_windows:
+            try:
+                if await self._settle_close(window):
+                    self._open.pop(resource_id, None)
+                    return
+            except Exception:
+                logger.exception(
+                    "resource_usage_collector: deferring close settlement "
+                    "before reopening resource_id=%s",
+                    resource_id,
+                )
+        self._closed_windows.setdefault(resource_id, deque()).append(window)
+        self._open.pop(resource_id, None)
+
+    async def _settle_close(self, window: _OpenWindow) -> bool:
+        if window.sku_count is None and not window.needs_type_lookup:
+            if not window.type_snapshot and window.slice_mode == SLICE_MODE_PROFILE:
+                logger.error(
+                    "resource_usage_collector: missing instance type snapshot for "
+                    "closed partition window resource_id=%s window_start=%s "
+                    "close_time=%s; cannot recover billed share",
+                    window.resource_id,
+                    window.window_start,
+                    window.closed_at,
+                )
+            return True
+        await self._settle_locked(window, window.closed_at)
+        return window.sku_count is not None
+
+    async def _drain_closed_windows(self) -> None:
+        for resource_id, windows in list(self._closed_windows.items()):
+            while windows and await self._retry_closed_window(windows[0]):
+                windows.popleft()
+            if not windows:
+                self._closed_windows.pop(resource_id)
+
+    async def _retry_closed_window(self, window: _OpenWindow) -> bool:
+        try:
+            if window.needs_type_lookup and (
+                not window.replaying_close or window.sku_count is None
+            ):
+                try:
+                    async with async_session() as session:
+                        if (
+                            window.replaying_close
+                            and not await self._has_writable_replay_tail(
+                                session, window
+                            )
+                        ):
+                            return True
+                        await _resolve_instance_type(session, window)
+                except Exception:
+                    if window.replaying_close or window.sku_count is None:
+                        raise
+                    # A live window with a usable fallback can still settle
+                    # when its catalog refresh fails.
+                    logger.exception(
+                        "resource_usage_collector: type lookup retry failed id=%s",
+                        window.resource_id,
+                    )
+            if await self._settle_close(window):
+                return True
+        except Exception:
+            logger.exception(
+                "resource_usage_collector: queued close settle failed id=%s",
+                window.resource_id,
+            )
+        if not self._note_close_settle_failure(window):
+            return False
+        self._log_dropped_close(window)
+        return True
+
+    async def _has_writable_replay_tail(
+        self, session: AsyncSession, window: _OpenWindow
+    ) -> bool:
+        """Check each hourly segment without assuming an unresolved billing rate."""
+        start = max(window.window_start, window.settled_through or window.window_start)
+        segments = [
+            (bucket, seg_start, seg_end)
+            for bucket, seg_start, seg_end in iter_utc_hour_segments(
+                start, window.closed_at
+            )
+            if _clamped_seconds(seg_start, seg_end, None)
+        ]
+        if not segments:
+            return False
+        ledger = await self._read_replay_buckets(
+            session, window.resource_id, [bucket for bucket, _, _ in segments]
+        )
+        discarded = 0
+        for bucket, seg_start, seg_end in segments:
+            writable, dropped = self._replay_seconds(
+                window, ledger.get(bucket, ()), seg_start, seg_end
+            )
+            if writable:
+                return True
+            discarded += dropped
+        if discarded:
+            logger.warning(
+                "resource_usage_collector: dropping %ss for finalized replay buckets "
+                "resource_id=%s close_time=%s",
+                discarded,
+                window.resource_id,
+                window.closed_at,
+            )
+        return False
 
     # ------------------------------------------------------------------
     # Periodic tick
@@ -955,29 +1208,28 @@ class ResourceUsageCollector:
         async with self._lock:
             now = _utc_now()
             await self._retry_type_lookups()
+            await self._drain_closed_windows()
             for resource_id, window in list(self._open.items()):
-                try:
-                    # A closed window is never billed past its close time.
-                    closed_at = window.closed_at
-                    end_ts = now if closed_at is None else closed_at
-                    await self._settle_locked(window, end_ts)
-                    if closed_at is not None:
+                if resource_id in self._closed_windows:
+                    continue
+                if window.closed_at is not None:
+                    if await self._retry_closed_window(window):
                         self._open.pop(resource_id, None)
+                    continue
+                try:
+                    await self._settle_locked(window, now)
                 except Exception:
-                    if closed_at is not None and self._note_close_settle_failure(
-                        window
-                    ):
-                        self._drop_closed_window(resource_id, window)
-                    else:
-                        logger.exception(
-                            "resource_usage_collector: tick settle failed id=%s",
-                            resource_id,
-                        )
-            pending_ids = [
+                    logger.exception(
+                        "resource_usage_collector: tick settle failed id=%s",
+                        resource_id,
+                    )
+            pending_ids = list(self._closed_windows)
+            pending_ids.extend(
                 resource_id
                 for resource_id, window in self._open.items()
                 if window.closed_at is not None
-            ]
+                and resource_id not in self._closed_windows
+            )
             # Seal fully-elapsed buckets *after* settling, so a still-running
             # instance's current hour is written before it becomes eligible.
             # Instances with a pending closed window stay open for their retry;
@@ -990,15 +1242,14 @@ class ResourceUsageCollector:
         window.close_settle_failures += 1
         return window.close_settle_failures >= _CLOSE_SETTLE_MAX_ATTEMPTS
 
-    def _drop_closed_window(self, resource_id: int, window: _OpenWindow) -> None:
-        self._open.pop(resource_id, None)
+    @staticmethod
+    def _log_dropped_close(window: _OpenWindow) -> None:
         logger.error(
             "resource_usage_collector: dropping closed window after settlement "
             "retries id=%s close_time=%s unsettled_range_start=%s",
-            resource_id,
+            window.resource_id,
             window.closed_at,
             window.settled_through or window.window_start,
-            exc_info=True,
         )
 
     async def _retry_type_lookups(self) -> None:
@@ -1017,7 +1268,11 @@ class ResourceUsageCollector:
         it would drop the instance out of the usage report for the rest of its
         life (see ``_give_up_or_retry``). Caller holds ``self._lock``.
         """
-        pending = [w for w in self._open.values() if w.needs_type_lookup]
+        pending = [
+            w
+            for w in self._open.values()
+            if w.needs_type_lookup and w.closed_at is None
+        ]
         if not pending:
             return
         try:
@@ -1136,13 +1391,28 @@ class ResourceUsageCollector:
             )
         ).first()
 
-        # Clamp to the row's high-water mark — only count time after what's
-        # already settled for this hour AND this shape. Makes replay / overlap
-        # idempotent. Two shapes in one hour never overlap in time (a
-        # reconfiguration goes through a non-metered Stopped phase), so clamping
-        # them independently stays correct.
-        prior = _naive_utc(row.settled_until) if row is not None else None
-        add_seconds = _clamped_seconds(seg_start, seg_end, prior)
+        if window.replaying_close:
+            ledger = await self._read_replay_buckets(
+                session, window.resource_id, (bucket_start,)
+            )
+            add_seconds, discarded = self._replay_seconds(
+                window,
+                ledger.get(bucket_start, ()),
+                seg_start,
+                seg_end,
+                has_hot_target=row is not None,
+            )
+            if discarded:
+                logger.warning(
+                    "resource_usage_collector: dropping %ss for finalized replay "
+                    "bucket resource_id=%s bucket_start=%s",
+                    discarded,
+                    window.resource_id,
+                    bucket_start,
+                )
+        else:
+            prior = _naive_utc(row.settled_until) if row is not None else None
+            add_seconds = _clamped_seconds(seg_start, seg_end, prior)
 
         if row is not None:
             # Sealed buckets are final — a late segment landing here would
@@ -1162,6 +1432,9 @@ class ResourceUsageCollector:
             if add_seconds > 0:
                 row.quantity += add_seconds
                 row.settled_until = seg_end
+            if window.replaying_close:
+                # A historical snapshot must not replace fresher display data.
+                return
             # Refresh DISPLAY snapshots from the latest window so renames show up
             # without rewriting history. ``sku`` / ``sku_count`` are deliberately
             # NOT refreshed here — they are pricing inputs, not display fields,
@@ -1219,3 +1492,92 @@ class ResourceUsageCollector:
                 settled_until=seg_end,
             )
         )
+
+    @staticmethod
+    async def _read_replay_buckets(
+        session: AsyncSession,
+        resource_id: int,
+        bucket_starts: Collection[datetime],
+    ) -> dict[datetime, list[_ReplayBucketRow]]:
+        """Read both ledger tiers for this attempt, retaining each row's origin."""
+        query = union_all(
+            *(
+                select(
+                    table.bucket_start,
+                    table.sku,
+                    table.sku_count,
+                    table.settled_until,
+                    table.sealed_at,
+                    literal(archived).label("archived"),
+                ).where(
+                    table.meter_key == METER_INSTANCE_UPTIME,
+                    table.resource_id == resource_id,
+                    table.bucket_start.in_(bucket_starts),
+                )
+                for table, archived in (
+                    (MeteredUsage, False),
+                    (MeteredUsageArchive, True),
+                )
+            )
+        )
+        buckets: dict[datetime, list[_ReplayBucketRow]] = {}
+        for bucket, sku, count, cursor, sealed_at, archived in await session.exec(
+            query
+        ):
+            buckets.setdefault(_naive_utc(bucket), []).append(
+                (sku, count, cursor, sealed_at, archived)
+            )
+        return buckets
+
+    @staticmethod
+    def _replay_seconds(
+        window: _OpenWindow,
+        rows: Collection[_ReplayBucketRow],
+        seg_start: datetime,
+        seg_end: datetime,
+        *,
+        has_hot_target: bool = False,
+    ) -> tuple[int, int]:
+        """Return writable seconds and seconds discarded by finalization."""
+        # The catalog can revise the count within a window. Other canonical
+        # SKUs represent distinct catalog snapshots, but legacy rows can hold
+        # seconds from multiple SKUs in one bucket. Display metadata can be
+        # refreshed, so it does not establish a legacy row's provenance.
+        # Whole-card and ratio-sliced GPU counts, unlike catalog-dependent
+        # rates, are fixed by the opening snapshot for the entire window.
+        fixed_gpu_shape = (
+            window.type_snapshot
+            and window.gpu_count > 0
+            and window.slice_mode != SLICE_MODE_PROFILE
+        )
+        billed_until = seg_start
+        finalized = False
+        for sku, count, cursor, sealed_at, archived in rows:
+            if sku != window.sku and re.fullmatch(r"sha1:[0-9a-f]{40}", sku or ""):
+                continue
+            if fixed_gpu_shape and sku == window.sku and count != window.sku_count:
+                continue
+            cutoff = _naive_utc(cursor)
+            if cutoff is not None:
+                billed_until = max(billed_until, cutoff)
+            # Without the count, a writable hot row for the same SKU may
+            # be the eventual exact key, even if another shape is final.
+            if (
+                window.sku_count is None
+                and not archived
+                and sku == window.sku
+                and sealed_at is None
+            ):
+                has_hot_target = True
+            exact_shape = (sku, count) == (window.sku, window.sku_count)
+            if archived and exact_shape:
+                finalized = True
+            elif archived or sealed_at is not None:
+                # An overlapping finalized shape can be part of this very
+                # window. Do not bypass finalization by creating a new row.
+                finalized |= cutoff is not None and cutoff > seg_start
+
+        seconds = _clamped_seconds(seg_start, seg_end, billed_until)
+        if not has_hot_target and finalized:
+            return 0, seconds
+        return seconds, 0

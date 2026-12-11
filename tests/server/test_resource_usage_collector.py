@@ -24,6 +24,7 @@ from gpustack.schemas.resource_events import (
     EVENT_TYPE_PHASE_TO_METERED,
     RESOURCE_TYPE_GPU_INSTANCE,
     ResourceEvent,
+    ResourceEventArchive,
 )
 from gpustack.server.resource_usage_collector import (
     ResourceUsageCollector,
@@ -612,9 +613,17 @@ def _ue(**kw):
 
 @pytest_asyncio.fixture
 async def events_session():
+    from gpustack.schemas.metered_usage import MeteredUsage, MeteredUsageArchive
+
     engine = create_async_engine("sqlite+aiosqlite://")
     async with engine.begin() as conn:
-        await conn.run_sync(ResourceEvent.__table__.create)
+        for table in (
+            ResourceEvent,
+            ResourceEventArchive,
+            MeteredUsage,
+            MeteredUsageArchive,
+        ):
+            await conn.run_sync(table.__table__.create)
     async with AsyncSession(engine) as s:
         yield s
     await engine.dispose()
@@ -699,25 +708,8 @@ async def test_reconcile_remetered_window_is_open(events_session):
     assert c._open[1].window_start == datetime(2026, 5, 29, 11, 0, 0)
 
 
-@pytest_asyncio.fixture
-async def events_and_metered_session():
-    """A session backing both tables — reconcile rebuilds windows from
-    ``resource_events`` then seeds ``settled_through`` from ``metered_usage``."""
-    from gpustack.schemas.metered_usage import MeteredUsage
-
-    engine = create_async_engine("sqlite+aiosqlite://")
-    async with engine.begin() as conn:
-        await conn.run_sync(ResourceEvent.__table__.create)
-        await conn.run_sync(MeteredUsage.__table__.create)
-    async with AsyncSession(engine) as s:
-        yield s
-    await engine.dispose()
-
-
 @pytest.mark.asyncio
-async def test_reconcile_seeds_settled_through_from_high_water_mark(
-    events_and_metered_session,
-):
+async def test_reconcile_seeds_settled_through_from_high_water_mark(events_session):
     """On restart, a long-running instance resumes from MAX(settled_until)
     instead of re-iterating back to window_start."""
     from gpustack.schemas.metered_usage import (
@@ -725,7 +717,7 @@ async def test_reconcile_seeds_settled_through_from_high_water_mark(
         MeteredUsage,
     )
 
-    s = events_and_metered_session
+    s = events_session
     s.add(
         _ue(
             occurred_at=datetime(2026, 5, 29, 10, 0, 5),
@@ -744,6 +736,7 @@ async def test_reconcile_seeds_settled_through_from_high_water_mark(
                 bucket_start=datetime(2026, 5, 29, 10, 0, 0),
                 quantity=3600,
                 unit="seconds",
+                sku="gpustack-nvidia-geforce-rtx-5090-d-xpw9t",
                 settled_until=datetime(2026, 5, 29, 11, 0, 0),
             ),
             MeteredUsage(
@@ -754,6 +747,7 @@ async def test_reconcile_seeds_settled_through_from_high_water_mark(
                 bucket_start=datetime(2026, 5, 29, 11, 0, 0),
                 quantity=1800,
                 unit="seconds",
+                sku="gpustack-nvidia-geforce-rtx-5090-d-xpw9t",
                 settled_until=hwm,
             ),
         ]
