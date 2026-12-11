@@ -49,7 +49,7 @@ class GroupMembershipCreate(BaseModel):
     user_ids: List[int]
 
 
-async def _load_group(session, group_id: int) -> Principal:
+async def _load_group(session, group_id: int, *, for_update: bool = False) -> Principal:
     """Load a user-curated group by id.
 
     Built-in reserved groups (``system/`` prefix) are deliberately
@@ -59,7 +59,9 @@ async def _load_group(session, group_id: int) -> Principal:
     implicit). They're still consumed by cluster_access / ACL views,
     which render principal_kind=GROUP grants directly.
     """
-    group = await Principal.one_by_id(session, group_id)
+    group = await Principal.one_by_id(
+        session, group_id, for_update=for_update, refresh=for_update
+    )
     if (
         not group
         or group.deleted_at is not None
@@ -297,7 +299,8 @@ async def add_group_members(
     raise and write nothing. Otherwise all rows insert in a single
     transaction.
     """
-    await _load_group(session, group_id)
+    # Serialize writers even when there is no membership row to lock yet.
+    await _load_group(session, group_id, for_update=True)
 
     if not body.user_ids:
         raise InvalidException(message="user_ids must not be empty")
@@ -315,10 +318,9 @@ async def add_group_members(
     # After identity consolidation, a user's principal id IS user.id.
     principal_ids = list(users_by_id.keys())
 
-    # Bulk-load existing memberships (including soft-deleted, so we can
-    # resurrect them instead of producing duplicate rows). Matches the
-    # add_org_members soft-delete handling so a user removed from a
-    # group and re-added keeps a single timeline row.
+    # The group row lock serialized membership writes before this session
+    # opened its repeatable-read snapshot. Include soft-deleted rows so
+    # re-adding a user can revive the existing membership.
     existing_rows = (
         await session.exec(
             select(PrincipalMembership).where(
@@ -327,9 +329,11 @@ async def add_group_members(
             )
         )
     ).all()
-    existing_by_principal: dict[int, PrincipalMembership] = {
-        m.member_principal_id: m for m in existing_rows
-    }
+    existing_by_principal: dict[int, PrincipalMembership] = {}
+    for membership in existing_rows:
+        member_id = membership.member_principal_id
+        if membership.deleted_at is None or member_id not in existing_by_principal:
+            existing_by_principal[member_id] = membership
     duplicates = [
         uid
         for uid in user_ids
@@ -387,7 +391,7 @@ async def remove_group_member(
     group_id: int,
     user_id: int,
 ):
-    await _load_group(session, group_id)
+    await _load_group(session, group_id, for_update=True)
 
     user = await _resolve_user(session, user_id)
     if not user:
