@@ -15,7 +15,7 @@ from typing import Dict, List, Optional
 
 from fastapi import APIRouter, Depends
 from pydantic import BaseModel
-from sqlalchemy import func
+from sqlalchemy import func, text
 from sqlmodel import select
 
 from gpustack.api.exceptions import (
@@ -75,10 +75,9 @@ async def _load_group(session, group_id: int, *, for_update: bool = False) -> Pr
 async def _lock_group_for_membership_update(session, group_id: int) -> Principal:
     """Acquire the group lock before the route's first ordinary read."""
     if session.get_bind().dialect.name == "postgresql":
-        # The membership lookup must see commits made while waiting for the lock.
-        await session.connection(
-            execution_options={"isolation_level": "READ COMMITTED"}
-        )
+        # This must be the transaction's first statement so the membership
+        # lookup gets a fresh READ COMMITTED snapshot after the parent lock.
+        await session.execute(text("SET TRANSACTION ISOLATION LEVEL READ COMMITTED"))
     return await _load_group(session, group_id, for_update=True)
 
 
@@ -103,6 +102,21 @@ async def _bulk_member_counts(session, group_ids: List[int]) -> Dict[int, int]:
         .group_by(PrincipalMembership.parent_principal_id)
     )
     return {row[0]: row[1] for row in (await session.exec(stmt)).all()}
+
+
+def _index_group_memberships(
+    memberships: List[PrincipalMembership],
+) -> dict[int, PrincipalMembership]:
+    """Prefer active rows when a member has both active and archived links."""
+    existing_by_principal: dict[int, PrincipalMembership] = {}
+    for membership in memberships:
+        member_id = membership.member_principal_id
+        current = existing_by_principal.get(member_id)
+        if current is None or (
+            current.deleted_at is not None and membership.deleted_at is None
+        ):
+            existing_by_principal[member_id] = membership
+    return existing_by_principal
 
 
 # ---- groups (platform-admin CRUD) ------------------------------------------
@@ -338,11 +352,7 @@ async def add_group_members(
             )
         )
     ).all()
-    existing_by_principal: dict[int, PrincipalMembership] = {}
-    for membership in existing_rows:
-        member_id = membership.member_principal_id
-        if membership.deleted_at is None or member_id not in existing_by_principal:
-            existing_by_principal[member_id] = membership
+    existing_by_principal = _index_group_memberships(existing_rows)
     duplicates = [
         uid
         for uid in user_ids

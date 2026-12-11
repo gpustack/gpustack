@@ -546,9 +546,10 @@ async def test_add_group_members_rejects_missing_user(monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("dialect", ["postgresql", "mysql"])
 @pytest.mark.parametrize("active_first", [None, True, False])
 async def test_add_group_members_checks_membership_after_locking_group(
-    monkeypatch, active_first
+    monkeypatch, dialect, active_first
 ):
     group = _principal(id=5, kind=PrincipalType.GROUP, name="team-a")
     user = _principal(id=99, kind=PrincipalType.USER, name="user-99")
@@ -568,7 +569,20 @@ async def test_add_group_members_checks_membership_after_locking_group(
         )
         rows.insert(0 if active_first else 1, current)
     session = _session_returning([user], rows)
+    session.get_bind.return_value.dialect.name = dialect
+    session.execute = AsyncMock()
     body = user_groups_route.GroupMembershipCreate(user_ids=[user.id])
+
+    async def load_group_after_isolation_is_set(*args, **kwargs):
+        if dialect == "postgresql":
+            session.execute.assert_awaited_once()
+            statement = session.execute.await_args.args[0]
+            assert str(statement) == ("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+        else:
+            session.execute.assert_not_awaited()
+        return group
+
+    load_group.side_effect = load_group_after_isolation_is_set
 
     if active_first is not None:
         with pytest.raises(AlreadyExistsException):
@@ -604,15 +618,15 @@ async def test_remove_group_member_locks_group_before_soft_deleting_membership(
     membership = MagicMock(spec=PrincipalMembership, delete=AsyncMock())
     session = _session_returning(membership)
     session.get_bind.return_value.dialect.name = dialect
-    session.connection = AsyncMock()
+    session.execute = AsyncMock()
 
     async def load_group_after_isolation_is_set(*args, **kwargs):
         if dialect == "postgresql":
-            session.connection.assert_awaited_once_with(
-                execution_options={"isolation_level": "READ COMMITTED"}
-            )
+            session.execute.assert_awaited_once()
+            statement = session.execute.await_args.args[0]
+            assert str(statement) == ("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
         else:
-            session.connection.assert_not_awaited()
+            session.execute.assert_not_awaited()
         return group
 
     load_group.side_effect = load_group_after_isolation_is_set
