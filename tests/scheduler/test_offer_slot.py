@@ -240,7 +240,9 @@ async def test_a_distributed_placement_keeps_its_other_halves_visible():
 
     Asserted through the *remote* worker's allocation, which is the only place
     the omission would show."""
-    remote = SimpleNamespace(worker_id=2, computed_resource_claim=claim(10, [0]))
+    remote = SimpleNamespace(
+        worker_id=2, gpu_type=None, computed_resource_claim=claim(10, [0])
+    )
     seen: list = []
 
     class Distributed(FakeSelector):
@@ -325,6 +327,7 @@ async def test_distributed_capacity_keeps_backend_and_managed_identity(mode, bac
                 c.subordinate_workers = [
                     SimpleNamespace(
                         worker_id=2,
+                        gpu_type=None,
                         gpu_indexes=c.gpu_indexes,
                         computed_resource_claim=c.computed_resource_claim,
                     )
