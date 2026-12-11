@@ -437,3 +437,37 @@ def test_sglang_new_dpa_component_report_matches_effective_rank_count(alias, rep
     else:
         with pytest.raises(BadRequestException):
             _validate_sglang_component_layout(instance, model, [workload])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("gpu_ids", [None, []])
+async def test_validate_gpu_ids_rejects_gpus_per_replica_without_gpu_ids(gpu_ids):
+    from gpustack.schemas.models import GPUSelector
+
+    model = ModelCreate(
+        name="count-only",
+        source=SourceEnum.LOCAL_PATH,
+        local_path="/models/qwen",
+        backend="vLLM",
+        gpu_selector=GPUSelector(gpu_ids=gpu_ids, gpus_per_replica=8),
+    )
+    with pytest.raises(BadRequestException) as exc_info:
+        await models_routes.validate_gpu_ids(MagicMock(), model, cluster_id=1)
+    assert "gpu_selector.gpu_ids" in exc_info.value.message
+
+
+@pytest.mark.asyncio
+async def test_validate_gpu_layers_zero_handles_null_gpu_ids(monkeypatch):
+    from gpustack.schemas.models import GPUSelector
+
+    monkeypatch.setattr(models_routes, "validate_pd_config", AsyncMock())
+    model = ModelCreate(
+        name="cpu-only",
+        source=SourceEnum.LOCAL_PATH,
+        local_path="/models/qwen.gguf",
+        backend="llama-box",
+        replicas=0,
+        backend_parameters=["--gpu-layers", "0"],
+        gpu_selector=GPUSelector(gpu_ids=None, gpus_per_replica=1),
+    )
+    await models_routes.validate_model_in(MagicMock(), model)

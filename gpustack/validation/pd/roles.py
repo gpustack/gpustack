@@ -13,6 +13,7 @@ from gpustack.schemas.models import (
     ModelUpdate,
     PDModeEnum,
     RoleNameEnum,
+    find_role,
 )
 from gpustack.server.pd_mode_catalog import get_pd_mode
 from gpustack.utils.command import (
@@ -25,7 +26,7 @@ from gpustack.utils.vllm_topology import (
     validate_managed_lb_parameters,
     vllm_lb_mode,
 )
-from gpustack.validation.pd.common import model_field
+from gpustack.validation.pd.common import effective_model_spec, model_field
 
 
 def validate_roles(  # noqa: C901
@@ -45,6 +46,7 @@ def validate_roles(  # noqa: C901
     def field(name: str):
         return model_field(model_in, stored, name)
 
+    effective = effective_model_spec(model_in, stored)
     roles = field("roles")
     disaggregation = field("disaggregation")
 
@@ -73,6 +75,26 @@ def validate_roles(  # noqa: C901
         )
 
     for role in roles:
+        if (
+            role.gpu_selector is not None
+            and not role.gpu_selector.gpu_ids
+            and role.gpu_selector.gpus_per_replica is not None
+            and role.gpu_type_selector is None
+            and effective.gpu_type_selector is None
+        ):
+            previous_role = find_role(stored, role.name) if stored else None
+            unchanged_stop = (
+                effective.replicas == 0
+                and previous_role is not None
+                and previous_role.gpu_selector == role.gpu_selector
+            )
+            if not unchanged_stop:
+                raise BadRequestException(
+                    message=(
+                        f"Role '{role.name}': gpu_selector.gpus_per_replica requires "
+                        "gpu_selector.gpu_ids. Omit gpu_selector for automatic scheduling."
+                    )
+                )
         if role.name == RoleNameEnum.ROUTER.value and role.replicas != 1:
             raise BadRequestException(
                 message="The router role runs exactly one replica."
