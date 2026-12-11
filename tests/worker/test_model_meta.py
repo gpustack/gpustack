@@ -125,3 +125,14 @@ def test_metadata_fetch_skips_roles_without_model_metadata(role, should_fetch):
     else:
         get.assert_not_called()
         assert metadata == {}
+
+
+@pytest.mark.parametrize("role", ["kv-conductor", "router"])
+def test_metadata_fetch_skips_raw_string_roles(role):
+    instance = Mock(role=role)
+
+    with patch("gpustack.worker.model_meta.requests.get") as get:
+        metadata = get_meta_from_running_instance(instance, BackendEnum.VLLM, None)
+
+    get.assert_not_called()
+    assert metadata == {}
