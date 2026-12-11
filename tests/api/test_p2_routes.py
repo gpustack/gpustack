@@ -546,9 +546,9 @@ async def test_add_group_members_rejects_missing_user(monkeypatch):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("active", [False, True])
+@pytest.mark.parametrize("active_first", [None, True, False])
 async def test_add_group_members_checks_membership_after_locking_group(
-    monkeypatch, active
+    monkeypatch, active_first
 ):
     group = _principal(id=5, kind=PrincipalType.GROUP, name="team-a")
     user = _principal(id=99, kind=PrincipalType.USER, name="user-99")
@@ -562,15 +562,15 @@ async def test_add_group_members_checks_membership_after_locking_group(
         deleted_at=user.updated_at,
     )
     rows = [archived]
-    if active:
+    if active_first is not None:
         current = PrincipalMembership(
             id=2, parent_principal_id=group.id, member_principal_id=user.id
         )
-        rows.insert(0, current)
+        rows.insert(0 if active_first else 1, current)
     session = _session_returning([user], rows)
     body = user_groups_route.GroupMembershipCreate(user_ids=[user.id])
 
-    if active:
+    if active_first is not None:
         with pytest.raises(AlreadyExistsException):
             await user_groups_route.add_group_members(session, group.id, body)
         session.add.assert_not_called()
@@ -590,8 +590,9 @@ async def test_add_group_members_checks_membership_after_locking_group(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("dialect", ["postgresql", "mysql"])
 async def test_remove_group_member_locks_group_before_soft_deleting_membership(
-    monkeypatch,
+    monkeypatch, dialect
 ):
     group = _principal(id=5, kind=PrincipalType.GROUP, name="team-a")
     user = _principal(id=99, kind=PrincipalType.USER, name="user-99")
@@ -602,6 +603,19 @@ async def test_remove_group_member_locks_group_before_soft_deleting_membership(
     )
     membership = MagicMock(spec=PrincipalMembership, delete=AsyncMock())
     session = _session_returning(membership)
+    session.get_bind.return_value.dialect.name = dialect
+    session.connection = AsyncMock()
+
+    async def load_group_after_isolation_is_set(*args, **kwargs):
+        if dialect == "postgresql":
+            session.connection.assert_awaited_once_with(
+                execution_options={"isolation_level": "READ COMMITTED"}
+            )
+        else:
+            session.connection.assert_not_awaited()
+        return group
+
+    load_group.side_effect = load_group_after_isolation_is_set
 
     await user_groups_route.remove_group_member(session, group.id, user.id)
 

@@ -72,6 +72,16 @@ async def _load_group(session, group_id: int, *, for_update: bool = False) -> Pr
     return group
 
 
+async def _lock_group_for_membership_update(session, group_id: int) -> Principal:
+    """Acquire the group lock before the route's first ordinary read."""
+    if session.get_bind().dialect.name == "postgresql":
+        # The membership lookup must see commits made while waiting for the lock.
+        await session.connection(
+            execution_options={"isolation_level": "READ COMMITTED"}
+        )
+    return await _load_group(session, group_id, for_update=True)
+
+
 async def _bulk_member_counts(session, group_ids: List[int]) -> Dict[int, int]:
     """Active user-count per group, in one COUNT GROUP BY query.
 
@@ -300,7 +310,7 @@ async def add_group_members(
     transaction.
     """
     # Serialize writers even when there is no membership row to lock yet.
-    await _load_group(session, group_id, for_update=True)
+    await _lock_group_for_membership_update(session, group_id)
 
     if not body.user_ids:
         raise InvalidException(message="user_ids must not be empty")
@@ -318,9 +328,8 @@ async def add_group_members(
     # After identity consolidation, a user's principal id IS user.id.
     principal_ids = list(users_by_id.keys())
 
-    # The group row lock serialized membership writes before this session
-    # opened its repeatable-read snapshot. Include soft-deleted rows so
-    # re-adding a user can revive the existing membership.
+    # Include soft-deleted rows so re-adding a user can revive the membership.
+    # Keep this read non-locking to avoid MySQL gap locks across groups.
     existing_rows = (
         await session.exec(
             select(PrincipalMembership).where(
@@ -391,7 +400,7 @@ async def remove_group_member(
     group_id: int,
     user_id: int,
 ):
-    await _load_group(session, group_id, for_update=True)
+    await _lock_group_for_membership_update(session, group_id)
 
     user = await _resolve_user(session, user_id)
     if not user:
