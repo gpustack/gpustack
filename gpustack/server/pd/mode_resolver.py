@@ -50,6 +50,7 @@ from gpustack.schemas.inference_backend import (
     is_sglang_router_family,
 )
 from gpustack.schemas.models import (
+    Model,
     ModelSpecBase,
     PDCommitContext,
     PDModeEnum,
@@ -1004,6 +1005,7 @@ def resolve_pd_deployment(  # noqa: C901
     conductor_platforms: Optional[Set[str]] = None,
     catalog: Any = None,
     catalog_digest: Optional[str] = None,
+    stored: Optional[Model] = None,
     _compute_available_features: bool = True,
     _populate_previews: bool = True,
 ) -> PDDeploymentResolution:
@@ -1049,7 +1051,7 @@ def resolve_pd_deployment(  # noqa: C901
             'multiple_vendors', 'Select one accelerator vendor for the group.'
         )
     try:
-        validate_roles(deployment)
+        validate_roles(deployment, stored=stored)
     except (BadRequestException, ValueError) as exc:
         detail = getattr(exc, 'message', str(exc))
         return _failed_resolution('invalid_roles', detail, params={'detail': detail})
@@ -1752,6 +1754,7 @@ async def load_pd_deployment_resolution(
     *,
     owner_principal_id: int,
     cluster_id: Optional[int],
+    stored: Optional[Model] = None,
     probe: Optional[PDModelProbe] = None,
     resolution_context: Optional[PDResolutionContext] = None,
     skip_remote_probes: bool = False,
@@ -1838,6 +1841,7 @@ async def load_pd_deployment_resolution(
         role_catalog=role_catalog,
         router_platforms=_cpu_role_platforms(router_workers) if workers else None,
         conductor_platforms=_cpu_role_platforms(conductor_workers) if workers else None,
+        stored=stored,
         _compute_available_features=compute_available_features,
         **resolve_options,
     )

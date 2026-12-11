@@ -89,11 +89,13 @@ async def resolve_pd_deployment(
     for reference in set(shared_cache_service_ids_by_role(deployment).values()):
         cache = await CacheService.one_by_id(session, reference)
         assert_resource_visible(ctx, cache, not_found_message='Cache service not found')
+    resolve_options = {'stored': stored} if stored is not None else {}
     resolution = await load_pd_deployment_resolution(
         session,
         deployment,
         owner_principal_id=owner_id,
         cluster_id=cluster_id,
+        **resolve_options,
     )
     resolution.can_commit = resolution_can_commit(resolution)
     if resolution.can_commit:

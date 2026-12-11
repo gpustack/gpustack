@@ -904,6 +904,7 @@ async def validate_model_in(
             session,
             effective,
             cluster_id=cluster_id,
+            stored=stored,
             model_backend=(
                 family
                 if family in (BackendEnum.VLLM, BackendEnum.SGLANG)
@@ -1229,6 +1230,7 @@ async def validate_gpu_ids(  # noqa: C901
     model_in: Union[ModelCreate, ModelUpdate, ModelSpecBase],
     *,
     cluster_id: Optional[int] = None,
+    stored: Optional[Model] = None,
     model_backend: Optional[str] = None,
 ):
     effective_cluster_id = (
@@ -1242,12 +1244,16 @@ async def validate_gpu_ids(  # noqa: C901
         and model_in.gpu_selector.gpus_per_replica is not None
         and getattr(model_in, "gpu_type_selector", None) is None
     ):
-        raise BadRequestException(
-            message=(
-                "gpu_selector.gpus_per_replica requires gpu_selector.gpu_ids. "
-                "Omit gpu_selector for automatic scheduling."
-            )
+        unchanged_stored = (
+            stored is not None and stored.gpu_selector == model_in.gpu_selector
         )
+        if not unchanged_stored:
+            raise BadRequestException(
+                message=(
+                    "gpu_selector.gpus_per_replica requires gpu_selector.gpu_ids. "
+                    "Omit gpu_selector for automatic scheduling."
+                )
+            )
 
     if gpu_ids and model_in.gpu_selector.gpus_per_replica:
         if len(gpu_ids) < model_in.gpu_selector.gpus_per_replica:
@@ -3401,6 +3407,7 @@ async def _confirm_pd_model_update(
         owner_principal_id=model.owner_principal_id,
         cluster_id=cluster_id,
         model_id=model.id,
+        stored=model,
         **confirm_options,
     )
 

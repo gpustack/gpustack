@@ -814,7 +814,7 @@ def test_pd_role_rejects_gpus_per_replica_without_gpu_ids(gpu_ids):
         )
 
 
-def test_pd_role_allows_stopping_unchanged_stored_count_only_selector():
+def test_pd_role_allows_unchanged_stored_count_only_selector_and_rejects_changes():
     from gpustack.schemas.models import GPUSelector, Model
 
     count_only = GPUSelector(gpu_ids=None, gpus_per_replica=8)
@@ -833,10 +833,36 @@ def test_pd_role_allows_stopping_unchanged_stored_count_only_selector():
         disaggregation=_pd(),
         roles=roles,
     )
+    # Unrelated updates (stop, start, role scaling, router env) keep working
+    # when the stored role's count-only selector is unchanged.
     validate_roles(
         _model(roles=roles, disaggregation=_pd(), replicas=0),
         stored=stored,
     )
+    scaled_roles = [
+        RoleSpec(name="prefill", replicas=2, gpu_selector=count_only),
+        RoleSpec(name="decode"),
+        RoleSpec(name="router", env={"LOG_LEVEL": "debug"}),
+    ]
+    validate_roles(
+        _model(roles=scaled_roles, disaggregation=_pd(), replicas=1),
+        stored=stored,
+    )
+
+    # Modifying the count-only selector or adding one on another role is rejected.
+    modified_roles = [
+        RoleSpec(
+            name="prefill",
+            gpu_selector=GPUSelector(gpu_ids=None, gpus_per_replica=4),
+        ),
+        RoleSpec(name="decode"),
+        RoleSpec(name="router"),
+    ]
+    with rejects("gpu_selector.gpus_per_replica requires gpu_selector.gpu_ids"):
+        validate_roles(
+            _model(roles=modified_roles, disaggregation=_pd(), replicas=1),
+            stored=stored,
+        )
 
 
 def test_pd_role_allows_gpus_per_replica_with_gpu_type_selector():

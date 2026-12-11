@@ -112,29 +112,10 @@ def validate_roles(  # noqa: C901
     launch = resolve_router_launch(effective)
     _validate_kv_conductor_role(effective)
     _validate_epd_roles(effective, backend_families=backend_families)
+    _reject_count_only_gpu_selectors(effective, stored=stored)
     for role in roles:
         if role.name == RoleNameEnum.KV_CONDUCTOR:
             continue
-        if (
-            role.gpu_selector is not None
-            and not role.gpu_selector.gpu_ids
-            and role.gpu_selector.gpus_per_replica is not None
-            and role.gpu_type_selector is None
-            and effective.gpu_type_selector is None
-        ):
-            previous_role = find_role(stored, role.name) if stored else None
-            unchanged_stop = (
-                effective.replicas == 0
-                and previous_role is not None
-                and previous_role.gpu_selector == role.gpu_selector
-            )
-            if not unchanged_stop:
-                raise BadRequestException(
-                    message=(
-                        f"Role '{role.name}': gpu_selector.gpus_per_replica requires "
-                        "gpu_selector.gpu_ids. Omit gpu_selector for automatic scheduling."
-                    )
-                )
         if role.name != RoleNameEnum.ROUTER and is_built_in_pd_router(role.backend):
             raise BadRequestException(
                 message=f"Role '{role.name}' cannot use a built-in Router as its engine."
@@ -493,6 +474,42 @@ def _validate_epd_roles(
             raise BadRequestException(
                 message="Encoder does not accept extended KV cache or speculative decoding."
             )
+
+
+def _reject_count_only_gpu_selectors(
+    effective: ModelSpecBase,
+    *,
+    stored: Optional[Model] = None,
+) -> None:
+    """Reject role gpu_selectors that set gpus_per_replica without gpu_ids.
+
+    An unchanged selector echoed from a stored row is allowed so unrelated
+    updates (start, stop, role scaling, env edits) on existing records are not
+    blocked.
+    """
+    for role in effective.roles or []:
+        if role.name == RoleNameEnum.KV_CONDUCTOR:
+            continue
+        if (
+            role.gpu_selector is None
+            or role.gpu_selector.gpu_ids
+            or role.gpu_selector.gpus_per_replica is None
+            or role.gpu_type_selector is not None
+            or effective.gpu_type_selector is not None
+        ):
+            continue
+        previous_role = find_role(stored, role.name) if stored else None
+        if (
+            previous_role is not None
+            and previous_role.gpu_selector == role.gpu_selector
+        ):
+            continue
+        raise BadRequestException(
+            message=(
+                f"Role '{role.name}': gpu_selector.gpus_per_replica requires "
+                "gpu_selector.gpu_ids. Omit gpu_selector for automatic scheduling."
+            )
+        )
 
 
 def _reject_static_hybrid_local_dp(
