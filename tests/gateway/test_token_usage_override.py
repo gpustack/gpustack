@@ -57,6 +57,15 @@ def test_empty_list_switches_tag_recording_off():
     assert attribution_headers(_cfg({"attributionHeaders": []})) == []
 
 
+def test_a_header_that_only_names_the_caller_is_attribution():
+    # Higress's consumer is ``<access key>.gpustack-<user id>``. The access
+    # key is what a key is looked up by and authenticates nothing on its own
+    # — the secret key does — so recording it is attribution, not a leak.
+    assert attribution_headers(
+        _cfg({"attributionHeaders": [{"header": "X-Mse-Consumer"}]})
+    ) == [{"header": "X-Mse-Consumer"}]
+
+
 @pytest.mark.parametrize(
     "config",
     [
@@ -87,10 +96,6 @@ def test_invalid_config_names_the_offending_field(config):
         " Cookie ",
         "set-cookie",
         "x-api-key",
-        # The consumer the gateway derives for Higress: ``<access key>
-        # .gpustack-<user id>``, so the credential is in its value.
-        "x-mse-consumer",
-        "X-Mse-Consumer",
         # The gateway's own namespace: the auth token this very plugin is
         # handed, the identity ext-auth asserts once it has verified a key,
         # and anything added under it later.
