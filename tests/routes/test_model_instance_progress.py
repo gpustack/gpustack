@@ -2843,14 +2843,14 @@ async def test_visible_dashboard_keeps_missing_grafana_configuration_error(
 @pytest.mark.parametrize(
     'fields',
     [
-        {'image': 'runner-image'},
         {'router_version': '0.3.2'},
+        {'image': '   '},
         {'image': '', 'router_version': '0.3.2'},
         {'image': '   ', 'router_version': '0.3.2'},
         {'image': 'runner-image', 'router_version': 'unknown'},
     ],
 )
-def test_engine_component_image_evidence_requires_a_known_pair(fields):
+def test_engine_component_image_evidence_rejects_invalid_values(fields):
     with pytest.raises(ValidationError):
         _sg_component(api_port=40000, dp_size=4, **fields)
 
@@ -2871,11 +2871,51 @@ def test_engine_component_image_evidence_is_optional_and_never_on_cpu():
         )
 
 
-@pytest.mark.parametrize('change', ['image', 'version', 'erase'])
-def test_registered_engine_image_evidence_is_immutable(report_api, change):
+@pytest.mark.asyncio
+@pytest.mark.parametrize('router_version', [None, '0.3.2'])
+async def test_engine_registration_persists_image_with_optional_router_version(
+    report_api, monkeypatch, router_version
+):
+    api = report_api
+    image = 'vendor/sglang:ppu'
+    model = new_model(
+        1,
+        'sg',
+        huggingface_repo_id='org/sg',
+        backend='SGLang',
+        image_name=image,
+        owner_principal_id=api.instance.owner_principal_id,
+        backend_parameters=['--dp=4'],
+    )
+    monkeypatch.setattr(routes.Model, 'one_by_id', AsyncMock(return_value=model))
+    api.instance.port = 40000
+    api.instance.ports = [40000, 40001, 40002]
     items = [
         _sg_component(
-            api_port=40000, dp_size=4, image='selected-image', router_version='0.3.2'
+            api_port=40000, dp_size=4, image=image, router_version=router_version
+        ).model_dump(mode='json'),
+        _sg_component('sglang_smg', api_port=40001, metrics_port=40002).model_dump(
+            mode='json'
+        ),
+    ]
+    response = await put(api, items)
+    assert response.status_code == 200, response.text
+    component = api.instance.distributed_servers.workloads[0].component
+    assert component.image == image
+    assert component.router_version == router_version
+
+
+@pytest.mark.parametrize('change', ['image', 'version', 'erase'])
+@pytest.mark.parametrize('router_version', [None, '0.3.2'])
+def test_registered_engine_image_evidence_is_immutable(
+    report_api, change, router_version
+):
+    items = [
+        _sg_component(
+            api_port=40000,
+            dp_size=4,
+            image='selected-image',
+            router_version=router_version,
         ),
         _sg_component('sglang_smg', api_port=40001, metrics_port=40002),
     ]
@@ -2889,10 +2929,12 @@ def test_registered_engine_image_evidence_is_immutable(report_api, change):
     if change == 'image':
         payload[0].component.image = 'different-image'
     elif change == 'version':
-        payload[0].component.router_version = 'unknown'
+        payload[0].component.router_version = (
+            '0.3.2' if router_version is None else None
+        )
     else:
         payload[0].component.image = payload[0].component.router_version = None
-    with pytest.raises((ConflictException, ValidationError)):
+    with pytest.raises(ConflictException):
         routes._merge_workload_report(
             report_api.instance,
             report_api.ctx,
@@ -2901,6 +2943,7 @@ def test_registered_engine_image_evidence_is_immutable(report_api, change):
             ),
         )
     assert items[0].component.image == 'selected-image'
+    assert items[0].component.router_version == router_version
 
 
 @pytest.fixture

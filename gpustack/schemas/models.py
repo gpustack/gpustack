@@ -2041,10 +2041,8 @@ class ModelInstanceComponent(BaseModel):
                 self.image is not None or self.router_version is not None
             ):
                 raise ValueError("Hybrid components cannot carry Engine image evidence")
-            if (self.image is None) != (self.router_version is None):
-                raise ValueError(
-                    "Engine image and router version must be recorded together"
-                )
+            if self.router_version is not None and self.image is None:
+                raise ValueError("Engine router version requires an Engine image")
             if self.image is not None and not self.image.strip():
                 raise ValueError("Engine image must be nonempty")
             if (

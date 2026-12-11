@@ -1271,10 +1271,11 @@ class ServeManager(ContainerLogPersister):
             or not main.component.ready
         ):
             return
-        if not main.component.image or main.component.router_version != '0.3.2':
+        router_version = main.component.router_version
+        if not main.component.image or router_version not in (None, '0.3.2'):
             message = (
-                'SMG recovery is blocked: Engine image or compatible SMG version '
-                'is missing.'
+                'SMG recovery is blocked: Engine image is missing or its declared '
+                'SMG version is unsupported.'
             )
             if current.state_message != message:
                 current = self._report_managed_workloads(
@@ -1293,7 +1294,7 @@ class ServeManager(ContainerLogPersister):
         if observed.get(item.name):
             return
         _, policy = split_sglang_smg_parameters(
-            model.backend_parameters, {'sglang-router': main.component.router_version}
+            model.backend_parameters, router_version
         )
         plan = build_sglang_smg_workload(
             item.name,
