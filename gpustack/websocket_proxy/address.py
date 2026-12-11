@@ -29,11 +29,28 @@ def join_host_port(host: str, port: Union[int, str]) -> str:
 def split_authority(
     authority: str, default_port: Optional[int] = None
 ) -> Tuple[Optional[str], Optional[int]]:
-    """Parse ``host[:port]`` or ``[ipv6][:port]`` into ``(bare_host, port)``."""
+    """Parse RFC 3986 ``host[:port]`` or ``[ipv6][:port]`` into ``(bare_host, port)``.
+
+    Unbracketed multi-colon strings (such as ``::1:443`` or ``2001:db8::1:8080``)
+    are syntactically ambiguous between a bare 128-bit IPv6 literal and an
+    unbracketed ``ipv6:port`` pair, which is why RFC 3986 and RFC 9110 require
+    square brackets around IPv6 literals in HTTP authorities. Reject unbracketed
+    multi-colon inputs with ``ValueError`` so callers fail closed instead of
+    routing to a misparsed host/port.
+    """
     if not authority:
         return None, default_port
-    candidate = authority
-    if candidate.count(":") > 1 and not candidate.startswith("["):
-        candidate = f"[{candidate}]"
-    parsed = urlsplit(f"//{candidate}")
+    if authority.count(":") > 1 and not authority.startswith("["):
+        raise ValueError(
+            f"IPv6 literal in authority must be enclosed in brackets: {authority}"
+        )
+    parsed = urlsplit(f"//{authority}")
+    if (
+        parsed.path
+        or parsed.query
+        or parsed.fragment
+        or parsed.username is not None
+        or parsed.password is not None
+    ):
+        raise ValueError(f"Invalid authority: {authority}")
     return parsed.hostname, parsed.port if parsed.port is not None else default_port

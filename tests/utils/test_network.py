@@ -369,10 +369,19 @@ class TestInternalIPv6URLCallers:
             "240b:8168:10:4::64",
             10150,
         )
-        assert _split_authority("240b:8168:10:4::64", default_port=443) == (
+        assert _split_authority("[240b:8168:10:4::64]", default_port=443) == (
             "240b:8168:10:4::64",
             443,
         )
+        for ambiguous in (
+            "::1:443",
+            "2001:db8::1:8080",
+            "::1:10150",
+            "240b:8168:10:4::64",
+            "example.com:443/path",
+        ):
+            with pytest.raises(ValueError):
+                _split_authority(ambiguous, default_port=443)
 
         proxy = HTTPSProxyServer(
             host=None, port=0, connection_manager_getter=lambda _: None
@@ -381,6 +390,7 @@ class TestInternalIPv6URLCallers:
             await proxy._get_target_ip("CONNECT", "[240b:8168:10:4::64]:10150", {})
             == "240b:8168:10:4::64"
         )
+        assert await proxy._get_target_ip("CONNECT", "::1:443", {}) is None
         assert (
             await proxy._get_target_ip(
                 "GET", "/healthz", {"host": "[240b:8168:10:4::64]:10150"}
