@@ -18,16 +18,20 @@ Bundles the pre-release schema changes for v2.4.0:
    ``completed`` flag, and this revision backfills the rows written before the
    column existed the same way, so old and new rows answer the same question.
 
-   NOT NULL with a ``500`` server default: an unknown outcome must not read as
-   a success, since billing gates per-request charges on it. The two tables
-   have to stay column-identical — archival is a bulk ``INSERT ... SELECT`` —
-   so the column lands on both or the archiver refuses to start.
+   Nullable with no server default, and it stays that way: during a rolling
+   upgrade a replica on the previous release keeps writing rows without the
+   column, and a default would record each of its successful requests as a
+   failure for good. A NULL outcome is derived from ``completed`` where the
+   rows are read (``routes.usage_details._status_code``), by the rule the
+   backfill uses; making the column NOT NULL is left to a revision that ships
+   once no older writer can remain. The two tables have to stay
+   column-identical — archival is a bulk ``INSERT ... SELECT`` — so the column
+   lands on both or the archiver refuses to start.
 
-   The column lands nullable and without a default, the backfill fills only
-   the rows without an outcome, and it is made NOT NULL afterwards: on the
-   databases whose DDL commits on its own, an upgrade interrupted between
-   two of those steps resumes on the next start rather than leaving past
-   successes marked as failures.
+   The column lands nullable and without a default, then the backfill fills
+   only the rows without an outcome: on the databases whose DDL commits on
+   its own, an upgrade interrupted between the two steps resumes on the next
+   start rather than leaving past successes marked as failures.
 
 4. ``model_usage_details.request_path`` / ``model_usage_details_archive.request_path``:
    the request's URI path (``/v1/chat/completions``). The operation is a
@@ -46,8 +50,10 @@ Bundles the pre-release schema changes for v2.4.0:
 
 6. Indexes on both per-request tables for the reads the audit list and a
    user's own requests make: every one is bounded by the required date range,
-   and then narrowed to one consumer tenant or to one user. ``date``;
-   ``(consumer_principal_id, date)``; ``(user_id, date)``.
+   and then narrowed to one consumer tenant or to one user.
+   ``(consumer_principal_id, date)``; ``(user_id, date)``. The ``date`` index
+   itself is v2.2's, built under the same name on both tables, so this
+   revision neither creates nor drops it.
 
 Revision ID: b6e37a509d24
 Revises: f8c4a291bd65

@@ -1838,8 +1838,21 @@ class AiProxyOverride(BaseModel):
 # key is looked up by it and authenticates nothing on its own (the secret
 # key does), so a header that carries only that — Higress's ``X-Mse-Consumer``
 # among them — is attribution like any other.
+#
+# ``x-hi-original-auth`` is refused because it is not an identifier: ai-proxy
+# copies the caller's whole ``Authorization`` value into it so a fallback hop
+# can re-authenticate, and an internal redirect replays the request headers
+# as the previous pass left them, through the whole filter chain again. On
+# that pass the header is on the request before the usage plugin reads it.
 _CREDENTIAL_HEADERS = frozenset(
-    {"authorization", "proxy-authorization", "cookie", "set-cookie", "x-api-key"}
+    {
+        "authorization",
+        "proxy-authorization",
+        "cookie",
+        "set-cookie",
+        "x-api-key",
+        "x-hi-original-auth",
+    }
 )
 _GATEWAY_HEADER_PREFIX = "x-gpustack-"
 
