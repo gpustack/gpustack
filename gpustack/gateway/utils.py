@@ -1229,6 +1229,70 @@ def model_instances_registry_list(
     return registries
 
 
+def _is_pending_tunnel_worker(worker: Optional[Worker]) -> bool:
+    return (
+        worker is not None
+        and not maintenance_inference_path_unavailable(worker)
+        and worker.proxy_mode == ModelInstanceProxyModeEnum.TUNNEL
+        and worker.get_proxy_address() is None
+    )
+
+
+def _pending_tunnel_workload_service_names(
+    model_instance: Union[ModelInstance, ModelInstancePublic],
+    workers: Optional[Dict[int, Worker]],
+) -> Set[str]:
+    endpoint_names: List[Optional[str]] = []
+    has_pending_tunnel = False
+    for endpoint in model_instance_endpoints(model_instance):
+        worker = (workers or {}).get(endpoint.worker_id)
+        if _owns_endpoint(
+            worker, model_instance, endpoint
+        ) and maintenance_inference_path_unavailable(worker):
+            continue
+        if _owns_endpoint(
+            worker, model_instance, endpoint
+        ) and _is_pending_tunnel_worker(worker):
+            has_pending_tunnel = True
+            endpoint_names.append(f"{endpoint.registry_name}.static")
+            continue
+        registry = model_instance_registry(
+            model_instance, worker=worker, endpoint=endpoint
+        )
+        endpoint_names.append(
+            registry.get_service_name() if registry is not None else None
+        )
+    if has_pending_tunnel and all(name is not None for name in endpoint_names):
+        return {name for name in endpoint_names if name is not None}
+    return set()
+
+
+def pending_tunnel_service_names(
+    model_instances: List[Union[ModelInstance, ModelInstancePublic]],
+    workers: Optional[Dict[int, Worker]] = None,
+) -> Set[str]:
+    """Return service names for RUNNING instances on TUNNEL workers whose
+    tunnel proxy address is not yet populated.
+
+    A worker restarting into tunnel mode updates ``proxy_mode`` before its
+    WebSocket tunnel connects and populates ``proxy_address``. Keeping the
+    deployment's static service names in ai-proxy across that window avoids
+    stripping upstream credential injection while routing transitions onto
+    the tunnel proxy.
+    """
+    names: Set[str] = set()
+    for model_instance in model_instances:
+        if get_model_instance_workloads(model_instance) is not None:
+            names.update(
+                _pending_tunnel_workload_service_names(model_instance, workers)
+            )
+            continue
+        worker = (workers or {}).get(model_instance.worker_id)
+        if _is_pending_tunnel_worker(worker):
+            names.add(f"{model_instance_prefix(model_instance)}.static")
+    return names
+
+
 @retry(stop=stop_after_attempt(5), wait=wait_fixed(2))
 async def ensure_model_ingress(
     ingress_name: str,
