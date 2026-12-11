@@ -145,11 +145,21 @@ def _downgrade_image_usage_columns() -> None:
 
 
 def _upgrade_usage_details_status_code() -> None:
-    # Three steps that each stand on their own. PostgreSQL and openGauss run
+    # Two steps that each stand on their own. PostgreSQL and openGauss run
     # the whole revision in one transaction, but MySQL and OceanBase commit
-    # DDL on its own, so an upgrade interrupted between two steps leaves a
-    # database that the next start resumes from the top. "The column exists"
-    # must therefore not be read as "the rows were backfilled".
+    # DDL on its own, so an upgrade interrupted between the two steps leaves
+    # a database that the next start resumes from the top. "The column
+    # exists" must therefore not be read as "the rows were backfilled".
+    #
+    # The column then stays nullable and without a server default. During a
+    # rolling upgrade a replica still on the previous release keeps writing
+    # rows without it; a default would stamp ``500`` on every one of its
+    # successful requests, for good — the backfill below only revisits rows
+    # that are NULL, and those would not be. A NULL outcome is instead
+    # derived from ``completed`` where the rows are read, by the same rule
+    # ingest uses for a report without a code (``usage_details._status_code``).
+    # Making it NOT NULL is left to a revision that ships once no older
+    # writer can remain.
     for table_name in _DETAIL_TABLES:
         if not table_exists(table_name):
             continue
@@ -157,8 +167,7 @@ def _upgrade_usage_details_status_code() -> None:
             with op.batch_alter_table(table_name, schema=None) as batch_op:
                 # Nullable, and without a server default: every existing row
                 # gets NULL — "outcome not yet known" — which is exactly what
-                # the backfill keys on. A default here would stamp 500 on
-                # every past success before the backfill could tell them apart.
+                # the backfill keys on.
                 batch_op.add_column(
                     sa.Column('status_code', sa.Integer(), nullable=True)
                 )
@@ -183,18 +192,6 @@ def _upgrade_usage_details_status_code() -> None:
                 )
             )
         )
-        # NOT NULL with a ``500`` server default once no row is without an
-        # outcome. Repeated on a replay: a no-op where it already holds.
-        with op.batch_alter_table(table_name, schema=None) as batch_op:
-            batch_op.alter_column(
-                'status_code',
-                existing_type=sa.Integer(),
-                nullable=False,
-                # An integer literal, not a string: every supported database
-                # renders ``DEFAULT 500`` for an INT column and none has to
-                # coerce it.
-                server_default=sa.text(str(_STATUS_ERROR)),
-            )
 
 
 def _downgrade_usage_details_status_code() -> None:
@@ -265,8 +262,13 @@ def _downgrade_usage_details_tags() -> None:
 # Name suffix → columns. A read is always bounded by the date range and then
 # narrowed to one consumer tenant (the audit list for an Org) or to one user
 # (their own requests); the platform-wide read has the date column alone.
+#
+# Only the indexes this revision adds. The ``date`` index is not among them:
+# the revision that created the tables (v2.2) already built it on both under
+# the same name, so it is skipped on upgrade and must be left alone on
+# downgrade — dropping it here would leave that revision's own downgrade to
+# drop it a second time and fail.
 _DETAIL_INDEXES = (
-    ('date', ['date']),
     ('consumer_date', ['consumer_principal_id', 'date']),
     ('user_date', ['user_id', 'date']),
 )

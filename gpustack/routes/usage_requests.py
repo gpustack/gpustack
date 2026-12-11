@@ -247,8 +247,14 @@ class _RequestKeyExistence:
             key.deleted = key.id not in self._existing
 
 
-async def _stream_request_rows(session, query: DetailsQuery) -> AsyncIterator[Any]:
-    """The own-requests export rows, built exactly as the list builds them."""
+async def _stream_request_rows(
+    session, query: DetailsQuery, total: int
+) -> AsyncIterator[Any]:
+    """The own-requests export rows, built exactly as the list builds them.
+
+    ``total`` is the count the export was planned with; the stream stops
+    there, for the reason ``usage_details._stream_rows`` gives.
+    """
     existence = _RequestKeyExistence()
 
     async def build(rows, enrich_session) -> List[UsageRequestItem]:
@@ -257,7 +263,7 @@ async def _stream_request_rows(session, query: DetailsQuery) -> AsyncIterator[An
         return items
 
     async for row in _stream_rows(
-        session, query, build, requests_export_row, "own requests"
+        session, query, build, requests_export_row, "own requests", total
     ):
         yield row
 
@@ -372,7 +378,7 @@ async def export_usage_requests(
         sheet_key=REQUESTS_EXPORT_SHEET_KEY,
         total=summary.requests,
         columns=build_requests_export_columns(),
-        stream=partial(_stream_request_rows, session, query),
+        stream=partial(_stream_request_rows, session, query, summary.requests),
         context=trailer_context(USAGE_SCOPE_SELF, ctx.current_principal_id),
     )
 

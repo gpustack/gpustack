@@ -41,6 +41,28 @@ from gpustack.utils.usage_details_export import (
 
 RANGE = {"start_date": date(2026, 11, 1), "end_date": date(2026, 11, 30)}
 
+# How a row's outcome is projected: the column where it was recorded, and
+# ``completed`` where it was not (a replica on the previous release writes
+# rows without the column during a rolling upgrade). Every read of the union
+# — the filters, the totals, the list, the export — takes it from there.
+DERIVED_STATUS_CODE = (
+    "coalesce({table}.status_code, CASE WHEN ({table}.completed IS true) "
+    "THEN 200 ELSE 500 END)"
+)
+
+
+def test_a_row_without_a_recorded_outcome_is_given_its_completed_one():
+    admin = _admin_ctx()
+
+    sql = _sql(
+        _build_details_query(
+            admin.user, admin, UsageDetailsListParams(**RANGE)
+        ).items_statement
+    )
+
+    for table in ("model_usage_details", "model_usage_details_archive"):
+        assert f"{DERIVED_STATUS_CODE.format(table=table)} AS status_code" in sql
+
 
 def _user(user_id=7, is_admin=False):
     return SimpleNamespace(
@@ -212,6 +234,43 @@ def test_the_platform_server_token_keeps_access():
     assert query.effective_scope == "all"
 
 
+@pytest.mark.parametrize("scope", ["all", "self"])
+def test_the_server_token_gets_all_whatever_it_asks_for(scope):
+    # A token is not a person and has no rows of its own, so ``self`` has
+    # nothing to narrow to.
+    token = SimpleNamespace(
+        id=None, is_admin=True, kind=PrincipalType.SYSTEM, name="system/worker/token"
+    )
+    ctx = _ctx(token, principal_id=None)
+
+    query = _build_details_query(
+        token, ctx, UsageDetailsListParams(**RANGE, scope=scope)
+    )
+
+    assert query.effective_scope == "all"
+    assert "user_id =" not in _sql(query.items_statement)
+
+
+def test_an_admin_asking_for_their_own_rows_gets_them_with_no_org_selected():
+    # No Org pinned is the platform-wide context, but an explicit ``self`` is
+    # still the caller's own rows — on the breakdown, and in a file whose
+    # trailer would otherwise read ``scope=self`` over every tenant's rows.
+    admin = _admin_ctx()
+
+    query = _build_details_query(
+        admin.user, admin, UsageDetailsListParams(**RANGE, scope="self")
+    )
+    sql = _sql(query.items_statement)
+
+    assert query.effective_scope == "self"
+    assert "model_usage_details.user_id = 1" in sql
+    assert "model_usage_details_archive.user_id = 1" in sql
+    # No consumer tenant is pinned in this context, so the caller's id is
+    # the whole predicate.
+    assert "consumer_principal_id =" not in sql
+    assert "consumer_principal_id IS NULL" not in sql
+
+
 def test_self_scope_refuses_to_filter_by_another_user():
     user = _user(7)
     owner = _ctx(user, principal_id=10, org_role=OrgRole.OWNER)
@@ -259,7 +318,7 @@ def test_filters_are_plain_equality_on_the_row():
         "model_usage_details.api_key_id = 4",
         "model_usage_details.user_id = 7",
         "model_usage_details.request_id = 'req-1'",
-        "model_usage_details.status_code = 500",
+        f"{DERIVED_STATUS_CODE.format(table='model_usage_details')} = 500",
         # Both tables' stored label is the enum member's name, and the
         # comparison is as text so one statement serves the hot table's
         # string column and the archive's native enum alike.
@@ -288,9 +347,11 @@ def test_text_filters_match_by_glob_or_exactly_and_tags_by_key():
     exact = sql_for(request_path="/v1/chat/completions")
     assert "model_usage_details.request_path = '/v1/chat/completions'" in exact
 
-    # The outcome class is a range on the two-valued code.
-    assert "model_usage_details.status_code < 400" in sql_for(status="success")
-    assert "model_usage_details.status_code >= 400" in sql_for(status="failure")
+    # The outcome class is a range on the two-valued code, taken from the
+    # union's projected column, which is the derived one.
+    derived = DERIVED_STATUS_CODE.format(table="model_usage_details")
+    assert f"{derived} < 400" in sql_for(status="success")
+    assert f"{derived} >= 400" in sql_for(status="failure")
 
     # One JSON key pulled out as text; the value is a glob when it has one.
     tag = sql_for(tag_key="user-agent", tag_value="curl*")

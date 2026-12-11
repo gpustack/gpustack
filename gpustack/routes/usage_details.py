@@ -72,6 +72,7 @@ from gpustack.schemas.model_provider import ModelProvider
 from gpustack.schemas.model_usage import OperationEnum
 from gpustack.schemas.model_routes import ModelRoute
 from gpustack.schemas.model_usage_details import (
+    USAGE_STATUS_ERROR,
     USAGE_STATUS_OK,
     USAGE_STATUS_SUCCESS,
     ModelUsageDetails,
@@ -227,12 +228,23 @@ def _resolve_details_scope(
 ) -> str:
     """The scope the caller actually gets.
 
-    Platform-wide contexts (admin without a pinned Org, the server token)
-    always get ``all``. Everyone else has already passed the door check, so
-    ``all`` is theirs; ``self`` narrows a manager to their own rows, the
-    way it does on the breakdown.
+    ``self`` is honoured for a signed-in admin as it is on the breakdown:
+    with no Org pinned, ``bypass_tenant_filter`` is true for them, and
+    answering ``self`` with ``all`` would hand a caller who asked for their
+    own rows — in a file, whose trailer would then read ``scope=self`` —
+    every tenant's. The platform server token is the exception: it is not
+    a person and has no rows of its own, so it always gets ``all``.
+    Everyone else has already passed the door check, so ``all`` is theirs;
+    ``self`` narrows a manager to their own rows.
     """
-    if bypass_tenant_filter(ctx):
+    is_server_token = (
+        ctx.user is not None
+        and getattr(ctx.user, "kind", None) == PrincipalType.SYSTEM
+        and is_server_token_principal(ctx.user)
+    )
+    if bypass_tenant_filter(ctx) and (
+        is_server_token or params.scope != USAGE_SCOPE_SELF
+    ):
         return USAGE_SCOPE_ALL
     return _resolve_effective_scope(user, ctx, params.scope)
 
@@ -264,6 +276,15 @@ def _date_conditions(params: Any, model: Any) -> List[Any]:
     return [model.date >= params.start_date, model.date <= params.end_date]
 
 
+def _filter_column(model: Any, name: str):
+    """The expression a filter names one row column by.
+
+    ``status_code`` is the derived outcome (:func:`_status_code`), since the
+    filter runs inside each table's ``WHERE``, before the union projects it.
+    """
+    return _status_code(model) if name == "status_code" else getattr(model, name)
+
+
 def _entity_filters(params: Any, model: Any, filters: Sequence[tuple]) -> List[Any]:
     """Plain equality for the filters that name one row column.
 
@@ -274,7 +295,7 @@ def _entity_filters(params: Any, model: Any, filters: Sequence[tuple]) -> List[A
     for column_name, param_name in filters:
         value = getattr(params, param_name)
         if value is not None:
-            conditions.append(getattr(model, column_name) == value)
+            conditions.append(_filter_column(model, column_name) == value)
     return conditions
 
 
@@ -301,7 +322,7 @@ def _outcome_filters(params: Any, model: Any) -> List[Any]:
     if params.status is not None:
         # 2xx is success; 3xx never reaches this table (the proxy follows
         # redirects upstream) so the complement is simply "4xx or up".
-        code = model.status_code
+        code = _filter_column(model, "status_code")
         conditions.append(
             code < 400 if params.status == USAGE_STATUS_SUCCESS else code >= 400
         )
@@ -369,6 +390,22 @@ def glob_to_like(pattern: str) -> str:
     return ''.join(out)
 
 
+def _status_code(model: Any):
+    """A row's outcome: the column where it was recorded, ``completed`` where
+    it was not.
+
+    A replica on the previous release writes rows without ``status_code``
+    during a rolling upgrade. The column is therefore nullable and a NULL
+    is derived here, by the rule ingest uses for a report without a code and
+    the migration's backfill uses for old rows, so one request reads the
+    same before and after it was archived.
+    """
+    return func.coalesce(
+        model.status_code,
+        case((model.completed.is_(True), USAGE_STATUS_OK), else_=USAGE_STATUS_ERROR),
+    )
+
+
 def _row_select(model: Any, archived: bool, conditions: Sequence[Any]) -> Select:
     """Project one table's rows, tagged with which table they came from.
 
@@ -379,16 +416,22 @@ def _row_select(model: Any, archived: bool, conditions: Sequence[Any]) -> Select
     column to have one type — PostgreSQL refuses the pair outright. Both
     store the enum member's name, which :func:`_operation_from_label` turns
     back into the member.
+
+    ``status_code`` is projected through :func:`_status_code`, so every read
+    of the union — the list, the totals, the filters, the options and the
+    export — sees the derived outcome and none has to repeat the rule.
     """
-    columns = [
-        (
-            cast(getattr(model, name), String).label(name)
-            if name == "operation"
-            else getattr(model, name)
-        )
-        for name in _ROW_COLUMNS
-    ]
+    columns = [_projected(model, name) for name in _ROW_COLUMNS]
     return select(*columns, literal(archived).label("archived")).where(*conditions)
+
+
+def _projected(model: Any, name: str):
+    """One column of a detail row as the union projects it."""
+    if name == "operation":
+        return cast(getattr(model, name), String).label(name)
+    if name == "status_code":
+        return _status_code(model).label(name)
+    return getattr(model, name)
 
 
 def _operation_from_label(label: Any) -> Optional[OperationEnum]:
@@ -953,6 +996,7 @@ async def _stream_rows(
     build_items: Callable,
     to_row: Callable,
     label: str,
+    total: int,
 ) -> AsyncIterator[Sequence[Any]]:
     """Yield export rows straight off a server-side cursor.
 
@@ -961,10 +1005,20 @@ async def _stream_rows(
     screen. ``build_items`` does that on the enrichment session — a second
     connection, since the first holds the cursor open — and may keep what it
     resolved from one batch to the next.
+
+    The stream stops at ``total``, the count the export was planned with. The
+    count and the cursor are two statements, and on a database that takes a
+    new snapshot per statement a request committed in between is in the
+    cursor and not in the count: the list is newest first, so it lands at
+    the head and pushes the oldest rows past ``total``. Uncapped, a CSV
+    could exceed the row limit under a trailer that reports fewer rows, and
+    a split export — which takes ``ceil(total / limit)`` slices and no more
+    — would leave rows in none of its files.
     """
     timer = ExportStageTimer()
     rows_out = 0
     batches = 0
+    planned_rows_out = False
 
     async with async_session() as enrich_session:
         result = await session.stream(query.items_statement)
@@ -981,8 +1035,15 @@ async def _stream_rows(
                     items = await build_items(batch_rows, enrich_session)
                 with timer.stage("build"):
                     for item in items:
+                        if rows_out >= total:
+                            # The planned rows are out: what the cursor still
+                            # holds was committed after the count.
+                            planned_rows_out = True
+                            break
                         yield to_row(item)
                         rows_out += 1
+                if planned_rows_out:
+                    break
         finally:
             # Reached on the normal end of the stream and on an abandoned
             # download alike: the cursor is server-side, so leaving it open
@@ -999,12 +1060,12 @@ async def _stream_rows(
 
 
 async def _stream_details_rows(
-    session, query: DetailsQuery
+    session, query: DetailsQuery, total: int
 ) -> AsyncIterator[Sequence[Any]]:
-    """The audit list's export rows."""
+    """The audit list's export rows: ``total`` is the count it was planned with."""
     builder = _DetailItemBuilder()
     async for row in _stream_rows(
-        session, query, builder, details_export_row, "usage details"
+        session, query, builder, details_export_row, "usage details", total
     ):
         yield row
 
@@ -1085,7 +1146,7 @@ async def export_usage_details(
         sheet_key=DETAILS_EXPORT_SHEET_KEY,
         total=summary.requests,
         columns=build_details_export_columns(),
-        stream=partial(_stream_details_rows, session, query),
+        stream=partial(_stream_details_rows, session, query, summary.requests),
         context=trailer_context(query.effective_scope, ctx.current_principal_id),
     )
 
