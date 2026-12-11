@@ -87,6 +87,10 @@ def test_invalid_config_names_the_offending_field(config):
         " Cookie ",
         "set-cookie",
         "x-api-key",
+        # The consumer the gateway derives for Higress: ``<access key>
+        # .gpustack-<user id>``, so the credential is in its value.
+        "x-mse-consumer",
+        "X-Mse-Consumer",
         # The gateway's own namespace: the auth token this very plugin is
         # handed, the identity ext-auth asserts once it has verified a key,
         # and anything added under it later.

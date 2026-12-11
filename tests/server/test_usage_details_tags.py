@@ -8,6 +8,7 @@ render on both supported dialect families.
 
 from contextlib import asynccontextmanager
 from datetime import datetime
+from unittest.mock import patch
 
 import pytest
 import pytest_asyncio
@@ -24,6 +25,7 @@ from gpustack.schemas.model_usage import ModelUsage, OperationEnum
 from gpustack.schemas.model_usage_details import ModelUsageDetails
 from gpustack.schemas.models import Model
 from gpustack.schemas.principals import Principal, PrincipalType
+from gpustack.server import metrics_collector as collector
 from gpustack.server.metrics_collector import (
     _MAX_TAG_VALUE_CHARS,
     _MAX_TAGS_PER_ROW,
@@ -158,6 +160,26 @@ async def test_tags_land_on_the_audit_row(session):
     ]
     # A report without tags stores NULL rather than an empty document.
     assert sum(row.tags is None for row in rows) == 1
+
+
+@pytest.mark.asyncio
+async def test_tags_are_bounded_before_any_buffer_holds_the_row():
+    # The details buffer's cap counts rows, not what one row carries, and a
+    # failed flush re-queues what is in it: a value over the cap must not
+    # reach a buffer at all. The rollup records no tags, so it carries none.
+    oversized = "x" * (_MAX_TAG_VALUE_CHARS + 1)
+    with (
+        patch.object(collector, "gateway_details_buffer", []),
+        patch.object(collector, "gateway_metrics_buffer", {}),
+    ):
+        await collector.accumulate_gateway_metrics(
+            [_metric(attributes={"user-agent": oversized, "app_id": "web"})]
+        )
+
+        (detail,) = collector.gateway_details_buffer
+        assert detail.attributes == {"app_id": "web"}
+        (rollup,) = collector.gateway_metrics_buffer.values()
+        assert rollup.attributes is None
 
 
 # The hot table's ``operation`` is a string column and the archive's is the
