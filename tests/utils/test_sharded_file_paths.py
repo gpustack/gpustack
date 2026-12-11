@@ -1,6 +1,13 @@
+import sys
+
 import pytest
 
 from gpustack.utils.file import get_sharded_file_paths
+
+
+_NO_WINDOWS_WILDCARDS = pytest.mark.skipif(
+    sys.platform == "win32", reason="'*' and '?' are not valid Windows file names"
+)
 
 
 def _touch_shards(directory, prefix, total=3, extension="gguf"):
@@ -32,8 +39,8 @@ def test_collects_all_shards_from_any_shard(tmp_path):
     [
         ("models [v2]", "model"),
         ("models", "model[q4]"),
-        ("models", "model*"),
-        ("models?", "model?"),
+        pytest.param("models", "model*", marks=_NO_WINDOWS_WILDCARDS),
+        pytest.param("models?", "model?", marks=_NO_WINDOWS_WILDCARDS),
     ],
 )
 def test_names_with_glob_characters_are_matched_literally(tmp_path, directory, prefix):
