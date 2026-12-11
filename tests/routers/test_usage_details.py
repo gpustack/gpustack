@@ -734,6 +734,34 @@ async def test_tag_documents_are_told_apart_the_way_the_filter_tells_them(
 
 
 @pytest.mark.asyncio
+async def test_a_pair_already_offered_is_not_counted_as_left_out(monkeypatch):
+    # The pair cap is reached, and a later document repeats a pair that is
+    # already offered: nothing was left out, so the options are not a subset
+    # and the response must not say they are. A new pair past the cap is.
+    monkeypatch.setattr(usage_details, "_MAX_TAG_DOCUMENTS", 10)
+    monkeypatch.setattr(usage_details, "_MAX_TAG_PAIRS", 2)
+    monkeypatch.setattr(_Cursor, "closed", False)
+    monkeypatch.setattr(_StreamingSession, "dialect", "postgresql")
+
+    async def run(documents):
+        return await usage_details._tag_options(
+            _StreamingSession(documents, []), ModelUsageDetails.tags
+        )
+
+    options, truncated = await run(['{"a": "1", "b": "2"}', '{"a": "1"}'])
+
+    assert [(option.key, option.value) for option in options] == [
+        ("a", "1"),
+        ("b", "2"),
+    ]
+    assert truncated is False
+
+    _, truncated = await run(['{"a": "1", "b": "2"}', '{"c": "3"}'])
+
+    assert truncated is True
+
+
+@pytest.mark.asyncio
 async def test_the_truncation_warning_is_logged_once_an_hour_at_most(
     monkeypatch, caplog
 ):

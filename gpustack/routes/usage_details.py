@@ -786,12 +786,14 @@ async def _tag_options(
             pairs = (json.loads(row[0]) or {}) if row[0] else {}
             documents += 1
             for key, value in pairs.items():
-                if len(tags) < _MAX_TAG_PAIRS:
-                    tags.setdefault(
-                        (key, value), UsageDetailsTagOption(key=key, value=value)
-                    )
-                else:
+                pair = (key, value)
+                if pair in tags:
+                    # Seen in an earlier document: nothing is left out.
+                    continue
+                if len(tags) >= _MAX_TAG_PAIRS:
                     truncated = True
+                    continue
+                tags[pair] = UsageDetailsTagOption(key=key, value=value)
     finally:
         await result.close()
     if truncated:

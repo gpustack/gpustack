@@ -96,6 +96,10 @@ def test_invalid_config_names_the_offending_field(config):
         " Cookie ",
         "set-cookie",
         "x-api-key",
+        # ai-proxy's copy of the caller's Authorization, left on the request
+        # for a fallback hop to re-authenticate with.
+        "x-hi-original-auth",
+        "X-HI-ORIGINAL-AUTH",
         # The gateway's own namespace: the auth token this very plugin is
         # handed, the identity ext-auth asserts once it has verified a key,
         # and anything added under it later.
