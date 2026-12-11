@@ -558,3 +558,34 @@ def test_update_keeps_a_stored_six_field_cron_round_tripping():
         ModelUpdate.model_validate(_schedule_payload("0 0 8 * * *", "0 20 * * *")),
         stored,
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("gpu_ids", [None, []])
+async def test_validate_gpu_ids_rejects_gpus_per_replica_without_gpu_ids(gpu_ids):
+    from gpustack.schemas.models import GPUSelector
+
+    model = ModelCreate(
+        name="count-only",
+        source=SourceEnum.LOCAL_PATH,
+        local_path="/models/qwen",
+        backend="vLLM",
+        gpu_selector=GPUSelector(gpu_ids=gpu_ids, gpus_per_replica=8),
+    )
+    with pytest.raises(BadRequestException) as exc_info:
+        await models_routes.validate_gpu_ids(MagicMock(), model, cluster_id=1)
+    assert "gpu_selector.gpu_ids" in exc_info.value.message
+
+
+def test_validate_platform_backend_parameters_handles_null_gpu_ids():
+    from gpustack.schemas.models import GPUSelector
+
+    model = ModelCreate(
+        name="cpu-only",
+        source=SourceEnum.LOCAL_PATH,
+        local_path="/models/qwen.gguf",
+        backend="llama-box",
+        backend_parameters=["--gpu-layers", "0"],
+        gpu_selector=GPUSelector(gpu_ids=None, gpus_per_replica=1),
+    )
+    models_routes._validate_platform_backend_parameters(model)
