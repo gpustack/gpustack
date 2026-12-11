@@ -1245,7 +1245,11 @@ async def validate_gpu_ids(  # noqa: C901
         and getattr(model_in, "gpu_type_selector", None) is None
     ):
         unchanged_stored = (
-            stored is not None and stored.gpu_selector == model_in.gpu_selector
+            stored is not None
+            and stored.gpu_selector is not None
+            and not stored.gpu_selector.gpu_ids
+            and stored.gpu_selector.gpus_per_replica
+            == model_in.gpu_selector.gpus_per_replica
         )
         if not unchanged_stored:
             raise BadRequestException(
@@ -2578,11 +2582,13 @@ async def _prepare_import_pd_plan(
     ):
         return None
     if request.versioned_pd and request.dry_run:
+        resolve_options = {"stored": stored} if stored is not None else {}
         resolution = await load_pd_deployment_resolution(
             session,
             deployment,
             owner_principal_id=owner_id,
             cluster_id=deployment.cluster_id,
+            **resolve_options,
         )
         entry.pd_preview = resolution
         resolution.can_commit = resolution_can_commit(resolution)
