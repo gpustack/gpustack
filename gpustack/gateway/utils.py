@@ -1242,29 +1242,24 @@ def _pending_tunnel_workload_service_names(
     model_instance: Union[ModelInstance, ModelInstancePublic],
     workers: Optional[Dict[int, Worker]],
 ) -> Set[str]:
-    endpoint_names: List[Optional[str]] = []
+    endpoint_names: Set[str] = set()
     has_pending_tunnel = False
     for endpoint in model_instance_endpoints(model_instance):
         worker = (workers or {}).get(endpoint.worker_id)
-        if _owns_endpoint(
-            worker, model_instance, endpoint
-        ) and maintenance_inference_path_unavailable(worker):
+        owns_endpoint = _owns_endpoint(worker, model_instance, endpoint)
+        if owns_endpoint and maintenance_inference_path_unavailable(worker):
             continue
-        if _owns_endpoint(
-            worker, model_instance, endpoint
-        ) and _is_pending_tunnel_worker(worker):
+        if owns_endpoint and _is_pending_tunnel_worker(worker):
             has_pending_tunnel = True
-            endpoint_names.append(f"{endpoint.registry_name}.static")
+            endpoint_names.add(f"{endpoint.registry_name}.static")
             continue
         registry = model_instance_registry(
             model_instance, worker=worker, endpoint=endpoint
         )
-        endpoint_names.append(
-            registry.get_service_name() if registry is not None else None
-        )
-    if has_pending_tunnel and all(name is not None for name in endpoint_names):
-        return {name for name in endpoint_names if name is not None}
-    return set()
+        if registry is None:
+            return set()
+        endpoint_names.add(registry.get_service_name())
+    return endpoint_names if has_pending_tunnel else set()
 
 
 def pending_tunnel_service_names(
