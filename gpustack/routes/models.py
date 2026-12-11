@@ -962,7 +962,7 @@ def _validate_platform_backend_parameters(model_in: ModelSpecBase) -> None:
             if (
                 int_param_gpu_layers == 0
                 and model_in.gpu_selector is not None
-                and len(model_in.gpu_selector.gpu_ids) > 0
+                and model_in.gpu_selector.gpu_ids
             ):
                 raise BadRequestException(
                     message="Cannot set --gpu-layers to 0 and manually select GPUs at the same time. Setting --gpu-layers to 0 means running on CPU only."
@@ -1235,12 +1235,19 @@ async def validate_gpu_ids(  # noqa: C901
         cluster_id if cluster_id is not None else getattr(model_in, "cluster_id", None)
     )
 
-    # A selector can legitimately carry `gpus_per_replica` and no `gpu_ids`:
-    # that's what it looks like when the card is picked by the operator's
-    # device plugin rather than by index, which is also the shape of a
-    # per-role selector. Everything below reads `gpu_ids` as a sequence, so
-    # normalise it once here instead of guarding at each use.
     gpu_ids = model_in.gpu_selector.gpu_ids or []
+
+    if (
+        not gpu_ids
+        and model_in.gpu_selector.gpus_per_replica is not None
+        and getattr(model_in, "gpu_type_selector", None) is None
+    ):
+        raise BadRequestException(
+            message=(
+                "gpu_selector.gpus_per_replica requires gpu_selector.gpu_ids. "
+                "Omit gpu_selector for automatic scheduling."
+            )
+        )
 
     if gpu_ids and model_in.gpu_selector.gpus_per_replica:
         if len(gpu_ids) < model_in.gpu_selector.gpus_per_replica:
