@@ -1148,7 +1148,7 @@ async def search_request_trace_page(
     return RequestTracePage(items=items, cursor=cursor, next_cursor=next_cursor)
 
 
-def _display_span(span: _Span, start: int, parent: Optional[_Span]) -> RequestTraceSpan:
+def _span_role(span: _Span) -> Literal["gateway", "proxy", "engine", "other"]:
     role: Literal["gateway", "proxy", "engine", "other"] = "other"
     if span.service == _GATEWAY:
         role = "gateway"
@@ -1156,6 +1156,71 @@ def _display_span(span: _Span, start: int, parent: Optional[_Span]) -> RequestTr
         role = "proxy"
     elif span.is_engine:
         role = "engine"
+    return role
+
+
+def _display_durations(spans: List[_Span], entry_id: str) -> Dict[str, int]:
+    children = defaultdict(list)
+    for span in spans:
+        children[span.parent_id].append(span)
+
+    trusted_ends = {}
+    visiting = set()
+    for root in spans:
+        if root.id in trusted_ends:
+            continue
+        pending = [(root, False)]
+        while pending:
+            span, expanded = pending.pop()
+            if span.id in trusted_ends:
+                continue
+            if expanded:
+                trusted_end = (
+                    span.start + span.duration if _span_role(span) != "other" else None
+                )
+                for child in children[span.id]:
+                    child_end = trusted_ends.get(child.id)
+                    if child_end is not None:
+                        trusted_end = (
+                            child_end
+                            if trusted_end is None
+                            else max(trusted_end, child_end)
+                        )
+                trusted_ends[span.id] = trusted_end
+                visiting.discard(span.id)
+                continue
+            if span.id in visiting:
+                continue
+            visiting.add(span.id)
+            pending.append((span, True))
+            pending.extend(
+                (child, False)
+                for child in children[span.id]
+                if child.id not in visiting and child.id not in trusted_ends
+            )
+
+    durations = {}
+    for span in spans:
+        if span.id == entry_id or span.status == "error" or _span_role(span) != "other":
+            continue
+        trusted_end = max(
+            (
+                end
+                for child in children[span.id]
+                if (end := trusted_ends.get(child.id)) is not None
+            ),
+            default=None,
+        )
+        reported_end = span.start + span.duration
+        if trusted_end is not None and span.start < trusted_end < reported_end:
+            durations[span.id] = trusted_end - span.start
+    return durations
+
+
+def _display_span(
+    span: _Span, start: int, parent: Optional[_Span], duration: Optional[int] = None
+) -> RequestTraceSpan:
+    role = _span_role(span)
     return RequestTraceSpan(
         id=span.id,
         parent_id=parent.id if parent else None,
@@ -1163,7 +1228,7 @@ def _display_span(span: _Span, start: int, parent: Optional[_Span]) -> RequestTr
         service=span.service[:100],
         role=role,
         start_offset_ms=(span.start - start) / 1_000_000,
-        duration_ms=span.duration / 1_000_000,
+        duration_ms=(span.duration if duration is None else duration) / 1_000_000,
         status=span.status,
         engine=_span_engine_metrics(span),
         reported_service=span.reported_service,
@@ -1211,10 +1276,16 @@ def _trace_detail(
                 continue
             start = spans[0].start
             by_id = {span.id: span for span in spans}
+            display_durations = _display_durations(spans, entry.id)
             return RequestTraceDetail(
                 request=row,
                 spans=[
-                    _display_span(span, start, by_id.get(span.parent_id or ""))
+                    _display_span(
+                        span,
+                        start,
+                        by_id.get(span.parent_id or ""),
+                        display_durations.get(span.id),
+                    )
                     for span in spans[:_MAX_DETAIL_SPANS]
                 ],
                 span_count=len(spans),

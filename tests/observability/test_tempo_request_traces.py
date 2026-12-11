@@ -46,6 +46,13 @@ def _span(service, id, parent, name, start, duration, **attrs):
     }
 
 
+def _set_span_times_ms(batch, start_ms, duration_ms):
+    span = batch["scopeSpans"][0]["spans"][0]
+    span["startTimeUnixNano"] = str(round(start_ms * 1_000_000))
+    span["endTimeUnixNano"] = str(round((start_ms + duration_ms) * 1_000_000))
+    return batch
+
+
 def _client(body, status=200):
     async def read(_size):
         yield json.dumps(body).encode()
@@ -502,6 +509,189 @@ async def test_detail_exposes_pd_phases_and_explicit_span_errors():
     }
     assert spans[6].status == "error"
     assert spans[4].status == "unset"
+
+
+@pytest.mark.asyncio
+async def test_detail_clamps_other_spans_to_trusted_descendant_envelope():
+    entry = _set_span_times_ms(
+        _span(
+            "gpustack.worker",
+            1,
+            None,
+            "POST inference proxy",
+            0,
+            0,
+            **{
+                "gpustack.model_id": 42,
+                "gpustack.request_id": _REQUEST,
+                "http.response.status_code": 200,
+            },
+        ),
+        99_990,
+        500,
+    )
+    router = _set_span_times_ms(
+        _span("vllm-router", 2, 1, "POST /v1/chat/completions", 0, 0),
+        99_994,
+        4_009.5,
+    )
+    prefill = _set_span_times_ms(
+        _span(
+            "vllm-router",
+            3,
+            2,
+            "POST prefill",
+            0,
+            0,
+            **{"vllm.request_phase": "prefill"},
+        ),
+        100_000,
+        2_007.9,
+    )
+    prefill_engine = _set_span_times_ms(
+        _span("vllm.prefill", 4, 3, "llm_request", 0, 0), 100_000, 15
+    )
+    decode = _set_span_times_ms(
+        _span(
+            "vllm-router",
+            5,
+            2,
+            "POST decode",
+            0,
+            0,
+            **{"vllm.request_phase": "decode"},
+        ),
+        100_010,
+        3_993.5,
+    )
+    relay = _set_span_times_ms(
+        _span("router-helper", 6, 5, "relay", 0, 0), 100_010, 3_500
+    )
+    decode_engine = _set_span_times_ms(
+        _span("vllm.decode", 7, 6, "llm_request", 0, 0), 100_010, 310
+    )
+    orphan = _set_span_times_ms(
+        _span("router-helper", 8, 2, "cleanup", 0, 0), 100_020, 200
+    )
+    batches = [
+        entry,
+        router,
+        prefill,
+        prefill_engine,
+        decode,
+        relay,
+        decode_engine,
+        orphan,
+    ]
+
+    client = _native_search_client(batches)
+    (row,) = await _trace_rows(client)
+    detail = await get_request_trace(client, "http://tempo", 42, _TRACE, _REQUEST)
+
+    spans = {int(span.id, 16): span for span in detail.spans}
+    assert detail.request == row
+    assert (row.duration_ms, row.outcome, row.has_engine) == (500, "success", True)
+    assert {span_id: spans[span_id].duration_ms for span_id in (2, 3, 5, 6)} == {
+        2: 326,
+        3: 15,
+        5: 310,
+        6: 310,
+    }
+    assert spans[8].duration_ms == 200
+    assert {span_id: spans[span_id].duration_ms for span_id in (1, 4, 7)} == {
+        1: 500,
+        4: 15,
+        7: 310,
+    }
+    assert max(span.start_offset_ms + span.duration_ms for span in detail.spans) == 500
+
+
+def _projection_span(
+    id, parent_id, service, start, duration, name="work", status="unset"
+):
+    return request_traces._Span(
+        id=id,
+        parent_id=parent_id,
+        name=name,
+        service=service,
+        start=start,
+        duration=duration,
+        status=status,
+        attrs={},
+    )
+
+
+@pytest.mark.parametrize(
+    ("spans", "expected"),
+    [
+        (
+            [
+                _projection_span("other", None, "router", 0, 101_000_000),
+                _projection_span(
+                    "engine", "other", "vllm", 0, 100_000_000, "llm_request"
+                ),
+            ],
+            {"other": 100_000_000},
+        ),
+        ([_projection_span("other", "missing", "router", 0, 101)], {}),
+        (
+            [
+                _projection_span("other", None, "router", 0, 100),
+                _projection_span("engine", "other", "vllm", 0, 150, "llm_request"),
+            ],
+            {},
+        ),
+        (
+            [
+                _projection_span("other", None, "router", 100, 100),
+                _projection_span("engine", "other", "vllm", 0, 50, "llm_request"),
+            ],
+            {},
+        ),
+        (
+            [
+                _projection_span("a", "b", "router", 0, 100),
+                _projection_span("b", "a", "router", 10, 100),
+                _projection_span("engine", "b", "vllm", 20, 10, "llm_request"),
+            ],
+            {"a": 30, "b": 20},
+        ),
+    ],
+    ids=[
+        "healthy-one-ms-tail",
+        "missing-parent",
+        "descendant-clock-skew",
+        "trusted-end-before-start",
+        "parent-cycle",
+    ],
+)
+def test_display_duration_clamp_handles_malformed_parent_graphs(spans, expected):
+    assert request_traces._display_durations(spans, "entry") == expected
+
+
+def test_display_duration_does_not_clamp_error_span():
+    spans = [
+        _projection_span("router", None, "router", 0, 100, status="error"),
+        _projection_span("engine", "router", "vllm", 0, 50, "llm_request"),
+    ]
+
+    assert request_traces._display_durations(spans, "entry") == {}
+
+
+@pytest.mark.asyncio
+async def test_native_router_entry_keeps_row_duration_in_detail():
+    router = _set_span_times_ms(
+        _native_request("vllm-router", 1, role="router"), 102_000, 10
+    )
+    engine = _set_span_times_ms(_native_request("vllm", 2, 1), 102_002, 3)
+    client = _native_search_client([router, engine])
+
+    (row,) = await _trace_rows(client)
+    detail = await get_request_trace(client, "http://tempo", 42, _TRACE, None)
+
+    entry = next(span for span in detail.spans if span.id == row.entry_span_id)
+    assert entry.role == "other"
+    assert entry.duration_ms == row.duration_ms == 10
 
 
 @pytest.mark.asyncio
