@@ -17,7 +17,7 @@ def migration():
         'script_location',
         str(Path(__file__).resolve().parents[2] / 'gpustack/migrations'),
     )
-    return ScriptDirectory.from_config(config).get_revision('e3a6148c0b25').module
+    return ScriptDirectory.from_config(config).get_revision('b6e37a509d24').module
 
 
 @pytest.fixture

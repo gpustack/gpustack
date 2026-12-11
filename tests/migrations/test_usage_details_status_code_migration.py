@@ -190,7 +190,11 @@ def test_backfill_maps_completed_to_200_and_everything_else_to_500(migration, di
 def test_upgrade_skips_what_already_exists(
     migration, monkeypatch, has_table, has_column
 ):
-    monkeypatch.setattr(migration, "table_exists", lambda name: has_table)
+    # Only the detail tables follow ``has_table``; no other table exists, so
+    # the bundle's other steps add nothing to the counts asserted below.
+    monkeypatch.setattr(
+        migration, "table_exists", lambda name: has_table and name in TABLES
+    )
     monkeypatch.setattr(migration, "column_exists", lambda *args: has_column)
 
     migration.upgrade()
@@ -207,7 +211,9 @@ def test_upgrade_skips_what_already_exists(
         assert not _columns_named(migration, "status_code")
         assert migration.op.execute.call_count == len(TABLES)
     else:
-        migration.op.batch_alter_table.assert_not_called()
+        # No detail table, so none of their columns lands; the bundle goes on
+        # to create the tables of its other steps, which is not at issue here.
+        assert _added_columns(migration) == []
         migration.op.execute.assert_not_called()
 
 

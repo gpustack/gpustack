@@ -55,6 +55,24 @@ Bundles the pre-release schema changes for v2.4.0:
    itself is v2.2's, built under the same name on both tables, so this
    revision neither creates nor drops it.
 
+7. Versioned PD deployments and image-backed benchmarks: the nullable
+   columns ``model_revisions.plan``, ``models.pd_revision_state``,
+   ``model_instances.pd_revision_id``, ``model_instances.adapter_state``,
+   ``runner_override_entries.artifact`` and ``benchmarks.dataset_image``,
+   and the two tables that resolve a PD router image —
+   ``router_image_sources`` and ``router_override_entries``.
+
+   The columns that interim v2.4 builds accepted are inputs here, not part
+   of the schema: the runner artifact written across
+   ``image_manifest_digest`` / ``image_index_digest`` / ``dependency_probe``
+   / ``bundles`` is folded into ``artifact``, and the Motor state in
+   ``model_instances.motor_membership_state`` into ``adapter_state``, under
+   its ``motor_v1`` namespace. The old columns are dropped once their rows
+   are carried over. A ``bundles`` entry whose version is the one the
+   dependencies pin names that dependency instead of repeating the version.
+   Downgrade discards the consolidated state with the columns it lives in;
+   v2.3 has no reader for it.
+
 Revision ID: b6e37a509d24
 Revises: f8c4a291bd65
 Create Date: 2026-11-26 10:00:00.000000
@@ -65,7 +83,10 @@ from typing import Sequence, Union
 
 from alembic import op
 import sqlalchemy as sa
+from sqlalchemy.dialects import mysql
+import sqlmodel
 
+import gpustack
 from gpustack.migrations.utils import column_exists, index_exists, table_exists
 
 revision: str = 'b6e37a509d24'
@@ -88,6 +109,29 @@ _DETAIL_TABLES = ('model_usage_details', 'model_usage_details_archive')
 _STATUS_OK = 200
 _STATUS_ERROR = 500
 
+_JSON = sa.JSON(none_as_null=True)
+_VERSIONED_DEPLOYMENT_COLUMNS = (
+    ('model_revisions', 'plan', _JSON),
+    ('models', 'pd_revision_state', _JSON),
+    ('model_instances', 'pd_revision_id', sa.Integer()),
+    ('model_instances', 'adapter_state', _JSON),
+    ('runner_override_entries', 'artifact', _JSON),
+    ('benchmarks', 'dataset_image', _JSON),
+)
+
+# Column → key in ``runner_override_entries.artifact``. Only the ones present
+# are carried over; a database that never ran an interim build has none.
+_RUNNER_LEGACY_COLUMNS = (
+    ('image_manifest_digest', 'manifest_digest', sa.String(71)),
+    ('image_index_digest', 'index_digest', sa.String(71)),
+    ('dependency_probe', 'dependency_probe', _JSON),
+    ('bundles', 'router_entrypoints', _JSON),
+)
+
+# Rows are carried over in batches, so a large table does not have to be
+# read into memory at once.
+_BATCH_SIZE = 500
+
 
 def upgrade() -> None:
     """Every step checks for its own objects first.
@@ -109,8 +153,16 @@ def upgrade() -> None:
     _upgrade_usage_details_tags()
     _upgrade_usage_details_indexes()
 
+    _upgrade_versioned_deployment_columns()
+    _consolidate_runner_artifacts()
+    _consolidate_motor_state()
+    _create_router_source_tables()
+
 
 def downgrade() -> None:
+    _drop_router_source_tables()
+    _downgrade_versioned_deployment_columns()
+
     _downgrade_usage_details_indexes()
     _downgrade_usage_details_tags()
     _downgrade_usage_details_request_method()
@@ -298,3 +350,217 @@ def _downgrade_usage_details_indexes() -> None:
             name = f'ix_{table_name}_{suffix}'
             if index_exists(table_name, name):
                 op.drop_index(name, table_name=table_name)
+
+
+def _upgrade_versioned_deployment_columns() -> None:
+    # All nullable and without a default: a row that predates the column
+    # has nothing to say about it, and the reader treats NULL as "unset".
+    for table, name, column_type in _VERSIONED_DEPLOYMENT_COLUMNS:
+        if table_exists(table) and not column_exists(table, name):
+            op.add_column(table, sa.Column(name, column_type, nullable=True))
+
+
+def _downgrade_versioned_deployment_columns() -> None:
+    for table, name, _ in reversed(_VERSIONED_DEPLOYMENT_COLUMNS):
+        if table_exists(table) and column_exists(table, name):
+            op.drop_column(table, name)
+
+
+def _batches(connection, query, identifier):
+    query = query.order_by(identifier).limit(_BATCH_SIZE)
+    batch = connection.execute(query).mappings().all()
+    while batch:
+        yield batch
+        batch = connection.execute(query.where(identifier > batch[-1]['id'])).mappings().all()
+
+
+def _compact_entrypoints(entrypoints, dependencies):
+    result = []
+    for entrypoint in entrypoints:
+        if isinstance(entrypoint, dict):
+            name = entrypoint.get('name')
+            version = entrypoint.get('version')
+            if (
+                entrypoint.get('launch_mode') in ('python_launcher', 'python_module')
+                and 'dependency' not in entrypoint
+                and isinstance(name, str)
+                and isinstance(version, str)
+                and dependencies.get(name) == version
+            ):
+                entrypoint = {**entrypoint, 'dependency': name}
+                del entrypoint['version']
+        result.append(entrypoint)
+    return result
+
+
+def _consolidate_runner_artifacts() -> None:
+    # A row that already carries an artifact was carried over by an earlier
+    # run and is left alone; one with nothing but NULLs has nothing to move.
+    table = 'runner_override_entries'
+    if not table_exists(table):
+        return
+    legacy = tuple(
+        column for column in _RUNNER_LEGACY_COLUMNS if column_exists(table, column[0])
+    )
+    if not legacy:
+        return
+
+    entries = sa.table(
+        table,
+        sa.column('id', sa.Integer()),
+        sa.column('dependencies', _JSON),
+        sa.column('artifact', _JSON),
+        *(sa.column(name, column_type) for name, _, column_type in legacy),
+    )
+    connection = op.get_bind()
+    statement = (
+        entries.update()
+        .where(entries.c.id == sa.bindparam('row_id'))
+        .values(artifact=sa.bindparam('new_artifact'))
+    )
+    for batch in _batches(connection, sa.select(entries), entries.c.id):
+        updates = []
+        for row in batch:
+            if row['artifact'] is not None:
+                continue
+            artifact = {
+                key: row[name] for name, key, _ in legacy if row[name] is not None
+            }
+            if not artifact:
+                continue
+            if 'router_entrypoints' in artifact:
+                artifact['router_entrypoints'] = _compact_entrypoints(
+                    artifact['router_entrypoints'], row['dependencies'] or {}
+                )
+            updates.append({'row_id': row['id'], 'new_artifact': artifact})
+        if updates:
+            connection.execute(statement, updates)
+
+    for name, _, _ in legacy:
+        op.drop_column(table, name)
+
+
+def _consolidate_motor_state() -> None:
+    # The Motor state moves under ``motor_v1`` in the adapter state. A state
+    # already there is the newer one and wins: the old column only holds what
+    # an interim build last wrote.
+    table = 'model_instances'
+    if not table_exists(table) or not column_exists(table, 'motor_membership_state'):
+        return
+    instances = sa.table(
+        table,
+        sa.column('id', sa.Integer()),
+        sa.column('motor_membership_state', _JSON),
+        sa.column('adapter_state', _JSON),
+    )
+    connection = op.get_bind()
+    query = sa.select(instances).where(instances.c.motor_membership_state.is_not(None))
+    statement = (
+        instances.update()
+        .where(instances.c.id == sa.bindparam('row_id'))
+        .values(adapter_state=sa.bindparam('new_state'))
+    )
+    for batch in _batches(connection, query, instances.c.id):
+        updates = []
+        for row in batch:
+            legacy = row['motor_membership_state']
+            current = row['adapter_state']
+            if legacy is not None and (current is None or 'motor_v1' not in current):
+                updates.append(
+                    {
+                        'row_id': row['id'],
+                        'new_state': {'motor_v1': legacy, **(current or {})},
+                    }
+                )
+        if updates:
+            connection.execute(statement, updates)
+    op.drop_column(table, 'motor_membership_state')
+
+
+def _create_router_source_tables() -> None:
+    _create_router_override_entries()
+    _create_router_image_sources()
+
+
+def _create_router_index(table, name, columns, unique):
+    with op.batch_alter_table(table, schema=None) as batch_op:
+        batch_op.create_index(batch_op.f(name), columns, unique=unique)
+
+
+def _create_router_override_entries() -> None:
+    table = 'router_override_entries'
+    index = 'ix_router_override_entries_service'
+    preexisting = table_exists(table)
+    if not preexisting:
+        op.create_table(
+            table,
+            sa.Column('created_at', gpustack.schemas.common.UTCDateTime(), nullable=False),
+            sa.Column('updated_at', gpustack.schemas.common.UTCDateTime(), nullable=False),
+            sa.Column('deleted_at', gpustack.schemas.common.UTCDateTime(), nullable=True),
+            sa.Column('service', sqlmodel.sql.sqltypes.AutoString(), nullable=False),
+            sa.Column(
+                'service_version', sqlmodel.sql.sqltypes.AutoString(), nullable=False
+            ),
+            sa.Column('variant', sqlmodel.sql.sqltypes.AutoString(), nullable=False),
+            sa.Column('platform', sqlmodel.sql.sqltypes.AutoString(), nullable=False),
+            sa.Column('docker_image', sa.Text(), nullable=False),
+            sa.Column('deprecated', sa.Boolean(), nullable=False),
+            sa.Column('artifact', _JSON, nullable=True),
+            sa.Column('source_name', sqlmodel.sql.sqltypes.AutoString(), nullable=False),
+            sa.Column('source_type', sqlmodel.sql.sqltypes.AutoString(), nullable=False),
+            sa.Column('owner_principal_id', sa.Integer(), nullable=True),
+            sa.Column('id', sa.Integer(), nullable=False),
+            sa.PrimaryKeyConstraint('id'),
+        )
+    # A table created just above cannot carry its index; a pre-existing one
+    # is probed, since a development database may have created it without.
+    if not preexisting or not index_exists(table, index):
+        _create_router_index(table, index, ['service'], unique=False)
+
+
+def _create_router_image_sources() -> None:
+    table = 'router_image_sources'
+    index = 'ix_router_image_sources_name'
+    preexisting = table_exists(table)
+    if not preexisting:
+        op.create_table(
+            table,
+            sa.Column('created_at', gpustack.schemas.common.UTCDateTime(), nullable=False),
+            sa.Column('updated_at', gpustack.schemas.common.UTCDateTime(), nullable=False),
+            sa.Column('deleted_at', gpustack.schemas.common.UTCDateTime(), nullable=True),
+            sa.Column('name', sqlmodel.sql.sqltypes.AutoString(), nullable=False),
+            sa.Column('source_type', sqlmodel.sql.sqltypes.AutoString(), nullable=False),
+            sa.Column(
+                'content',
+                sa.Text().with_variant(mysql.LONGTEXT(), 'mysql'),
+                nullable=True,
+            ),
+            sa.Column('url', sqlmodel.sql.sqltypes.AutoString(), nullable=True),
+            sa.Column('content_hash', sqlmodel.sql.sqltypes.AutoString(), nullable=True),
+            sa.Column('remote_hash', sqlmodel.sql.sqltypes.AutoString(), nullable=True),
+            sa.Column('enabled', sa.Boolean(), nullable=False),
+            sa.Column('auto_update_hours', sa.Integer(), nullable=False),
+            sa.Column('owner_principal_id', sa.Integer(), nullable=True),
+            sa.Column('id', sa.Integer(), nullable=False),
+            sa.PrimaryKeyConstraint('id'),
+        )
+    if not preexisting or not index_exists(table, index):
+        _create_router_index(table, index, ['name'], unique=True)
+
+
+def _drop_router_source_tables() -> None:
+    if table_exists('router_image_sources'):
+        if index_exists('router_image_sources', 'ix_router_image_sources_name'):
+            with op.batch_alter_table('router_image_sources', schema=None) as batch_op:
+                batch_op.drop_index(batch_op.f('ix_router_image_sources_name'))
+        op.drop_table('router_image_sources')
+
+    if table_exists('router_override_entries'):
+        if index_exists(
+            'router_override_entries', 'ix_router_override_entries_service'
+        ):
+            with op.batch_alter_table(
+                'router_override_entries', schema=None
+            ) as batch_op:
+                batch_op.drop_index(batch_op.f('ix_router_override_entries_service'))
+        op.drop_table('router_override_entries')
