@@ -174,6 +174,10 @@ vllm serve Qwen/Qwen3.5-0.8B --tensor-parallel-size=2 --max-model-len=8192 --lor
 
 4. 单击 "Save" 提交。
 
+!!! note
+
+    使用托管路由时，镜像需包含 `sglang-router` 0.3.2。GPUStack 在存在依赖元数据时校验 `sglang-router` 版本，无依赖元数据时尝试启动。
+
 ## 删除自定义推理后端 { #delete-custom-inference-backend }
 
 1. 在 Inference Backend 页面找到目标后端，从卡片右上角的下拉菜单中选择 "Delete"。

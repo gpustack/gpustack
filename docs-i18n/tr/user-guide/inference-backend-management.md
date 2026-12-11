@@ -174,6 +174,10 @@ Bunlar aslında "topluluk" kaynak etiketine sahip özel arka uçlardır ve manue
 
 4. Göndermek için "Kaydet"e tıklayın.
 
+!!! note
+
+    Yönetilen yönlendirme için imajda `sglang-router` 0.3.2 bulunmalıdır. GPUStack, bağımlılık meta verileri mevcut olduğunda `sglang-router` sürümünü doğrular ve meta veriler mevcut olmadığında başlatmayı dener.
+
 ## Özel Çıkarım Arka Ucunu Sil { #delete-custom-inference-backend }
 
 1. Çıkarım Arka Uç sayfasında hedef arka ucu bulun ve kartın sağ üst açılır menüsünden "Sil"i seçin.
