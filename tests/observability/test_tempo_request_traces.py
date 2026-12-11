@@ -1395,18 +1395,18 @@ async def test_candidate_filters_preserve_gateway_and_native_identity_paths(
 
 
 @pytest.mark.parametrize("outcome", ["error", "cancelled"])
-def test_outcome_prefilter_scopes_to_platform_or_non_platform_native_spans(outcome):
+def test_outcome_prefilter_scopes_to_platform_or_native_entry_spans(outcome):
     query = request_traces._search_query(42, None, outcome=outcome)
     for service in sorted(request_traces._PLATFORM):
         assert f'resource.service.name="{service}"' in query
-        assert f'trace:rootService!="{service}"' in query
+    assert "trace:rootService" not in query
     assert 'name="llm_request"' in query
     assert len(query.encode()) <= request_traces._MAX_TRACEQL_BYTES
 
 
 @pytest.mark.asyncio
-async def test_error_prefilter_excludes_gateway_200_engine_errors_on_first_page():
-    def gateway_ok_engine_error_batches(trace):
+async def test_error_prefilter_excludes_internal_engine_span_errors_on_first_page():
+    def gateway_ok_internal_error_batches(trace):
         trace_num = int(trace["traceID"], 16)
         start = int(trace["startTimeUnixNano"]) // _NS
         gateway = _span(
@@ -1426,35 +1426,35 @@ async def test_error_prefilter_excludes_gateway_200_engine_errors_on_first_page(
             "startTimeUnixNano"
         ]
         engine = _native_request("vllm", 2, 1, model_id=42)
-        engine["scopeSpans"][0]["spans"][0]["status"] = {"code": "STATUS_CODE_ERROR"}
-        return [gateway, engine]
+        internal = _span("vllm", 3, 2, "stream_chunk", start, 1)
+        internal["resource"] = engine["resource"]
+        internal["scopeSpans"][0]["spans"][0]["status"] = {"code": "STATUS_CODE_ERROR"}
+        return [gateway, engine, internal]
 
-    def native_error_batches(trace):
-        engine = _native_request("vllm", 2, None, model_id=42)
+    def continued_native_error_batches(trace):
+        start = int(trace["startTimeUnixNano"]) // _NS
+        unrelated_root = _span("gpustack.server", 1, None, "GET /v2/models", start, 2)
+        engine = _native_request("vllm", 2, 1, model_id=42)
         engine["scopeSpans"][0]["spans"][0]["startTimeUnixNano"] = trace[
             "startTimeUnixNano"
         ]
         engine["scopeSpans"][0]["spans"][0]["status"] = {"code": "STATUS_CODE_ERROR"}
-        return [engine]
+        return [unrelated_root, engine]
 
     candidates = [_candidate(i, 102 * _NS + i) for i in range(121, 0, -1)]
     traces = {}
     for trace in candidates:
         trace_num = int(trace["traceID"], 16)
         if trace_num > 11:
-            traces[trace["traceID"]] = gateway_ok_engine_error_batches(trace)
+            traces[trace["traceID"]] = gateway_ok_internal_error_batches(trace)
         elif trace_num == 11:
-            traces[trace["traceID"]] = native_error_batches(trace)
+            traces[trace["traceID"]] = continued_native_error_batches(trace)
         else:
             traces[trace["traceID"]] = _candidate_batches(trace, status=500)
 
     def matches_scoped_error_query(query, batches):
         spans = request_traces._detail_spans({"batches": batches})
-        root = next(span for span in spans if span.parent_id is None)
-        scoped = (
-            'resource.service.name="gpustack.higress"' in query
-            and 'trace:rootService!="gpustack.higress"' in query
-        )
+        scoped = 'resource.service.name="gpustack.higress"' in query
         for span in spans:
             is_error = (
                 span.status == "error"
@@ -1466,10 +1466,7 @@ async def test_error_prefilter_excludes_gateway_200_engine_errors_on_first_page(
                 return True
             if span.service in request_traces._PLATFORM:
                 return True
-            if (
-                span.native_source is not None
-                and root.service not in request_traces._PLATFORM
-            ):
+            if span.native_source is not None:
                 return True
         return False
 

@@ -673,10 +673,7 @@ def _search_query(
         platform_service = "||".join(
             f'resource.service.name="{service}"' for service in sorted(_PLATFORM)
         )
-        not_platform_root = "&&".join(
-            f'trace:rootService!="{service}"' for service in sorted(_PLATFORM)
-        )
-        outcome_scope = f"({platform_service})||({native_entry}&&{not_platform_root})"
+        outcome_scope = f"({platform_service})||({native_entry})"
         query = f"({query})&&{{({outcome_scope})&&({'||'.join(conditions)})}}"
     hint = " with (most_recent=true)"
     if identifier and len((query + hint).encode()) > _MAX_TRACEQL_BYTES:
