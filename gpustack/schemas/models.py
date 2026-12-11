@@ -130,8 +130,12 @@ class SpeculativeAlgorithmEnum(str, Enum):
 
 
 class GPUSelector(BaseModel):
+    """Selects specific worker GPUs for manual scheduling."""
+
     # format of each element: "worker_name:device:gpu_index", example: "worker1:cuda:0"
     gpu_ids: Optional[List[str]] = None
+    # Number of GPUs allocated per replica from ``gpu_ids``. Requires ``gpu_ids``
+    # unless paired with ``gpu_type_selector``.
     gpus_per_replica: Optional[int] = None
 
 

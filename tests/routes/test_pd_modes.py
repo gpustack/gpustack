@@ -365,3 +365,145 @@ def test_the_classified_router_parts_survive_the_endpoint():
         assert [a.options for a in served.tunable_args] == [
             a.options for a in router.tunable_args
         ], mode.name
+
+
+@pytest.mark.asyncio
+async def test_pd_preview_and_commit_forward_stored_for_unchanged_count_only_role(
+    config, monkeypatch
+):
+    from gpustack.api.tenant import TenantContext
+    from gpustack.routes import models, pd_modes
+    from gpustack.schemas.models import (
+        DisaggregationSpec,
+        GPUSelector,
+        Model,
+        ModelUpdate,
+        PDCommitContext,
+        RoleSpec,
+        SourceEnum,
+    )
+    from gpustack.schemas.pd_mode_resolution import PDDeploymentResolveRequest
+    from gpustack.schemas.principals import OrgRole, Principal, PrincipalType
+    from gpustack.server.pd import plan_commit as pd_plan_commit
+    from gpustack.server.pd.mode_resolver import resolve_pd_deployment
+    from tests.pd_role_catalog import role_catalog
+
+    count_only = GPUSelector(gpu_ids=None, gpus_per_replica=8)
+    model = Model(
+        id=7,
+        name="legacy-pd",
+        owner_principal_id=12,
+        cluster_id=3,
+        source=SourceEnum.LOCAL_PATH,
+        local_path="/model",
+        backend="vLLM",
+        backend_version="0.30.0",
+        replicas=1,
+        distributed_inference_across_workers=True,
+        disaggregation=DisaggregationSpec(mode="vllm-ascend-mooncake", topology="pd"),
+        roles=[
+            RoleSpec(name="prefill", replicas=1, gpu_selector=count_only),
+            RoleSpec(name="decode", replicas=1),
+            RoleSpec(name="router", replicas=1, backend="MindIE-Motor"),
+        ],
+    )
+    cluster = SimpleNamespace(id=3, owner_principal_id=12, deleted_at=None)
+    ctx = TenantContext(
+        user=Principal(id=22, kind=PrincipalType.USER),
+        is_platform_admin=False,
+        current_principal_id=12,
+        org_role=OrgRole.OWNER,
+    )
+    engine = SimpleNamespace(
+        backend="cann",
+        backend_variant="910b",
+        service_version="0.30.0",
+        platform="linux/arm64",
+        docker_image="example/runner:cann-vllm0.30.0",
+        image_manifest_digest="sha256:" + "b" * 64,
+        dependencies={"mooncake-transfer-engine": "0.3.11.post1"},
+    )
+
+    async def resolve(
+        _session, deployment, *, owner_principal_id, cluster_id, stored=None, **_kwargs
+    ):
+        assert (owner_principal_id, cluster_id) == (12, 3)
+        return resolve_pd_deployment(
+            deployment,
+            {"ascend"},
+            {},
+            {"vLLM": [engine]},
+            role_catalog=role_catalog(),
+            stored=stored,
+        )
+
+    monkeypatch.setattr(Model, "one_by_id", AsyncMock(return_value=model))
+    monkeypatch.setattr(pd_modes.Cluster, "one_by_id", AsyncMock(return_value=cluster))
+    monkeypatch.setattr(pd_modes, "load_pd_deployment_resolution", resolve)
+    monkeypatch.setattr(pd_plan_commit, "load_pd_deployment_resolution", resolve)
+    context = PDCommitContext(expected_saved_revision=1)
+    monkeypatch.setattr(pd_modes, "pd_commit_context", AsyncMock(return_value=context))
+    monkeypatch.setattr(models, "pd_commit_context", AsyncMock(return_value=context))
+
+    # Stopping (or editing unrelated fields) while keeping the stored selector resolves and commits.
+    draft = {
+        "name": "legacy-pd",
+        "cluster_id": 3,
+        "source": "local_path",
+        "local_path": "/model",
+        "backend": "vLLM",
+        "backend_version": "0.30.0",
+        "replicas": 0,
+        "disaggregation": {"mode": "vllm-ascend-mooncake", "topology": "pd"},
+        "roles": [
+            {
+                "name": "prefill",
+                "replicas": 1,
+                "gpu_selector": {"gpu_ids": None, "gpus_per_replica": 8},
+            },
+            {"name": "decode", "replicas": 1},
+            {"name": "router", "replicas": 1, "backend": "MindIE-Motor"},
+        ],
+    }
+    preview = await pd_modes.resolve_pd_deployment(
+        None,
+        ctx,
+        PDDeploymentResolveRequest.model_validate({"model_id": 7, "deployment": draft}),
+    )
+    assert preview.status == "satisfied"
+    assert preview.preview_token
+
+    update = ModelUpdate.model_validate(
+        {
+            **draft,
+            "pd_plan_commit": {
+                **preview.commit_context.model_dump(),
+                "preview_token": preview.preview_token,
+            },
+        }
+    )
+    plan = await models._confirm_pd_model_update(None, ctx, model, update)
+    assert plan is not None
+
+    # Changing the count-only selector fails resolution with invalid_roles.
+    changed_draft = {
+        **draft,
+        "roles": [
+            {
+                "name": "prefill",
+                "replicas": 1,
+                "gpu_selector": {"gpu_ids": None, "gpus_per_replica": 4},
+            },
+            {"name": "decode", "replicas": 1},
+            {"name": "router", "replicas": 1, "backend": "MindIE-Motor"},
+        ],
+    }
+    rejected = await pd_modes.resolve_pd_deployment(
+        None,
+        ctx,
+        PDDeploymentResolveRequest.model_validate(
+            {"model_id": 7, "deployment": changed_draft}
+        ),
+    )
+    assert rejected.status == "mismatch"
+    assert any(r.code == "invalid_roles" for r in rejected.reasons)
