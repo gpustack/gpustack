@@ -39,6 +39,7 @@ from gpustack.utils.model_instance_workers import (
 )
 from gpustack.schemas.model_routes import (
     ModelRoute,
+    ModelRouteTarget,
     MyModel,
     effective_route_name,
 )
@@ -218,6 +219,33 @@ async def _capture_image_request_params(
     )
 
 
+async def _attribute_unavailable_route(
+    session: AsyncSession, model_route: ModelRoute
+) -> None:
+    """Attribute an unavailable route when all of its live targets share a model."""
+    span = current_inference_span()
+    if not span.is_recording() or getattr(model_route, "deleted_at", None) is not None:
+        return
+
+    try:
+        route_targets = await ModelRouteTarget.all_by_fields(
+            session,
+            fields={"route_id": model_route.id, "deleted_at": None},
+        )
+    except Exception:
+        logger.warning(
+            "Failed to load targets for unavailable model route %s",
+            model_route.id,
+            exc_info=True,
+        )
+        return
+
+    model_ids = [target.model_id for target in route_targets]
+    if model_ids and all(model_id == model_ids[0] for model_id in model_ids):
+        if model_ids[0] is not None:
+            span.set_attribute("gpustack.model_id", model_ids[0])
+
+
 async def proxy_request_by_model(
     request: Request,
     user: CurrentUserDep,
@@ -263,11 +291,13 @@ async def proxy_request_by_model(
             # misses /healthz does that to every model on it; a group with a
             # role at zero ready members does it too). 404 would tell the
             # caller a deployed model is gone and not to retry, so split them.
-            if await model_route_service.get_by_name(model_name) is None:
+            model_route = await model_route_service.get_by_name(model_name)
+            if model_route is None:
                 raise NotFoundException(
                     message="Model not found",
                     is_openai_exception=True,
                 )
+            await _attribute_unavailable_route(session, model_route)
             raise ServiceUnavailableException(
                 message="No running instances available",
                 is_openai_exception=True,
