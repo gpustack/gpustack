@@ -66,7 +66,7 @@ from gpustack.schemas.users import AuthProviderEnum, User
 from gpustack.schemas.clusters import Cluster
 from gpustack.schemas.workers import Worker, WorkerStateEnum
 from gpustack import envs
-from gpustack.utils.network import is_offline
+from gpustack.utils.network import is_heartbeat_offline
 from gpustack.utils.name import router_recovery_workload_name
 from gpustack.server.cache import (
     delete_cache_by_key,
@@ -1866,9 +1866,9 @@ class ModelInstanceService:
                     allow_maintenance_offline
                     and worker.state == WorkerStateEnum.MAINTENANCE
                 )
-                or not is_offline(
-                    worker.heartbeat_time, envs.WORKER_HEARTBEAT_GRACE_PERIOD
-                )[0]
+                or not is_heartbeat_offline(worker, envs.WORKER_HEARTBEAT_GRACE_PERIOD)[
+                    0
+                ]
             )
             and (
                 not worker.unreachable
@@ -2384,9 +2384,7 @@ class ModelInstanceService:
             if worker.deleted_at is None
             and not worker.unreachable
             and worker.state != WorkerStateEnum.UNREACHABLE
-            and not is_offline(
-                worker.heartbeat_time, envs.WORKER_HEARTBEAT_GRACE_PERIOD
-            )[0]
+            and not is_heartbeat_offline(worker, envs.WORKER_HEARTBEAT_GRACE_PERIOD)[0]
         }
         return [
             instance
