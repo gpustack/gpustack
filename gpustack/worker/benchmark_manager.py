@@ -672,8 +672,9 @@ class BenchmarkManager:
                 except FileNotFoundError:
                     continue
 
-            fallback_registry = registration.determine_default_registry(
-                self._config.system_default_container_registry
+            fallback_registry = await asyncio.to_thread(
+                registration.determine_default_registry,
+                self._config.system_default_container_registry,
             )
             process = multiprocessing.Process(
                 target=BenchmarkManager._launch_benchmark,

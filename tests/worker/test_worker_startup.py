@@ -142,5 +142,6 @@ def test_determine_default_registry_short_circuits_and_respects_override(monkeyp
     assert probed == []
 
     assert registration.determine_default_registry(None) is None
+    assert registration.determine_default_registry("") is None
     assert probed == ["https://registry-1.docker.io"]
     registration.cache.clear()
