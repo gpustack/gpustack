@@ -292,13 +292,13 @@ GPUStack は、モデルの推論性能を最適化するために、次の設�
 
 ### 拡張 KV キャッシュ { #extended-kv-cache }
 
-拡張 KV キャッシュを有効にすると、KV キャッシュを CPU メモリまたはリモートストレージにオフロードできます。GPU メモリが限られており、長いコンテキストが必要な構成で特に役立ちます。内部では GPUStack が、選択したバックエンドとフレームワークがサポートする KV キャッシュのオフロードを設定します。vLLM のネイティブ CPU オフロードコネクター（`SimpleCPUOffloadConnector`）、HiCache、または [LMCache](https://github.com/LMCache/LMCache) のような共有キャッシュサービスが該当します。
+拡張 KV キャッシュを有効にすると、KV キャッシュを CPU メモリまたはリモートストレージにオフロードできます。GPU メモリが限られており、長いコンテキストが必要な構成で特に役立ちます。内部では GPUStack が、選択したバックエンドとフレームワークがサポートする KV キャッシュのオフロードを設定します。vLLM のネイティブ CPU オフロード、HiCache、または [LMCache](https://github.com/LMCache/LMCache) のような共有キャッシュサービスが該当します。
 
 利用可能なオプションは次のとおりです。
 
 - **RAM と VRAM の比率**: KV キャッシュに使用する、GPU VRAM に対するシステム RAM の比率です。たとえば、2.0 は RAM 内のキャッシュサイズを GPU VRAM の 2 倍にできることを意味します。
 - **最大 RAM サイズ**: システムメモリに保存する KV キャッシュの最大サイズ（GiB）です。設定すると、`RAM-to-VRAM Ratio` より優先されます。
-- **キャッシュチャンクのサイズ**: KV キャッシュのチャンクあたりのトークン数です。ローカルモードの vLLM には適用されません。`SimpleCPUOffloadConnector` は KV ブロック全体をオフロードし、エンジンのブロックサイズで再利用するためです。
+- **キャッシュチャンクのサイズ**: KV キャッシュのチャンクあたりのトークン数です。vLLM のネイティブ CPU オフロード（CUDA/ROCm 上の vLLM v0.33.0 以降および CANN 上の vLLM Ascend）はエンジンのブロックサイズで KV ブロック全体をオフロードするため、適用されません。
 
 この機能が利用できるのは、特定のバックエンドとフレームワークだけです。
 
@@ -309,7 +309,7 @@ GPUStack は、モデルの推論性能を最適化するために、次の設�
 | vLLM    | CUDA, ROCm, CANN |
 | SGLang  | CUDA, ROCm, CANN |
 
-vLLM のローカル拡張 KV キャッシュは、CUDA/ROCm（vLLM v0.30.0 以降。それ以前のバージョンは引き続き `LMCacheConnectorV1` を使用）および CANN（vLLM Ascend v0.21.0 以降、Atlas 300I Duo / 310P を除く）で `SimpleCPUOffloadConnector` を使用します。`SimpleCPUOffloadConnector` ではプレフィックスキャッシュを有効にしておく必要があり（`--no-enable-prefix-caching` は非対応）、パイプライン並列を使用する場合は vLLM v0.33.0 以降が必要です。
+CANN で vLLM のローカル拡張 KV キャッシュを使用するには vLLM Ascend v0.21.0 以降が必要で（Atlas 300I Duo / 310P を除く）、CANN でパイプライン並列を使用する場合は vLLM Ascend v0.33.0 以降が必要です。プレフィックスキャッシュは有効にしたままにしてください（`--no-enable-prefix-caching` を指定しないでください）。
 
 ## スケジューリング設定 { #scheduling-configuration }
 

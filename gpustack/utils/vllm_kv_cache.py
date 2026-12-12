@@ -25,14 +25,15 @@ from gpustack.utils.vllm_topology import (
 # from 0.21.0 onward.
 ASCEND_LOCAL_KV_CACHE_MIN_VERSION = "0.21.0"
 
-# Upstream CUDA/ROCm SimpleCPUOffloadConnector becomes usable from vLLM 0.30.0
-# (carries both the GPU->CPU store-race fix, vLLM #46278, and the eager-mode
-# BlockPool registration/flush fix, vLLM #53532). Earlier CUDA/ROCm releases
-# continue to use LMCacheConnectorV1 for backward compatibility.
-VLLM_SIMPLE_CPU_OFFLOAD_MIN_VERSION = "0.30.0"
+# Upstream CUDA/ROCm SimpleCPUOffloadConnector carries the cross-stream sync
+# fix (vLLM #46278), eager-mode BlockPool registration/flush fix (vLLM #53532),
+# and uneven pipeline-stage block-count alignment (vLLM #52921) from vLLM
+# 0.33.0 onward. Earlier CUDA/ROCm releases continue to use LMCacheConnectorV1
+# for backward compatibility.
+VLLM_SIMPLE_CPU_OFFLOAD_MIN_VERSION = "0.33.0"
 
 # Uneven pipeline stages can allocate different CPU offload block counts on
-# vLLM 0.30-0.32 and trigger out-of-bounds KV copies; worker block-count
+# vLLM < 0.33.0 and trigger out-of-bounds KV copies; worker block-count
 # alignment landed in vLLM 0.33.0 (vLLM #52921).
 VLLM_SIMPLE_CPU_OFFLOAD_PP_MIN_VERSION = "0.33.0"
 
@@ -69,7 +70,7 @@ def uses_vllm_simple_cpu_offload_connector(
     """Whether local extended KV cache uses SimpleCPUOffloadConnector on this target.
 
     Ascend always uses ``SimpleCPUOffloadConnector``. NVIDIA and AMD use it
-    from vLLM ``0.30.0`` onward (and when the engine version is unknown, such as
+    from vLLM ``0.33.0`` onward (and when the engine version is unknown, such as
     custom images), while keeping ``LMCacheConnectorV1`` for older releases.
     """
     if not is_vllm_local_kv_cache_vendor_supported(vendor):

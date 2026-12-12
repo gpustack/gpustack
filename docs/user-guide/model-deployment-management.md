@@ -291,13 +291,13 @@ GPUStack provides the following configuration options to optimize model inferenc
 
 ### Extended KV Cache
 
-You can enable extended KV cache to offload the KV cache to CPU memory or remote storage. This feature is particularly useful for setups with limited GPU memory requiring long context lengths. Under the hood, GPUStack configures the KV cache offloading that the selected backend and framework support, such as vLLM's native CPU offload connector (`SimpleCPUOffloadConnector`), HiCache, or a shared cache service like [LMCache](https://github.com/LMCache/LMCache).
+You can enable extended KV cache to offload the KV cache to CPU memory or remote storage. This feature is particularly useful for setups with limited GPU memory requiring long context lengths. Under the hood, GPUStack configures the KV cache offloading that the selected backend and framework support, such as vLLM's native CPU offload, HiCache, or a shared cache service like [LMCache](https://github.com/LMCache/LMCache).
 
 Available options:
 
 - **RAM-to-VRAM Ratio**: The ratio of system RAM to GPU VRAM used for KV cache. For example, 2.0 means the cache in RAM can be twice as large as the GPU VRAM.
 - **Maximum RAM Size**: The maximum size of the KV cache stored in system memory (GiB). If set, this value overrides `RAM-to-VRAM Ratio`.
-- **Size of Cache Chunks**: Number of tokens per KV cache chunk. Not applicable to vLLM in local mode, where `SimpleCPUOffloadConnector` offloads whole KV blocks and reuses them at the engine's block size.
+- **Size of Cache Chunks**: Number of tokens per KV cache chunk. Not applicable to vLLM's native CPU offload (vLLM v0.33.0 or later on CUDA/ROCm, and vLLM Ascend on CANN), which offloads whole KV blocks at the engine's block size.
 
 This feature works for certain backends and frameworks only.
 
@@ -308,7 +308,7 @@ This feature works for certain backends and frameworks only.
 | vLLM    | CUDA, ROCm, CANN |
 | SGLang  | CUDA, ROCm, CANN |
 
-Local extended KV cache with vLLM uses `SimpleCPUOffloadConnector` on CUDA/ROCm (vLLM v0.30.0 or later; earlier releases continue to use `LMCacheConnectorV1`) and on CANN (vLLM Ascend v0.21.0 or later, excluding Atlas 300I Duo / 310P). With `SimpleCPUOffloadConnector`, prefix caching must remain enabled (`--no-enable-prefix-caching` is not supported) and pipeline parallelism requires vLLM v0.33.0 or later.
+Local extended KV cache with vLLM on CANN requires vLLM Ascend v0.21.0 or later (excluding Atlas 300I Duo / 310P), and pipeline parallelism on CANN requires vLLM Ascend v0.33.0 or later. Keep prefix caching enabled (do not pass `--no-enable-prefix-caching`).
 
 ## Scheduling Configuration
 

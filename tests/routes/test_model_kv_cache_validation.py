@@ -1073,12 +1073,12 @@ async def test_cache_version_checks_follow_role_backend_ownership(
 @pytest.mark.parametrize(
     'backend_version, params, allowed',
     [
-        ('0.34.0', ['--no-enable-prefix-caching'], False),
+        ('0.33.0', ['--no-enable-prefix-caching'], False),
         ('0.34.0', ['--enable-prefix-caching=false'], False),
         (None, ['--no-enable-prefix-caching'], False),
         ('0.34.0', ['--no-enable-prefix-caching', '--enable-prefix-caching'], True),
         ('0.34.0', ['--enable-prefix-caching'], True),
-        ('0.29.0', ['--no-enable-prefix-caching'], True),
+        ('0.32.0', ['--no-enable-prefix-caching'], True),
     ],
 )
 async def test_local_vllm_kv_cache_rejects_disabled_prefix_caching(

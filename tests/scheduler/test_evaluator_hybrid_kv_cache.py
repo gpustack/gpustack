@@ -222,8 +222,9 @@ async def test_unreadable_config_reports_nothing(monkeypatch):
 @pytest.mark.parametrize(
     "vendor, backend_version",
     [
-        ("nvidia", "0.30.0"),
+        ("nvidia", "0.33.0"),
         ("nvidia", "0.34.0"),
+        ("amd", "0.33.0"),
         ("amd", "0.34.0"),
         ("ascend", "0.23.0"),
         ("ascend", None),
@@ -233,7 +234,7 @@ async def test_local_mode_on_simple_cpu_offload_reports_nothing(
     monkeypatch, vendor, backend_version
 ):
     """vLLM local extended KV cache uses SimpleCPUOffloadConnector on Ascend
-    and on CUDA/ROCm >= 0.30.0, which supports vLLM's hybrid memory allocator."""
+    and on CUDA/ROCm >= 0.33.0, which supports vLLM's hybrid memory allocator."""
     _patch_config_unreachable(monkeypatch)
 
     compatible, messages = await evaluator.evaluate_hybrid_model_kv_cache(
@@ -245,26 +246,26 @@ async def test_local_mode_on_simple_cpu_offload_reports_nothing(
 
 @pytest.mark.asyncio
 async def test_local_mode_on_legacy_lmcache_version_is_refused(monkeypatch):
-    """CUDA/ROCm vLLM < 0.30.0 retains LMCacheConnectorV1, which does not
+    """CUDA/ROCm vLLM < 0.33.0 retains LMCacheConnectorV1, which does not
     support vLLM's hybrid memory allocator."""
     _patch_config(monkeypatch)
 
     compatible, messages = await evaluator.evaluate_hybrid_model_kv_cache(
-        None, _model(_local(), backend_version="0.29.0"), [_worker("nvidia")]
+        None, _model(_local(), backend_version="0.32.0"), [_worker("nvidia")]
     )
 
     assert compatible is False
     assert "cannot run with the local extended KV cache" in messages[0]
-    assert "0.30.0" in messages[0]
+    assert "0.33.0" in messages[0]
     assert evaluator.HYBRID_MODEL_DOC_URL in messages[0]
 
 
 @pytest.mark.asyncio
 async def test_local_mode_auto_on_old_cuda_runtime_is_refused_for_hybrid(monkeypatch):
-    """Auto on CUDA 12.8 resolves to vLLM 0.17.1 (< 0.30.0, legacy LMCache)."""
+    """Auto on CUDA 12.9 resolves to vLLM 0.32.0 (< 0.33.0, legacy LMCache)."""
     _patch_config(monkeypatch)
     worker = _worker(
-        "nvidia", runtime_version="12.8", labels={"os": "linux", "arch": "amd64"}
+        "nvidia", runtime_version="12.9", labels={"os": "linux", "arch": "amd64"}
     )
 
     compatible, messages = await evaluator.evaluate_hybrid_model_kv_cache(

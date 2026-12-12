@@ -104,17 +104,14 @@ def test_ascend_backend_version_below_floor_is_reported():
     "gpu, backend_version, supported",
     [
         # Pipeline parallelism on SimpleCPUOffloadConnector requires vLLM >= 0.33.0.
-        (("nvidia", None), "0.30.0", False),
-        (("nvidia", None), "0.32.0", False),
-        (("amd", None), "0.32.0", False),
         (("ascend", "Ascend910B3"), "0.32.0", False),
+        (("ascend", "Ascend910B3"), "0.33.0", True),
         (("nvidia", None), "0.33.0", True),
         (("nvidia", None), "0.34.0", True),
         (("amd", None), "0.33.0", True),
-        (("ascend", "Ascend910B3"), "0.33.0", True),
-        # Earlier CUDA/ROCm releases (< 0.30.0) use legacy LMCacheConnectorV1.
-        (("nvidia", None), "0.29.0", True),
-        (("amd", None), "0.29.0", True),
+        # Earlier CUDA/ROCm releases (< 0.33.0) use legacy LMCacheConnectorV1.
+        (("nvidia", None), "0.32.0", True),
+        (("amd", None), "0.32.0", True),
     ],
 )
 @pytest.mark.parametrize("pp_args", [["--pipeline-parallel-size", "2"], ["-pp", "2"]])
@@ -138,7 +135,7 @@ def test_pipeline_parallel_requires_vllm_0_33_for_simple_cpu_offload(
     [
         (("nvidia", None), "0.34.0", ["--no-enable-prefix-caching"], True),
         (("nvidia", None), "0.34.0", ["--enable-prefix-caching=false"], True),
-        (("amd", None), "0.30.0", ["--no-enable-prefix-caching"], True),
+        (("amd", None), "0.33.0", ["--no-enable-prefix-caching"], True),
         (("ascend", "Ascend910B3"), "0.23.0", ["--no-enable-prefix-caching"], True),
         # Last-wins override re-enabling prefix caching is allowed.
         (
@@ -147,8 +144,8 @@ def test_pipeline_parallel_requires_vllm_0_33_for_simple_cpu_offload(
             ["--no-enable-prefix-caching", "--enable-prefix-caching"],
             False,
         ),
-        # Legacy LMCacheConnectorV1 (< 0.30.0) is not gated by this rule.
-        (("nvidia", None), "0.29.0", ["--no-enable-prefix-caching"], False),
+        # Legacy LMCacheConnectorV1 (< 0.33.0) is not gated by this rule.
+        (("nvidia", None), "0.32.0", ["--no-enable-prefix-caching"], False),
     ],
 )
 def test_prefix_caching_disabled_conflict_is_reported(
@@ -172,11 +169,12 @@ def test_prefix_caching_disabled_conflict_is_reported(
         (("ascend", "Ascend910B3", "9.0"), None, "0.21.0"),
         # Auto on CANN 9.3 resolves to vLLM 0.34.0, which meets the floor.
         (("ascend", "Ascend910B3", "9.3"), None, None),
-        # Auto on CUDA 12.9 resolves to vLLM 0.32.0: OK without PP, blocked with PP.
+        # Auto on CUDA 12.9 resolves to vLLM 0.32.0 (legacy LMCacheConnectorV1).
         (("nvidia", None, "12.9"), None, None),
-        (("nvidia", None, "12.9"), ["--pipeline-parallel-size", "2"], "0.33.0"),
-        # Auto on CUDA 13.0 resolves to vLLM 0.34.0: OK with PP.
+        (("nvidia", None, "12.9"), ["--pipeline-parallel-size", "2"], None),
+        # Auto on CUDA 13.0 resolves to vLLM 0.34.0: OK with PP, blocks disabled prefix caching.
         (("nvidia", None, "13.0"), ["--pipeline-parallel-size", "2"], None),
+        (("nvidia", None, "13.0"), ["--no-enable-prefix-caching"], "prefix caching"),
         # Auto on CANN 9.2 resolves to vLLM 0.32.0: blocked with PP.
         (("ascend", "Ascend910B3", "9.2"), ["--pipeline-parallel-size", "2"], "0.33.0"),
     ],
