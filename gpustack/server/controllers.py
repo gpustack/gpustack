@@ -70,6 +70,7 @@ from gpustack.schemas.principals import (
     platform_principal_id,
 )
 from gpustack.utils.name import bounded_instance_name
+from gpustack.utils.network import is_heartbeat_offline
 from gpustack.schemas.models import (
     servable_instances,
     BackendEnum,
@@ -120,7 +121,6 @@ from gpustack.utils.inference_backend import (
     load_model_backend_families,
     resolve_backend_family_name,
 )
-from gpustack.utils.network import is_offline
 from gpustack.server.workqueue import WorkEvent, WorkEventType, WorkQueue
 from gpustack.schemas.links import (
     ModelInstanceModelFileLink,
@@ -6151,9 +6151,10 @@ class WorkerController:
         if worker.state == WorkerStateEnum.MAINTENANCE:
             return maintenance_inference_path_unavailable(worker)
         return (
-            worker.unreachable
+            worker.deleted_at is not None
+            or worker.unreachable
             or worker.state != WorkerStateEnum.READY
-            or is_offline(worker.heartbeat_time, envs.WORKER_HEARTBEAT_GRACE_PERIOD)[0]
+            or is_heartbeat_offline(worker, envs.WORKER_HEARTBEAT_GRACE_PERIOD)[0]
         )
 
     async def _mark_managed_instance_unreachable(

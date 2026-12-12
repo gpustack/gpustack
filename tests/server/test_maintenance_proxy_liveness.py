@@ -279,3 +279,85 @@ async def test_worker_update_cannot_inject_or_erase_server_liveness(
     assert worker.maintenance.worker_proxy_heartbeat_lost is expected
     stored = Maintenance.model_validate(saved.await_args.args[1]['maintenance'])
     assert stored.worker_proxy_heartbeat_lost is expected
+
+
+@pytest.mark.parametrize(
+    "observed_for,expected_lost",
+    [
+        (30, False),
+        (None, True),
+    ],
+)
+def test_proxy_heartbeat_loss_respects_the_observation_window(
+    monkeypatch, observed_for, expected_lost
+):
+    """A restart must not mark maintenance workers' proxies as lost.
+
+    The stored heartbeat is absolute: a worker whose last heartbeat predates
+    this process cannot be told apart from a worker that went silent during
+    the server's own downtime. Only once the observation window itself has
+    outlived the heartbeat grace does the loss become real.
+    """
+    from gpustack.server.worker_syncer import _set_maintenance_proxy_heartbeat
+    from gpustack.utils import observation
+
+    monkeypatch.setattr(
+        observation,
+        "_observation_started_at",
+        (
+            None
+            if observed_for is None
+            else datetime.now(timezone.utc) - timedelta(seconds=observed_for)
+        ),
+    )
+    worker = linux_nvidia_1_4090_24gx1()
+    worker.maintenance = Maintenance(enabled=True)
+    worker.proxy_mode = ModelInstanceProxyModeEnum.WORKER
+    worker.unreachable = False
+    worker.heartbeat_time = datetime.now(timezone.utc) - timedelta(
+        seconds=envs.WORKER_HEARTBEAT_GRACE_PERIOD + 60
+    )
+
+    changed = _set_maintenance_proxy_heartbeat(worker, check_unreachable=False)
+
+    assert changed is expected_lost
+    assert worker.maintenance.worker_proxy_heartbeat_lost is (
+        True if expected_lost else None
+    )
+
+
+@pytest.mark.parametrize(
+    "observed_for,expected_lost",
+    [
+        (30, None),
+        (None, True),
+    ],
+)
+def test_registration_proxy_liveness_respects_the_observation_window(
+    monkeypatch, observed_for, expected_lost
+):
+    """The registration path applies the same observation floor."""
+    from gpustack.routes.workers import _maintenance_with_server_liveness
+    from gpustack.utils import observation
+
+    monkeypatch.setattr(
+        observation,
+        "_observation_started_at",
+        (
+            None
+            if observed_for is None
+            else datetime.now(timezone.utc) - timedelta(seconds=observed_for)
+        ),
+    )
+    existing = linux_nvidia_1_4090_24gx1()
+    existing.maintenance = Maintenance(enabled=True, worker_proxy_heartbeat_lost=True)
+    existing.proxy_mode = ModelInstanceProxyModeEnum.WORKER
+    existing.heartbeat_time = datetime.now(timezone.utc) - timedelta(
+        seconds=envs.WORKER_HEARTBEAT_GRACE_PERIOD + 60
+    )
+
+    merged = _maintenance_with_server_liveness(
+        Maintenance(enabled=True), existing, ModelInstanceProxyModeEnum.WORKER
+    )
+
+    assert merged.worker_proxy_heartbeat_lost is expected_lost
