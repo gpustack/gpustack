@@ -56,7 +56,14 @@ from gpustack.utils.command import (
 )
 from gpustack.utils.envs import sanitize_env
 from gpustack.utils.hybrid_attention import is_hybrid_attention
-from gpustack.utils.vllm_kv_cache import vllm_local_kv_cache_unsupported_reason
+from gpustack.utils.unit import byte_to_gib
+from gpustack.utils.vllm_kv_cache import (
+    has_vllm_pipeline_parallel,
+    is_vllm_local_kv_cache_vendor_supported,
+    is_vllm_prefix_caching_disabled,
+    uses_vllm_simple_cpu_offload_connector,
+    vllm_local_kv_cache_unsupported_reason,
+)
 from gpustack.utils.vllm_topology import (
     MultinodeShape,
     MultinodeUserParallelism,
@@ -237,6 +244,7 @@ class _VLLMArgsContext:
     is_omni: bool
     entrypoint: Optional[List[str]]
     deployment_metadata: Optional[ModelInstanceDeploymentMetadata]
+    generated_arguments: Optional[List[str]] = None
 
 
 class VLLMServer(InferenceServer):
@@ -259,16 +267,16 @@ class VLLMServer(InferenceServer):
         # Prepare distributed information.
         deployment_metadata = self._get_deployment_metadata()
 
+        # Resolve image first so that Auto-selected backend_version is populated
+        # before building env and command args (both depend on it).
+        image = self._get_configured_image()
+        if not image:
+            raise ValueError("Failed to get vLLM backend image")
+
         env = self._get_configured_env(
             is_distributed=deployment_metadata.distributed,
             deployment_metadata=deployment_metadata,
         )
-
-        # Resolve image first so that backend_version is populated before
-        # building command args (version-gated arguments depend on it).
-        image = self._get_configured_image()
-        if not image:
-            raise ValueError("Failed to get vLLM backend image")
 
         command = self._get_configured_entrypoint(["vllm", "serve"])
 
@@ -1355,7 +1363,7 @@ class VLLMServer(InferenceServer):
         # Persist the torch compile cache so repeated starts don't recompile.
         self._set_cache_env(env, "VLLM_CACHE_ROOT", "vllm")
 
-        # Apply shared extended KV cache environment variables if enabled
+        # Apply extended KV cache environment variables if enabled
         self._set_extended_kv_cache_env(env)
 
         # Apply distributed environment variables
@@ -1369,27 +1377,48 @@ class VLLMServer(InferenceServer):
         return env
 
     def _set_extended_kv_cache_env(self, env: Dict[str, str]):
-        """Set up environment variables for a shared extended KV cache service.
+        """Set up environment variables for extended KV cache.
 
-        Local mode passes its sizing through ``--kv-transfer-config`` on
-        ``SimpleCPUOffloadConnector`` and requires no environment variables.
+        Shared mode applies snapshotted provider env vars. Local mode on
+        SimpleCPUOffloadConnector passes sizing through ``--kv-transfer-config``
+        and needs no env vars; older CUDA/ROCm releases (< 0.30.0) retain
+        LMCacheConnectorV1 and its ``LMCACHE_*`` sizing variables.
         """
         extended_kv_cache = self._model.extended_kv_cache
-        if not (extended_kv_cache and extended_kv_cache.is_shared()):
+        if not (extended_kv_cache and extended_kv_cache.enabled):
             return
 
-        # Shared mode: connector env resolved server-side is snapshotted
-        # onto the instance; local CPU cache sizing does not apply.
-        cache_config = self._model_instance.cache_config
-        if cache_config and cache_config.injected:
-            env.update(self._render_cache_injection_env(cache_config.env))
-        else:
-            reason = (
-                f" Reason: {cache_config.reason}"
-                if cache_config and cache_config.reason
-                else ""
+        if extended_kv_cache.is_shared():
+            # Shared mode: connector env resolved server-side is snapshotted
+            # onto the instance; local CPU cache sizing does not apply.
+            cache_config = self._model_instance.cache_config
+            if cache_config and cache_config.injected:
+                env.update(self._render_cache_injection_env(cache_config.env))
+            else:
+                reason = (
+                    f" Reason: {cache_config.reason}"
+                    if cache_config and cache_config.reason
+                    else ""
+                )
+                logger.warning(f"Starting without shared KV cache.{reason}")
+            return
+
+        vendor, _, _ = self._get_device_info()
+        version = get_engine_version(self._model)
+        if not is_vllm_local_kv_cache_vendor_supported(
+            vendor
+        ) or uses_vllm_simple_cpu_offload_connector(vendor, version):
+            return
+
+        if extended_kv_cache.chunk_size and extended_kv_cache.chunk_size > 0:
+            env["LMCACHE_CHUNK_SIZE"] = str(extended_kv_cache.chunk_size)
+
+        ram_bytes = self._resolve_local_kv_cache_bytes()
+        if ram_bytes:
+            gib = byte_to_gib(ram_bytes)
+            env["LMCACHE_MAX_LOCAL_CPU_SIZE"] = str(
+                int(gib) if gib.is_integer() else gib
             )
-            logger.warning(f"Starting without shared KV cache.{reason}")
 
     def _resolve_local_kv_cache_bytes(self) -> Optional[int]:
         """Host RAM the local KV cache may occupy on this worker, in bytes.
@@ -1591,6 +1620,7 @@ class VLLMServer(InferenceServer):
         )
         arguments.extend(self._build_ray_distributed_arguments(ctx))
         arguments.extend(self._build_mp_multinode_arguments(ctx))
+        ctx.generated_arguments = arguments
         cache_args = self._build_extended_kv_cache_arguments(ctx)
         arguments.extend(cache_args)
         arguments.extend(self._build_ascend_310p_arguments(ctx))
@@ -1890,7 +1920,11 @@ class VLLMServer(InferenceServer):
             return []
 
         vendor, _, arch_family = self._get_device_info()
-        return self._build_local_kv_cache_arguments(vendor, arch_family)
+        return self._build_local_kv_cache_arguments(
+            vendor,
+            arch_family,
+            extra_arguments=ctx.generated_arguments if ctx else None,
+        )
 
     def _log_local_kv_cache_pd_advisory(
         self, version: Optional[str], reason: str
@@ -1918,18 +1952,24 @@ class VLLMServer(InferenceServer):
             )
 
     def _build_local_kv_cache_arguments(
-        self, vendor: Optional[str], arch_family: Optional[str]
+        self,
+        vendor: Optional[str],
+        arch_family: Optional[str],
+        *,
+        extra_arguments: Optional[List[str]] = None,
     ) -> List[str]:
         """Wire vLLM's in-process CPU offload connector.
 
         ``SimpleCPUOffloadConnector`` offloads KV blocks to host memory on
-        CUDA, ROCm, and Ascend (where vllm-ascend registers its NPU-native
-        worker under the same connector name).
+        CUDA/ROCm (vLLM >= 0.30.0 or custom images) and Ascend (vLLM Ascend
+        >= 0.21.0, where vllm-ascend registers its NPU-native worker under the
+        same name). Older CUDA/ROCm releases (< 0.30.0) continue using
+        ``LMCacheConnectorV1`` for backward compatibility.
 
-        The capacity goes in as a per-rank budget. Its sibling
-        ``cpu_bytes_to_use`` is deployment-wide and the connector divides that
-        by ``world_size``, which counts TP x PP x PCP and leaves data
-        parallelism out: under ``--data-parallel-size N`` every DP engine
+        On ``SimpleCPUOffloadConnector``, capacity goes in as a per-rank budget.
+        Its sibling ``cpu_bytes_to_use`` is deployment-wide and the connector
+        divides that by ``world_size``, which counts TP x PP x PCP and leaves
+        data parallelism out: under ``--data-parallel-size N`` every DP engine
         would reserve a full share and the host would hold N times the cache
         the scheduler reserved for it. Dividing the worker's own budget by the
         cards it was given keeps the sizing independent of the engine's
@@ -1937,18 +1977,35 @@ class VLLMServer(InferenceServer):
         """
         version = get_engine_version(self._model)
         disaggregation = getattr(self._model, "disaggregation", None)
+        backend_parameters = getattr(self._model, "backend_parameters", None)
+        pipeline_parallel = has_vllm_pipeline_parallel(
+            backend_parameters, extra_arguments
+        )
+        prefix_caching_disabled = is_vllm_prefix_caching_disabled(backend_parameters)
         reason = vllm_local_kv_cache_unsupported_reason(
             vendor,
             arch_family,
             version,
+            pipeline_parallel=pipeline_parallel,
+            prefix_caching_disabled=prefix_caching_disabled,
         )
         if reason:
             if not disaggregation or vllm_local_kv_cache_unsupported_reason(
-                vendor, arch_family, None
+                vendor,
+                arch_family,
+                None,
+                pipeline_parallel=pipeline_parallel,
+                prefix_caching_disabled=prefix_caching_disabled,
             ):
                 logger.warning(f"{reason} Skipping KV cache offload configuration.")
                 return []
             self._log_local_kv_cache_pd_advisory(version, reason)
+
+        if not uses_vllm_simple_cpu_offload_connector(vendor, version):
+            return [
+                "--kv-transfer-config",
+                '{"kv_connector":"LMCacheConnectorV1","kv_role":"kv_both"}',
+            ]
 
         if version is None and self._uses_backend_family():
             logger.info(

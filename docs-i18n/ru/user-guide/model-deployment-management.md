@@ -312,7 +312,7 @@ GPUStack предоставляет следующие параметры кон
 | vLLM | CUDA, ROCm, CANN |
 | SGLang | CUDA, ROCm, CANN |
 
-Для локального расширенного кэша KV в vLLM требуется vLLM v0.21.0 или новее, и он недоступен на Atlas 300I Duo (310P).
+Локальный расширенный кэш KV в vLLM использует `SimpleCPUOffloadConnector` на CUDA/ROCm (vLLM v0.30.0 или новее; более ранние версии продолжают использовать `LMCacheConnectorV1`) и на CANN (vLLM Ascend v0.21.0 или новее, за исключением Atlas 300I Duo / 310P). При использовании `SimpleCPUOffloadConnector` кэширование префиксов должно оставаться включённым (`--no-enable-prefix-caching` не поддерживается), а для конвейерного параллелизма требуется vLLM v0.33.0 или новее.
 
 ## Конфигурация планирования { #scheduling-configuration }
 

@@ -1067,3 +1067,36 @@ async def test_cache_version_checks_follow_role_backend_ownership(
                 backend_families=backend_families,
             )
         assert '0.24.1' in exc.value.message
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'backend_version, params, allowed',
+    [
+        ('0.34.0', ['--no-enable-prefix-caching'], False),
+        ('0.34.0', ['--enable-prefix-caching=false'], False),
+        (None, ['--no-enable-prefix-caching'], False),
+        ('0.34.0', ['--no-enable-prefix-caching', '--enable-prefix-caching'], True),
+        ('0.34.0', ['--enable-prefix-caching'], True),
+        ('0.29.0', ['--no-enable-prefix-caching'], True),
+    ],
+)
+async def test_local_vllm_kv_cache_rejects_disabled_prefix_caching(
+    backend_version, params, allowed
+):
+    model = _model_in(
+        ExtendedKVCacheConfig(enabled=True, ram_size=4),
+        backend=BackendEnum.VLLM,
+        backend_version=backend_version,
+    )
+    model.backend_parameters = params
+    if allowed:
+        await models_route.validate_shared_kv_cache(
+            MagicMock(), model, OWNER_PRINCIPAL, 1
+        )
+    else:
+        with pytest.raises(BadRequestException) as exc:
+            await models_route.validate_shared_kv_cache(
+                MagicMock(), model, OWNER_PRINCIPAL, 1
+            )
+        assert 'prefix caching' in exc.value.message

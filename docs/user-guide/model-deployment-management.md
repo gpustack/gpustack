@@ -308,7 +308,7 @@ This feature works for certain backends and frameworks only.
 | vLLM    | CUDA, ROCm, CANN |
 | SGLang  | CUDA, ROCm, CANN |
 
-Local extended KV cache with vLLM requires vLLM v0.21.0 or later and is not available on Atlas 300I Duo (310P).
+Local extended KV cache with vLLM uses `SimpleCPUOffloadConnector` on CUDA/ROCm (vLLM v0.30.0 or later; earlier releases continue to use `LMCacheConnectorV1`) and on CANN (vLLM Ascend v0.21.0 or later, excluding Atlas 300I Duo / 310P). With `SimpleCPUOffloadConnector`, prefix caching must remain enabled (`--no-enable-prefix-caching` is not supported) and pipeline parallelism requires vLLM v0.33.0 or later.
 
 ## Scheduling Configuration
 

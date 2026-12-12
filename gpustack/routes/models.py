@@ -103,7 +103,11 @@ from gpustack.schemas.deployment_document import (
 from gpustack.schemas.clusters import Cluster
 from gpustack.schemas.gpu_instance_types import GPUInstanceType
 from gpustack.schemas.workers import GPUDeviceStatus, Worker
-from gpustack.utils.version import version_in_range
+from gpustack.utils.version import compare_versions, version_in_range
+from gpustack.utils.vllm_kv_cache import (
+    VLLM_SIMPLE_CPU_OFFLOAD_MIN_VERSION,
+    is_vllm_prefix_caching_disabled,
+)
 from gpustack.api.tenant import (
     TenantContext,
     assert_cluster_visible,
@@ -1390,6 +1394,7 @@ class _CacheDeclaration(NamedTuple):
     ext: "ExtendedKVCacheConfig"
     backend_family: str
     backend_version: Optional[str]
+    backend_parameters: Optional[List[str]] = None
 
     @property
     def where(self) -> str:
@@ -1422,6 +1427,7 @@ def _cache_declarations(
     """
     model_ext = getattr(model_in, "extended_kv_cache", None)
     model_version = get_engine_version(model_in)
+    model_params = getattr(model_in, "backend_parameters", None)
     roles = getattr(model_in, "roles", None) or []
 
     declarations = [
@@ -1431,6 +1437,7 @@ def _cache_declarations(
                 model_ext,
                 get_backend_family(model_in, backend_families),
                 model_version,
+                model_params,
             )
             if model_ext and (not roles or include_model_defaults)
             else None
@@ -1447,12 +1454,18 @@ def _cache_declarations(
         )
         if not ext:
             continue
+        role_params = (
+            role.backend_parameters
+            if role.backend_parameters is not None
+            else model_params
+        )
         declarations.append(
             _CacheDeclaration(
                 role.name,
                 ext,
                 get_backend_family(model_in, backend_families, role),
                 get_engine_version(model_in, role),
+                role_params,
             )
         )
 
@@ -1466,6 +1479,7 @@ def _cache_declarations(
             declaration.ext.model_dump_json(),
             declaration.backend_family,
             declaration.backend_version,
+            tuple(declaration.backend_parameters or ()),
         )
         if key in seen:
             continue
@@ -1647,6 +1661,24 @@ async def _validate_one_cache_declaration(
         if ext.cache_service_id:
             raise BadRequestException(
                 message=f"cache_service_id is only valid when mode is 'shared'{where}"
+            )
+        if (
+            declaration.backend_family == BackendEnum.VLLM
+            and is_vllm_prefix_caching_disabled(declaration.backend_parameters)
+            and (
+                not declaration.backend_version
+                or compare_versions(
+                    declaration.backend_version, VLLM_SIMPLE_CPU_OFFLOAD_MIN_VERSION
+                )
+                >= 0
+            )
+        ):
+            raise BadRequestException(
+                message=(
+                    "Local extended KV cache with vLLM requires prefix caching "
+                    "to be enabled; remove '--no-enable-prefix-caching'"
+                    f"{where}."
+                )
             )
         return
 

@@ -8,29 +8,53 @@ evaluator reports it, so the compatibility check and the running instance
 cannot drift apart.
 """
 
-from typing import Optional
+from typing import List, Optional, Sequence
 
 from gpustack_runtime.deployer.__utils__ import compare_versions
 from gpustack_runtime.detector import ManufacturerEnum, manufacturer_to_backend
 from gpustack_runtime.detector.ascend import get_ascend_cann_variant
 
-# SimpleCPUOffloadConnector supports CUDA (0.19.0+), ROCm (0.21.0+), and
-# Ascend (vllm-ascend 0.21.0+, which registers its NPU-native worker under the
-# same name). One 0.21.0 floor covers all three targets uniformly.
-VLLM_LOCAL_KV_CACHE_MIN_VERSION = "0.21.0"
+from gpustack.utils.command import _FALSY_VALUES, _iter_param_pairs
+from gpustack.utils.version import pick_runtime_version
+from gpustack.utils.vllm_topology import (
+    normalize_vllm_parameters,
+    parse_user_parallelism,
+)
+
+# vllm-ascend registers its NPU-native worker under SimpleCPUOffloadConnector
+# from 0.21.0 onward.
+ASCEND_LOCAL_KV_CACHE_MIN_VERSION = "0.21.0"
+
+# Upstream CUDA/ROCm SimpleCPUOffloadConnector becomes usable from vLLM 0.30.0
+# (carries both the GPU->CPU store-race fix, vLLM #46278, and the eager-mode
+# BlockPool registration/flush fix, vLLM #53532). Earlier CUDA/ROCm releases
+# continue to use LMCacheConnectorV1 for backward compatibility.
+VLLM_SIMPLE_CPU_OFFLOAD_MIN_VERSION = "0.30.0"
+
+# Uneven pipeline stages can allocate different CPU offload block counts on
+# vLLM 0.30-0.32 and trigger out-of-bounds KV copies; worker block-count
+# alignment landed in vLLM 0.33.0 (vLLM #52921).
+VLLM_SIMPLE_CPU_OFFLOAD_PP_MIN_VERSION = "0.33.0"
 
 _ASCEND_IDENTIFIERS = {
     ManufacturerEnum.ASCEND.value,
     manufacturer_to_backend(ManufacturerEnum.ASCEND),
 }
-_SUPPORTED_IDENTIFIERS = {
-    ManufacturerEnum.NVIDIA.value,
-    ManufacturerEnum.AMD.value,
-    ManufacturerEnum.ASCEND.value,
-    manufacturer_to_backend(ManufacturerEnum.NVIDIA),
-    manufacturer_to_backend(ManufacturerEnum.AMD),
-    manufacturer_to_backend(ManufacturerEnum.ASCEND),
+_VENDOR_TO_RUNNER_BACKEND = {
+    ManufacturerEnum.NVIDIA.value: manufacturer_to_backend(ManufacturerEnum.NVIDIA),
+    ManufacturerEnum.AMD.value: manufacturer_to_backend(ManufacturerEnum.AMD),
+    ManufacturerEnum.ASCEND.value: manufacturer_to_backend(ManufacturerEnum.ASCEND),
+    manufacturer_to_backend(ManufacturerEnum.NVIDIA): manufacturer_to_backend(
+        ManufacturerEnum.NVIDIA
+    ),
+    manufacturer_to_backend(ManufacturerEnum.AMD): manufacturer_to_backend(
+        ManufacturerEnum.AMD
+    ),
+    manufacturer_to_backend(ManufacturerEnum.ASCEND): manufacturer_to_backend(
+        ManufacturerEnum.ASCEND
+    ),
 }
+_SUPPORTED_IDENTIFIERS = set(_VENDOR_TO_RUNNER_BACKEND)
 
 
 def is_vllm_local_kv_cache_vendor_supported(vendor: Optional[str]) -> bool:
@@ -38,10 +62,128 @@ def is_vllm_local_kv_cache_vendor_supported(vendor: Optional[str]) -> bool:
     return vendor in _SUPPORTED_IDENTIFIERS
 
 
+def uses_vllm_simple_cpu_offload_connector(
+    vendor: Optional[str],
+    backend_version: Optional[str],
+) -> bool:
+    """Whether local extended KV cache uses SimpleCPUOffloadConnector on this target.
+
+    Ascend always uses ``SimpleCPUOffloadConnector``. NVIDIA and AMD use it
+    from vLLM ``0.30.0`` onward (and when the engine version is unknown, such as
+    custom images), while keeping ``LMCacheConnectorV1`` for older releases.
+    """
+    if not is_vllm_local_kv_cache_vendor_supported(vendor):
+        return False
+    if vendor in _ASCEND_IDENTIFIERS:
+        return True
+    if not backend_version:
+        return True
+    return compare_versions(backend_version, VLLM_SIMPLE_CPU_OFFLOAD_MIN_VERSION) >= 0
+
+
+def is_vllm_prefix_caching_disabled(
+    backend_parameters: Optional[Sequence[str]],
+) -> bool:
+    """Whether ``backend_parameters`` explicitly disables vLLM prefix caching.
+
+    vLLM V1 enables prefix caching by default, so an absent flag means enabled.
+    Follows argparse last-wins semantics across ``--enable-prefix-caching`` and
+    ``--no-enable-prefix-caching``.
+    """
+    if not backend_parameters:
+        return False
+    params = normalize_vllm_parameters(list(backend_parameters))
+    disabled = False
+    for key, value in _iter_param_pairs(params, tokenized=True):
+        if key == "no-enable-prefix-caching":
+            disabled = value is None or value.lower() not in _FALSY_VALUES
+        elif key == "enable-prefix-caching":
+            disabled = value is not None and value.lower() in _FALSY_VALUES
+    return disabled
+
+
+def has_vllm_pipeline_parallel(
+    backend_parameters: Optional[Sequence[str]],
+    extra_arguments: Optional[Sequence[str]] = None,
+) -> bool:
+    """Whether pipeline parallelism (``pp > 1``) is enabled in the vLLM args."""
+    combined: List[str] = []
+    if extra_arguments:
+        combined.extend(extra_arguments)
+    if backend_parameters:
+        combined.extend(backend_parameters)
+    if not combined:
+        return False
+    pp = parse_user_parallelism(combined, last_wins=True).pp
+    return pp is not None and pp > 1
+
+
+def resolve_auto_vllm_version(
+    vendor: Optional[str],
+    arch_family: Optional[str],
+    runtime_version: Optional[str],
+    platform_arch: Optional[str] = None,
+    runner_overrides: Optional[List] = None,
+) -> Optional[str]:
+    """Resolve the vLLM service version ``Auto`` selects for a candidate device.
+
+    Matches the runner-lookup and runtime-matching rules in
+    ``InferenceServer._resolve_image`` so pre-deploy evaluation enforces the
+    same version floors as the worker. Returns ``None`` when the device has no
+    reported runtime version or no matching runner exists.
+    """
+    backend = _VENDOR_TO_RUNNER_BACKEND.get(vendor)
+    if not backend or not runtime_version:
+        return None
+
+    backend_variant = None
+    if backend == manufacturer_to_backend(ManufacturerEnum.ASCEND):
+        backend_variant = (
+            get_ascend_cann_variant(arch_family) if arch_family else None
+        ) or "910b"
+
+    from gpustack.schemas.runner_source import merged_backend_runners
+
+    runners = merged_backend_runners(
+        list(runner_overrides or []),
+        backend=backend,
+        backend_variant=backend_variant,
+        service="vllm",
+        service_version=None,
+        platform=platform_arch,
+        with_deprecated=False,
+    )
+    if not runners or not runners[0].versions:
+        return None
+
+    versioned = runners[0].versions
+    if len(versioned) == 1:
+        picked_runner = versioned[0]
+    else:
+        picked_runtime = pick_runtime_version(
+            [candidate.version for candidate in versioned],
+            runtime_version,
+        )
+        picked_runner = next(
+            (c for c in versioned if c.version == picked_runtime),
+            None,
+        )
+        if picked_runner is None:
+            return None
+
+    try:
+        return picked_runner.variants[0].services[0].versions[0].version
+    except (IndexError, AttributeError):
+        return None
+
+
 def vllm_local_kv_cache_unsupported_reason(
     vendor: Optional[str],
     arch_family: Optional[str],
     backend_version: Optional[str],
+    *,
+    pipeline_parallel: bool = False,
+    prefix_caching_disabled: bool = False,
 ) -> Optional[str]:
     """Why local extended KV cache cannot run on this vLLM target.
 
@@ -54,6 +196,8 @@ def vllm_local_kv_cache_unsupported_reason(
             or runtime framework (e.g. ``"cuda"``, ``"rocm"``, ``"cann"``).
         arch_family: SoC name of the target device, e.g. ``"Ascend910B3"``.
         backend_version: Comparable vLLM or vLLM Ascend version, or None if unknown.
+        pipeline_parallel: Whether pipeline parallelism (``pp > 1``) is enabled.
+        prefix_caching_disabled: Whether prefix caching is explicitly disabled.
 
     Returns:
         A user-facing reason, or None when the target is supported.
@@ -70,16 +214,36 @@ def vllm_local_kv_cache_unsupported_reason(
         # build, and upstream validates the connector on A2/A3 only.
         return "Extended KV cache is not supported on Ascend 310P devices."
 
-    supported = (
-        not backend_version
-        or compare_versions(backend_version, VLLM_LOCAL_KV_CACHE_MIN_VERSION) >= 0
-    )
+    if not uses_vllm_simple_cpu_offload_connector(vendor, backend_version):
+        return None
 
-    if not supported:
+    if prefix_caching_disabled:
         return (
-            f"Extended KV cache with the vLLM backend requires vLLM "
-            f"{VLLM_LOCAL_KV_CACHE_MIN_VERSION} or later, "
-            f"but version {backend_version} is selected."
+            "Local extended KV cache with vLLM requires prefix caching to be "
+            "enabled; remove '--no-enable-prefix-caching'."
         )
+
+    if backend_version:
+        if (
+            pipeline_parallel
+            and compare_versions(
+                backend_version, VLLM_SIMPLE_CPU_OFFLOAD_PP_MIN_VERSION
+            )
+            < 0
+        ):
+            return (
+                f"Local extended KV cache with vLLM pipeline parallelism "
+                f"requires vLLM {VLLM_SIMPLE_CPU_OFFLOAD_PP_MIN_VERSION} or "
+                f"later, but version {backend_version} is selected."
+            )
+        if (
+            is_ascend_target
+            and compare_versions(backend_version, ASCEND_LOCAL_KV_CACHE_MIN_VERSION) < 0
+        ):
+            return (
+                f"Extended KV cache with the vLLM backend requires vLLM "
+                f"{ASCEND_LOCAL_KV_CACHE_MIN_VERSION} or later, "
+                f"but version {backend_version} is selected."
+            )
 
     return None
