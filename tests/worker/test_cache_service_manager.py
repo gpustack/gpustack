@@ -3039,3 +3039,154 @@ def test_unhealthy_container_recovery_does_not_wait_for_a_quiet_log_writer(resta
     else:
         delete.assert_not_called()
         assert update.call_args.kwargs["state"] == CacheServiceStateEnum.ERROR
+
+
+# ---------------------------------------------------------------------------
+# RDMA declaration
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"ram_size": 8, "transport": "rdma"},
+        {"ram_size": 8, "protocol": "rdma"},
+        {"ram_size": 8, "transport": " RDMA "},
+    ],
+)
+def test_start_instance_enables_rdma_for_rdma_transport_or_protocol(fields):
+    manager, clientset = _build_manager(worker_id=1)
+    create, _ = _run_start(
+        manager,
+        clientset,
+        _new_cache_service(config=CacheServiceConfig(fields=fields)),
+        _new_provider(),
+    )
+
+    container = create.call_args[0][0].containers[0]
+    assert getattr(container, "rdma", False) is True
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"ram_size": 8, "transport": "tcp"},
+        {"ram_size": 8},
+    ],
+)
+def test_start_instance_omits_rdma_for_non_rdma_transport(fields):
+    manager, clientset = _build_manager(worker_id=1)
+    create, _ = _run_start(
+        manager,
+        clientset,
+        _new_cache_service(config=CacheServiceConfig(fields=fields)),
+        _new_provider(),
+    )
+
+    container = create.call_args[0][0].containers[0]
+    assert getattr(container, "rdma", False) is False
+
+
+@pytest.mark.parametrize(
+    "component,gpu_access,expected_rdma",
+    [
+        ("store", False, True),
+        ("master", False, False),
+        ("coordinator", False, False),
+        ("coordinator", True, True),
+    ],
+)
+def test_start_instance_rdma_component_excludes_cpu_control_plane(
+    component, gpu_access, expected_rdma
+):
+    manager, clientset = _build_manager(worker_id=1)
+    components = {
+        "master": CacheProviderComponent(
+            topology="replicas",
+            attach_endpoint=True,
+            gpu_access=gpu_access if component == "master" else False,
+            run_command="cache-master --port {{port}}",
+        ),
+    }
+    if component != "master":
+        components[component] = CacheProviderComponent(
+            topology="replicas",
+            gpu_access=gpu_access,
+            run_command="cache-component --port {{port}}",
+        )
+    provider = _new_provider(components=components)
+    create, _ = _run_start(
+        manager,
+        clientset,
+        _new_cache_service(
+            config=CacheServiceConfig(fields={"ram_size": 8, "transport": "rdma"})
+        ),
+        provider,
+        instance=_new_instance(component=component),
+    )
+
+    container = create.call_args[0][0].containers[0]
+    assert getattr(container, "rdma", False) is expected_rdma
+
+
+@pytest.mark.parametrize(
+    "component,gpu_access,expected_rdma",
+    [
+        ("server", True, True),
+        ("coordinator", False, False),
+    ],
+)
+def test_start_instance_enables_rdma_for_p2p_gpu_components_only(
+    component, gpu_access, expected_rdma
+):
+    manager, clientset = _build_manager(worker_id=1)
+    provider = _new_provider(
+        fields=[
+            CacheProviderField(name="ram_size", type="number", required=True),
+            CacheProviderField(name="enable_p2p", type="boolean", default=False),
+        ],
+        components={
+            "coordinator": CacheProviderComponent(
+                topology="replicas",
+                gpu_access=False,
+                run_command="lmcache coordinator --port {{port}}",
+            ),
+            "server": CacheProviderComponent(
+                topology="replicas",
+                attach_endpoint=True,
+                gpu_access=gpu_access if component == "server" else True,
+                run_command="lmcache server --port {{port}}",
+            ),
+        },
+    )
+    create, _ = _run_start(
+        manager,
+        clientset,
+        _new_cache_service(
+            config=CacheServiceConfig(fields={"ram_size": 8, "enable_p2p": True})
+        ),
+        provider,
+        instance=_new_instance(component=component),
+    )
+
+    container = create.call_args[0][0].containers[0]
+    assert getattr(container, "rdma", False) is expected_rdma
+
+
+def test_start_instance_resolves_provider_default_rdma_transport():
+    manager, clientset = _build_manager(worker_id=1)
+    provider = _new_provider(
+        fields=[
+            CacheProviderField(name="ram_size", type="number", required=True),
+            CacheProviderField(name="transport", type="string", default="rdma"),
+        ],
+    )
+    create, _ = _run_start(
+        manager,
+        clientset,
+        _new_cache_service(config=CacheServiceConfig(fields={"ram_size": 8})),
+        provider,
+    )
+
+    container = create.call_args[0][0].containers[0]
+    assert getattr(container, "rdma", False) is True

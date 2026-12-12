@@ -48,6 +48,7 @@ from gpustack.utils.command import (
     format_backend_parameters,
 )
 from gpustack.utils.envs import sanitize_env
+from gpustack.utils.runtime import set_container_rdma
 from gpustack.utils.sglang_port_layout import (
     SGLangPortBindings,
     SGLangPortLayout,
@@ -376,6 +377,8 @@ class SGLangServer(InferenceServer):
             mounts=mounts,
             ports=ports,
         )
+        if self._should_enable_rdma(resources):
+            set_container_rdma(run_container)
 
         logger.info(f"Creating SGLang container workload: {deployment_metadata.name}")
         logger.info(

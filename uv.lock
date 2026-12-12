@@ -1066,7 +1066,7 @@ requires-dist = [
     { name = "filelock", specifier = ">=4.2.1" },
     { name = "gpustack-higress-plugins", specifier = "==0.5.9" },
     { name = "gpustack-runner", specifier = "==0.1.34" },
-    { name = "gpustack-runtime", specifier = "==0.2.9.post2" },
+    { name = "gpustack-runtime", specifier = "==0.2.10" },
     { name = "hf-xet", specifier = ">=1.6.0,<2.0.0" },
     { name = "httpx", extras = ["socks"], specifier = ">=0.27.0" },
     { name = "huggingface-hub", specifier = ">=2.2.0,<3.0.0" },
@@ -1184,7 +1184,7 @@ wheels = [
 
 [[package]]
 name = "gpustack-runtime"
-version = "0.2.9.post2"
+version = "0.2.10"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "argcomplete" },
@@ -1196,11 +1196,12 @@ dependencies = [
     { name = "nvidia-ml-py" },
     { name = "podman" },
     { name = "pyyaml" },
+    { name = "pyzes" },
     { name = "tqdm" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/e3/45/172111f24848e1513968cda2e4b250ed6b1073fcc621fb32ba9a701ee30f/gpustack_runtime-0.2.9.post2.tar.gz", hash = "sha256:da59d409877ad06ba278872b8d6abad6652586111be140d6b096a6df63067ad8", size = 1688536, upload-time = "2026-11-25T10:59:14.369Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/56/81/c667a33ecd108707d97e22972ea4169fa03c23499e6e58e348e3c2754fec/gpustack_runtime-0.2.10.tar.gz", hash = "sha256:2bbbb2c16168acad7b3ca1599c0832ca91f63c340b138103290c5d0511fc728b", size = 1718242, upload-time = "2026-12-10T15:54:12.872Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/68/e1/e2979e1d3d32e7f7c273e7711fad38e0d20e13279a2836cfd8db3ff955b2/gpustack_runtime-0.2.9.post2-py3-none-any.whl", hash = "sha256:a4fdadeb40f67e8f418f57baedeb3d3a04f5728a7750225e8b9821a56eccd7f0", size = 1521594, upload-time = "2026-11-25T10:59:12.997Z" },
+    { url = "https://files.pythonhosted.org/packages/65/e1/0d4b5e07b795168d518ca66af167b21b884b9ccd1dda33cd227b27ff13d5/gpustack_runtime-0.2.10-py3-none-any.whl", hash = "sha256:905be2b91d17b3011c87d1510fc035d06375903cad5620773506a1a6d34e595c", size = 1535586, upload-time = "2026-12-10T15:54:11.619Z" },
 ]
 
 [[package]]
@@ -3064,6 +3065,15 @@ dependencies = [
 sdist = { url = "https://files.pythonhosted.org/packages/eb/2e/79c822141bfd05a853236b504869ebc6b70159afc570e1d5a20641782eaa/pyyaml_env_tag-1.1.tar.gz", hash = "sha256:2eb38b75a2d21ee0475d6d97ec19c63287a7e140231e4214969d0eac923cd7ff", size = 5737, upload-time = "2025-05-13T15:24:01.64Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/04/11/432f32f8097b03e3cd5fe57e88efb685d964e2e5178a48ed61e841f7fdce/pyyaml_env_tag-1.1-py3-none-any.whl", hash = "sha256:17109e1a528561e32f026364712fee1264bc2ea6715120891174ed1b980d2e04", size = 4722, upload-time = "2025-05-13T15:23:59.629Z" },
+]
+
+[[package]]
+name = "pyzes"
+version = "0.1.5"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/5b/54/1fb5bee2dde9164d33fa76f51047af5afcef945438f5d7c8a859d94081dd/pyzes-0.1.5.tar.gz", hash = "sha256:393a206c55df370b08c4009c2a358bfce6f1c68fcf93ad5781a3cb07ab377e10", size = 57011, upload-time = "2026-12-01T04:34:03.815Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/f0/4a/7f074f7c21b680d1913959029b0d2ab1768bc52df50d81388d992f2f9302/pyzes-0.1.5-py3-none-any.whl", hash = "sha256:cde772520dd90c402fb89ce9db03ed78c0948a8670af1e441fd106e8fc5ce02d", size = 53218, upload-time = "2026-12-01T04:34:02.706Z" },
 ]
 
 [[package]]

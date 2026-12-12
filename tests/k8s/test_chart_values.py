@@ -224,6 +224,12 @@ class TestGpuVendors:
         )
         assert values["worker"]["gpuVendors"] == ["nvidia"]
 
+    def test_chart_unsupported_vendor_is_not_a_vendor(self):
+        values = build_chart_values(
+            config(runtimes=[ManufacturerEnum.NVIDIA, ManufacturerEnum.INTEL])
+        )
+        assert values["worker"]["gpuVendors"] == ["nvidia"]
+
     def test_selection_order_does_not_change_the_values(self):
         one = build_chart_values(
             config(runtimes=[ManufacturerEnum.NVIDIA, ManufacturerEnum.AMD])
@@ -304,6 +310,12 @@ class TestCPUWorker:
         with pytest.raises(ValueError, match="no worker at all"):
             build_chart_values(
                 config(runtimes=[ManufacturerEnum.UNKNOWN], cpu_worker_enabled=False)
+            )
+
+    def test_chart_unsupported_vendor_alone_is_refused_without_cpu_worker(self):
+        with pytest.raises(ValueError, match="no worker at all"):
+            build_chart_values(
+                config(runtimes=[ManufacturerEnum.INTEL], cpu_worker_enabled=False)
             )
 
     def test_an_overlay_can_supply_the_runtime_the_request_left_out(self):
