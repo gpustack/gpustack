@@ -404,26 +404,32 @@ def test_packaged_glm53_ascend_spec(arch_family):
 
 
 @pytest.mark.parametrize(
+    "vendor,backend,version,omni",
+    [
+        ("ascend", "vLLM", "0.20.2", True),
+        ("nvidia", "SGLang", "0.5.6.post2", False),
+    ],
+)
+@pytest.mark.parametrize(
     "catalog_file", ["model-catalog.yaml", "model-catalog-modelscope.yaml"]
 )
-@pytest.mark.parametrize("vendor", ["ascend", "nvidia"])
-def test_packaged_qwen_image_edit_covers_ascend_and_nvidia(catalog_file, vendor):
-    """The entry declares both a vendor-specific Ascend spec and an
-    unfiltered one, like its Qwen-Image siblings: an Ascend cluster must
-    find a deployable spec instead of only an NVIDIA-only SGLang one."""
+def test_packaged_qwen_image_edit_covers_ascend_and_nvidia(
+    catalog_file, vendor, backend, version, omni
+):
+    """Ascend resolves to the omni vLLM spec; NVIDIA keeps its SGLang spec.
+
+    Adding Ascend support must not migrate existing NVIDIA users off SGLang.
+    """
     catalog_path = pkg_resources.files("gpustack.assets").joinpath(catalog_file)
     model_set = _packaged_model_sets(str(catalog_path))["Qwen-Image-Edit"]
     specs = filter_specs_by_gpu([GPUDevice(vendor=vendor)], model_set.specs)
 
     assert len(specs) == 1
     spec = specs[0]
-    assert spec.backend == "vLLM"
-    assert spec.backend_version == ("0.20.2" if vendor == "ascend" else "0.22.1")
-    assert "--omni" in spec.backend_parameters
-    if vendor == "ascend":
-        assert spec.gpu_filters.vendor == ["ascend"]
-    else:
-        assert spec.gpu_filters is None or not spec.gpu_filters.vendor
+    assert spec.backend == backend
+    assert spec.backend_version == version
+    assert ("--omni" in (spec.backend_parameters or [])) is omni
+    assert spec.gpu_filters.vendor == [vendor]
 
 
 @pytest.mark.parametrize(
