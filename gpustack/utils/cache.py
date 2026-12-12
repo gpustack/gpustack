@@ -1,4 +1,5 @@
 import os
+import tempfile
 import time
 from typing import Optional, Tuple
 from pathlib import Path
@@ -52,8 +53,10 @@ def save_cache(namespace: str, key: str, value: str) -> bool:
     dst_file = _make_filepath(namespace, key)
     dst_file.parent.mkdir(parents=True, exist_ok=True)
     try:
-        with dst_file.open('w') as f:
+        # Readers see either the old or the new file, never a partial write.
+        with tempfile.NamedTemporaryFile('w', dir=dst_file.parent, delete=False) as f:
             f.write(value)
+        os.replace(f.name, dst_file)
         return True
     except Exception as e:
         logger.warning(f"Failed to save cache {namespace} {key} : {e}")

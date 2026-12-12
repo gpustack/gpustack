@@ -1,18 +1,23 @@
 """Backend-aware accounting for offloaded PLE and Engram tables."""
 
+import asyncio
 import json
 import logging
+import os
 from typing import Any, Dict, List, Literal, Optional
 
 from packaging.version import InvalidVersion, Version
 
+from gpustack.client.worker_filesystem_client import WorkerFilesystemClient
 from gpustack.schemas.models import (
     BackendEnum,
     Model,
+    SourceEnum,
     get_backend,
     get_engine_version,
     require_backend_family,
 )
+from gpustack.schemas.workers import Worker
 from gpustack.policies.utils import (
     get_ram_claim_from_model_env,
     get_vram_claim_from_model_env,
@@ -21,6 +26,7 @@ from gpustack.utils.command import (
     find_last_parameter,
     flatten_to_argv,
 )
+from gpustack.utils.hub import read_safetensors_tensors
 
 logger = logging.getLogger(__name__)
 LookupTableKind = Literal["ple", "engram"]
@@ -30,6 +36,19 @@ _LOOKUP_ARCHITECTURES = {
     "Qwen4ExpForCausalLM": "ple",
     "Qwen4ExpForConditionalGeneration": "ple",
 }
+# Checkpoint module names of the tables, matched with the parent separator.
+_LOOKUP_TENSOR_MARKERS = {
+    "engram": ".engram.embed.",
+    "ple": ".ple.ple_embedding.ngram_embedding.",
+}
+_FLOAT_TENSOR_BYTES = {"F16": 2, "BF16": 2, "F32": 4}
+WEIGHT_HEADER_TIMEOUT = 15
+
+
+class _MissingTableMetadata(ValueError):
+    """The configuration lacks the table dimensions or storage precision."""
+
+    kind: Optional[LookupTableKind] = None
 
 
 def _backend_version(model: Model) -> Optional[Version]:
@@ -254,6 +273,32 @@ def estimate_offloaded_lookup_bytes(
         Zero when offload cannot be established, metadata is unsupported, or
         explicit RAM and VRAM claims make estimation unnecessary.
     """
+    try:
+        return _estimate_from_config(model, config, backend_family=backend_family)
+    except (ValueError, TypeError, KeyError):
+        _warn_unestimated(model)
+        return 0
+
+
+def _warn_unestimated(model: Model) -> None:
+    logger.warning(
+        "Cannot estimate offloaded lookup tables from the configuration for %s; "
+        "using the full weight size for VRAM; table RAM is not estimated. "
+        "Set GPUSTACK_MODEL_VRAM_CLAIM "
+        "and GPUSTACK_MODEL_RAM_CLAIM to override the estimate.",
+        model.name,
+    )
+
+
+def _estimate_from_config(
+    model: Model, config: Any, *, backend_family: Optional[str] = None
+) -> int:
+    """Estimate table bytes from the configuration, raising on unsupported formats.
+
+    Raises:
+        _MissingTableMetadata: The table dimensions or precision are absent;
+            its kind is the table kind.
+    """
     family = require_backend_family(get_backend(model), backend_family)
     if (
         get_vram_claim_from_model_env(model) is not None
@@ -272,8 +317,8 @@ def estimate_offloaded_lookup_bytes(
             quantization = _get(config, "quantization_config") or {}
         if not isinstance(quantization, dict):
             raise ValueError("Unsupported quantization metadata")
-        _validate_runtime_quantization(model, quantization, backend_family=family)
         _validate_custom_table_format(model, config, text_config, quantization)
+        _validate_runtime_quantization(model, quantization, backend_family=family)
         if kind == "engram":
             if (
                 family == BackendEnum.SGLANG
@@ -284,15 +329,95 @@ def estimate_offloaded_lookup_bytes(
         return _estimate_ple(
             model, config, text_config, quantization, backend_family=family
         )
+    except _MissingTableMetadata as e:
+        e.kind = kind
+        raise
+
+
+async def estimate_offloaded_lookup_bytes_from_weights(
+    model: Model,
+    config: Any,
+    token: Optional[str] = None,
+    workers: Optional[List[Worker]] = None,
+    *,
+    backend_family: Optional[str] = None,
+) -> int:
+    """Estimate table bytes, reading safetensors headers when the config cannot.
+
+    Tables of checkpoints whose configuration lacks their dimensions or
+    precision, such as Ascend ModelSlim quantizations, are the stored tensor
+    sizes. The configuration goes first as it models load-time conversions
+    without reads. Local weights missing on the server are read on workers.
+    """
+    try:
+        return _estimate_from_config(model, config, backend_family=backend_family)
+    except _MissingTableMetadata as e:
+        kind = e.kind
     except (ValueError, TypeError, KeyError):
+        _warn_unestimated(model)
+        return 0
+    runtime_dtype = find_last_parameter(model.backend_parameters, ["dtype"])
+    try:
+        # A timed-out read keeps running and caches its result for later passes.
+        tensors = await asyncio.wait_for(
+            _read_lookup_tensors(model, _LOOKUP_TENSOR_MARKERS[kind], token, workers),
+            timeout=WEIGHT_HEADER_TIMEOUT,
+        )
+        total = 0
+        for tensor in tensors.values():
+            start, end = tensor["data_offsets"]
+            if not 0 <= start <= end:
+                raise ValueError("Invalid lookup table data offsets")
+            element = _FLOAT_TENSOR_BYTES.get(tensor["dtype"])
+            # The VRAM estimate deducts stored bytes and does not rescale to --dtype.
+            if (
+                element
+                and runtime_dtype not in (None, "auto")
+                and _dtype_bytes(runtime_dtype) != element
+            ):
+                raise ValueError("Runtime table precision differs from the checkpoint")
+            total += end - start
+    except Exception as e:
         logger.warning(
-            "Cannot estimate offloaded lookup tables from the configuration for %s; "
-            "using the full weight size for VRAM; table RAM is not estimated. "
-            "Set GPUSTACK_MODEL_VRAM_CLAIM "
+            "Cannot read lookup table sizes from the weights of %s: %r; "
+            "using the full weight size for VRAM. Set GPUSTACK_MODEL_VRAM_CLAIM "
+            "and GPUSTACK_MODEL_RAM_CLAIM to override the estimate.",
+            model.name,
+            e,
+        )
+        return 0
+    if not tensors:
+        logger.warning(
+            "No lookup table tensors found in the weights of %s; "
+            "using the full weight size for VRAM. Set GPUSTACK_MODEL_VRAM_CLAIM "
             "and GPUSTACK_MODEL_RAM_CLAIM to override the estimate.",
             model.name,
         )
-        return 0
+    return total
+
+
+async def _read_lookup_tensors(
+    model: Model, marker: str, token: Optional[str], workers: Optional[List[Worker]]
+) -> Dict[str, Dict[str, Any]]:
+    path = model.local_path or ""
+    if model.source != SourceEnum.LOCAL_PATH or os.path.exists(path) or not workers:
+        return await asyncio.to_thread(read_safetensors_tensors, model, marker, token)
+
+    async def read_on_worker(worker: Worker) -> Optional[Dict[str, Dict[str, Any]]]:
+        try:
+            async with WorkerFilesystemClient() as client:
+                return await client.read_safetensors_tensors(worker, path, marker)
+        except Exception as e:
+            logger.debug(
+                "Failed to read safetensors headers on worker %s: %s", worker.id, e
+            )
+            return None
+
+    for task in asyncio.as_completed([read_on_worker(w) for w in workers]):
+        result = await task
+        if result is not None:
+            return result
+    raise FileNotFoundError(f"Cannot read safetensors headers of {path} on workers")
 
 
 def _get(config: Any, key: str) -> Any:
@@ -324,10 +449,19 @@ def _validate_runtime_quantization(
     if quant is not None and family == BackendEnum.VLLM:
         quant = quant.lower()
     if quant is not None and quant != quantization.get("quant_method"):
+        # Ascend ModelSlim checkpoints can omit the quantization metadata.
+        if quant == "ascend" and "quant_method" not in quantization:
+            raise _MissingTableMetadata("Missing Ascend quantization metadata")
         raise ValueError("Runtime quantization differs from checkpoint metadata")
 
 
 def _estimate_engram(config: Any, quantization: Dict) -> int:
+    # Ascend quantization metadata does not describe the table precision.
+    if quantization.get("quant_method") == "ascend" or any(
+        _get(config, key) is None
+        for key in ("engram_layer_ids", "engram_num_embeddings", "engram_head_dim")
+    ):
+        raise _MissingTableMetadata("Missing Engram table dimensions or precision")
     layers = _layer_ids(config, "engram_layer_ids")
     if not layers:
         return 0
@@ -402,6 +536,12 @@ def _estimate_ple(
     *,
     backend_family: Optional[str] = None,
 ) -> int:
+    dimensions = ("ple_layer_ids", "ngram_vocab_size_base", "ple_embed_dim")
+    if quantization.get("quant_method") == "ascend" or any(
+        _get(config, key) is None
+        for key in (*dimensions, "ngram_size", "heads_per_ngram")
+    ):
+        raise _MissingTableMetadata("Missing PLE table dimensions or precision")
     layers = _layer_ids(config, "ple_layer_ids")
     if not layers:
         return 0

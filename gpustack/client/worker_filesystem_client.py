@@ -129,6 +129,34 @@ class WorkerFilesystemClient:
         )
         return json.loads(body).get("size", 0)
 
+    async def read_safetensors_tensors(
+        self,
+        worker: Worker,
+        path: str,
+        marker: str,
+    ) -> Dict[str, Dict]:
+        """
+        Read the dtype and data_offsets of matching weight tensors on a worker.
+
+        Args:
+            worker: The worker to query
+            path: The model directory path
+            marker: Substring of the dot-prefixed tensor names to match
+
+        Returns:
+            Tensor names mapped to their dtype and data_offsets
+        """
+        _, body = await request_to_worker(
+            worker=worker,
+            method="GET",
+            path="files/safetensors-tensors",
+            proxy_client=self._http_client,
+            no_proxy_client=self._http_client_no_proxy,
+            params={"path": path, "marker": marker},
+            timeout=aiohttp.ClientTimeout(total=_TIMEOUT, sock_connect=5),
+        )
+        return json.loads(body)
+
     async def parse_gguf(
         self,
         worker: Worker,
