@@ -273,6 +273,8 @@ NVIDIA Mooncake 要求推理镜像中包含其 transfer-engine 运行时和 RDMA
 - **使用 `custom` 模式的分离部署不能同时使用扩展 KV 缓存。** 其他模式都会自动组合两者（参见[结合共享 KV 缓存使用](#using-a-shared-kv-cache-with-it)）；`custom` 完全不注入连接器配置，因此没有可以组合缓存的配置，需要自行编写组合配置。
 - **定时伸缩与分离部署不能组合使用。**
 
+使用托管的 vLLM 配置时，如果在 `vllm-nixl` 中部署混合循环状态与注意力的模型，或在 `vllm-mooncake` 中部署 Qwen3 Gated DeltaNet 模型，请在两个角色上配置兼容的 MTP，或在两个角色上都禁用 MTP。只在一侧启用 MTP 可能可以启动，但会在首次 KV 传输时失败。当服务器能够确定模型和各角色的实际配置时，会拒绝已识别的不匹配。自定义启动配置应按实际运行时的连接器要求进行验证。
+
 对于 `vllm-nixl`，兼容性检查包括角色专用环境变量。`VLLM_KV_CACHE_LAYOUT` 接受等价别名（`NHD`/`LBNHC` 和 `HND`/`LBHNC`）。对于 MLA 模型，`VLLM_MLA_DISABLE` 必须产生兼容的潜在 KV 表示。在支持的运行时中，NIXL 循环状态传输要求 `VLLM_SSM_CONV_STATE_LAYOUT=DS`。对于分块局部注意力，会结合 HMA 参数检查 `VLLM_ALLOW_CHUNKED_LOCAL_ATTN_WITH_HYBRID_KV_CACHE`。显式选择的注意力后端也会比较。
 
 这些检查使用每个角色按其模式解析后的环境变量。依赖模型的检查也会读取源配置。未知配置、运行时版本和传输布局通过 `pairing_unverified` 报告。角色之间的网络地址、端口、设备名称和性能设置可以不同。实验性的布局置换仍受引擎传输方向和 HMA 限制约束。

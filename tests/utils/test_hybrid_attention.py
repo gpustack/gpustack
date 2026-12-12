@@ -11,7 +11,7 @@ import types
 
 import pytest
 
-from gpustack.utils.hybrid_attention import is_hybrid_attention
+from gpustack.utils.hybrid_attention import has_qwen3_gdn_state, is_hybrid_attention
 
 
 def _config(**fields):
@@ -105,3 +105,26 @@ def test_multimodal_wrapper_over_plain_attention_is_not_reported():
     )
 
     assert is_hybrid_attention(wrapper) is False
+
+
+@pytest.mark.parametrize("as_object", [False, True])
+@pytest.mark.parametrize(
+    "outer_type,nested_type,layer_type,expected",
+    [
+        ("qwen3_5", None, "linear_attention", True),
+        ("qwen3_5", "other", "linear_attention", False),
+        ("qwen3_5", None, "full_attention", False),
+        ("other", "qwen3_5_text", "linear_attention", True),
+    ],
+)
+def test_qwen3_gdn_wrapper_model_type(
+    as_object, outer_type, nested_type, layer_type, expected
+):
+    text_config = {"layer_types": [layer_type]}
+    if nested_type is not None:
+        text_config["model_type"] = nested_type
+    wrapper = {
+        "model_type": outer_type,
+        "text_config": _config(**text_config) if as_object else text_config,
+    }
+    assert has_qwen3_gdn_state(_config(**wrapper) if as_object else wrapper) is expected

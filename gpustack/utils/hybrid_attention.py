@@ -112,3 +112,18 @@ def is_hybrid_attention(pretrained_config: Optional[Any]) -> bool:
         is_hybrid_attention(_field(pretrained_config, attr))
         for attr in _NESTED_CONFIG_ATTRS
     )
+
+
+def has_qwen3_gdn_state(pretrained_config: Any) -> bool:
+    """Recognize Qwen3's GDN state, whose shape depends on speculative depth."""
+    text_config = _field(pretrained_config, "text_config") or pretrained_config
+    model_type = _field(text_config, "model_type")
+    if model_type is None:
+        model_type = _field(pretrained_config, "model_type")
+    return model_type in (
+        "qwen3_5",
+        "qwen3_5_text",
+        "qwen3_5_moe",
+        "qwen3_5_moe_text",
+        "qwen3_next",
+    ) and is_hybrid_attention(text_config)
