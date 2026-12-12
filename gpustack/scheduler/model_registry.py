@@ -1,4 +1,4 @@
-# Synced with https://github.com/vllm-project/vllm/blob/v0.33.0/vllm/model_executor/models/registry.py
+# Synced with https://github.com/vllm-project/vllm/blob/v0.34.0/vllm/model_executor/models/registry.py
 # Update these when the builtin vLLM is updated
 # NOTE: entries are only added/renamed here, never removed, so that older vLLM
 # versions and other backends (SGLang, Ascend MindIE) keep recognizing them.
@@ -96,6 +96,7 @@ _TEXT_GENERATION_MODELS = [
     "KimiLinearForCausalLM",
     "Lfm2ForCausalLM",
     "Lfm2MoeForCausalLM",
+    "Lfm3ForCausalLM",
     "LlamaForCausalLM",
     "LLaMAForCausalLM",
     "Llama4ForCausalLM",
@@ -148,6 +149,7 @@ _TEXT_GENERATION_MODELS = [
     "Qwen3_5ForCausalLM",
     "Qwen3_5MoeForCausalLM",
     "RWForCausalLM",
+    "RicursiveForCausalLM",
     "SeedOssForCausalLM",
     "Step1ForCausalLM",
     "Step3TextForCausalLM",
@@ -159,8 +161,10 @@ _TEXT_GENERATION_MODELS = [
     "SolarForCausalLM",
     "TeleChat2ForCausalLM",
     "TeleFLMForCausalLM",
+    "UnlimitedOCR2TextForCausalLM",
     "XverseForCausalLM",
     "Zamba2ForCausalLM",
+    "ZayaForCausalLM",
     "AfmoeForCausalLM",
     "Cohere2MoeForCausalLM",
     "DeepseekV4ForCausalLM",
@@ -177,6 +181,7 @@ _TEXT_GENERATION_MODELS = [
     "MiMoV2ForCausalLM",
     "Ministral3ForCausalLM",
     "MistralLarge3ForCausalLM",
+    "MistralLarge4ForCausalLM",
     "OlmoHybridForCausalLM",
     "Param2MoEForCausalLM",
     "Plamo3ForCausalLM",
@@ -242,6 +247,7 @@ _EMBEDDING_MODELS = [
     "CLIPModel",
     "EmbeddingGemma2Model",
     "ColUltraVBertForRetrieval",
+    "UltraVBertModel",
     "ModernVBertModel",
     "ColModernVBertForRetrieval",
     "ColQwen3",
@@ -337,10 +343,13 @@ _MULTIMODAL_MODELS = [
     "KimiVLForConditionalGeneration",
     "KimiK25ForConditionalGeneration",
     "KimiK3ForConditionalGeneration",
+    "KimiK31ForConditionalGeneration",
     "MuseGlimmerForConditionalGeneration",
     "MuseSparkForConditionalGeneration",
     "LightOnOCRForConditionalGeneration",
     "Lfm2VlForConditionalGeneration",
+    "Lfm3AudioForConditionalGeneration",
+    "Lfm3VlForConditionalGeneration",
     "Llama_Nemotron_Nano_VL",
     "Llama4ForConditionalGeneration",
     "LlavaForConditionalGeneration",
@@ -437,6 +446,9 @@ _SPEECH_TO_TEXT_MODELS = [
     "CohereAsrForConditionalGeneration",
     "FireRedLIDForConditionalGeneration",
     "VibeVoiceAsrForConditionalGeneration",
+    "CanaryForConditionalGeneration",
+    "MingV3ASRForConditionalGeneration",
+    "Nemotron3_5TranscribeForConditionalGeneration",
 ]
 
 _TEXT_TO_SPEECH_MODELS = [

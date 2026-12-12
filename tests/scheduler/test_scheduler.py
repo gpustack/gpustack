@@ -85,7 +85,7 @@ async def test_unknown_architecture_only_rejects_explicit_builtin_vllm(
 ):
     model = ModelSpec(
         source="huggingface",
-        huggingface_repo_id="LiquidAI/LFM3-1.7B",
+        huggingface_repo_id="google-t5/t5-base",
         backend=backend,
         backend_version=version,
         image_name=image,
@@ -93,9 +93,20 @@ async def test_unknown_architecture_only_rejects_explicit_builtin_vllm(
     actual, messages = await evaluate_model_metadata(config, model, [])
     assert actual == compatible
     if not compatible:
-        assert "Unsupported architecture: ['Lfm3ForCausalLM']" in messages[0]
+        assert "Unsupported architecture: ['T5ForConditionalGeneration']" in messages[0]
     else:
         assert messages == []
+
+
+@pytest.mark.asyncio
+async def test_registered_architecture_passes_builtin_vllm(config):
+    model = ModelSpec(
+        source="huggingface",
+        huggingface_repo_id="LiquidAI/LFM3-1.7B",
+        backend=BackendEnum.VLLM,
+    )
+    assert await evaluate_model_metadata(config, model, []) == (True, [])
+    assert model.categories == [CategoryEnum.LLM]
 
 
 @pytest.mark.asyncio
