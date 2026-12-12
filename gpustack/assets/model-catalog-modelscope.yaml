@@ -3972,7 +3972,7 @@ model_sets:
     - mode: standard
       quantization: BF16
       source: model_scope
-      model_scope_model_id: openai/whisper-large-v3-turbo
+      model_scope_model_id: openai-mirror/whisper-large-v3-turbo
       backend: vLLM
 - name: Whisper-Large-V3
   description: Whisper is a state-of-the-art model for automatic speech recognition (ASR) and speech translation. Trained on 5M hours of labeled data, Whisper large-v3 demonstrates strong ability to generalise to many datasets and domains in a zero-shot setting.
@@ -3988,7 +3988,7 @@ model_sets:
     - mode: standard
       quantization: BF16
       source: model_scope
-      model_scope_model_id: openai/whisper-large-v3
+      model_scope_model_id: openai-mirror/whisper-large-v3
       backend: vLLM
       env:
         GPUSTACK_MODEL_VRAM_CLAIM: "4294967296" # 4 GiB. The repo stores weight files in multiple formats so explicitly set VRAM claim to avoid over-allocation.
