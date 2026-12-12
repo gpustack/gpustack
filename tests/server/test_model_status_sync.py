@@ -40,6 +40,7 @@ from gpustack.schemas.models import (
     SourceEnum,
 )
 from gpustack.server import controllers
+from gpustack.server.pd.role_restart import RestartScope
 from gpustack.server.controllers import (
     ModelRouteTargetController,
     derive_model_state,
@@ -1636,3 +1637,33 @@ async def test_sync_model_status_degrades_on_pd_plan_conflict(monkeypatch):
         assert await controllers._router_membership_due(session, model) is None
     finally:
         pd_membership.forget(model.id)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "scope,stale_roles",
+    [
+        (RestartScope(roles=frozenset({"router"})), {"router"}),
+        (
+            RestartScope(reason="Shared settings changed."),
+            {"prefill", "decode", "router"},
+        ),
+        # Members that predate saved revisions restart as a whole group.
+        (None, {"prefill", "decode", "router"}),
+    ],
+)
+async def test_a_stale_group_names_the_roles_that_have_to_restart(scope, stale_roles):
+    model = _model(roles=_pd_roles(prefill=1))
+    members = _members({"prefill": 1, "decode": 1, "router": 1})
+    with (
+        patch.object(controllers, "_reconcile_router_membership", AsyncMock()),
+        patch.object(controllers, "model_members_stale", AsyncMock(return_value=True)),
+        patch.object(controllers, "bound_restart_scope", AsyncMock(return_value=scope)),
+        patch.object(controllers, "reconcile_route_target_states", AsyncMock()),
+    ):
+        await _sync(model, members)
+
+    assert model.stale is True
+    assert {
+        name for name, status in model.role_status.items() if status.stale
+    } == stale_roles

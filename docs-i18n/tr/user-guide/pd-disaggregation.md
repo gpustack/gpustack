@@ -158,7 +158,33 @@ Ayrıştırılmış dağıtımı düzenlemek onu **yeniden başlatmaz**. Değiş
 
 Bu bilinçli bir davranıştır. Üyeleri tek tek yeniden başlatmak, yeni yapılandırmalı prefill'i bir süre eski yapılandırmalı decode ile eşleştirir; motorlar bu eşleşmeyi kabul eder. Örneğin bağlam uzunlukları uyuşmasa bile el sıkışma ve KV aktarımı başarılı olur, kısa istemler doğru yanıtlanır. Yalnızca decode penceresinden uzun istem, prefill işi tamamlandıktan sonra başarısız olur. Yanlış yanıt yeniden başlatmadan daha kötü olduğundan herhangi bir üye yeniden başlamadan önce grubun tamamı durdurulur.
 
-Değişikliği uygulamak için dağıtımda `Restart` kullanın. Grubun tamamı kaldırılıp güncel yapılandırmayla yeniden oluşturulur. Yalnızca bazı rolleri yeniden başlatma seçeneği sunulmaz; bu tam olarak yukarıdaki karma eşleşmeyi oluştururdu.
+Değişikliği uygulamak için dağıtımda `Restart` kullanın. Grubun tamamı kaldırılıp güncel yapılandırmayla yeniden oluşturulur.
+
+### Tek bir rolü yeniden başlatma { #restarting-one-role }
+
+Tek bir rolle sınırlı bir değişiklik tüm grubun yeniden başlatılmasını gerektirmez. Yeniden başlatma API'si değiştirilecek rolleri alır ve diğer roller çalışmaya devam eder:
+
+```bash
+curl -X POST http://your_gpustack_server_url/v2/models/${MODEL_ID}/restart \
+  -H "Authorization: Bearer $GPUSTACK_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"roles": ["router"]}'
+```
+
+`roles` alanı `prefill`, `decode` ve `router` değerlerini kabul eder. GPUStack, belirtilen rollerin üyelerini birer birer değiştirir: bir Prefill veya Decode üyesi yönlendiriciden çıkarılır, boşaltma penceresinden sonra durur ve yerine gelen üye, sıradaki üyeye geçilmeden önce kaydedilmiş yapılandırmayla başlar. Tek üyeli bir rol, o üye değiştirilirken kullanılamaz; yönlendiricinin değiştirilmesi ise yeni yönlendirici çalışana kadar hizmeti keser. Yapılandırması değişmemiş bir rol de aynı istekle yeniden başlatılabilir.
+
+Aşağıdaki durumlarda istek reddedilir ve tüm dağıtımın yeniden başlatılması gerekir:
+
+- kaydedilen değişiklik belirtilen rollerin ötesine geçiyorsa; örneğin dağıtım düzeyinde bir parametre, PD modu veya eklenen ya da kaldırılan bir rol;
+- Prefill ve Decode birlikte değiştiyse; çünkü birinin yeni üyesi diğerinin çalışan üyesiyle eşleşirdi;
+- Prefill veya Decode belirtilmişse ve yönlendiricinin `membership_update` değeri `dynamic` değilse; yönlendirici çalışırken üye çıkarıp kabul edemez;
+- grup, yapılandırması bir PD revizyonu olarak kaydedilmeden önce oluşturulduysa;
+- dağıtım Motor yönlendiricisini kullanıyorsa; bu yönlendirici yalnızca kendi revizyonundaki üyelerle eşleşir;
+- başka bir rol yeniden başlatması hâlâ sürüyorsa ve istek onun rollerinden birini içermiyorsa.
+
+Bir rol yeniden başlatması tamamlanamıyorsa, örneğin yerine gelen üye başlamıyorsa, kalan üyeler hizmet vermeyi sürdürür. Gerekirse düzeltilmiş bir yapılandırma kaydedin ve aynı rolleri yeniden isteyin: yeni istek devralır ve bu rollerin tüm üyelerini değiştirir.
+
+Dağıtımın `role_status` alanındaki her rol girdisi, o rol eski bir yapılandırmayı çalıştırdığında `stale: true` bildirir. Tüm grubun yeniden başlatılması gerektiğinde her rol işaretlenir.
 
 Ölçeklendirme, herhangi bir yapılandırma değişikliğinin beklemede olmaması koşuluyla, tüm grubu yeniden başlatmadan her rolün örnek sayısını değiştirir. Yönlendirici davranışı `pd-modes.yaml`'deki `router.membership_update`'a bağlıdır:
 

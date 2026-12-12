@@ -127,7 +127,9 @@ from gpustack.schemas.models import (
     ModelUpdate,
     ModelPublic,
     PDRevisionState,
+    ModelRestartRequest,
     ModelRestartResult,
+    PDRoleRollout,
     ModelsPublic,
     ScalingSchedule,
     assert_five_field_crons,
@@ -208,6 +210,12 @@ from gpustack.utils.grafana import (
 )
 from gpustack.utils.lora_model_source import lora_route_name_for
 from gpustack.server.pd.router_membership import router_worker_ips
+from gpustack.server.pd.role_restart import (
+    RESTARTABLE_ROLES,
+    bound_restart_scope,
+    independent_restart_reason,
+)
+from gpustack.server.pd.runtime import active_role_rollout, referenced_revision_ids
 from gpustack.utils.model_instance_workers import (
     is_motor_metrics_router,
     get_model_instance_workloads,
@@ -3224,7 +3232,7 @@ async def _save_pd_worker_metadata(
         fields={"model_id": model.id, "worker_id": worker.id, "deleted_at": None},
     )
     if state.execution_id:
-        revisions = {state.target_revision_id, state.running_revision_id} - {None}
+        revisions = referenced_revision_ids(state)
         reporting = any(member.pd_revision_id in revisions for member in members)
     else:
         # Without an execution only an unbound legacy generation can serve.
@@ -3590,9 +3598,13 @@ async def _apply_model_update(
     responses={202: {"model": ModelRestartResult}},
 )
 async def restart_model(
-    session: SessionDep, ctx: TenantContextDep, id: int, response: Response = None
+    session: SessionDep,
+    ctx: TenantContextDep,
+    id: int,
+    response: Response = None,
+    restart_in: Optional[ModelRestartRequest] = None,
 ):
-    """Restart all instances on the current deployment configuration.
+    """Restart instances on the current deployment configuration.
 
     PD deployments persist parent restart and child drain requests in one
     transaction. Replica convergence retires the old rows only after the
@@ -3602,7 +3614,11 @@ async def restart_model(
     The response acknowledges an accepted managed restart with an empty
     deleted_instances list and a message explaining the pending stop barrier.
     Repeated requests cannot retire replacements while old managed rows still
-    carry stop requests. There is no role-specific restart parameter."""
+    carry stop requests.
+
+    Naming roles restarts only their members, one at a time, inside the
+    running group. It is refused when the saved configuration changed anything
+    beyond those roles."""
     model = await Model.one_by_id(session, id, for_update=True)
     assert_resource_visible(ctx, model, not_found_message="Model not found")
     if model.deleted_at is not None:
@@ -3614,6 +3630,12 @@ async def restart_model(
     instances = await ModelInstance.all_by_fields(
         session, fields={"model_id": model.id, "deleted_at": None}
     )
+
+    roles = getattr(restart_in, "roles", None)
+    if roles:
+        return await _restart_model_roles(
+            session, model, instances, roles, target, response
+        )
 
     revision_state = model.pd_revision_state
     if not instances and (revision_state is None or model.replicas == 0):
@@ -3634,11 +3656,6 @@ async def restart_model(
             "members are still being rebuilt. Retry once it is running again."
         )
 
-    failed = [
-        instance.name
-        for instance in instances
-        if instance.state == ModelInstanceStateEnum.ERROR
-    ]
     restart_fields = await _restart_fields(session, model)
 
     if not instances:
@@ -3716,21 +3733,111 @@ async def restart_model(
     # the one place that knows a group forms its GPU roles atomically and holds
     # the router back until they run, and duplicating that here would be a
     # second implementation of the rule that matters most.
-    if response is not None:
-        response.status_code = 202
-    return ModelRestartResult(
-        completed=False,
-        phase="restarting",
-        observe_url=f"/v2/models/{id}",
-        spec_digest=target,
-        restarted=True,
-        deleted_instances=deleted,
-        message=_restart_message(failed),
+    return _accepted_pd_restart(
+        response, id, target, _restart_message(instances), deleted
+    )
+
+
+async def _restart_model_roles(
+    session: AsyncSession,
+    model: Model,
+    instances: List[ModelInstance],
+    roles: List[str],
+    target: str,
+    response: Optional[Response],
+) -> ModelRestartResult:
+    """Start replacing the members of some roles; the caller holds the model lock.
+
+    Only the request is recorded here. Replica convergence replaces the
+    members, because it is the one place that orders a group's roles.
+    """
+    requested = set(roles)
+    declared = {role.name for role in model.roles or []}
+    unknown = sorted(requested - (RESTARTABLE_ROLES & declared))
+    if unknown:
+        raise BadRequestException(
+            message=f"Roles that cannot be restarted on their own: "
+            f"{', '.join(unknown)}."
+        )
+    state = model.pd_revision_state
+    if (
+        state is None
+        or not state.execution_id
+        or state.running_revision_id is None
+        or state.target_revision_id is not None
+        or model.replicas == 0
+        or _restart_in_flight(model, instances)
+    ):
+        raise ConflictException(
+            message="Roles can be restarted only while the deployment runs a "
+            "saved PD revision and no restart is in progress."
+        )
+    group_id = f"{model.id}-{state.execution_id}"
+    members = [instance for instance in instances if instance.group_id == group_id]
+    rollout = active_role_rollout(model)
+    unfinished = sorted(set(rollout.roles) - requested) if rollout else []
+    if unfinished:
+        # A new request replaces the one in progress, so it has to take over
+        # every role that one may have left on two revisions.
+        raise ConflictException(
+            message=f"A restart of {', '.join(unfinished)} is in progress. "
+            "Include these roles or restart the whole deployment."
+        )
+
+    latest = await latest_revision(session, model.id)
+    scope = await bound_restart_scope(session, model, members, latest=latest)
+    reason = (
+        "The deployment has no member bound to a saved PD revision."
+        if scope is None
+        else scope.reason
+    )
+    if reason is None:
+        reason = await independent_restart_reason(
+            session, model, [latest.id], requested
+        )
+    if reason is not None:
+        raise ConflictException(message=f"{reason} Restart the whole deployment.")
+    missing = sorted(scope.roles - requested)
+    if missing:
+        raise ConflictException(
+            message=f"The saved configuration also changed: {', '.join(missing)}. "
+            "Include these roles or restart the whole deployment."
+        )
+
+    # The router last: it renders its startup peers from the members it finds.
+    ordered = sorted(requested, key=lambda name: (name == "router", name))
+    replaced = sorted(
+        member.id
+        for member in members
+        if member.role in requested and member.draining_since is None
+    )
+    await ModelService(session).update(
+        model,
+        {
+            "pd_revision_state": state.model_copy(
+                update={
+                    "rollout": PDRoleRollout(
+                        roles=ordered, revision_id=latest.id, instance_ids=replaced
+                    )
+                }
+            )
+        },
+    )
+    return _accepted_pd_restart(
+        response,
+        model.id,
+        target,
+        f"Restart accepted for roles {', '.join(ordered)}; their members are "
+        "replaced one at a time.",
     )
 
 
 def _accepted_pd_restart(
-    response: Optional[Response], model_id: int, target: str, message: str
+    response: Optional[Response],
+    model_id: int,
+    target: str,
+    message: str,
+    deleted_instances: Optional[List[str]] = None,
 ) -> ModelRestartResult:
     if response is not None:
         response.status_code = 202
@@ -3740,6 +3847,7 @@ def _accepted_pd_restart(
         observe_url=f"/v2/models/{model_id}",
         spec_digest=target,
         restarted=True,
+        deleted_instances=deleted_instances or [],
         message=message,
     )
 
@@ -3786,10 +3894,15 @@ def _restart_in_flight(
     return age < envs.RESTART_IN_FLIGHT_LAPSE_SECONDS
 
 
-def _restart_message(failed: List[str]) -> str:
+def _restart_message(instances: List[ModelInstance]) -> str:
     """Say whether a member was in error, because that leads to a different
     next step: a spec change is expected to fix itself, while a failed member
     usually means the reason it failed is still there."""
+    failed = [
+        instance.name
+        for instance in instances
+        if instance.state == ModelInstanceStateEnum.ERROR
+    ]
     if failed:
         return (
             f"Instances retired, including {len(failed)} in error "

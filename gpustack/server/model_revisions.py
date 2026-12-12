@@ -243,6 +243,14 @@ def protected_pd_revisions(model: Model) -> Dict[int, str]:
         return {}
     references = (
         (state.last_successful_revision_id, "The last successful PD revision"),
+        *(
+            (revision, "A running PD role revision")
+            for revision in state.role_revisions.values()
+        ),
+        (
+            state.rollout.revision_id if state.rollout else None,
+            "The PD role restart target",
+        ),
         (state.target_revision_id, "The PD apply target"),
         (state.running_revision_id, "The running PD revision"),
     )

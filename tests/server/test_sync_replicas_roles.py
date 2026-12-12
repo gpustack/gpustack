@@ -2073,3 +2073,241 @@ async def test_sync_replicas_skips_conflicting_pd_plan_without_raising(
         expected_msg in record.message and model.name in record.message
         for record in caplog.records
     )
+
+
+# --- restarting some roles inside a running group --------------------------- #
+
+
+def _rolling_group(roles, replaced, prefill=2, role_revisions=None, running=10):
+    from gpustack.schemas.models import PDRevisionState, PDRoleRollout
+
+    model = _model(roles=_pd_roles(prefill=prefill))
+    model.pd_revision_state = PDRevisionState(
+        running_revision_id=running,
+        execution_id="run",
+        role_revisions=role_revisions or {},
+        rollout=(
+            PDRoleRollout(roles=roles, revision_id=11, instance_ids=replaced)
+            if roles
+            else None
+        ),
+    )
+    return model
+
+
+def _bound(id, role, revision=10, **kwargs):
+    member = _instance(id, role=role, group_id="1-run", **kwargs)
+    member.pd_revision_id = revision
+    return member
+
+
+_ADMITTED = SimpleNamespace(ok=True)
+
+
+async def _roll(model, members, membership=_ADMITTED, counted=True):
+    """One replica pass. By default a status pass has run since the members
+    last changed: it counted the serving ones and the router admitted them."""
+    from gpustack.schemas.models import RoleStatus
+
+    async def _update(row, source=None, **kwargs):
+        for key, value in (source or {}).items():
+            setattr(row, key, value)
+
+    model.role_status = {
+        role.name: RoleStatus(
+            desired=role.replicas,
+            ready=len(
+                [
+                    m
+                    for m in members
+                    if counted
+                    and m.role == role.name
+                    and m.state == ModelInstanceStateEnum.RUNNING
+                    and m.draining_since is None
+                ]
+            ),
+        )
+        for role in model.roles
+    }
+
+    with (
+        patch(
+            "gpustack.server.controllers.load_pd_execution_model",
+            AsyncMock(return_value=model),
+        ),
+        patch(
+            "gpustack.server.controllers.ModelService",
+            MagicMock(return_value=SimpleNamespace(update=_update)),
+        ),
+        patch(
+            "gpustack.server.controllers.membership_outcome_for",
+            MagicMock(return_value=membership),
+        ),
+    ):
+        return await _run(model, members)
+
+
+@pytest.mark.asyncio
+async def test_a_role_restart_drains_one_member_and_leaves_the_other_roles():
+    model = _rolling_group(["prefill"], [1, 2])
+    members = [
+        _bound(1, "prefill", state=ModelInstanceStateEnum.ERROR),
+        _bound(2, "prefill"),
+        _bound(3, "decode"),
+        _bound(4, "router"),
+    ]
+    first = await _roll(model, members)
+    # The failed member goes first: replacing it costs no serving capacity.
+    assert members[0].draining_since is not None
+    assert [m.draining_since for m in members[1:]] == [None, None, None]
+    assert not first.created and not first.deleted
+    assert 0 < first.due <= 5
+
+    again = await _roll(model, members)
+    assert members[1].draining_since is None
+    assert not again.created and not again.deleted
+
+
+@pytest.mark.asyncio
+async def test_a_replacement_is_bound_to_the_restart_revision_before_the_next_drain():
+    model = _rolling_group(["prefill"], [1, 2])
+    members = [_bound(2, "prefill"), _bound(3, "decode"), _bound(4, "router")]
+
+    result = await _roll(model, members)
+
+    assert [(c.role, c.pd_revision_id) for c in result.created] == [("prefill", 11)]
+    assert result.created[0].group_id == "1-run"
+    assert members[0].draining_since is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "replacement,membership,counted,drained",
+    [
+        (ModelInstanceStateEnum.RUNNING, _ADMITTED, True, True),
+        (ModelInstanceStateEnum.RUNNING, SimpleNamespace(ok=False), True, False),
+        # No reconcile has been recorded, so nothing says the router has it.
+        (ModelInstanceStateEnum.RUNNING, None, True, False),
+        # The recorded outcome predates the replacement: no status pass has
+        # counted it yet, so the outcome describes the member it replaced.
+        (ModelInstanceStateEnum.RUNNING, _ADMITTED, False, False),
+        (ModelInstanceStateEnum.STARTING, _ADMITTED, True, False),
+        (ModelInstanceStateEnum.ERROR, _ADMITTED, True, False),
+    ],
+)
+async def test_the_next_member_waits_for_the_replacement_to_serve(
+    replacement, membership, counted, drained
+):
+    model = _rolling_group(["prefill"], [1, 2])
+    members = [
+        _bound(2, "prefill"),
+        _bound(5, "prefill", 11, state=replacement),
+        _bound(3, "decode"),
+        _bound(4, "router"),
+    ]
+    await _roll(model, members, membership, counted)
+    assert (members[0].draining_since is not None) is drained
+
+
+@pytest.mark.asyncio
+async def test_the_router_is_replaced_after_the_engines_and_without_a_drain():
+    model = _rolling_group(["prefill", "router"], [1, 4], prefill=1)
+    members = [_bound(5, "prefill", 11), _bound(3, "decode"), _bound(4, "router")]
+
+    result = await _roll(model, members)
+
+    assert result.deleted == [members[2]]
+    assert members[2].draining_since is None
+
+
+@pytest.mark.asyncio
+async def test_a_finished_role_restart_records_what_each_role_runs():
+    model = _rolling_group(["prefill"], [1], prefill=1)
+    members = [_bound(5, "prefill", 11), _bound(3, "decode"), _bound(4, "router")]
+
+    result = await _roll(model, members)
+
+    state = model.pd_revision_state
+    assert result.due == 0 and not result.created and not result.deleted
+    assert state.rollout is None
+    assert (state.running_revision_id, state.last_successful_revision_id) == (11, 11)
+    assert state.role_revisions == {"prefill": 11, "decode": 10, "router": 10}
+    assert state.execution_id == "run"
+
+
+@pytest.mark.asyncio
+async def test_an_untouched_role_scales_out_on_the_revision_it_runs():
+    model = _rolling_group(None, [], prefill=1, running=11)
+    model.pd_revision_state.role_revisions = {"decode": 10, "router": 10}
+    model.roles[1].replicas = 2
+    members = [_bound(5, "prefill", 11), _bound(3, "decode"), _bound(4, "router")]
+
+    result = await _roll(model, members)
+
+    assert [(c.role, c.pd_revision_id) for c in result.created] == [("decode", 10)]
+
+
+@pytest.mark.asyncio
+async def test_a_role_restart_converges_without_emptying_a_role():
+    model = _rolling_group(["prefill", "router"], [1, 2, 4])
+    members = [
+        _bound(1, "prefill"),
+        _bound(2, "prefill"),
+        _bound(3, "decode"),
+        _bound(4, "router"),
+    ]
+    serving_prefills = []
+    for step in range(12):
+        result = await _roll(model, members)
+        if model.pd_revision_state.rollout is None:
+            break
+        # A drained or deleted member has stopped by the next pass, and each
+        # replacement created in this one is running by then.
+        members = [
+            m for m in members if m.draining_since is None and m not in result.deleted
+        ]
+        members += [
+            _bound(100 + 10 * step + i, c.role, c.pd_revision_id)
+            for i, c in enumerate(result.created)
+        ]
+        serving_prefills.append(len([m for m in members if m.role == "prefill"]))
+
+    state = model.pd_revision_state
+    assert state.rollout is None and state.running_revision_id == 11
+    assert state.role_revisions == {"prefill": 11, "decode": 10, "router": 11}
+    assert sorted((m.role, m.pd_revision_id) for m in members) == [
+        ("decode", 10),
+        ("prefill", 11),
+        ("prefill", 11),
+        ("router", 11),
+    ]
+    assert members[0].id == 3
+    assert min(serving_prefills) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_group_with_no_members_forms_again_on_one_revision():
+    """Members of a re-formed group are all bound to the running revision, so
+    the per-role record from the group they replace would refuse them."""
+    model = _rolling_group(["prefill"], [1], role_revisions={"decode": 9})
+
+    result = await _roll(model, [])
+
+    state = model.pd_revision_state
+    assert state.role_revisions == {} and state.rollout is None
+    assert state.running_revision_id == 10
+    assert not result.created
+
+
+@pytest.mark.asyncio
+async def test_a_failed_replacement_is_replaced_before_a_serving_member():
+    """After a restart takes over a halted one, the replacement that never
+    started goes first: removing it costs no capacity."""
+    model = _rolling_group(["prefill"], [1, 2])
+    failed = _bound(1, "prefill", 11, state=ModelInstanceStateEnum.ERROR)
+    members = [failed, _bound(2, "prefill"), _bound(3, "decode"), _bound(4, "router")]
+
+    await _roll(model, members)
+
+    assert failed.draining_since is not None
+    assert members[1].draining_since is None

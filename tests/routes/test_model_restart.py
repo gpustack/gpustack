@@ -10,8 +10,9 @@ handshakes, transfers, and only surfaces on a long prompt — after prefill has
 already been paid for.
 
 So the properties pinned here are the ones that make that window impossible:
-the whole generation goes down together, there is no way to ask for part of
-it, and a restart already in flight is refused rather than restarted again.
+the whole generation goes down together, part of it is replaced only when the
+saved revisions prove no mismatched pair can form, and a restart already in
+flight is refused rather than restarted again.
 """
 
 from datetime import datetime, timedelta, timezone
@@ -22,6 +23,7 @@ import pytest
 
 from gpustack import envs
 from gpustack.api.exceptions import (
+    BadRequestException,
     ConflictException,
     ForbiddenException,
     InternalServerErrorException,
@@ -37,10 +39,13 @@ from gpustack.schemas.models import (
     Model,
     ModelInstance,
     ModelInstanceStateEnum,
+    ModelRestartRequest,
     PDRevisionState,
+    PDRoleRollout,
     RoleSpec,
     SourceEnum,
 )
+from gpustack.server.pd.role_restart import RestartScope
 
 TARGET = "sha1:current"
 
@@ -80,7 +85,7 @@ def _instance(id, role=None, spec_digest=TARGET) -> ModelInstance:
     )
 
 
-async def _restart(model, instances):
+async def _restart(model, instances, roles=None):
     deleted = []
 
     async def _batch_delete(rows):
@@ -123,7 +128,13 @@ async def _restart(model, instances):
         from fastapi import Response
 
         response = Response(status_code=200)
-        result = await restart_model(MagicMock(), MagicMock(), 1, response)
+        result = await restart_model(
+            MagicMock(),
+            MagicMock(),
+            1,
+            response,
+            ModelRestartRequest(roles=roles) if roles else None,
+        )
         assert response.status_code == (202 if result.restarted else 200)
     return result, deleted
 
@@ -540,14 +551,94 @@ async def test_independent_sglang_restart_rechecks_family_after_stop(
         assert source['computed_resource_claim'].ram == 1024
 
 
-def test_the_endpoint_takes_no_role_parameter():
-    """ "Restart only the decodes" is precisely the request that produces the
-    cross-generation window, and the strongest rejection is to have no way to
-    express it."""
-    import inspect
+def _running_group(rollout=None):
+    model = _model(roles=_pd_roles())
+    model.pd_revision_state = PDRevisionState(
+        running_revision_id=12, execution_id="run", rollout=rollout
+    )
+    members = [
+        _instance(i, role=role)
+        for i, role in enumerate(("prefill", "prefill", "decode", "router"), start=1)
+    ]
+    for member in members:
+        member.group_id, member.pd_revision_id = "1-run", 12
+    return model, members
 
-    params = set(inspect.signature(restart_model).parameters)
-    assert params == {"session", "ctx", "id", "response"}
+
+async def _restart_roles(model, members, roles, scope=None, static=None):
+    revision = ModelRevision(id=13, model_id=model.id, revision=13, spec={}, plan={})
+    with (
+        patch(
+            "gpustack.routes.models.latest_revision", AsyncMock(return_value=revision)
+        ),
+        patch(
+            "gpustack.routes.models.bound_restart_scope",
+            AsyncMock(return_value=scope or RestartScope()),
+        ),
+        patch(
+            "gpustack.routes.models.independent_restart_reason",
+            AsyncMock(return_value=static),
+        ),
+    ):
+        return await _restart(model, members, roles)
+
+
+@pytest.mark.asyncio
+async def test_a_role_restart_records_its_members_and_stops_nothing():
+    """The other roles keep serving, so the request only names who is replaced
+    and on which revision. Replica convergence does the replacing."""
+    model, members = _running_group()
+    members[1].draining_since = datetime.now(timezone.utc)
+
+    result, deleted = await _restart_roles(
+        model, members, ["router", "prefill"], RestartScope(roles=frozenset({"router"}))
+    )
+
+    state = model.pd_revision_state
+    assert result.restarted is True and not deleted
+    assert state.rollout == PDRoleRollout(
+        roles=["prefill", "router"], revision_id=13, instance_ids=[1, 4]
+    )
+    assert (state.running_revision_id, state.execution_id) == (12, "run")
+    assert state.target_revision_id is None and model.restarting_since is None
+    assert members[0].draining_since is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "roles,scope,static,error",
+    [
+        (["encoder"], None, None, BadRequestException),
+        (["router"], RestartScope(reason="Shared settings changed."), None, None),
+        (["router"], RestartScope(roles=frozenset({"prefill"})), None, None),
+        (["decode"], None, "The router is static.", None),
+    ],
+)
+async def test_a_role_restart_is_refused_when_more_than_its_roles_changed(
+    roles, scope, static, error
+):
+    model, members = _running_group()
+    with pytest.raises(error or ConflictException):
+        await _restart_roles(model, members, roles, scope, static)
+    assert model.pd_revision_state.rollout is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("blocker", ["target", "stopped", "unbound", "role restart"])
+async def test_a_role_restart_needs_a_settled_running_group(blocker):
+    model, members = _running_group(
+        PDRoleRollout(roles=["prefill"], revision_id=12, instance_ids=[1, 2])
+        if blocker == "role restart"
+        else None
+    )
+    if blocker == "target":
+        model.pd_revision_state.target_revision_id = 13
+    elif blocker == "stopped":
+        model.replicas = 0
+    elif blocker == "unbound":
+        model.pd_revision_state = None
+    with pytest.raises(ConflictException):
+        await _restart_roles(model, members, ["router"])
 
 
 @pytest.mark.parametrize('action', ['idle', 'restarting', 'stopping'])
@@ -928,3 +1019,32 @@ async def test_restart_error_preserves_concurrent_pd_revision_state(concurrent_u
         assert current_model.pd_revision_state.execution_id == "exec-concurrent"
     else:
         assert restore_fields["pd_revision_state"] == original_state
+
+
+@pytest.mark.asyncio
+async def test_a_role_restart_takes_over_the_one_in_progress():
+    """A halted restart is retried, or pointed at a newer revision, by naming
+    its roles again. Every member of those roles is replaced, whichever
+    revision the unfinished restart left it on."""
+    model, members = _running_group(
+        PDRoleRollout(roles=["prefill"], revision_id=12, instance_ids=[1, 2])
+    )
+    members[0].pd_revision_id = 12  # a replacement the first restart created
+    members[0].state = ModelInstanceStateEnum.ERROR
+
+    await _restart_roles(model, members, ["router", "prefill"])
+
+    assert model.pd_revision_state.rollout == PDRoleRollout(
+        roles=["prefill", "router"], revision_id=13, instance_ids=[1, 2, 4]
+    )
+
+
+def test_an_empty_role_list_is_not_a_whole_restart():
+    """Naming no role is a malformed request, not a request for every role."""
+    from pydantic import ValidationError
+
+    from gpustack.schemas.models import ModelRestartRequest
+
+    assert ModelRestartRequest().roles is None
+    with pytest.raises(ValidationError):
+        ModelRestartRequest(roles=[])
