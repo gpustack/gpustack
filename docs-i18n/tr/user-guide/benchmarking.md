@@ -53,6 +53,12 @@ Her kayıt, sıkıştırılmış arşivi tek bir veritabanı deyimiyle yazar. My
 
 Tamamlanan bir arşiv, önceki onarım denemesinin bitiminden en az bir arşiv yazma aralığı (varsayılan olarak 60 saniye) sonra tekrar onarılabilir.
 
+## Karşılaştırma yapılandırmasını yeniden kullanma { #reuse-a-benchmark-configuration }
+
+`POST /v2/benchmarks/export-config` uç noktasına en fazla 20 karşılaştırma kimliği içeren bir JSON dizisi (örneğin `[12, 13]`) gönderin. Yanıt, yapılandırmaların JSON dizisidir. `source` alanında önceki hedef adları bilgi amaçlı yer alır. Dışa aktarma sırasında hassas anahtarlar filtrelenir ve URL'lerdeki kimlik bilgileri maskelenir. Dosyayı paylaşmadan veya çalıştırmadan önce `env` alanını inceleyin ve gerekli kimlik bilgilerini hedef sunucuda yeniden girin.
+
+Her yapılandırmaya benzersiz bir `name` verin ve hedef kümenin kimliğini kullanarak `{"model_name": "new-model", "cluster_id": 3}` gibi bir `target` ekleyin. Model adı yerine yerel `model_id` kullanabilir, belirli bir `model_instance_name` seçebilir veya yönlendirme modunda `route_name` ekleyebilirsiniz. `POST /v2/benchmarks/import` uç noktasına tek bir yapılandırma veya en fazla 20 yapılandırma içeren bir dizi gönderin. GPUStack tüm yapılandırmaları doğruladıktan sonra çalıştırmaları oluşturur. Sentetik veri kümelerinde sabit tohum korunur ve `dataset_seed_random` değeri `true` olduğunda yeni bir tohum üretilir.
+
 ## Karşılaştırma Sonuçlarını Dışa Aktarma { #export-benchmark-results }
 
 1. `Benchmarks` sayfasına gidin.

@@ -49,6 +49,12 @@ GPUStack は新しいベンチマークの監視データを Server のデータ
 
 確定済みアーカイブを再修復するには、前回の試行が終了してから少なくともアーカイブの保存間隔（既定で 60 秒）が経過する必要があります。
 
+## ベンチマーク設定の再利用 { #reuse-a-benchmark-configuration }
+
+最大 20 件のベンチマーク ID の JSON 配列（例 `[12, 13]`）を `POST /v2/benchmarks/export-config` に送信すると、設定の JSON 配列が返ります。`source` には参照用に元の対象名が記録されます。エクスポート時に機密キーが除外され、URL 内の認証情報がマスクされます。共有や実行の前に `env` を確認し、必要な認証情報を移行先で設定してください。
+
+各設定に一意の `name` を付け、移行先のクラスター ID を使って `{"model_name": "new-model", "cluster_id": 3}` のように `target` を追加します。モデル名の代わりに移行先の `model_id` を使ったり、`model_instance_name` を指定したり、ルートモードで `route_name` を追加したりできます。単一の設定または最大 20 件の配列を `POST /v2/benchmarks/import` に送信します。すべての設定の検証後に実行が作成されます。合成データセットの固定シードは維持され、`dataset_seed_random` が `true` の場合は新しいシードが生成されます。
+
 ## ベンチマーク結果のエクスポート { #export-benchmark-results }
 
 1. `Benchmarks` ページに移動します。
