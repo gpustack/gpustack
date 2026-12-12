@@ -9,7 +9,7 @@ from gpustack.server.db import async_session
 from gpustack.server.services import WorkerService
 from gpustack.server.worker_request import is_worker_reachable
 from gpustack import envs
-from gpustack.utils.network import is_offline
+from gpustack.utils.network import is_heartbeat_offline
 
 logger = logging.getLogger(__name__)
 
@@ -222,7 +222,7 @@ def _set_maintenance_proxy_heartbeat(worker: Worker, check_unreachable: bool) ->
         not check_unreachable
         and maintenance.enabled
         and worker.proxy_mode == ModelInstanceProxyModeEnum.WORKER
-        and is_offline(worker.heartbeat_time, envs.WORKER_HEARTBEAT_GRACE_PERIOD)[0]
+        and is_heartbeat_offline(worker, envs.WORKER_HEARTBEAT_GRACE_PERIOD)[0]
     )
     value = True if heartbeat_lost else None
     if maintenance.worker_proxy_heartbeat_lost == value:
