@@ -704,6 +704,206 @@ async def test_stream_error_preserves_the_committed_http_status():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("prefill_failed", [True, False])
+async def test_in_stream_pd_engine_error_marks_outcome_as_error(prefill_failed):
+    gateway = _span(
+        "gpustack.higress",
+        1,
+        None,
+        "egress",
+        99,
+        6,
+        **{"gpustack.request_id": _REQUEST, "http.status_code": "200"},
+    )
+    worker = _span(
+        "gpustack.worker",
+        2,
+        1,
+        "POST inference proxy",
+        100,
+        5,
+        **{"gpustack.model_id": 42, "http.response.status_code": 200},
+    )
+    prefill = _native_request("sglang.prefill", 3, 2, role="prefill")
+    decode = _native_request("sglang.decode", 4, 2, role="decode")
+    if prefill_failed:
+        prefill["scopeSpans"][0]["spans"][0]["status"] = {"code": "STATUS_CODE_ERROR"}
+    decode["scopeSpans"][0]["spans"][0]["status"] = {"code": "STATUS_CODE_ERROR"}
+    batches = [gateway, worker, prefill, decode]
+
+    (row,) = await _trace_rows(_native_search_client(batches))
+    assert row.outcome == "error"
+    assert row.status_code == 200
+
+    (filtered,) = await _trace_rows(_native_search_client(batches), outcome="error")
+    assert filtered.trace_id == _TRACE
+    assert filtered.outcome == "error"
+    assert await _trace_rows(_native_search_client(batches), outcome="success") == []
+
+    detail = await get_request_trace(
+        _client({"batches": batches}), "http://tempo", 42, _TRACE, _REQUEST
+    )
+    assert detail.request.outcome == "error"
+    assert detail.request.status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_in_stream_vllm_engine_error_marks_outcome_as_error():
+    gateway = _span(
+        "gpustack.higress",
+        1,
+        None,
+        "egress",
+        99,
+        6,
+        **{"gpustack.request_id": _REQUEST, "http.status_code": "200"},
+    )
+    worker = _span(
+        "gpustack.worker",
+        2,
+        1,
+        "POST inference proxy",
+        100,
+        5,
+        **{"gpustack.model_id": 42, "http.response.status_code": 200},
+    )
+    engine = _span("vllm", 3, 2, "llm_request", 101, 4)
+    engine["scopeSpans"][0]["spans"][0]["status"] = {"code": "STATUS_CODE_ERROR"}
+    batches = [gateway, worker, engine]
+
+    (row,) = await _trace_rows(_native_search_client(batches), outcome="error")
+    assert row.outcome == "error"
+    assert row.status_code == 200
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel_mode", ["worker_attr", "gateway_499"])
+async def test_cancelled_stream_with_engine_error_stays_cancelled(cancel_mode):
+    gateway_attrs = {
+        "gpustack.request_id": _REQUEST,
+        "http.status_code": "499" if cancel_mode == "gateway_499" else "200",
+    }
+    worker_attrs = {"gpustack.model_id": 42, "http.response.status_code": 200}
+    if cancel_mode == "worker_attr":
+        worker_attrs["gpustack.cancelled"] = True
+    gateway = _span("gpustack.higress", 1, None, "egress", 99, 6, **gateway_attrs)
+    worker = _span(
+        "gpustack.worker", 2, 1, "POST inference proxy", 100, 5, **worker_attrs
+    )
+    decode = _native_request("sglang.decode", 3, 2, role="decode")
+    decode["scopeSpans"][0]["spans"][0]["status"] = {"code": "STATUS_CODE_ERROR"}
+    batches = [gateway, worker, decode]
+
+    detail = await get_request_trace(
+        _client({"batches": batches}), "http://tempo", 42, _TRACE, _REQUEST
+    )
+    assert detail.request.outcome == "cancelled"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["same_phase_retry", "platform_fallback"])
+async def test_retried_engine_error_with_successful_attempt_stays_success(mode):
+    gateway = _span(
+        "gpustack.higress",
+        1,
+        None,
+        "egress",
+        99,
+        10,
+        **{"gpustack.request_id": _REQUEST, "http.status_code": "200"},
+    )
+    if mode == "same_phase_retry":
+        worker = _span(
+            "gpustack.worker",
+            2,
+            1,
+            "POST inference proxy",
+            100,
+            9,
+            **{"gpustack.model_id": 42, "http.response.status_code": 200},
+        )
+        prefill_fail = _native_request("sglang.prefill", 3, 2, role="prefill")
+        prefill_fail["scopeSpans"][0]["spans"][0]["status"] = {
+            "code": "STATUS_CODE_ERROR"
+        }
+        prefill_ok = _native_request("sglang.prefill", 4, 2, role="prefill")
+        decode_ok = _native_request("sglang.decode", 5, 2, role="decode")
+        batches = [gateway, worker, prefill_fail, prefill_ok, decode_ok]
+    else:
+        failed_worker = _span(
+            "gpustack.worker",
+            2,
+            1,
+            "POST inference proxy",
+            100,
+            2,
+            **{"gpustack.model_id": 42, "http.response.status_code": 503},
+        )
+        failed_engine = _span("vllm", 3, 2, "llm_request", 100, 1)
+        failed_engine["scopeSpans"][0]["spans"][0]["status"] = {
+            "code": "STATUS_CODE_ERROR"
+        }
+        ok_worker = _span(
+            "gpustack.worker",
+            4,
+            1,
+            "POST inference proxy",
+            103,
+            5,
+            **{"gpustack.model_id": 42, "http.response.status_code": 200},
+        )
+        batches = [gateway, failed_worker, failed_engine, ok_worker]
+
+    detail = await get_request_trace(
+        _client({"batches": batches}), "http://tempo", 42, _TRACE, _REQUEST
+    )
+    assert detail.request.outcome == "success"
+    assert detail.request.status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_internal_engine_subspan_error_without_request_root_error_stays_success():
+    gateway = _span(
+        "gpustack.higress",
+        1,
+        None,
+        "egress",
+        99,
+        6,
+        **{"gpustack.request_id": _REQUEST, "http.status_code": "200"},
+    )
+    worker = _span(
+        "gpustack.worker",
+        2,
+        1,
+        "POST inference proxy",
+        100,
+        5,
+        **{"gpustack.model_id": 42, "http.response.status_code": 200},
+    )
+    prefill = _native_request("sglang.prefill", 3, 2, role="prefill")
+    subspan = _span(
+        "sglang.prefill",
+        4,
+        3,
+        "Req bootstrap",
+        101,
+        1,
+        rid="room",
+        module="sglang::mooncake",
+    )
+    subspan["resource"] = prefill["resource"]
+    subspan["scopeSpans"][0]["spans"][0]["status"] = {"code": "STATUS_CODE_ERROR"}
+    batches = [gateway, worker, prefill, subspan]
+
+    detail = await get_request_trace(
+        _client({"batches": batches}), "http://tempo", 42, _TRACE, _REQUEST
+    )
+    assert detail.request.outcome == "success"
+    assert detail.request.status_code == 200
+
+
+@pytest.mark.asyncio
 async def test_direct_trace_keeps_the_name_of_its_selected_engine():
     gateway = _span(
         "gpustack.higress",

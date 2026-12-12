@@ -464,6 +464,55 @@ def _http_status(span: _Span) -> Optional[int]:
     return None
 
 
+def _span_phase(span: _Span, by_id: Dict[str, _Span]) -> Optional[EnginePhase]:
+    phase = _router_phase(by_id.get(span.parent_id or "")) or _engine_phase(span)
+    if phase is None and (match := _PD_ENGINE_SERVICE.fullmatch(span.service)):
+        return match[1]
+    return phase
+
+
+def _is_engine_request_span(span: _Span) -> bool:
+    return span.is_engine or (
+        span.service not in _PLATFORM
+        and span.attrs.get("module") == _SGLANG_REQUEST_MODULE
+        and isinstance(span.attrs.get("rid"), str)
+    )
+
+
+def _under_failed_platform_attempt(
+    span: _Span, status: Optional[int], by_id: Dict[str, _Span]
+) -> bool:
+    if status is None:
+        return False
+    current = by_id.get(span.parent_id or "")
+    visited = {span.id}
+    while current is not None and current.id not in visited:
+        visited.add(current.id)
+        if current.service in _PLATFORM:
+            code = _http_status(current)
+            if code is not None and code >= 400 and code != status:
+                return True
+        current = by_id.get(current.parent_id or "")
+    return False
+
+
+def _engine_request_failed(status: Optional[int], spans: List[_Span]) -> bool:
+    by_id = {span.id: span for span in spans}
+    errored_phases = set()
+    succeeded_phases = set()
+    for span in spans:
+        if not _is_engine_request_span(span):
+            continue
+        if _under_failed_platform_attempt(span, status, by_id):
+            continue
+        phase = _span_phase(span, by_id)
+        if span.status in ("error", "2"):
+            errored_phases.add(phase)
+        else:
+            succeeded_phases.add(phase)
+    return bool(errored_phases - succeeded_phases)
+
+
 def _request_outcome(
     status: Optional[int], entry: _Span, spans: List[_Span]
 ) -> RequestOutcome:
@@ -482,6 +531,8 @@ def _request_outcome(
         for span in spans
         if span.service in _PLATFORM
     ):
+        return "error"
+    if _engine_request_failed(status, spans):
         return "error"
     if status is None:
         return "unknown"
@@ -529,9 +580,7 @@ def _engine_metrics(
         if metrics is None:
             continue
         observations.append(metrics)
-        phase = _router_phase(by_id.get(span.parent_id or "")) or _engine_phase(span)
-        if phase is None and (match := _PD_ENGINE_SERVICE.fullmatch(span.service)):
-            phase = match[1]
+        phase = _span_phase(span, by_id)
         if phase:
             by_phase[phase].append(metrics)
 
