@@ -1,0 +1,276 @@
+"""Portable benchmark configuration through the HTTP API."""
+
+from datetime import datetime, timezone
+from unittest.mock import AsyncMock, Mock
+
+import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+from gpustack.api.exceptions import register_handlers
+from gpustack.api.tenant import TenantContext, get_tenant_context
+from gpustack.routes import benchmarks as route
+from gpustack.schemas.benchmark import Benchmark, BenchmarkSnapshot, BenchmarkStateEnum
+from gpustack.schemas.models import (
+    Model,
+    ModelInstance,
+    ModelInstanceStateEnum,
+    SourceEnum,
+)
+from gpustack.server.db import get_session
+
+
+@pytest.fixture
+def session():
+    return AsyncMock()
+
+
+@pytest.fixture
+def client(monkeypatch, session):
+    app = FastAPI()
+    register_handlers(app)
+    app.include_router(route.router, prefix="/benchmarks")
+    app.dependency_overrides[get_session] = lambda: session
+    app.dependency_overrides[get_tenant_context] = lambda: TenantContext(
+        user=None, is_platform_admin=False, current_principal_id=10, org_role=None
+    )
+    model = Model(
+        id=2,
+        name="destination",
+        cluster_id=3,
+        owner_principal_id=10,
+        source=SourceEnum.HUGGING_FACE,
+        huggingface_repo_id="org/model",
+    )
+    instance = ModelInstance(
+        id=4,
+        name="destination-1",
+        model_name=model.name,
+        model_id=model.id,
+        state=ModelInstanceStateEnum.RUNNING,
+        worker_id=5,
+        cluster_id=3,
+        owner_principal_id=10,
+    )
+    monkeypatch.setattr(Model, "one_by_fields", AsyncMock(return_value=model))
+    monkeypatch.setattr(Model, "one_by_id", AsyncMock(return_value=model))
+    monkeypatch.setattr(
+        ModelInstance, "all_by_field", AsyncMock(return_value=[instance])
+    )
+    monkeypatch.setattr(
+        route, "get_benchmark_snapshot", AsyncMock(return_value=BenchmarkSnapshot())
+    )
+    monkeypatch.setattr(Benchmark, "one_by_field", AsyncMock(return_value=None))
+
+    def save(session, row, *, auto_commit):
+        assert not auto_commit
+        row.id = 9
+        row.created_at = row.updated_at = datetime.now(timezone.utc)
+        return row
+
+    monkeypatch.setattr(Benchmark, "create", AsyncMock(side_effect=save))
+    with TestClient(app) as api:
+        yield api
+
+
+def _source(**overrides):
+    data = dict(
+        id=1,
+        name="original",
+        worker_id=11,
+        model_id=12,
+        cluster_id=13,
+        owner_principal_id=10,
+        model_name="old",
+        model_instance_name="old-1",
+        run_id="old-run",
+        state=BenchmarkStateEnum.COMPLETED,
+        progress=100,
+        gpu_summary="gpu",
+        peak_rate=12,
+        request_total=42,
+        snapshot=BenchmarkSnapshot(gateway_url="https://old.example"),
+        dataset_name="Random",
+        dataset_input_tokens=128,
+        dataset_output_tokens=64,
+        dataset_seed=42,
+        dataset_seed_increment=False,
+        stages=[{"rate": 2, "max_requests": 10}],
+        slo_p95_ttft_ms=100,
+        env={"API_KEY": "secret", "INDEX": "https://user:pass@example.com", "A": "B"},
+    )
+    return Benchmark(**{**data, **overrides})
+
+
+def test_round_trip_retargets_and_preserves_seed_policy(client, monkeypatch, session):
+    rows = [
+        _source(dataset_seed_random=False),
+        _source(id=2, name="random", dataset_seed_random=True),
+    ]
+    monkeypatch.setattr(Benchmark, "all_by_fields", AsyncMock(return_value=rows))
+    monkeypatch.setattr(route, "generate_dataset_seed", Mock(return_value=123))
+    monkeypatch.setattr(route, "enroll_archive", Mock())
+
+    response = client.post("/benchmarks/export-config", json=[1, 2])
+    assert response.status_code == 200
+    configs = response.json()
+    assert len(configs) == 2
+    assert configs[0]["source"] == {"model_name": "old", "model_instance_name": "old-1"}
+    assert configs[0]["env"] == {"INDEX": "https://***@example.com", "A": "B"}
+    assert "secret" not in response.text and "user:pass" not in response.text
+    assert rows[0].env["API_KEY"] == "secret"
+    assert (
+        not {
+            "id",
+            "run_id",
+            "cluster_id",
+            "worker_id",
+            "model_id",
+            "owner_principal_id",
+            "state",
+            "progress",
+            "gpu_summary",
+            "peak_rate",
+            "request_total",
+            "snapshot",
+            "stage_results",
+        }
+        & configs[0].keys()
+    )
+    conditions = Benchmark.all_by_fields.await_args.kwargs["extra_conditions"]
+    assert any(
+        condition.left.key == "owner_principal_id" and condition.right.value == 10
+        for condition in conditions
+    )
+
+    assert client.post("/benchmarks/import", json=configs).status_code == 422
+    for config in configs:
+        config["target"] = {"model_name": "destination"}
+    response = client.post("/benchmarks/import", json=configs)
+    assert response.status_code == 200, response.text
+    pinned, random = response.json()
+    assert (pinned["dataset_seed"], pinned["dataset_seed_random"]) == (42, False)
+    assert (random["dataset_seed"], random["dataset_seed_random"]) == (123, True)
+    route.generate_dataset_seed.assert_called_once_with()
+    assert pinned["dataset_seed_increment"] is False
+    assert pinned["stages"] == rows[0].stages
+    assert pinned["slo_p95_ttft_ms"] == 100
+    assert pinned["model_name"] == "destination"
+    assert pinned["model_instance_name"] == "destination-1"
+    assert (pinned["model_id"], pinned["worker_id"], pinned["cluster_id"]) == (2, 5, 3)
+    assert pinned["owner_principal_id"] == 10
+    assert pinned["state"] == "pending"
+    assert len({pinned["run_id"], random["run_id"], "old-run"}) == 3
+    assert route.enroll_archive.call_count == 2
+    session.commit.assert_awaited_once()
+
+
+def _config(**overrides):
+    return {
+        "name": "copy",
+        "dataset_name": "Random",
+        "dataset_input_tokens": 16,
+        "dataset_output_tokens": 32,
+        "target": {"model_name": "destination"},
+        **overrides,
+    }
+
+
+def test_route_reference_is_display_only(client, monkeypatch):
+    row = _source(
+        target_mode=route.BenchmarkTargetModeEnum.ROUTE,
+        snapshot=BenchmarkSnapshot(route_name="old-route"),
+    )
+    monkeypatch.setattr(Benchmark, "all_by_fields", AsyncMock(return_value=[row]))
+    monkeypatch.setattr(
+        route, "_resolve_named_route", AsyncMock(return_value="new-route")
+    )
+    monkeypatch.setattr(
+        route,
+        "_resolve_benchmark_gateway_url",
+        AsyncMock(return_value="https://new.example"),
+    )
+    (config,) = client.post("/benchmarks/export-config", json=[1]).json()
+    assert config["source"]["route_name"] == "old-route"
+    config["target"] = {"model_id": 2, "route_name": "new-route"}
+    response = client.post("/benchmarks/import", json=config)
+    assert response.status_code == 200
+    Model.one_by_id.assert_awaited_once()
+    assert Model.one_by_id.await_args.args[-1] == 2
+    assert route._resolve_named_route.await_args.args[-1] == "new-route"
+    assert route.get_benchmark_snapshot.await_args.kwargs["route_name"] == "new-route"
+
+
+def test_explicit_seed_without_provenance_is_pinned(client):
+    response = client.post("/benchmarks/import", json=_config(dataset_seed=42))
+    assert response.status_code == 200
+    assert response.json()[0]["dataset_seed"] == 42
+    assert response.json()[0]["dataset_seed_random"] is False
+
+
+@pytest.mark.parametrize(
+    "fields, status",
+    [
+        ({"target": {}}, 400),
+        ({"model_id": 1}, 422),
+        ({"cluster_id": 1}, 422),
+        ({"worker_id": 1}, 422),
+        ({"state": "completed"}, 422),
+        ({"snapshot": {}}, 422),
+        ({"target": {"owner_principal_id": 7}}, 422),
+        ({"load_type": "other"}, 422),
+        ({"env": {"GPUSTACK_TOKEN": "secret"}}, 422),
+        ({"auto_tune": True, "stages": [{"rate": 1}]}, 400),
+        ({"dataset_seed": -1, "dataset_seed_random": False}, 400),
+    ],
+)
+def test_rejects_invalid_config_before_writing(client, session, fields, status):
+    response = client.post(
+        "/benchmarks/import", json=[_config(), _config(name="second", **fields)]
+    )
+    assert response.status_code == status
+    Benchmark.create.assert_not_awaited()
+    session.commit.assert_not_awaited()
+
+
+@pytest.mark.parametrize("count", [0, 21])
+def test_batch_limits(client, count):
+    assert (
+        client.post("/benchmarks/export-config", json=list(range(count))).status_code
+        == 400
+    )
+    assert (
+        client.post("/benchmarks/import", json=[_config()] * count).status_code == 400
+    )
+    Benchmark.create.assert_not_awaited()
+
+
+def test_missing_and_hidden_destination(client):
+    Model.one_by_fields.return_value = None
+    response = client.post("/benchmarks/import", json=_config())
+    assert response.status_code == 400
+    assert "Model 'destination' not found" in response.json()["message"]
+    Model.one_by_fields.return_value = Model(id=6, owner_principal_id=11)
+    assert client.post("/benchmarks/import", json=_config()).status_code == 404
+    Benchmark.create.assert_not_awaited()
+
+
+def test_duplicate_names_rejected_before_writing(client):
+    assert (
+        client.post("/benchmarks/import", json=[_config(), _config()]).status_code
+        == 409
+    )
+    Benchmark.one_by_field.return_value = _source()
+    assert client.post("/benchmarks/import", json=_config()).status_code == 409
+    Benchmark.create.assert_not_awaited()
+
+
+def test_batch_write_failure_rolls_back(client, session):
+    Benchmark.create.side_effect = [_source(), RuntimeError("write failed")]
+    response = client.post(
+        "/benchmarks/import", json=[_config(), _config(name="second")]
+    )
+    assert response.status_code == 500
+    assert Benchmark.create.await_count == 2
+    session.rollback.assert_awaited_once()
+    session.commit.assert_not_awaited()

@@ -55,6 +55,12 @@ GPUStack 将新建基准测试的监控数据存入 Server 数据库。默认使
 
 已封存的归档在上次修复结束后，至少要等一个归档写入间隔（默认 60 秒）才可再次修复。
 
+## 复用基准测试配置 { #reuse-a-benchmark-configuration }
+
+向 `POST /v2/benchmarks/export-config` 发送包含最多 20 个基准测试 ID 的 JSON 数组（例如 `[12, 13]`），即可获取测试配置数组。`source` 中的原目标名称仅供参考。导出时会过滤敏感环境变量并遮蔽 URL 中的凭据。分享或运行前请检查 `env`，并在目标环境中补齐所需凭据。
+
+为每个配置指定唯一的 `name`，并添加 `target`，例如 `{"model_name": "new-model", "cluster_id": 3}`，其中集群 ID 来自目标服务器。也可以用目标服务器的 `model_id` 代替模型名称，指定 `model_instance_name`，或在路由模式下添加 `route_name`。向 `POST /v2/benchmarks/import` 发送单个配置或最多 20 个配置组成的数组。整批校验通过后才会创建测试。合成数据集保留固定种子，`dataset_seed_random` 为 `true` 时重新生成种子。
+
 ## 导出基准测试结果 { #export-benchmark-results }
 
 1. 进入 `Benchmarks` 页面。

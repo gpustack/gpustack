@@ -73,7 +73,11 @@ from gpustack.schemas.benchmark import (
     SLO_THRESHOLDS,
     SYNTHETIC_DATASETS,
     Benchmark,
+    BenchmarkConfig,
+    BenchmarkConfigBase,
     BenchmarkCreate,
+    BenchmarkImport,
+    BenchmarkTargetReference,
     BenchmarkFullPublic,
     BenchmarkListParams,
     BenchmarkLoadTypeEnum,
@@ -1523,27 +1527,62 @@ async def create_benchmark(
     benchmark_in: BenchmarkCreate,
     request: Request,
 ):
-    existing = await Benchmark.one_by_field(session, "name", benchmark_in.name)
-    if existing:
-        raise AlreadyExistsException(
-            message=f"Benchmark with name '{benchmark_in.name}' already exists."
+    return (await _create_benchmarks(session, ctx, [benchmark_in], request))[0]
+
+
+@router.post("/import", response_model=List[BenchmarkPublic])
+async def import_benchmarks(
+    session: SessionDep,
+    ctx: TenantContextDep,
+    configs: BenchmarkImport | List[BenchmarkImport],
+    request: Request,
+):
+    """Create a batch atomically with an explicit destination for each config."""
+    items = configs if isinstance(configs, list) else [configs]
+    if not 1 <= len(items) <= MAX_EXPORT_RECORDS:
+        raise BadRequestException(
+            message=f"Import between 1 and {MAX_EXPORT_RECORDS} configurations."
+        )
+    return await _create_benchmarks(
+        session, ctx, [item.to_create() for item in items], request
+    )
+
+
+async def _create_benchmarks(
+    session: SessionDep,
+    ctx: TenantContext,
+    inputs: Sequence[BenchmarkCreate],
+    request: Request,
+) -> List[Benchmark]:
+    pending = []
+    names = set()
+    for benchmark_in in inputs:
+        name = benchmark_in.name
+        if name in names or await Benchmark.one_by_field(session, "name", name):
+            raise AlreadyExistsException(
+                message=f"Benchmark with name '{name}' already exists."
+            )
+        names.add(name)
+        pending.append(
+            await validate_and_mutate_benchmark_in(session, benchmark_in, ctx, request)
         )
 
-    mutated = await validate_and_mutate_benchmark_in(
-        session, benchmark_in, ctx, request
-    )
+    created = []
     try:
-        benchmark = await Benchmark.create(session, mutated, auto_commit=False)
-        enroll_archive(session, benchmark)
+        for mutated in pending:
+            benchmark = await Benchmark.create(session, mutated, auto_commit=False)
+            enroll_archive(session, benchmark)
+            created.append(benchmark)
         await session.commit()
-        await session.refresh(benchmark)
+        for benchmark in created:
+            await session.refresh(benchmark)
     except Exception:
         await session.rollback()
         raise InternalServerErrorException(
             message='Failed to create benchmark'
         ) from None
 
-    return benchmark
+    return created
 
 
 @router.put(
@@ -1982,12 +2021,9 @@ async def get_benchmark_logs(  # noqa: C901
         )
 
 
-@router.post("/export")
-async def export_benchmarks(
-    session: SessionDep,
-    ctx: TenantContextDep,
-    ids: list[int],
-):
+async def _benchmarks_for_export(
+    session: SessionDep, ctx: TenantContext, ids: List[int]
+) -> Sequence[Benchmark]:
     if not ids:
         raise BadRequestException(message="No benchmark ids provided.")
 
@@ -1996,6 +2032,46 @@ async def export_benchmarks(
             message=f"Export up to {MAX_EXPORT_RECORDS} records at most."
         )
 
+    extra_conditions = [
+        col(Benchmark.id).in_(ids),
+        *tenant_list_conditions(ctx, Benchmark),
+    ]
+    return await Benchmark.all_by_fields(
+        session, fields={}, extra_conditions=extra_conditions
+    )
+
+
+@router.post(
+    "/export-config",
+    response_model=List[BenchmarkConfig],
+    response_model_exclude_none=True,
+)
+async def export_benchmark_configs(
+    session: SessionDep, ctx: TenantContextDep, ids: List[int]
+) -> List[BenchmarkConfig]:
+    """Export reusable workload settings and display-only source names as JSON."""
+    benchmarks = await _benchmarks_for_export(session, ctx, ids)
+    configs = []
+    for benchmark in benchmarks:
+        fields = benchmark.model_dump(include=set(BenchmarkConfigBase.model_fields))
+        if benchmark.env:
+            fields["env"] = sanitize_env(benchmark.env) or None
+        source = BenchmarkTargetReference(
+            model_name=benchmark.model_name,
+            model_instance_name=benchmark.model_instance_name,
+            route_name=benchmark.snapshot.route_name if benchmark.snapshot else None,
+        )
+        configs.append(BenchmarkConfig(**fields, source=source))
+    return configs
+
+
+@router.post("/export")
+async def export_benchmarks(
+    session: SessionDep,
+    ctx: TenantContextDep,
+    ids: list[int],
+):
+    benchmarks = await _benchmarks_for_export(session, ctx, ids)
     exclude_fields = [
         "id",
         "run_id",
@@ -2011,13 +2087,6 @@ async def export_benchmarks(
         "state",
         "deleted_at",
     ]
-    extra_conditions = [
-        col(Benchmark.id).in_(ids),
-        *tenant_list_conditions(ctx, Benchmark),
-    ]
-    benchmarks: Sequence[Benchmark] = await Benchmark.all_by_fields(
-        session, fields={}, extra_conditions=extra_conditions
-    )
     image_ids = [b.id for b in benchmarks if b.dataset_name == DATASET_IMAGE_TEXT]
     image_stages: Dict[int, list[dict]] = defaultdict(list)
     if image_ids:
