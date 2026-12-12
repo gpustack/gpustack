@@ -2036,11 +2036,9 @@ def test_vllm_shared_kv_cache_injected_applies_snapshot_env_and_args():
     )
 
     env = {}
-    backend._set_lmcache_env(env)
+    backend._set_extended_kv_cache_env(env)
     # Snapshot env is applied verbatim; local CPU cache sizing does not fire.
     assert env == {"MOONCAKE_CONFIG_PATH": "/etc/mooncake.json"}
-    assert "LMCACHE_MAX_LOCAL_CPU_SIZE" not in env
-    assert "LMCACHE_CHUNK_SIZE" not in env
 
     # The snapshot is applied verbatim — provider-specific knowledge
     # (e.g. LMCache's --shutdown-timeout) lives in the catalog args.
@@ -2065,7 +2063,7 @@ def test_vllm_shared_kv_cache_not_injected_starts_without_cache(cache_config):
     )
 
     env = {}
-    backend._set_lmcache_env(env)
+    backend._set_extended_kv_cache_env(env)
     assert env == {}
 
     assert backend._build_extended_kv_cache_arguments(None) == []
@@ -2088,7 +2086,7 @@ def test_vllm_shared_kv_cache_has_no_worker_vendor_gate():
     backend._get_device_info = lambda: ("cann", None, None)
 
     env = {}
-    backend._set_lmcache_env(env)
+    backend._set_extended_kv_cache_env(env)
     assert env == {"PYTHONHASHSEED": "0"}
     assert backend._build_extended_kv_cache_arguments(None) == [
         "--kv-transfer-config",
@@ -2096,15 +2094,54 @@ def test_vllm_shared_kv_cache_has_no_worker_vendor_gate():
     ]
 
 
-def test_vllm_legacy_local_kv_cache_behavior_unchanged():
-    # A config without an explicit mode is local: LMCache env sizing and the
-    # LMCache connector args apply as before.
+@pytest.mark.parametrize(
+    "device_info, backend_version",
+    [
+        (("cuda", None, None), "0.33.0"),
+        (("cuda", None, None), "0.34.0"),
+        (("rocm", None, None), "0.33.0"),
+        (("rocm", None, None), "0.34.0"),
+        (("cann", None, "Ascend910B3"), "0.23.0"),
+    ],
+)
+def test_vllm_local_kv_cache_wires_simple_cpu_offload_connector(
+    device_info, backend_version, caplog
+):
+    """Local mode carries per-rank sizing on SimpleCPUOffloadConnector on
+    CUDA/ROCm >= 0.33.0 and Ascend >= 0.21.0 with no extra env vars. The
+    configured size is the worker's, so 4 GiB over 2 cards is 2 GiB a rank."""
+    caplog.set_level(logging.WARNING)
     backend = _vllm_backend_with_kv_cache(
-        ExtendedKVCacheConfig(enabled=True, ram_size=4, chunk_size=256)
+        ExtendedKVCacheConfig(enabled=True, ram_size=4, chunk_size=256),
+        device_info=device_info,
+        backend_version=backend_version,
+        gpu_count=2,
     )
 
     env = {}
-    backend._set_lmcache_env(env)
+    backend._set_extended_kv_cache_env(env)
+    assert env == {}
+
+    assert backend._build_extended_kv_cache_arguments(None) == [
+        "--kv-transfer-config",
+        '{"kv_connector":"SimpleCPUOffloadConnector","kv_role":"kv_both",'
+        '"kv_connector_extra_config":{"cpu_bytes_to_use_per_rank":2147483648}}',
+    ]
+    assert "Cache chunk size does not apply" in caplog.text
+
+
+@pytest.mark.parametrize("device_info", [("cuda", None, None), ("rocm", None, None)])
+def test_vllm_legacy_local_kv_cache_retains_lmcache_below_0_33(device_info):
+    """Existing CUDA/ROCm deployments pinned below vLLM 0.33.0 keep
+    LMCacheConnectorV1 and its LMCACHE_* sizing environment variables."""
+    backend = _vllm_backend_with_kv_cache(
+        ExtendedKVCacheConfig(enabled=True, ram_size=4, chunk_size=256),
+        device_info=device_info,
+        backend_version="0.32.0",
+    )
+
+    env = {}
+    backend._set_extended_kv_cache_env(env)
     assert env == {
         "LMCACHE_CHUNK_SIZE": "256",
         "LMCACHE_MAX_LOCAL_CPU_SIZE": "4",
@@ -2116,46 +2153,23 @@ def test_vllm_legacy_local_kv_cache_behavior_unchanged():
     ]
 
 
-def test_vllm_local_kv_cache_ram_ratio_sizes_from_vram_claim():
-    backend = _vllm_backend_with_kv_cache(
-        ExtendedKVCacheConfig(enabled=True, ram_ratio=1.5),
-        vram_claim=8 * 1024**3,
-    )
-
-    env = {}
-    backend._set_lmcache_env(env)
-    assert env == {"LMCACHE_MAX_LOCAL_CPU_SIZE": "12"}
-
-
-def test_vllm_ascend_local_kv_cache_wires_npu_offload_connector():
-    """Ascend has no LMCache build, so local mode carries its sizing in
-    vllm-ascend's own connector instead of the LMCache variables. The
-    configured size is the worker's, so 4 GiB over 2 cards is 2 GiB a rank."""
-    backend = _vllm_backend_with_kv_cache(
-        ExtendedKVCacheConfig(enabled=True, ram_size=4, chunk_size=256),
-        device_info=("cann", None, "Ascend910B3"),
-        backend_version="0.23.0",
-        gpu_count=2,
-    )
-
-    env = {}
-    backend._set_lmcache_env(env)
-    assert env == {}
-
-    assert backend._build_extended_kv_cache_arguments(None) == [
-        "--kv-transfer-config",
-        '{"kv_connector":"SimpleCPUOffloadConnector","kv_role":"kv_both",'
-        '"kv_connector_extra_config":{"cpu_bytes_to_use_per_rank":2147483648}}',
-    ]
-
-
-def test_vllm_ascend_local_kv_cache_ram_ratio_sizes_from_vram_claim():
+@pytest.mark.parametrize(
+    "device_info, backend_version",
+    [
+        (("cuda", None, None), "0.34.0"),
+        (("rocm", None, None), "0.34.0"),
+        (("cann", None, "Ascend910B3"), "0.23.0"),
+    ],
+)
+def test_vllm_local_kv_cache_ram_ratio_sizes_from_vram_claim(
+    device_info, backend_version
+):
     """The ratio scales this worker's claim, and the per-rank share carries
     it independently of the engine's parallelism."""
     backend = _vllm_backend_with_kv_cache(
         ExtendedKVCacheConfig(enabled=True, ram_ratio=2.0),
-        device_info=("cann", None, "Ascend910B3"),
-        backend_version="0.23.0",
+        device_info=device_info,
+        backend_version=backend_version,
         vram_claim=6 * 1024**3,
         gpu_count=4,
     )
@@ -2167,13 +2181,22 @@ def test_vllm_ascend_local_kv_cache_ram_ratio_sizes_from_vram_claim():
     ]
 
 
-def test_vllm_ascend_local_kv_cache_without_a_size_leaves_the_capacity_default():
-    """Neither size nor ratio: the connector still runs, on its own default,
-    the way LMCache does on the CUDA path."""
+@pytest.mark.parametrize(
+    "device_info, backend_version",
+    [
+        (("cuda", None, None), "0.34.0"),
+        (("rocm", None, None), "0.34.0"),
+        (("cann", None, "Ascend910B3"), "0.23.0"),
+    ],
+)
+def test_vllm_local_kv_cache_without_a_size_leaves_the_capacity_default(
+    device_info, backend_version
+):
+    """Neither size nor ratio: the connector still runs on its own default."""
     backend = _vllm_backend_with_kv_cache(
         ExtendedKVCacheConfig(enabled=True, ram_ratio=None, ram_size=None),
-        device_info=("cann", None, "Ascend910B3"),
-        backend_version="0.23.0",
+        device_info=device_info,
+        backend_version=backend_version,
     )
 
     assert backend._build_extended_kv_cache_arguments(None) == [
@@ -2205,15 +2228,70 @@ def test_vllm_total_vram_claim_tolerates_a_claim_without_vram():
 
 
 @pytest.mark.parametrize(
-    "device_info, backend_version",
+    "device_info, backend_version, backend_parameters, extra_arguments",
     [
         # 310P carries no KV offload component in the runner image.
-        (("cann", None, "Ascend310P3"), "0.23.0"),
-        # The NPU connector predates neither: it lands in vLLM Ascend 0.21.0.
-        (("cann", None, "Ascend910B3"), "0.20.0"),
+        (("cann", None, "Ascend310P3"), "0.23.0", None, None),
+        # Ascend requires vLLM Ascend >= 0.21.0.
+        (("cann", None, "Ascend910B3"), "0.20.0", None, None),
+        # Pipeline parallelism on SimpleCPUOffloadConnector requires vLLM >= 0.33.0.
+        (
+            ("cann", None, "Ascend910B3"),
+            "0.32.0",
+            ["--pipeline-parallel-size", "2"],
+            None,
+        ),
+        (
+            ("cann", None, "Ascend910B3"),
+            "0.32.0",
+            None,
+            ["--pipeline-parallel-size", "2"],
+        ),
+        # Prefix caching disabled conflicts with SimpleCPUOffloadConnector.
+        (("cuda", None, None), "0.33.0", ["--no-enable-prefix-caching"], None),
+        (("rocm", None, None), "0.34.0", ["--no-enable-prefix-caching"], None),
+        # Prefix caching disabled in run_command / versioned startup args.
+        (("cuda", None, None), "0.34.0", None, ["--no-enable-prefix-caching"]),
+        (
+            ("cann", None, "Ascend910B3"),
+            "0.23.0",
+            ["--enable-prefix-caching=false"],
+            None,
+        ),
     ],
 )
-def test_vllm_ascend_local_kv_cache_unsupported_target_injects_nothing(
+def test_vllm_local_kv_cache_unsupported_target_injects_nothing(
+    device_info, backend_version, backend_parameters, extra_arguments
+):
+    backend = _vllm_backend_with_kv_cache(
+        ExtendedKVCacheConfig(enabled=True, ram_size=4),
+        device_info=device_info,
+        backend_version=backend_version,
+    )
+    backend._model.backend_parameters = backend_parameters
+
+    env = {}
+    backend._set_extended_kv_cache_env(env)
+    assert env == {}
+
+    ctx = (
+        types.SimpleNamespace(generated_arguments=extra_arguments)
+        if extra_arguments
+        else None
+    )
+    assert backend._build_extended_kv_cache_arguments(ctx) == []
+
+
+@pytest.mark.parametrize(
+    "device_info, backend_version",
+    [
+        (("cuda", None, None), "0.33.0"),
+        (("cuda", None, None), "0.34.0"),
+        (("rocm", None, None), "0.33.0"),
+        (("cann", None, "Ascend910B3"), "0.33.0"),
+    ],
+)
+def test_vllm_local_kv_cache_with_pipeline_parallel_injects_on_0_33_plus(
     device_info, backend_version
 ):
     backend = _vllm_backend_with_kv_cache(
@@ -2221,12 +2299,30 @@ def test_vllm_ascend_local_kv_cache_unsupported_target_injects_nothing(
         device_info=device_info,
         backend_version=backend_version,
     )
+    backend._model.backend_parameters = ["--pipeline-parallel-size", "2"]
 
-    env = {}
-    backend._set_lmcache_env(env)
-    assert env == {}
+    args = backend._build_extended_kv_cache_arguments(None)
+    assert args[0] == "--kv-transfer-config"
+    assert json.loads(args[1])["kv_connector"] == "SimpleCPUOffloadConnector"
 
-    assert backend._build_extended_kv_cache_arguments(None) == []
+
+def test_vllm_local_kv_cache_user_prefix_caching_flag_overrides_run_command():
+    """User backend_parameters come after run_command in final argv, so
+    --enable-prefix-caching overrides an earlier --no-enable-prefix-caching."""
+    backend = _vllm_backend_with_kv_cache(
+        ExtendedKVCacheConfig(enabled=True, ram_size=4),
+        device_info=("cuda", None, None),
+        backend_version="0.34.0",
+    )
+    backend._model.backend_parameters = ["--enable-prefix-caching"]
+    ctx = types.SimpleNamespace(
+        entrypoint=["vllm", "serve"],
+        generated_arguments=["/models/llm", "--no-enable-prefix-caching"],
+    )
+
+    args = backend._build_extended_kv_cache_arguments(ctx)
+    assert args[0] == "--kv-transfer-config"
+    assert json.loads(args[1])["kv_connector"] == "SimpleCPUOffloadConnector"
 
 
 @pytest.mark.parametrize(
@@ -3892,14 +3988,26 @@ def test_cache_package_metadata_cannot_guard_engine_start(
         assert script is None
 
 
-@pytest.mark.parametrize("version", ["0.25.3", "0.26.0", "0.25.3-custom", None])
-def test_local_nixl_explicit_engine_versions_can_start(version):
+@pytest.mark.parametrize(
+    "version, expected_connector",
+    [
+        ("0.20.2", "LMCacheConnectorV1"),
+        ("0.25.3", "LMCacheConnectorV1"),
+        ("0.32.0", "LMCacheConnectorV1"),
+        ("0.33.0", "SimpleCPUOffloadConnector"),
+        ("0.34.0", "SimpleCPUOffloadConnector"),
+        ("0.25.3-custom", "LMCacheConnectorV1"),
+        (None, "SimpleCPUOffloadConnector"),
+    ],
+)
+def test_local_nixl_explicit_engine_versions_can_start(version, expected_connector):
     from gpustack.schemas.models import DisaggregationSpec
 
     backend = _vllm_backend_with_kv_cache(ExtendedKVCacheConfig(enabled=True))
     backend._model.disaggregation = DisaggregationSpec(mode="vllm-nixl")
     backend._model.backend_version = version
-    assert backend._build_extended_kv_cache_arguments(None)
+    args = backend._build_extended_kv_cache_arguments(None)
+    assert args and expected_connector in args[1]
 
 
 @pytest.mark.parametrize("version", ["0.20.2", "0.23.0", "0.20.2-custom"])
@@ -3909,7 +4017,22 @@ def test_local_ascend_pd_keeps_requested_cache_outside_engine_range(version):
     backend = _vllm_backend_with_kv_cache(ExtendedKVCacheConfig(enabled=True))
     backend._model.disaggregation = DisaggregationSpec(mode="vllm-ascend-mooncake")
     backend._model.backend_version = version
-    args = backend._build_ascend_local_kv_cache_arguments("Ascend910B3")
+    args = backend._build_local_kv_cache_arguments("cann", "Ascend910B3")
+    assert "SimpleCPUOffloadConnector" in args[1]
+
+
+def test_local_ascend_pd_blocks_unsafe_pipeline_parallel_below_0_33():
+    """PD advisory mode must not bypass the vLLM < 0.33.0 PP safety limit."""
+    from gpustack.schemas.models import DisaggregationSpec
+
+    backend = _vllm_backend_with_kv_cache(ExtendedKVCacheConfig(enabled=True))
+    backend._model.disaggregation = DisaggregationSpec(mode="vllm-ascend-mooncake")
+    backend._model.backend_version = "0.32.0"
+    backend._model.backend_parameters = ["--pipeline-parallel-size", "2"]
+    assert backend._build_local_kv_cache_arguments("cann", "Ascend910B3") == []
+
+    backend._model.backend_version = "0.33.0"
+    args = backend._build_local_kv_cache_arguments("cann", "Ascend910B3")
     assert "SimpleCPUOffloadConnector" in args[1]
 
 
@@ -3934,7 +4057,7 @@ def test_ascend_pd_old_builtin_cache_version_is_advisory(
     backend._model.backend_version = version
     backend._model.image_name = image
     caplog.set_level(logging.INFO)
-    assert backend._build_ascend_local_kv_cache_arguments("Ascend910B3")
+    assert backend._build_local_kv_cache_arguments("cann", "Ascend910B3")
     assert ("PD engine-version ranges are advisory" in caplog.text) is warning
     assert (
         "PD KV cache offload compatibility is unverified" in caplog.text
@@ -3949,7 +4072,7 @@ def test_ascend_pd_unsupported_device_still_disables_cache(caplog):
     backend = _vllm_backend_with_kv_cache(ExtendedKVCacheConfig(enabled=True))
     backend._model.disaggregation = DisaggregationSpec(mode="vllm-ascend-mooncake")
     backend._model.backend_version = "0.20.2"
-    assert backend._build_ascend_local_kv_cache_arguments("Ascend310P3") == []
+    assert backend._build_local_kv_cache_arguments("cann", "Ascend310P3") == []
     assert "310P" in caplog.text
 
 
@@ -6012,7 +6135,7 @@ def test_shared_cache_env_resolves_runtime_variables_without_mutating_snapshot(
             env = backend._get_configured_env(is_distributed=False)
         else:
             env = {}
-            backend._set_lmcache_env(env)
+            backend._set_extended_kv_cache_env(env)
         if injected:
             assert env["CACHE_CLIENT_ADDRESS"] == f"{ip}:50051"
             assert env["CACHE_CLIENT_NAME"] == f"worker-{ip}"

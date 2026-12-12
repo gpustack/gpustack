@@ -295,13 +295,13 @@ GPUStack, model çıkarım performansını optimize etmek için aşağıdaki yap
 
 ### Genişletilmiş KV Önbelleği { #extended-kv-cache }
 
-KV önbelleğini CPU belleğine veya uzak depolama birimine boşaltmak için genişletilmiş KV önbelleğini etkinleştirebilirsiniz. Bu özellik, özellikle uzun içerik uzunlukları gerektiren sınırlı GPU belleğine sahip kurulumlar için kullanışlıdır. Temel olarak GPUStack, [LMCache](https://github.com/LMCache/LMCache) veya HiCache gibi seçilen arka uç ve çerçevenin desteklediği KV önbellek boşaltma işlemini yapılandırır.
+KV önbelleğini CPU belleğine veya uzak depolama birimine boşaltmak için genişletilmiş KV önbelleğini etkinleştirebilirsiniz. Bu özellik, özellikle uzun içerik uzunlukları gerektiren sınırlı GPU belleğine sahip kurulumlar için kullanışlıdır. Temel olarak GPUStack, vLLM'nin yerel CPU boşaltması, HiCache veya [LMCache](https://github.com/LMCache/LMCache) gibi paylaşılan bir önbellek hizmeti dahil seçilen arka uç ve çerçevenin desteklediği KV önbellek boşaltma işlemini yapılandırır.
 
 Mevcut seçenekler:
 
 - **RAM-VRAM Oranı**: KV önbellek için kullanılan sistem RAM'inin GPU VRAM'ına oranı. Örneğin 2.0, RAM'deki önbelleğin GPU VRAM'inden iki kat daha büyük olabileceği anlamına gelir.
 - **Maksimum RAM Boyutu**: Sistem belleğinde (GiB) depolanan KV önbelleğinin maksimum boyutu. Ayarlanırsa bu değer `RAM-to-VRAM Ratio`'yi geçersiz kılar.
-- **Önbellek Parçacıklarının Boyutu**: KV önbellek parçası başına token sayısı. Konektörün tüm KV bloklarını boşalttığı ve bunları motorun blok boyutunda yeniden kullandığı CANN'deki vLLM için geçerli değildir.
+- **Önbellek Parçacıklarının Boyutu**: KV önbellek parçası başına token sayısı. Motorun blok boyutunda tüm KV bloklarını boşaltan vLLM yerel CPU boşaltması (CUDA/ROCm'de vLLM v0.33.0 veya üzeri ve CANN'de vLLM Ascend) için geçerli değildir.
 
 Bu özellik yalnızca belirli arka uçlar ve çerçeveler için çalışır.
 
@@ -312,7 +312,7 @@ Bu özellik yalnızca belirli arka uçlar ve çerçeveler için çalışır.
 | vLLM | CUDA, ROCm, CANN |
 | SGLang | CUDA, ROCm, CANN |
 
-CANN'de vLLM ile genişletilmiş KV önbelleği, vLLM Ascend v0.21.0 veya üzerini gerektirir ve Atlas 300I Duo'da (310P) mevcut değildir.
+CANN üzerinde vLLM ile yerel genişletilmiş KV önbelleği için vLLM Ascend v0.21.0 veya üzeri (Atlas 300I Duo / 310P hariç), CANN üzerinde boru hattı paralelliği için ise vLLM Ascend v0.33.0 veya üzeri gerekir. Önek önbelleklemeyi etkin tutun (`--no-enable-prefix-caching` geçirmeyin).
 
 ## Planlama Yapılandırması { #scheduling-configuration }
 

@@ -295,13 +295,13 @@ GPUStack 提供以下配置选项来优化模型推理性能。
 
 ### 扩展 KV 缓存 { #extended-kv-cache }
 
-可以启用扩展 KV 缓存，将 KV 缓存卸载到 CPU 内存或远程存储。此功能尤其适用于 GPU 内存有限但需要长上下文的环境。底层 GPUStack 会配置所选后端和框架支持的 KV 缓存卸载，例如 [LMCache](https://github.com/LMCache/LMCache) 或 HiCache。
+可以启用扩展 KV 缓存，将 KV 缓存卸载到 CPU 内存或远程存储。此功能尤其适用于 GPU 内存有限但需要长上下文的环境。底层 GPUStack 会配置所选后端和框架支持的 KV 缓存卸载，例如 vLLM 原生 CPU 卸载、HiCache 或共享缓存服务（如 [LMCache](https://github.com/LMCache/LMCache)）。
 
 可用选项：
 
 - **RAM-to-VRAM Ratio**：用于 KV 缓存的系统 RAM 与 GPU VRAM 比例。例如，2.0 表示 RAM 中的缓存大小可以是 GPU VRAM 的两倍。
 - **Maximum RAM Size**：存储在系统内存中的 KV 缓存最大大小（GiB）。设置后会覆盖 `RAM-to-VRAM Ratio`。
-- **Size of Cache Chunks**：每个 KV 缓存 chunk 的 token 数。不适用于 CANN 上的 vLLM，因为其连接器卸载完整 KV 块，并按引擎块大小复用。
+- **Size of Cache Chunks**：每个 KV 缓存 chunk 的 token 数。不适用于 vLLM 原生 CPU 卸载（CUDA/ROCm 上的 vLLM v0.33.0 或更高版本，以及 CANN 上的 vLLM Ascend），该模式按引擎块大小卸载完整 KV 块。
 
 此功能仅适用于特定后端和框架。
 
@@ -312,7 +312,7 @@ GPUStack 提供以下配置选项来优化模型推理性能。
 | vLLM | CUDA, ROCm, CANN |
 | SGLang | CUDA, ROCm, CANN |
 
-对于 CANN 上的 vLLM，扩展 KV 缓存需要 vLLM Ascend v0.21.0 或更高版本，且不支持 Atlas 300I Duo（310P）。
+CANN 上使用 vLLM 本地扩展 KV 缓存需要 vLLM Ascend v0.21.0 或更高版本（不支持 Atlas 300I Duo / 310P），在 CANN 上启用流水线并行（Pipeline Parallelism）需要 vLLM Ascend v0.33.0 或更高版本。请保持前缀缓存启用（不要传入 `--no-enable-prefix-caching`）。
 
 ## 调度配置 { #scheduling-configuration }
 

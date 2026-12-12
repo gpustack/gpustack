@@ -22,6 +22,7 @@ from gpustack_runner.runner import (
 )
 
 from gpustack.mixins import BaseModelMixin
+from gpustack.server.cache import delete_cache_by_key, evaluation_defaults_revision
 from .inference_backend import (
     built_in_backend_names_by_service,
     deployed_backend_versions,
@@ -528,3 +529,4 @@ async def reconcile_runner_overrides(
     for entry in entries:
         await RunnerOverrideEntry.create(session, entry, auto_commit=False)
     await session.commit()
+    await delete_cache_by_key(evaluation_defaults_revision)

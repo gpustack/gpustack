@@ -1067,3 +1067,197 @@ async def test_cache_version_checks_follow_role_backend_ownership(
                 backend_families=backend_families,
             )
         assert '0.24.1' in exc.value.message
+
+
+def _gpu_worker(
+    vendor: str,
+    *,
+    runtime_version: str | None = None,
+    arch_family: str | None = None,
+    device_type: str = 'cuda',
+    labels: dict | None = None,
+    name: str = 'worker-1',
+):
+    merged_labels = {'os': 'linux', 'arch': 'amd64'}
+    if labels:
+        merged_labels.update(labels)
+    return SimpleNamespace(
+        name=name,
+        labels=merged_labels,
+        status=SimpleNamespace(
+            gpu_devices=[
+                SimpleNamespace(
+                    vendor=vendor,
+                    type=device_type,
+                    index=0,
+                    runtime_version=runtime_version,
+                    arch_family=arch_family,
+                )
+            ]
+        ),
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'workers, backend_version, params, allowed',
+    [
+        # CUDA 12.9 Auto resolves to vLLM 0.32.0 (LMCache): allowed.
+        (
+            [_gpu_worker('nvidia', runtime_version='12.9', device_type='cuda')],
+            None,
+            ['--no-enable-prefix-caching'],
+            True,
+        ),
+        # CUDA 13.0 Auto resolves to vLLM 0.34.0 (SimpleCPUOffloadConnector): rejected.
+        (
+            [_gpu_worker('nvidia', runtime_version='13.0', device_type='cuda')],
+            None,
+            ['--no-enable-prefix-caching'],
+            False,
+        ),
+        # Ascend 910B explicit 0.32.0 uses SimpleCPUOffloadConnector: rejected.
+        (
+            [
+                _gpu_worker(
+                    'ascend',
+                    runtime_version='9.2',
+                    arch_family='Ascend910B3',
+                    device_type='cann',
+                )
+            ],
+            '0.32.0',
+            ['--no-enable-prefix-caching'],
+            False,
+        ),
+        # CUDA explicit 0.32.0 uses legacy LMCacheConnectorV1: allowed.
+        (
+            [_gpu_worker('nvidia', runtime_version='13.0', device_type='cuda')],
+            '0.32.0',
+            ['--no-enable-prefix-caching'],
+            True,
+        ),
+        # Accelerator-less cluster: >= 0.33.0 rejected, Auto / < 0.33.0 deferred.
+        ([], '0.33.0', ['--no-enable-prefix-caching'], False),
+        ([], '0.34.0', ['--enable-prefix-caching=false'], False),
+        ([], None, ['--no-enable-prefix-caching'], True),
+        ([], '0.32.0', ['--no-enable-prefix-caching'], True),
+        # Last-wins re-enable is allowed.
+        (
+            [_gpu_worker('nvidia', runtime_version='13.0', device_type='cuda')],
+            '0.34.0',
+            ['--no-enable-prefix-caching', '--enable-prefix-caching'],
+            True,
+        ),
+        (
+            [_gpu_worker('nvidia', runtime_version='13.0', device_type='cuda')],
+            '0.34.0',
+            ['--enable-prefix-caching'],
+            True,
+        ),
+    ],
+)
+async def test_local_vllm_kv_cache_rejects_disabled_prefix_caching(
+    monkeypatch, workers, backend_version, params, allowed
+):
+    from gpustack.schemas.runner_source import RunnerOverrideEntry
+
+    monkeypatch.setattr(
+        models_route.Worker,
+        'all_by_fields',
+        AsyncMock(return_value=workers),
+    )
+    monkeypatch.setattr(
+        RunnerOverrideEntry,
+        'all',
+        AsyncMock(return_value=[]),
+    )
+
+    model = _model_in(
+        ExtendedKVCacheConfig(enabled=True, ram_size=4),
+        backend=BackendEnum.VLLM,
+        backend_version=backend_version,
+    )
+    model.backend_parameters = params
+    if allowed:
+        await models_route.validate_shared_kv_cache(
+            MagicMock(), model, OWNER_PRINCIPAL, 1
+        )
+    else:
+        with pytest.raises(BadRequestException) as exc:
+            await models_route.validate_shared_kv_cache(
+                MagicMock(), model, OWNER_PRINCIPAL, 1
+            )
+        assert 'prefix caching' in exc.value.message
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'model_selector, role_selector, allowed',
+    [
+        # Pool "new" resolves to CUDA 13.0 / vLLM 0.34.0 (SimpleCPUOffloadConnector).
+        ({'pool': 'new'}, None, False),
+        # Pool "old" resolves to CUDA 12.9 / vLLM 0.32.0 (LMCacheConnectorV1).
+        ({'pool': 'old'}, None, True),
+        # Role-level worker_selector overrides the model default.
+        ({'pool': 'old'}, {'pool': 'new'}, False),
+    ],
+)
+async def test_local_vllm_kv_cache_prefix_caching_respects_worker_selector(
+    monkeypatch, model_selector, role_selector, allowed
+):
+    from gpustack.schemas.runner_source import RunnerOverrideEntry
+
+    workers = [
+        _gpu_worker(
+            'nvidia',
+            runtime_version='12.9',
+            device_type='cuda',
+            labels={'pool': 'old'},
+            name='worker-old',
+        ),
+        _gpu_worker(
+            'nvidia',
+            runtime_version='13.0',
+            device_type='cuda',
+            labels={'pool': 'new'},
+            name='worker-new',
+        ),
+    ]
+    monkeypatch.setattr(
+        models_route.Worker,
+        'all_by_fields',
+        AsyncMock(return_value=workers),
+    )
+    monkeypatch.setattr(
+        RunnerOverrideEntry,
+        'all',
+        AsyncMock(return_value=[]),
+    )
+
+    model = _model_in(
+        ExtendedKVCacheConfig(enabled=True, ram_size=4),
+        backend=BackendEnum.VLLM,
+        backend_version=None,
+    )
+    model.backend_parameters = ['--no-enable-prefix-caching']
+    model.worker_selector = model_selector
+    if role_selector is not None:
+        model.roles = [
+            RoleSpec(
+                name='prefill',
+                replicas=1,
+                worker_selector=role_selector,
+            )
+        ]
+
+    if allowed:
+        await models_route.validate_shared_kv_cache(
+            MagicMock(), model, OWNER_PRINCIPAL, 1
+        )
+    else:
+        with pytest.raises(BadRequestException) as exc:
+            await models_route.validate_shared_kv_cache(
+                MagicMock(), model, OWNER_PRINCIPAL, 1
+            )
+        assert 'prefix caching' in exc.value.message

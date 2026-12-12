@@ -2,9 +2,9 @@
 
 ``evaluate_hybrid_model_kv_cache`` answers the check the UI runs before a
 deploy. It is a warning the user may deploy through, so what it stays silent
-about matters as much as what it reports: the local mode is refused because
-no setting makes its connector serve a hybrid model, while an LMCache service
-is reported only until it carries the settings a hybrid model needs.
+about matters as much as what it reports: vLLM's local offload connector
+supports hybrid models natively and needs no warning, while a shared LMCache
+service is reported only until it carries the settings a hybrid model needs.
 """
 
 import types
@@ -40,7 +40,9 @@ OWNER = 42
 @pytest.mark.parametrize("role_only", [False, True])
 async def test_hybrid_verdict_checks_the_effective_vllm_family(monkeypatch, role_only):
     _patch_config(monkeypatch)
-    model = _model(_local(), backend="community-vllm")
+    _patch_provider(monkeypatch)
+    service = _service()
+    model = _model(_shared(service.id), backend="community-vllm")
     if role_only:
         model.backend = BackendEnum.SGLANG
         model.extended_kv_cache = None
@@ -48,26 +50,33 @@ async def test_hybrid_verdict_checks_the_effective_vllm_family(monkeypatch, role
             RoleSpec(
                 name="prefill",
                 backend="community-vllm",
-                extended_kv_cache=_local(),
+                extended_kv_cache=_shared(service.id),
             ),
             RoleSpec(name="decode"),
         ]
     backend_families = {"community-vllm": BackendEnum.VLLM}
 
     compatible, messages = await evaluator.evaluate_hybrid_model_kv_cache(
-        None, model, [_worker("nvidia")], None, backend_families=backend_families
+        None, model, [_worker("nvidia")], service, backend_families=backend_families
     )
 
     assert not compatible
-    assert "cannot run with the local extended KV cache" in messages[0]
+    assert evaluator.LMCACHE_HYBRID_SERVICE_NOTE in messages[0]
 
 
-def _model(ext, backend=BackendEnum.VLLM, gpu_ids=None, owner_principal_id=OWNER):
+def _model(
+    ext,
+    backend=BackendEnum.VLLM,
+    gpu_ids=None,
+    owner_principal_id=OWNER,
+    backend_version=None,
+):
     return ModelSpec(
         source=SourceEnum.HUGGING_FACE,
         huggingface_repo_id="Qwen/Qwen3.5-0.8B",
         name="qwen3-5",
         backend=backend,
+        backend_version=backend_version,
         extended_kv_cache=ext,
         owner_principal_id=owner_principal_id,
         gpu_selector=({"gpu_ids": gpu_ids} if gpu_ids is not None else None),
@@ -84,14 +93,16 @@ def _shared(cache_service_id=9):
     )
 
 
-def _worker(*vendors, name="worker-1"):
+def _worker(*vendors, name="worker-1", runtime_version=None, labels=None):
     return types.SimpleNamespace(
         name=name,
+        labels=labels,
         status=types.SimpleNamespace(
             gpu_devices=[
                 types.SimpleNamespace(
                     vendor=vendor,
                     arch_family=None,
+                    runtime_version=runtime_version,
                     type="cann" if vendor == "ascend" else "cuda",
                     index=index,
                 )
@@ -184,9 +195,10 @@ async def test_cache_not_enabled_reports_nothing(monkeypatch, ext):
 @pytest.mark.asyncio
 async def test_plain_model_reports_nothing(monkeypatch):
     _patch_config(monkeypatch, PLAIN_CONFIG)
+    _patch_provider(monkeypatch)
 
     compatible, messages = await evaluator.evaluate_hybrid_model_kv_cache(
-        None, _model(_local()), [_worker("nvidia")]
+        None, _model(_shared()), [_worker("nvidia")], _service()
     )
 
     assert (compatible, messages) == (True, [])
@@ -197,67 +209,140 @@ async def test_unreadable_config_reports_nothing(monkeypatch):
     """A gated repo or an offline hub must not turn into a claim about the
     model's architecture."""
     _patch_config(monkeypatch, raises=ValueError("no config"))
+    _patch_provider(monkeypatch)
 
     compatible, messages = await evaluator.evaluate_hybrid_model_kv_cache(
-        None, _model(_local()), [_worker("nvidia")]
+        None, _model(_shared()), [_worker("nvidia")], _service()
     )
 
     assert (compatible, messages) == (True, [])
 
 
 @pytest.mark.asyncio
-async def test_local_mode_is_refused(monkeypatch):
+@pytest.mark.parametrize(
+    "vendor, backend_version",
+    [
+        ("nvidia", "0.33.0"),
+        ("nvidia", "0.34.0"),
+        ("amd", "0.33.0"),
+        ("amd", "0.34.0"),
+        ("ascend", "0.23.0"),
+        ("ascend", None),
+    ],
+)
+async def test_local_mode_on_simple_cpu_offload_reports_nothing(
+    monkeypatch, vendor, backend_version
+):
+    """vLLM local extended KV cache uses SimpleCPUOffloadConnector on Ascend
+    and on CUDA/ROCm >= 0.33.0, which supports vLLM's hybrid memory allocator."""
+    _patch_config_unreachable(monkeypatch)
+
+    compatible, messages = await evaluator.evaluate_hybrid_model_kv_cache(
+        None, _model(_local(), backend_version=backend_version), [_worker(vendor)]
+    )
+
+    assert (compatible, messages) == (True, [])
+
+
+@pytest.mark.asyncio
+async def test_local_mode_on_legacy_lmcache_version_is_refused(monkeypatch):
+    """CUDA/ROCm vLLM < 0.33.0 retains LMCacheConnectorV1, which does not
+    support vLLM's hybrid memory allocator."""
     _patch_config(monkeypatch)
 
     compatible, messages = await evaluator.evaluate_hybrid_model_kv_cache(
-        None, _model(_local()), [_worker("nvidia")]
+        None, _model(_local(), backend_version="0.32.0"), [_worker("nvidia")]
     )
 
     assert compatible is False
     assert "cannot run with the local extended KV cache" in messages[0]
+    assert "0.33.0" in messages[0]
     assert evaluator.HYBRID_MODEL_DOC_URL in messages[0]
 
 
 @pytest.mark.asyncio
-async def test_local_mode_on_ascend_only_candidates_reports_nothing(monkeypatch):
-    """Ascend runs the connector vllm-ascend ships rather than LMCache, and
-    that path was not what was observed failing."""
+async def test_local_mode_auto_on_old_cuda_runtime_is_refused_for_hybrid(monkeypatch):
+    """Auto on CUDA 12.9 resolves to vLLM 0.32.0 (< 0.33.0, legacy LMCache)."""
     _patch_config(monkeypatch)
-
-    compatible, messages = await evaluator.evaluate_hybrid_model_kv_cache(
-        None, _model(_local()), [_worker("ascend")]
+    worker = _worker(
+        "nvidia", runtime_version="12.9", labels={"os": "linux", "arch": "amd64"}
     )
 
-    assert (compatible, messages) == (True, [])
+    compatible, messages = await evaluator.evaluate_hybrid_model_kv_cache(
+        None, _model(_local(), backend_version=None), [worker]
+    )
+
+    assert compatible is False
+    assert "cannot run with the local extended KV cache" in messages[0]
 
 
 @pytest.mark.asyncio
-async def test_local_mode_on_a_mixed_fleet_reports_nothing(monkeypatch):
-    """The candidates are not the placement: the label, GPU-type and
-    backend-framework filters run later, so one Ascend candidate is a
-    placement this cannot rule out. Reporting a deployment that would have
-    run costs more than staying quiet about one that will not."""
-    _patch_config(monkeypatch)
+async def test_local_mode_auto_without_runtime_version_uses_runner_fallback(
+    monkeypatch,
+):
+    """Missing runtime_version still resolves via runner fallback so hybrid
+    models targeting a single 0.32.0 runner cannot bypass the LMCache check."""
+    from types import SimpleNamespace
+    import gpustack.schemas.runner_source as runner_source
 
-    compatible, messages = await evaluator.evaluate_hybrid_model_kv_cache(
-        None, _model(_local()), [_worker("ascend"), _worker("nvidia", name="worker-2")]
+    _patch_config(monkeypatch)
+    single_runner = SimpleNamespace(
+        versions=[
+            SimpleNamespace(
+                version="12.9",
+                variants=[
+                    SimpleNamespace(
+                        services=[
+                            SimpleNamespace(
+                                versions=[SimpleNamespace(version="0.32.0")]
+                            )
+                        ]
+                    )
+                ],
+            )
+        ]
+    )
+    monkeypatch.setattr(
+        runner_source, "merged_backend_runners", lambda *_, **__: [single_runner]
+    )
+    worker = _worker(
+        "nvidia", runtime_version=None, labels={"os": "linux", "arch": "amd64"}
     )
 
-    assert (compatible, messages) == (True, [])
+    compatible, messages = await evaluator.evaluate_hybrid_model_kv_cache(
+        None, _model(_local(), backend_version=None), [worker]
+    )
+
+    assert compatible is False
+    assert "cannot run with the local extended KV cache" in messages[0]
 
 
 @pytest.mark.asyncio
-async def test_local_mode_without_candidate_gpus_reports_nothing(monkeypatch):
-    """A pinned GPU whose worker was filtered out, or a fleet with no GPUs.
-    Scheduling reports either accurately — and it never gets to, because a
-    verdict here returns from the evaluation before scheduling runs."""
+async def test_local_mode_hybrid_respects_worker_selector_in_mixed_cluster(
+    monkeypatch,
+):
+    """Selecting a CUDA 12.9 pool in a mixed cluster must still refuse hybrid
+    models on legacy LMCache even when an unselected CUDA 13.0 worker exists."""
     _patch_config(monkeypatch)
+    worker_old = _worker(
+        "nvidia",
+        runtime_version="12.9",
+        labels={"os": "linux", "arch": "amd64", "pool": "old"},
+    )
+    worker_new = _worker(
+        "nvidia",
+        runtime_version="13.0",
+        labels={"os": "linux", "arch": "amd64", "pool": "new"},
+    )
+    model = _model(_local(), backend_version=None)
+    model.worker_selector = {"pool": "old"}
 
     compatible, messages = await evaluator.evaluate_hybrid_model_kv_cache(
-        None, _model(_local(), gpu_ids=["worker-down:cuda:0"]), [_worker("nvidia")]
+        None, model, [worker_old, worker_new]
     )
 
-    assert (compatible, messages) == (True, [])
+    assert compatible is False
+    assert "cannot run with the local extended KV cache" in messages[0]
 
 
 @pytest.mark.asyncio
@@ -543,13 +628,21 @@ async def test_an_unknown_provider_reports_nothing(monkeypatch):
 @pytest.mark.parametrize(
     "model, service",
     [
+        (_model(_local(), backend=BackendEnum.VLLM), None),
         (_model(_local(), backend=BackendEnum.SGLANG), None),
         (_model(_shared(), backend=BackendEnum.SGLANG), _service()),
         (_model(_shared()), None),
         (_model(_shared()), _service(provider_name="Mooncake")),
         (_model(ExtendedKVCacheConfig(enabled=False)), None),
     ],
-    ids=["sglang_local", "sglang_shared", "no_service", "other_provider", "disabled"],
+    ids=[
+        "vllm_local",
+        "sglang_local",
+        "sglang_shared",
+        "no_service",
+        "other_provider",
+        "disabled",
+    ],
 )
 async def test_a_deployment_with_no_verdict_to_give_reads_no_config(
     monkeypatch, model, service

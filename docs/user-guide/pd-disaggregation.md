@@ -261,11 +261,11 @@ role required by its transport or store.
 
 | Mode | No cache | In-process cache | Cache service |
 | --- | --- | --- | --- |
-| `vllm-nixl` (NVIDIA default) | `NixlConnector` | `NixlConnector` + `LMCacheConnectorV1` | Prefill only: `NixlConnector` + LMCache; LMCache only |
-| `vllm-mooncake` (NVIDIA) | `MooncakeConnector` | `MooncakeConnector` + `LMCacheConnectorV1` | `MooncakeConnector` + `MooncakeStoreConnector`; Mooncake only |
+| `vllm-nixl` (NVIDIA default) | `NixlConnector` | `NixlConnector` + `SimpleCPUOffloadConnector` | Prefill only: `NixlConnector` + LMCache; LMCache only |
+| `vllm-mooncake` (NVIDIA) | `MooncakeConnector` | `MooncakeConnector` + `SimpleCPUOffloadConnector` | `MooncakeConnector` + `MooncakeStoreConnector`; Mooncake only |
 | `vllm-ascend-mooncake` | Model-selected Mooncake PD connector | PD connector + `SimpleCPUOffloadConnector` | PD connector + `AscendStoreConnector`; Mooncake only |
 
-The in-process LMCache child uses `kv_both` on both roles. Shared LMCache is
+The in-process `SimpleCPUOffloadConnector` child uses `kv_both` on both roles. Shared LMCache is
 supported on prefill only for NIXL. Its MP connector can load a cached prefix
 even when MultiConnector assigns the request's load to NIXL; the second async
 completion can crash decode ([vLLM #53049](https://github.com/vllm-project/vllm/issues/53049)).
