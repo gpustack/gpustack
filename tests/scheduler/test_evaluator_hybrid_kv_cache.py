@@ -318,6 +318,34 @@ async def test_local_mode_auto_without_runtime_version_uses_runner_fallback(
 
 
 @pytest.mark.asyncio
+async def test_local_mode_hybrid_respects_worker_selector_in_mixed_cluster(
+    monkeypatch,
+):
+    """Selecting a CUDA 12.9 pool in a mixed cluster must still refuse hybrid
+    models on legacy LMCache even when an unselected CUDA 13.0 worker exists."""
+    _patch_config(monkeypatch)
+    worker_old = _worker(
+        "nvidia",
+        runtime_version="12.9",
+        labels={"os": "linux", "arch": "amd64", "pool": "old"},
+    )
+    worker_new = _worker(
+        "nvidia",
+        runtime_version="13.0",
+        labels={"os": "linux", "arch": "amd64", "pool": "new"},
+    )
+    model = _model(_local(), backend_version=None)
+    model.worker_selector = {"pool": "old"}
+
+    compatible, messages = await evaluator.evaluate_hybrid_model_kv_cache(
+        None, model, [worker_old, worker_new]
+    )
+
+    assert compatible is False
+    assert "cannot run with the local extended KV cache" in messages[0]
+
+
+@pytest.mark.asyncio
 async def test_local_mode_with_another_backend_reports_nothing(monkeypatch):
     _patch_config(monkeypatch)
 

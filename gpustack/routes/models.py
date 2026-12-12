@@ -1404,6 +1404,7 @@ class _CacheDeclaration(NamedTuple):
     backend: Optional[str] = None
     image_name: Optional[str] = None
     gpu_selector: Optional["GPUSelector"] = None
+    worker_selector: Optional[Dict[str, str]] = None
 
     @property
     def where(self) -> str:
@@ -1440,6 +1441,7 @@ def _cache_declarations(
     model_backend = get_backend(model_in)
     model_image = getattr(model_in, "image_name", None)
     model_gpu_selector = getattr(model_in, "gpu_selector", None)
+    model_worker_selector = getattr(model_in, "worker_selector", None)
     roles = getattr(model_in, "roles", None) or []
 
     declarations = [
@@ -1453,6 +1455,7 @@ def _cache_declarations(
                 model_backend,
                 model_image,
                 model_gpu_selector,
+                model_worker_selector,
             )
             if model_ext and (not roles or include_model_defaults)
             else None
@@ -1477,6 +1480,11 @@ def _cache_declarations(
         role_gpu_selector = (
             role.gpu_selector if role.gpu_selector is not None else model_gpu_selector
         )
+        role_worker_selector = (
+            role.worker_selector
+            if role.worker_selector is not None
+            else model_worker_selector
+        )
         declarations.append(
             _CacheDeclaration(
                 role.name,
@@ -1487,6 +1495,7 @@ def _cache_declarations(
                 get_backend(model_in, role),
                 role_backend_field(role, "image_name", model_image),
                 role_gpu_selector,
+                role_worker_selector,
             )
         )
 
@@ -1508,6 +1517,7 @@ def _cache_declarations(
                 if declaration.gpu_selector
                 else None
             ),
+            tuple(sorted((declaration.worker_selector or {}).items())),
         )
         if key in seen:
             continue
@@ -1700,7 +1710,11 @@ async def _validate_local_vllm_prefix_caching(
         if effective_cluster_id is not None
         else []
     )
-    targets = candidate_gpu_targets(declaration.gpu_selector, workers)
+    targets = candidate_gpu_targets(
+        declaration.gpu_selector,
+        workers,
+        worker_selector=declaration.worker_selector,
+    )
     supported_targets = [
         (worker, gpu)
         for worker, gpu in targets

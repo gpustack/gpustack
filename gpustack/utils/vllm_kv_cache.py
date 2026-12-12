@@ -8,7 +8,7 @@ evaluator reports it, so the compatibility check and the running instance
 cannot drift apart.
 """
 
-from typing import List, Optional, Sequence, Tuple
+from typing import List, Mapping, Optional, Sequence, Tuple
 
 from gpustack_runtime.deployer.__utils__ import compare_versions
 from gpustack_runtime.detector import ManufacturerEnum, manufacturer_to_backend
@@ -149,12 +149,24 @@ def worker_platform_arch(worker) -> Optional[str]:
     return None
 
 
-def candidate_gpu_targets(gpu_selector, workers: Sequence) -> List[Tuple]:
-    """Return ``(worker, gpu)`` pairs narrowed by ``gpu_selector`` if set."""
+def candidate_gpu_targets(
+    gpu_selector,
+    workers: Sequence,
+    *,
+    worker_selector: Optional[Mapping[str, str]] = None,
+) -> List[Tuple]:
+    """Return ``(worker, gpu)`` pairs narrowed by ``worker_selector`` and
+    ``gpu_selector`` if set."""
     selected = set(gpu_selector.gpu_ids or []) if gpu_selector else set()
 
     targets: List[Tuple] = []
     for worker in workers:
+        if worker_selector:
+            labels = getattr(worker, "labels", None) or {}
+            if any(
+                k not in labels or labels[k] != v for k, v in worker_selector.items()
+            ):
+                continue
         if not worker.status or not worker.status.gpu_devices:
             continue
         for gpu in worker.status.gpu_devices:

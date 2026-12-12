@@ -1231,7 +1231,7 @@ async def _load_vllm_local_cache_runner_overrides(
         and get_backend(effective) == BackendEnum.VLLM
         and get_backend_family(effective, backend_families) == BackendEnum.VLLM
         and not getattr(effective, "image_name", None)
-        and get_engine_version(effective) is None
+        and not get_engine_version(effective)
         for effective in _cache_evaluation_models(model)
     )
     if not needs_auto_lookup:
@@ -1299,7 +1299,11 @@ async def evaluate_environment(
 def _candidate_gpu_targets(
     model: ModelSpecBase, workers: List[Worker]
 ) -> List[Tuple[Worker, GPUDeviceStatus]]:
-    return candidate_gpu_targets(model.gpu_selector, workers)
+    return candidate_gpu_targets(
+        model.gpu_selector,
+        workers,
+        worker_selector=getattr(model, "worker_selector", None),
+    )
 
 
 def _resolve_target_vllm_version(
@@ -1323,9 +1327,9 @@ def candidate_gpus(
 ) -> List[GPUDeviceStatus]:
     """The GPUs a deployment could land on.
 
-    A manual GPU selection narrows this to the picked devices, so a
-    deployment pinned to one accelerator is not judged by another one
-    elsewhere in the cluster. The label / GPU-type / backend-framework
+    Manual GPU selection and ``worker_selector`` narrow this to the eligible
+    devices, so a deployment pinned to one pool or accelerator is not judged
+    by another one elsewhere in the cluster. The GPU-type / backend-framework
     filters are not replayed here — they run in ``find_candidate``, further
     down the evaluation.
     """
