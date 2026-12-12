@@ -105,7 +105,6 @@ from gpustack.utils.gpu import (
     all_gpu_match,
     any_gpu_match,
     find_one_gpu,
-    make_gpu_id,
     compare_compute_capability,
 )
 from gpustack.scheduler.offer_slot import _stand_in_for
@@ -132,10 +131,11 @@ from gpustack.utils.hybrid_attention import (
 )
 from gpustack.utils.vllm_kv_cache import (
     VLLM_SIMPLE_CPU_OFFLOAD_MIN_VERSION,
+    candidate_gpu_targets,
     has_vllm_pipeline_parallel,
     is_vllm_local_kv_cache_vendor_supported,
     is_vllm_prefix_caching_disabled,
-    resolve_auto_vllm_version,
+    resolve_vllm_target_version,
     uses_vllm_simple_cpu_offload_connector,
     vllm_local_kv_cache_unsupported_reason,
 )
@@ -1296,33 +1296,10 @@ async def evaluate_environment(
     return True, []
 
 
-def _worker_platform_arch(worker: Worker) -> Optional[str]:
-    labels = getattr(worker, "labels", None) or {}
-    os_name = labels.get("os")
-    arch = labels.get("arch")
-    if os_name and arch:
-        return f"{os_name}/{arch}"
-    return None
-
-
 def _candidate_gpu_targets(
     model: ModelSpecBase, workers: List[Worker]
 ) -> List[Tuple[Worker, GPUDeviceStatus]]:
-    selector = model.gpu_selector
-    selected = set(selector.gpu_ids or []) if selector else set()
-
-    targets: List[Tuple[Worker, GPUDeviceStatus]] = []
-    for worker in workers:
-        if not worker.status or not worker.status.gpu_devices:
-            continue
-        for gpu in worker.status.gpu_devices:
-            if (
-                selected
-                and make_gpu_id(worker.name, gpu.type, gpu.index) not in selected
-            ):
-                continue
-            targets.append((worker, gpu))
-    return targets
+    return candidate_gpu_targets(model.gpu_selector, workers)
 
 
 def _resolve_target_vllm_version(
@@ -1331,16 +1308,12 @@ def _resolve_target_vllm_version(
     gpu: GPUDeviceStatus,
     runner_overrides: Optional[List] = None,
 ) -> Optional[str]:
-    explicit = get_engine_version(model)
-    if explicit:
-        return explicit
-    if getattr(model, "image_name", None) or get_backend(model) != BackendEnum.VLLM:
-        return None
-    return resolve_auto_vllm_version(
-        gpu.vendor,
-        gpu.arch_family,
-        getattr(gpu, "runtime_version", None),
-        platform_arch=_worker_platform_arch(worker),
+    return resolve_vllm_target_version(
+        get_backend(model),
+        get_engine_version(model),
+        getattr(model, "image_name", None),
+        worker,
+        gpu,
         runner_overrides=runner_overrides,
     )
 
@@ -1376,8 +1349,9 @@ def evaluate_local_extended_kv_cache(
     extended_kv_cache = model.extended_kv_cache
     if not (extended_kv_cache and extended_kv_cache.is_local()):
         return None
-    # PD engine-version ranges are advisory; accelerator compatibility and
-    # prefix-caching conflicts are still evaluated before deployment.
+    # PD general engine-version floors are advisory; accelerator limits,
+    # prefix-caching conflicts, and known unsafe PP version bounds are still
+    # enforced before deployment.
     disaggregation = getattr(model, "disaggregation", None)
     backend_parameters = getattr(model, "backend_parameters", None)
     pipeline_parallel = has_vllm_pipeline_parallel(backend_parameters)
@@ -1387,24 +1361,13 @@ def evaluate_local_extended_kv_cache(
         resolved_version = _resolve_target_vllm_version(
             model, worker, gpu, runner_overrides
         )
-        if disaggregation:
-            effective_prefix_disabled = (
-                prefix_caching_disabled
-                and uses_vllm_simple_cpu_offload_connector(gpu.vendor, resolved_version)
-            )
-            return vllm_local_kv_cache_unsupported_reason(
-                gpu.vendor,
-                gpu.arch_family,
-                None,
-                pipeline_parallel=pipeline_parallel,
-                prefix_caching_disabled=effective_prefix_disabled,
-            )
         return vllm_local_kv_cache_unsupported_reason(
             gpu.vendor,
             gpu.arch_family,
             resolved_version,
             pipeline_parallel=pipeline_parallel,
             prefix_caching_disabled=prefix_caching_disabled,
+            advisory_version_floor=bool(disaggregation),
         )
 
     targets = _candidate_gpu_targets(model, workers)

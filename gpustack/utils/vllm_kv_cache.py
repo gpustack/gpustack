@@ -8,13 +8,14 @@ evaluator reports it, so the compatibility check and the running instance
 cannot drift apart.
 """
 
-from typing import List, Optional, Sequence
+from typing import List, Optional, Sequence, Tuple
 
 from gpustack_runtime.deployer.__utils__ import compare_versions
 from gpustack_runtime.detector import ManufacturerEnum, manufacturer_to_backend
 from gpustack_runtime.detector.ascend import get_ascend_cann_variant
 
 from gpustack.utils.command import _FALSY_VALUES, _iter_param_pairs
+from gpustack.utils.gpu import make_gpu_id
 from gpustack.utils.version import pick_runtime_version
 from gpustack.utils.vllm_topology import (
     normalize_vllm_parameters,
@@ -82,18 +83,42 @@ def uses_vllm_simple_cpu_offload_connector(
     return compare_versions(backend_version, VLLM_SIMPLE_CPU_OFFLOAD_MIN_VERSION) >= 0
 
 
+def _combine_vllm_argv(
+    backend_parameters: Optional[Sequence[str]],
+    extra_arguments: Optional[Sequence[str]] = None,
+) -> List[str]:
+    """Combine command arguments and user backend parameters in final argv order.
+
+    ``extra_arguments`` (entrypoint / run_command / generated startup flags) come
+    first and are already tokenized; user ``backend_parameters`` follow and may
+    contain shell-like strings. Placing user parameters last matches vLLM's
+    argparse last-wins order.
+    """
+    combined: List[str] = []
+    if extra_arguments:
+        combined.extend(
+            normalize_vllm_parameters(list(extra_arguments), tokenized=True)
+        )
+    if backend_parameters:
+        combined.extend(
+            normalize_vllm_parameters(list(backend_parameters), tokenized=False)
+        )
+    return combined
+
+
 def is_vllm_prefix_caching_disabled(
     backend_parameters: Optional[Sequence[str]],
+    extra_arguments: Optional[Sequence[str]] = None,
 ) -> bool:
-    """Whether ``backend_parameters`` explicitly disables vLLM prefix caching.
+    """Whether vLLM startup args explicitly disable prefix caching.
 
     vLLM V1 enables prefix caching by default, so an absent flag means enabled.
     Follows argparse last-wins semantics across ``--enable-prefix-caching`` and
-    ``--no-enable-prefix-caching``.
+    ``--no-enable-prefix-caching`` in final argv order.
     """
-    if not backend_parameters:
+    params = _combine_vllm_argv(backend_parameters, extra_arguments)
+    if not params:
         return False
-    params = normalize_vllm_parameters(list(backend_parameters))
     disabled = False
     for key, value in _iter_param_pairs(params, tokenized=True):
         if key == "no-enable-prefix-caching":
@@ -108,15 +133,38 @@ def has_vllm_pipeline_parallel(
     extra_arguments: Optional[Sequence[str]] = None,
 ) -> bool:
     """Whether pipeline parallelism (``pp > 1``) is enabled in the vLLM args."""
-    combined: List[str] = []
-    if extra_arguments:
-        combined.extend(extra_arguments)
-    if backend_parameters:
-        combined.extend(backend_parameters)
+    combined = _combine_vllm_argv(backend_parameters, extra_arguments)
     if not combined:
         return False
-    pp = parse_user_parallelism(combined, last_wins=True).pp
+    pp = parse_user_parallelism(combined, last_wins=True, tokenized=True).pp
     return pp is not None and pp > 1
+
+
+def worker_platform_arch(worker) -> Optional[str]:
+    labels = getattr(worker, "labels", None) or {}
+    os_name = labels.get("os")
+    arch = labels.get("arch")
+    if os_name and arch:
+        return f"{os_name}/{arch}"
+    return None
+
+
+def candidate_gpu_targets(gpu_selector, workers: Sequence) -> List[Tuple]:
+    """Return ``(worker, gpu)`` pairs narrowed by ``gpu_selector`` if set."""
+    selected = set(gpu_selector.gpu_ids or []) if gpu_selector else set()
+
+    targets: List[Tuple] = []
+    for worker in workers:
+        if not worker.status or not worker.status.gpu_devices:
+            continue
+        for gpu in worker.status.gpu_devices:
+            if (
+                selected
+                and make_gpu_id(worker.name, gpu.type, gpu.index) not in selected
+            ):
+                continue
+            targets.append((worker, gpu))
+    return targets
 
 
 def resolve_auto_vllm_version(
@@ -129,12 +177,13 @@ def resolve_auto_vllm_version(
     """Resolve the vLLM service version ``Auto`` selects for a candidate device.
 
     Matches the runner-lookup and runtime-matching rules in
-    ``InferenceServer._resolve_image`` so pre-deploy evaluation enforces the
-    same version floors as the worker. Returns ``None`` when the device has no
-    reported runtime version or no matching runner exists.
+    ``InferenceServer._resolve_image`` so admission and pre-deploy evaluation
+    enforce the same version floors as the worker. When ``runtime_version`` is
+    missing, falls back to the single available runner or newest runtime via
+    ``pick_runtime_version``.
     """
     backend = _VENDOR_TO_RUNNER_BACKEND.get(vendor)
-    if not backend or not runtime_version:
+    if not backend:
         return None
 
     backend_variant = None
@@ -178,6 +227,28 @@ def resolve_auto_vllm_version(
         return None
 
 
+def resolve_vllm_target_version(
+    backend: Optional[str],
+    backend_version: Optional[str],
+    image_name: Optional[str],
+    worker,
+    gpu,
+    runner_overrides: Optional[List] = None,
+) -> Optional[str]:
+    """Resolve the effective vLLM version for a candidate ``(worker, gpu)``."""
+    if backend_version:
+        return backend_version
+    if image_name or backend != "vLLM":
+        return None
+    return resolve_auto_vllm_version(
+        gpu.vendor,
+        gpu.arch_family,
+        getattr(gpu, "runtime_version", None),
+        platform_arch=worker_platform_arch(worker),
+        runner_overrides=runner_overrides,
+    )
+
+
 def vllm_local_kv_cache_unsupported_reason(
     vendor: Optional[str],
     arch_family: Optional[str],
@@ -185,6 +256,7 @@ def vllm_local_kv_cache_unsupported_reason(
     *,
     pipeline_parallel: bool = False,
     prefix_caching_disabled: bool = False,
+    advisory_version_floor: bool = False,
 ) -> Optional[str]:
     """Why local extended KV cache cannot run on this vLLM target.
 
@@ -199,6 +271,9 @@ def vllm_local_kv_cache_unsupported_reason(
         backend_version: Comparable vLLM or vLLM Ascend version, or None if unknown.
         pipeline_parallel: Whether pipeline parallelism (``pp > 1``) is enabled.
         prefix_caching_disabled: Whether prefix caching is explicitly disabled.
+        advisory_version_floor: When True (PD mode), treat the general Ascend
+            version floor as advisory while still enforcing hardware limits,
+            prefix-caching conflicts, and known unsafe PP version bounds.
 
     Returns:
         A user-facing reason, or None when the target is supported.
@@ -238,7 +313,8 @@ def vllm_local_kv_cache_unsupported_reason(
                 f"later, but version {backend_version} is selected."
             )
         if (
-            is_ascend_target
+            not advisory_version_floor
+            and is_ascend_target
             and compare_versions(backend_version, ASCEND_LOCAL_KV_CACHE_MIN_VERSION) < 0
         ):
             return (

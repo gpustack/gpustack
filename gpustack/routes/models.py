@@ -64,6 +64,7 @@ from gpustack.schemas.inference_backend import (
 )
 from gpustack.schemas.models import (
     CategoryEnum,
+    GPUSelector,
     ModelInstance,
     ModelInstanceStateEnum,
     ModelInstancesPublic,
@@ -71,6 +72,7 @@ from gpustack.schemas.models import (
     get_backend,
     get_backend_family,
     get_engine_version,
+    role_backend_field,
     ModelListParams,
     RoleNameEnum,
     shared_cache_service_ids_by_role,
@@ -106,7 +108,11 @@ from gpustack.schemas.workers import GPUDeviceStatus, Worker
 from gpustack.utils.version import compare_versions, version_in_range
 from gpustack.utils.vllm_kv_cache import (
     VLLM_SIMPLE_CPU_OFFLOAD_MIN_VERSION,
+    candidate_gpu_targets,
+    is_vllm_local_kv_cache_vendor_supported,
     is_vllm_prefix_caching_disabled,
+    resolve_vllm_target_version,
+    uses_vllm_simple_cpu_offload_connector,
 )
 from gpustack.api.tenant import (
     TenantContext,
@@ -1395,6 +1401,9 @@ class _CacheDeclaration(NamedTuple):
     backend_family: str
     backend_version: Optional[str]
     backend_parameters: Optional[List[str]] = None
+    backend: Optional[str] = None
+    image_name: Optional[str] = None
+    gpu_selector: Optional["GPUSelector"] = None
 
     @property
     def where(self) -> str:
@@ -1428,6 +1437,9 @@ def _cache_declarations(
     model_ext = getattr(model_in, "extended_kv_cache", None)
     model_version = get_engine_version(model_in)
     model_params = getattr(model_in, "backend_parameters", None)
+    model_backend = get_backend(model_in)
+    model_image = getattr(model_in, "image_name", None)
+    model_gpu_selector = getattr(model_in, "gpu_selector", None)
     roles = getattr(model_in, "roles", None) or []
 
     declarations = [
@@ -1438,6 +1450,9 @@ def _cache_declarations(
                 get_backend_family(model_in, backend_families),
                 model_version,
                 model_params,
+                model_backend,
+                model_image,
+                model_gpu_selector,
             )
             if model_ext and (not roles or include_model_defaults)
             else None
@@ -1459,6 +1474,9 @@ def _cache_declarations(
             if role.backend_parameters is not None
             else model_params
         )
+        role_gpu_selector = (
+            role.gpu_selector if role.gpu_selector is not None else model_gpu_selector
+        )
         declarations.append(
             _CacheDeclaration(
                 role.name,
@@ -1466,6 +1484,9 @@ def _cache_declarations(
                 get_backend_family(model_in, backend_families, role),
                 get_engine_version(model_in, role),
                 role_params,
+                get_backend(model_in, role),
+                role_backend_field(role, "image_name", model_image),
+                role_gpu_selector,
             )
         )
 
@@ -1480,6 +1501,13 @@ def _cache_declarations(
             declaration.backend_family,
             declaration.backend_version,
             tuple(declaration.backend_parameters or ()),
+            declaration.backend,
+            declaration.image_name,
+            (
+                declaration.gpu_selector.model_dump_json()
+                if declaration.gpu_selector
+                else None
+            ),
         )
         if key in seen:
             continue
@@ -1645,6 +1673,86 @@ def _drop_local_only_cache_knobs(declarations: List[_CacheDeclaration]) -> None:
         ext.ram_ratio = None
 
 
+async def _validate_local_vllm_prefix_caching(
+    session: AsyncSession,
+    declaration: _CacheDeclaration,
+    effective_cluster_id: Optional[int],
+) -> None:
+    """Reject --no-enable-prefix-caching when every candidate target uses
+    SimpleCPUOffloadConnector.
+
+    Uses the same cluster-worker and Auto-runner resolution as the evaluator
+    so API admission agrees with evaluation and worker launch on both legacy
+    CUDA/ROCm (< 0.33.0) and Ascend (< 0.33.0) targets.
+    """
+    if (
+        declaration.backend_family != BackendEnum.VLLM
+        or not is_vllm_prefix_caching_disabled(declaration.backend_parameters)
+    ):
+        return
+
+    workers = (
+        await Worker.all_by_fields(
+            session,
+            fields={"cluster_id": effective_cluster_id},
+            extra_conditions=[Worker.deleted_at.is_(None)],
+        )
+        if effective_cluster_id is not None
+        else []
+    )
+    targets = candidate_gpu_targets(declaration.gpu_selector, workers)
+    supported_targets = [
+        (worker, gpu)
+        for worker, gpu in targets
+        if is_vllm_local_kv_cache_vendor_supported(gpu.vendor)
+    ]
+
+    if supported_targets:
+        runner_overrides = None
+        if (
+            not declaration.backend_version
+            and not declaration.image_name
+            and declaration.backend == BackendEnum.VLLM
+        ):
+            from gpustack.schemas.runner_source import RunnerOverrideEntry
+
+            runner_overrides = await RunnerOverrideEntry.all(session)
+
+        conflicts_all = all(
+            uses_vllm_simple_cpu_offload_connector(
+                gpu.vendor,
+                resolve_vllm_target_version(
+                    declaration.backend,
+                    declaration.backend_version,
+                    declaration.image_name,
+                    worker,
+                    gpu,
+                    runner_overrides=runner_overrides,
+                ),
+            )
+            for worker, gpu in supported_targets
+        )
+    else:
+        # Accelerator-less cluster: only explicit versions >= 0.33.0
+        # unconditionally use SimpleCPUOffloadConnector across every vendor.
+        conflicts_all = bool(
+            declaration.backend_version
+            and compare_versions(
+                declaration.backend_version, VLLM_SIMPLE_CPU_OFFLOAD_MIN_VERSION
+            )
+            >= 0
+        )
+
+    if conflicts_all:
+        raise BadRequestException(
+            message=(
+                "Local extended KV cache with vLLM requires prefix caching "
+                "to be enabled; remove '--no-enable-prefix-caching'"
+                f"{declaration.where}."
+            )
+        )
+
+
 async def _validate_one_cache_declaration(
     session: AsyncSession,
     declaration: _CacheDeclaration,
@@ -1662,24 +1770,9 @@ async def _validate_one_cache_declaration(
             raise BadRequestException(
                 message=f"cache_service_id is only valid when mode is 'shared'{where}"
             )
-        if (
-            declaration.backend_family == BackendEnum.VLLM
-            and is_vllm_prefix_caching_disabled(declaration.backend_parameters)
-            and (
-                not declaration.backend_version
-                or compare_versions(
-                    declaration.backend_version, VLLM_SIMPLE_CPU_OFFLOAD_MIN_VERSION
-                )
-                >= 0
-            )
-        ):
-            raise BadRequestException(
-                message=(
-                    "Local extended KV cache with vLLM requires prefix caching "
-                    "to be enabled; remove '--no-enable-prefix-caching'"
-                    f"{where}."
-                )
-            )
+        await _validate_local_vllm_prefix_caching(
+            session, declaration, effective_cluster_id
+        )
         return
 
     if not ext.cache_service_id:

@@ -2250,6 +2250,8 @@ def test_vllm_total_vram_claim_tolerates_a_claim_without_vram():
         # Prefix caching disabled conflicts with SimpleCPUOffloadConnector.
         (("cuda", None, None), "0.33.0", ["--no-enable-prefix-caching"], None),
         (("rocm", None, None), "0.34.0", ["--no-enable-prefix-caching"], None),
+        # Prefix caching disabled in run_command / versioned startup args.
+        (("cuda", None, None), "0.34.0", None, ["--no-enable-prefix-caching"]),
         (
             ("cann", None, "Ascend910B3"),
             "0.23.0",
@@ -2300,6 +2302,25 @@ def test_vllm_local_kv_cache_with_pipeline_parallel_injects_on_0_33_plus(
     backend._model.backend_parameters = ["--pipeline-parallel-size", "2"]
 
     args = backend._build_extended_kv_cache_arguments(None)
+    assert args[0] == "--kv-transfer-config"
+    assert json.loads(args[1])["kv_connector"] == "SimpleCPUOffloadConnector"
+
+
+def test_vllm_local_kv_cache_user_prefix_caching_flag_overrides_run_command():
+    """User backend_parameters come after run_command in final argv, so
+    --enable-prefix-caching overrides an earlier --no-enable-prefix-caching."""
+    backend = _vllm_backend_with_kv_cache(
+        ExtendedKVCacheConfig(enabled=True, ram_size=4),
+        device_info=("cuda", None, None),
+        backend_version="0.34.0",
+    )
+    backend._model.backend_parameters = ["--enable-prefix-caching"]
+    ctx = types.SimpleNamespace(
+        entrypoint=["vllm", "serve"],
+        generated_arguments=["/models/llm", "--no-enable-prefix-caching"],
+    )
+
+    args = backend._build_extended_kv_cache_arguments(ctx)
     assert args[0] == "--kv-transfer-config"
     assert json.loads(args[1])["kv_connector"] == "SimpleCPUOffloadConnector"
 
@@ -3996,6 +4017,21 @@ def test_local_ascend_pd_keeps_requested_cache_outside_engine_range(version):
     backend = _vllm_backend_with_kv_cache(ExtendedKVCacheConfig(enabled=True))
     backend._model.disaggregation = DisaggregationSpec(mode="vllm-ascend-mooncake")
     backend._model.backend_version = version
+    args = backend._build_local_kv_cache_arguments("cann", "Ascend910B3")
+    assert "SimpleCPUOffloadConnector" in args[1]
+
+
+def test_local_ascend_pd_blocks_unsafe_pipeline_parallel_below_0_33():
+    """PD advisory mode must not bypass the vLLM < 0.33.0 PP safety limit."""
+    from gpustack.schemas.models import DisaggregationSpec
+
+    backend = _vllm_backend_with_kv_cache(ExtendedKVCacheConfig(enabled=True))
+    backend._model.disaggregation = DisaggregationSpec(mode="vllm-ascend-mooncake")
+    backend._model.backend_version = "0.32.0"
+    backend._model.backend_parameters = ["--pipeline-parallel-size", "2"]
+    assert backend._build_local_kv_cache_arguments("cann", "Ascend910B3") == []
+
+    backend._model.backend_version = "0.33.0"
     args = backend._build_local_kv_cache_arguments("cann", "Ascend910B3")
     assert "SimpleCPUOffloadConnector" in args[1]
 

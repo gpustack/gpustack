@@ -320,6 +320,72 @@ def test_pd_advisory_engine_range_keeps_accelerator_incompatibility():
     assert "0.21.0" not in message
 
 
+def test_pd_mode_enforces_pipeline_parallel_safety_floor():
+    """Known unsafe PP block-count bounds (< 0.33.0) stay enforced even in PD
+    mode while the general Ascend 0.21.0 floor remains advisory."""
+    from gpustack.schemas.models import DisaggregationSpec
+
+    model = _model(
+        _local(),
+        "0.32.0",
+        backend_parameters=["--pipeline-parallel-size", "2"],
+    )
+    model.disaggregation = DisaggregationSpec(mode="vllm-ascend-mooncake")
+    message = evaluate_local_extended_kv_cache(
+        model, [_worker(("ascend", "Ascend910B3"))]
+    )
+    assert message is not None
+    assert "0.33.0" in message
+
+    model_safe = _model(
+        _local(),
+        "0.33.0",
+        backend_parameters=["--pipeline-parallel-size", "2"],
+    )
+    model_safe.disaggregation = DisaggregationSpec(mode="vllm-ascend-mooncake")
+    assert (
+        evaluate_local_extended_kv_cache(
+            model_safe, [_worker(("ascend", "Ascend910B3"))]
+        )
+        is None
+    )
+
+
+def test_auto_runner_resolution_falls_back_when_runtime_version_is_missing(
+    monkeypatch,
+):
+    """When a worker does not report runtime_version, Auto still resolves the
+    available runner the same way InferenceServer._resolve_image does."""
+    from types import SimpleNamespace
+    import gpustack.schemas.runner_source as runner_source
+    from gpustack.utils.vllm_kv_cache import resolve_auto_vllm_version
+
+    single_runner = SimpleNamespace(
+        versions=[
+            SimpleNamespace(
+                version="12.9",
+                variants=[
+                    SimpleNamespace(
+                        services=[
+                            SimpleNamespace(
+                                versions=[SimpleNamespace(version="0.32.0")]
+                            )
+                        ]
+                    )
+                ],
+            )
+        ]
+    )
+    monkeypatch.setattr(
+        runner_source, "merged_backend_runners", lambda *_, **__: [single_runner]
+    )
+
+    assert (
+        resolve_auto_vllm_version("nvidia", None, None, platform_arch="linux/amd64")
+        == "0.32.0"
+    )
+
+
 @pytest.mark.asyncio
 async def test_local_cache_evaluation_uses_the_independent_role_configuration():
     model = ModelSpec(

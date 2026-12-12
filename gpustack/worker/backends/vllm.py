@@ -1920,10 +1920,18 @@ class VLLMServer(InferenceServer):
             return []
 
         vendor, _, arch_family = self._get_device_info()
+        extra_arguments: List[str] = []
+        if ctx:
+            entrypoint = getattr(ctx, "entrypoint", None)
+            if entrypoint:
+                extra_arguments.extend(entrypoint)
+            generated_arguments = getattr(ctx, "generated_arguments", None)
+            if generated_arguments:
+                extra_arguments.extend(generated_arguments)
         return self._build_local_kv_cache_arguments(
             vendor,
             arch_family,
-            extra_arguments=ctx.generated_arguments if ctx else None,
+            extra_arguments=extra_arguments or None,
         )
 
     def _log_local_kv_cache_pd_advisory(
@@ -1981,7 +1989,9 @@ class VLLMServer(InferenceServer):
         pipeline_parallel = has_vllm_pipeline_parallel(
             backend_parameters, extra_arguments
         )
-        prefix_caching_disabled = is_vllm_prefix_caching_disabled(backend_parameters)
+        prefix_caching_disabled = is_vllm_prefix_caching_disabled(
+            backend_parameters, extra_arguments
+        )
         reason = vllm_local_kv_cache_unsupported_reason(
             vendor,
             arch_family,
@@ -1993,9 +2003,10 @@ class VLLMServer(InferenceServer):
             if not disaggregation or vllm_local_kv_cache_unsupported_reason(
                 vendor,
                 arch_family,
-                None,
+                version,
                 pipeline_parallel=pipeline_parallel,
                 prefix_caching_disabled=prefix_caching_disabled,
+                advisory_version_floor=True,
             ):
                 logger.warning(f"{reason} Skipping KV cache offload configuration.")
                 return []
