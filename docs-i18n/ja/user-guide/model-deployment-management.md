@@ -309,7 +309,7 @@ GPUStack は、モデルの推論性能を最適化するために、次の設�
 | vLLM    | CUDA, ROCm, CANN |
 | SGLang  | CUDA, ROCm, CANN |
 
-vLLM のローカル拡張 KV キャッシュには vLLM v0.21.0 以降が必要です。Atlas 300I Duo (310P) では利用できません。
+vLLM のローカル拡張 KV キャッシュは、CUDA/ROCm（vLLM v0.30.0 以降。それ以前のバージョンは引き続き `LMCacheConnectorV1` を使用）および CANN（vLLM Ascend v0.21.0 以降、Atlas 300I Duo / 310P を除く）で `SimpleCPUOffloadConnector` を使用します。`SimpleCPUOffloadConnector` ではプレフィックスキャッシュを有効にしておく必要があり（`--no-enable-prefix-caching` は非対応）、パイプライン並列を使用する場合は vLLM v0.33.0 以降が必要です。
 
 ## スケジューリング設定 { #scheduling-configuration }
 

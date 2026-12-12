@@ -64,12 +64,19 @@ async def test_hybrid_verdict_checks_the_effective_vllm_family(monkeypatch, role
     assert evaluator.LMCACHE_HYBRID_SERVICE_NOTE in messages[0]
 
 
-def _model(ext, backend=BackendEnum.VLLM, gpu_ids=None, owner_principal_id=OWNER):
+def _model(
+    ext,
+    backend=BackendEnum.VLLM,
+    gpu_ids=None,
+    owner_principal_id=OWNER,
+    backend_version=None,
+):
     return ModelSpec(
         source=SourceEnum.HUGGING_FACE,
         huggingface_repo_id="Qwen/Qwen3.5-0.8B",
         name="qwen3-5",
         backend=backend,
+        backend_version=backend_version,
         extended_kv_cache=ext,
         owner_principal_id=owner_principal_id,
         gpu_selector=({"gpu_ids": gpu_ids} if gpu_ids is not None else None),
@@ -86,14 +93,16 @@ def _shared(cache_service_id=9):
     )
 
 
-def _worker(*vendors, name="worker-1"):
+def _worker(*vendors, name="worker-1", runtime_version=None, labels=None):
     return types.SimpleNamespace(
         name=name,
+        labels=labels,
         status=types.SimpleNamespace(
             gpu_devices=[
                 types.SimpleNamespace(
                     vendor=vendor,
                     arch_family=None,
+                    runtime_version=runtime_version,
                     type="cann" if vendor == "ascend" else "cuda",
                     index=index,
                 )
@@ -210,17 +219,60 @@ async def test_unreadable_config_reports_nothing(monkeypatch):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("vendor", ["nvidia", "amd", "ascend"])
-async def test_local_mode_reports_nothing(monkeypatch, vendor):
-    """vLLM local extended KV cache uses SimpleCPUOffloadConnector, which
-    supports vLLM's hybrid memory allocator across CUDA, ROCm and Ascend."""
+@pytest.mark.parametrize(
+    "vendor, backend_version",
+    [
+        ("nvidia", "0.30.0"),
+        ("nvidia", "0.34.0"),
+        ("amd", "0.34.0"),
+        ("ascend", "0.23.0"),
+        ("ascend", None),
+    ],
+)
+async def test_local_mode_on_simple_cpu_offload_reports_nothing(
+    monkeypatch, vendor, backend_version
+):
+    """vLLM local extended KV cache uses SimpleCPUOffloadConnector on Ascend
+    and on CUDA/ROCm >= 0.30.0, which supports vLLM's hybrid memory allocator."""
     _patch_config_unreachable(monkeypatch)
 
     compatible, messages = await evaluator.evaluate_hybrid_model_kv_cache(
-        None, _model(_local()), [_worker(vendor)]
+        None, _model(_local(), backend_version=backend_version), [_worker(vendor)]
     )
 
     assert (compatible, messages) == (True, [])
+
+
+@pytest.mark.asyncio
+async def test_local_mode_on_legacy_lmcache_version_is_refused(monkeypatch):
+    """CUDA/ROCm vLLM < 0.30.0 retains LMCacheConnectorV1, which does not
+    support vLLM's hybrid memory allocator."""
+    _patch_config(monkeypatch)
+
+    compatible, messages = await evaluator.evaluate_hybrid_model_kv_cache(
+        None, _model(_local(), backend_version="0.29.0"), [_worker("nvidia")]
+    )
+
+    assert compatible is False
+    assert "cannot run with the local extended KV cache" in messages[0]
+    assert "0.30.0" in messages[0]
+    assert evaluator.HYBRID_MODEL_DOC_URL in messages[0]
+
+
+@pytest.mark.asyncio
+async def test_local_mode_auto_on_old_cuda_runtime_is_refused_for_hybrid(monkeypatch):
+    """Auto on CUDA 12.8 resolves to vLLM 0.17.1 (< 0.30.0, legacy LMCache)."""
+    _patch_config(monkeypatch)
+    worker = _worker(
+        "nvidia", runtime_version="12.8", labels={"os": "linux", "arch": "amd64"}
+    )
+
+    compatible, messages = await evaluator.evaluate_hybrid_model_kv_cache(
+        None, _model(_local(), backend_version=None), [worker]
+    )
+
+    assert compatible is False
+    assert "cannot run with the local extended KV cache" in messages[0]
 
 
 @pytest.mark.asyncio

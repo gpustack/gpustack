@@ -312,7 +312,7 @@ Bu özellik yalnızca belirli arka uçlar ve çerçeveler için çalışır.
 | vLLM | CUDA, ROCm, CANN |
 | SGLang | CUDA, ROCm, CANN |
 
-vLLM ile yerel genişletilmiş KV önbelleği, vLLM v0.21.0 veya üzerini gerektirir ve Atlas 300I Duo'da (310P) mevcut değildir.
+vLLM ile yerel genişletilmiş KV önbelleği, CUDA/ROCm'de (vLLM v0.30.0 veya üzeri; önceki sürümler `LMCacheConnectorV1` kullanmaya devam eder) ve CANN'de (vLLM Ascend v0.21.0 veya üzeri, Atlas 300I Duo / 310P hariç) `SimpleCPUOffloadConnector` kullanır. `SimpleCPUOffloadConnector` ile önek önbellekleme etkin kalmalıdır (`--no-enable-prefix-caching` desteklenmez) ve boru hattı paralelliği (pipeline parallelism) için vLLM v0.33.0 veya üzeri gerekir.
 
 ## Planlama Yapılandırması { #scheduling-configuration }
 
