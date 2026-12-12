@@ -1,0 +1,43 @@
+{{- if .Values.worker.enabled }}
+{{- $vendors := include "gpustack.sortedVendors" . | fromJsonArray }}
+{{- if and (has "intel" $vendors) (not .Values.worker.intel.nodeSelector) }}
+{{- /*
+  Intel's PCI vendor ID (8086) is shared by far more than GPUs: the bundled NFD
+  labels PCI classes 02/03/0b/12 by vendor only, so pci-8086.present also matches
+  nodes whose only Intel device is an Ethernet NIC (class 02xx) and cannot tell
+  GPU nodes apart.
+  Restrict Intel worker scheduling to Intel display/GPU PCI classes
+  (0300 VGA, 0380 Display) via an NFD NodeFeatureRule that publishes
+  feature.node.kubernetes.io/pci-03_8086.present=true.
+  Integrated GPUs share these classes and match as well; the worker's detector
+  skips them, so such a node runs a worker that reports no accelerator. Set
+  worker.intel.nodeSelector to own labels to avoid that.
+  The NodeFeatureRule CRD ships in the crds/ of the bundled NFD sub-chart, which
+  Helm installs before rendering; a cluster running its own NFD without that CRD
+  can set worker.intel.nodeSelector, which skips this rule.
+*/}}
+apiVersion: nfd.k8s-sigs.io/v1alpha1
+kind: NodeFeatureRule
+metadata:
+  name: {{ .Release.Name }}-intel-gpu
+  labels:
+{{ include "chart_labels" . | indent 4 }}
+spec:
+  rules:
+    - name: intel-gpu
+      labels:
+        pci-03_8086.present: "true"
+      matchFeatures:
+        - feature: pci.device
+          matchExpressions:
+            vendor:
+              op: In
+              value:
+                - "8086"
+            class:
+              op: In
+              value:
+                - "0300"
+                - "0380"
+{{- end }}
+{{- end }}

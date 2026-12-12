@@ -1,3 +1,7 @@
+---
+translation_status: pending
+---
+
 # 通过 Helm 安装 { #installation-via-helm }
 
 从 v2.2.0 起，可以使用官方 Helm Chart 在 Kubernetes 上部署 GPUStack，并使用集群内 [Higress](https://higress.io/) API 网关。

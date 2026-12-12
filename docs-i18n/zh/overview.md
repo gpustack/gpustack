@@ -1,6 +1,6 @@
 ---
 template: overview.html
-translation_status: translated
+translation_status: pending
 ---
 
 <br>

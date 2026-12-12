@@ -44,6 +44,7 @@ GPUStack supports a variety of General-Purpose Accelerators as inference backend
 - [x] Iluvatar GPU (Experimental)
 - [x] Cambricon MLU (Experimental)
 - [x] T-Head PPU (Experimental)
+- [x] Intel GPU (Experimental)
 
 Ensure all required drivers and toolkits are installed before running GPUStack.
 
@@ -273,6 +274,50 @@ sudo ppu-smi
 
 - [x] [vLLM](https://github.com/vllm-project/vllm)
 - [x] [SGLang](https://github.com/sgl-project/sglang)
+- [x] Custom
+
+### Intel GPU
+
+Verified on Intel Arc Pro B60 (Battlemage) with Docker and Kubernetes deployments.
+
+#### Requirements
+
+- An [Intel GPU kernel driver](https://dgpu-docs.intel.com/driver/installation.html) (`i915` or `xe`) that exposes `/dev/dri/card*` and `/dev/dri/renderD*`.
+- **Docker**: Docker with [CDI](https://docs.docker.com/reference/cli/dockerd/#enable-cdi-devices) enabled (`"features": {"cdi": true}` in `/etc/docker/daemon.json` on Docker < 28). Intel does not provide a container runtime, so devices are injected through CDI (`intel.com/gpu`). Pass `-e GPUSTACK_RUNTIME_DOCKER_RESOURCE_INJECTION_POLICY=CDI` and bind-mount the CDI spec directory into the worker container (default `/var/run/cdi:/var/run/cdi`). The worker names a device like Intel's own `intel-cdi-specs-generator` does (`0000-2b-00-0-0xe211`) and writes the same file name (`intel.com-gpu.yaml`), so the two replace each other instead of conflicting.
+- **Kubernetes**: No container `RuntimeClass` is required. Workers are scheduled onto Intel GPU nodes via a class-scoped NFD `NodeFeatureRule` (`feature.node.kubernetes.io/pci-03_8086.present=true`), and the CPU worker keeps off those nodes. Clusters that already publish Intel's own NFD labels (for example `intel.feature.node.kubernetes.io/gpu=true`) can pin the worker with `worker.intel.nodeSelector`.
+
+!!! note "Kubernetes isolation"
+
+    By default the chart runs the Intel worker with `GPUSTACK_RUNTIME_KUBERNETES_RESOURCE_INJECTION_POLICY=Env`: model Pods run privileged and select cards with `ZE_AFFINITY_MASK` and `ZE_ENABLE_PCI_ID_DEVICE_ORDER=1`. This needs no operator support, but the Kubernetes scheduler does not know which card a Pod uses, so do not share the cards with workloads that request them through a device plugin or DRA. Once the operator of your cluster manages Intel cards, set `worker.intel.injectionPolicy` to `Auto` or `KDP`.
+
+The Level Zero loader and the Intel GPU user-mode driver are bundled in the GPUStack worker image, so no user-space driver is needed on the host for device detection. Inference backend images carry their own copy.
+
+Run the following command to verify:
+
+```bash
+ls /dev/dri/card* /dev/dri/renderD*
+```
+
+!!! note "Running the worker without `--privileged`"
+
+    Pass the devices through CDI, by the uuid of the card, and add the `PERFMON` capability so that the worker can read the memory usage and the utilization:
+
+    ```bash
+    docker run ... \
+        --device intel.com/gpu=<uuid> \
+        --cap-add PERFMON \
+        ...
+    ```
+
+    Without `PERFMON` (or `CAP_SYS_ADMIN`) the Xe driver hides the used VRAM and the engine activity, so every card is reported as entirely free, its utilization is reported as unavailable, and the worker logs a warning. Utilization and power additionally depend on the platform exposing the engine and power counters, which some virtual machines do not. A worker lists only the cards it was given, so give it the cards it should manage.
+
+!!! note "Mounting the host Level Zero libraries instead"
+
+    If you replace the bundled libraries by mounting the host's, `libze_loader.so.1` must be found by the dynamic linker (`ldconfig` or `LD_LIBRARY_PATH`). Distribution packages that are too old (for example Ubuntu 24.04's `libze-intel-gpu1` 23.43) cannot initialize Battlemage GPUs; use packages from Intel's [compute-runtime](https://github.com/intel/compute-runtime/releases) releases.
+
+#### Supported Inference Backends
+
+- [x] [vLLM](https://github.com/vllm-project/vllm) (requires a custom image; no built-in runner image yet)
 - [x] Custom
 
 ## Networking Requirements

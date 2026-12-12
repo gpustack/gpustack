@@ -1,5 +1,5 @@
 ---
-translation_status: translated
+translation_status: pending
 ---
 
 # 環境変数 { #environment-variables }

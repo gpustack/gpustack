@@ -1,5 +1,5 @@
 ---
-translation_status: translated
+translation_status: pending
 ---
 
 # 常见问题 { #faq }

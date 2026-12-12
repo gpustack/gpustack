@@ -31,6 +31,19 @@ today — that is a separate guard, and this file is not where one of those goes
 {{- end }}
 
 {{/*
+The injection policy of the Intel worker goes into the runtime verbatim, which
+accepts only these three values. A typo (`env`, `CDI`) would otherwise install
+and only show up when the first model Pod is scheduled.
+*/}}
+{{- if and .Values.worker.enabled (has "intel" (include "gpustack.sortedVendors" . | fromJsonArray)) }}
+{{- with .Values.worker.intel.injectionPolicy }}
+{{- if not (has (toString .) (list "Env" "Auto" "KDP")) }}
+{{- fail (printf "worker.intel.injectionPolicy must be one of Env, Auto or KDP (or empty to leave the choice to the runtime), got %v." .) }}
+{{- end }}
+{{- end }}
+{{- end }}
+
+{{/*
 Credentials with nothing to write them into. `create: false` means a sibling
 release owns the Secret, so these would be silently dropped — and the pods would
 go on using whatever credentials that sibling put there, which is not what

@@ -1,3 +1,7 @@
+---
+translation_status: pending
+---
+
 # 安装要求 { #installation-requirements }
 
 本页介绍运行 GPUStack 的节点所需的软件和网络条件。
