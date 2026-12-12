@@ -2,7 +2,7 @@ import asyncio
 from collections import defaultdict
 from contextlib import AsyncExitStack, asynccontextmanager, suppress
 import logging
-from threading import Lock
+from threading import Lock, Thread
 from typing import Optional, Tuple
 import json
 import os
@@ -270,6 +270,14 @@ class Worker:
     def _create_async_task(self, coro):
         self._async_tasks.append(asyncio.create_task(coro))
 
+    def _refresh_default_registry_cache(self) -> None:
+        try:
+            registration.determine_default_registry(
+                self._config.system_default_container_registry
+            )
+        except Exception as e:
+            logger.warning(f"Failed to determine default container registry: {e}")
+
     def start(self):
         setup_logging(self._config.debug)
 
@@ -367,10 +375,13 @@ class Worker:
 
             # Start InferenceBackend listener to cache backend data
             self._create_async_task(inference_backend_manager.start_listener())
-            # Trigger cache refresh
-            registration.determine_default_registry(
-                self._config.system_default_container_registry
-            )
+            # Warm the default registry cache off the event loop so slow or unreachable
+            # registries cannot delay worker API and watch startup.
+            Thread(
+                target=self._refresh_default_registry_cache,
+                name="default-registry-cache-refresh",
+                daemon=True,
+            ).start()
 
             self._serve_manager._inference_backend_manager = inference_backend_manager
             run_periodically_in_thread(
