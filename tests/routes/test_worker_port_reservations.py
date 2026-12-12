@@ -383,3 +383,145 @@ async def test_availability_fails_closed_when_k8s_workloads_unreadable(
     ) as client:
         response = await client.get(path)
     assert response.status_code == 500
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kubernetes", [False, True])
+async def test_replacement_snapshot_preserves_unrelated_reservations_and_listeners(
+    app, monkeypatch, kubernetes
+):
+    import psutil
+    from gpustack.worker import port_reservations
+
+    manager = app.state.serve_manager
+    registry = manager._port_reservations
+    registry.model_ports[7] = {40000, 40001, 40002, 40003, 40004}
+    registry.model_claims[8] = ("retiring-attempt", {40005})
+    registry.model_claims[10] = ("unrelated-attempt", {40002})
+    registry.cache_ports[7] = (40003,)
+    retiring = manager._clientset.model_instances.get.return_value
+    manager._model_instance_by_instance_id[7] = retiring
+    container_id = "a" * 64
+    workload = SimpleNamespace(
+        name=retiring.name,
+        state="Running",
+        labels={"gpustack.ai/model-instance-id": "7"},
+        loggable=[SimpleNamespace(token=container_id)],
+        _k_pod=SimpleNamespace(
+            status=SimpleNamespace(
+                phase="Running",
+                container_statuses=[
+                    SimpleNamespace(container_id=f"containerd://{container_id}")
+                ],
+            ),
+        ),
+    )
+    monkeypatch.setattr(
+        port_reservations, "_is_kubernetes_deployer", lambda: kubernetes
+    )
+    monkeypatch.setattr(
+        port_reservations, "_list_kubernetes_workloads", lambda: [workload]
+    )
+    monkeypatch.setattr(port_reservations, "list_workloads", lambda: [workload])
+
+    def cgroup(path):
+        if path.parent.name == "100":
+            return f"0::/system.slice/docker-{container_id}.scope"
+        return "0::/system.slice/unrelated.service"
+
+    monkeypatch.setattr(port_reservations.Path, "read_text", cgroup)
+    monkeypatch.setattr(
+        psutil,
+        "net_connections",
+        lambda **_: [
+            SimpleNamespace(
+                laddr=SimpleNamespace(port=port), status=psutil.CONN_LISTEN, pid=pid
+            )
+            for port, pid in ((40000, 100), (40001, 700), (40004, 100), (40004, None))
+        ],
+    )
+    monkeypatch.setattr(
+        "gpustack.utils.network.is_port_available",
+        lambda port, host: port not in (40000, 40001, 40004, 40006),
+    )
+
+    async with _client(app) as client:
+        response = await client.get(
+            "/port-reservations", params={"retiring_instance_ids": [7, 8]}
+        )
+    assert response.status_code == 200, response.text
+    assert response.json()["unavailable_ports"] == [40001, 40002, 40003, 40004, 40006]
+    assert registry.model_ports[7] == {40000, 40001, 40002, 40003, 40004}
+    assert registry.model_claims[8][1] == {40005}
+    manager._clientset.model_instances.get.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "runtime_state,owner,listener_pid,released",
+    [
+        ("Running", "7", None, True),
+        ("Running", "7", 101, True),
+        ("Running", "7", 700, False),
+        ("Running", "9", None, False),
+        ("Inactive", "7", None, False),
+        (None, "7", None, False),
+    ],
+)
+async def test_replacement_snapshot_with_isolated_docker_pid_namespace(
+    app, monkeypatch, runtime_state, owner, listener_pid, released
+):
+    import psutil
+    from gpustack.worker import port_reservations
+
+    manager = app.state.serve_manager
+    retiring = manager._clientset.model_instances.get.return_value
+    retiring.port = 40000
+    retiring.ports = [40000, 40001, 40002, 40004]
+    manager._model_instance_by_instance_id[7] = retiring
+    registry = manager._port_reservations
+    registry.model_ports[7] = set(retiring.ports)
+    registry.model_claims[9] = ("unrelated-attempt", {40001})
+    registry.cache_ports[1] = (40002,)
+    status = SimpleNamespace(
+        name=retiring.name,
+        state=runtime_state,
+        labels={"gpustack.ai/model-instance-id": owner},
+        loggable=[SimpleNamespace(token="a" * 64)],
+    )
+    monkeypatch.setattr(port_reservations, "_is_kubernetes_deployer", lambda: False)
+    monkeypatch.setattr(
+        port_reservations, "list_workloads", lambda: [status] if runtime_state else []
+    )
+
+    def cgroup(path):
+        if path.parent.name == "101":
+            raise PermissionError(path)
+        return "0::/system.slice/unrelated.service"
+
+    monkeypatch.setattr(port_reservations.Path, "read_text", cgroup)
+    listeners = {40000: listener_pid, 40001: None, 40002: None, 40003: None, 40004: 700}
+    monkeypatch.setattr(
+        psutil,
+        "net_connections",
+        lambda **_: [
+            SimpleNamespace(
+                laddr=SimpleNamespace(port=port), status=psutil.CONN_LISTEN, pid=pid
+            )
+            for port, pid in listeners.items()
+        ],
+    )
+    monkeypatch.setattr(
+        "gpustack.utils.network.is_port_available",
+        lambda port, host: port not in listeners,
+    )
+
+    async with _client(app) as client:
+        response = await client.get(
+            "/port-reservations", params={"retiring_instance_ids": [7]}
+        )
+
+    assert response.status_code == 200, response.text
+    assert response.json()["unavailable_ports"] == (
+        [40001, 40002, 40003, 40004] if released else list(listeners)
+    )

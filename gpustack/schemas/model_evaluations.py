@@ -1,5 +1,5 @@
 from typing import List, Optional, Dict
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 from gpustack.schemas.model_sets import ModelSpec
 
@@ -59,14 +59,38 @@ class RoleResourceDemand(BaseModel):
     per_replica: Optional[ResourceClaim] = None
 
 
+class PlacementWorker(BaseModel):
+    worker_name: str
+    gpu_indexes: List[int]
+    gpu_type: Optional[str] = None
+
+
+class InstancePlacement(BaseModel):
+    role: Optional[str] = None
+    workers: List[PlacementWorker]
+    parallelism: Optional[Dict[str, int]] = None
+    vram: int
+
+
+class PlacementPreview(BaseModel):
+    """Advisory placements for GPU-bearing instances, without reservations."""
+
+    requested_replicas: int
+    placeable_replicas: int
+    instances: List[InstancePlacement]
+
+
 class ModelEvaluationRequest(BaseModel):
+    include_placement: bool = False
     cluster_id: Optional[int] = None
     model_specs: Optional[List[ModelSpec]] = None
+    replacement_model_id: Optional[int] = Field(default=None, gt=0)
 
     model_config = ConfigDict(protected_namespaces=())
 
 
 class ModelEvaluationResult(BaseModel):
+    placement_preview: Optional[PlacementPreview] = None
     compatible: bool = True
     compatibility_messages: Optional[List[str]] = []
     scheduling_messages: Optional[List[str]] = []

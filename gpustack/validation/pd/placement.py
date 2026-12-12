@@ -227,10 +227,7 @@ def _role_gpu_width(
     / data parallelism into a world size, per engine, and a second reading of
     those flags here is a second answer to one question.
     """
-    from gpustack.policies.candidate_selectors import (
-        SGLangResourceFitSelector,
-        VLLMResourceFitSelector,
-    )
+    from gpustack.scheduler.scheduler import model_gpus_per_replica
 
     try:
         projected = role_effective_model(model_in, role_name)
@@ -244,20 +241,12 @@ def _role_gpu_width(
     backend = get_backend_family(
         model_in, backend_families, find_role(model_in, role_name)
     )
-    selectors = {
-        BackendEnum.VLLM: VLLMResourceFitSelector,
-        BackendEnum.SGLANG: SGLangResourceFitSelector,
-    }
-    selector = selectors.get(backend)
-    if selector is None:
+    if backend not in (BackendEnum.VLLM, BackendEnum.SGLANG):
         return None
     try:
-        world_size, _strategies = selector.get_world_size_from_backend_parameters(
-            projected
-        )
+        return model_gpus_per_replica(projected, backend_family=backend)
     except Exception:
         logger.debug(
             "Could not resolve GPU width for role '%s'", role_name, exc_info=True
         )
         return None
-    return world_size

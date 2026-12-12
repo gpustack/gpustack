@@ -6,7 +6,7 @@ import sys
 import shlex
 import json
 import threading
-from functools import cached_property, lru_cache
+from functools import cached_property
 from pathlib import Path
 from typing import Dict, Optional, List, Tuple, Union
 from abc import ABC, abstractmethod
@@ -89,6 +89,7 @@ from gpustack.utils.config import apply_registry_override_to_image
 from gpustack.utils.envs import filter_env_vars
 from gpustack.utils.template import deployment_variables, render, render_values
 from gpustack.utils.hub import get_pretrained_config
+from gpustack.utils.context_length import distributed_ray_or_sglang_parallelism
 from gpustack.utils.model_config import (
     get_hf_text_config,
     get_max_model_len,
@@ -1353,7 +1354,6 @@ class InferenceServer(ABC):
                 # instead of AI CPU.
                 env.setdefault("HCCL_OP_EXPANSION_MODE", "AIV")
 
-    @lru_cache
     def _get_selected_gpu_devices(self) -> GPUDevicesStatus:
         """
         Get the GPU devices assigned to the model instance.
@@ -1361,6 +1361,9 @@ class InferenceServer(ABC):
         Returns:
             A list of GPU device information assigned to the model instance.
         """
+        cached = getattr(self, "_selected_gpu_devices_cache", None)
+        if cached is not None:
+            return cached
         minstance = self._model_instance
         dservers = minstance.distributed_servers
         gpu_type = None
@@ -1396,6 +1399,7 @@ class InferenceServer(ABC):
                 )
                 if gpu_device:
                     gpu_devices.append(gpu_device)
+        self._selected_gpu_devices_cache = gpu_devices
         return gpu_devices
 
     def _get_device_info(self) -> Tuple[Optional[str], Optional[str], Optional[str]]:
@@ -2822,21 +2826,19 @@ def is_ascend(devices: GPUDevicesStatus) -> bool:
 def cal_distributed_parallelism_arguments(
     model_instance: ModelInstance,
 ) -> tuple[int, int]:
-    pp = len(model_instance.distributed_servers.subordinate_workers) + 1
-    tp = len(model_instance.gpu_indexes) if model_instance.gpu_indexes else 1
-    uneven_pp = tp
-    uneven = False
-    for subordinate_worker in model_instance.distributed_servers.subordinate_workers:
-        num_gpus = len(subordinate_worker.gpu_indexes)
-        uneven_pp += num_gpus
-        if num_gpus != tp:
-            uneven = True
-
-    if uneven:
-        tp = 1
-        pp = uneven_pp
+    counts = [len(model_instance.gpu_indexes or []) or 1]
+    counts.extend(
+        len(worker.gpu_indexes)
+        for worker in model_instance.distributed_servers.subordinate_workers
+    )
+    tp, pp = distributed_ray_or_sglang_parallelism(counts)
+    if len(set(counts)) > 1:
         logger.warning(
-            f"The number of GPUs selected for each worker is not equal: {num_gpus} != {tp}, fallback to using pipeline parallelism."
+            "The number of GPUs selected for each worker is not equal (%s). "
+            "Falling back to pipeline parallelism (TP=%s, PP=%s).",
+            counts,
+            tp,
+            pp,
         )
     return tp, pp
 

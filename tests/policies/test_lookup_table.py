@@ -1633,6 +1633,7 @@ async def test_mp_topology_admission_only_applies_to_automatic_selection(
     assert bool(candidates) is manual
     if manual:
         assert len(candidates) == 1
+        assert candidates[0].parallelism is None
         assert not candidates[0].overcommit
         assert candidates[0].computed_resource_claim.ram == TABLE_RAM
         assert (
@@ -3194,8 +3195,9 @@ def test_config_only_failure_and_zero_size_tensors_report_accurate_reasons():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("is_moe", [False, True])
 async def test_auto_external_lb_without_explicit_world_size_finds_four_node_candidate(
-    config,
+    config, is_moe
 ):
     """External-LB auto search without explicit TP/DP still evaluates full multi-node fits."""
     workers = []
@@ -3209,8 +3211,8 @@ async def test_auto_external_lb_without_explicit_world_size_finds_four_node_cand
             device.index = g_idx
         workers.append(worker)
 
-    plain_moe_config = SimpleNamespace(
-        architectures=["Qwen3MoeForCausalLM"],
+    pretrained_config = SimpleNamespace(
+        architectures=["Qwen3MoeForCausalLM" if is_moe else "Qwen3ForCausalLM"],
         num_attention_heads=16,
         max_position_embeddings=32768,
     )
@@ -3222,12 +3224,16 @@ async def test_auto_external_lb_without_explicit_world_size_finds_four_node_cand
     with (
         patch(
             "gpustack.policies.candidate_selectors.base_candidate_selector.get_pretrained_config_with_workers",
-            new=AsyncMock(return_value=plain_moe_config),
+            new=AsyncMock(return_value=pretrained_config),
         ),
         patch("gpustack.policies.utils.get_model_weight_size", return_value=260 * GIB),
     ):
         candidates = await selector.select_candidates(workers)
 
+    if not is_moe:
+        assert not candidates
+        assert "Each model copy needs" in " ".join(selector.get_messages())
+        return
     assert len(candidates) == 1
     members = [candidates[0], *(candidates[0].subordinate_workers or [])]
     assert [len(member.gpu_indexes) for member in members] == [4, 4, 4, 4]
@@ -3271,10 +3277,12 @@ async def test_auto_pcp_managed_lb_skips_invalid_projected_group_without_raising
         ],
     )
     selector = VLLMResourceFitSelector(config, m, [], resource_view=ResourceView([]))
+    pretrained_config = lookup_config()
+    pretrained_config.text_config.n_routed_experts = 256
     with (
         patch(
             "gpustack.policies.candidate_selectors.base_candidate_selector.get_pretrained_config_with_workers",
-            new=AsyncMock(return_value=lookup_config()),
+            new=AsyncMock(return_value=pretrained_config),
         ),
         patch("gpustack.policies.utils.get_model_weight_size", return_value=80 * GIB),
     ):

@@ -42,6 +42,10 @@ class ModelInstanceScheduleCandidate:
     eligible_gpu_indexes_by_worker: Optional[Dict[int, List[int]]] = field(
         default=None, compare=False, repr=False
     )
+    planned_ports: Optional[List[int]] = field(default=None, compare=False, repr=False)
+    parallelism: Optional[Dict[str, int]] = field(
+        default=None, compare=False, repr=False
+    )
 
     def to_log_string(self) -> str:
         log_entries = [

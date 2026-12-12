@@ -389,6 +389,8 @@ class VLLMResourceFitSelector(ScheduleCandidatesSelector):
                 "hybrid",
             ):
                 candidates = self._validate_managed_candidates(candidates)
+            if candidate_func != self.find_multi_worker_multi_gpu_candidates:
+                candidates = [c for c in candidates if self._fits_parallelism(c)]
             for candidate in candidates:
                 self._finalize_candidate_ram(candidate)
                 candidate.estimated_vram_claim = self._vram_claim
@@ -590,8 +592,8 @@ class VLLMResourceFitSelector(ScheduleCandidatesSelector):
             return []
 
         candidates = []
-        workers_of_type = group_workers_by_gpu_type(workers)
-        for gpu_type, workers_of_type in workers_of_type.items():
+        workers_by_type = group_workers_by_gpu_type(workers)
+        for gpu_type, workers_of_type in workers_by_type.items():
             for worker in workers_of_type:
                 if not worker.status.gpu_devices:
                     continue
@@ -698,8 +700,8 @@ class VLLMResourceFitSelector(ScheduleCandidatesSelector):
             return []
 
         candidates = []
-        workers_of_type = group_workers_by_gpu_type(workers)
-        for gpu_type, workers_of_type in workers_of_type.items():
+        workers_by_type = group_workers_by_gpu_type(workers)
+        for gpu_type, workers_of_type in workers_by_type.items():
             for worker in workers_of_type:
                 if not worker.status.gpu_devices:
                     continue
@@ -841,7 +843,9 @@ class VLLMResourceFitSelector(ScheduleCandidatesSelector):
         counts = [self._gpu_count] if self._gpu_count else range(2, len(claims) + 1)
         remaining_budget = _MAX_GPU_SUBSET_SEARCH_STATES
         for count in counts:
-            if count > len(claims) or not self._is_tp_size_divisible(count):
+            if count > len(claims) or (
+                not self._explicit_parallelism and not self._is_tp_size_divisible(count)
+            ):
                 continue
             bounds = self._single_worker_vram_bounds(worker, claims, count, gpu_type)
             if bounds is None:
@@ -972,8 +976,8 @@ class VLLMResourceFitSelector(ScheduleCandidatesSelector):
         self, workers: List[Worker]
     ) -> List[ModelInstanceScheduleCandidate]:
         candidates = []
-        workers_of_type = group_workers_by_gpu_type(workers)
-        for gpu_type, workers_of_type in workers_of_type.items():
+        workers_by_type = group_workers_by_gpu_type(workers)
+        for gpu_type, workers_of_type in workers_by_type.items():
             result = self.auto_select_multi_worker_multi_gpu_candidates(
                 workers_of_type, gpu_type
             )
@@ -1018,13 +1022,7 @@ class VLLMResourceFitSelector(ScheduleCandidatesSelector):
 
         # Loop through worker groups with the same number of GPUs.
         for gpu_count, worker_group in workers_by_gpu_count_dict.items():
-            if len(worker_group) < 2:
-                continue
-
-            if not self._is_tp_size_divisible(gpu_count):
-                continue
-
-            if self._gpu_count and self._gpu_count % gpu_count:
+            if len(worker_group) < 2 or not self._can_span_workers(gpu_count):
                 continue
             # Automatic multi-node candidates use equal GPU counts. This gives
             # each worker the complete layout needed for RAM admission before
@@ -1067,12 +1065,10 @@ class VLLMResourceFitSelector(ScheduleCandidatesSelector):
                     for gpu in worker.status.gpu_devices
                 )
 
-                if self._gpu_count:
-                    # Parallelism is set. Proceed until we match the exact GPU count.
-                    if gpu_sum < self._gpu_count:
-                        continue
-                    elif gpu_sum > self._gpu_count:
-                        break
+                if len(selected_workers) < 2 or gpu_sum < self._gpu_count:
+                    continue
+                if self._gpu_count and gpu_sum > self._gpu_count:
+                    break
 
                 if vram_sum >= self._vram_claim:
                     candidate, skip_reason = _create_candidate(
@@ -1085,7 +1081,8 @@ class VLLMResourceFitSelector(ScheduleCandidatesSelector):
                             seen_skip_reasons.add(skip_reason)
                             event_message.append(skip_reason)
                         continue
-                    return [candidate]
+                    if self._fits_parallelism(candidate):
+                        return [candidate]
             if vram_sum > largest_vram:
                 workers_combination = selected_workers
                 largest_vram = vram_sum

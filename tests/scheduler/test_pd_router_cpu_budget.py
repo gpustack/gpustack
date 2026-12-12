@@ -415,6 +415,7 @@ async def test_router_preflight_rechecks_ram_reserved_by_another_model(
         *,
         cache_services,
         defaults_applied,
+        include_placement,
         **kwargs,
     ):
         group = await evaluator.evaluate_group(

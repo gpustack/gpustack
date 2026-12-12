@@ -173,11 +173,17 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
         )
         ranks, _, dp_attention = sglang_parallelism(model.backend_parameters)
         if dp is not None:
-            dp = ranks
-        if dp_attention:
-            # For DP attention, it's using the TP group GPUs for data parallelism.
-            # So we don't need to consider DP size for GPU count calculation.
-            dp = None
+            # Legacy DPA reuses the TP group. With --attn-dp-size, --dp
+            # still describes independent groups of model weights.
+            attention_dp = find_int_parameter(
+                model.backend_parameters,
+                ["attn-dp-size", "attention-data-parallel-size"],
+            )
+            dp = (
+                None
+                if dp_attention and not attention_dp
+                else ranks // (attention_dp or 1)
+            )
 
         if tp or pp or dp:
             world_size = 1
@@ -391,6 +397,8 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
             )
 
             candidates = candidate_func(workers)
+            if not self._is_diffusion:
+                candidates = [c for c in candidates if self._fits_parallelism(c)]
             if self._managed_sglang and candidates:
                 candidates = reserve_sglang_smg_ram(candidates, self)
                 if not candidates:
@@ -640,6 +648,8 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
         Find single worker multi GPU candidates for SGLang.
         This function only handles automatic GPU selection.
         """
+        if self._gpu_count == 1:
+            return []
         candidates = []
 
         workers_by_gpu_type = group_workers_by_gpu_type(workers)
@@ -723,17 +733,14 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
                 gpu_sum += 1
                 vram_sum += vram_claim[gpu.index]
 
-                if not self._is_tp_size_divisible(gpu_sum):
+                if self._gpu_count and gpu_sum < self._gpu_count:
                     continue
-
-                if self._gpu_count and gpu_sum >= self._gpu_count:
-                    if vram_sum >= self._vram_claim:
-                        found_candidate = True
-                    # if self._gpu_count is set, cannot return more than gpu_count
-                    break
-
-                if (not self._gpu_count) and vram_sum >= self._vram_claim:
+                if vram_sum >= self._vram_claim and self._is_tp_size_divisible(
+                    self._tp_size if self._explicit_parallelism else gpu_sum
+                ):
                     found_candidate = True
+                    break
+                if self._gpu_count:
                     break
 
             if found_candidate:
@@ -898,7 +905,7 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
 
         # Loop through worker groups with the same number of GPUs.
         for gpu_count, worker_group in workers_by_gpu_count_dict.items():
-            if len(worker_group) < 2:
+            if len(worker_group) < 2 or not self._can_span_workers(gpu_count):
                 continue
 
             selected_workers: List[Worker] = []
@@ -939,8 +946,10 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
                     for gpu in worker.status.gpu_devices
                 )
 
-                if not self._is_tp_size_divisible(gpu_count):
+                if len(selected_workers) < 2 or gpu_sum < self._gpu_count:
                     continue
+                if self._gpu_count and gpu_sum > self._gpu_count:
+                    break
 
                 if vram_sum >= self._vram_claim:
                     return [
@@ -1381,7 +1390,7 @@ class MemFractionStaticCalculator:
         """
         Get the min GPU memory of input workers
         """
-        use_manual = bool(self._model.gpu_selector and self._model.gpu_selector.gpu_ids)
+        use_manual = bool(self._selected_gpu_indexes_by_gpu_type_and_worker)
         totals: List[int] = []
         for worker in workers:
             if not worker.status or not worker.status.gpu_devices:
@@ -1393,7 +1402,7 @@ class MemFractionStaticCalculator:
                 # Pre-selected GPU indexes for this worker when manual selection is used
                 selected = self._selected_gpu_indexes_by_gpu_type_and_worker.get(
                     self._gpu_type, {}
-                ).get(worker.name)
+                ).get(worker.name, [])
 
                 if selected and self._model.gpu_selector.gpus_per_replica:
                     allocatable = self._resource_view.allocatable(

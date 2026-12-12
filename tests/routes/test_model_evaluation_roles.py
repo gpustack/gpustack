@@ -8,6 +8,7 @@ inherits says so with nulls, and a role that overrides sends the flat wire
 shape.
 """
 
+from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -16,8 +17,9 @@ import pytest
 from fastapi import FastAPI
 from sqlalchemy.dialects import mysql, postgresql
 
-from gpustack.api.exceptions import register_handlers
+from gpustack.api.exceptions import NotFoundException, register_handlers
 from gpustack.api.tenant import TenantContext
+from gpustack.routes import model_evaluations
 from gpustack.routes.model_evaluations import router
 from gpustack.scheduler import evaluator
 from gpustack.schemas.model_evaluations import (
@@ -170,6 +172,45 @@ def test_a_plain_deployment_still_sends_no_roles():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("deleted", [False, True])
+async def test_replacement_evaluation_requires_a_live_model(monkeypatch, deleted):
+    ctx = TenantContext(
+        user=None, is_platform_admin=True, current_principal_id=None, org_role=None
+    )
+    cluster = SimpleNamespace(id=1, owner_principal_id=17)
+    replacement = SimpleNamespace(
+        cluster_id=1,
+        owner_principal_id=17,
+        deleted_at=datetime.now(timezone.utc) if deleted else None,
+    )
+    monkeypatch.setattr(
+        model_evaluations.Cluster, "one_by_id", AsyncMock(return_value=cluster)
+    )
+    monkeypatch.setattr(
+        model_evaluations.Model, "one_by_id", AsyncMock(return_value=replacement)
+    )
+    evaluate = AsyncMock(return_value=[ModelEvaluationResult()])
+    monkeypatch.setattr(model_evaluations, "evaluate_models", evaluate)
+    request = SimpleNamespace(
+        app=SimpleNamespace(state=SimpleNamespace(server_config=None))
+    )
+    payload = _request([{"name": "router", "replicas": 1}])
+    payload.replacement_model_id = 42
+    evaluation = model_evaluations.create_model_evaluation(request, None, ctx, payload)
+
+    if deleted:
+        with pytest.raises(NotFoundException) as exc:
+            await evaluation
+        assert exc.value.status_code == 404
+        assert exc.value.message == "Model not found"
+        evaluate.assert_not_awaited()
+    else:
+        await evaluation
+        assert evaluate.await_args.kwargs["replacement_model_id"] == 42
+        assert payload.model_specs[0].owner_principal_id == 17
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('explicit', [None, 3])
 async def test_evaluation_reads_only_visible_clusters_but_counts_shared_claims(
     monkeypatch, explicit
@@ -230,6 +271,16 @@ async def test_evaluation_reads_only_visible_clusters_but_counts_shared_claims(
         transport=httpx.ASGITransport(app=app), base_url='http://test'
     ) as client:
         response = await client.post('/model-evaluations', json=payload)
+
+        payload['include_placement'] = True
+        payload['cluster_id'] = 2
+        monkeypatch.setattr(
+            evaluator.Cluster,
+            'one_by_id',
+            AsyncMock(return_value=SimpleNamespace(id=2, owner_principal_id=77)),
+        )
+        preview = await client.post('/model-evaluations', json=payload)
+        assert preview.status_code == 404
 
     if explicit is not None:
         assert response.status_code == 404, response.text

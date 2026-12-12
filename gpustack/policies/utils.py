@@ -16,6 +16,8 @@ from gpustack.schemas.models import (
     ModelInstance,
     Model,
     CategoryEnum,
+    RoleEffectiveModel,
+    role_takes_no_accelerator,
     is_image_or_video_model,
     SourceEnum,
     is_llm_model,
@@ -32,6 +34,7 @@ from gpustack.utils.lora_model_source import (
     lora_entry_to_model_source,
     normalized_lora_list,
 )
+from gpustack.utils.math import largest_power_of_2_leq
 from gpustack.utils.vllm_topology import manual_dp_enabled
 
 logger = logging.getLogger(__name__)
@@ -265,6 +268,37 @@ def should_skip_gpu_count_check(
     if value is None:
         return False
     return str(value).strip().lower() in {"1", "true", "yes", "on"}
+
+
+def gpu_pool_width(model: Model) -> Optional[int]:
+    """Only explicit ID or label pools constrain the physical GPU selectors."""
+    selector = model.gpu_selector
+    if not selector or model.gpu_type_selector:
+        return None
+    if selector.gpu_ids or selector.label_selector:
+        return selector.gpus_per_replica or None
+    return None
+
+
+def default_manual_gpu_count(model: Model, *, backend_family: str) -> int:
+    """Size a manual pool for one replica when no parallel width was specified."""
+    replicas = model.replicas or 1
+    if model.roles and not isinstance(model, RoleEffectiveModel):
+        # A group's replicas field is an on/off switch. Only the engine
+        # roles inheriting this pool compete for these cards.
+        replicas = (
+            sum(
+                role.replicas
+                for role in model.roles
+                if role.gpu_selector is None
+                and not role_takes_no_accelerator(model, role.name)
+            )
+            or 1
+        )
+    count = max(1, len(model.gpu_selector.gpu_ids) // replicas)
+    if should_skip_gpu_count_check(model, backend_family=backend_family):
+        return count
+    return largest_power_of_2_leq(count)
 
 
 async def _get_cached_model_size(
