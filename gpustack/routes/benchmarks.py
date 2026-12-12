@@ -1576,6 +1576,9 @@ async def _create_benchmarks(
         await session.commit()
         for benchmark in created:
             await session.refresh(benchmark)
+    except HTTPException:
+        await session.rollback()
+        raise
     except Exception:
         await session.rollback()
         raise InternalServerErrorException(

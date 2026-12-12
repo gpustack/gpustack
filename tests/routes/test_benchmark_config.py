@@ -265,12 +265,20 @@ def test_duplicate_names_rejected_before_writing(client):
     Benchmark.create.assert_not_awaited()
 
 
-def test_batch_write_failure_rolls_back(client, session):
-    Benchmark.create.side_effect = [_source(), RuntimeError("write failed")]
+@pytest.mark.parametrize(
+    "error, status, message",
+    [
+        (route.ConflictException(message="Name conflict"), 409, "Name conflict"),
+        (RuntimeError("write failed"), 500, "Failed to create benchmark"),
+    ],
+)
+def test_batch_write_failure_rolls_back(client, session, error, status, message):
+    Benchmark.create.side_effect = [_source(), error]
     response = client.post(
         "/benchmarks/import", json=[_config(), _config(name="second")]
     )
-    assert response.status_code == 500
+    assert response.status_code == status
+    assert response.json()["message"] == message
     assert Benchmark.create.await_count == 2
     session.rollback.assert_awaited_once()
     session.commit.assert_not_awaited()
