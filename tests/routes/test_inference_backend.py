@@ -1,13 +1,17 @@
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from fastapi import Depends, FastAPI
+from fastapi.testclient import TestClient
 
+from gpustack.api.auth import get_current_user
 from gpustack.api.exceptions import (
     BadRequestException,
     ForbiddenException,
     InternalServerErrorException,
+    register_handlers,
 )
-from gpustack.api.tenant import TenantContext
+from gpustack.api.tenant import TenantContext, get_tenant_context
 from gpustack.routes import inference_backend as ib_route
 from gpustack.schemas import Worker
 from gpustack.schemas.inference_backend import (
@@ -21,6 +25,7 @@ from gpustack.schemas.models import BackendEnum, BackendSourceEnum, Model
 from gpustack.schemas.principals import OrgRole, Principal, PrincipalType
 from gpustack.schemas.runner_source import RunnerOverrideEntry
 from gpustack.schemas.inference_backend_source import normalize_backend_yaml
+from gpustack.server.db import get_session
 
 
 @pytest.mark.asyncio
@@ -346,6 +351,57 @@ async def test_a_downgraded_row_stays_writable_under_its_source_given_name(
             )
         assert "must end with '-custom'" in str(e.value.message)
         update_mock.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    'cluster_id, expected_status',
+    [(None, 200), (0, 200), (-1, 200), (2**31 - 1, 200), (2**31, 422), (10**20, 422)],
+)
+def test_list_backend_configs_validates_cluster_id(
+    monkeypatch, cluster_id, expected_status
+):
+    session = MagicMock()
+    ctx = _org_ctx(42)
+
+    async def load_cluster_workers(_session, _field, value):
+        if value > 2**31 - 1:
+            raise OverflowError('value out of int32 range')
+        return []
+
+    all_workers = AsyncMock(return_value=[])
+    cluster_workers = AsyncMock(side_effect=load_cluster_workers)
+    monkeypatch.setattr(Worker, 'all', all_workers)
+    monkeypatch.setattr(Worker, 'all_by_field', cluster_workers)
+    monkeypatch.setattr(RunnerOverrideEntry, 'all', AsyncMock(return_value=[]))
+    monkeypatch.setattr(
+        ib_route, '_fetch_visible_backend_rows', AsyncMock(return_value=[])
+    )
+
+    app = FastAPI()
+    register_handlers(app)
+    app.dependency_overrides[get_current_user] = lambda: ctx.user
+    app.dependency_overrides[get_tenant_context] = lambda: ctx
+    app.dependency_overrides[get_session] = lambda: session
+    app.include_router(
+        ib_route.router,
+        prefix='/v2/inference-backends',
+        dependencies=[Depends(get_current_user)],
+    )
+
+    params = {} if cluster_id is None else {'cluster_id': cluster_id}
+    with TestClient(app) as client:
+        response = client.get('/v2/inference-backends/list', params=params)
+
+    assert response.status_code == expected_status, response.text
+    if expected_status == 422:
+        all_workers.assert_not_awaited()
+        cluster_workers.assert_not_awaited()
+    elif cluster_id and cluster_id > 0:
+        all_workers.assert_not_awaited()
+        cluster_workers.assert_awaited_once_with(session, 'cluster_id', cluster_id)
+    else:
+        all_workers.assert_awaited_once_with(session)
+        cluster_workers.assert_not_awaited()
 
 
 @pytest.mark.asyncio
