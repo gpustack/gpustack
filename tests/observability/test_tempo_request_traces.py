@@ -1394,6 +1394,118 @@ async def test_candidate_filters_preserve_gateway_and_native_identity_paths(
     assert query.endswith(" with (most_recent=true)")
 
 
+@pytest.mark.parametrize("outcome", ["error", "cancelled"])
+def test_outcome_prefilter_scopes_to_platform_or_native_entry_spans(outcome):
+    query = request_traces._search_query(42, None, outcome=outcome)
+    for service in sorted(request_traces._PLATFORM):
+        assert f'resource.service.name="{service}"' in query
+    assert "trace:rootService" not in query
+    assert 'name="llm_request"' in query
+    assert len(query.encode()) <= request_traces._MAX_TRACEQL_BYTES
+
+
+@pytest.mark.asyncio
+async def test_error_prefilter_excludes_internal_engine_span_errors_on_first_page():
+    def gateway_ok_internal_error_batches(trace):
+        trace_num = int(trace["traceID"], 16)
+        start = int(trace["startTimeUnixNano"]) // _NS
+        gateway = _span(
+            "gpustack.higress",
+            1,
+            None,
+            "POST /v1/chat/completions",
+            start,
+            2,
+            **{
+                "gpustack.model_id": 42,
+                "gpustack.request_id": f"req-{trace_num}",
+                "http.response.status_code": 200,
+            },
+        )
+        gateway["scopeSpans"][0]["spans"][0]["startTimeUnixNano"] = trace[
+            "startTimeUnixNano"
+        ]
+        engine = _native_request("vllm", 2, 1, model_id=42)
+        internal = _span("vllm", 3, 2, "stream_chunk", start, 1)
+        internal["resource"] = engine["resource"]
+        internal["scopeSpans"][0]["spans"][0]["status"] = {"code": "STATUS_CODE_ERROR"}
+        return [gateway, engine, internal]
+
+    def continued_native_error_batches(trace):
+        start = int(trace["startTimeUnixNano"]) // _NS
+        unrelated_root = _span("gpustack.server", 1, None, "GET /v2/models", start, 2)
+        engine = _native_request("vllm", 2, 1, model_id=42)
+        engine["scopeSpans"][0]["spans"][0]["startTimeUnixNano"] = trace[
+            "startTimeUnixNano"
+        ]
+        engine["scopeSpans"][0]["spans"][0]["status"] = {"code": "STATUS_CODE_ERROR"}
+        return [unrelated_root, engine]
+
+    candidates = [_candidate(i, 102 * _NS + i) for i in range(121, 0, -1)]
+    traces = {}
+    for trace in candidates:
+        trace_num = int(trace["traceID"], 16)
+        if trace_num > 11:
+            traces[trace["traceID"]] = gateway_ok_internal_error_batches(trace)
+        elif trace_num == 11:
+            traces[trace["traceID"]] = continued_native_error_batches(trace)
+        else:
+            traces[trace["traceID"]] = _candidate_batches(trace, status=500)
+
+    def matches_scoped_error_query(query, batches):
+        spans = request_traces._detail_spans({"batches": batches})
+        scoped = 'resource.service.name="gpustack.higress"' in query
+        for span in spans:
+            is_error = (
+                span.status == "error"
+                or (request_traces._http_status(span) or 0) >= 400
+            )
+            if not is_error:
+                continue
+            if not scoped:
+                return True
+            if span.service in request_traces._PLATFORM:
+                return True
+            if span.native_source is not None:
+                return True
+        return False
+
+    client = _paged_tempo_client(candidates, traces)
+    get = client.http.get.side_effect
+
+    def search(url, **kwargs):
+        if url.endswith("/api/search"):
+            query = kwargs["params"]["q"]
+            matched = [
+                trace
+                for trace in candidates
+                if matches_scoped_error_query(query, traces[trace["traceID"]])
+            ]
+            return _client({"traces": matched[: kwargs["params"]["limit"]]}).http.get(
+                url, **kwargs
+            )
+        return get(url, **kwargs)
+
+    client.http.get.side_effect = search
+    page = await search_request_trace_page(
+        client,
+        "http://tempo",
+        42,
+        position=TracePagePosition(start=1, end=200, before=200),
+        page_size=10,
+        identifier=None,
+        outcome="error",
+        instance_id=None,
+        no_engine=False,
+    )
+
+    assert [row.trace_id for row in page.items] == [f"{i:x}" for i in range(11, 1, -1)]
+    assert page.next_cursor is not None
+    calls = client.http.get.call_args_list
+    assert sum(call.args[0].endswith("/api/search") for call in calls) == 1
+    assert sum("/api/traces/" in call.args[0] for call in calls) == 10
+
+
 @pytest.mark.parametrize("outcome", [None, "success", "unknown"])
 @pytest.mark.asyncio
 async def test_absence_filters_do_not_exclude_traces_before_request_grouping(outcome):

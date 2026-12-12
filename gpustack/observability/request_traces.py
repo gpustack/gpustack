@@ -625,6 +625,14 @@ def _search_query(
         f'resource.gpustack.model_id="{model_id}"'
         '&&resource.gpustack.engine_instance_id!=nil'
     )
+    paths = "|".join(sorted(PUBLIC_INFERENCE_PATHS))
+    native_entry = (
+        f"{native_scope}"
+        f'&&(name="llm_request"||(span.module="{_SGLANG_REQUEST_MODULE}"&&span.rid!=nil)'
+        f'||(resource.gpustack.engine_role="router"&&(span:kind=server||span:kind=client)'
+        f'&&span.http.request.method="POST"'
+        f'&&(span.http.route=~"{paths}"||span.url.path=~"{paths}")))'
+    )
     if identifier:
         # Tempo's lexer copies Go's scanner during lookahead. Keep literals
         # ASCII so a scanner buffer boundary cannot split a UTF-8 code point.
@@ -639,15 +647,7 @@ def _search_query(
         )
         query = f"({scope}||{{{native_scope}}})&&{match}"
     else:
-        paths = "|".join(sorted(PUBLIC_INFERENCE_PATHS))
-        native = (
-            f'{{{native_scope}'
-            f'&&(name="llm_request"||(span.module="{_SGLANG_REQUEST_MODULE}"&&span.rid!=nil)'
-            f'||(resource.gpustack.engine_role="router"&&(span:kind=server||span:kind=client)'
-            f'&&span.http.request.method="POST"'
-            f'&&(span.http.route=~"{paths}"||span.url.path=~"{paths}")))}}'
-        )
-        query = f"({scope}||{native})"
+        query = f"({scope}||{{{native_entry}}})"
     # These are trace-wide necessary conditions, not request-row predicates.
     # Retries and other requests can match; _RowFilter still checks each branch.
     base_query = query
@@ -670,7 +670,11 @@ def _search_query(
         pattern = "0*[45][0-9][0-9]" if outcome == "error" else "0*499"
         for name in ("http.response.status_code", "http.status_code"):
             conditions.extend((f"span.{name}{code}", f'span.{name}=~"{pattern}"'))
-        query = f"({query})&&{{{'||'.join(conditions)}}}"
+        platform_service = "||".join(
+            f'resource.service.name="{service}"' for service in sorted(_PLATFORM)
+        )
+        outcome_scope = f"({platform_service})||({native_entry})"
+        query = f"({query})&&{{({outcome_scope})&&({'||'.join(conditions)})}}"
     hint = " with (most_recent=true)"
     if identifier and len((query + hint).encode()) > _MAX_TRACEQL_BYTES:
         query = base_query
