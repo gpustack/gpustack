@@ -389,7 +389,9 @@ class BenchmarkDeploymentMetadata:
     labels: dict[str, str]
 
 
-class BenchmarkBase(SQLModel):
+class BenchmarkConfigBase(SQLModel):
+    """Workload settings shared by persisted runs and portable configurations."""
+
     name: str = Field(index=True, unique=True)
     description: Optional[str] = Field(
         sa_type=Text,
@@ -429,7 +431,6 @@ class BenchmarkBase(SQLModel):
     dataset_output_min: Optional[int] = Field(default=None)
     dataset_output_max: Optional[int] = Field(default=None)
 
-    cluster_id: int = Field(default=None)
     # What the load is aimed at. A column rather than a derivation: it is part
     # of the configuration a clone or an export has to carry, and two runs of
     # one model in different modes are not comparable, so the report has to be
@@ -444,11 +445,6 @@ class BenchmarkBase(SQLModel):
     target_mode: BenchmarkTargetModeEnum = Field(
         default=BenchmarkTargetModeEnum.INSTANCE, sa_type=AutoString
     )
-    model_id: Optional[int] = Field(default=None)
-    model_name: Optional[str] = Field(
-        default=None
-    )  # denormalized field for easier query
-    model_instance_name: str
 
     request_rate: int = Field(default=10)  # requests per second
     total_requests: Optional[int] = Field(
@@ -542,10 +538,50 @@ class BenchmarkBase(SQLModel):
     # PYPI_PACKAGES_INSTALL, PIP_INDEX_URL, GUIDELLM__*).
     env: Optional[Dict[str, str]] = Field(sa_type=JSON, default=None)
 
-    # Server-derived from the target model instance on create (see
-    # validate_and_mutate_benchmark_in), so a client-supplied value is overwritten
-    # rather than honored. Kept here because the column is part of the config the
-    # export/clone round-trip carries.
+
+class BenchmarkTargetReference(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    model_name: Optional[str] = None
+    model_instance_name: Optional[str] = None
+    route_name: Optional[str] = None
+
+
+class BenchmarkConfig(BenchmarkConfigBase):
+    """Source names are hints for the caller, never a destination selection."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    source: Optional[BenchmarkTargetReference] = None
+
+
+class BenchmarkImportTarget(BenchmarkTargetReference):
+    """IDs, if supplied, refer only to the destination server."""
+
+    model_id: Optional[int] = None
+    cluster_id: Optional[int] = None
+
+
+class BenchmarkImport(BenchmarkConfig):
+    target: BenchmarkImportTarget
+
+    def to_create(self) -> "BenchmarkCreate":
+        fields = self.model_dump(exclude={"source", "target"}, exclude_unset=True)
+        # An explicit seed without a random flag is pinned on ordinary create.
+        if (
+            fields.get("dataset_seed_random")
+            and self.dataset_name in SYNTHETIC_DATASETS
+        ):
+            fields.pop("dataset_seed", None)
+        return BenchmarkCreate(**fields, **self.target.model_dump(exclude_none=True))
+
+
+class BenchmarkBase(BenchmarkConfigBase):
+    cluster_id: int = Field(default=None)
+    model_id: Optional[int] = Field(default=None)
+    model_name: Optional[str] = Field(default=None)
+    model_instance_name: str
+    # Server-derived from the target model instance on create.
     worker_id: Optional[int] = Field(default=None)
 
     def get_deployment_metadata(
