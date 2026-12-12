@@ -15,7 +15,7 @@ from typing import Dict, List, Optional
 
 from fastapi import APIRouter, Depends
 from pydantic import BaseModel
-from sqlalchemy import func
+from sqlalchemy import func, text
 from sqlmodel import select
 
 from gpustack.api.exceptions import (
@@ -49,7 +49,7 @@ class GroupMembershipCreate(BaseModel):
     user_ids: List[int]
 
 
-async def _load_group(session, group_id: int) -> Principal:
+async def _load_group(session, group_id: int, *, for_update: bool = False) -> Principal:
     """Load a user-curated group by id.
 
     Built-in reserved groups (``system/`` prefix) are deliberately
@@ -59,7 +59,9 @@ async def _load_group(session, group_id: int) -> Principal:
     implicit). They're still consumed by cluster_access / ACL views,
     which render principal_kind=GROUP grants directly.
     """
-    group = await Principal.one_by_id(session, group_id)
+    group = await Principal.one_by_id(
+        session, group_id, for_update=for_update, refresh=for_update
+    )
     if (
         not group
         or group.deleted_at is not None
@@ -68,6 +70,15 @@ async def _load_group(session, group_id: int) -> Principal:
     ):
         raise NotFoundException(message="Group not found")
     return group
+
+
+async def _lock_group_for_membership_update(session, group_id: int) -> Principal:
+    """Acquire the group lock before the route's first ordinary read."""
+    if session.get_bind().dialect.name == "postgresql":
+        # This must be the transaction's first statement so the membership
+        # lookup gets a fresh READ COMMITTED snapshot after the parent lock.
+        await session.execute(text("SET TRANSACTION ISOLATION LEVEL READ COMMITTED"))
+    return await _load_group(session, group_id, for_update=True)
 
 
 async def _bulk_member_counts(session, group_ids: List[int]) -> Dict[int, int]:
@@ -91,6 +102,21 @@ async def _bulk_member_counts(session, group_ids: List[int]) -> Dict[int, int]:
         .group_by(PrincipalMembership.parent_principal_id)
     )
     return {row[0]: row[1] for row in (await session.exec(stmt)).all()}
+
+
+def _index_group_memberships(
+    memberships: List[PrincipalMembership],
+) -> dict[int, PrincipalMembership]:
+    """Prefer active rows when a member has both active and archived links."""
+    existing_by_principal: dict[int, PrincipalMembership] = {}
+    for membership in memberships:
+        member_id = membership.member_principal_id
+        current = existing_by_principal.get(member_id)
+        if current is None or (
+            current.deleted_at is not None and membership.deleted_at is None
+        ):
+            existing_by_principal[member_id] = membership
+    return existing_by_principal
 
 
 # ---- groups (platform-admin CRUD) ------------------------------------------
@@ -297,7 +323,8 @@ async def add_group_members(
     raise and write nothing. Otherwise all rows insert in a single
     transaction.
     """
-    await _load_group(session, group_id)
+    # Serialize writers even when there is no membership row to lock yet.
+    await _lock_group_for_membership_update(session, group_id)
 
     if not body.user_ids:
         raise InvalidException(message="user_ids must not be empty")
@@ -315,10 +342,8 @@ async def add_group_members(
     # After identity consolidation, a user's principal id IS user.id.
     principal_ids = list(users_by_id.keys())
 
-    # Bulk-load existing memberships (including soft-deleted, so we can
-    # resurrect them instead of producing duplicate rows). Matches the
-    # add_org_members soft-delete handling so a user removed from a
-    # group and re-added keeps a single timeline row.
+    # Include soft-deleted rows so re-adding a user can revive the membership.
+    # Keep this read non-locking to avoid MySQL gap locks across groups.
     existing_rows = (
         await session.exec(
             select(PrincipalMembership).where(
@@ -327,9 +352,7 @@ async def add_group_members(
             )
         )
     ).all()
-    existing_by_principal: dict[int, PrincipalMembership] = {
-        m.member_principal_id: m for m in existing_rows
-    }
+    existing_by_principal = _index_group_memberships(existing_rows)
     duplicates = [
         uid
         for uid in user_ids
@@ -387,7 +410,7 @@ async def remove_group_member(
     group_id: int,
     user_id: int,
 ):
-    await _load_group(session, group_id)
+    await _lock_group_for_membership_update(session, group_id)
 
     user = await _resolve_user(session, user_id)
     if not user:
