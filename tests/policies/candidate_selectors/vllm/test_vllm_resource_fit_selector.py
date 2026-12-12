@@ -2601,3 +2601,46 @@ async def test_multi_gpu_placement_rejects_full_card_for_embedding_model(config)
     candidates = await _select_tp2_candidates(config, model, worker, claimed)
 
     assert candidates == []
+
+
+@pytest.mark.parametrize(
+    "vram_claim_gib, expected_overcommit",
+    [(40, False), (60, True)],
+)
+@pytest.mark.asyncio
+async def test_manual_multi_worker_embedding_vram_overcommit(
+    config, vram_claim_gib, expected_overcommit
+):
+    workers = [linux_nvidia_1_4090_24gx1(), linux_nvidia_3_4090_24gx1()]
+    gpu_ids = [f"{worker.name}:cuda:0" for worker in workers]
+    model = make_model(
+        2,
+        gpu_ids,
+        repo_id="test/embedding",
+        backend=BackendEnum.VLLM,
+        categories=[CategoryEnum.EMBEDDING],
+        cpu_offloading=False,
+    )
+    selector = VLLMResourceFitSelector(
+        config, model, [], resource_view=ResourceView([])
+    )
+
+    async def init_model_parameters(_workers):
+        selector._gpu_memory_utilization = 0
+
+    with (
+        patch.object(selector, "_init_model_parameters", new=init_model_parameters),
+        patch(
+            "gpustack.policies.candidate_selectors.vllm_resource_fit_selector.estimate_model_vram",
+            new=AsyncMock(return_value=vram_claim_gib * 1024**3),
+        ),
+    ):
+        candidates = await selector.select_candidates(workers)
+
+    assert len(candidates) == 1
+    assert bool(candidates[0].overcommit) is expected_overcommit
+    messages = "\n".join(selector.get_messages())
+    if expected_overcommit:
+        assert "Manual GPU selection resulted in resource overcommit." in messages
+    else:
+        assert "overcommit" not in messages

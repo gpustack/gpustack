@@ -45,6 +45,9 @@ from tests.policies.candidate_selectors.vllm.test_vllm_resource_fit_selector imp
             ),
             [
                 '- The model requires approximately 20.31 GiB of VRAM and 2.03 GiB of RAM.\n'
+                '- Manual GPU selection resulted in resource overcommit.\n'
+                '- Using worker host-4-4080 GPU indexes [2] out of 3 selected devices.\n'
+                '- Used GPUs provide 15.99 GiB allocatable VRAM.'
             ],
         ),
     ],
