@@ -176,7 +176,8 @@ def test_chatglm_aliases_preserve_explicit_fields(
 
 
 @pytest.mark.parametrize(
-    "wrapper", ["flat", "text_config", "llm_config", "thinker_config"]
+    "wrapper",
+    ["flat", "text_config", "llm_config", "thinker_config", "language_config"],
 )
 def test_incomplete_custom_metadata_preserves_unknown_fields(wrapper):
     text = {"model_type": "custom", "num_hidden_layers": 20, "hidden_size": 2048}
@@ -223,6 +224,7 @@ def test_text_dimensions_preserve_root_length_fallback(
 ):
     text = {
         "model_type": "custom_text",
+        "num_hidden_layers": 30,
         "num_attention_heads": 16,
         "hidden_size": 2048,
         "max_position_embeddings": text_length,
@@ -242,6 +244,7 @@ def test_text_dimensions_preserve_root_length_fallback(
     )
     assert params.derived_max_seq_len == expected
     assert params.architectures == ["CustomMultimodal"]
+    assert params.num_hidden_layers == 30
     assert params.num_attention_heads == 16
     assert params.hidden_size == 2048
     assert raw == original
@@ -314,7 +317,9 @@ def test_unusable_scaled_length_preserves_declared_length(factor):
     assert model_config.get_max_model_len(config, default=None) == 8192
 
 
-@pytest.mark.parametrize("wrapper", ["llm_config", "text_config", "thinker_config"])
+@pytest.mark.parametrize(
+    "wrapper", ["llm_config", "text_config", "thinker_config", "language_config"]
+)
 @pytest.mark.parametrize("root_architecture", [None, ["InternVLChatModel"]])
 def test_language_parameters_preserve_root_architecture(wrapper, root_architecture):
     text = {
