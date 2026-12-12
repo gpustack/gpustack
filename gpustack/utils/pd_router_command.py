@@ -157,9 +157,9 @@ def _environment_values(env: Optional[Mapping[str, str]]) -> Dict[str, str]:
 
 def router_peer_url_host(ip: str) -> str:
     """Format an IP for the host component of a peer URL."""
-    if ":" in ip and not ip.startswith("["):
-        return f"[{ip}]"
-    return ip
+    from gpustack.utils.network import format_url_host
+
+    return format_url_host(ip)
 
 
 def render_router_command_template(
@@ -193,13 +193,14 @@ def render_router_command_template(
         )
         if len(addresses) > _MAX_VALUES:
             raise ValueError("Router template has too many peer endpoints.")
+        from gpustack.utils.network import join_host_port
+
         for peer in addresses:
-            host = router_peer_url_host(peer.ip)
             entries.append(
                 {
                     "ip": peer.ip,
                     "port": peer.port,
-                    "url": f"http://{host}:{peer.port}",
+                    "url": f"http://{join_host_port(peer.ip, peer.port)}",
                     "ports": dict(peer.ports),
                 }
             )
