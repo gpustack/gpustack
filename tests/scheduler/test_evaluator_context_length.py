@@ -483,6 +483,46 @@ async def test_evaluate_model_multi_replica_sizes_for_tightest_replica_placement
     )
     assert res_2.default_spec is not None
     assert res_2.default_spec.backend_parameters == ["--max-model-len=32768"]
+    assert res_2.placement_preview is None
+
+    # Capacity checks must also run with explicit parameters, when there
+    # is no context recommendation to compute.
+    for replicas in (2, 3):
+        model = model_1.model_copy(
+            update={"replicas": replicas, "backend_parameters": ["--tp=1"]}
+        )
+        result = await evaluator.evaluate_model(
+            config=SimpleNamespace(),
+            session=SimpleNamespace(),
+            model=model,
+            workers=[worker_80g, worker_24g],
+            model_instances=[],
+            include_placement=True,
+        )
+        assert result.compatible is (replicas == 2)
+        preview = result.placement_preview
+        assert (preview.requested_replicas, preview.placeable_replicas) == (replicas, 2)
+        assert [i.workers[0].worker_name for i in preview.instances] == [
+            "w-80g",
+            "w-24g",
+        ]
+        if replicas == 3:
+            assert "2 of 3" in " ".join(result.scheduling_messages)
+
+    # When all sampled placements fit, the budget is not proof of exhaustion.
+    monkeypatch.setattr(evaluator, "_MAX_PLACEMENT_REPLICA_SIMULATIONS", 2)
+    limited = await evaluator.evaluate_model(
+        config=SimpleNamespace(),
+        session=SimpleNamespace(),
+        model=model,
+        workers=[worker_80g, worker_24g],
+        model_instances=[],
+        include_placement=True,
+    )
+    assert limited.error
+    assert "simulation limit" in limited.error_message
+    assert limited.placement_preview is None
+    assert not limited.scheduling_messages
 
 
 @pytest.mark.asyncio

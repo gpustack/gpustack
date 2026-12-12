@@ -29,7 +29,7 @@ import asyncio
 import logging
 
 import aiohttp
-from typing import Dict, Iterable, List, Optional, Set, Tuple
+from typing import Dict, Iterable, List, Mapping, Optional, Set, Tuple
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from gpustack.utils.network import parse_port_range
@@ -152,7 +152,10 @@ def find_port_layout(
 
 
 async def worker_port_snapshots(
-    workers: List[Worker], exclude_instance_id: Optional[int] = None
+    workers: List[Worker],
+    exclude_instance_id: Optional[int] = None,
+    *,
+    retiring_by_worker: Optional[Mapping[int, Set[int]]] = None,
 ) -> Dict[int, WorkerPortAvailability]:
     """Fetch each candidate Worker's advisory port state once per scheduling pass."""
     semaphore = asyncio.Semaphore(8)
@@ -164,15 +167,18 @@ async def worker_port_snapshots(
         async def fetch(worker):
             async with semaphore:
                 try:
+                    params = {}
+                    if exclude_instance_id is not None:
+                        params["exclude_instance_id"] = exclude_instance_id
+                    if retiring_by_worker and (
+                        ids := retiring_by_worker.get(worker.id)
+                    ):
+                        params["retiring_instance_ids"] = sorted(ids)
                     _, body = await request_to_worker(
                         worker=worker,
                         method="GET",
                         path="port-reservations",
-                        params=(
-                            {"exclude_instance_id": exclude_instance_id}
-                            if exclude_instance_id is not None
-                            else None
-                        ),
+                        params=params or None,
                         proxy_client=proxy_client,
                         no_proxy_client=no_proxy_client,
                         timeout=aiohttp.ClientTimeout(total=5, sock_connect=2),
@@ -202,6 +208,7 @@ async def filter_candidates(
     exclude_instance_id: Optional[int] = None,
     *,
     backend_family: Optional[str] = None,
+    retiring_by_worker: Optional[Mapping[int, Set[int]]] = None,
 ) -> Tuple[List[ModelInstanceScheduleCandidate], List[str]]:
     """Remove candidates that cannot fit the same port layout on every member."""
     if not candidates:
@@ -230,7 +237,9 @@ async def filter_candidates(
     if not needed:
         return [candidate for candidate, _, _ in plans], messages
     snapshots = await worker_port_snapshots(
-        [worker for worker in workers if worker.id in needed], exclude_instance_id
+        [worker for worker in workers if worker.id in needed],
+        exclude_instance_id,
+        **({"retiring_by_worker": retiring_by_worker} if retiring_by_worker else {}),
     )
     # Persisted declarations come from this pass's database view; Worker RPCs
     # return only local reservations and sockets, avoiding a DB callback cycle.
@@ -259,13 +268,15 @@ async def filter_candidates(
             )
             continue
         try:
-            fits = fits_port_layout(
+            layout = find_port_layout(
                 [snapshots[worker_id] for worker_id in members], requests
             )
         except ValueError as error:
             messages.append(str(error))
             continue
-        if fits:
+        if layout is not None:
+            # A subsequent simulated replica must see these ports as busy.
+            candidate.planned_ports = sorted(layout)
             accepted.append(candidate)
         else:
             demand = sum(count for count, _ in requests)

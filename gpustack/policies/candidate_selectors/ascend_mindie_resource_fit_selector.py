@@ -89,6 +89,12 @@ class AscendMindIEResourceFitSelector(ScheduleCandidatesSelector):
         if max_seq_len is not None:
             self._serving_params.max_seq_len = min(max_seq_len, 8192)
         try:
+            world_size, strategies = self.get_world_size_from_backend_parameters(model)
+            self._set_gpu_count(world_size, strategies)
+            # Let the engine parameter parser derive and validate implicit TP
+            # from the requested width, just as it does on the worker.
+            if self._gpu_count and not world_size:
+                self._serving_params.world_size = self._gpu_count
             self._serving_params.from_args_and_envs(
                 model.backend_parameters or [], model.env or {}
             )
@@ -96,13 +102,6 @@ class AscendMindIEResourceFitSelector(ScheduleCandidatesSelector):
             raise ValueError(
                 f"Failed to parse model {model.name} serve parameters: {e}"
             )
-
-        world_size, strategies = (
-            AscendMindIEResourceFitSelector.get_world_size_from_backend_parameters(
-                model
-            )
-        )
-        self._set_gpu_count(world_size, strategies)
 
     def _should_check_vision_tp_divisibility(self) -> bool:
         return False
@@ -173,6 +172,23 @@ class AscendMindIEResourceFitSelector(ScheduleCandidatesSelector):
 
         # Filter workers based on estimated usage.
         candidates = await self._construct_candidates(estimated_usage, workers)
+        params = self._serving_params
+        if params.moe_expert_parallel_size <= 1 and params.context_parallel_size <= 1:
+            for candidate in candidates:
+                tp = params.tensor_parallel_size
+                if tp <= 0:
+                    tp = sum(
+                        len(member.gpu_indexes or [])
+                        for member in [
+                            candidate,
+                            *(candidate.subordinate_workers or []),
+                        ]
+                    )
+                candidate.parallelism = {
+                    "tp": tp,
+                    "pp": params.pipeline_parallel_size,
+                    "dp": max(1, params.data_parallel_size),
+                }
         if (not candidates) or (len(candidates) == 1 and candidates[0].overcommit):
             logger.error(
                 f"No suitable candidates found for the model {self._model.name}."
@@ -362,6 +378,11 @@ class AscendMindIEResourceFitSelector(ScheduleCandidatesSelector):
             )
 
         vram = vram_footprint + vram_weight + vram_kv_cache + vram_computation
+        if (
+            self._serving_params.data_parallel_size > 1
+            and not self._model_params.moe_num_experts
+        ):
+            vram *= self._serving_params.data_parallel_size
 
         logger.info(
             f"Estimated model resource usage: "
@@ -750,6 +771,8 @@ class AscendMindIEResourceFitSelector(ScheduleCandidatesSelector):
 
             # Iterate over the local world sizes to find candidates.
             for local_world_size in local_world_size_group:
+                if self._gpu_count and self._gpu_count % local_world_size:
+                    continue
                 candidate: Optional[ModelInstanceScheduleCandidate] = None
                 subworker: Optional[ModelInstanceSubordinateWorker] = None
                 subworker_index = -1
