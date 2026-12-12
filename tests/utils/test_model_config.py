@@ -206,7 +206,9 @@ def test_explicit_context_fallback_is_not_reported_as_model_metadata():
     assert model_config.get_max_model_len(config, default=4096) == 4096
 
 
-@pytest.mark.parametrize("wrapper", ["llm_config", "text_config", "thinker_config"])
+@pytest.mark.parametrize(
+    "wrapper", ["llm_config", "text_config", "thinker_config", "language_config"]
+)
 @pytest.mark.parametrize(
     "text_length,root_length,expected",
     [
