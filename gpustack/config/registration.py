@@ -120,6 +120,7 @@ def registration_client(
 
 cache = TTLCache(maxsize=3, ttl=3600)
 _cache_lock = threading.RLock()
+_probe_lock = threading.Lock()
 
 
 def determine_default_registry(override: Optional[str] = None) -> Optional[str]:
@@ -130,14 +131,20 @@ def determine_default_registry(override: Optional[str] = None) -> Optional[str]:
     """
     if override:
         return override
+    cache_key = None
     with _cache_lock:
-        if override in cache:
-            return cache[override]
+        if cache_key in cache:
+            return cache[cache_key]
+    with _probe_lock:
+        with _cache_lock:
+            if cache_key in cache:
+                return cache[cache_key]
         result = None
         if not check_registry_reachable("https://registry-1.docker.io"):
             for registry in ("quay.nju.edu.cn", "quay.io"):
                 if check_registry_reachable(f"https://{registry}"):
                     result = registry
                     break
-        cache[override] = result
+        with _cache_lock:
+            cache[cache_key] = result
         return result
