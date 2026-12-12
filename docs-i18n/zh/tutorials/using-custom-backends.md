@@ -105,7 +105,7 @@ version_configs:
     run_command: '--model-path "{{model_path}}"'
 ```
 
-镜像需支持 SGLang 原生的多节点启动参数，包括 `--nnodes`、`--node-rank` 和 `--dist-init-addr`。使用托管路由时，所选镜像还需具备可信的 `sglang-router` 依赖元数据。
+镜像需支持 SGLang 原生的多节点启动参数，包括 `--nnodes`、`--node-rank` 和 `--dist-init-addr`。使用托管路由时，镜像需包含 `sglang-router` 0.3.2。GPUStack 在存在依赖元数据时校验 `sglang-router` 版本，无依赖元数据时尝试启动。
 
 ## 高级配置 { #advanced-configuration }
 

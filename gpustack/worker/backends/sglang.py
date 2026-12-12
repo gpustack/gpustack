@@ -72,17 +72,48 @@ from gpustack.utils.model_instance_workers import (
 )
 
 
+def normalize_sglang_smg_router_version(
+    router_version: Optional[str],
+) -> Optional[str]:
+    """Normalize a declared sglang-router version and reject unsupported ones."""
+    if router_version is None:
+        return None
+    public: Optional[str] = None
+    if isinstance(router_version, str):
+        try:
+            public = Version(router_version).public
+        except InvalidVersion:
+            public = None
+    if public != "0.3.2":
+        raise ValueError(
+            f"SGLang SMG requires sglang-router 0.3.2, but the selected image "
+            f"declares {router_version!r}"
+        )
+    return public
+
+
+def resolve_sglang_smg_router_version(
+    dependencies: Optional[Dict[str, str]],
+) -> Optional[str]:
+    """Resolve the supported SMG version from probed metadata, or None when unprobed."""
+    if dependencies is None:
+        return None
+    if "sglang-router" not in dependencies or dependencies["sglang-router"] is None:
+        raise ValueError(
+            "SGLang SMG requires sglang-router 0.3.2, but the selected image "
+            "metadata does not include sglang-router"
+        )
+    return normalize_sglang_smg_router_version(dependencies["sglang-router"])
+
+
 def split_sglang_smg_parameters(
     parameters: Optional[List[str]],
-    dependencies: Optional[Dict[str, str]],
+    router_version: Optional[str],
     *,
     tokenized: bool = False,
 ) -> Tuple[List[str], str]:
-    """Use only the policy capabilities of the selected Engine image's SMG wheel."""
-    if not dependencies or dependencies.get("sglang-router") != "0.3.2":
-        raise ValueError(
-            "SGLang SMG requires trusted sglang-router 0.3.2 image metadata"
-        )
+    """Split policy flags for the supported SMG command and reject known mismatches."""
+    normalize_sglang_smg_router_version(router_version)
     engine, policy, _ = sglang_policy_parameters(parameters, tokenized=tokenized)
     return engine, policy
 
@@ -201,6 +232,7 @@ class SGLangServer(InferenceServer):
     """
 
     is_diffusion = False
+    _smg_router_version: Optional[str] = None
 
     def start(self):
         try:
@@ -273,9 +305,17 @@ class SGLangServer(InferenceServer):
         validate_sglang_dpa_version(self._model, backend_family=self._backend_family)
 
         if managed:
-            self._smg_image_dependencies = dict(self._resolved_image_dependencies or {})
+            self._smg_router_version = resolve_sglang_smg_router_version(
+                self._resolved_image_dependencies
+            )
+            if self._smg_router_version is None:
+                logger.warning(
+                    "No dependency metadata for SGLang image %s; attempting "
+                    "managed SMG startup assuming sglang-router 0.3.2 compatibility",
+                    image,
+                )
             split_sglang_smg_parameters(
-                self._model.backend_parameters, self._smg_image_dependencies
+                self._model.backend_parameters, self._smg_router_version
             )
 
         command = self._get_configured_entrypoint(["sglang", "serve"])
@@ -415,8 +455,9 @@ class SGLangServer(InferenceServer):
         callback = getattr(self, "_workload_plan_callback", None)
         if not callable(callback):
             raise ValueError("Managed SGLang requires the parent preparation channel")
+        router_version = normalize_sglang_smg_router_version(self._smg_router_version)
         _, policy = split_sglang_smg_parameters(
-            self._model.backend_parameters, self._smg_image_dependencies
+            self._model.backend_parameters, router_version
         )
         mi, worker = self._model_instance, self._worker
         primary = mi.worker_id == worker.id
@@ -446,7 +487,7 @@ class SGLangServer(InferenceServer):
                     api_port=mi.port if primary else None,
                     dp_size=dp_size if primary else None,
                     image=image,
-                    router_version=self._smg_image_dependencies["sglang-router"],
+                    router_version=router_version,
                 ),
             )
         ]
@@ -639,7 +680,7 @@ class SGLangServer(InferenceServer):
         user_backend_parameters = self._flatten_backend_param()
         if get_model_instance_workloads(self._model_instance) is not None:
             user_backend_parameters, _ = split_sglang_smg_parameters(
-                user_backend_parameters, self._smg_image_dependencies, tokenized=True
+                user_backend_parameters, self._smg_router_version, tokenized=True
             )
         if (
             env is not None
