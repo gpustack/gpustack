@@ -1,6 +1,7 @@
 import os
+import threading
 import time
-from cachetools import TTLCache, cached
+from cachetools import TTLCache
 from typing import Optional
 from gpustack.client import ClientSet
 from gpustack.client.worker_manager_clients import (
@@ -87,17 +88,20 @@ def registration_client(
 
 
 cache = TTLCache(maxsize=3, ttl=3600)
+_cache_lock = threading.RLock()
 
 
-@cached(cache)
 def determine_default_registry(override: Optional[str] = None) -> Optional[str]:
     if override is not None and len(override) > 0:
         return override
-    docker_hub_reachable = check_registry_reachable("https://registry-1.docker.io")
-    quay_io_reachable = check_registry_reachable("https://quay.io")
-    if docker_hub_reachable:
-        return None
-    elif quay_io_reachable:
-        return "quay.io"
-    else:
-        return None
+    with _cache_lock:
+        if override in cache:
+            return cache[override]
+        if check_registry_reachable("https://registry-1.docker.io"):
+            result = None
+        elif check_registry_reachable("https://quay.io"):
+            result = "quay.io"
+        else:
+            result = None
+        cache[override] = result
+        return result
