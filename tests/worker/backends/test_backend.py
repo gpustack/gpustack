@@ -2097,9 +2097,9 @@ def test_vllm_shared_kv_cache_has_no_worker_vendor_gate():
 @pytest.mark.parametrize(
     "device_info, backend_version",
     [
-        (("cuda", None, None), "0.30.0"),
+        (("cuda", None, None), "0.33.0"),
         (("cuda", None, None), "0.34.0"),
-        (("rocm", None, None), "0.30.0"),
+        (("rocm", None, None), "0.33.0"),
         (("rocm", None, None), "0.34.0"),
         (("cann", None, "Ascend910B3"), "0.23.0"),
     ],
@@ -2108,7 +2108,7 @@ def test_vllm_local_kv_cache_wires_simple_cpu_offload_connector(
     device_info, backend_version, caplog
 ):
     """Local mode carries per-rank sizing on SimpleCPUOffloadConnector on
-    CUDA/ROCm >= 0.30.0 and Ascend >= 0.21.0 with no extra env vars. The
+    CUDA/ROCm >= 0.33.0 and Ascend >= 0.21.0 with no extra env vars. The
     configured size is the worker's, so 4 GiB over 2 cards is 2 GiB a rank."""
     caplog.set_level(logging.WARNING)
     backend = _vllm_backend_with_kv_cache(
@@ -2131,13 +2131,13 @@ def test_vllm_local_kv_cache_wires_simple_cpu_offload_connector(
 
 
 @pytest.mark.parametrize("device_info", [("cuda", None, None), ("rocm", None, None)])
-def test_vllm_legacy_local_kv_cache_retains_lmcache_below_0_30(device_info):
-    """Existing CUDA/ROCm deployments pinned below vLLM 0.30.0 keep
+def test_vllm_legacy_local_kv_cache_retains_lmcache_below_0_33(device_info):
+    """Existing CUDA/ROCm deployments pinned below vLLM 0.33.0 keep
     LMCacheConnectorV1 and its LMCACHE_* sizing environment variables."""
     backend = _vllm_backend_with_kv_cache(
         ExtendedKVCacheConfig(enabled=True, ram_size=4, chunk_size=256),
         device_info=device_info,
-        backend_version="0.29.0",
+        backend_version="0.32.0",
     )
 
     env = {}
@@ -2235,8 +2235,12 @@ def test_vllm_total_vram_claim_tolerates_a_claim_without_vram():
         # Ascend requires vLLM Ascend >= 0.21.0.
         (("cann", None, "Ascend910B3"), "0.20.0", None, None),
         # Pipeline parallelism on SimpleCPUOffloadConnector requires vLLM >= 0.33.0.
-        (("cuda", None, None), "0.32.0", ["--pipeline-parallel-size", "2"], None),
-        (("rocm", None, None), "0.30.0", ["-pp", "2"], None),
+        (
+            ("cann", None, "Ascend910B3"),
+            "0.32.0",
+            ["--pipeline-parallel-size", "2"],
+            None,
+        ),
         (
             ("cann", None, "Ascend910B3"),
             "0.32.0",
@@ -2244,7 +2248,8 @@ def test_vllm_total_vram_claim_tolerates_a_claim_without_vram():
             ["--pipeline-parallel-size", "2"],
         ),
         # Prefix caching disabled conflicts with SimpleCPUOffloadConnector.
-        (("cuda", None, None), "0.34.0", ["--no-enable-prefix-caching"], None),
+        (("cuda", None, None), "0.33.0", ["--no-enable-prefix-caching"], None),
+        (("rocm", None, None), "0.34.0", ["--no-enable-prefix-caching"], None),
         (
             ("cann", None, "Ascend910B3"),
             "0.23.0",
@@ -3967,8 +3972,8 @@ def test_cache_package_metadata_cannot_guard_engine_start(
     [
         ("0.20.2", "LMCacheConnectorV1"),
         ("0.25.3", "LMCacheConnectorV1"),
-        ("0.26.0", "LMCacheConnectorV1"),
-        ("0.30.0", "SimpleCPUOffloadConnector"),
+        ("0.32.0", "LMCacheConnectorV1"),
+        ("0.33.0", "SimpleCPUOffloadConnector"),
         ("0.34.0", "SimpleCPUOffloadConnector"),
         ("0.25.3-custom", "LMCacheConnectorV1"),
         (None, "SimpleCPUOffloadConnector"),

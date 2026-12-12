@@ -1452,7 +1452,7 @@ async def evaluate_hybrid_model_kv_cache(
     Hybrid models (recurrent Mamba / linear-attention layers beside full
     attention) require HMA-capable connectors: vLLM's local
     ``SimpleCPUOffloadConnector`` supports HMA natively, while legacy
-    ``LMCacheConnectorV1`` (used on CUDA/ROCm vLLM < 0.30.0) does not, and a
+    ``LMCacheConnectorV1`` (used on CUDA/ROCm vLLM < 0.33.0) does not, and a
     shared LMCache service needs to be configured for the model's block size.
 
     The verdict errs toward silence — an unreadable config, a backend or
@@ -1570,7 +1570,7 @@ def evaluate_local_hybrid_kv_cache(
     """Why a hybrid-attention model cannot run vLLM's legacy LMCacheConnectorV1.
 
     ``None`` when at least one candidate GPU runs ``SimpleCPUOffloadConnector``
-    (Ascend, or CUDA/ROCm on vLLM >= 0.30.0), which supports vLLM's hybrid
+    (Ascend, or CUDA/ROCm on vLLM >= 0.33.0), which supports vLLM's hybrid
     memory allocator natively.
     """
     targets = _candidate_gpu_targets(model, workers)

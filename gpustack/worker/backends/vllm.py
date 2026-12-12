@@ -1381,7 +1381,7 @@ class VLLMServer(InferenceServer):
 
         Shared mode applies snapshotted provider env vars. Local mode on
         SimpleCPUOffloadConnector passes sizing through ``--kv-transfer-config``
-        and needs no env vars; older CUDA/ROCm releases (< 0.30.0) retain
+        and needs no env vars; older CUDA/ROCm releases (< 0.33.0) retain
         LMCacheConnectorV1 and its ``LMCACHE_*`` sizing variables.
         """
         extended_kv_cache = self._model.extended_kv_cache
@@ -1961,9 +1961,9 @@ class VLLMServer(InferenceServer):
         """Wire vLLM's in-process CPU offload connector.
 
         ``SimpleCPUOffloadConnector`` offloads KV blocks to host memory on
-        CUDA/ROCm (vLLM >= 0.30.0 or custom images) and Ascend (vLLM Ascend
+        CUDA/ROCm (vLLM >= 0.33.0 or custom images) and Ascend (vLLM Ascend
         >= 0.21.0, where vllm-ascend registers its NPU-native worker under the
-        same name). Older CUDA/ROCm releases (< 0.30.0) continue using
+        same name). Older CUDA/ROCm releases (< 0.33.0) continue using
         ``LMCacheConnectorV1`` for backward compatibility.
 
         On ``SimpleCPUOffloadConnector``, capacity goes in as a per-rank budget.
