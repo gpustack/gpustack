@@ -386,6 +386,63 @@ def test_auto_runner_resolution_falls_back_when_runtime_version_is_missing(
     )
 
 
+def test_worker_selector_narrows_local_kv_cache_evaluation_in_mixed_cluster():
+    """Workers excluded by worker_selector must not mask incompatibilities on
+    the selected worker pool."""
+    worker_old = _worker(
+        ("nvidia", None, "12.9"),
+        name="worker-old",
+        labels={"os": "linux", "arch": "amd64", "pool": "old"},
+    )
+    worker_new = _worker(
+        ("nvidia", None, "13.0"),
+        name="worker-new",
+        labels={"os": "linux", "arch": "amd64", "pool": "new"},
+    )
+
+    model_new = _model(
+        _local(),
+        backend_version=None,
+        backend_parameters=["--no-enable-prefix-caching"],
+    )
+    model_new.worker_selector = {"pool": "new"}
+    message = evaluate_local_extended_kv_cache(model_new, [worker_old, worker_new])
+    assert message is not None
+    assert "prefix caching" in message
+
+    model_old = _model(
+        _local(),
+        backend_version=None,
+        backend_parameters=["--no-enable-prefix-caching"],
+    )
+    model_old.worker_selector = {"pool": "old"}
+    assert evaluate_local_extended_kv_cache(model_old, [worker_old, worker_new]) is None
+
+
+@pytest.mark.asyncio
+async def test_blank_backend_version_loads_runner_overrides_as_auto(monkeypatch):
+    """An empty-string backend_version is equivalent to Auto (None) and must
+    load RunnerOverrideEntry rows during evaluation."""
+    from unittest.mock import AsyncMock, MagicMock
+    from gpustack.scheduler.evaluator import _load_vllm_local_cache_runner_overrides
+    from gpustack.schemas.runner_source import RunnerOverrideEntry
+
+    sentinel = [object()]
+    fetch = AsyncMock(return_value=sentinel)
+    monkeypatch.setattr(RunnerOverrideEntry, "all", fetch)
+
+    model = ModelSpec(
+        source="huggingface",
+        huggingface_repo_id="Qwen/Qwen2.5-7B-Instruct",
+        backend=BackendEnum.VLLM,
+        backend_version="",
+        extended_kv_cache=_local(),
+    )
+    result = await _load_vllm_local_cache_runner_overrides(MagicMock(), model)
+    assert result == sentinel
+    fetch.assert_awaited_once()
+
+
 @pytest.mark.asyncio
 async def test_local_cache_evaluation_uses_the_independent_role_configuration():
     model = ModelSpec(

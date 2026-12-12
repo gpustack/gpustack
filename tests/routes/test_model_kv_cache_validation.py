@@ -1075,10 +1075,15 @@ def _gpu_worker(
     runtime_version: str | None = None,
     arch_family: str | None = None,
     device_type: str = 'cuda',
+    labels: dict | None = None,
+    name: str = 'worker-1',
 ):
+    merged_labels = {'os': 'linux', 'arch': 'amd64'}
+    if labels:
+        merged_labels.update(labels)
     return SimpleNamespace(
-        name='worker-1',
-        labels={'os': 'linux', 'arch': 'amd64'},
+        name=name,
+        labels=merged_labels,
         status=SimpleNamespace(
             gpu_devices=[
                 SimpleNamespace(
@@ -1174,6 +1179,78 @@ async def test_local_vllm_kv_cache_rejects_disabled_prefix_caching(
         backend_version=backend_version,
     )
     model.backend_parameters = params
+    if allowed:
+        await models_route.validate_shared_kv_cache(
+            MagicMock(), model, OWNER_PRINCIPAL, 1
+        )
+    else:
+        with pytest.raises(BadRequestException) as exc:
+            await models_route.validate_shared_kv_cache(
+                MagicMock(), model, OWNER_PRINCIPAL, 1
+            )
+        assert 'prefix caching' in exc.value.message
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'model_selector, role_selector, allowed',
+    [
+        # Pool "new" resolves to CUDA 13.0 / vLLM 0.34.0 (SimpleCPUOffloadConnector).
+        ({'pool': 'new'}, None, False),
+        # Pool "old" resolves to CUDA 12.9 / vLLM 0.32.0 (LMCacheConnectorV1).
+        ({'pool': 'old'}, None, True),
+        # Role-level worker_selector overrides the model default.
+        ({'pool': 'old'}, {'pool': 'new'}, False),
+    ],
+)
+async def test_local_vllm_kv_cache_prefix_caching_respects_worker_selector(
+    monkeypatch, model_selector, role_selector, allowed
+):
+    from gpustack.schemas.runner_source import RunnerOverrideEntry
+
+    workers = [
+        _gpu_worker(
+            'nvidia',
+            runtime_version='12.9',
+            device_type='cuda',
+            labels={'pool': 'old'},
+            name='worker-old',
+        ),
+        _gpu_worker(
+            'nvidia',
+            runtime_version='13.0',
+            device_type='cuda',
+            labels={'pool': 'new'},
+            name='worker-new',
+        ),
+    ]
+    monkeypatch.setattr(
+        models_route.Worker,
+        'all_by_fields',
+        AsyncMock(return_value=workers),
+    )
+    monkeypatch.setattr(
+        RunnerOverrideEntry,
+        'all',
+        AsyncMock(return_value=[]),
+    )
+
+    model = _model_in(
+        ExtendedKVCacheConfig(enabled=True, ram_size=4),
+        backend=BackendEnum.VLLM,
+        backend_version=None,
+    )
+    model.backend_parameters = ['--no-enable-prefix-caching']
+    model.worker_selector = model_selector
+    if role_selector is not None:
+        model.roles = [
+            RoleSpec(
+                name='prefill',
+                replicas=1,
+                worker_selector=role_selector,
+            )
+        ]
+
     if allowed:
         await models_route.validate_shared_kv_cache(
             MagicMock(), model, OWNER_PRINCIPAL, 1
