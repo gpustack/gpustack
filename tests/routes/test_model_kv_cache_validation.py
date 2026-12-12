@@ -1069,21 +1069,105 @@ async def test_cache_version_checks_follow_role_backend_ownership(
         assert '0.24.1' in exc.value.message
 
 
+def _gpu_worker(
+    vendor: str,
+    *,
+    runtime_version: str | None = None,
+    arch_family: str | None = None,
+    device_type: str = 'cuda',
+):
+    return SimpleNamespace(
+        name='worker-1',
+        labels={'os': 'linux', 'arch': 'amd64'},
+        status=SimpleNamespace(
+            gpu_devices=[
+                SimpleNamespace(
+                    vendor=vendor,
+                    type=device_type,
+                    index=0,
+                    runtime_version=runtime_version,
+                    arch_family=arch_family,
+                )
+            ]
+        ),
+    )
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    'backend_version, params, allowed',
+    'workers, backend_version, params, allowed',
     [
-        ('0.33.0', ['--no-enable-prefix-caching'], False),
-        ('0.34.0', ['--enable-prefix-caching=false'], False),
-        (None, ['--no-enable-prefix-caching'], False),
-        ('0.34.0', ['--no-enable-prefix-caching', '--enable-prefix-caching'], True),
-        ('0.34.0', ['--enable-prefix-caching'], True),
-        ('0.32.0', ['--no-enable-prefix-caching'], True),
+        # CUDA 12.9 Auto resolves to vLLM 0.32.0 (LMCache): allowed.
+        (
+            [_gpu_worker('nvidia', runtime_version='12.9', device_type='cuda')],
+            None,
+            ['--no-enable-prefix-caching'],
+            True,
+        ),
+        # CUDA 13.0 Auto resolves to vLLM 0.34.0 (SimpleCPUOffloadConnector): rejected.
+        (
+            [_gpu_worker('nvidia', runtime_version='13.0', device_type='cuda')],
+            None,
+            ['--no-enable-prefix-caching'],
+            False,
+        ),
+        # Ascend 910B explicit 0.32.0 uses SimpleCPUOffloadConnector: rejected.
+        (
+            [
+                _gpu_worker(
+                    'ascend',
+                    runtime_version='9.2',
+                    arch_family='Ascend910B3',
+                    device_type='cann',
+                )
+            ],
+            '0.32.0',
+            ['--no-enable-prefix-caching'],
+            False,
+        ),
+        # CUDA explicit 0.32.0 uses legacy LMCacheConnectorV1: allowed.
+        (
+            [_gpu_worker('nvidia', runtime_version='13.0', device_type='cuda')],
+            '0.32.0',
+            ['--no-enable-prefix-caching'],
+            True,
+        ),
+        # Accelerator-less cluster: >= 0.33.0 rejected, Auto / < 0.33.0 deferred.
+        ([], '0.33.0', ['--no-enable-prefix-caching'], False),
+        ([], '0.34.0', ['--enable-prefix-caching=false'], False),
+        ([], None, ['--no-enable-prefix-caching'], True),
+        ([], '0.32.0', ['--no-enable-prefix-caching'], True),
+        # Last-wins re-enable is allowed.
+        (
+            [_gpu_worker('nvidia', runtime_version='13.0', device_type='cuda')],
+            '0.34.0',
+            ['--no-enable-prefix-caching', '--enable-prefix-caching'],
+            True,
+        ),
+        (
+            [_gpu_worker('nvidia', runtime_version='13.0', device_type='cuda')],
+            '0.34.0',
+            ['--enable-prefix-caching'],
+            True,
+        ),
     ],
 )
 async def test_local_vllm_kv_cache_rejects_disabled_prefix_caching(
-    backend_version, params, allowed
+    monkeypatch, workers, backend_version, params, allowed
 ):
+    from gpustack.schemas.runner_source import RunnerOverrideEntry
+
+    monkeypatch.setattr(
+        models_route.Worker,
+        'all_by_fields',
+        AsyncMock(return_value=workers),
+    )
+    monkeypatch.setattr(
+        RunnerOverrideEntry,
+        'all',
+        AsyncMock(return_value=[]),
+    )
+
     model = _model_in(
         ExtendedKVCacheConfig(enabled=True, ram_size=4),
         backend=BackendEnum.VLLM,

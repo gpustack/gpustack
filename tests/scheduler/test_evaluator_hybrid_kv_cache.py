@@ -277,6 +277,47 @@ async def test_local_mode_auto_on_old_cuda_runtime_is_refused_for_hybrid(monkeyp
 
 
 @pytest.mark.asyncio
+async def test_local_mode_auto_without_runtime_version_uses_runner_fallback(
+    monkeypatch,
+):
+    """Missing runtime_version still resolves via runner fallback so hybrid
+    models targeting a single 0.32.0 runner cannot bypass the LMCache check."""
+    from types import SimpleNamespace
+    import gpustack.schemas.runner_source as runner_source
+
+    _patch_config(monkeypatch)
+    single_runner = SimpleNamespace(
+        versions=[
+            SimpleNamespace(
+                version="12.9",
+                variants=[
+                    SimpleNamespace(
+                        services=[
+                            SimpleNamespace(
+                                versions=[SimpleNamespace(version="0.32.0")]
+                            )
+                        ]
+                    )
+                ],
+            )
+        ]
+    )
+    monkeypatch.setattr(
+        runner_source, "merged_backend_runners", lambda *_, **__: [single_runner]
+    )
+    worker = _worker(
+        "nvidia", runtime_version=None, labels={"os": "linux", "arch": "amd64"}
+    )
+
+    compatible, messages = await evaluator.evaluate_hybrid_model_kv_cache(
+        None, _model(_local(), backend_version=None), [worker]
+    )
+
+    assert compatible is False
+    assert "cannot run with the local extended KV cache" in messages[0]
+
+
+@pytest.mark.asyncio
 async def test_local_mode_with_another_backend_reports_nothing(monkeypatch):
     _patch_config(monkeypatch)
 
