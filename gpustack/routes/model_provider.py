@@ -122,7 +122,7 @@ async def _assert_provider_egress_allowed(
         return
     targets = [
         ("provider base URL", endpoint, ("http", "https")),
-        ("proxy URL", proxy_url, ("http", "https", "socks5", "socks5h")),
+        ("proxy URL", proxy_url, network.PROXY_URL_SCHEMES),
     ]
     for kind, url, schemes in targets:
         if url is None:
@@ -230,12 +230,26 @@ def validate_provider(provider: Union[ModelProviderCreate, ModelProviderUpdate])
     if len(provider.models or []) == 0:
         raise InvalidException(message="At least one model is required for a provider")
 
-    if isinstance(provider.config, OpenAIConfig) and provider.config.openaiCustomUrl:
-        parsed_url = urlparse(provider.config.openaiCustomUrl.rstrip("/"))
-        if parsed_url.path == "":
-            raise InvalidException(
-                message=f"openaiCustomUrl {provider.config.openaiCustomUrl} is invalid, it must include a path, e.g. http://my-openai.com/v1"
+    # Both values are rendered into a gateway registry, so a URL the gateway
+    # cannot render is refused here rather than written and later skipped.
+    custom_url = (
+        provider.config.openaiCustomUrl
+        if isinstance(provider.config, OpenAIConfig)
+        else None
+    )
+    try:
+        if custom_url:
+            parsed_url = network.parse_provider_url(custom_url, "openaiCustomUrl")
+        if provider.proxy_url:
+            network.parse_provider_url(
+                provider.proxy_url, "proxy_url", network.PROXY_URL_SCHEMES
             )
+    except ValueError as e:
+        raise InvalidException(message=f"{e}")
+    if custom_url and parsed_url.path.rstrip("/") == "":
+        raise InvalidException(
+            message=f"openaiCustomUrl {custom_url} is invalid, it must include a path, e.g. http://my-openai.com/v1"
+        )
 
 
 def parse_api_tokens(

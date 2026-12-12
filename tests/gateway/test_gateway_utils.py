@@ -27,6 +27,7 @@ from gpustack.gateway.utils import (
     mirror_from_anchor_ingress,
     model_instance_registry,
     model_instances_registry_list,
+    provider_proxy,
     provider_proxy_plugin_spec,
     provider_registry,
     route_alias_enabled,
@@ -35,6 +36,7 @@ from gpustack.gateway.utils import (
 )
 from gpustack.schemas.models import ModelInstance
 from gpustack.schemas.model_routes import ModelRoute
+from gpustack.server.controllers import provider_destinations
 from gpustack.gateway.client.extensions_higress_io_v1_api import (
     WasmPluginMatchRule,
     WasmPluginSpec,
@@ -195,6 +197,106 @@ def test_provider_registry_dns():
     assert reg.type == "dns"
     assert reg.name == "provider-2"
     assert reg.proxyName is None
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        # Parses, but the port is outside 0-65535: reading it raises.
+        "http://1.2.3.4:99999/v1",
+        # Parses as a path with no host: the registry would have no domain.
+        "192.168.50.14/v1",
+    ],
+)
+def test_provider_registry_skips_unusable_endpoint(caplog, url):
+    provider = ModelProvider(
+        id=9,
+        name="provider-bad-endpoint",
+        config=OpenAIConfig(type=ModelProviderTypeEnum.OPENAI, openaiCustomUrl=url),
+    )
+
+    with caplog.at_level("WARNING"):
+        reg = provider_registry(provider)
+
+    assert reg is None
+    assert "provider-bad-endpoint" in caplog.text
+
+
+def test_provider_proxy_skips_unusable_endpoint(caplog):
+    provider = ModelProvider(
+        id=10,
+        name="provider-bad-proxy",
+        config=OpenAIConfig(type=ModelProviderTypeEnum.OPENAI),
+        proxy_url="http://proxy.example.com:99999",
+    )
+
+    with caplog.at_level("WARNING"):
+        proxy = provider_proxy(provider)
+
+    assert proxy is None
+    assert "provider-bad-proxy" in caplog.text
+
+
+def test_provider_proxy_socks5():
+    # socks5 is a working outbound proxy scheme: provider_proxy must keep
+    # rendering it as SOCKS5 instead of skipping the provider's proxy, and the
+    # registry must name that proxy.
+    provider = ModelProvider(
+        id=11,
+        name="provider-socks5-proxy",
+        config=OpenAIConfig(
+            type=ModelProviderTypeEnum.OPENAI,
+            openaiCustomUrl="https://provider.example.com/v1",
+        ),
+        proxy_url="socks5://127.0.0.1:1080",
+    )
+
+    proxy = provider_proxy(provider)
+
+    assert proxy is not None
+    assert proxy.serverAddress == "127.0.0.1"
+    assert proxy.serverPort == 1080
+    assert proxy.type == "SOCKS5"
+    assert provider_registry(provider).proxyName == "provider-11-proxy"
+
+
+def test_provider_registry_omits_unrenderable_proxy_name(caplog):
+    # A proxy_url this pass refuses to render stays unrendered, so the registry
+    # must not name a proxy that nobody creates.
+    provider = ModelProvider(
+        id=12,
+        name="provider-bad-proxy",
+        config=OpenAIConfig(
+            type=ModelProviderTypeEnum.OPENAI,
+            openaiCustomUrl="https://provider.example.com/v1",
+        ),
+        proxy_url="http://proxy.example.com:99999",
+    )
+
+    with caplog.at_level("WARNING"):
+        reg = provider_registry(provider)
+
+    assert reg is not None
+    assert reg.proxyName is None
+
+
+@pytest.mark.asyncio
+async def test_provider_destinations_drops_unrenderable_endpoint():
+    # A provider-backed route must be skipped, not crash the ingress builder by
+    # packing a None registry into the destination tuple.
+    provider = ModelProvider(
+        id=13,
+        name="provider-bad-endpoint",
+        config=OpenAIConfig(
+            type=ModelProviderTypeEnum.OPENAI,
+            openaiCustomUrl="http://1.2.3.4:99999/v1",
+        ),
+    )
+
+    with patch.object(ModelProvider, "one_by_id", AsyncMock(return_value=provider)):
+        destinations = await provider_destinations(None, provider.id, "gpt-4o")
+
+    assert destinations == []
 
 
 def test_ollama_registry():
