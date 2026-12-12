@@ -34,7 +34,11 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 
 from gpustack.utils.network import parse_port_range
 
-from gpustack.schemas.models import Model, member_worker_ids
+from gpustack.schemas.models import (
+    Model,
+    VLLMAutoParallelism,
+    member_worker_ids,
+)
 from gpustack.schemas.workers import Worker
 from gpustack.schemas.cache_services import CacheServiceInstance
 from gpustack.policies.base import ModelInstanceScheduleCandidate
@@ -84,6 +88,7 @@ def member_port_requests(
     model: Model,
     role: Optional[str],
     allocation: List[int],
+    auto_parallelism: Optional[VLLMAutoParallelism] = None,
     *,
     backend_family: Optional[str] = None,
 ) -> List[Tuple[int, Optional[int]]]:
@@ -91,7 +96,11 @@ def member_port_requests(
     return [
         (count, fixed)
         for _, count, fixed in model_port_requests(
-            model, role, allocation, backend_family=backend_family
+            model,
+            role,
+            allocation,
+            backend_family=backend_family,
+            auto_parallelism=auto_parallelism,
         )
     ]
 
@@ -215,7 +224,11 @@ async def filter_candidates(
         counts = port_accelerator_counts(candidate, candidate.subordinate_workers)
         try:
             requests = member_port_requests(
-                model, role, counts, backend_family=backend_family
+                model,
+                role,
+                counts,
+                backend_family=backend_family,
+                auto_parallelism=candidate.auto_parallelism,
             )
         except (ValueError, PDPortScopeUnsupportedError) as error:
             messages.append(str(error))
