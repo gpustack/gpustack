@@ -431,11 +431,14 @@ def test_lmcache_provider_declaration():
     # endpoint).
     assert provider.topology == "per_node"
     assert provider.attach_locality == "node_local"
-    # /healthcheck verifies engine readiness (503 until initialized) and
-    # lives on the HTTP frontend — the metrics port in our port model.
-    assert provider.health_check.scheme == "http"
-    assert provider.health_check.path == "/healthcheck"
-    assert provider.health_check.target == "metrics"
+    # /healthcheck only proves the HTTP frontend is alive; a wedged MP loop
+    # still answers it. The provider probes the ZMQ control port with a PING
+    # through the request path instead.
+    assert provider.health_check.scheme == "zmq"
+    assert provider.health_check.target is None
+    # The ZMQ port is the address the engines dial, so it is the default
+    # probe target once no explicit target is named.
+    assert provider.probe_port_name("server") == "port"
 
     # No declared release line: it is whichever runner images carry the
     # wheel, which is what keeps the cache servers and the engines on one
@@ -852,6 +855,10 @@ def test_meshfusion_provider_is_a_branded_lmcache_clone():
         "default_run_command",
         "default_run_args",
         "inference_backend_integrations",
+        # LMCache's probe pings the MP request loop, which upstream answers
+        # by request id; a fork whose image nobody can inspect keeps the
+        # HTTP frontend probe until it is confirmed to answer the same way.
+        "health_check",
     }
     meshfusion_dump = meshfusion.model_dump()
     lmcache_dump = lmcache.model_dump()

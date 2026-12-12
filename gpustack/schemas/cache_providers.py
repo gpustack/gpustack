@@ -97,10 +97,12 @@ on, and how one with three listeners describes all three."""
 
 class CacheProviderHealthCheck(BaseModel):
     scheme: str = "tcp"
-    """Probe scheme: "tcp" (connect check) or "http" (GET on path)."""
+    """Probe scheme: "tcp" (connect check), "http" (GET on path), or "zmq"
+    (a PING through the cache server's MP request loop, for a server whose
+    TCP listener outlives the engine that consumes requests)."""
 
     path: Optional[str] = None
-    """HTTP path for scheme "http". Ignored for "tcp"."""
+    """HTTP path for scheme "http". Ignored for the other schemes."""
 
     target: Optional[str] = None
     """Name of the port the probe hits, one the component declares; None
