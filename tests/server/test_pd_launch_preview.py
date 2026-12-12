@@ -266,6 +266,7 @@ async def test_ascend_motor_kv_events_launch_preview(
         ({"max_position_embeddings": 32768}, [], "8192"),
         ({"max_model_len": 16384}, [], "8192"),
         ({"text_config": {"max_position_embeddings": 131072}}, [], "8192"),
+        ({"language_config": {"max_position_embeddings": 16384}}, [], "8192"),
         ({"max_position_embeddings": 8192}, [], None),
         ({"max_position_embeddings": 4096}, [], None),
         ({}, [], None),
