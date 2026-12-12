@@ -472,10 +472,12 @@ def _span_phase(span: _Span, by_id: Dict[str, _Span]) -> Optional[EnginePhase]:
 
 
 def _is_engine_request_span(span: _Span) -> bool:
-    return span.is_engine or (
-        span.service not in _PLATFORM
-        and span.attrs.get("module") == _SGLANG_REQUEST_MODULE
-        and isinstance(span.attrs.get("rid"), str)
+    return span.service not in _PLATFORM and (
+        span.name == "llm_request"
+        or (
+            span.attrs.get("module") == _SGLANG_REQUEST_MODULE
+            and isinstance(span.attrs.get("rid"), str)
+        )
     )
 
 

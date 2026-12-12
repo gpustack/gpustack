@@ -889,8 +889,11 @@ async def test_internal_engine_subspan_error_without_request_root_error_stays_su
         "Req bootstrap",
         101,
         1,
-        rid="room",
-        module="sglang::mooncake",
+        **{
+            "rid": "room",
+            "module": "sglang::mooncake",
+            "gen_ai.usage.prompt_tokens": 12,
+        },
     )
     subspan["resource"] = prefill["resource"]
     subspan["scopeSpans"][0]["spans"][0]["status"] = {"code": "STATUS_CODE_ERROR"}
