@@ -1558,11 +1558,7 @@ async def evaluate_environment(
 def _candidate_gpu_targets(
     model: ModelSpecBase, workers: List[Worker]
 ) -> List[Tuple[Worker, GPUDeviceStatus]]:
-    return candidate_gpu_targets(
-        model.gpu_selector,
-        workers,
-        worker_selector=getattr(model, "worker_selector", None),
-    )
+    return candidate_gpu_targets(model.gpu_selector, workers)
 
 
 def _resolve_target_vllm_version(
@@ -1586,9 +1582,9 @@ def candidate_gpus(
 ) -> List[GPUDeviceStatus]:
     """The GPUs a deployment could land on.
 
-    Manual GPU selection and ``worker_selector`` narrow this to the eligible
-    devices, so a deployment pinned to one pool or accelerator is not judged
-    by another one elsewhere in the cluster. The GPU-type / backend-framework
+    A manual GPU selection narrows this to the picked devices, so a
+    deployment pinned to one accelerator is not judged by another one
+    elsewhere in the cluster. The label / GPU-type / backend-framework
     filters are not replayed here — they run in ``find_candidate``, further
     down the evaluation.
     """

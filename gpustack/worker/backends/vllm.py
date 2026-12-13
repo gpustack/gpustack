@@ -1435,6 +1435,40 @@ class VLLMServer(InferenceServer):
                 int(gib) if gib.is_integer() else gib
             )
 
+    def _resolve_local_kv_cache_ranks(self) -> int:
+        """Number of local engine ranks sharing this worker's KV cache budget.
+
+        Uses the selected GPU devices when concrete indices are assigned, and
+        falls back to the scheduled whole-card claim count (e.g. Kubernetes
+        InstanceType deployments where ``gpu_indexes`` is None).
+        """
+        selected = self._get_selected_gpu_devices()
+        if selected:
+            return len(selected)
+
+        worker_id = getattr(self._worker, "id", None)
+        instance_worker_id = getattr(self._model_instance, "worker_id", None)
+        if (
+            worker_id is not None
+            and instance_worker_id is not None
+            and worker_id != instance_worker_id
+        ):
+            dservers = getattr(self._model_instance, "distributed_servers", None)
+            subworkers = (
+                dservers.subordinate_workers
+                if dservers and dservers.subordinate_workers
+                else []
+            )
+            for subworker in subworkers:
+                if subworker.worker_id == worker_id:
+                    claim = getattr(subworker, "computed_resource_claim", None)
+                    vram = getattr(claim, "vram", None) if claim else None
+                    if vram:
+                        return max(len(vram), 1)
+                    break
+
+        return self._whole_card_count()
+
     def _resolve_local_kv_cache_bytes(self) -> Optional[int]:
         """Host RAM the local KV cache may occupy on this worker, in bytes.
 
@@ -2100,7 +2134,7 @@ class VLLMServer(InferenceServer):
         extra_config = {}
         ram_bytes = self._resolve_local_kv_cache_bytes()
         if ram_bytes:
-            ranks = len(self._get_selected_gpu_devices()) or 1
+            ranks = self._resolve_local_kv_cache_ranks()
             extra_config["cpu_bytes_to_use_per_rank"] = ram_bytes // ranks
 
         extended = self._model.extended_kv_cache

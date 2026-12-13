@@ -386,39 +386,6 @@ def test_auto_runner_resolution_falls_back_when_runtime_version_is_missing(
     )
 
 
-def test_worker_selector_narrows_local_kv_cache_evaluation_in_mixed_cluster():
-    """Workers excluded by worker_selector must not mask incompatibilities on
-    the selected worker pool."""
-    worker_old = _worker(
-        ("nvidia", None, "12.9"),
-        name="worker-old",
-        labels={"os": "linux", "arch": "amd64", "pool": "old"},
-    )
-    worker_new = _worker(
-        ("nvidia", None, "13.0"),
-        name="worker-new",
-        labels={"os": "linux", "arch": "amd64", "pool": "new"},
-    )
-
-    model_new = _model(
-        _local(),
-        backend_version=None,
-        backend_parameters=["--no-enable-prefix-caching"],
-    )
-    model_new.worker_selector = {"pool": "new"}
-    message = evaluate_local_extended_kv_cache(model_new, [worker_old, worker_new])
-    assert message is not None
-    assert "prefix caching" in message
-
-    model_old = _model(
-        _local(),
-        backend_version=None,
-        backend_parameters=["--no-enable-prefix-caching"],
-    )
-    model_old.worker_selector = {"pool": "old"}
-    assert evaluate_local_extended_kv_cache(model_old, [worker_old, worker_new]) is None
-
-
 @pytest.mark.asyncio
 async def test_blank_backend_version_loads_runner_overrides_as_auto(monkeypatch):
     """An empty-string backend_version is equivalent to Auto (None) and must
