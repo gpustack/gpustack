@@ -766,6 +766,29 @@ async def evaluate_model(
         retiring_by_worker=retiring_by_worker,
     )
 
+    placed_kv_cache_incompatibilities: List[str] = []
+    for cid in list(result.resource_claim_by_cluster_id):
+        incompatibility = await _check_placed_vllm_local_kv_cache(
+            model=model,
+            cluster_workers=workers_by_cluster.get(cid, []),
+            candidate=candidate_by_cluster_id.get(cid),
+            candidates_by_role=group_candidates_by_cluster_id.get(cid),
+            backend_families=backend_families,
+            runner_overrides=runner_overrides,
+        )
+        if incompatibility:
+            placed_kv_cache_incompatibilities.append(incompatibility)
+            result.resource_claim_by_cluster_id.pop(cid, None)
+            role_claims_by_cluster_id.pop(cid, None)
+            candidate_by_cluster_id.pop(cid, None)
+            group_candidates_by_cluster_id.pop(cid, None)
+
+    if not result.resource_claim_by_cluster_id and placed_kv_cache_incompatibilities:
+        result.resource_claim = None
+        result.compatible = False
+        result.compatibility_messages.append(placed_kv_cache_incompatibilities[0])
+        return result
+
     if result.resource_claim_by_cluster_id:
         first_cluster_id = next(iter(result.resource_claim_by_cluster_id))
         result.resource_claim = result.resource_claim_by_cluster_id[first_cluster_id]
@@ -905,6 +928,180 @@ def _cluster_diagnostics(
     # Filter, topology, selector and port messages can describe multiple
     # workers at once. Only publish diagnostics with visible provenance.
     return cached_path_diagnostics(visible)
+
+
+def _narrow_worker_gpus(
+    worker: Worker,
+    gpu_indexes: Optional[List[int]],
+    gpu_type: Optional[str] = None,
+) -> Worker:
+    if not worker.status or not worker.status.gpu_devices:
+        return worker
+    devices = list(worker.status.gpu_devices)
+    if gpu_indexes:
+        selected = set(gpu_indexes)
+        matched = [g for g in devices if g.index in selected]
+        if matched:
+            devices = matched
+    elif gpu_type:
+        matched = [g for g in devices if g.type == gpu_type or g.name == gpu_type]
+        if matched:
+            devices = matched
+    if len(devices) == len(worker.status.gpu_devices):
+        return worker
+    return worker.model_copy(
+        update={"status": worker.status.model_copy(update={"gpu_devices": devices})}
+    )
+
+
+def _placed_workers_for_candidate(
+    candidate: ModelInstanceScheduleCandidate,
+    cluster_workers: List[Worker],
+) -> List[Worker]:
+    placed = [
+        _narrow_worker_gpus(candidate.worker, candidate.gpu_indexes, candidate.gpu_type)
+    ]
+    if candidate.subordinate_workers:
+        workers_by_id = {w.id: w for w in cluster_workers}
+        for sub in candidate.subordinate_workers:
+            sub_worker = workers_by_id.get(sub.worker_id)
+            if sub_worker is not None:
+                placed.append(
+                    _narrow_worker_gpus(sub_worker, sub.gpu_indexes, candidate.gpu_type)
+                )
+    return placed
+
+
+def _placed_vllm_local_cache_checks(
+    model: ModelSpec,
+    cluster_workers: List[Worker],
+    candidate: Optional[ModelInstanceScheduleCandidate],
+    candidates_by_role: Optional[Dict[str, List[ModelInstanceScheduleCandidate]]],
+    backend_families: Mapping[str, str],
+) -> List[Tuple[ModelSpecBase, ModelInstanceScheduleCandidate, List[Worker]]]:
+    """Pair each vLLM local-cache effective spec with its placed worker(s)."""
+    checks: List[Tuple[ModelSpecBase, ModelInstanceScheduleCandidate, List[Worker]]] = (
+        []
+    )
+    if not model.roles:
+        ext = model.extended_kv_cache
+        if (
+            candidate is not None
+            and ext
+            and ext.is_local()
+            and get_backend_family(model, backend_families) == BackendEnum.VLLM
+        ):
+            checks.append(
+                (
+                    model,
+                    candidate,
+                    _placed_workers_for_candidate(candidate, cluster_workers),
+                )
+            )
+        return checks
+
+    if not candidates_by_role:
+        return checks
+
+    projection_input = model.model_copy(
+        update={
+            "name": model.name or "model-evaluation",
+            "owner_principal_id": model.owner_principal_id or _platform_principal_id(),
+        }
+    )
+    for role in model.roles:
+        if role_takes_no_accelerator(model, role.name):
+            continue
+        effective = role_effective_model(projection_input, role.name)
+        ext = effective.extended_kv_cache
+        if (
+            not (ext and ext.is_local())
+            or get_backend_family(effective, backend_families) != BackendEnum.VLLM
+        ):
+            continue
+        for role_candidate in candidates_by_role.get(role.name) or []:
+            checks.append(
+                (
+                    effective,
+                    role_candidate,
+                    _placed_workers_for_candidate(role_candidate, cluster_workers),
+                )
+            )
+    return checks
+
+
+async def _check_placed_vllm_local_kv_cache(
+    *,
+    model: ModelSpec,
+    cluster_workers: List[Worker],
+    candidate: Optional[ModelInstanceScheduleCandidate],
+    candidates_by_role: Optional[Dict[str, List[ModelInstanceScheduleCandidate]]],
+    backend_families: Mapping[str, str],
+    runner_overrides: Optional[List] = None,
+) -> Optional[str]:
+    """Re-verify local vLLM KV cache compatibility against placed devices.
+
+    Pre-placement checks see the unfiltered cluster so they do not duplicate
+    scheduler filters (``worker_selector``, ``gpu_type_selector``, resource
+    fit). Re-running the same local and hybrid checks against the scheduler's
+    selected worker(s) catches mixed-cluster placements that land on an
+    incompatible device or runtime.
+    """
+    checks = _placed_vllm_local_cache_checks(
+        model, cluster_workers, candidate, candidates_by_role, backend_families
+    )
+    if not checks:
+        return None
+
+    hybrid_targets: List[Tuple[ModelSpecBase, Worker, Any]] = []
+    for effective, placed_candidate, placed_workers in checks:
+        for placed_worker in placed_workers:
+            message = evaluate_local_extended_kv_cache(
+                effective, [placed_worker], runner_overrides=runner_overrides
+            )
+            if message:
+                return message
+            if hybrid_verdict_possible(
+                effective,
+                None,
+                backend_family=BackendEnum.VLLM,
+                workers=[placed_worker],
+                runner_overrides=runner_overrides,
+            ):
+                hybrid_targets.append(
+                    (effective, placed_worker, placed_candidate.pretrained_config)
+                )
+
+    if not hybrid_targets:
+        return None
+
+    pretrained_config = next(
+        (cfg for _, _, cfg in hybrid_targets if cfg is not None), None
+    )
+    if pretrained_config is None:
+        try:
+            pretrained_config = await get_pretrained_config_with_workers(
+                model,
+                workers=cluster_workers,
+                backend_family=get_backend_family(model, backend_families),
+            )
+        except Exception as e:
+            logger.debug(
+                f"Skipping placed hybrid-model KV cache check for "
+                f"{model.name or model.readable_source}: {e}"
+            )
+            return None
+
+    if not is_hybrid_attention(pretrained_config):
+        return None
+
+    for effective, placed_worker, _ in hybrid_targets:
+        message = evaluate_local_hybrid_kv_cache(
+            effective, [placed_worker], runner_overrides=runner_overrides
+        )
+        if message:
+            return message
+    return None
 
 
 async def _evaluate_cluster_placements(

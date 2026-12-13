@@ -649,3 +649,102 @@ async def test_a_failed_service_lookup_reports_the_spec_not_the_request(monkeypa
 
     assert result.error is True
     assert "already running" in result.error_message
+
+
+@pytest.mark.asyncio
+async def test_placed_check_refuses_hybrid_model_landed_on_legacy_cuda_in_mixed_cluster(
+    monkeypatch,
+):
+    """In a mixed CUDA 12.9 + CUDA 13.0 cluster, pre-placement evaluation sees
+    CUDA 13.0 and passes, but if placement lands on CUDA 12.9 (e.g. via
+    worker_selector or gpu_type_selector), post-placement verification must
+    refuse the hybrid model."""
+    from gpustack.policies.base import (
+        ComputedResourceClaim,
+        ModelInstanceScheduleCandidate,
+    )
+
+    _patch_config(monkeypatch)
+    worker_old = _worker(
+        "nvidia",
+        runtime_version="12.9",
+        labels={"os": "linux", "arch": "amd64", "pool": "old"},
+    )
+    worker_new = _worker(
+        "nvidia",
+        runtime_version="13.0",
+        labels={"os": "linux", "arch": "amd64", "pool": "new"},
+    )
+    model = _model(_local(), backend_version=None)
+    candidate_old = ModelInstanceScheduleCandidate(
+        worker=worker_old,
+        gpu_indexes=[0],
+        computed_resource_claim=ComputedResourceClaim(vram={0: 10**9}),
+    )
+    candidate_new = ModelInstanceScheduleCandidate(
+        worker=worker_new,
+        gpu_indexes=[0],
+        computed_resource_claim=ComputedResourceClaim(vram={0: 10**9}),
+    )
+
+    # Placed on CUDA 12.9 -> resolves to 0.32.0 (LMCacheConnectorV1) -> refused.
+    message = await evaluator._check_placed_vllm_local_kv_cache(
+        model=model,
+        cluster_workers=[worker_old, worker_new],
+        candidate=candidate_old,
+        candidates_by_role=None,
+        backend_families={},
+    )
+    assert message is not None
+    assert "cannot run with the local extended KV cache" in message
+
+    # Placed on CUDA 13.0 -> resolves to 0.34.0 (SimpleCPUOffloadConnector) -> allowed.
+    assert (
+        await evaluator._check_placed_vllm_local_kv_cache(
+            model=model,
+            cluster_workers=[worker_old, worker_new],
+            candidate=candidate_new,
+            candidates_by_role=None,
+            backend_families={},
+        )
+        is None
+    )
+
+
+@pytest.mark.asyncio
+async def test_placed_check_refuses_prefix_caching_conflict_on_placed_cuda_13():
+    """In a mixed CUDA 12.9 + CUDA 13.0 cluster with --no-enable-prefix-caching,
+    placement onto CUDA 13.0 (0.34.0, SimpleCPUOffloadConnector) must be
+    refused even though CUDA 12.9 exists elsewhere in the cluster."""
+    from gpustack.policies.base import (
+        ComputedResourceClaim,
+        ModelInstanceScheduleCandidate,
+    )
+
+    worker_old = _worker(
+        "nvidia",
+        runtime_version="12.9",
+        labels={"os": "linux", "arch": "amd64"},
+    )
+    worker_new = _worker(
+        "nvidia",
+        runtime_version="13.0",
+        labels={"os": "linux", "arch": "amd64"},
+    )
+    model = _model(_local(), backend_version=None)
+    model.backend_parameters = ["--no-enable-prefix-caching"]
+    candidate_new = ModelInstanceScheduleCandidate(
+        worker=worker_new,
+        gpu_indexes=[0],
+        computed_resource_claim=ComputedResourceClaim(vram={0: 10**9}),
+    )
+
+    message = await evaluator._check_placed_vllm_local_kv_cache(
+        model=model,
+        cluster_workers=[worker_old, worker_new],
+        candidate=candidate_new,
+        candidates_by_role=None,
+        backend_families={},
+    )
+    assert message is not None
+    assert "prefix caching" in message
