@@ -131,7 +131,7 @@
         "derived_max_seq_len": 1048576,
         "vision_num_attention_heads": null,
         "moe_num_experts": 256,
-        "hybrid_attention": true
+        "hybrid_attention": false
       }
     },
     {
