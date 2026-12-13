@@ -748,3 +748,161 @@ async def test_placed_check_refuses_prefix_caching_conflict_on_placed_cuda_13():
     )
     assert message is not None
     assert "prefix caching" in message
+
+
+@pytest.mark.asyncio
+async def test_placed_check_narrows_mixed_device_subordinate_by_gpu_type_and_index(
+    monkeypatch,
+):
+    """A subordinate worker holding both cuda:0 (12.9) and rocm:0 (7.2) must
+    filter by (gpu_type, index) so an unselected rocm:0 does not mask the
+    incompatible cuda:0 for a hybrid-attention model."""
+    from gpustack.policies.base import (
+        ComputedResourceClaim,
+        ModelInstanceScheduleCandidate,
+    )
+    from gpustack.schemas.models import ModelInstanceSubordinateWorker
+    from gpustack.schemas.workers import GPUDeviceStatus, Worker, WorkerStatus
+
+    _patch_config(monkeypatch)
+    main_worker = Worker(
+        id=1,
+        name="worker-main",
+        labels={"os": "linux", "arch": "amd64"},
+        status=WorkerStatus(
+            gpu_devices=[
+                GPUDeviceStatus(
+                    vendor="nvidia",
+                    type="cuda",
+                    index=0,
+                    name="GPU",
+                    runtime_version="13.0",
+                )
+            ]
+        ),
+    )
+    sub_worker = Worker(
+        id=2,
+        name="worker-sub",
+        labels={"os": "linux", "arch": "amd64"},
+        status=WorkerStatus(
+            gpu_devices=[
+                GPUDeviceStatus(
+                    vendor="nvidia",
+                    type="cuda",
+                    index=0,
+                    name="GPU",
+                    runtime_version="12.9",
+                ),
+                GPUDeviceStatus(
+                    vendor="amd",
+                    type="rocm",
+                    index=0,
+                    name="GPU",
+                    runtime_version="7.2",
+                ),
+            ]
+        ),
+    )
+    model = _model(_local(), backend_version=None)
+    candidate = ModelInstanceScheduleCandidate(
+        worker=main_worker,
+        gpu_type="cuda",
+        gpu_indexes=[0],
+        computed_resource_claim=ComputedResourceClaim(vram={0: 10**9}),
+        subordinate_workers=[
+            ModelInstanceSubordinateWorker(
+                worker_id=2,
+                gpu_type="cuda",
+                gpu_indexes=[0],
+                computed_resource_claim=ComputedResourceClaim(vram={0: 10**9}),
+            )
+        ],
+    )
+
+    message = await evaluator._check_placed_vllm_local_kv_cache(
+        model=model,
+        cluster_workers=[main_worker, sub_worker],
+        candidate=candidate,
+        candidates_by_role=None,
+        backend_families={},
+    )
+    assert message is not None
+    assert "cannot run with the local extended KV cache" in message
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "backend_parameters, backend_version, blocked",
+    [
+        # Dual-node Ascend 910B (1 card each), default mp executor -> auto PP=2.
+        (None, "0.32.0", True),
+        # Explicit Ray executor with no explicit tp/pp/dp -> auto PP=2.
+        (["--distributed-executor-backend", "ray"], "0.32.0", True),
+        # Explicit TP=2 on mp -> PP=1 (allowed).
+        (["--tensor-parallel-size", "2"], "0.32.0", False),
+        # Version >= 0.33.0 allows auto PP=2.
+        (None, "0.33.0", False),
+    ],
+)
+async def test_placed_check_enforces_auto_derived_multinode_pp(
+    backend_parameters, backend_version, blocked
+):
+    """Multi-node placements that auto-derive PP > 1 without explicit --pp
+    must enforce the vLLM >= 0.33.0 PP safety floor in post-placement checks."""
+    from gpustack.policies.base import (
+        ComputedResourceClaim,
+        ModelInstanceScheduleCandidate,
+    )
+    from gpustack.schemas.models import ModelInstanceSubordinateWorker
+    from gpustack.schemas.workers import GPUDeviceStatus, Worker, WorkerStatus
+
+    def _ascend_worker(wid: int) -> Worker:
+        return Worker(
+            id=wid,
+            name=f"worker-{wid}",
+            labels={"os": "linux", "arch": "arm64"},
+            status=WorkerStatus(
+                gpu_devices=[
+                    GPUDeviceStatus(
+                        vendor="ascend",
+                        type="cann",
+                        index=0,
+                        name="Ascend910B3",
+                        arch_family="Ascend910B3",
+                        runtime_version="9.2",
+                    )
+                ]
+            ),
+        )
+
+    w1, w2 = _ascend_worker(1), _ascend_worker(2)
+    model = _model(_local(), backend_version=backend_version)
+    model.backend_parameters = backend_parameters
+    candidate = ModelInstanceScheduleCandidate(
+        worker=w1,
+        gpu_type="cann",
+        gpu_indexes=[0],
+        computed_resource_claim=ComputedResourceClaim(vram={0: 10**9}),
+        subordinate_workers=[
+            ModelInstanceSubordinateWorker(
+                worker_id=2,
+                gpu_type="cann",
+                gpu_indexes=[0],
+                computed_resource_claim=ComputedResourceClaim(vram={0: 10**9}),
+            )
+        ],
+    )
+
+    message = await evaluator._check_placed_vllm_local_kv_cache(
+        model=model,
+        cluster_workers=[w1, w2],
+        candidate=candidate,
+        candidates_by_role=None,
+        backend_families={},
+    )
+    if blocked:
+        assert message is not None
+        assert "0.33.0" in message
+    else:
+        assert message is None

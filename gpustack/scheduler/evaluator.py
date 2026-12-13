@@ -124,7 +124,12 @@ from gpustack.utils.gpu import (
     compare_compute_capability,
 )
 from gpustack.scheduler.offer_slot import _stand_in_for
-from gpustack.utils.command import flatten_to_argv
+from gpustack.utils.command import flatten_to_argv, resolve_executor_backend
+from gpustack.utils.vllm_topology import (
+    parse_user_parallelism,
+    validate_multinode_topology,
+    vllm_lb_mode,
+)
 from gpustack.utils.context_length import (
     MIN_CONTEXT_LENGTH,
     estimate_available_kv_bytes_per_gpu,
@@ -938,13 +943,13 @@ def _narrow_worker_gpus(
     if not worker.status or not worker.status.gpu_devices:
         return worker
     devices = list(worker.status.gpu_devices)
+    if gpu_type:
+        matched = [g for g in devices if g.type == gpu_type or g.name == gpu_type]
+        if matched:
+            devices = matched
     if gpu_indexes:
         selected = set(gpu_indexes)
         matched = [g for g in devices if g.index in selected]
-        if matched:
-            devices = matched
-    elif gpu_type:
-        matched = [g for g in devices if g.type == gpu_type or g.name == gpu_type]
         if matched:
             devices = matched
     if len(devices) == len(worker.status.gpu_devices):
@@ -966,10 +971,72 @@ def _placed_workers_for_candidate(
         for sub in candidate.subordinate_workers:
             sub_worker = workers_by_id.get(sub.worker_id)
             if sub_worker is not None:
+                sub_gpu_type = sub.gpu_type or candidate.gpu_type
                 placed.append(
-                    _narrow_worker_gpus(sub_worker, sub.gpu_indexes, candidate.gpu_type)
+                    _narrow_worker_gpus(sub_worker, sub.gpu_indexes, sub_gpu_type)
                 )
     return placed
+
+
+def _candidate_node_gpu_count(gpu_indexes: Optional[List[int]], claim) -> int:
+    if gpu_indexes:
+        return len(gpu_indexes)
+    vram = getattr(claim, "vram", None) if claim else None
+    if vram:
+        return len(vram)
+    return 1
+
+
+def _candidate_has_pipeline_parallel(
+    effective: ModelSpecBase,
+    candidate: ModelInstanceScheduleCandidate,
+    placed_workers: List[Worker],
+    runner_overrides: Optional[List] = None,
+) -> bool:
+    """Whether the placed candidate uses pipeline parallelism (explicit or auto)."""
+    backend_parameters = getattr(effective, "backend_parameters", None)
+    if has_vllm_pipeline_parallel(backend_parameters):
+        return True
+    if not candidate.subordinate_workers:
+        return False
+    if vllm_lb_mode(backend_parameters) == "multi_port_external":
+        return False
+
+    resolved_version = get_engine_version(effective)
+    if (
+        not resolved_version
+        and placed_workers
+        and placed_workers[0].status
+        and placed_workers[0].status.gpu_devices
+    ):
+        resolved_version = _resolve_target_vllm_version(
+            effective,
+            placed_workers[0],
+            placed_workers[0].status.gpu_devices[0],
+            runner_overrides,
+        )
+
+    executor = resolve_executor_backend(
+        backend_parameters, resolved_version, getattr(effective, "image_name", None)
+    )
+    user = parse_user_parallelism(backend_parameters, last_wins=True)
+    if executor == "mp":
+        gpu_per_node = [
+            _candidate_node_gpu_count(
+                candidate.gpu_indexes, candidate.computed_resource_claim
+            ),
+            *(
+                _candidate_node_gpu_count(sub.gpu_indexes, sub.computed_resource_claim)
+                for sub in candidate.subordinate_workers
+            ),
+        ]
+        try:
+            return validate_multinode_topology(gpu_per_node, user).pp > 1
+        except ValueError:
+            return False
+
+    # Ray multi-node fallback derives pp >= nnodes (> 1) when user omits tp/pp/dp.
+    return user.tp is None and user.pp is None and user.dp is None
 
 
 def _placed_vllm_local_cache_checks(
@@ -1055,9 +1122,15 @@ async def _check_placed_vllm_local_kv_cache(
 
     hybrid_targets: List[Tuple[ModelSpecBase, Worker, Any]] = []
     for effective, placed_candidate, placed_workers in checks:
+        pipeline_parallel = _candidate_has_pipeline_parallel(
+            effective, placed_candidate, placed_workers, runner_overrides
+        )
         for placed_worker in placed_workers:
             message = evaluate_local_extended_kv_cache(
-                effective, [placed_worker], runner_overrides=runner_overrides
+                effective,
+                [placed_worker],
+                runner_overrides=runner_overrides,
+                pipeline_parallel=pipeline_parallel,
             )
             if message:
                 return message
@@ -1793,6 +1866,7 @@ def evaluate_local_extended_kv_cache(
     workers: List[Worker],
     *,
     runner_overrides: Optional[List] = None,
+    pipeline_parallel: Optional[bool] = None,
 ) -> Optional[str]:
     """Why no GPU the deployment could land on runs vLLM's local extended
     KV cache.
@@ -1810,7 +1884,8 @@ def evaluate_local_extended_kv_cache(
     # enforced before deployment.
     disaggregation = getattr(model, "disaggregation", None)
     backend_parameters = getattr(model, "backend_parameters", None)
-    pipeline_parallel = has_vllm_pipeline_parallel(backend_parameters)
+    if pipeline_parallel is None:
+        pipeline_parallel = has_vllm_pipeline_parallel(backend_parameters)
     prefix_caching_disabled = is_vllm_prefix_caching_disabled(backend_parameters)
 
     def unsupported_reason(worker: Worker, gpu: GPUDeviceStatus) -> Optional[str]:
