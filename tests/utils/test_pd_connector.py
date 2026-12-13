@@ -34,7 +34,7 @@ def test_connector_agrees_before_and_after_transformers_expands_layer_types(
     model, expected
 ):
     catalog = Path(__file__).parents[1] / "fixtures" / "model_configs" / "catalog"
-    raw = json.loads((catalog / f"{model}.json").read_text())
+    raw = json.loads((catalog / f"{model}.json").read_text(encoding="utf-8"))
 
     assert pd_connector_variant(raw) == expected
     assert pd_connector_variant(safe_pretrained_config_from_dict(raw)) == expected
