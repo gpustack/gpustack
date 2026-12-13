@@ -42,6 +42,7 @@ from gpustack.utils.envs import (
     is_reserved_benchmark_env_key,
     sanitize_env,
 )
+from gpustack.utils.network import format_url_host, join_host_port
 from gpustack_runtime.logging import setup_logging as setup_runtime_logging
 from gpustack_runtime import envs as runtime_envs
 from gpustack_runtime.deployer import ContainerFile, ContainerMount
@@ -257,7 +258,11 @@ class BenchmarkRunner:
 
             self._benchmark_dir = self._config.benchmark_dir
             self._model_path = local_snapshot.resolved_path
-            self._model_endpoint = f"http://{instance_snapshot.worker_ip}:{instance_snapshot.ports[0] if instance_snapshot.ports else ''}"
+            self._model_endpoint = (
+                f"http://{join_host_port(instance_snapshot.worker_ip, instance_snapshot.ports[0])}"
+                if instance_snapshot.ports
+                else f"http://{format_url_host(instance_snapshot.worker_ip)}:"
+            )
             self._model_backend_parameters = instance_snapshot.backend_parameters
             self._trust_remote_code = _snapshot_trust_remote_code(
                 local_snapshot, instance_snapshot

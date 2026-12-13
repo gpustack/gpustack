@@ -154,7 +154,6 @@ from gpustack.server.cache_provider_catalog import (
 )
 from gpustack.validation.pd.pairing import undecidable_factors
 from gpustack.utils.envs import should_skip_model_evaluation
-from gpustack.utils.pd_router_command import router_peer_url_host
 from gpustack.utils.hub import is_mmproj_file
 from gpustack.server.pd import membership as pd_membership
 from gpustack.server.pd.membership import outcome_for as membership_outcome_for
@@ -1654,7 +1653,9 @@ class CacheServiceController:
             worker = await Worker.one_by_id(session, instance.worker_id)
             if worker is None or not worker.ip:
                 continue
-            addresses[name] = f"{worker.ip}:{instance.port}"
+            from gpustack.utils.network import join_host_port
+
+            addresses[name] = join_host_port(worker.ip, instance.port)
         return addresses
 
     async def _desired_component_workers(
@@ -5129,10 +5130,10 @@ async def _reconcile_dynamic_router_membership(
         # that worker's model instances. Off the tunnel the server dials the
         # worker itself, where the address it has to use is the one the worker
         # publishes for outside access rather than the one it sees itself at.
+        from gpustack.utils.network import join_host_port
+
         host, proxy, proxy_token = await _router_dial(session, router_instance)
-        address = (
-            f"{router_peer_url_host(host)}:{router_instance.port}" if host else None
-        )
+        address = join_host_port(host, router_instance.port) if host else None
         model_identity = (model.id, getattr(model, "updated_at", None))
         router_identity = (
             router_instance.id,

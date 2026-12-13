@@ -15,7 +15,6 @@ from prometheus_client import CollectorRegistry
 from gpustack.utils.inference_backend import backend_family_from_definition
 from gpustack.client.generated_clientset import ClientSet
 from gpustack.utils.command import find_parameter
-from gpustack.utils.pd_router_command import router_peer_url_host
 from gpustack.utils.motor_kv_conductor import KV_CONDUCTOR_ROLE, kv_conductor_host
 from gpustack.worker.kv_conductor_metrics import add_kv_conductor_metric
 from gpustack.worker.motor_router_metrics import add_motor_router_metric
@@ -31,6 +30,7 @@ from gpustack.utils.model_instance_workers import (
     model_instance_metrics_sources,
 )
 from gpustack.schemas.inference_backend import is_built_in_backend
+from gpustack.utils.network import join_host_port
 from gpustack.worker.inference_backend_manager import InferenceBackendManager
 from gpustack.worker.runtime_metrics_client import (
     Config as RunTimeMetricsClientConfig,
@@ -301,7 +301,7 @@ class RuntimeMetricsAggregator:
                 versions[mi.id] = self._runtime_version_cache[key]
             else:
                 versions[mi.id] = mi.backend_version
-                api = f"{router_peer_url_host(context.host)}:{source.api_port}"
+                api = join_host_port(context.host, source.api_port)
                 pending.setdefault(context.runtime_family, {})[api] = (mi, key)
         # Probe each runtime concurrently within one shared batch deadline.
         probes = {api: runtime for runtime, items in pending.items() for api in items}
@@ -344,8 +344,8 @@ class RuntimeMetricsAggregator:
         if model_instance.role == "router":
             return model_instance.backend_version
 
-        api_endpoint = api_endpoint or (
-            f"{router_peer_url_host(model_instance.worker_ip)}:{_api_port(model_instance)}"
+        api_endpoint = api_endpoint or join_host_port(
+            model_instance.worker_ip, _api_port(model_instance)
         )
         if api_endpoint != endpoint:
             # Version APIs belong to the API listener, which can use a different
@@ -455,9 +455,7 @@ class RuntimeMetricsAggregator:
                         mi.pid,
                         mi.spec_digest,
                     )
-                endpoint = (
-                    f"{router_peer_url_host(self._worker.ip)}:{source.metrics_port}"
-                )
+                endpoint = join_host_port(self._worker.ip, source.metrics_port)
                 if endpoint in conflicting:
                     continue
                 context = _RuntimeMetricsEndpoint(
