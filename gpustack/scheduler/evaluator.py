@@ -124,8 +124,9 @@ from gpustack.utils.gpu import (
     compare_compute_capability,
 )
 from gpustack.scheduler.offer_slot import _stand_in_for
-from gpustack.utils.command import flatten_to_argv, resolve_executor_backend
+from gpustack.utils.command import flatten_to_argv
 from gpustack.utils.vllm_topology import (
+    model_executor_backend,
     parse_user_parallelism,
     validate_multinode_topology,
     vllm_lb_mode,
@@ -1016,9 +1017,12 @@ def _candidate_has_pipeline_parallel(
             runner_overrides,
         )
 
-    executor = resolve_executor_backend(
-        backend_parameters, resolved_version, getattr(effective, "image_name", None)
+    executor_model = (
+        effective.model_copy(update={"backend_version": resolved_version})
+        if resolved_version and not get_engine_version(effective)
+        else effective
     )
+    executor = model_executor_backend(executor_model)
     user = parse_user_parallelism(backend_parameters, last_wins=True)
     if executor == "mp":
         gpu_per_node = [

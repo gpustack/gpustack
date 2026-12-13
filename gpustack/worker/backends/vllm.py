@@ -2389,7 +2389,7 @@ def get_auto_parallelism_arguments(
         return derived
 
     parallelism = find_parameter(
-        backend_parameters,
+        normalize_vllm_parameters(backend_parameters),
         [
             "tensor-parallel-size",
             "tp",
@@ -2398,6 +2398,7 @@ def get_auto_parallelism_arguments(
             "data-parallel-size",
             "dp",
         ],
+        tokenized=True,
     )
 
     if parallelism is not None:

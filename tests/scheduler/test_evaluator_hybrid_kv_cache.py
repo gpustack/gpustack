@@ -835,12 +835,37 @@ async def test_placed_check_narrows_mixed_device_subordinate_by_gpu_type_and_ind
 @pytest.mark.parametrize(
     "backend_parameters, backend_version, blocked",
     [
-        # Dual-node Ascend 910B (1 card each), default mp executor -> auto PP=2.
+        # Dual-node Ascend 910B (1 card each): 0.32.0 defaults to Ray -> auto PP=2.
         (None, "0.32.0", True),
         # Explicit Ray executor with no explicit tp/pp/dp -> auto PP=2.
         (["--distributed-executor-backend", "ray"], "0.32.0", True),
-        # Explicit TP=2 on mp -> PP=1 (allowed).
+        # Explicit MP on 2x1 cards with no parallelism flags derives DP=2, PP=1.
+        (["--distributed-executor-backend", "mp"], "0.32.0", False),
+        # Underscore alias and last-wins executor precedence match worker behavior.
+        (["--distributed_executor_backend=mp"], "0.32.0", False),
+        (
+            [
+                "--distributed-executor-backend",
+                "ray",
+                "--distributed-executor-backend",
+                "mp",
+            ],
+            "0.32.0",
+            False,
+        ),
+        (
+            [
+                "--distributed-executor-backend",
+                "mp",
+                "--distributed-executor-backend",
+                "ray",
+            ],
+            "0.32.0",
+            True,
+        ),
+        # Explicit TP=2 (hyphen or underscore) skips auto PP -> PP=1.
         (["--tensor-parallel-size", "2"], "0.32.0", False),
+        (["--tensor_parallel_size=2"], "0.32.0", False),
         # Version >= 0.33.0 allows auto PP=2.
         (None, "0.33.0", False),
     ],

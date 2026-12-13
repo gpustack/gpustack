@@ -2391,6 +2391,35 @@ def test_vllm_local_kv_cache_user_prefix_caching_flag_overrides_run_command():
 
 
 @pytest.mark.parametrize(
+    "backend_parameters",
+    [
+        ["--tensor_parallel_size=2"],
+        ["--data_parallel_size=2"],
+    ],
+)
+def test_vllm_auto_parallelism_respects_underscore_aliases_on_ray(backend_parameters):
+    """Underscore parallelism aliases prevent Ray auto-parallelism from
+    injecting a duplicate TP/PP pair that disagrees with evaluator checks."""
+    from gpustack.worker.backends.vllm import get_auto_parallelism_arguments
+
+    instance = types.SimpleNamespace(
+        gpu_indexes=[0],
+        distributed_servers=types.SimpleNamespace(
+            subordinate_workers=[types.SimpleNamespace(gpu_indexes=[0])]
+        ),
+    )
+    assert (
+        get_auto_parallelism_arguments(
+            backend_parameters,
+            instance,
+            is_distributed=True,
+            executor_backend="ray",
+        )
+        == []
+    )
+
+
+@pytest.mark.parametrize(
     "backend_name,version,inject",
     [
         ("community-vllm", "nightly", True),
