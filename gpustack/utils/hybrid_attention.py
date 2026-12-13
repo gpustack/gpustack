@@ -24,12 +24,13 @@ to read the block size a hybrid model needs it configured for."""
 STANDARD_ATTENTION_LAYER_TYPES = {
     "attention",
     "full_attention",
+    "indexed_attention",
     "sliding_attention",
     "chunked_attention",
 }
 """Layer kinds that page like ordinary attention. Gemma 3's sliding window
-and gpt-oss's alternation make those models hybrid in the loose sense and
-need none of this: every layer still holds one KV pair per token."""
+and gpt-oss's alternation still cache by token. GLM-5's sparse attention
+indexes cached tokens without maintaining a recurrent state."""
 
 _LAYER_TYPE_ATTRS = ("layer_types", "layers_block_type")
 """Where a config spells out its per-layer composition. The two names are
