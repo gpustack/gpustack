@@ -2685,6 +2685,11 @@ def test_is_ascend_310p(name, devices, expected):
             [_gpu("ascend", "Ascend950PR"), _gpu("ascend", "Ascend910B4")],
             False,
         ),
+        (
+            "Ascend with missing arch_family",
+            [_gpu("ascend", None)],
+            False,
+        ),
     ],
 )
 def test_is_ascend_a5(name, devices, expected):
