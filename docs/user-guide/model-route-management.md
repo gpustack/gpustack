@@ -48,6 +48,8 @@ Route requests of the same session to the same target, keeping prompt caches war
 
 - `Session Keys (Ordered, First Match Wins)` — ordered chain of key sources; the first one that yields a value wins. Each entry is either a request `Header` (e.g. `session-id`) or a `Body Key` (e.g. `prompt_cache_key`). At least one session key is required when session affinity is enabled.
 
+By default, the gateway checks body keys only on paths ending in `/responses` or `/messages`. On `/v1/chat/completions`, `prompt_cache_key` alone cannot keep a session on the same target. Add `session-id` as a `Header` in the key chain and send the same `session-id` value with every request in the session.
+
 #### Least Inflight Request
 
 Score targets by their number of inflight requests and prefer routing requests to the target with the fewest inflight requests.
