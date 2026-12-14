@@ -474,6 +474,26 @@ def test_read_safetensors_local_headers(tmp_path, data, error):
         read_safetensors_tensors(model, ".engram.embed.")
 
 
+def test_read_safetensors_local_skips_directories(tmp_path):
+    """Only files in the model directory are read as shards."""
+    write_shards(tmp_path, {"model-1.safetensors": safetensors_bytes(ENGRAM)})
+    (tmp_path / "nested.safetensors").mkdir()
+    model = Model(source=SourceEnum.LOCAL_PATH, local_path=str(tmp_path))
+    assert read_safetensors_tensors(model, ".engram.embed.") == ENGRAM
+
+
+def test_read_safetensors_missing_indexed_shard(tmp_path):
+    """Table shards listed in the index but absent fail instead of undercounting."""
+    files = {
+        "model-2.safetensors": safetensors_bytes(SHARDS["model-2.safetensors"]),
+        "model.safetensors.index.json": json.dumps(INDEX).encode(),
+    }
+    write_shards(tmp_path, files)
+    model = Model(source=SourceEnum.LOCAL_PATH, local_path=str(tmp_path))
+    with pytest.raises(FileNotFoundError, match="model-1.safetensors"):
+        read_safetensors_tensors(model, ".engram.embed.")
+
+
 @pytest.mark.parametrize(
     "status, data, error",
     [

@@ -254,7 +254,9 @@ async def get_model_weight_size(
 @router.get("/files/safetensors-tensors")
 async def read_safetensors_tensors(
     path: str = Query(..., description="Model directory path"),
-    marker: str = Query(..., description="Substring of dot-prefixed tensor names"),
+    marker: str = Query(
+        ..., min_length=1, description="Substring of dot-prefixed tensor names"
+    ),
 ):
     """
     Read the dtype and data_offsets of matching tensors from the safetensors

@@ -8,7 +8,7 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import Callable, Dict, Iterable, List, Optional, Any, Tuple
 from pathlib import Path
 import fnmatch
-from threading import Lock
+from threading import Lock, local
 from functools import cache
 from huggingface_hub import HfFileSystem
 from huggingface_hub.utils import validate_repo_id
@@ -532,6 +532,12 @@ def _read_safetensors_shards(
                 for tensor, shard in weight_map.items()
                 if isinstance(shard, str) and marker in f".{tensor}"
             }
+            # A partial set of table shards would understate the tables.
+            missing = matched - set(names)
+            if missing:
+                raise FileNotFoundError(
+                    f"Indexed safetensors shards not found: {sorted(missing)}"
+                )
             names = [name for name in names if name in matched]
     tensors = {}
     with ThreadPoolExecutor(max_workers=16) as executor:
@@ -545,7 +551,10 @@ def read_local_safetensors_tensors(path: str, marker: str) -> Dict[str, Dict[str
     Read the dtype and data_offsets of tensors in the safetensors files of a
     local directory, see read_safetensors_tensors.
     """
-    names = os.listdir(path)
+    # isfile follows symlinks, as in Hugging Face cache snapshots.
+    names = [
+        name for name in os.listdir(path) if os.path.isfile(os.path.join(path, name))
+    ]
 
     def read_index() -> Any:
         if SAFETENSORS_INDEX not in names:
@@ -605,7 +614,8 @@ def read_safetensors_tensors(
                 return None
             return read_repo_file_content(model, SAFETENSORS_INDEX, token)
 
-        with requests.Session() as session:
+        sessions: List[requests.Session] = []
+        try:
             if model.source == SourceEnum.HUGGING_FACE:
                 api = HfApi(token=token)
 
@@ -618,10 +628,20 @@ def read_safetensors_tensors(
                     return _match_safetensors_tensors(header, name, marker)
 
             else:
-                session.cookies.update(HubApi().get_cookies() or {})
+                cookies = HubApi().get_cookies() or {}
+                # requests.Session is not thread-safe, so each reader thread has one.
+                thread_local = local()
+
+                def get_session() -> requests.Session:
+                    if not hasattr(thread_local, "session"):
+                        thread_local.session = requests.Session()
+                        thread_local.session.cookies.update(cookies)
+                        sessions.append(thread_local.session)
+                    return thread_local.session
 
                 def read_header(name: str) -> Dict[str, Dict[str, Any]]:
                     url = get_file_download_url(repo_id, name, "master")
+                    session = get_session()
                     return _parse_safetensors_header(
                         lambda start, end: _read_model_scope_range(
                             session, url, name, start, end
@@ -631,6 +651,9 @@ def read_safetensors_tensors(
                     )
 
             tensors = _read_safetensors_shards(names, read_index, read_header, marker)
+        finally:
+            for session in sessions:
+                session.close()
         save_cache(SAFETENSORS_TENSORS_CACHE_DIR, cache_key, json.dumps(tensors))
     return tensors
 

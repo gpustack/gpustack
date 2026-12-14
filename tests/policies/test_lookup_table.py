@@ -2636,9 +2636,18 @@ QWEN_ARGS = ["--quantization=ascend"]
         (BackendEnum.VLLM, DEEPSEEK_ASCEND, VLLM_DEEPSEEK, ENGRAM, 188),
         (BackendEnum.VLLM, QWEN_ASCEND, QWEN_ARGS, PLE, 95),
         (BackendEnum.VLLM, QWEN_ASCEND, [*QWEN_ARGS, "--dtype=bfloat16"], PLE, 95),
+        (BackendEnum.VLLM, QWEN_ASCEND, [*QWEN_ARGS, "--dtype=BFloat16"], PLE, 95),
+        (BackendEnum.VLLM, QWEN_ASCEND, [*QWEN_ARGS, "--dtype=Auto"], PLE, 95),
         (BackendEnum.SGLANG, QWEN_ASCEND, QWEN_ARGS, PLE, 95),
     ],
-    ids=["vllm_deepseek_w4a8", "vllm_qwen", "vllm_qwen_bfloat16", "sglang_qwen"],
+    ids=[
+        "vllm_deepseek_w4a8",
+        "vllm_qwen",
+        "vllm_qwen_bfloat16",
+        "vllm_qwen_bfloat16_mixed_case",
+        "vllm_qwen_auto_mixed_case",
+        "sglang_qwen",
+    ],
 )
 async def test_ascend_lookup_tables_move_from_vram_to_ram(
     config, backend, checkpoint, args, tensors, table_gib, caplog

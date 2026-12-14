@@ -356,7 +356,9 @@ async def estimate_offloaded_lookup_bytes_from_weights(
     except (ValueError, TypeError, KeyError):
         _warn_unestimated(model)
         return 0
-    runtime_dtype = find_last_parameter(model.backend_parameters, ["dtype"])
+    runtime_dtype = (
+        find_last_parameter(model.backend_parameters, ["dtype"]) or "auto"
+    ).lower()
     try:
         # A timed-out read keeps running and caches its result for later passes.
         tensors = await asyncio.wait_for(
@@ -372,7 +374,7 @@ async def estimate_offloaded_lookup_bytes_from_weights(
             # The VRAM estimate deducts stored bytes and does not rescale to --dtype.
             if (
                 element
-                and runtime_dtype not in (None, "auto")
+                and runtime_dtype != "auto"
                 and _dtype_bytes(runtime_dtype) != element
             ):
                 raise ValueError("Runtime table precision differs from the checkpoint")
@@ -569,7 +571,7 @@ def _estimate_ple(
 
 def _dtype_bytes(dtype: Any) -> int:
     sizes = {"float16": 2, "half": 2, "bfloat16": 2, "float32": 4, "float": 4}
-    name = str(dtype).removeprefix("torch.")
+    name = str(dtype).lower().removeprefix("torch.")
     if name not in sizes:
         raise ValueError("Unknown table precision")
     return sizes[name]
@@ -606,7 +608,11 @@ def _ple_bytes_per_parameter(
     )
     size = _dtype_bytes(dtype)
     runtime_dtype = find_last_parameter(model.backend_parameters, ["dtype"])
-    if runtime_dtype not in (None, "auto") and _dtype_bytes(runtime_dtype) != size:
+    if (
+        runtime_dtype is not None
+        and runtime_dtype.lower() != "auto"
+        and _dtype_bytes(runtime_dtype) != size
+    ):
         raise ValueError("Runtime table precision differs from the checkpoint")
     return size
 
