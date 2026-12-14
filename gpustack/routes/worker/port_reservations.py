@@ -63,9 +63,13 @@ def _availability(
             if tracked is not None
             else None
         )
+        own_model_restart_count = (
+            (tracked.restart_count or 0) if tracked is not None else None
+        )
         runtime_busy, pending_cleanup = manager._port_reservations.runtime_ports(
             model_instance_id=instance_id,
             own_model_workloads=own_model_workloads,
+            own_model_restart_count=own_model_restart_count,
         )
         busy.update(runtime_busy)
     # Claims recheck occupancy under the lock; the advisory socket scan must
