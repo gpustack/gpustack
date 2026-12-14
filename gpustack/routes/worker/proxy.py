@@ -99,28 +99,50 @@ async def _stream_body(
     of seconds means the upstream is wedged: a healthy engine emits tokens
     continuously. When the gap is exceeded the headers are long committed, so
     the stall is reported as a terminal in-stream error rather than by dropping
-    the connection, which would look exactly like a truncated generation.
+    the connection, which would look exactly like a truncated generation. A
+    value of ``0`` or less disables the budget: an engine may stay silent for
+    the whole time it spends generating a long tool-call argument, leaving the
+    request-wide ``PROXY_TIMEOUT`` as the only bound. ``None`` is a non-streaming
+    response, where no idle bound exists in the first place and nothing
+    meaningful can be appended to a half-delivered body, so the connection
+    breaks instead.
 
     Anything other than a timeout (upstream reset, for one) propagates as
     before.
     """
+    # ``None`` and a non-positive value both leave the read unbounded, but only
+    # the latter is a stream that can carry a terminal error event.
+    streaming = idle_timeout is not None
+    budget = idle_timeout if idle_timeout is not None and idle_timeout > 0 else None
+    loop = asyncio.get_running_loop()
     if first_chunk is not None:
         yield first_chunk
     while True:
+        started = loop.time()
         try:
-            if idle_timeout is None:
-                # Non-streaming response: no idle bound applies, and nothing
-                # meaningful can be appended to a half-delivered JSON body, so
-                # keep the existing behavior of letting the connection break.
+            if budget is None:
                 yield await body_iter.__anext__()
             else:
-                yield await asyncio.wait_for(body_iter.__anext__(), idle_timeout)
+                yield await asyncio.wait_for(body_iter.__anext__(), budget)
         except StopAsyncIteration:
             return
         except (asyncio.TimeoutError, TimeoutError):
+            # The request-wide ceiling surfaces as the same plain TimeoutError
+            # as this budget does, so the elapsed wait is what distinguishes an
+            # upstream that stopped sending from one that merely ran long.
+            if budget is not None and loop.time() - started >= budget:
+                cause = f"stopped sending data for {budget}s"
+            else:
+                cause = f"exceeded the {envs.PROXY_TIMEOUT}s request timeout"
+            if not streaming:
+                # Nothing meaningful can be appended to a half-delivered body,
+                # so keep the behavior of letting the connection break.
+                logger.error("Upstream %s mid-response, aborting it", cause)
+                raise
             logger.error(
-                f"Upstream stopped sending data for {idle_timeout}s mid-stream, "
-                "terminating the response with an error event"
+                "Upstream %s mid-stream, terminating the response with an "
+                "error event",
+                cause,
             )
             yield stall_error_sse()
             return
