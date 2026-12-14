@@ -53,6 +53,7 @@ from gpustack.schemas.links import (
     ModelInstanceModelFileLink,
 )
 from gpustack.utils.name import bounded_follower_name
+from gpustack.utils.recipes import SPECULATIVE_ALGORITHM_PATTERN
 from gpustack.utils.command import find_parameter, find_bool_parameter
 from gpustack.utils.envs import should_skip_model_evaluation
 from gpustack.schemas.model_routes import (
@@ -550,8 +551,17 @@ class SpeculativeConfig(BaseModel):
         if isinstance(value, Enum):
             value = value.value
         if isinstance(value, str):
-            value = value.strip().lower()
-        return value or None
+            value = value.strip().lower() or None
+        if value is not None and (
+            not isinstance(value, str)
+            or not SPECULATIVE_ALGORITHM_PATTERN.fullmatch(value)
+        ):
+            raise ValueError(
+                f"{value!r} is not a speculative decoding algorithm. Use a name "
+                "starting with a letter and containing only letters, digits "
+                "and underscores, e.g. eagle3 or deepseek_mtp."
+            )
+        return value
 
 
 # Prefill/decode disaggregation. A Model with `roles` set is a *group*: one
