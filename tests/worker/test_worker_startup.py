@@ -4,7 +4,6 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
-import uvicorn
 
 from gpustack.config import registration
 from gpustack.gateway.utils import (
@@ -205,30 +204,50 @@ def test_determine_default_registry_short_circuits_and_respects_override(
 
 
 @pytest.mark.asyncio
-async def test_ready_signaling_uvicorn_server_notifies_only_when_started(monkeypatch):
+async def test_serve_apis_signals_ready_only_when_uvicorn_started(
+    monkeypatch, tmp_path
+):
     notified = []
 
-    async def fake_startup_started(self, sockets=None):
-        self.started = True
+    class FakeServer:
+        def __init__(self, config, started_value):
+            self.config = config
+            self.started = False
+            self._started_value = started_value
 
-    monkeypatch.setattr(uvicorn.Server, "startup", fake_startup_started)
-    server = worker_module._ReadySignalingUvicornServer(
-        uvicorn.Config(app=Mock()),
-        on_started=lambda: notified.append("started"),
+        async def startup(self, sockets=None):
+            self.started = self._started_value
+
+        async def serve(self):
+            await self.startup()
+
+    def build_runtime():
+        runtime = worker_module.Worker.__new__(worker_module.Worker)
+        runtime._is_embedded = True
+        runtime._address = "127.0.0.1"
+        runtime._api_ready = False
+        runtime._serve_manager = Mock()
+        runtime._config = Mock(
+            data_dir=str(tmp_path),
+            disable_openapi_docs=True,
+            get_api_port=lambda _: 10150,
+        )
+        runtime._on_api_server_started = lambda: notified.append("started")
+        return runtime
+
+    monkeypatch.setattr(worker_module, "setup_logging", lambda: None)
+    monkeypatch.setattr(worker_module, "read_worker_token", lambda _: "tok")
+    monkeypatch.setattr(
+        worker_module.uvicorn, "Server", lambda cfg: FakeServer(cfg, True)
     )
-    await server.startup()
+    await build_runtime()._serve_apis()
     assert notified == ["started"]
 
-    async def fake_startup_not_started(self, sockets=None):
-        self.started = False
-
-    monkeypatch.setattr(uvicorn.Server, "startup", fake_startup_not_started)
     notified.clear()
-    server_failed = worker_module._ReadySignalingUvicornServer(
-        uvicorn.Config(app=Mock()),
-        on_started=lambda: notified.append("started"),
+    monkeypatch.setattr(
+        worker_module.uvicorn, "Server", lambda cfg: FakeServer(cfg, False)
     )
-    await server_failed.startup()
+    await build_runtime()._serve_apis()
     assert notified == []
 
 
