@@ -73,6 +73,12 @@ Bundles the pre-release schema changes for v2.4.0:
    Downgrade discards the consolidated state with the columns it lives in;
    v2.3 has no reader for it.
 
+8. ``model_route_targets.groups``: the names of the route-level LB groups
+   a target belongs to (JSON array of strings; NULL and [] both mean "in
+   no group"). The group definitions themselves ride
+   ``ModelRoute.meta["lb"]`` and need no column. Same storage shape as
+   ``fallback_status_codes``.
+
 Revision ID: b6e37a509d24
 Revises: f8c4a291bd65
 Create Date: 2026-11-26 10:00:00.000000
@@ -302,6 +308,8 @@ def upgrade() -> None:
     _upgrade_usage_details_tags()
     _upgrade_usage_details_indexes()
 
+    _upgrade_lb_target_groups()
+
     _upgrade_versioned_deployment_columns()
     _consolidate_runner_artifacts()
     _consolidate_motor_state()
@@ -312,6 +320,7 @@ def downgrade() -> None:
     _drop_router_source_tables()
     _downgrade_versioned_deployment_columns()
 
+    _downgrade_lb_target_groups()
     _downgrade_usage_details_indexes()
     _downgrade_usage_details_tags()
     _downgrade_usage_details_request_method()
@@ -514,6 +523,23 @@ def _downgrade_versioned_deployment_columns() -> None:
     for table, name, _ in reversed(_VERSIONED_DEPLOYMENT_COLUMNS):
         if table_exists(table) and column_exists(table, name):
             op.drop_column(table, name)
+
+
+def _upgrade_lb_target_groups() -> None:
+    if table_exists('model_route_targets') and not column_exists(
+        'model_route_targets', 'groups'
+    ):
+        op.add_column(
+            'model_route_targets',
+            sa.Column('groups', sa.JSON(), nullable=True),
+        )
+
+
+def _downgrade_lb_target_groups() -> None:
+    if table_exists('model_route_targets') and column_exists(
+        'model_route_targets', 'groups'
+    ):
+        op.drop_column('model_route_targets', 'groups')
 
 
 def _batches(connection, query, identifier):
