@@ -975,15 +975,20 @@ class BenchmarkManager:
 
         if not isinstance(result, dict) or "state" not in result:
             return False, None
-        still_running = (
-            result.get("state") == BenchmarkStateEnum.RUNNING
+        still_active = (
+            result.get("state")
+            in (
+                BenchmarkStateEnum.PENDING,
+                BenchmarkStateEnum.QUEUED,
+                BenchmarkStateEnum.RUNNING,
+            )
             and result.get("worker_id") == self._worker_id
             and (
                 benchmark is None
                 or result.get("run_id") == getattr(benchmark, "run_id", None)
             )
         )
-        return (not still_running), result
+        return (not still_active), result
 
     def _finalize_reaped_benchmark(
         self, benchmark: Benchmark, result: Optional[dict]
