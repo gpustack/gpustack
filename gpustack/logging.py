@@ -94,7 +94,8 @@ def _is_console_stream_handler(handler: logging.Handler) -> bool:
     )
 
 
-def _check_log_redact_patterns() -> None:
+def check_log_redact_patterns() -> None:
+    """Raise ValueError for invalid redaction patterns without echoing their values."""
     name = "GPUSTACK_LOG_REDACT_PATTERNS"
     try:
         patterns = json.loads(envs.LOG_REDACT_PATTERNS)
@@ -140,7 +141,7 @@ def validate_log_export_config(cfg: "Config") -> bool:
     if any(ord(character) < 32 or ord(character) == 127 for character in authorization):
         raise ValueError("Invalid OTLP Authorization header")
     if not cfg.log_pod_release:
-        _check_log_redact_patterns()
+        check_log_redact_patterns()
     return True
 
 

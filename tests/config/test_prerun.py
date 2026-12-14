@@ -4,6 +4,7 @@ from pathlib import Path
 import json
 import logging
 import re
+from unittest.mock import Mock
 
 import pytest
 import yaml
@@ -213,6 +214,83 @@ def test_tempo_config_write_failure_aborts_prerun(tmp_path, monkeypatch, caplog)
 
     assert error.value.code == 1
     assert "Tempo config is not writable" in caplog.text
+
+
+@pytest.fixture
+def mock_prerun_setup(monkeypatch):
+    def configure(cfg):
+        prepare_logs = Mock(return_value=False)
+        prepare_tempo = Mock(return_value=False)
+        monkeypatch.setattr(prerun, "parse_args", Mock(return_value=cfg))
+        monkeypatch.setattr(prerun, "setup_logging", Mock())
+        monkeypatch.setattr(prerun, "prepare_log_collection", prepare_logs)
+        monkeypatch.setattr(prerun, "prepare_builtin_tempo", prepare_tempo)
+        monkeypatch.setattr(prerun, "determine_enabled_services", Mock(return_value=[]))
+        monkeypatch.setattr(
+            prerun, "migrate_hardcode_postgres_data_and_password", Mock()
+        )
+        monkeypatch.setattr(
+            prerun, "determine_dependency_services", Mock(return_value=[])
+        )
+        monkeypatch.setattr(prerun, "prepare_s6_overlay", Mock())
+        monkeypatch.setattr(prerun, "check_ports_availability", Mock())
+        monkeypatch.setattr(prerun, "reserve_ports_against_ephemeral", Mock())
+        return prepare_logs, prepare_tempo
+
+    return configure
+
+
+@pytest.mark.parametrize(
+    "patterns", ['"secret"', '["secret"', '["secret", ""]', '["secret", 1]']
+)
+def test_prerun_rejects_invalid_docker_log_redaction_patterns(
+    tmp_path, monkeypatch, caplog, mock_prerun_setup, patterns
+):
+    monkeypatch.setattr(envs, "LOG_REDACT_PATTERNS", patterns)
+    cfg = Config(
+        data_dir=str(tmp_path / "data"),
+        database_url="postgresql://user:pass@database.example/db",
+        gateway_mode="disabled",
+        disable_builtin_observability=True,
+        log_otlp_endpoint="http://collector/v1/logs",
+    )
+    prepare_logs, prepare_tempo = mock_prerun_setup(cfg)
+
+    with pytest.raises(SystemExit) as error:
+        prerun.run(argparse.Namespace(s6_base_path=str(tmp_path / "s6-rc.d")))
+
+    assert error.value.code == 1
+    assert (
+        "Failed to pre-check the configuration: GPUSTACK_LOG_REDACT_PATTERNS"
+        in caplog.text
+    )
+    assert "secret" not in caplog.text
+    prepare_logs.assert_not_called()
+    prepare_tempo.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("endpoint", "pod_release"),
+    [(None, None), ("http://collector/v1/logs", "inference")],
+)
+def test_prerun_skips_redaction_check_without_docker_owned_export(
+    tmp_path, monkeypatch, mock_prerun_setup, endpoint, pod_release
+):
+    monkeypatch.setattr(envs, "LOG_REDACT_PATTERNS", '"secret"')
+    cfg = Config(
+        data_dir=str(tmp_path / "data"),
+        database_url="postgresql://user:pass@database.example/db",
+        gateway_mode="disabled",
+        disable_builtin_observability=True,
+        log_otlp_endpoint=endpoint,
+        log_pod_release=pod_release,
+    )
+    prepare_logs, prepare_tempo = mock_prerun_setup(cfg)
+
+    prerun.run(argparse.Namespace(s6_base_path=str(tmp_path / "s6-rc.d")))
+
+    prepare_logs.assert_called_once_with(cfg)
+    prepare_tempo.assert_called_once_with(cfg)
 
 
 def test_helm_servers_use_the_service_without_a_container_tempo(tmp_path, monkeypatch):
