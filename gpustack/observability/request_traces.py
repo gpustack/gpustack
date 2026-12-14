@@ -471,13 +471,25 @@ def _span_phase(span: _Span, by_id: Dict[str, _Span]) -> Optional[EnginePhase]:
     return phase
 
 
+def _is_sglang_request_span(span: _Span) -> bool:
+    return (
+        span.service not in _PLATFORM
+        and span.attrs.get("module") == _SGLANG_REQUEST_MODULE
+        and isinstance(span.attrs.get("rid"), str)
+    )
+
+
 def _is_engine_request_span(span: _Span) -> bool:
-    return span.service not in _PLATFORM and (
-        span.name == "llm_request"
-        or (
-            span.attrs.get("module") == _SGLANG_REQUEST_MODULE
-            and isinstance(span.attrs.get("rid"), str)
-        )
+    return (
+        span.service not in _PLATFORM and span.name == "llm_request"
+    ) or _is_sglang_request_span(span)
+
+
+def _is_sglang_thread_span(span: _Span) -> bool:
+    return (
+        span.service not in _PLATFORM
+        and isinstance(span.attrs.get("thread_label"), str)
+        and "module" not in span.attrs
     )
 
 
@@ -492,7 +504,9 @@ def _under_failed_platform_attempt(
         visited.add(current.id)
         if current.service in _PLATFORM:
             code = _http_status(current)
-            if code is not None and code >= 400 and code != status:
+            if (code is not None and code >= 400 and code != status) or (
+                current.status in ("error", "2") and code != status
+            ):
                 return True
         current = by_id.get(current.parent_id or "")
     return False
@@ -500,6 +514,13 @@ def _under_failed_platform_attempt(
 
 def _engine_request_failed(status: Optional[int], spans: List[_Span]) -> bool:
     by_id = {span.id: span for span in spans}
+    failed_sglang_roots = {
+        span.parent_id
+        for span in spans
+        if span.parent_id
+        and span.status in ("error", "2")
+        and _is_sglang_thread_span(span)
+    }
     errored_phases = set()
     succeeded_phases = set()
     for span in spans:
@@ -508,7 +529,10 @@ def _engine_request_failed(status: Optional[int], spans: List[_Span]) -> bool:
         if _under_failed_platform_attempt(span, status, by_id):
             continue
         phase = _span_phase(span, by_id)
-        if span.status in ("error", "2"):
+        failed = span.status in ("error", "2") or (
+            _is_sglang_request_span(span) and span.id in failed_sglang_roots
+        )
+        if failed:
             errored_phases.add(phase)
         else:
             succeeded_phases.add(phase)
