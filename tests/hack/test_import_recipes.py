@@ -965,6 +965,68 @@ def cookbook(tmp_path, commands):
     return checkout
 
 
+@pytest.mark.parametrize("sources", ["both", "vllm", "none"])
+def test_excluded_checkpoints_are_removed_from_imports_and_retained_sources(
+    tmp_path, monkeypatch, sources
+):
+    output = tmp_path / "recipes.yaml"
+    old, current = "org/New-8B", "org/New-8B-1017"
+    documents = upstream(
+        variants={
+            "default": {"model_id": current, "precision": "fp8"},
+            "launch": {"model_id": old, "precision": "fp8"},
+        }
+    )
+    documents[f"{HF}/api/models/{current}"] = {"createdAt": "2026-10-17T00:00:00Z"}
+    for repo in (current, current.lower()):
+        documents[f"{HF}/{repo}/resolve/main/config.json"] = CONFIG
+    entries = [cookbook_entry("h200", "low-latency", 8, ["--tp 8"])]
+    checkout = cookbook(tmp_path, {old: entries, current: entries})
+    first, _ = run(documents, output, sglang=checkout)
+    (original,) = first["recipes"]
+    original["modelscope_ids"] = {old: old, current: current}
+    write(first, output)
+
+    excluded = tmp_path / "excluded.yaml"
+    excluded.write_text(f"- {old.lower()}\n")
+    monkeypatch.setattr(importer, "EXCLUDED_CHECKPOINTS_FILE", excluded)
+    if sources == "none":
+        documents[f"{API}/models.json"] = []
+    later = TODAY + datetime.timedelta(days=365)
+    document, report = run(
+        documents, output, sglang=checkout if sources == "both" else None, today=later
+    )
+    (recipe,) = document["recipes"]
+    assert recipe["name"] == current
+    assert recipe["title"] == "New-8B-1017"
+    assert recipe["home"] == f"{HF}/{current}"
+    assert recipe["first_synced_at"] == TODAY.isoformat()
+    assert recipe["upstream"] == original["upstream"]
+    assert [m["repo_id"] for m in recipe["models"]] == [current]
+    assert {v["backend"] for v in recipe["variants"]} == {"vLLM", "SGLang"}
+    assert recipe["variants"] == [
+        v for v in original["variants"] if v["repo_id"] == current
+    ]
+    assert report.skipped[old] == "excluded checkpoint"
+    if sources == "none":
+        assert report.kept == [current]
+        assert recipe["model_created_at"] is None
+        assert recipe["modelscope_ids"] == {current: current}
+    else:
+        assert report.updated == [current]
+        assert recipe["model_created_at"] == "2026-10-17"
+
+
+def test_an_excluded_only_recipe_is_neither_imported_nor_kept(tmp_path, monkeypatch):
+    output = tmp_path / "recipes.yaml"
+    original, _ = run(upstream(), output)
+    write(original, output)
+    monkeypatch.setattr(importer, "load_excluded_checkpoints", lambda: {"org/new-8b"})
+    document, report = run(upstream(), output)
+    assert document["recipes"] == []
+    assert not report.kept
+
+
 def test_the_sglang_cookbook_contributes_variants_of_the_same_model(tmp_path):
     h200 = cookbook_entry(
         "h200",
