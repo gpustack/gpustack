@@ -493,6 +493,7 @@ def _reject_count_only_gpu_selectors(
         if (
             role.gpu_selector is None
             or role.gpu_selector.gpu_ids
+            or role.gpu_selector.label_selector
             or role.gpu_selector.gpus_per_replica is None
             or role.gpu_type_selector is not None
             or effective.gpu_type_selector is not None
@@ -503,6 +504,7 @@ def _reject_count_only_gpu_selectors(
             previous_role is not None
             and previous_role.gpu_selector is not None
             and not previous_role.gpu_selector.gpu_ids
+            and not previous_role.gpu_selector.label_selector
             and previous_role.gpu_selector.gpus_per_replica
             == role.gpu_selector.gpus_per_replica
         ):
@@ -510,7 +512,8 @@ def _reject_count_only_gpu_selectors(
         raise BadRequestException(
             message=(
                 f"Role '{role.name}': gpu_selector.gpus_per_replica requires "
-                "gpu_selector.gpu_ids. Omit gpu_selector for automatic scheduling."
+                "gpu_selector.gpu_ids or gpu_selector.label_selector. "
+                "Omit gpu_selector for automatic scheduling."
             )
         )
 

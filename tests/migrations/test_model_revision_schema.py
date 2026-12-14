@@ -309,6 +309,7 @@ def test_v24_bundle_adds_only_missing_nullable_columns(monkeypatch, dialect):
     expected = {
         ("inference_backends", "backend_family"): "VARCHAR(255)",
         ("benchmarks", "env"): "JSON",
+        ("workers", "gpu_device_configs"): "JSON",
         ("models", "pd_revision_state"): "JSON",
         ("model_instances", "pd_revision_id"): "INTEGER",
         ("model_revisions", "plan"): "JSON",

@@ -2570,11 +2570,63 @@ exec "$@"
             # Hand the operator InstanceType name to the runtime; the
             # runtime's Kubernetes deployer owns queue admission from here.
             workload.instance_type = selector.type
+            preferred = self._preferred_vgpu_indexes()
+            if preferred:
+                workload.annotations = {
+                    **(workload.annotations or {}),
+                    "device.gpustack.ai/accelerator.preferred-index": ",".join(
+                        str(index) for index in preferred
+                    ),
+                }
         if get_model_instance_workloads(self._model_instance) is None:
             labels = pod_log_labels(self._config, self._model_instance, self._worker.id)
             if labels:
                 workload.labels = {**(workload.labels or {}), **labels}
         return transform_workload_plan(self._config, workload, self._fallback_registry)
+
+    def _preferred_vgpu_indexes(self) -> Optional[List[int]]:
+        """Return healthy GPU indexes of the instance's GPU type when any matching
+        GPU on this worker is in maintenance mode."""
+        worker = getattr(self, "_worker", None)
+        if worker is None:
+            return None
+        status = getattr(worker, "status", None)
+        devices = (status and status.gpu_devices) or []
+        if not devices:
+            return None
+
+        gpu_type = getattr(self._model_instance, "gpu_type", None)
+        if gpu_type is None:
+            distributed = getattr(self._model_instance, "distributed_servers", None)
+            for sw in getattr(distributed, "subordinate_workers", None) or []:
+                if sw.worker_id == worker.id and getattr(sw, "gpu_type", None):
+                    gpu_type = sw.gpu_type
+                    break
+
+        if gpu_type is None:
+            return None
+
+        same_type = [gpu for gpu in devices if getattr(gpu, "type", None) == gpu_type]
+        if not same_type:
+            return None
+
+        from gpustack.utils.gpu_config import is_gpu_in_maintenance
+
+        eligible: List[int] = []
+        has_maintenance = False
+        for gpu in same_type:
+            in_maintenance = is_gpu_in_maintenance(worker, gpu) or bool(
+                getattr(gpu, "maintenance", None) and gpu.maintenance.enabled
+            )
+            if in_maintenance:
+                has_maintenance = True
+                continue
+            if gpu.index is not None:
+                eligible.append(gpu.index)
+
+        if not has_maintenance or not eligible:
+            return None
+        return eligible
 
 
 def _get_service_version_from_versioned_runner(

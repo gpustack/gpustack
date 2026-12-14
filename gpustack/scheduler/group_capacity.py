@@ -1235,7 +1235,9 @@ class GroupCapacity:
         from gpustack.scheduler.scheduler import placement_worker_filters
 
         chain = WorkerFilterChain(
-            placement_worker_filters(model, role, backend_family=family)
+            placement_worker_filters(
+                model, role, backend_family=family, cpu_only=cpu_only
+            )
         )
         platform_workers, platform_messages = filter_pd_artifact_workers(
             self._model, role, list(self._workers.values())

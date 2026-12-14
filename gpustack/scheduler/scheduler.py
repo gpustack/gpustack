@@ -62,6 +62,10 @@ from gpustack.policies.worker_filters.backend_framework_filter import (
 )
 from gpustack.policies.worker_filters.label_matching_filter import LabelMatchingFilter
 from gpustack.policies.worker_filters.gpu_matching_filter import GPUMatchingFilter
+from gpustack.policies.worker_filters.gpu_schedulability_filter import (
+    GPUSchedulabilityFilter,
+    candidate_gpus_admitted,
+)
 from gpustack.policies.worker_filters.local_path_filter import LocalPathFilter
 from gpustack.policies.worker_filters.pd_mode_filter import PDModeRuntimeFilter
 from gpustack.policies.worker_filters.cluster_filter import ClusterFilter
@@ -1107,6 +1111,15 @@ async def _lock_scheduling_admission(
             or _scheduling_identity(rows[identity]) != snapshot
             for identity, snapshot in identities.items()
         )
+        or any(
+            not candidate_gpus_admitted(
+                indexed,
+                model,
+                candidate,
+                role=getattr(rows.get(instance_id), "role", None),
+            )
+            for instance_id, candidate in candidates.items()
+        )
         or not set(candidates).issubset(identities)
     ):
         await session.rollback()
@@ -1655,6 +1668,7 @@ def placement_worker_filters(
     require_managed_worker: bool = False,
     *,
     backend_family: Optional[str] = None,
+    cpu_only: bool = False,
 ):
     """Use the appropriate worker filters for live placement and estimates."""
     family = (
@@ -1698,6 +1712,7 @@ def placement_worker_filters(
         ClusterFilter(model),
         GPUMatchingFilter(model),
         *common,
+        GPUSchedulabilityFilter(model, cpu_only=cpu_only),
         BackendFrameworkFilter(model),
         LocalPathFilter(model),
         PDModeRuntimeFilter(model),
@@ -1822,7 +1837,11 @@ async def find_candidate(
 
     # Filter workers.
     filters = placement_worker_filters(
-        model, role, require_managed, backend_family=backend_family
+        model,
+        role,
+        require_managed,
+        backend_family=backend_family,
+        cpu_only=cpu_only,
     )
     if floor is not None:
         # Last, so its message names the workers the cheaper filters left --

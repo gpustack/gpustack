@@ -134,9 +134,34 @@ class GPUSelector(BaseModel):
 
     # format of each element: "worker_name:device:gpu_index", example: "worker1:cuda:0"
     gpu_ids: Optional[List[str]] = None
-    # Number of GPUs allocated per replica from ``gpu_ids``. Requires ``gpu_ids``
-    # unless paired with ``gpu_type_selector``.
+    # Number of GPUs allocated per replica from ``gpu_ids`` or ``label_selector``.
+    # Requires ``gpu_ids`` or ``label_selector`` unless paired with ``gpu_type_selector``.
     gpus_per_replica: Optional[int] = None
+    label_selector: Optional[Dict[str, str]] = None
+
+    @field_validator("label_selector")
+    @classmethod
+    def validate_label_selector(
+        cls, value: Optional[Dict[str, str]]
+    ) -> Optional[Dict[str, str]]:
+        if value is None:
+            return None
+        for key, val in value.items():
+            if not isinstance(key, str) or not key or "=" in key:
+                raise ValueError(
+                    "GPU label selector keys must be non-empty strings and cannot contain '='."
+                )
+            if not isinstance(val, str):
+                raise ValueError("GPU label selector values must be strings.")
+        return value
+
+    @model_validator(mode="after")
+    def validate_mutual_exclusion(self) -> "GPUSelector":
+        if self.gpu_ids and self.label_selector:
+            raise ValueError(
+                "gpu_selector.gpu_ids and gpu_selector.label_selector are mutually exclusive."
+            )
+        return self
 
 
 class GPUTypeSelector(BaseModel):
