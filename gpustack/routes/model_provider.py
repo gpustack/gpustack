@@ -218,7 +218,7 @@ def validate_provider(provider: Union[ModelProviderCreate, ModelProviderUpdate])
     # Decision services fail over their keys inside the wasm plugin, not
     # through ai-proxy's failover config, so they never need an llm model
     # for the multi-token requirement.
-    if len(provider.api_tokens) > 1 and not is_decision_config(provider.config):
+    if len(provider.api_tokens or []) > 1 and not is_decision_config(provider.config):
         llm_model = next(
             (model for model in provider.models or [] if model.category == "llm"),
             None,
@@ -303,7 +303,7 @@ async def create_model_provider(
         )
         existing_tokens = clone_from.api_tokens or []
     input_dict["api_tokens"] = parse_api_tokens(
-        existing_tokens=existing_tokens, api_tokens=input.api_tokens
+        existing_tokens=existing_tokens, api_tokens=input.api_tokens or []
     )
     input_dict["owner_principal_id"] = target_org_id
     try:
@@ -411,7 +411,7 @@ async def update_model_provider(
         if input.api_tokens is not None:
             input_dict["api_tokens"] = parse_api_tokens(
                 existing_tokens=provider.api_tokens or [],
-                api_tokens=input.api_tokens,
+                api_tokens=input.api_tokens or [],
             )
         await provider.update(
             session=session, source=input_dict, auto_commit=len(deleted_models) == 0
