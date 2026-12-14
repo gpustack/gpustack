@@ -138,13 +138,14 @@ async def test_redirect_seeds_org_row_with_platform_versions_on_bare_enable(
     monkeypatch.setattr(
         InferenceBackend,
         "create",
-        AsyncMock(side_effect=lambda session, obj: obj),
+        AsyncMock(side_effect=lambda session, obj, **kwargs: obj),
     )
 
-    created = await ib_route._redirect_global_edit_to_org_row(
+    created, fresh_seeded = await ib_route._redirect_global_edit_to_org_row(
         MagicMock(), _org_ctx(42), platform, backend_in
     )
 
+    assert fresh_seeded is True
     assert created.owner_principal_id == 42
     assert created.backend_source == BackendSourceEnum.COMMUNITY
     assert created.backend_family is None
@@ -159,8 +160,9 @@ async def test_redirect_seeds_org_row_with_platform_versions_on_bare_enable(
 
 @pytest.mark.asyncio
 async def test_redirect_payload_versions_override_platform_versions(monkeypatch):
-    """When the payload does carry versions, they layer on top of the
-    inherited Platform versions (Org wins on key collisions)."""
+    """The seed carries every Platform version; the payload is layered over
+    it by the update that follows, so Org keys win on collisions without the
+    inherited entries the payload omits being dropped."""
     platform = _platform_community_backend()
     backend_in = InferenceBackendUpdate(
         backend_name="my-community",
@@ -179,17 +181,21 @@ async def test_redirect_payload_versions_override_platform_versions(monkeypatch)
     monkeypatch.setattr(
         InferenceBackend,
         "create",
-        AsyncMock(side_effect=lambda session, obj: obj),
+        AsyncMock(side_effect=lambda session, obj, **kwargs: obj),
     )
 
-    created = await ib_route._redirect_global_edit_to_org_row(
+    created, fresh_seeded = await ib_route._redirect_global_edit_to_org_row(
         MagicMock(), _org_ctx(42), platform, backend_in
     )
+    layered = ib_route._layer_payload_over_inherited(
+        created, backend_in.version_configs
+    )
 
-    assert set(created.version_configs.root.keys()) == {"v1", "v2", "v3"}
+    assert fresh_seeded is True
+    assert set(layered.root.keys()) == {"v1", "v2", "v3"}
     assert created.backend_family is BackendEnum.SGLANG
-    assert created.version_configs.root["v1"].image_name == "org-override:v1"
-    assert created.version_configs.root["v2"].image_name == "img:v2"
+    assert layered.root["v1"].image_name == "org-override:v1"
+    assert layered.root["v2"].image_name == "img:v2"
 
 
 @pytest.mark.asyncio
@@ -257,11 +263,12 @@ async def test_redirect_returns_existing_org_row(monkeypatch):
     create_mock = AsyncMock()
     monkeypatch.setattr(InferenceBackend, "create", create_mock)
 
-    result = await ib_route._redirect_global_edit_to_org_row(
+    result, fresh_seeded = await ib_route._redirect_global_edit_to_org_row(
         MagicMock(), _org_ctx(42), platform, backend_in
     )
 
     assert result is existing
+    assert fresh_seeded is False
     create_mock.assert_not_called()
 
 
@@ -278,11 +285,12 @@ async def test_redirect_noop_in_all_mode(monkeypatch):
     ctx = _org_ctx(42)
     ctx.current_principal_id = None
 
-    result = await ib_route._redirect_global_edit_to_org_row(
+    result, fresh_seeded = await ib_route._redirect_global_edit_to_org_row(
         MagicMock(), ctx, platform, backend_in
     )
 
     assert result is None
+    assert fresh_seeded is False
 
 
 def _all_mode_admin_ctx() -> TenantContext:
@@ -433,7 +441,7 @@ async def test_remove_version_fails_closed_when_usage_query_fails(monkeypatch):
     monkeypatch.setattr(
         ib_route,
         "_redirect_global_edit_to_org_row",
-        AsyncMock(return_value=None),
+        AsyncMock(return_value=(None, False)),
     )
     update_mock = AsyncMock()
     monkeypatch.setattr(InferenceBackend, "update", update_mock)
@@ -947,3 +955,273 @@ async def test_remove_scoped_version_ignores_model_of_another_owner(monkeypatch)
     await ib_route._validate_version_removal(
         MagicMock(), backend, VersionConfigDict(root={})
     )
+
+
+def _patch_runner_catalog(monkeypatch, catalog):
+    """Stub the catalog read that decides which versions the catalog owns."""
+    monkeypatch.setattr(RunnerOverrideEntry, "all", AsyncMock(return_value=[]))
+    monkeypatch.setattr(
+        ib_route,
+        "get_runner_versions_and_configs",
+        lambda *args, **kwargs: ({}, VersionConfigDict(root=dict(catalog)), None),
+    )
+
+
+def _built_in_engine_row() -> InferenceBackend:
+    """A Platform built-in engine row: its versions are the packaged catalog's,
+    stored separately from the user's own, and ``backend_source`` is BUILT_IN."""
+    return InferenceBackend(
+        id=20,
+        backend_name="vLLM",
+        owner_principal_id=None,
+        is_built_in=True,
+        backend_source=BackendSourceEnum.BUILT_IN,
+        enabled=True,
+        version_configs=VersionConfigDict(root={}),
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("from_yaml", [False, True])
+async def test_put_cannot_demote_a_built_in_row_source(monkeypatch, from_yaml):
+    """``backend_source`` is server-owned: a payload claiming CUSTOM or null
+    must not turn a BUILT_IN engine row into one. Otherwise a caller could
+    strip the row of its catalog identity and have the suffix rule apply to
+    versions the catalog owns."""
+    import yaml
+
+    backend = _built_in_engine_row()
+    monkeypatch.setattr(InferenceBackend, "one_by_id", AsyncMock(return_value=backend))
+    update = AsyncMock()
+    monkeypatch.setattr(InferenceBackend, "update", update)
+    monkeypatch.setattr(ib_route, "assert_org_owned_writable", MagicMock())
+    ctx = _all_mode_admin_ctx()
+    payload = {
+        "backend_name": backend.backend_name,
+        "description": "edited",
+        "backend_source": "custom",
+    }
+
+    if from_yaml:
+        await ib_route.update_inference_backend_from_yaml(
+            MagicMock(), ctx, backend.id, {"content": yaml.safe_dump(payload)}
+        )
+    else:
+        await ib_route.update_inference_backend(
+            MagicMock(), ctx, backend.id, InferenceBackendUpdate.model_validate(payload)
+        )
+
+    changed = update.await_args.args[1]
+    assert changed["backend_source"] == BackendSourceEnum.BUILT_IN
+    assert changed["description"] == "edited"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("from_yaml", [False, True])
+async def test_put_rejects_a_forged_catalog_marker_on_a_built_in_row(
+    monkeypatch, from_yaml
+):
+    """A version that is not in the catalog cannot dodge the ``-custom`` suffix
+    by claiming ``built_in_frameworks``. The marker is stripped after the
+    suffix check, so trusting it would let a hand-added version be stored under
+    a name the catalog never published."""
+    import yaml
+
+    backend = _built_in_engine_row()
+    monkeypatch.setattr(InferenceBackend, "one_by_id", AsyncMock(return_value=backend))
+    update = AsyncMock()
+    monkeypatch.setattr(InferenceBackend, "update", update)
+    monkeypatch.setattr(ib_route, "assert_org_owned_writable", MagicMock())
+    _patch_runner_catalog(monkeypatch, {})
+    ctx = _all_mode_admin_ctx()
+    payload = {
+        "backend_name": backend.backend_name,
+        "version_configs": {
+            "hand-added": {
+                "image_name": "example/hand:1",
+                "built_in_frameworks": ["vllm"],
+            }
+        },
+    }
+
+    with pytest.raises(BadRequestException) as error:
+        if from_yaml:
+            await ib_route.update_inference_backend_from_yaml(
+                MagicMock(), ctx, backend.id, {"content": yaml.safe_dump(payload)}
+            )
+        else:
+            await ib_route.update_inference_backend(
+                MagicMock(),
+                ctx,
+                backend.id,
+                InferenceBackendUpdate.model_validate(payload),
+            )
+    assert "built_in_frameworks" in error.value.message
+    update.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("from_yaml", [False, True])
+async def test_put_accepts_a_genuine_catalog_version_marker(monkeypatch, from_yaml):
+    """The catalog's own version may arrive with its marker — that is the
+    ``GET /all`` -> ``PUT`` round trip — and must keep the name it was
+    published under rather than be rejected for lacking ``-custom``."""
+    import yaml
+
+    backend = _built_in_engine_row()
+    monkeypatch.setattr(InferenceBackend, "one_by_id", AsyncMock(return_value=backend))
+    update = AsyncMock()
+    monkeypatch.setattr(InferenceBackend, "update", update)
+    monkeypatch.setattr(ib_route, "assert_org_owned_writable", MagicMock())
+    _patch_runner_catalog(
+        monkeypatch, {"0.34.0": VersionConfig(built_in_frameworks=["cann", "cuda"])}
+    )
+    ctx = _all_mode_admin_ctx()
+    payload = {
+        "backend_name": backend.backend_name,
+        "version_configs": {
+            "0.34.0": {
+                "image_name": "example/vllm:0.34.0",
+                "built_in_frameworks": ["cann", "cuda", "rocm"],
+            },
+        },
+    }
+
+    if from_yaml:
+        await ib_route.update_inference_backend_from_yaml(
+            MagicMock(), ctx, backend.id, {"content": yaml.safe_dump(payload)}
+        )
+    else:
+        await ib_route.update_inference_backend(
+            MagicMock(), ctx, backend.id, InferenceBackendUpdate.model_validate(payload)
+        )
+
+    versions = update.await_args.args[1]["version_configs"].root
+    assert "0.34.0" in versions
+    assert versions["0.34.0"].built_in_frameworks is None
+
+
+@pytest.mark.asyncio
+async def test_a_rejected_first_org_write_leaves_no_seeded_row(monkeypatch):
+    """The seed is flushed, not committed, so a payload that fails a later
+    validation must roll it back rather than leave a half-created Org row the
+    next request would silently inherit from."""
+    platform = InferenceBackend(
+        id=10,
+        backend_name="vLLM",
+        owner_principal_id=None,
+        is_built_in=True,
+        backend_source=BackendSourceEnum.BUILT_IN,
+        enabled=True,
+    )
+    # A built-in backend may not pin a default_version; the check runs after
+    # the redirect has already seeded the Org row.
+    backend_in = InferenceBackendUpdate(
+        backend_name="vLLM",
+        default_version="0.34.0",
+    )
+
+    monkeypatch.setattr(InferenceBackend, "one_by_id", AsyncMock(return_value=platform))
+    monkeypatch.setattr(InferenceBackend, "one_by_fields", AsyncMock(return_value=None))
+    create = AsyncMock(side_effect=lambda session, obj, **kwargs: obj)
+    monkeypatch.setattr(InferenceBackend, "create", create)
+    update = AsyncMock()
+    monkeypatch.setattr(InferenceBackend, "update", update)
+
+    with pytest.raises(BadRequestException) as error:
+        await ib_route.update_inference_backend(
+            MagicMock(), _org_ctx(42), platform.id, backend_in
+        )
+
+    assert "cannot have default_version set" in error.value.message
+    # The seed was flushed uncommitted; nothing committed it, and the update
+    # never ran.
+    assert create.await_args.kwargs["auto_commit"] is False
+    update.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_a_concurrent_first_edit_continues_on_the_winner_row(monkeypatch):
+    """Two first edits race the lookup, both insert, and the loser hits the
+    ``(backend_name, owner_principal_id)`` unique index. It must re-read the
+    winner and continue on it instead of surfacing a 500."""
+    from sqlalchemy.exc import IntegrityError
+
+    platform = _platform_community_backend()
+    winner = InferenceBackend(
+        id=77,
+        backend_name="my-community",
+        owner_principal_id=42,
+        backend_source=BackendSourceEnum.COMMUNITY,
+        enabled=True,
+    )
+    backend_in = InferenceBackendUpdate(
+        backend_name="my-community",
+        backend_source=BackendSourceEnum.COMMUNITY,
+        enabled=True,
+    )
+
+    monkeypatch.setattr(InferenceBackend, "one_by_fields", AsyncMock(return_value=None))
+    monkeypatch.setattr(
+        InferenceBackend,
+        "create",
+        AsyncMock(side_effect=IntegrityError("insert", {}, Exception("duplicate"))),
+    )
+    session = MagicMock()
+    session.rollback = AsyncMock()
+    # After the rollback the lookup finds the row the winner committed.
+    monkeypatch.setattr(
+        InferenceBackend, "one_by_fields", AsyncMock(side_effect=[None, winner])
+    )
+
+    row, fresh_seeded = await ib_route._redirect_global_edit_to_org_row(
+        session, _org_ctx(42), platform, backend_in
+    )
+
+    session.rollback.assert_awaited_once()
+    assert row is winner
+    # The row this request writes was created during this request, so its
+    # versions are still an inheritance layer the payload must not replace.
+    assert fresh_seeded is True
+
+
+@pytest.mark.asyncio
+async def test_first_write_keeps_inherited_versions_the_payload_omits(monkeypatch):
+    """The seeded Org row inherits every Platform version. A first PUT that
+    echoes only some of them must not drop the rest: nothing re-inherits them
+    once the Org row exists, so the payload layers over the inheritance instead
+    of replacing it."""
+    platform = _platform_community_backend()
+    platform.version_configs.root["platform-custom"] = VersionConfig(
+        image_name="example/platform:1", custom_framework="cann"
+    )
+    backend_in = InferenceBackendUpdate(
+        backend_name="my-community",
+        backend_source=BackendSourceEnum.COMMUNITY,
+        enabled=True,
+        version_configs=VersionConfigDict(
+            root={"v1": VersionConfig(image_name="org-override:v1")}
+        ),
+    )
+    monkeypatch.setattr(InferenceBackend, "one_by_id", AsyncMock(return_value=platform))
+    monkeypatch.setattr(InferenceBackend, "one_by_fields", AsyncMock(return_value=None))
+    monkeypatch.setattr(
+        InferenceBackend,
+        "create",
+        AsyncMock(side_effect=lambda session, obj, **kwargs: obj),
+    )
+    update = AsyncMock()
+    monkeypatch.setattr(InferenceBackend, "update", update)
+    monkeypatch.setattr(ib_route, "assert_org_owned_writable", MagicMock())
+    monkeypatch.setattr(
+        ib_route, "check_backend_in_use", AsyncMock(return_value=(False, []))
+    )
+
+    await ib_route.update_inference_backend(
+        MagicMock(), _org_ctx(42), platform.id, backend_in
+    )
+
+    written = update.await_args.args[1]["version_configs"].root
+    assert set(written) == {"v1", "v2", "platform-custom"}
+    assert written["v1"].image_name == "org-override:v1"
+    assert written["v2"].image_name == "img:v2"

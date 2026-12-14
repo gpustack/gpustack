@@ -1512,3 +1512,45 @@ def test_the_same_document_is_refused_on_the_way_in_through_the_api():
     assert normalize_backend_yaml(
         bare_framework, strict=True
     ) == normalize_backend_yaml(bare_framework)
+
+
+@pytest.mark.asyncio
+async def test_downgrade_converts_a_frameworkless_source_version():
+    """A source version that declares no framework normalizes to ``[]``, which
+    still marks it source-owned. Dropping the backend must convert it like any
+    other source version: leaving ``built_in_frameworks=[]`` in place would keep
+    the catalog marker on a now-custom row and fail the manual-marker rejection
+    on every later PUT."""
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    async with engine.begin() as conn:
+        await conn.run_sync(
+            SQLModel.metadata.create_all, tables=[InferenceBackend.__table__]
+        )
+
+    async with AsyncSession(engine) as session:
+        await InferenceBackend.create(
+            session,
+            InferenceBackend(
+                backend_name="foo",
+                owner_principal_id=None,
+                backend_source=BackendSourceEnum.COMMUNITY,
+                enabled=True,
+                version_configs=VersionConfigDict(
+                    root={
+                        "v1": VersionConfig(image_name="img:v1", built_in_frameworks=[])
+                    }
+                ),
+            ),
+        )
+
+        # The source stops publishing "foo"; the row carries user state (enabled).
+        await reconcile_backend(session, [])
+
+        row = await InferenceBackend.one_by_fields(
+            session, {"backend_name": "foo", "owner_principal_id": None}
+        )
+        assert row is not None
+        assert row.backend_source == BackendSourceEnum.CUSTOM
+        version = row.version_configs.root["v1"]
+        assert version.built_in_frameworks is None
+        assert version.custom_framework is None
