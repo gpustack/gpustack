@@ -767,9 +767,90 @@ def test_podman_host_with_stale_kubeconfig_does_not_fail_closed(monkeypatch):
     list_mock.assert_not_called()
 
 
-@pytest.mark.parametrize("scenario", ["explicit_env", "latched_outage", "cold_outage"])
+def test_older_generation_terminating_pod_is_not_excluded_on_restart(monkeypatch):
+    older_gen_pod = _k8s_workload(
+        "model-7-old",
+        phase="Pending",
+        deletion_timestamp=datetime(2026, 1, 1, tzinfo=timezone.utc),
+        labels={
+            "gpustack.ai/model-instance-id": "7",
+            "gpustack.ai/restart-count": "1",
+        },
+        containers=[[{"host_port": 40000, "container_port": 40000}]],
+    )
+    current_gen_pod = _k8s_workload(
+        "model-7-cur",
+        phase="Running",
+        labels={
+            "gpustack.ai/model-instance-id": "7",
+            "gpustack.ai/restart-count": "2",
+        },
+        containers=[[{"host_port": 40001, "container_port": 40001}]],
+    )
+    _enable_k8s_deployer(monkeypatch, [older_gen_pod, current_gen_pod])
+    model = new_model_instance(7, "model-7", 1, worker_id=1)
+    model.restart_count = 2
+    clientset = _clientset(models=[model])
+    reservations = WorkerPortReservations()
+
+    with reservations.allocation(clientset, 1, model_instance_id=7) as taken:
+        assert taken == {40000}
+        assert taken.pending_cleanup
+
+
+def test_missing_private_get_client_does_not_abort_non_kubernetes_allocation(
+    monkeypatch,
+):
+    from gpustack.worker import port_reservations
+
+    monkeypatch.delattr(port_reservations.KubernetesDeployer, "_get_client")
+    reservations = WorkerPortReservations()
+
+    with reservations.allocation(_clientset(), 1) as taken:
+        assert taken == set()
+
+
+def test_fallback_kubernetes_deployer_is_cached_across_calls(monkeypatch):
+    from gpustack.worker import port_reservations
+
+    created = []
+
+    class _FakeKubernetesDeployer:
+        def __init__(self):
+            created.append(self)
+
+        def list(self):
+            return []
+
+    monkeypatch.setattr(port_reservations.runtime_deployer, "_DEPLOYERS_MAP", {})
+    monkeypatch.setattr(
+        port_reservations, "KubernetesDeployer", _FakeKubernetesDeployer
+    )
+    monkeypatch.setattr(
+        port_reservations.runtime_envs, "GPUSTACK_RUNTIME_DEPLOY", "kubernetes"
+    )
+    reservations = WorkerPortReservations()
+
+    for _ in range(3):
+        with reservations.allocation(_clientset(), 1) as taken:
+            assert taken == set()
+
+    assert len(created) == 1
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    ["explicit_env", "latched_outage", "cold_outage", "in_cluster_env"],
+)
 def test_unreachable_kubernetes_api_fails_closed(monkeypatch, scenario):
     reservations = WorkerPortReservations()
+    get_client_calls = 0
+
+    def fake_get_client(**kwargs):
+        nonlocal get_client_calls
+        get_client_calls += 1
+        return object() if get_client_calls == 1 else None
+
     if scenario == "explicit_env":
         monkeypatch.setattr(
             "gpustack.worker.port_reservations.runtime_envs.GPUSTACK_RUNTIME_DEPLOY",
@@ -780,20 +861,27 @@ def test_unreachable_kubernetes_api_fails_closed(monkeypatch, scenario):
             _enable_k8s_deployer(ctx, [])
             with reservations.allocation(_clientset(), 1) as taken:
                 assert taken == set()
+    elif scenario == "in_cluster_env":
+        monkeypatch.setenv("KUBERNETES_SERVICE_HOST", "10.96.0.1")
     else:
         monkeypatch.setattr(
             "gpustack.worker.port_reservations.KubernetesDeployer._get_client",
-            staticmethod(lambda **kwargs: object()),
+            staticmethod(fake_get_client),
         )
 
-    with pytest.raises((OperationError, UnsupportedError)) as exc_info:
-        with reservations.allocation(_clientset(), 1):
-            pytest.fail(
-                "Allocation must fail closed when Kubernetes API is unreachable"
-            )
-    assert isinstance(exc_info.value, UnsupportedError) or isinstance(
-        exc_info.value.__cause__, UnsupportedError
-    )
+    for _ in range(2):
+        with pytest.raises((OperationError, UnsupportedError)) as exc_info:
+            with reservations.allocation(_clientset(), 1):
+                pytest.fail(
+                    "Allocation must fail closed when Kubernetes API is unreachable"
+                )
+        assert isinstance(exc_info.value, UnsupportedError) or isinstance(
+            exc_info.value.__cause__, UnsupportedError
+        )
+    if scenario == "cold_outage":
+        # Fallback detection latches the Kubernetes flag so subsequent calls do
+        # not re-probe _get_client() or silently fail open.
+        assert get_client_calls == 1
 
 
 @pytest.mark.parametrize(
@@ -803,6 +891,22 @@ def test_unreachable_kubernetes_api_fails_closed(monkeypatch, scenario):
         (
             [SimpleNamespace(name="broken-pod", labels={}, _k_pod=None)],
             "missing Pod metadata",
+        ),
+        (
+            [
+                SimpleNamespace(
+                    name="specless-pod",
+                    labels={},
+                    _k_pod=SimpleNamespace(
+                        metadata=SimpleNamespace(
+                            name="specless-pod", deletion_timestamp=None
+                        ),
+                        status=SimpleNamespace(phase="Pending"),
+                        spec=None,
+                    ),
+                )
+            ],
+            "missing spec",
         ),
     ],
 )

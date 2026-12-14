@@ -360,3 +360,26 @@ async def test_scheduling_availability_excludes_tracked_instance_own_k8s_pod(
     assert response.status_code == 200
     assert response.json()["unavailable_ports"] == [40001]
     assert response.json()["pending_cleanup"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["/port-reservations", "/port-reservations/7"])
+async def test_availability_fails_closed_when_k8s_workloads_unreadable(
+    app, monkeypatch, path
+):
+    monkeypatch.setattr(
+        "gpustack.worker.port_reservations.KubernetesDeployer.is_supported",
+        staticmethod(lambda: True),
+    )
+    monkeypatch.setattr(
+        "gpustack.worker.port_reservations._list_kubernetes_workloads",
+        MagicMock(side_effect=RuntimeError("Kubernetes API unavailable")),
+    )
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app, raise_app_exceptions=False),
+        base_url="http://worker",
+        headers={"Authorization": "Bearer worker-token"},
+    ) as client:
+        response = await client.get(path)
+    assert response.status_code == 500
