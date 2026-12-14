@@ -356,6 +356,8 @@ def upgrade() -> None:
             sa.Column('updated_at', gpustack.schemas.common.UTCDateTime(), nullable=False),
             sa.Column('deleted_at', gpustack.schemas.common.UTCDateTime(), nullable=True),
             sa.Column('name', sqlmodel.sql.sqltypes.AutoString(), nullable=False),
+            sa.Column('scope_key', sa.String(64), nullable=False),
+            sa.Column('revision', sa.Integer(), nullable=False),
             sa.Column('recipe', sa.JSON(), nullable=False),
             sa.Column('owner_principal_id', sa.Integer(), nullable=True),
             sa.Column('id', sa.Integer(), nullable=False),
@@ -364,7 +366,7 @@ def upgrade() -> None:
             ),
             sa.PrimaryKeyConstraint('id'),
             sa.UniqueConstraint(
-                'name', 'owner_principal_id', name='uix_custom_recipes_name_per_owner'
+                'scope_key', name='uix_custom_recipes_name_per_owner'
             ),
         )
 

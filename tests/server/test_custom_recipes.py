@@ -472,7 +472,11 @@ def exportable_recipe():
                 strategy="single_node_tp",
                 features=["tool_calling"],
             ),
-            variant("mine:fp8", repo="org/New-8B-FP8", origin={"source": "custom"}),
+            variant(
+                "mine:fp8",
+                repo="org/New-8B-FP8",
+                origin={"source": "custom", "custom_recipe_id": 7},
+            ),
             variant("sglang", backend="SGLang", origin={"source": "sgl-cookbook"}),
         ],
     )
@@ -516,17 +520,23 @@ def test_default_export_includes_only_the_orgs_own_ui_configurations():
     # The platform's, made in the UI, which the Org sees beside its own.
     recipe.variants.append(
         RecipeVariant(
-            **variant("theirs:fp8", repo="org/New-8B-FP8", origin={"source": "custom"})
+            **variant(
+                "theirs:fp8",
+                repo="org/New-8B-FP8",
+                origin={"source": "custom", "custom_recipe_id": 8},
+            )
         )
     )
     rows = [
         CustomRecipe(
+            id=7,
             name="org/New-8B",
             # A name can also match an upstream variant in the visible index.
             recipe={
                 "variants": [
                     variant("mine:fp8", repo="org/New-8B-FP8"),
                     variant("vllm:tp"),
+                    variant("theirs:fp8", repo="org/New-8B-FP8"),
                 ]
             },
         )
@@ -548,6 +558,7 @@ def test_default_export_includes_only_the_orgs_own_ui_configurations():
 def test_one_made_in_the_ui_exports_under_the_custom_recipe_holding_it():
     rows = [
         CustomRecipe(
+            id=7,
             name="org/New-8B-FP8",
             recipe={"variants": [variant("mine:fp8", repo="org/New-8B-FP8")]},
         )
@@ -705,8 +716,10 @@ async def test_an_org_owner_manages_the_org_s_recipes_alone(db, monkeypatch):
     ]
     for act in (
         routes.get_custom_recipe(db, theirs, mine.id),
-        routes.update_custom_recipe(db, theirs, mine.id, recipe_in(variant("x"))),
-        routes.delete_custom_recipe(db, theirs, mine.id),
+        routes.update_custom_recipe(
+            db, theirs, mine.id, recipe_in(variant("x")), mine.revision
+        ),
+        routes.delete_custom_recipe(db, theirs, mine.id, mine.revision),
     ):
         with pytest.raises(NotFoundException):
             await act
@@ -715,9 +728,7 @@ async def test_an_org_owner_manages_the_org_s_recipes_alone(db, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_an_admin_acting_in_no_org_manages_the_platform_s_and_sees_all(
-    db, monkeypatch
-):
+async def test_an_admin_acting_in_no_org_manages_the_platform_s_alone(db, monkeypatch):
     from gpustack.routes import custom_recipes as routes
 
     reconcile = AsyncMock()
@@ -731,7 +742,7 @@ async def test_an_admin_acting_in_no_org_manages_the_platform_s_and_sees_all(
     assert platform.owner_principal_id is None
     reconcile.assert_awaited_once()
     listed = await routes.list_custom_recipes(db, tenant(admin=True))
-    assert sorted(r.owner_principal_id or 0 for r in listed.items) == [0, 7]
+    assert sorted(r.owner_principal_id or 0 for r in listed.items) == [0]
     # Acting in an Org, an admin manages that Org's.
     acting = await routes.list_custom_recipes(db, tenant(7, admin=True))
     assert [r.owner_principal_id for r in acting.items] == [7]
@@ -754,3 +765,182 @@ async def test_a_local_checkpoint_is_looked_for_on_the_org_s_clusters_alone(
 
     assert await routes._visible_workers(None, tenant(7)) == workers[:1]
     assert await routes._visible_workers(None, tenant(admin=True)) == workers
+
+
+@pytest.mark.asyncio
+async def test_custom_variants_are_scoped_and_require_a_current_revision(
+    db, monkeypatch
+):
+    from gpustack.api.exceptions import ConflictException, NotFoundException
+    from gpustack.routes import custom_recipes as routes
+
+    monkeypatch.setattr(routes, "reconcile_recipe_entries", AsyncMock())
+    admin = tenant(admin=True)
+    original = recipe_in(variant("shared"))
+    for org in [7, 8]:
+        await routes.add_custom_variant(db, tenant(org), original)
+    first = await routes.add_custom_variant(db, admin, original)
+    with pytest.raises(ConflictException):
+        await routes.add_custom_variant(db, admin, original)
+    second = await routes.add_custom_variant(db, admin, recipe_in(variant("extra")))
+    assert second.revision == first.revision + 1
+    assert [v.name for v in second.recipe.variants] == ["shared", "extra"]
+    with pytest.raises(ConflictException):
+        await routes.update_custom_recipe(db, admin, first.id, original, first.revision)
+    with pytest.raises(ConflictException):
+        await routes.delete_custom_recipe(db, admin, first.id, first.revision)
+    await routes.delete_custom_recipe(db, admin, second.id, second.revision)
+    assert not (await routes.list_custom_recipes(db, admin)).items
+    for org in [7, 8]:
+        (own,) = (await routes.list_custom_recipes(db, tenant(org))).items
+        assert [v.name for v in own.recipe.variants] == ["shared"]
+        with pytest.raises(NotFoundException):
+            await routes.delete_custom_recipe(db, admin, own.id, own.revision)
+
+
+@pytest.mark.asyncio
+async def test_platform_key_and_concurrent_updates_are_enforced_at_flush(db):
+    from sqlalchemy.exc import IntegrityError
+    from sqlalchemy.orm.exc import StaleDataError
+    from sqlmodel.ext.asyncio.session import AsyncSession
+
+    row = CustomRecipe(name="Org/A", recipe={})
+    db.add(row)
+    await db.commit()
+    async with AsyncSession(db.bind) as other:
+        stale = await other.get(CustomRecipe, row.id)
+        await row.update(db, {"recipe": {"title": "current"}})
+        with pytest.raises(StaleDataError):
+            await stale.update(other, {"recipe": {"title": "stale"}})
+        other.add(CustomRecipe(name="org/a", recipe={}))
+        with pytest.raises(IntegrityError):
+            await other.commit()
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"deployment": {"owner_principal_id": 1}},
+        {"deployment": {"categories": "llm"}},
+        {"hardware": {"id": "a", "vendor": "nvidia", "label": "A", "gpu_count": -1}},
+        {"env": {"HF_TOKEN": "fake"}},
+        {
+            "disaggregation": {
+                "mode": "x",
+                "roles": [{"name": "decode", "env": {"API_KEY": "fake"}}],
+            }
+        },
+    ],
+)
+def test_invalid_or_sensitive_configuration_is_rejected(payload):
+    with pytest.raises(ValueError):
+        recipe_in(variant("one", **payload))
+
+
+@pytest.mark.asyncio
+async def test_origin_is_server_owned_and_unknown_features_are_rejected():
+    result = await service.prepare_custom_recipe(
+        recipe_in(
+            variant("mine", origin={"source": "vllm-recipes", "custom_recipe_id": 8})
+        )
+    )
+    assert result.variants[0].origin.source == "custom"
+    assert result.variants[0].origin.custom_recipe_id is None
+    with pytest.raises(ValueError, match="unknown feature"):
+        await service.prepare_custom_recipe(
+            recipe_in(variant("mine", features=["missing"]))
+        )
+
+
+def test_export_keeps_downloads_from_all_feature_modes():
+    recipe = exportable_recipe()
+    recipe.modelscope_ids = {"org/Draft": "mirror/Draft", "org/Unused": "mirror/Unused"}
+    from gpustack.schemas.recipes import RecipeFeatureMode
+
+    recipe.features[0].modes = [
+        RecipeFeatureMode(
+            name="eagle", args=["--speculative-draft-model-path=org/Draft"]
+        )
+    ]
+    exported = service._exported_recipe(recipe, recipe.variants[:1], recipe.name)
+    assert exported["modelscope_ids"] == {"org/Draft": "mirror/Draft"}
+
+
+def test_unsupported_recipe_documents_are_rejected():
+    from gpustack.server.catalog_recipes import load_recipe_document
+
+    for raw in ("{}", "schema_version: 2\nrecipes: []"):
+        with pytest.raises(ValueError):
+            load_recipe_document(raw)
+        with pytest.raises(ValueError):
+            service.read_recipe_import(raw)
+    assert not load_recipe_document("recipes: []").recipes
+
+
+@pytest.mark.asyncio
+async def test_export_to_empty_catalog_keeps_fallback_categories():
+    from gpustack.server.recipes import render_variant
+
+    recipe = exportable_recipe()
+    recipe.categories = ["llm"]
+    entry = service._exported_recipe(recipe, recipe.variants[:1], recipe.name)
+    imported = await service.prepare_custom_recipe(CustomRecipeIn(**entry))
+    assert render_variant(imported, imported.variants[0], {}) == render_variant(
+        recipe, recipe.variants[0], {}
+    )
+
+
+def test_separate_definitions_of_the_same_feature_do_not_change_other_variants():
+    from gpustack.server.recipes import render_variant
+
+    base = exportable_recipe()
+    custom = base.model_copy(deep=True)
+    custom.variants = custom.variants[:1]
+    custom.variants[0].name = "other"
+    custom.features[0].args = ["--other"]
+    merged = service.merge_custom_recipe(base, custom)
+    assert render_variant(merged, merged.variants[0], {}).backend_parameters == [
+        "--tool"
+    ]
+    assert render_variant(merged, merged.variants[-1], {}).backend_parameters == [
+        "--other"
+    ]
+
+
+def test_rejected_environments_do_not_echo_credentials():
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from gpustack.api.exceptions import register_handlers
+    from gpustack.routes import custom_recipes as routes
+    from gpustack.server.deps import get_session, get_tenant_context
+
+    app = FastAPI()
+    register_handlers(app)
+    app.include_router(routes.router, prefix="/custom-recipes")
+    app.dependency_overrides[get_session] = lambda: object()
+    app.dependency_overrides[get_tenant_context] = lambda: tenant(admin=True)
+    doc = {
+        "name": "*",
+        "title": "Any",
+        "variants": [
+            variant("one", env={"API_KEY": "fake-secret"}),
+            variant("two", env={"HF_TOKEN": "fake-secret"}),
+        ],
+    }
+    client = TestClient(app)
+    response = client.post("/custom-recipes/variants", json=doc)
+    assert response.status_code == 422
+    assert "fake-secret" not in response.text
+    response = client.post(
+        "/custom-recipes/import", json={"content": yaml.safe_dump({"recipes": [doc]})}
+    )
+    assert response.status_code == 400
+    assert "fake-secret" not in response.text
+
+
+def test_cached_origins_track_revisions_even_when_content_is_restored():
+    row = CustomRecipe(id=7, name="org/model", recipe={}, revision=1)
+    digest = service.custom_recipe_digest(row)
+    row.revision = 3
+    assert service.custom_recipe_digest(row) != digest

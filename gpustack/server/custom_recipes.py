@@ -14,6 +14,7 @@ from gpustack.schemas.custom_recipes import (
     CustomRecipe,
     CustomRecipeIn,
     RecipeVariantRef,
+    model_key,
 )
 from gpustack.schemas.models import ModelSource, SourceEnum
 from gpustack.schemas.recipes import (
@@ -36,6 +37,7 @@ from gpustack.server.sources.core import sha256_of
 from gpustack.utils.recipes import (
     MODELSLIM_DESCRIPTION,
     declares_quantization,
+    external_repos,
     model_fingerprint,
     quantization_key,
 )
@@ -113,6 +115,24 @@ def _check_disaggregation(variant: RecipeVariant) -> None:
         )
 
 
+def _check_features(recipe: CustomRecipeIn, variant: RecipeVariant) -> None:
+    declared = {f.name: f for f in recipe.features if f.backend == variant.backend}
+    selected = set(variant.features)
+    if not selected.issubset(declared) or not set(
+        variant.default_features or []
+    ).issubset(selected):
+        raise ValueError(f"{variant.name}: unknown feature.")
+    for name in selected:
+        feature = declared[name]
+        if feature.default_mode is not None and feature.default_mode not in {
+            m.name for m in feature.modes
+        }:
+            raise ValueError(f"{variant.name}: unknown default mode for {name}.")
+    for name, mode in variant.default_modes.items():
+        if name not in selected or mode not in {m.name for m in declared[name].modes}:
+            raise ValueError(f"{variant.name}: unknown mode for {name}.")
+
+
 async def prepare_custom_recipe(
     recipe_in: CustomRecipeIn, workers: Optional[List[Worker]] = None
 ) -> Recipe:
@@ -134,12 +154,16 @@ async def prepare_custom_recipe(
         raise ValueError(f"{recipe_in.name}: has no title.")
     if not recipe_in.variants:
         raise ValueError(f"{recipe_in.name}: has no configuration.")
-    names = [v.name for v in recipe_in.variants]
+    names = [v.name.strip() for v in recipe_in.variants]
     duplicate = next((n for n in names if names.count(n) > 1), None)
     if duplicate:
         raise ValueError(f"Two configurations are named {duplicate}.")
     generic = recipe_in.name == GENERIC_RECIPE_NAME
     for variant in recipe_in.variants:
+        if not variant.name.strip() or not variant.backend.strip():
+            raise ValueError("A configuration needs a name and backend.")
+        if not generic:
+            _check_features(recipe_in, variant)
         _check_disaggregation(variant)
         if not generic and not variant.repo_id.strip():
             raise ValueError(f"{variant.name}: names no model to deploy.")
@@ -148,10 +172,13 @@ async def prepare_custom_recipe(
     if generic:
         data.update(models=[], modelscope_ids={}, features=[])
     for variant in data["variants"]:
-        variant["origin"] = variant.get("origin") or {"source": CUSTOM_RECIPE_SOURCE}
+        variant["name"] = variant["name"].strip()
+        variant["origin"] = {"source": CUSTOM_RECIPE_SOURCE}
         variant["verification"] = RecipeVerificationEnum.CUSTOM_PROVIDED
         if generic:
-            variant.update(repo_id="", features=[], default_features=[])
+            variant.update(
+                repo_id="", features=[], default_features=[], default_modes={}
+            )
     recipe = Recipe(**data)
     if not generic:
         await _describe_checkpoints(recipe, workers or [])
@@ -165,13 +192,40 @@ def joined_recipe(custom: Recipe, recipes: Dict[str, Recipe]) -> str:
     neither it is a recipe of its own, under its name. A fingerprint says
     only that two checkpoints are built alike, as a model and its reranker
     are, so it joins nothing."""
-    if custom.name in recipes or custom.generic:
+    if custom.generic:
         return custom.name
+    for name in recipes:
+        if model_key(name) == model_key(custom.name):
+            return name
     repos = recipe_repos(custom)
-    return next(
-        (name for name, recipe in recipes.items() if repos & recipe_repos(recipe)),
-        custom.name,
-    )
+    matches = [name for name, recipe in recipes.items() if repos & recipe_repos(recipe)]
+    return matches[0] if len(matches) == 1 else custom.name
+
+
+def _isolate_features(base: Recipe, custom: Recipe) -> None:
+    """Keep different implementations of a feature private to their variants."""
+    known = {(f.backend, f.name): f for f in base.features}
+    used = set(known) | {(f.backend, f.name) for f in custom.features}
+    for feature in custom.features:
+        other = known.get((feature.backend, feature.name))
+        if other is None or other == feature:
+            continue
+        old = feature.name
+        feature.name = f"custom:{old}"
+        while (feature.backend, feature.name) in used:
+            feature.name = "custom:" + feature.name
+        used.add((feature.backend, feature.name))
+        for variant in custom.variants:
+            if variant.backend != feature.backend:
+                continue
+            variant.features = [
+                feature.name if n == old else n for n in variant.features
+            ]
+            variant.default_features = [
+                feature.name if n == old else n for n in variant.default_features or []
+            ]
+            if old in variant.default_modes:
+                variant.default_modes[feature.name] = variant.default_modes.pop(old)
 
 
 def merge_custom_recipe(base: Optional[Recipe], custom: Recipe) -> Recipe:
@@ -183,6 +237,8 @@ def merge_custom_recipe(base: Optional[Recipe], custom: Recipe) -> Recipe:
         variant.origin = variant.origin or RecipeOrigin(source=CUSTOM_RECIPE_SOURCE)
     if base is None:
         return custom
+    custom = custom.model_copy(deep=True)
+    _isolate_features(base, custom)
     merged = base.model_copy(deep=True)
     names = {v.name for v in custom.variants}
     merged.variants = [v for v in merged.variants if v.name not in names]
@@ -231,7 +287,13 @@ def custom_recipe_digest(row: CustomRecipe) -> str:
     """What tells a stored custom recipe's content apart: unlike its
     ``updated_at``, which MySQL keeps to the second, it moves with every
     change."""
-    return sha256_of(json.dumps(row.recipe, sort_keys=True, default=str))
+    # The visible origin includes the revision even if a write restores
+    # an earlier configuration between two reads.
+    return sha256_of(
+        json.dumps(
+            (getattr(row, "revision", None), row.recipe), sort_keys=True, default=str
+        )
+    )
 
 
 def merge_custom_recipes(
@@ -249,6 +311,13 @@ def merge_custom_recipes(
         except Exception as e:
             logger.warning(f"Skipping unreadable custom recipe {row.name}: {e}")
             continue
+        for variant in custom.variants:
+            variant.origin = RecipeOrigin(
+                source=CUSTOM_RECIPE_SOURCE,
+                custom_recipe_id=row.id,
+                revision=getattr(row, "revision", None),
+                owner_principal_id=getattr(row, "owner_principal_id", None),
+            )
         name = joined_recipe(custom, merged)
         merged[name] = merge_custom_recipe(merged.get(name), custom)
     return merged
@@ -271,21 +340,34 @@ def _exported_recipe(
     recipe: Recipe, variants: List[RecipeVariant], name: str
 ) -> Dict[str, Any]:
     """``recipe`` as a document holds it for ``variants``, under ``name``:
-    the checkpoints, features and strategies they use, and nothing of the
-    model's details but its title, which the recipe it joins has."""
+    the checkpoints, features and strategies they use, plus the model title
+    and fallback categories needed when the destination has no catalog."""
     repos = {v.repo_id for v in variants}
     used = {(name, v.backend) for v in variants for name in v.features}
+    downloads = set(repos)
+    for variant in variants:
+        downloads.update(external_repos(variant.backend_parameters))
+        for role in variant.disaggregation.roles if variant.disaggregation else []:
+            downloads.update(external_repos(role.backend_parameters))
+    for feature in recipe.features:
+        if (feature.name, feature.backend) in used:
+            downloads.update(external_repos(feature.args))
+            for mode in feature.modes:
+                downloads.update(external_repos(mode.args))
     strategies = {v.strategy for v in variants}
     entry = {
         "name": name,
         "title": recipe.title,
+        "categories": recipe.categories,
         "models": [
             m.model_dump(mode="json", exclude_defaults=True)
             for m in recipe.models
             if m.repo_id in repos
         ],
         "modelscope_ids": {
-            repo: ms for repo, ms in recipe.modelscope_ids.items() if repo in repos
+            repo: ms
+            for repo, ms in recipe.modelscope_ids.items()
+            if repo in downloads or ms in downloads
         },
         "features": [
             f.model_dump(mode="json", exclude_defaults=True)
@@ -306,7 +388,7 @@ def _exported_recipe(
 def export_recipe_document(
     index: RecipeIndex,
     refs: Optional[List[RecipeVariantRef]],
-    custom_names: Optional[Dict[Tuple[str, str], str]] = None,
+    custom_names: Optional[Dict[int, str]] = None,
     exported_at: Optional[datetime] = None,
 ) -> Tuple[str, int]:
     """Export the selected configurations as an importable recipe document.
@@ -316,7 +398,7 @@ def export_recipe_document(
     Return the document and the number of configurations it holds.
 
     One made in the UI is written under the name of the custom recipe that
-    holds it, ``custom_names`` by its checkpoint and name, so an import
+    holds it, ``custom_names`` by its stored row ID, so an import
     returns it there: a custom recipe of one checkpoint may join the recipe
     of another. Any other is written under its recipe's name.
 
@@ -330,7 +412,7 @@ def export_recipe_document(
             for rid, recipe in index.recipes.items()
             for v in recipe.variants
             if v.origin.source == CUSTOM_RECIPE_SOURCE
-            and (v.repo_id, v.name) in custom_names
+            and v.origin.custom_recipe_id in custom_names
         ]
     # (recipe id, name written) -> its configurations, in the order asked.
     chosen: Dict[Tuple[str, str], List[RecipeVariant]] = {}
@@ -344,7 +426,7 @@ def export_recipe_document(
             raise ValueError(f"{ref.recipe_id} has no configuration {ref.name}.")
         name = GENERIC_RECIPE_NAME if recipe.generic else recipe.name
         if variant.origin.source == CUSTOM_RECIPE_SOURCE:
-            name = custom_names.get((variant.repo_id, variant.name), name)
+            name = custom_names.get(variant.origin.custom_recipe_id, name)
         written = chosen.setdefault((ref.recipe_id, name), [])
         if variant not in written:
             written.append(variant)
@@ -377,7 +459,9 @@ def read_recipe_import(raw: str) -> List[CustomRecipeIn]:
     try:
         data = yaml.load(raw or "", Loader=_LOADER)
     except yaml.YAMLError as e:
-        raise ValueError(f"The document is not valid YAML: {e}")
+        raise ValueError("The document is not valid YAML.") from e
+    if isinstance(data, dict) and data.get("schema_version", 1) != 1:
+        raise ValueError("Unsupported recipe schema_version.")
     recipes = data.get("recipes") if isinstance(data, dict) else None
     if not isinstance(recipes, list) or not recipes:
         raise ValueError("The document lists no recipes under recipes.")
@@ -391,7 +475,7 @@ def read_recipe_import(raw: str) -> List[CustomRecipeIn]:
                     variant.pop(key, None)
             imported.append(CustomRecipeIn(**entry))
         except Exception as e:
-            raise ValueError(f"{label} is not a recipe: {e}")
+            raise ValueError(f"{label} is not a recipe.") from e
     return imported
 
 
@@ -409,8 +493,11 @@ def merge_recipe_import(
         keys = {key(x) for x in theirs}
         return [x for x in own if key(x) not in keys] + list(theirs)
 
+    incoming = incoming.model_copy(deep=True)
+    _isolate_features(base, incoming)
     return base.model_copy(
         update={
+            "categories": base.categories or incoming.categories,
             "variants": merged(base.variants, incoming.variants, lambda v: v.name),
             "models": merged(base.models, incoming.models, lambda m: m.repo_id),
             "features": merged(
@@ -422,11 +509,6 @@ def merge_recipe_import(
     )
 
 
-def custom_recipe_names(rows: Iterable[Any]) -> Dict[Tuple[str, str], str]:
-    """The custom recipe holding each configuration made in the UI, by the
-    configuration's checkpoint and name, from the stored ``rows``."""
-    return {
-        (variant.get("repo_id", ""), variant["name"]): row.name
-        for row in rows
-        for variant in row.recipe.get("variants", [])
-    }
+def custom_recipe_names(rows: Iterable[CustomRecipe]) -> Dict[int, str]:
+    """Map writable origin IDs to their model names in the export document."""
+    return {row.id: row.name for row in rows if row.id is not None}

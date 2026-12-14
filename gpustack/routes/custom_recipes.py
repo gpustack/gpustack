@@ -1,9 +1,12 @@
+from contextlib import asynccontextmanager
 from typing import List, Optional
 
 from fastapi import APIRouter
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm.exc import StaleDataError
 
 from gpustack.api.exceptions import (
-    AlreadyExistsException,
+    ConflictException,
     BadRequestException,
     NotFoundException,
 )
@@ -22,6 +25,8 @@ from gpustack.schemas.custom_recipes import (
     CustomRecipeIn,
     CustomRecipePublic,
     CustomRecipesPublic,
+    model_key,
+    recipe_scope_key,
 )
 from gpustack.schemas.models import SourceEnum
 from gpustack.schemas.workers import Worker
@@ -43,6 +48,7 @@ _LABEL = "custom recipe"
 def _public(row: CustomRecipe) -> CustomRecipePublic:
     return CustomRecipePublic(
         id=row.id,
+        revision=row.revision,
         name=row.name,
         owner_principal_id=row.owner_principal_id,
         recipe=row.recipe,
@@ -51,21 +57,28 @@ def _public(row: CustomRecipe) -> CustomRecipePublic:
     )
 
 
-def _visible(ctx: TenantContext, row: CustomRecipe) -> bool:
-    """An Org's own, to the Org; every one, to an admin acting in none."""
-    return bypass_tenant_filter(ctx) or (
-        row.owner_principal_id == ctx.current_principal_id
+async def _row_for_name(
+    session, owner: Optional[int], name: str
+) -> Optional[CustomRecipe]:
+    return await CustomRecipe.one_by_fields(
+        session,
+        {
+            "owner_principal_id": owner,
+            "scope_key": recipe_scope_key(owner, name),
+        },
     )
 
 
 async def _row_or_404(session, ctx: TenantContext, id: int) -> CustomRecipe:
-    row = await CustomRecipe.one_by_id(session, id)
-    if row is None or not _visible(ctx, row):
+    row = await CustomRecipe.one_by_fields(
+        session, {"id": id, "owner_principal_id": _active_owner(ctx)}
+    )
+    if row is None:
         raise NotFoundException(message="Custom recipe not found")
     return row
 
 
-def _new_owner(ctx: TenantContext) -> Optional[int]:
+def _active_owner(ctx: TenantContext) -> Optional[int]:
     """The Org a custom recipe the caller adds is of: the one it acts in;
     for an admin acting in none, the platform's, which every Org sees."""
     owner = ctx.current_principal_id
@@ -112,14 +125,27 @@ async def _published(session, owner: Optional[int]) -> None:
 
 @router.get("", response_model=CustomRecipesPublic)
 async def list_custom_recipes(session: SessionDep, ctx: TenantContextDep):
-    """The caller's Org's custom recipes; every Org's and the platform's for
-    an admin acting in none."""
-    if bypass_tenant_filter(ctx):
-        rows = await CustomRecipe.all(session)
-    else:
-        rows = await custom_recipes_of(session, ctx.current_principal_id)
+    """Only rows writable in the active view. All means platform for admins."""
+    rows = await custom_recipes_of(session, _active_owner(ctx))
     rows = sorted(rows, key=lambda r: (r.name, r.owner_principal_id or 0))
     return CustomRecipesPublic(items=[_public(r) for r in rows])
+
+
+@asynccontextmanager
+async def _write(session):
+    """Map concurrent inserts and ORM version conflicts to the same retry."""
+    try:
+        yield
+    except (IntegrityError, StaleDataError) as exc:
+        await session.rollback()
+        raise ConflictException(
+            message="Recipe changed. Refresh and try again."
+        ) from exc
+
+
+def _check_revision(row: CustomRecipe, revision: int) -> None:
+    if row.revision != revision:
+        raise ConflictException(message="Recipe changed. Refresh and try again.")
 
 
 @router.post("/import", response_model=CustomRecipeImportResult)
@@ -129,15 +155,17 @@ async def import_custom_recipes(
     """Add a recipe document's configurations to the custom recipes of their
     models in the caller's Org: one of a name a custom recipe has replaces
     it. Every recipe is checked before any is written."""
-    owner = _new_owner(ctx)
+    owner = _active_owner(ctx)
     try:
         incoming = read_recipe_import(import_in.content)
     except ValueError as e:
         raise BadRequestException(message=str(e))
     rows = {r.name: r for r in await custom_recipes_of(session, owner)}
     merged = {}
+    names = {model_key(name): name for name in rows}
     for recipe_in in incoming:
-        name = recipe_in.name
+        name = names.setdefault(model_key(recipe_in.name), recipe_in.name)
+        recipe_in.name = name
         base = merged.get(name)
         if base is None and name in rows:
             base = CustomRecipeIn(**rows[name].recipe)
@@ -147,16 +175,17 @@ async def import_custom_recipes(
         for name, recipe_in in merged.items()
     }
     # All of them or none: committed once, together.
-    for name, recipe in stored.items():
-        if name in rows:
-            await rows[name].update(session, {"recipe": recipe}, auto_commit=False)
-        else:
-            await CustomRecipe.create(
-                session,
-                CustomRecipe(name=name, recipe=recipe, owner_principal_id=owner),
-                auto_commit=False,
-            )
-    await session.commit()
+    async with _write(session):
+        for name, recipe in stored.items():
+            if name in rows:
+                await rows[name].update(session, {"recipe": recipe}, auto_commit=False)
+            else:
+                await CustomRecipe.create(
+                    session,
+                    CustomRecipe(name=name, recipe=recipe, owner_principal_id=owner),
+                    auto_commit=False,
+                )
+        await session.commit()
     await _published(session, owner)
     return CustomRecipeImportResult(
         created=[n for n in stored if n not in rows],
@@ -174,41 +203,71 @@ async def get_custom_recipe(session: SessionDep, ctx: TenantContextDep, id: int)
 async def create_custom_recipe(
     session: SessionDep, ctx: TenantContextDep, recipe_in: CustomRecipeIn
 ):
-    owner = _new_owner(ctx)
-    if any(r.name == recipe_in.name for r in await custom_recipes_of(session, owner)):
-        raise AlreadyExistsException(
+    owner = _active_owner(ctx)
+    if await _row_for_name(session, owner, recipe_in.name):
+        raise ConflictException(
             message=f"A custom recipe for {recipe_in.name} already exists."
         )
-    row = await CustomRecipe.create(
-        session,
-        CustomRecipe(
-            name=recipe_in.name,
-            recipe=await _stored(session, ctx, recipe_in),
-            owner_principal_id=owner,
-        ),
-    )
+    async with _write(session):
+        row = await CustomRecipe.create(
+            session,
+            CustomRecipe(
+                name=recipe_in.name,
+                recipe=await _stored(session, ctx, recipe_in),
+                owner_principal_id=owner,
+            ),
+        )
     await _published(session, owner)
     return _public(row)
 
 
+@router.post("/variants", response_model=CustomRecipePublic)
+async def add_custom_variant(
+    session: SessionDep, ctx: TenantContextDep, recipe_in: CustomRecipeIn
+):
+    """Append a named variant in the active scope without replacing siblings."""
+    if len(recipe_in.variants) != 1:
+        raise BadRequestException(message="Expected one configuration.")
+    row = await _row_for_name(session, _active_owner(ctx), recipe_in.name)
+    if row is None:
+        return await create_custom_recipe(session, ctx, recipe_in)
+    base = CustomRecipeIn(**row.recipe)
+    if any(v.name == recipe_in.variants[0].name.strip() for v in base.variants):
+        raise ConflictException(
+            message="A configuration with this name already exists."
+        )
+    merged = merge_recipe_import(base, recipe_in)
+    return await update_custom_recipe(session, ctx, row.id, merged, row.revision)
+
+
 @router.put("/{id}", response_model=CustomRecipePublic)
 async def update_custom_recipe(
-    session: SessionDep, ctx: TenantContextDep, id: int, recipe_in: CustomRecipeIn
+    session: SessionDep,
+    ctx: TenantContextDep,
+    id: int,
+    recipe_in: CustomRecipeIn,
+    revision: int,
 ):
     row = await _row_or_404(session, ctx, id)
     assert_org_owned_writable(ctx, row, resource_label=_LABEL)
+    _check_revision(row, revision)
     # The model is what a custom recipe is of; another model is another one.
     if recipe_in.name != row.name:
         raise BadRequestException(message="A custom recipe's model cannot change.")
-    await row.update(session, {"recipe": await _stored(session, ctx, recipe_in)})
+    async with _write(session):
+        await row.update(session, {"recipe": await _stored(session, ctx, recipe_in)})
     await _published(session, row.owner_principal_id)
     return _public(row)
 
 
 @router.delete("/{id}")
-async def delete_custom_recipe(session: SessionDep, ctx: TenantContextDep, id: int):
+async def delete_custom_recipe(
+    session: SessionDep, ctx: TenantContextDep, id: int, revision: int
+):
     row = await _row_or_404(session, ctx, id)
     assert_org_owned_writable(ctx, row, resource_label=_LABEL)
+    _check_revision(row, revision)
     owner = row.owner_principal_id
-    await row.delete(session)
+    async with _write(session):
+        await row.delete(session)
     await _published(session, owner)

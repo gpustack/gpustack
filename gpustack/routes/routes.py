@@ -428,8 +428,7 @@ tenant_routers = model_routers + [
         "dependencies": _org_owner_only,
     },
     # Recipes managed in the UI. An Org owner manages the Org's own, which no
-    # other Org sees; an admin acting in no Org manages the platform's, which
-    # every Org sees, and sees every Org's.
+    # other Org sees. An admin in All manages platform recipes visible to every Org.
     {
         "router": custom_recipes.router,
         "prefix": "/custom-recipes",

@@ -4,7 +4,11 @@ from typing import List, Optional, Tuple
 
 from fastapi import APIRouter, Depends, Request, Response
 
-from gpustack.api.exceptions import BadRequestException, NotFoundException
+from gpustack.api.exceptions import (
+    BadRequestException,
+    ConflictException,
+    NotFoundException,
+)
 from gpustack.api.tenant import (
     TenantContext,
     assert_cluster_visible,
@@ -60,28 +64,40 @@ async def _recipe_or_404(session, rid: str, org: Optional[int]) -> Recipe:
     return recipe
 
 
+async def _target_org(
+    session, ctx: TenantContext, cluster_id: Optional[int]
+) -> Optional[int]:
+    """Resolve recipe overlays and backend versions under the deployment owner."""
+    owner = viewing_org(ctx)
+    if cluster_id is None:
+        return owner
+    cluster = await Cluster.one_by_id(session, cluster_id)
+    assert_cluster_visible(ctx, cluster, not_found_message="Cluster not found")
+    return cluster.owner_principal_id if owner is None else owner
+
+
 async def _cluster_scope(
     session, ctx: TenantContext, cluster_id: Optional[int]
 ) -> Tuple[List[Worker], Optional[int]]:
-    """The workers a request may judge against, and the owner the model would
-    be created under (as ``create_model`` resolves it), so backend versions are
-    read with the Org's own view."""
-    owner_principal_id = ctx.current_principal_id
-    if cluster_id is None:
-        return [], owner_principal_id
-    cluster = await Cluster.one_by_id(session, cluster_id)
-    assert_cluster_visible(ctx, cluster, not_found_message="Cluster not found")
-    if owner_principal_id is None:
-        owner_principal_id = cluster.owner_principal_id
-    return await recipe_service.cluster_workers(session, cluster_id), owner_principal_id
+    owner = await _target_org(session, ctx, cluster_id)
+    workers = (
+        await recipe_service.cluster_workers(session, cluster_id)
+        if cluster_id is not None
+        else []
+    )
+    return workers, owner
 
 
 @router.get("", response_model=RecipeSummaries)
 async def list_recipes(
-    session: SessionDep, ctx: TenantContextDep, search: Optional[str] = None
+    session: SessionDep,
+    ctx: TenantContextDep,
+    search: Optional[str] = None,
+    cluster_id: Optional[int] = None,
 ):
     """Every recipe a deployment can use, for browsing and managing them."""
-    index = await recipe_service.load_recipe_index(session, viewing_org(ctx))
+    org = await _target_org(session, ctx, cluster_id)
+    index = await recipe_service.load_recipe_index(session, org)
     needle = (search or "").strip().lower()
     recipes = [
         r
@@ -168,8 +184,14 @@ async def identify_recipes(
 
 
 @router.get("/{id}", response_model=RecipePublic)
-async def get_recipe(session: SessionDep, ctx: TenantContextDep, id: str):
-    return recipe_service.to_public(await _recipe_or_404(session, id, viewing_org(ctx)))
+async def get_recipe(
+    session: SessionDep,
+    ctx: TenantContextDep,
+    id: str,
+    cluster_id: Optional[int] = None,
+):
+    org = await _target_org(session, ctx, cluster_id)
+    return recipe_service.to_public(await _recipe_or_404(session, id, org))
 
 
 @router.post("/{id}/evaluate", response_model=RecipeEvaluateResponse)
@@ -211,6 +233,11 @@ async def render_recipe(
         session, ctx, request_in.cluster_id
     )
     recipe = await _recipe_or_404(session, id, owner_principal_id)
+    if (
+        request_in.revision is not None
+        and request_in.revision != recipe_service.recipe_revision(recipe)
+    ):
+        raise ConflictException(message="Recipe changed. Refresh and try again.")
     variant = recipe_service.find_variant(recipe, request_in.variant)
     if variant is None:
         raise NotFoundException(message="Recipe variant not found")
