@@ -931,3 +931,107 @@ async def test_placed_check_enforces_auto_derived_multinode_pp(
         assert "0.33.0" in message
     else:
         assert message is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "vendor, gpu_type, arch, backend_version, run_command, backend_parameters, expected",
+    [
+        # Prefix caching disabled via run_command on CUDA 0.33.0 -> blocked.
+        (
+            "nvidia",
+            "cuda",
+            None,
+            "0.33.0",
+            "vllm serve {{model_path}} --no-enable-prefix-caching",
+            None,
+            "prefix caching",
+        ),
+        # User backend_parameters re-enabling prefix caching wins (last-wins).
+        (
+            "nvidia",
+            "cuda",
+            None,
+            "0.33.0",
+            "vllm serve {{model_path}} --no-enable-prefix-caching",
+            ["--enable-prefix-caching"],
+            None,
+        ),
+        # Explicit PP=2 in run_command on Ascend 0.32.0 (2 cards, TP=1) -> blocked.
+        (
+            "ascend",
+            "cann",
+            "Ascend910B3",
+            "0.32.0",
+            "vllm serve {{model_path}} --pipeline-parallel-size=2",
+            ["--tensor-parallel-size", "1"],
+            "0.33.0",
+        ),
+        # User backend_parameters overriding run_command PP=2 to PP=1 wins.
+        (
+            "ascend",
+            "cann",
+            "Ascend910B3",
+            "0.32.0",
+            "vllm serve {{model_path}} --pipeline-parallel-size=2",
+            ["--tensor-parallel-size", "2", "--pipeline-parallel-size", "1"],
+            None,
+        ),
+    ],
+)
+async def test_placed_check_inspects_run_command_with_user_last_wins(
+    vendor,
+    gpu_type,
+    arch,
+    backend_version,
+    run_command,
+    backend_parameters,
+    expected,
+):
+    """Startup flags inside run_command must be checked alongside
+    backend_parameters in worker launch order (user params win last)."""
+    from gpustack.policies.base import (
+        ComputedResourceClaim,
+        ModelInstanceScheduleCandidate,
+    )
+    from gpustack.schemas.workers import GPUDeviceStatus, Worker, WorkerStatus
+
+    worker = Worker(
+        id=1,
+        name="worker-1",
+        labels={"os": "linux", "arch": "amd64"},
+        status=WorkerStatus(
+            gpu_devices=[
+                GPUDeviceStatus(
+                    vendor=vendor,
+                    type=gpu_type,
+                    index=i,
+                    name=arch or "GPU",
+                    arch_family=arch,
+                )
+                for i in range(2)
+            ]
+        ),
+    )
+    model = _model(_local(), backend_version=backend_version)
+    model.run_command = run_command
+    model.backend_parameters = backend_parameters
+    candidate = ModelInstanceScheduleCandidate(
+        worker=worker,
+        gpu_type=gpu_type,
+        gpu_indexes=[0, 1],
+        computed_resource_claim=ComputedResourceClaim(vram={0: 10**9, 1: 10**9}),
+    )
+
+    message = await evaluator._check_placed_vllm_local_kv_cache(
+        model=model,
+        cluster_workers=[worker],
+        candidate=candidate,
+        candidates_by_role=None,
+        backend_families={},
+    )
+    if expected is None:
+        assert message is None
+    else:
+        assert message is not None
+        assert expected in message

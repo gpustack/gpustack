@@ -775,6 +775,7 @@ async def evaluate_model(
     placed_kv_cache_incompatibilities: List[str] = []
     for cid in list(result.resource_claim_by_cluster_id):
         incompatibility = await _check_placed_vllm_local_kv_cache(
+            session=session,
             model=model,
             cluster_workers=workers_by_cluster.get(cid, []),
             candidate=candidate_by_cluster_id.get(cid),
@@ -993,10 +994,12 @@ def _candidate_has_pipeline_parallel(
     candidate: ModelInstanceScheduleCandidate,
     placed_workers: List[Worker],
     runner_overrides: Optional[List] = None,
+    *,
+    extra_arguments: Optional[List[str]] = None,
 ) -> bool:
     """Whether the placed candidate uses pipeline parallelism (explicit or auto)."""
     backend_parameters = getattr(effective, "backend_parameters", None)
-    if has_vllm_pipeline_parallel(backend_parameters):
+    if has_vllm_pipeline_parallel(backend_parameters, extra_arguments):
         return True
     if not candidate.subordinate_workers:
         return False
@@ -1043,17 +1046,37 @@ def _candidate_has_pipeline_parallel(
     return user.tp is None and user.pp is None and user.dp is None
 
 
+async def _resolve_placed_launch_extra_args(
+    session: Optional[AsyncSession],
+    effective: ModelSpecBase,
+    role_name: Optional[str],
+    candidate: ModelInstanceScheduleCandidate,
+) -> Optional[List[str]]:
+    """Render entrypoint and run_command args ahead of user backend_parameters."""
+    template = await _load_launch_template(session, effective, role_name=role_name)
+    launch_args, resolvable = _render_launch_args(template, effective, candidate)
+    if not resolvable:
+        return None
+    tail_len = len(template.backend_parameters)
+    extra_args = launch_args[:-tail_len] if tail_len else launch_args
+    return extra_args or None
+
+
 def _placed_vllm_local_cache_checks(
     model: ModelSpec,
     cluster_workers: List[Worker],
     candidate: Optional[ModelInstanceScheduleCandidate],
     candidates_by_role: Optional[Dict[str, List[ModelInstanceScheduleCandidate]]],
     backend_families: Mapping[str, str],
-) -> List[Tuple[ModelSpecBase, ModelInstanceScheduleCandidate, List[Worker]]]:
+) -> List[
+    Tuple[ModelSpecBase, Optional[str], ModelInstanceScheduleCandidate, List[Worker]]
+]:
     """Pair each vLLM local-cache effective spec with its placed worker(s)."""
-    checks: List[Tuple[ModelSpecBase, ModelInstanceScheduleCandidate, List[Worker]]] = (
-        []
-    )
+    checks: List[
+        Tuple[
+            ModelSpecBase, Optional[str], ModelInstanceScheduleCandidate, List[Worker]
+        ]
+    ] = []
     if not model.roles:
         ext = model.extended_kv_cache
         if (
@@ -1065,6 +1088,7 @@ def _placed_vllm_local_cache_checks(
             checks.append(
                 (
                     model,
+                    None,
                     candidate,
                     _placed_workers_for_candidate(candidate, cluster_workers),
                 )
@@ -1094,6 +1118,7 @@ def _placed_vllm_local_cache_checks(
             checks.append(
                 (
                     effective,
+                    role.name,
                     role_candidate,
                     _placed_workers_for_candidate(role_candidate, cluster_workers),
                 )
@@ -1109,6 +1134,7 @@ async def _check_placed_vllm_local_kv_cache(
     candidates_by_role: Optional[Dict[str, List[ModelInstanceScheduleCandidate]]],
     backend_families: Mapping[str, str],
     runner_overrides: Optional[List] = None,
+    session: Optional[AsyncSession] = None,
 ) -> Optional[str]:
     """Re-verify local vLLM KV cache compatibility against placed devices.
 
@@ -1125,9 +1151,16 @@ async def _check_placed_vllm_local_kv_cache(
         return None
 
     hybrid_targets: List[Tuple[ModelSpecBase, Worker, Any]] = []
-    for effective, placed_candidate, placed_workers in checks:
+    for effective, role_name, placed_candidate, placed_workers in checks:
+        extra_arguments = await _resolve_placed_launch_extra_args(
+            session, effective, role_name, placed_candidate
+        )
         pipeline_parallel = _candidate_has_pipeline_parallel(
-            effective, placed_candidate, placed_workers, runner_overrides
+            effective,
+            placed_candidate,
+            placed_workers,
+            runner_overrides,
+            extra_arguments=extra_arguments,
         )
         for placed_worker in placed_workers:
             message = evaluate_local_extended_kv_cache(
@@ -1135,6 +1168,7 @@ async def _check_placed_vllm_local_kv_cache(
                 [placed_worker],
                 runner_overrides=runner_overrides,
                 pipeline_parallel=pipeline_parallel,
+                extra_arguments=extra_arguments,
             )
             if message:
                 return message
@@ -1871,6 +1905,7 @@ def evaluate_local_extended_kv_cache(
     *,
     runner_overrides: Optional[List] = None,
     pipeline_parallel: Optional[bool] = None,
+    extra_arguments: Optional[List[str]] = None,
 ) -> Optional[str]:
     """Why no GPU the deployment could land on runs vLLM's local extended
     KV cache.
@@ -1889,8 +1924,12 @@ def evaluate_local_extended_kv_cache(
     disaggregation = getattr(model, "disaggregation", None)
     backend_parameters = getattr(model, "backend_parameters", None)
     if pipeline_parallel is None:
-        pipeline_parallel = has_vllm_pipeline_parallel(backend_parameters)
-    prefix_caching_disabled = is_vllm_prefix_caching_disabled(backend_parameters)
+        pipeline_parallel = has_vllm_pipeline_parallel(
+            backend_parameters, extra_arguments
+        )
+    prefix_caching_disabled = is_vllm_prefix_caching_disabled(
+        backend_parameters, extra_arguments
+    )
 
     def unsupported_reason(worker: Worker, gpu: GPUDeviceStatus) -> Optional[str]:
         resolved_version = _resolve_target_vllm_version(
