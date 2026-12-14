@@ -1,4 +1,5 @@
 import logging
+import math
 import os
 import re
 import sys
@@ -87,6 +88,8 @@ from gpustack.utils.model_config import (
     safe_pretrained_config_from_dict,
 )
 from gpustack.utils.profiling import time_decorator
+from gpustack.utils.resource_usage import parse_quantity_to_mib
+from gpustack.utils.unit import BYTES_TO_GIB, BYTES_TO_MIB, byte_to_gib
 from gpustack.utils import platform
 from gpustack.utils.version import pick_runtime_version
 from gpustack.utils.runtime import transform_workload_plan
@@ -108,6 +111,31 @@ PD_CONFIGURATION_CHANGED_MESSAGE = (
 # has to mean that rather than falling back to this server's.
 _INHERIT = object()
 lock = threading.Lock()
+
+DEFAULT_SHM_SIZE_GIB = 10.0
+DEFAULT_SHM_SIZE_RAM_RATIO = 0.5
+
+
+def _is_finite_number(value: object) -> bool:
+    """Return True for finite int/float values, excluding booleans."""
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(value)
+    )
+
+
+def _parse_positive_shm_size_gib(raw: Optional[str]) -> Optional[float]:
+    """Parse a positive finite GiB value that converts to at least one byte."""
+    if raw is None or not str(raw).strip():
+        return None
+    try:
+        value = float(raw)
+    except (ValueError, TypeError):
+        return None
+    if math.isfinite(value) and value > 0 and int(value * BYTES_TO_GIB) > 0:
+        return value
+    return None
 
 
 class ModelInstanceStateError(Exception):
@@ -1467,8 +1495,28 @@ class InferenceServer(ABC):
             for port in self._model_instance.ports or []
         ]
 
-    @staticmethod
-    def _get_container_env_config(env: Dict[str, str]) -> ContainerEnvConfig:
+    def _get_default_shm_size_bytes(self) -> int:
+        """Compute default /dev/shm size as 50% of worker allocatable RAM.
+
+        Falls back to DEFAULT_SHM_SIZE_GIB when worker memory metadata is
+        unavailable or non-positive.
+        """
+        worker = getattr(self, "_worker", None)
+        status = getattr(worker, "status", None) if worker else None
+        memory = getattr(status, "memory", None) if status else None
+        total_ram = getattr(memory, "total", None) if memory else None
+        if _is_finite_number(total_ram) and total_ram > 0:
+            reserved = getattr(worker, "system_reserved", None)
+            raw_reserved = getattr(reserved, "ram", None) if reserved else None
+            reserved_ram = (
+                max(int(raw_reserved), 0) if _is_finite_number(raw_reserved) else 0
+            )
+            allocatable_ram = max(int(total_ram) - reserved_ram, 0)
+            if allocatable_ram > 0:
+                return max(int(allocatable_ram * DEFAULT_SHM_SIZE_RAM_RATIO), 1)
+        return int(DEFAULT_SHM_SIZE_GIB * BYTES_TO_GIB)
+
+    def _get_container_env_config(self, env: Dict[str, str]) -> ContainerEnvConfig:
         """
         Read container configuration from environment variables passed to the container.
 
@@ -1479,7 +1527,9 @@ class InferenceServer(ABC):
             A ContainerEnvConfig containing container configuration:
             - user: Run as specific UID (int)
             - group: Run as specific GID (int)
-            - shm_size_gib: Shared memory size in GiB (float, default 10.0)
+            - shm_size_gib: Shared memory size in GiB (float; defaults to 50% of
+              worker allocatable RAM, or 10.0 GiB when unavailable)
+            - shm_size_explicit: Whether shm_size_gib came from a valid env override
         """
         config = ContainerEnvConfig()
 
@@ -1504,16 +1554,61 @@ class InferenceServer(ABC):
                 )
 
         # Read shared memory size in GiB
-        shm_str = env.get("GPUSTACK_MODEL_RUNTIME_SHM_SIZE_GIB", "10")
-        try:
-            config.shm_size_gib = float(shm_str)
-        except ValueError:
-            logger.warning(
-                f"Invalid GPUSTACK_MODEL_RUNTIME_SHM_SIZE_GIB value: {shm_str}, using default 10.0"
-            )
-            config.shm_size_gib = 10.0
+        default_shm_gib = self._get_default_shm_size_bytes() / BYTES_TO_GIB
+        shm_str = env.get("GPUSTACK_MODEL_RUNTIME_SHM_SIZE_GIB")
+        if shm_str is not None and str(shm_str).strip() != "":
+            parsed_shm = _parse_positive_shm_size_gib(shm_str)
+            if parsed_shm is not None:
+                config.shm_size_gib = parsed_shm
+                config.shm_size_explicit = True
+            else:
+                logger.warning(
+                    f"Invalid GPUSTACK_MODEL_RUNTIME_SHM_SIZE_GIB value: {shm_str}, "
+                    "falling back to automatic default"
+                )
+                config.shm_size_gib = default_shm_gib
+        else:
+            config.shm_size_gib = default_shm_gib
 
         return config
+
+    def _resolve_shm_size(
+        self,
+        container_config: ContainerEnvConfig,
+        resources: Optional[ContainerResources] = None,
+        host_ipc: bool = False,
+    ) -> int:
+        """Resolve effective /dev/shm size in bytes for the workload.
+
+        Honors an explicit GPUSTACK_MODEL_RUNTIME_SHM_SIZE_GIB override. When
+        using the automatic default and the container declares a memory limit,
+        caps /dev/shm to 50% of that memory limit so tmpfs stays within the
+        container's memory budget.
+        """
+        explicit_shm = bool(getattr(container_config, "shm_size_explicit", False))
+        if host_ipc and explicit_shm:
+            logger.warning(
+                "GPUSTACK_MODEL_RUNTIME_SHM_SIZE_GIB is ignored when host_ipc is "
+                "enabled; the container uses the host's /dev/shm."
+            )
+
+        shm_bytes = int(container_config.shm_size_gib * BYTES_TO_GIB)
+        if not explicit_shm and resources:
+            mem_limit_mib = parse_quantity_to_mib(resources.get("memory"))
+            if mem_limit_mib > 0:
+                mem_limit_shm = int(
+                    mem_limit_mib * BYTES_TO_MIB * DEFAULT_SHM_SIZE_RAM_RATIO
+                )
+                if mem_limit_shm > 0:
+                    shm_bytes = min(shm_bytes, mem_limit_shm)
+        return shm_bytes
+
+    @staticmethod
+    def _format_shm_size_for_log(shm_size: int, host_ipc: bool) -> str:
+        """Format /dev/shm sizing for workload launch logs."""
+        if host_ipc:
+            return "host (ignored under host_ipc)"
+        return f"{byte_to_gib(shm_size)} GiB"
 
     def _get_serving_port(self) -> int:
         """
