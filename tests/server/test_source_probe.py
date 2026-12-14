@@ -686,6 +686,36 @@ async def test_a_masked_official_catalog_keeps_refreshing_and_a_user_url_refresh
 
 
 @pytest.mark.asyncio
+async def test_an_official_catalog_a_custom_one_replaces_whole_is_not_fetched(
+    session, mirror
+):
+    """A catalog of an admin's own listing recipes of its own, without the
+    platform's entries, never serves the official one: it is not fetched."""
+    own = yaml.safe_load(_catalog("Intranet"))
+    own["recipes"] = [{"name": "org/Intranet", "title": "Intranet"}]
+    content = normalize_catalog_yaml(yaml.safe_dump(own))
+    await CatalogSource.create(
+        session,
+        CatalogSource(
+            name="custom",
+            source_type=SourceTypeEnum.FILE,
+            content=content,
+            content_hash=sha256_of(content),
+            recipe_content=_recipes("Intranet"),
+            recipe_content_hash=sha256_of(_recipes("Intranet")),
+            enabled=True,
+        ),
+    )
+
+    result = await refresh_sources(session, now=_T0)
+
+    assert "catalog" not in result.changed
+    assert "catalog" not in result.errors
+    assert (await _official(session, CatalogSource)).content is None
+    assert result.changed["built-in-backend"] is True
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "raw, dev_build",
     [

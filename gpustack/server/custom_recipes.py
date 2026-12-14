@@ -309,10 +309,11 @@ def export_recipe_document(
     custom_names: Optional[Dict[Tuple[str, str], str]] = None,
     exported_at: Optional[datetime] = None,
 ) -> Tuple[str, int]:
-    """The configurations ``refs`` names as a recipe document, the one the
-    platform's recipes are written in, which ``/custom-recipes/import`` takes
-    back; with ``refs`` omitted, every one made in the UI. Returns the
-    document and how many configurations it holds.
+    """Export the selected configurations as an importable recipe document.
+
+    With ``refs`` omitted, export only the caller's own UI configurations.
+    The index may also contain platform configurations visible to the Org.
+    Return the document and the number of configurations it holds.
 
     One made in the UI is written under the name of the custom recipe that
     holds it, ``custom_names`` by its checkpoint and name, so an import
@@ -322,14 +323,15 @@ def export_recipe_document(
     Raises:
         ValueError: a configuration ``refs`` names is not one.
     """
+    custom_names = custom_names or {}
     if refs is None:
         refs = [
             RecipeVariantRef(recipe_id=rid, name=v.name)
             for rid, recipe in index.recipes.items()
             for v in recipe.variants
             if v.origin.source == CUSTOM_RECIPE_SOURCE
+            and (v.repo_id, v.name) in custom_names
         ]
-    custom_names = custom_names or {}
     # (recipe id, name written) -> its configurations, in the order asked.
     chosen: Dict[Tuple[str, str], List[RecipeVariant]] = {}
     for ref in refs:

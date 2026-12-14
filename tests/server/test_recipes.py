@@ -1441,6 +1441,32 @@ def test_upstream_variants_no_version_gpustack_runs_satisfies_are_not_offered():
     assert [v.backend for v in recipe.variants] == ["vLLM", "vLLM"]
 
 
+def test_ones_own_configurations_are_kept_whatever_version_they_name():
+    # For a backend of an Org's own, or a version GPUStack deprecated.
+    own = RECIPE.model_copy(
+        update={
+            "variants": [
+                v.model_copy(
+                    update={
+                        "backend_version": "==b5000",
+                        "verification": RecipeVerificationEnum.CUSTOM_PROVIDED,
+                    }
+                )
+                for v in RECIPE.variants
+            ]
+        }
+    )
+    platforms = {
+        p: CUDA_VERSIONS.platform_versions(*p)
+        for v in own.variants
+        if (p := service._platform(v))
+    }
+
+    (recipe,) = service.runnable_upstream([own], platforms)
+
+    assert recipe.variants == own.variants
+
+
 @pytest.mark.asyncio
 async def test_backends_are_ranked_without_evaluating_variants(monkeypatch):
     evaluate = AsyncMock()
@@ -1898,7 +1924,9 @@ def test_configurations_for_any_model_join_no_model_and_are_no_card():
         [RECIPE, GENERIC], [(model_set(), SourceTypeEnum.BUILTIN, "")]
     )
 
-    assert index.recipes[service.GENERIC_RECIPE_ID] is GENERIC
+    generic = index.recipes[service.GENERIC_RECIPE_ID]
+    assert generic.name == GENERIC.name
+    assert [v.name for v in generic.variants] == [v.name for v in GENERIC.variants]
     assert service.GENERIC_RECIPE_ID not in index.upstream_only
     assert all(service.GENERIC_RECIPE_ID not in ids for ids in index.by_repo.values())
     assert "team:h200:throughput" not in [
