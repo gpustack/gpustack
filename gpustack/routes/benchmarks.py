@@ -1,5 +1,6 @@
 from sqlmodel import col
 import asyncio
+import logging
 import math
 import re
 import yaml
@@ -147,7 +148,10 @@ from gpustack.monitoring.benchmarks import (
     load_benchmark_history,
     verify_benchmark_run,
 )
+from sqlalchemy.exc import StatementError
 from sqlalchemy.orm import defer
+
+logger = logging.getLogger(__name__)
 
 MAX_EXPORT_RECORDS = 20
 MIN_STAGE_REQUEST_RATE = 0.001
@@ -1555,14 +1559,19 @@ async def _create_benchmarks(
     request: Request,
 ) -> List[Benchmark]:
     pending = []
-    names = set()
+    seen_names = set()
     for benchmark_in in inputs:
         name = benchmark_in.name
-        if name in names or await Benchmark.one_by_field(session, "name", name):
+        normalized_name = name.casefold()
+        if normalized_name in seen_names:
+            raise AlreadyExistsException(
+                message=f"Duplicate benchmark name '{name}' in this batch."
+            )
+        seen_names.add(normalized_name)
+        if await Benchmark.one_by_field(session, "name", name):
             raise AlreadyExistsException(
                 message=f"Benchmark with name '{name}' already exists."
             )
-        names.add(name)
         pending.append(
             await validate_and_mutate_benchmark_in(session, benchmark_in, ctx, request)
         )
@@ -1579,7 +1588,13 @@ async def _create_benchmarks(
     except HTTPException:
         await session.rollback()
         raise
-    except Exception:
+    except Exception as exc:
+        if isinstance(exc, StatementError):
+            # Bound parameters can contain credentials from the benchmark environment.
+            exc.hide_parameters = True
+        logger.exception(
+            "Failed to create benchmarks (%d of %d staged)", len(created), len(pending)
+        )
         await session.rollback()
         raise InternalServerErrorException(
             message='Failed to create benchmark'
@@ -2057,7 +2072,7 @@ async def export_benchmark_configs(
     configs = []
     for benchmark in benchmarks:
         fields = benchmark.model_dump(include=set(BenchmarkConfigBase.model_fields))
-        if benchmark.env:
+        if benchmark.env is not None:
             fields["env"] = sanitize_env(benchmark.env) or None
         source = BenchmarkTargetReference(
             model_name=benchmark.model_name,

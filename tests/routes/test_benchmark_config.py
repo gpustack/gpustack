@@ -6,6 +6,7 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from sqlalchemy.exc import StatementError
 
 from gpustack.api.exceptions import register_handlers
 from gpustack.api.tenant import TenantContext, get_tenant_context
@@ -176,7 +177,26 @@ def _config(**overrides):
     }
 
 
-def test_route_reference_is_display_only(client, monkeypatch):
+@pytest.mark.parametrize("env", [None, {}, {"API_KEY": "secret"}])
+def test_export_omits_empty_env(client, monkeypatch, env):
+    monkeypatch.setattr(
+        Benchmark, "all_by_fields", AsyncMock(return_value=[_source(env=env)])
+    )
+    response = client.post("/benchmarks/export-config", json=[1])
+    assert response.status_code == 200
+    assert "env" not in response.json()[0]
+
+
+@pytest.mark.parametrize(
+    "target, expected_route",
+    [
+        ({"model_id": 2, "route_name": "new-route"}, "new-route"),
+        ({"model_id": 2}, "default-route"),
+    ],
+)
+def test_route_reference_is_display_only(
+    client, monkeypatch, session, target, expected_route
+):
     row = _source(
         target_mode=route.BenchmarkTargetModeEnum.ROUTE,
         snapshot=BenchmarkSnapshot(route_name="old-route"),
@@ -186,19 +206,29 @@ def test_route_reference_is_display_only(client, monkeypatch):
         route, "_resolve_named_route", AsyncMock(return_value="new-route")
     )
     monkeypatch.setattr(
+        route, "_resolve_route_name", AsyncMock(return_value="default-route")
+    )
+    monkeypatch.setattr(
         route,
         "_resolve_benchmark_gateway_url",
         AsyncMock(return_value="https://new.example"),
     )
     (config,) = client.post("/benchmarks/export-config", json=[1]).json()
     assert config["source"]["route_name"] == "old-route"
-    config["target"] = {"model_id": 2, "route_name": "new-route"}
+    config["target"] = target
     response = client.post("/benchmarks/import", json=config)
     assert response.status_code == 200
-    Model.one_by_id.assert_awaited_once()
-    assert Model.one_by_id.await_args.args[-1] == 2
-    assert route._resolve_named_route.await_args.args[-1] == "new-route"
-    assert route.get_benchmark_snapshot.await_args.kwargs["route_name"] == "new-route"
+    Model.one_by_id.assert_awaited_once_with(session, 2)
+    model = Model.one_by_id.return_value
+    if "route_name" in target:
+        route._resolve_named_route.assert_awaited_once_with(session, model, "new-route")
+        route._resolve_route_name.assert_not_awaited()
+    else:
+        route._resolve_route_name.assert_awaited_once_with(session, model)
+        route._resolve_named_route.assert_not_awaited()
+    assert (
+        route.get_benchmark_snapshot.await_args.kwargs["route_name"] == expected_route
+    )
 
 
 def test_explicit_seed_without_provenance_is_pinned(client):
@@ -255,13 +285,25 @@ def test_missing_and_hidden_destination(client):
     Benchmark.create.assert_not_awaited()
 
 
-def test_duplicate_names_rejected_before_writing(client):
-    assert (
-        client.post("/benchmarks/import", json=[_config(), _config()]).status_code
-        == 409
+@pytest.mark.parametrize("name", ["Bench", "bench"])
+def test_duplicate_batch_names_rejected_before_writing(client, session, name):
+    response = client.post(
+        "/benchmarks/import", json=[_config(name="Bench"), _config(name=name)]
     )
-    Benchmark.one_by_field.return_value = _source()
-    assert client.post("/benchmarks/import", json=_config()).status_code == 409
+    assert response.status_code == 409
+    assert (
+        response.json()["message"]
+        == f"Duplicate benchmark name '{name}' in this batch."
+    )
+    Benchmark.create.assert_not_awaited()
+    session.commit.assert_not_awaited()
+
+
+def test_existing_name_rejected_before_writing(client):
+    Benchmark.one_by_field.return_value = _source(name="copy")
+    response = client.post("/benchmarks/import", json=_config())
+    assert response.status_code == 409
+    assert response.json()["message"] == "Benchmark with name 'copy' already exists."
     Benchmark.create.assert_not_awaited()
 
 
@@ -282,3 +324,17 @@ def test_batch_write_failure_rolls_back(client, session, error, status, message)
     assert Benchmark.create.await_count == 2
     session.rollback.assert_awaited_once()
     session.commit.assert_not_awaited()
+
+
+def test_write_failure_logs_traceback_without_sql_parameters(client, caplog):
+    error = StatementError(
+        "write failed", "INSERT INTO benchmarks ...", {"env": "secret"}, None
+    )
+    Benchmark.create.side_effect = error
+    response = client.post("/benchmarks/import", json=_config())
+    assert response.status_code == 500
+    assert "write failed" not in response.text
+    assert any(
+        record.exc_info and record.exc_info[1] is error for record in caplog.records
+    )
+    assert "secret" not in caplog.text
