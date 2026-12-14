@@ -703,6 +703,29 @@ async def test_stream_error_preserves_the_committed_http_status():
     assert detail.request.status_code == 200
 
 
+def _sglang_thread_span(root, id, name, thread_label, *, error=False):
+    root_span = root["scopeSpans"][0]["spans"][0]
+    root_id = int.from_bytes(base64.b64decode(root_span["spanId"]), "big")
+    service = next(
+        attr["value"]["stringValue"]
+        for attr in root["resource"]["attributes"]
+        if attr["key"] == "service.name"
+    )
+    batch = _span(
+        service,
+        id,
+        root_id,
+        name,
+        102,
+        2,
+        **{"thread_label": thread_label, "host_id": "node-1", "pid": 1234},
+    )
+    batch["resource"] = root["resource"]
+    if error:
+        batch["scopeSpans"][0]["spans"][0]["status"] = {"code": "STATUS_CODE_ERROR"}
+    return batch
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("prefill_failed", [True, False])
 async def test_in_stream_pd_engine_error_marks_outcome_as_error(prefill_failed):
@@ -725,11 +748,35 @@ async def test_in_stream_pd_engine_error_marks_outcome_as_error(prefill_failed):
         **{"gpustack.model_id": 42, "http.response.status_code": 200},
     )
     prefill = _native_request("sglang.prefill", 3, 2, role="prefill")
+    prefill_tok = _sglang_thread_span(
+        prefill, 13, "Prefill Tokenizer", "Prefill Tokenizer"
+    )
+    prefill_sched = _sglang_thread_span(
+        prefill,
+        14,
+        "Prefill Scheduler [TP 0]",
+        "Prefill Scheduler",
+        error=prefill_failed,
+    )
     decode = _native_request("sglang.decode", 4, 2, role="decode")
-    if prefill_failed:
-        prefill["scopeSpans"][0]["spans"][0]["status"] = {"code": "STATUS_CODE_ERROR"}
-    decode["scopeSpans"][0]["spans"][0]["status"] = {"code": "STATUS_CODE_ERROR"}
-    batches = [gateway, worker, prefill, decode]
+    decode_tok = _sglang_thread_span(decode, 15, "Decode Tokenizer", "Decode Tokenizer")
+    decode_sched = _sglang_thread_span(
+        decode,
+        16,
+        "Decode Scheduler [TP 0]",
+        "Decode Scheduler",
+        error=True,
+    )
+    batches = [
+        gateway,
+        worker,
+        prefill,
+        prefill_tok,
+        prefill_sched,
+        decode,
+        decode_tok,
+        decode_sched,
+    ]
 
     (row,) = await _trace_rows(_native_search_client(batches))
     assert row.outcome == "error"
@@ -745,6 +792,36 @@ async def test_in_stream_pd_engine_error_marks_outcome_as_error(prefill_failed):
     )
     assert detail.request.outcome == "error"
     assert detail.request.status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_in_stream_sglang_non_pd_engine_error_marks_outcome_as_error():
+    gateway = _span(
+        "gpustack.higress",
+        1,
+        None,
+        "egress",
+        99,
+        6,
+        **{"gpustack.request_id": _REQUEST, "http.status_code": "200"},
+    )
+    worker = _span(
+        "gpustack.worker",
+        2,
+        1,
+        "POST inference proxy",
+        100,
+        5,
+        **{"gpustack.model_id": 42, "http.response.status_code": 200},
+    )
+    req = _native_request("sglang", 3, 2, role="engine")
+    tok = _sglang_thread_span(req, 13, "Tokenizer", "Tokenizer")
+    sched = _sglang_thread_span(req, 14, "Scheduler [TP 0]", "Scheduler", error=True)
+    batches = [gateway, worker, req, tok, sched]
+
+    (row,) = await _trace_rows(_native_search_client(batches), outcome="error")
+    assert row.outcome == "error"
+    assert row.status_code == 200
 
 
 @pytest.mark.asyncio
@@ -791,8 +868,10 @@ async def test_cancelled_stream_with_engine_error_stays_cancelled(cancel_mode):
         "gpustack.worker", 2, 1, "POST inference proxy", 100, 5, **worker_attrs
     )
     decode = _native_request("sglang.decode", 3, 2, role="decode")
-    decode["scopeSpans"][0]["spans"][0]["status"] = {"code": "STATUS_CODE_ERROR"}
-    batches = [gateway, worker, decode]
+    decode_sched = _sglang_thread_span(
+        decode, 13, "Decode Scheduler [TP 0]", "Decode Scheduler", error=True
+    )
+    batches = [gateway, worker, decode, decode_sched]
 
     detail = await get_request_trace(
         _client({"batches": batches}), "http://tempo", 42, _TRACE, _REQUEST
@@ -801,7 +880,9 @@ async def test_cancelled_stream_with_engine_error_stays_cancelled(cancel_mode):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("mode", ["same_phase_retry", "platform_fallback"])
+@pytest.mark.parametrize(
+    "mode", ["same_phase_retry", "platform_fallback", "platform_pre_header_fallback"]
+)
 async def test_retried_engine_error_with_successful_attempt_stays_success(mode):
     gateway = _span(
         "gpustack.higress",
@@ -823,13 +904,40 @@ async def test_retried_engine_error_with_successful_attempt_stays_success(mode):
             **{"gpustack.model_id": 42, "http.response.status_code": 200},
         )
         prefill_fail = _native_request("sglang.prefill", 3, 2, role="prefill")
-        prefill_fail["scopeSpans"][0]["spans"][0]["status"] = {
-            "code": "STATUS_CODE_ERROR"
-        }
+        prefill_fail_tok = _sglang_thread_span(
+            prefill_fail, 13, "Prefill Tokenizer", "Prefill Tokenizer"
+        )
+        prefill_fail_sched = _sglang_thread_span(
+            prefill_fail,
+            14,
+            "Prefill Scheduler [TP 0]",
+            "Prefill Scheduler",
+            error=True,
+        )
         prefill_ok = _native_request("sglang.prefill", 4, 2, role="prefill")
+        prefill_ok_tok = _sglang_thread_span(
+            prefill_ok, 15, "Prefill Tokenizer", "Prefill Tokenizer"
+        )
+        prefill_ok_sched = _sglang_thread_span(
+            prefill_ok, 16, "Prefill Scheduler [TP 0]", "Prefill Scheduler"
+        )
         decode_ok = _native_request("sglang.decode", 5, 2, role="decode")
-        batches = [gateway, worker, prefill_fail, prefill_ok, decode_ok]
-    else:
+        decode_ok_sched = _sglang_thread_span(
+            decode_ok, 17, "Decode Scheduler [TP 0]", "Decode Scheduler"
+        )
+        batches = [
+            gateway,
+            worker,
+            prefill_fail,
+            prefill_fail_tok,
+            prefill_fail_sched,
+            prefill_ok,
+            prefill_ok_tok,
+            prefill_ok_sched,
+            decode_ok,
+            decode_ok_sched,
+        ]
+    elif mode == "platform_fallback":
         failed_worker = _span(
             "gpustack.worker",
             2,
@@ -853,6 +961,33 @@ async def test_retried_engine_error_with_successful_attempt_stays_success(mode):
             **{"gpustack.model_id": 42, "http.response.status_code": 200},
         )
         batches = [gateway, failed_worker, failed_engine, ok_worker]
+    else:
+        failed_worker = _span(
+            "gpustack.worker",
+            2,
+            1,
+            "POST inference proxy",
+            100,
+            2,
+            **{"gpustack.model_id": 42},
+        )
+        failed_worker["scopeSpans"][0]["spans"][0]["status"] = {
+            "code": "STATUS_CODE_ERROR"
+        }
+        failed_req = _native_request("sglang", 3, 2, role="engine")
+        failed_sched = _sglang_thread_span(
+            failed_req, 13, "Scheduler [TP 0]", "Scheduler", error=True
+        )
+        ok_worker = _span(
+            "gpustack.worker",
+            4,
+            1,
+            "POST inference proxy",
+            103,
+            5,
+            **{"gpustack.model_id": 42, "http.response.status_code": 200},
+        )
+        batches = [gateway, failed_worker, failed_req, failed_sched, ok_worker]
 
     detail = await get_request_trace(
         _client({"batches": batches}), "http://tempo", 42, _TRACE, _REQUEST
