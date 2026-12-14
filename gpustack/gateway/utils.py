@@ -1265,7 +1265,7 @@ def model_instance_registry(
 
 def _worker_reserve_proxy_registry(
     worker: Worker, name_override: Optional[str] = None
-) -> McpBridgeRegistry:
+) -> Optional[McpBridgeRegistry]:
     """Build an McpBridgeRegistry entry for a worker in DIRECT or WORKER proxy mode.
 
     Uses ``worker.advertise_address`` when available, otherwise falls back to
@@ -1273,8 +1273,11 @@ def _worker_reserve_proxy_registry(
     and the host:port pair is encoded in the domain field; for hostnames the
     type is ``dns`` and the port is carried separately.
 
-    Returns ``None`` if the worker has no resolvable address or port.
+    Returns ``None`` if the worker has no resolvable address or port, or if a
+    ``WORKER``-mode proxy listener has not yet reported ready.
     """
+    if not worker.is_worker_proxy_ready():
+        return None
     address = worker.advertise_address or worker.ip
     if address is None or address == "" or worker.port is None:
         return None

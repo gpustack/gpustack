@@ -5,7 +5,7 @@ import logging
 from threading import Lock, Thread
 import time
 from types import SimpleNamespace
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Callable, Dict, Optional, Tuple
 import json
 import os
 import uuid
@@ -88,8 +88,26 @@ _TRACE_PROXY_RETRY_SECONDS = 15
 _TUNNEL_CIDRS_UPDATE_TIMEOUT_SECONDS = 30
 
 
+class _ReadySignalingUvicornServer(uvicorn.Server):
+    """Uvicorn server that notifies a callback once sockets are bound and started."""
+
+    def __init__(
+        self,
+        config: uvicorn.Config,
+        on_started: Optional[Callable[[], None]] = None,
+    ):
+        super().__init__(config)
+        self._on_started = on_started
+
+    async def startup(self, sockets=None) -> None:
+        await super().startup(sockets=sockets)
+        if self.started and self._on_started is not None:
+            self._on_started()
+
+
 class Worker:
     _trace_proxy_stopping = False
+    _api_ready: bool = False
     _default_config: PredefinedConfigNoDefaults
     _clientset: ClientSet
     _register_clientset: ClientSet
@@ -139,6 +157,9 @@ class Worker:
     def cluster_id(self) -> Optional[int]:
         return self._cluster_id
 
+    def is_api_ready(self) -> bool:
+        return self._api_ready
+
     def __init__(self, cfg: Config):
         self._config = cfg
         self._is_embedded = cfg.server_role() == Config.ServerRole.BOTH
@@ -146,6 +167,7 @@ class Worker:
         self._address = "0.0.0.0"
         self._exporter_enabled = not cfg.disable_worker_metrics
         self._async_tasks = []
+        self._api_ready = False
         self._worker_ip, self._worker_ifname = self._detect_worker_ip_and_ifname()
 
         self._runtime_metrics_cache = defaultdict()
@@ -156,6 +178,7 @@ class Worker:
             worker_ifname_getter=self.worker_ifname,
             worker_id_getter=self.worker_id,
             worker_uuid_getter=self.worker_uuid,
+            proxy_ready_getter=self.is_api_ready,
         )
 
         self._worker_identity_lock = Lock()
@@ -330,6 +353,16 @@ class Worker:
             )
         except Exception as e:
             logger.warning(f"Failed to determine default container registry: {e}")
+
+    def _on_api_server_started(self) -> None:
+        if self._api_ready:
+            return
+        self._api_ready = True
+        Thread(
+            target=self._worker_manager.sync_worker_status,
+            name="worker-api-ready-status-sync",
+            daemon=True,
+        ).start()
 
     def start(self):
         setup_logging(self._config.debug)
@@ -643,9 +676,15 @@ class Worker:
                 logger.info(f"Serving worker on {self._config.get_gateway_port()}.")
         else:
             logger.info(worker_api_message)
-        server = create_managed_uvicorn_server(config)
+        server = _ReadySignalingUvicornServer(
+            config,
+            on_started=self._on_api_server_started,
+        )
 
-        await server.serve()
+        try:
+            await server.serve()
+        finally:
+            self._api_ready = False
 
     def _detect_worker_ip_and_ifname(self) -> Tuple[Optional[str], Optional[str]]:
         """

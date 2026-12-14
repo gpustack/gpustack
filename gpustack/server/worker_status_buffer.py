@@ -40,6 +40,13 @@ heartbeat_retry_buffer: Dict[int, datetime.datetime] = {}
 # Buffer to store worker status updates: {worker_id: input_dict}
 worker_status_flush_buffer: Dict[int, dict] = {}
 worker_status_flush_buffer_lock = asyncio.Lock()
+worker_status_flush_event = asyncio.Event()
+pending_proxy_ready_workers: Set[int] = set()
+
+
+def request_worker_status_flush() -> None:
+    """Wake the periodic status flusher immediately for urgent transitions."""
+    worker_status_flush_event.set()
 
 
 async def flush_heartbeats():
@@ -304,7 +311,14 @@ async def flush_worker_status_to_db():
     Flush both worker heartbeats and status updates to the database periodically.
     """
     while True:
-        await asyncio.sleep(FLUSH_INTERVAL_SECONDS)
+        try:
+            await asyncio.wait_for(
+                worker_status_flush_event.wait(),
+                timeout=FLUSH_INTERVAL_SECONDS,
+            )
+        except asyncio.TimeoutError:
+            pass
+        worker_status_flush_event.clear()
 
         await flush_heartbeats()
         await flush_worker_status()
