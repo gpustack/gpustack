@@ -22,7 +22,7 @@ semantics, so an exact string is the whole story.
 """
 
 import logging
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from kubernetes_asyncio.client import ApiException
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -34,6 +34,7 @@ from gpustack.gateway.client.extensions_higress_io_v1_api import (
 from gpustack.gateway.client.networking_istio_io_v1alpha3_api import EnvoyFilter
 from gpustack.gateway.client.networking_istio_io_v1alpha3_api import (
     NetworkingIstioIoV1Alpha3Api,
+    get_4xx_5xx_fallback_value,
 )
 from gpustack.gateway.labels_annotations import managed_labels
 from gpustack.gateway.utils import DestinationTupleList, scale_weight
@@ -78,6 +79,8 @@ def _build_candidate(
     model_name: str,
     weight: Optional[int],
     max_running_requests: Optional[int],
+    fallback: bool = False,
+    groups: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
     candidate: Dict[str, Any] = {
         "cluster": cluster,
@@ -91,7 +94,70 @@ def _build_candidate(
         candidate["weight"] = weight
     if max_running_requests is not None:
         candidate["maxRunningRequests"] = max_running_requests
+    # The fallback tier mark: the gateway plugin excludes these candidates
+    # from normal selection and only selects them once a failure
+    # re-selection pass has exhausted the main tier.
+    if fallback:
+        candidate["fallback"] = True
+    # Membership names: a matched group narrows to the candidates listing
+    # it. Omitted when empty — absent already means "in no group".
+    if groups:
+        candidate["groups"] = list(groups)
     return candidate
+
+
+def _target_groups(
+    target: ModelRouteTarget, defined: Set[str], route_id: int
+) -> List[str]:
+    """The target's group names that the route actually defines. The
+    gateway plugin rejects the whole matchRule when a candidate names an
+    unknown group, so a dangling name is dropped here instead of rendered:
+    the route keeps serving and the log says what was ignored. Dangling
+    happens when a target's groups and the route's definitions are
+    edited independently; neither side can be validated against the
+    other at write time without going stale."""
+    wanted = list(target.groups or [])
+    if not wanted:
+        return []
+    kept = [name for name in wanted if name in defined]
+    dropped = [name for name in wanted if name not in defined]
+    if dropped:
+        logger.warning(
+            "Route %s: target %s lists LB group(s) %s that the route does not "
+            "define under plugins.lb.groups; dropped from its candidates",
+            route_id,
+            target.id,
+            ", ".join(repr(name) for name in dropped),
+        )
+    return kept
+
+
+async def _declared_group_names(
+    session: AsyncSession, route_id: int, defined: Set[str]
+) -> Set[str]:
+    """The group names some non-deleted target of the route lists, whatever
+    the target's state and whether or not it has a destination right now.
+
+    Membership is a routing constraint, so it is read from the target rows
+    rather than from the rendered candidates: a candidate disappears with
+    its target's last usable destination, and a group dropped the same way
+    would let the requests it narrows fall through to the rest of the pool.
+    Kept without a live member it selects nothing, and the plugin answers
+    no_candidate until a member is back. Fallback targets are left out:
+    they never take part in groups, so a name only they list selects
+    nothing."""
+    if not defined:
+        return set()
+    targets: List[ModelRouteTarget] = await ModelRouteTarget.all_by_field(
+        session, "route_id", route_id
+    )
+    return {
+        name
+        for target in targets
+        if target.deleted_at is None and not _is_fallback_target(target)
+        for name in (target.groups or [])
+        if name in defined
+    }
 
 
 async def _destinations_for_target(
@@ -126,6 +192,25 @@ def _is_fallback_target(target: ModelRouteTarget) -> bool:
     return bool(target.fallback_status_codes)
 
 
+async def route_lb_enabled(
+    cfg: Config, session: AsyncSession, model_route: ModelRoute
+) -> bool:
+    """Whether LB is (or would be) active for this route right now — the
+    same decision ``sync_model_route_lb`` makes. The fallback plugin uses
+    it to choose between its legacy artifacts (fallback ingress + filter)
+    and the LB re-selection path (the redirect rides the LB EnvoyFilter,
+    and gpustack-lb re-selects within the candidate pool)."""
+    if not lb_module_available(cfg):
+        return False
+    fresh = await ModelRoute.one_by_id(session, model_route.id)
+    if fresh is None or fresh.deleted_at is not None:
+        return False
+    policy = lb_policy_from_meta(fresh.meta)
+    if policy is not None and not policy.enabled:
+        return False
+    return await render_route(session, fresh) is not None
+
+
 async def render_route(
     session: AsyncSession, route: ModelRoute
 ) -> Optional[Tuple[List[Dict[str, Any]], Dict[str, Dict[str, str]]]]:
@@ -134,34 +219,49 @@ async def render_route(
     some targets weighted and some not leave the latter's semantics
     dangling, so LB is refused for the route rather than guessed.
 
-    Fallback targets (``fallback_status_codes`` set) are not candidates:
-    their traffic arrives via Envoy's fallback ingress, never through
-    candidate selection, and their weight column means nothing for the
-    split — including them would drag every weighted route into the
-    mixed-weights refusal."""
+    Fallback targets (``fallback_status_codes`` set) render as fallback-tier
+    candidates: ``fallback: true`` and no weight, so the gateway plugin keeps
+    them out of normal selection and only drains to them once the main tier
+    is exhausted. They sit outside the weighted main pool, so the
+    mixed-weights check runs over the main tier alone.
+
+    A target's ``groups`` are membership names in the route's group
+    definitions (``meta["lb"]["groups"]``). Only names the route defines
+    reach the candidates (see ``_target_groups``); definitions no target
+    joins are dropped by the caller (see ``_declared_group_names``)."""
     targets: List[ModelRouteTarget] = await ModelRouteTarget.all_by_field(
         session, "route_id", route.id
     )
-    # The mixed-weights verdict is state-independent, exactly like
-    # _derive_lb_mode and the API's write-time check: the same set of
-    # candidate targets must classify identically everywhere, or the
-    # reported lb_mode and the actual render decision disagree as
-    # targets flap between ACTIVE and UNAVAILABLE.
-    candidate_targets = [
+    policy = lb_policy_from_meta(route.meta)
+    defined_groups = policy.group_names() if policy is not None else set()
+    # Fallback-declared targets render as fallback-tier candidates (the
+    # gateway plugin selects them only when a failure re-selection pass
+    # exhausts the main tier); the weighted main pool excludes them, so
+    # the mixed-weights check runs over the main tier alone.
+    main_targets = [
         t for t in targets if t.deleted_at is None and not _is_fallback_target(t)
     ]
-    weighted = [t for t in candidate_targets if t.weight and t.weight > 0]
-    if weighted and len(weighted) != len(candidate_targets):
+    fallback_targets = [
+        t
+        for t in targets
+        if t.deleted_at is None
+        and _is_fallback_target(t)
+        and t.state == TargetStateEnum.ACTIVE
+    ]
+    weighted = [t for t in main_targets if t.weight and t.weight > 0]
+    if weighted and len(weighted) != len(main_targets):
         logger.error(
             "Route %s: refusing LB — %d of %d candidate targets carry a weight; "
             "either all targets are weighted or none may be",
             route.id,
             len(weighted),
-            len(candidate_targets),
+            len(main_targets),
         )
         return None
 
-    active_targets = [t for t in candidate_targets if t.state == TargetStateEnum.ACTIVE]
+    active_targets = [
+        t for t in main_targets if t.state == TargetStateEnum.ACTIVE
+    ] + fallback_targets
 
     candidates: List[Dict[str, Any]] = []
     model_mappers: Dict[str, Dict[str, str]] = {}
@@ -179,11 +279,17 @@ async def render_route(
     # same split through hamilton_calculate_weight's LCM scaling; here the
     # scaled weight lands on candidates untouched — the plugin's dice roll
     # is over totalWeight with no sum-to-100 budget, so the split stays
-    # exact with no Hamilton rounding.
-    scaled_weights = [
-        w
-        for w, _ in scale_weight([(t.weight or 0, len(r)) for t, r in rendered_targets])
-    ]
+    # exact with no Hamilton rounding. Fallback-tier targets carry no
+    # weight: the tier is ordinal (after the main pool), not proportional
+    # -- so their endpoint count stays out of the LCM as well, and a
+    # fallback model's replica count never rescales the main tier.
+    scaled = scale_weight(
+        [
+            (0, 0) if _is_fallback_target(t) else (t.weight or 0, len(r))
+            for t, r in rendered_targets
+        ]
+    )
+    scaled_weights = [w for w, _ in scaled]
 
     for (target, registries), per_endpoint_weight in zip(
         rendered_targets, scaled_weights
@@ -191,6 +297,24 @@ async def render_route(
         # Provider targets have no instances and no engine metrics;
         # the plugin skips instance selection for kind: provider.
         kind = "provider" if target.provider_id is not None else "instance"
+        if _is_fallback_target(target):
+            # The fallback tier is entered whatever group matched, so its
+            # candidates carry no membership: a group narrows the main
+            # tier, and a fallback candidate listing one would be excluded
+            # from a matched request's pool before the tier is reached. A
+            # fallback target that lists groups is a configuration the
+            # route ignores, and the log says so.
+            if target.groups:
+                logger.warning(
+                    "Route %s: fallback target %s lists LB group(s) %s; fallback "
+                    "targets never take part in groups",
+                    route.id,
+                    target.id,
+                    ", ".join(repr(name) for name in target.groups),
+                )
+            groups = None
+        else:
+            groups = _target_groups(target, defined_groups, route.id)
         for _, model_name, registry in registries:
             candidates.append(
                 _build_candidate(
@@ -200,6 +324,8 @@ async def render_route(
                     model_name,
                     per_endpoint_weight,
                     target.max_running_requests,
+                    fallback=_is_fallback_target(target),
+                    groups=groups,
                 )
             )
         # The main-path rewrite rides the LB selection: each candidate
@@ -213,32 +339,75 @@ async def render_route(
     return candidates, model_mappers
 
 
-def cluster_header_envoy_filter(
-    name: str, namespace: str, route_name: str
+def lb_route_envoy_filter(
+    name: str,
+    namespace: str,
+    route_name: str,
+    max_internal_redirects: Optional[int] = None,
+    reselect: bool = True,
 ) -> EnvoyFilter:
+    """The one EnvoyFilter an LB route carries, on its route:
+
+    - ``cluster_header``: the request header the wasm plugin names the
+      chosen cluster in, displacing Envoy's own weighted_clusters choice;
+    - the re-selection ``custom_response``, only with ``reselect``: a
+      4xx/5xx (minus the plugin's own rejections) re-enters the route so
+      the plugin picks another candidate. ``max_internal_redirects`` is
+      only the safety valve here: the plugin ends an exhausted request
+      itself (its budgets ride the matchRule), and the valve just has to
+      stay above the longest chain the plugin may legally walk. None keeps
+      the deployment default. Without a re-selection to make the patch
+      must stay off: a re-entry with nowhere to go ends in the plugin's
+      no_candidate 503, and the upstream's own 4xx/5xx would never reach
+      the client (see ``sync_model_route_lb``).
+
+    One CR instead of two: both patches address the same route by exact
+    name, and the gateway cannot match a set of routes any other way, so a
+    per-route filter is the floor -- merging is what is left to save."""
+    route_match = {
+        "context": "GATEWAY",
+        "routeConfiguration": {"vhost": {"route": {"name": route_name}}},
+    }
+    config_patches = [
+        {
+            "applyTo": "HTTP_ROUTE",
+            "match": dict(route_match),
+            "patch": {
+                "operation": "MERGE",
+                "value": {"route": {"cluster_header": TARGET_CLUSTERS_HEADER}},
+            },
+        }
+    ]
+    if reselect:
+        config_patches.append(
+            {
+                "applyTo": "HTTP_ROUTE",
+                "match": dict(route_match),
+                "patch": {
+                    "operation": "MERGE",
+                    # The LB re-selection variant: no fallback-path
+                    # header (no fallback ingress to steer) and no
+                    # response-side marker (it leaked internal-redirect
+                    # state to clients). The x-higress-fallback-from
+                    # request header stays: ai-proxy reads its presence
+                    # to tell an internal-redirect re-entry from a first
+                    # hop.
+                    "value": get_4xx_5xx_fallback_value(
+                        route_name,
+                        extra_req_headers=None,
+                        include_response_headers=False,
+                        max_internal_redirects=max_internal_redirects,
+                    ),
+                },
+            }
+        )
     return EnvoyFilter(
         metadata={
             "name": name,
             "namespace": namespace,
             "labels": {**managed_labels},
         },
-        spec={
-            "configPatches": [
-                {
-                    "applyTo": "HTTP_ROUTE",
-                    "match": {
-                        "context": "GATEWAY",
-                        "routeConfiguration": {
-                            "vhost": {"route": {"name": route_name}}
-                        },
-                    },
-                    "patch": {
-                        "operation": "MERGE",
-                        "value": {"route": {"cluster_header": TARGET_CLUSTERS_HEADER}},
-                    },
-                }
-            ]
-        },
+        spec={"configPatches": config_patches},
     )
 
 
@@ -247,6 +416,8 @@ async def _ensure_envoy_filter(
     ingress_name: str,
     istio_networking_api: NetworkingIstioIoV1Alpha3Api,
     present: bool,
+    max_internal_redirects: Optional[int] = None,
+    reselect: bool = True,
 ) -> None:
     name = envoy_filter_name(ingress_name)
     if not present:
@@ -260,8 +431,12 @@ async def _ensure_envoy_filter(
                 raise
         return
 
-    body = cluster_header_envoy_filter(
-        name=name, namespace=namespace, route_name=ingress_name
+    body = lb_route_envoy_filter(
+        name=name,
+        namespace=namespace,
+        route_name=ingress_name,
+        max_internal_redirects=max_internal_redirects,
+        reselect=reselect,
     )
     try:
         await istio_networking_api.create_envoyfilter(namespace=namespace, body=body)
@@ -309,6 +484,7 @@ async def sync_model_route_lb(
 
     rule_config: Optional[Dict[str, Any]] = None
     policy_config: Optional[LBPolicyConfig] = None
+    candidates: List[Dict[str, Any]] = []
     if not event_is_delete and lb_module_available(cfg):
         # fresh read: the event's model_route may predate the latest
         # meta write, and the policy rides route.meta now
@@ -323,7 +499,18 @@ async def sync_model_route_lb(
         # extras (capabilities, health overrides), and
         # ``enabled: false`` is the single opt-out.
         if policy_config is None or policy_config.enabled:
-            rendered = await render_route(session, model_route)
+            # Render from the fresh row only: the group definitions it
+            # filters target memberships against ride route.meta, and an
+            # event object predating the latest meta write would filter
+            # against a stale group set. A row that is gone (a delete that
+            # fired after this event was queued) renders nothing: the event
+            # object must not publish candidates for a route that no longer
+            # exists.
+            rendered = (
+                await render_route(session, fresh_route)
+                if fresh_route is not None and fresh_route.deleted_at is None
+                else None
+            )
             if rendered is not None:
                 candidates, model_mappers = rendered
                 rule_config = {
@@ -335,7 +522,30 @@ async def sync_model_route_lb(
                     # matchRule config overrides the CR defaultConfig,
                     # so health/reject/maxBodyBytes take effect per
                     # route without a deployment-level precedence rule
-                    rule_config.update(policy_config.to_gateway_rule())
+                    used_groups = await _declared_group_names(
+                        session, model_route.id, policy_config.group_names()
+                    )
+                    # A definition no target lists selects nothing; it is
+                    # left out rather than rendered as a no-op so the
+                    # plugin's config says exactly what is in force.
+                    for group in policy_config.groups or []:
+                        if group.name not in used_groups:
+                            logger.warning(
+                                "Route %s: LB group %r is defined but no target "
+                                "lists it; not rendered",
+                                model_route.id,
+                                group.name,
+                            )
+                    rule_config.update(
+                        policy_config.to_gateway_rule(keep_groups=used_groups)
+                    )
+                else:
+                    # No policy section: the budgets are their defaults, but
+                    # rendered anyway so every LB rule states them -- a route
+                    # with ``meta["lb"] = {}`` writes 0 / 0, and the plugin's
+                    # compiled-in default is not what a route without a
+                    # section should rest on.
+                    rule_config.update(maxReselections=0, fallbackMaxReselections=0)
 
     collector.set_rules(
         cr_name=CONTEXT_CR_NAME,
@@ -367,9 +577,44 @@ async def sync_model_route_lb(
     # window this ordering closes.
     if rule_config is not None:
         await collector.flush(cfg, extensions_api, only_cr=CONTEXT_CR_NAME)
+    # The redirect policy goes only where there is a re-selection to make.
+    # A re-entry with nowhere to move the request ends in the plugin's
+    # no_candidate 503, so on a route with neither a fallback tier nor a
+    # main-tier budget the upstream's own 4xx/5xx -- a 400 for an
+    # over-long prompt, a provider's 401, a 429 -- must pass through
+    # untouched. A budget counts only with a second main-tier target to
+    # move to: the plugin never dispatches the same target twice.
+    budgets = policy_config if policy_config is not None else LBPolicyConfig()
+    reselect = rule_config is not None and (
+        any(candidate.get("fallback") for candidate in candidates)
+        or (
+            budgets.max_reselections > 0
+            and len(
+                {
+                    candidate.get("targetId")
+                    for candidate in candidates
+                    if not candidate.get("fallback")
+                }
+            )
+            > 1
+        )
+    )
     await _ensure_envoy_filter(
         namespace=cfg.gateway_namespace,
         ingress_name=ingress_name,
         istio_networking_api=istio_networking_api,
         present=rule_config is not None,
+        reselect=reselect,
+        # The safety valve, counted in redirects: one per re-selection the
+        # plugin may make in either tier, the hop into the fallback tier
+        # (entering it is not a re-selection), and the re-entry on which
+        # it answers an exhausted request itself. The initial pass needs
+        # none, so with both budgets at 0 the chain is main, fallback,
+        # terminal -- two redirects. Sized from the effective budgets, the
+        # defaults when the route carries no policy section.
+        max_internal_redirects=(
+            2 + budgets.max_reselections + budgets.fallback_max_reselections
+            if reselect
+            else None
+        ),
     )

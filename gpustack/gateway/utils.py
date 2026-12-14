@@ -1792,6 +1792,15 @@ async def ensure_fallback_filter(
     namespace: str,
     networking_istio_api: NetworkingIstioIoV1Alpha3Api,
 ):
+    """Ensure the per-route fallback redirect EnvoyFilter of the legacy
+    (non-LB) fallback path, named after the route itself.
+
+    An LB route does not use it: its redirect policy rides the LB
+    reconciler's ``gpustack-lb-<route>`` filter, and the fallback plugin
+    calls this with ``DELETED`` to remove the legacy CR (the cleanup matches
+    every managed filter named after the route; the LB filter's prefix keeps
+    it out of that set).
+    """
     if event_type == EventType.DELETED:
         await cleanup_fallback_filters(
             namespace=namespace,

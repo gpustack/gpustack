@@ -523,9 +523,13 @@ async def _dispatch_route_hooks_or_400(
     try:
         await dispatch_route_hooks(action, route, sections, session)
     except ValueError as e:
+        # Read the name before the rollback: it expires the instance, and
+        # the refresh a later attribute read would trigger cannot run its
+        # IO from this sync context.
+        route_name = route.name
         await session.rollback()
         raise InvalidException(
-            f"Invalid plugins section for ModelRoute '{route.name}': {e}"
+            f"Invalid plugins section for ModelRoute '{route_name}': {e}"
         )
 
 
@@ -540,9 +544,10 @@ async def _dispatch_target_hooks_or_400(
     try:
         await dispatch_target_hooks(action, target, sections, session)
     except ValueError as e:
+        target_name = target.name
         await session.rollback()
         raise InvalidException(
-            f"Invalid plugins section for target '{target.name}': {e}"
+            f"Invalid plugins section for target '{target_name}': {e}"
         )
 
 
@@ -1314,6 +1319,7 @@ async def update_model_route_targets(
             "provider_id",
             "fallback_status_codes",
             "max_running_requests",
+            "groups",
         }
         # Dump every compare field with its real value (including None) so the
         # before/after dicts compare symmetrically; ``exclude_none`` would hide
@@ -1674,6 +1680,17 @@ async def update_model_route_target(
                 **input.model_dump(),
                 "id": id,
                 "fallback_status_codes": existing.fallback_status_codes,
+                # PUT replaces the target, but a client written before
+                # ``groups`` existed sends the whole target without it. Keep
+                # the stored membership unless the request sets the field: a
+                # group's last member gone removes its matcher, and the
+                # requests it narrowed reach the rest of the pool. An
+                # explicit null or [] still clears it.
+                "groups": (
+                    existing.groups
+                    if "groups" not in input.model_fields_set
+                    else input.groups
+                ),
             }
         )
     ]

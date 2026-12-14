@@ -1714,6 +1714,67 @@ async def test_update_target_recounts_route_counters(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_update_target_keeps_groups_the_request_does_not_set(monkeypatch):
+    """PUT replaces a target, but a client written before ``groups``
+    existed sends the whole target without it. That must not clear the
+    stored membership: a group's last member gone removes its matcher, and
+    the requests it narrowed reach the rest of the pool. Setting the field
+    still wins -- an empty list clears it."""
+    route = ModelRoute(
+        id=1, name="r1", targets=1, ready_targets=1, owner_principal_id=None
+    )
+    existing = ModelRouteTarget(
+        id=2,
+        name="r1-fghij",
+        route_name="r1",
+        route_id=1,
+        provider_id=10,
+        overridden_model_name="gpt-4",
+        weight=1,
+        state=TargetStateEnum.ACTIVE,
+        groups=["vip"],
+    )
+    updates = _capture_target_updates(monkeypatch)
+
+    async def fake_all_by_field(session=None, field=None, value=None, **kwargs):
+        return [existing]
+
+    async def fake_service_update(self, model_route, source=None, auto_commit=True):
+        return None
+
+    monkeypatch.setattr(ModelRouteTarget, "one_by_id", AsyncMock(return_value=existing))
+    monkeypatch.setattr(ModelRoute, "one_by_id", AsyncMock(return_value=route))
+    monkeypatch.setattr(ModelRouteTarget, "all_by_field", fake_all_by_field)
+    monkeypatch.setattr(model_routes, "validate_targets", AsyncMock(return_value=None))
+    monkeypatch.setattr(model_routes.ModelRouteService, "update", fake_service_update)
+    monkeypatch.setattr(model_routes, "_refresh_route_lb_mode", AsyncMock())
+    monkeypatch.setattr(model_routes, "_apply_target_plugin_sections", AsyncMock())
+    monkeypatch.setattr(model_routes, "assert_resource_visible", lambda *a, **k: None)
+
+    for payload, expected in (
+        ({"provider_id": 10, "overridden_model_name": "gpt-4", "weight": 2}, ["vip"]),
+        (
+            {
+                "provider_id": 10,
+                "overridden_model_name": "gpt-4",
+                "weight": 2,
+                "groups": [],
+            },
+            [],
+        ),
+    ):
+        existing.groups = ["vip"]
+        existing.weight = 1
+        await model_routes.update_model_route_target(
+            id=2,
+            session=MagicMock(commit=AsyncMock()),
+            ctx=MagicMock(),
+            input=ModelRouteTargetUpdateWithPlugins(**payload),
+        )
+        assert updates[-1]["groups"] == expected, payload
+
+
+@pytest.mark.asyncio
 async def test_delete_target_recounts_route_counters(monkeypatch):
     """Removing the only ready target must drop ``ready_targets`` in the
     same commit: the after-commit event publishes the row as committed, so
@@ -1948,3 +2009,48 @@ class TestValidateTargetsDecisionProvider:
             session=MagicMock(), targets=targets
         )
         assert fallback is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("level", ["route", "target"])
+async def test_invalid_plugins_section_names_the_row_before_rollback(
+    monkeypatch, level
+):
+    # The rollback expires the ORM instance, and the refresh a later
+    # attribute read would trigger cannot run its IO from that sync
+    # context; the answer must be the validation error, naming the row
+    # from a read taken before the rollback.
+    class Expired(Exception):
+        pass
+
+    class Row:
+        expired = False
+
+        @property
+        def name(self):
+            if self.expired:
+                raise Expired("attribute read after rollback")
+            return "the-row"
+
+    class Session:
+        def __init__(self, row):
+            self.row = row
+
+        async def rollback(self):
+            self.row.expired = True
+
+    async def refuse(*args, **kwargs):
+        raise ValueError("unsupported condition")
+
+    row = Row()
+    session = Session(row)
+    helper = {
+        "route": "_dispatch_route_hooks_or_400",
+        "target": "_dispatch_target_hooks_or_400",
+    }[level]
+    monkeypatch.setattr(
+        model_routes, "dispatch_" + level + "_hooks", refuse, raising=True
+    )
+    with pytest.raises(InvalidException) as info:
+        await getattr(model_routes, helper)(session, "update", row, {})
+    assert "'the-row': unsupported condition" in info.value.message
