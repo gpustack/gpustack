@@ -572,8 +572,6 @@ class RuntimeMetricsAggregator:
         unified_metrics,
         raw_metrics,
         metrics_config,
-        *,
-        motor_request_fallback: bool = True,
     ):
         """
         Process metrics for a single endpoint, aggregate to unified and raw.
