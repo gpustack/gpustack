@@ -155,11 +155,13 @@ helm install gpustack-server oci://registry-1.docker.io/gpustack/gpustack-chart 
   --set 'worker.gpuVendors={nvidia}'
 ```
 
-Поддерживаемые значения `worker.gpuVendors`: `nvidia`, `mthreads`, `amd`, `ascend`, `hygon`, `metax`, `iluvatar`, `cambricon`, `thead`.
+Поддерживаемые значения `worker.gpuVendors`: `nvidia`, `mthreads`, `amd`, `ascend`, `hygon`, `metax`, `iluvatar`, `cambricon`, `thead`, `intel`.
 
 !!! note
 
     Каждый набор демонов графического процессора получает автоматическую метку присутствия PCI `nodeSelector` (например, `feature.node.kubernetes.io/pci-10de.present: "true"` для NVIDIA), рекламируемую Node Feature Discovery. **NFD должен быть установлен** в кластере, иначе ни один узел не будет нести необходимые метки и все рабочие модули останутся `Pending`.
+
+    Производитель `intel` является исключением: идентификатор PCI-производителя Intel (`8086`) используется также сетевыми картами и встроенными GPU, поэтому чарт устанавливает правило NFD `NodeFeatureRule`, которое публикует метку `feature.node.kubernetes.io/pci-03_8086.present` для устройств Intel класса дисплея и выбирает узлы по ней. CPU-воркер не размещается на этих узлах. Для этого требуется CRD `NodeFeatureRule` из NFD. Чтобы вместо этого использовать собственные метки (это также отключает встроенное правило), задайте `worker.intel.nodeSelector`, например `--set-string 'worker.intel.nodeSelector.intel\.feature\.node\.kubernetes\.io/gpu=true'`. Узлы только со встроенным GPU также соответствуют правилу по умолчанию, но воркер игнорирует встроенные GPU и не сообщает об ускорителе. Pod-ы моделей получают карты Intel через `worker.intel.injectionPolicy` (по умолчанию `Env` — привилегированные Pod-ы, не учитываемые планировщиком Kubernetes); см. [требования к Intel GPU](requirements.md#intel-gpu).
 
 Всякий раз, когда в списке указан хотя бы один поставщик графического процессора (т. е. `worker.gpuVendors` не пусто), каждый рабочий модуль дополнительно получает обязательный `podAntiAffinity` (topologyKey=hostname), поэтому два рабочих не могут совместно использовать узел — это защищает порты `hostNetwork: true` от коллизий.
 
