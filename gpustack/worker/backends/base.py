@@ -69,7 +69,11 @@ from gpustack.schemas.models import (
 from gpustack.schemas.cache_providers import CACHE_ENV_RUNTIME_VARIABLES
 from gpustack.schemas.workers import GPUDevicesStatus
 from gpustack.server.bus import Event
-from gpustack.utils.command import flatten_to_argv, is_parameter_key
+from gpustack.utils.command import (
+    build_pypi_packages_install_script,
+    flatten_to_argv,
+    is_parameter_key,
+)
 from gpustack.utils.model_instance_workers import (
     get_model_instance_workloads,
     managed_instance_update,
@@ -95,7 +99,9 @@ from gpustack.observability.trace_proxy import configure_engine_trace_proxy_env
 from gpustack.utils.version import pick_runtime_version
 from gpustack.utils.inference_backend import backend_family_from_definition
 from gpustack.utils.runtime import transform_workload_plan
+from gpustack.validation.pd.effective import NIXL_DEVICE_ENV, suppressed_environment
 from gpustack.worker.log_export import pod_log_labels
+from gpustack.worker.pd_execution import read_model_for_instance
 from gpustack.worker.pd_injection import (
     PDInjection,
     PDInjectionError,
@@ -210,6 +216,20 @@ def _normalize_param_format(
 #   - Cache token details require MindIE >= 2.3.0, GPUStack does not auto-inject any cache-related flag for MindIE.
 
 
+def _reporting_worker_id(server) -> Optional[int]:
+    """Whose member entry a state report from this server owns.
+
+    The constructor records the launch worker before anything that can raise,
+    so a report still has an owner when resolving `worker` from the Server did
+    not succeed.
+    """
+    launch_worker_id = getattr(server, "_launch_worker_id", None)
+    if launch_worker_id is not None:
+        return launch_worker_id
+    worker = getattr(server, "_worker", None)
+    return getattr(worker, "id", None)
+
+
 class InferenceServer(ABC):
     _backend_family: Optional[str] = None
     _model_path: Optional[str] = None
@@ -255,6 +275,11 @@ class InferenceServer(ABC):
         setup_logging(debug=cfg.debug)
         setup_runtime_logging()
         set_global_config(cfg)
+
+        # The launch worker id is recorded before anything that can raise, so a
+        # failure report still knows whose member entry it owns. `self._worker`
+        # is resolved from the Server and may not be available yet.
+        self._launch_worker_id = worker_id
 
         try:
             self._clientset = clientset
@@ -333,11 +358,20 @@ class InferenceServer(ABC):
             error_message = f"Failed to initialize: {e}"
             logger.error(error_message)
             try:
-                patch_dict = {
-                    "state_message": error_message,
-                    "state": ModelInstanceStateEnum.ERROR,
-                }
-                self._update_model_instance(mi.id, **patch_dict)
+                # A follower owns only its own entry in `distributed_servers`.
+                # Writing the shared instance row instead would fail the whole
+                # group and name the wrong owner. The worker id comes from this
+                # constructor's argument, which is set before anything above
+                # can raise; `self._worker` is read from the Server and may not
+                # be resolved yet.
+                if mi.worker_id == worker_id:
+                    patch_dict = {
+                        "state_message": error_message,
+                        "state": ModelInstanceStateEnum.ERROR,
+                    }
+                    self._update_model_instance(mi.id, **patch_dict)
+                else:
+                    self._update_subordinate_worker_error(error_message)
             except Exception as ue:
                 logger.error(f"Failed to update model instance: {ue}")
             sys.exit(1)
@@ -364,6 +398,14 @@ class InferenceServer(ABC):
                 data = current.model_dump()
         state = data["state"]
         if state == ModelInstanceStateEnum.ERROR:
+            # Record the reason the wait stopped; the raised error carries no
+            # message, so without this line the exit is unexplained in the log.
+            logger.warning(
+                "Model instance %s is ERROR while waiting for STARTING on worker %s: %s",
+                self._model_instance.name,
+                self._worker.id,
+                data.get("state_message") or "no message",
+            )
             raise ModelInstanceStateError()
         # The instance is already past STARTING, which it will not re-enter
         # without a new launch. While this process is alive the worker skips
@@ -381,12 +423,22 @@ class InferenceServer(ABC):
             )
             raise ModelInstanceStateError()
         elif state == ModelInstanceStateEnum.STARTING:
+            from gpustack.utils.pd_router_launch import standalone_router_model_files
+
             resolved_path = data["resolved_path"]
-            if not resolved_path:
+            if (
+                not resolved_path
+                and standalone_router_model_files(
+                    getattr(self, "_model_spec", None), self._model_instance.role
+                )
+                != "none"
+            ):
                 raise ValueError(
                     "Model instance reached STARTING without a resolved model path"
                 )
-            self._model_path = str(Path(resolved_path).absolute())
+            self._model_path = (
+                str(Path(resolved_path).absolute()) if resolved_path else None
+            )
             if data["draft_model_resolved_path"]:
                 self._draft_model_path = str(
                     Path(data["draft_model_resolved_path"]).absolute()
@@ -402,13 +454,18 @@ class InferenceServer(ABC):
 
     def get_model(self):
         managed = get_model_instance_workloads(self._model_instance) is not None
-        model = self._clientset.models.get(
-            id=self._model_instance.model_id,
+        model = read_model_for_instance(
+            self._clientset,
+            self._model_instance,
             use_cache=not bool(self._model_instance.group_id or managed),
         )
         # The subprocess reads configuration independently of the manager;
         # an edit after its launch decision must not reach the container.
-        if self._model_instance.group_id and getattr(model, "stale", None) is True:
+        if (
+            self._model_instance.group_id
+            and getattr(self._model_instance, "pd_revision_id", None) is None
+            and getattr(model, "stale", None) is True
+        ):
             raise RuntimeError(PD_CONFIGURATION_CHANGED_MESSAGE)
         # Keep the model as the server holds it, for the one path that writes
         # back: a projection must never be persisted, and a PUT built from one
@@ -476,7 +533,7 @@ class InferenceServer(ABC):
             return self._clientset.model_instances.report_workloads(
                 id=id,
                 report=build_member_state_report(
-                    self._model_instance, self._worker.id, **kwargs
+                    self._model_instance, _reporting_worker_id(self), **kwargs
                 ),
             )
         mi_public = self._clientset.model_instances.get(id=id)
@@ -549,7 +606,7 @@ class InferenceServer(ABC):
             (
                 i
                 for i, sw in enumerate(mi.distributed_servers.subordinate_workers)
-                if sw.worker_id == self._worker.id
+                if sw.worker_id == _reporting_worker_id(self)
             ),
         )
         mi.distributed_servers.subordinate_workers[sw_pos].state = (
@@ -713,6 +770,10 @@ class InferenceServer(ABC):
             role=getattr(instance, "role", None),
             group_id=getattr(instance, "group_id", None),
         )
+        if getattr(getattr(self, "_model_spec", None), "_frozen_pd_mode", None):
+            for name, band in (getattr(instance, "named_ports", None) or {}).items():
+                variables[f"ports.{name}"] = band.base
+                variables[f"ports.{name}.count"] = band.count
         variables.update(overrides)
         return variables
 
@@ -733,9 +794,21 @@ class InferenceServer(ABC):
         """
         model = self._model_spec or getattr(self, "_model", None)
         instance = getattr(self, "_model_instance", None)
-        uses_nixl_device = _uses_builtin_nixl_device(model, instance)
+        uses_nixl = _uses_builtin_nixl_device(model, instance)
+        uses_nixl_device = uses_nixl
+        frozen = getattr(model, "_frozen_pd_mode", None)
+        if uses_nixl_device and frozen is not None and frozen.name == "vllm-nixl":
+            settings = frozen.role(instance.role)
+            uses_nixl_device = bool(settings and NIXL_DEVICE_ENV in settings.env)
+        if uses_nixl_device:
+            from gpustack.schemas.models import find_role
+
+            if NIXL_DEVICE_ENV in suppressed_environment(
+                find_role(model, instance.role)
+            ):
+                uses_nixl_device = False
         # A managed NIXL endpoint can reference its own port in the device template.
-        cacheable = dp_rank is None and (port is None or not uses_nixl_device)
+        cacheable = dp_rank is None and (port is None or not uses_nixl)
         if cacheable and self._pd_injection_resolved:
             return self._pd_injection_cache
 
@@ -751,7 +824,7 @@ class InferenceServer(ABC):
         variables = self._template_variables(**self._pd_template_variables())
         if dp_rank is not None:
             variables.update(dp_rank=dp_rank, port=port)
-        elif uses_nixl_device and port is not None:
+        elif uses_nixl and port is not None:
             variables["port"] = port
         if uses_nixl_device and "net_device" not in variables:
             net_device = self._resolve_nixl_device(variables)
@@ -797,20 +870,14 @@ class InferenceServer(ABC):
         source_model = getattr(self, "_model_spec", None) or model
         from gpustack.utils.pd_router_launch import resolve_router_launch
 
-        launch = resolve_router_launch(
-            source_model, getattr(self, 'inference_backend', None)
-        )
+        launch = resolve_router_launch(source_model)
         declared_command = launch.command
         instance = self._model_instance
-        if not is_managed_router(
-            source_model, instance.role, getattr(self, 'inference_backend', None)
-        ):
+        if not is_managed_router(source_model, instance.role):
             if instance.role == 'router' and getattr(
                 source_model, 'disaggregation', None
             ):
-                raise ValueError(
-                    "Router requires a command from its role, selected backend or PD recipe"
-                )
+                raise ValueError("Router requires a command from its role or PD recipe")
             return model
         self._router_launch = launch
 
@@ -833,6 +900,43 @@ class InferenceServer(ABC):
                 )
 
         peers = group_peer_addresses(members, instance.group_id, worker_ips)
+        from gpustack.schemas.pd_modes import PDPeerStyleEnum
+        from gpustack.server.pd.mode_catalog import pd_mode_for_model
+
+        mode = pd_mode_for_model(source_model)
+        requires_sglang_events = bool(
+            mode and mode.router and mode.router.sglang_kv_events
+        )
+        if (
+            mode
+            and mode.router
+            and mode.router.peers
+            and mode.router.peers.style == PDPeerStyleEnum.SGLANG_WORKER_URLS
+        ):
+            from gpustack.worker.sglang_pd_router import validate_sglang_peer_readiness
+
+            validate_sglang_peer_readiness(
+                peers, require_kv_events=requires_sglang_events
+            )
+        from gpustack.schemas.models import find_role
+        from gpustack.validation.pd.effective import overridden_parameters
+
+        prefill_arguments = overridden_parameters(find_role(source_model, "prefill"))
+        router_arguments = overridden_parameters(find_role(source_model, "router"))
+        if (
+            mode
+            and mode.router
+            and mode.router.peers
+            and "--ec-transfer-config" not in prefill_arguments
+            and "--epd-config" not in router_arguments
+            and any(
+                argument.flag == "--epd-config"
+                for argument in mode.router.peers.json_args
+            )
+        ):
+            from gpustack.worker.epd_readiness import require_prefill_ec_ready
+
+            require_prefill_ec_ready(peers)
         variables = self._template_variables(**self._pd_template_variables())
         if not launch.command:
             variables.update(
@@ -854,7 +958,6 @@ class InferenceServer(ABC):
         rendered = apply_managed_router(
             model,
             instance.role,
-            inference_backend=getattr(self, 'inference_backend', None),
             peers=peers,
             variables=variables,
         )
@@ -862,8 +965,12 @@ class InferenceServer(ABC):
             rendered,
             instance,
             command_rendered=is_router_command_template(declared_command),
+            allow_sglang_tokenizer=requires_sglang_events,
         )
-        from gpustack.utils.pd_router_membership import router_peer_snapshot
+        from gpustack.utils.pd_router_membership import (
+            router_peer_snapshot,
+            startup_router_tracks_encoder,
+        )
 
         if (
             router_command_management(
@@ -874,7 +981,12 @@ class InferenceServer(ABC):
             self._update_model_instance(
                 instance.id,
                 router_peer_snapshot=router_peer_snapshot(
-                    members, instance.group_id, worker_ips
+                    members,
+                    instance.group_id,
+                    worker_ips,
+                    include_encoder=startup_router_tracks_encoder(
+                        mode, declared_command
+                    ),
                 ),
             )
         # Router launch settings come from its selected backend or recipe;
@@ -902,7 +1014,7 @@ class InferenceServer(ABC):
         from gpustack.schemas.pd_modes import PDNetDevicePlaneEnum
 
         try:
-            from gpustack.server.pd_mode_catalog import get_pd_mode
+            from gpustack.server.pd.mode_catalog import get_pd_mode
 
             model = self._model_spec or getattr(self, "_model", None)
             disaggregation = getattr(model, "disaggregation", None)
@@ -1036,18 +1148,15 @@ class InferenceServer(ABC):
         return getattr(self.inference_backend, "parameter_format", None)
 
     def _model_env_for_launch(self, injection: Optional[PDInjection]) -> Dict[str, str]:
-        """Apply deployment environment overrides and preserve the resolved device."""
+        """Apply deployment environment overrides and keep resolved NIXL values."""
         env = {**self._family_backend_env(), **(self._model.env or {})}
-        if (
-            injection
-            and "UCX_NET_DEVICES" in env
-            and "UCX_NET_DEVICES" in injection.env
-            and _uses_builtin_nixl_device(
-                self._model_spec or self._model, self._model_instance
-            )
-        ):
-            env = env.copy()
-            del env["UCX_NET_DEVICES"]
+        model = getattr(self, "_model_spec", None) or self._model
+        if injection and _uses_builtin_nixl_device(model, self._model_instance):
+            managed = {NIXL_DEVICE_ENV}
+            if overridden := managed & env.keys() & injection.env.keys():
+                env = {
+                    key: value for key, value in env.items() if key not in overridden
+                }
         return env
 
     def _set_engine_trace_headers(self, env: Dict[str, str]) -> None:
@@ -1136,7 +1245,10 @@ class InferenceServer(ABC):
             # built-in backend reaches it, and without this call a connector
             # variable would reach the engine verbatim (`ZMQError: No such
             # device (addr='tcp://{{worker_ip}}:5600')`).
-            env.update(render_values(model_env, self._template_variables()))
+            variables = self._template_variables()
+            if pd_injection:
+                variables.update(pd_injection.variables)
+            env.update(render_values(model_env, variables))
 
         # Skip the container toolkit's NVIDIA_REQUIRE_CUDA check so a newer-minor
         # image starts on an older host driver. setdefault keeps user overrides.
@@ -1426,6 +1538,30 @@ class InferenceServer(ABC):
                     else "all"
                 )
         return resources
+
+    def _should_enable_rdma(
+        self, resources: Optional[ContainerResources] = None
+    ) -> bool:
+        """
+        Return whether the workload container should declare RDMA device and
+        locked-memory injection.
+        """
+        source_model = getattr(self, "_model_spec", None) or getattr(
+            self, "_model", None
+        )
+        role_name = getattr(getattr(self, "_model_instance", None), "role", None)
+        if source_model is not None and role_takes_no_accelerator(
+            source_model, role_name
+        ):
+            return False
+        if resources is not None:
+            return any(k not in ("cpu", "memory") for k in resources)
+        if (
+            getattr(getattr(self, "_model", None), "gpu_type_selector", None)
+            is not None
+        ):
+            return True
+        return bool(self._get_selected_gpu_devices())
 
     def _get_accelerator_free_resources(
         self, resources: ContainerResources
@@ -1791,39 +1927,58 @@ fi
 """
             + cache_files_step
             + cuda_compat_step
-            + """if [ -n "${PYPI_PACKAGES_INSTALL:-}" ]; then
-    if command -v uv >/dev/null 2>&1; then
-        echo "Installing additional PyPi packages: ${PYPI_PACKAGES_INSTALL}"
-        export UV_HTTP_TIMEOUT=500
-        export UV_NO_CACHE=1
-        if [ -n "${PIP_INDEX_URL:-}" ]; then
-            export UV_DEFAULT_INDEX="${PIP_INDEX_URL}"
-            export UV_INDEX_URL="${PIP_INDEX_URL}"
-        fi
-        if [ -n "${PIP_EXTRA_INDEX_URL:-}" ]; then
-            export UV_INDEX="${PIP_EXTRA_INDEX_URL}"
-            export UV_EXTRA_INDEX_URL="${PIP_EXTRA_INDEX_URL}"
-        fi
-        uv pip install --system ${PYPI_PACKAGES_INSTALL}
-        uv pip tree --system
-    elif command -v pip >/dev/null 2>&1; then
-        echo "Installing additional PyPi packages: ${PYPI_PACKAGES_INSTALL}"
-        export PIP_DISABLE_PIP_VERSION_CHECK=1
-        export PIP_ROOT_USER_ACTION=ignore
-        export PIP_TIMEOUT=500
-        export PIP_NO_CACHE_DIR=1
-        pip install ${PYPI_PACKAGES_INSTALL}
-        pip freeze
-    fi
-    unset PYPI_PACKAGES_INSTALL
-fi
-
+            + build_pypi_packages_install_script()
+            + """
 #
 # Execute
 #
 
 exec "$@"
 """
+        )
+
+    def _get_configured_entrypoint(
+        self, default: Optional[List[str]] = None
+    ) -> Optional[List[str]]:
+        """Read a bound role's entrypoint or the backend's ordinary default."""
+        frozen = getattr(
+            getattr(self, "_model_spec", None), "_frozen_pd_entrypoints", {}
+        )
+        role = getattr(self._model_instance, "role", None)
+        if role in frozen:
+            return frozen[role] or default
+        if self.inference_backend:
+            return (
+                self.inference_backend.get_container_entrypoint(
+                    self._model.backend_version
+                )
+                or default
+            )
+        return default
+
+    def _render_frozen_run_command(
+        self,
+        model_path: Optional[str] = None,
+        port: Optional[int] = None,
+    ) -> Optional[str]:
+        resolved_model_path = model_path if model_path is not None else self._model_path
+        resolved_port = port if port is not None else self._model_instance.port
+        injection = self._pd_injection(port=port)
+        variables = self._template_variables(
+            **(self._pd_template_variables() if injection is None else {})
+        )
+        if injection is not None:
+            variables.update(injection.variables)
+        variables["model_path"] = resolved_model_path
+        variables["port"] = resolved_port
+        return render(
+            self._model.run_command,
+            {
+                **(injection.env if injection and injection.env else {}),
+                **(self._model.env or {}),
+                **variables,
+            },
+            context="run command",
         )
 
     def build_versioned_command_args(
@@ -1845,6 +2000,17 @@ exec "$@"
             A tuple of initial command arguments and whether the default command
             was selected. Callers may then append managed arguments.
         """
+
+        if getattr(getattr(self, "_model_spec", None), "_frozen_pd_mode", None):
+            if not self._model.run_command:
+                return default_args, True
+            command = self._render_frozen_run_command(
+                model_path=model_path,
+                port=port,
+            )
+            if command:
+                return shlex.split(command), False
+            return default_args, True
 
         if not self.inference_backend:
             return default_args, True
@@ -2016,9 +2182,28 @@ exec "$@"
         # Update model backend service version at upper layer if we detected it
         if target_version:
             self._update_model_backend_service_version(target_version)
-        return apply_registry_override_to_image(
+        image = apply_registry_override_to_image(
             self._config, image_name, self._fallback_registry
         )
+        snapshot = getattr(self, "_model_config_snapshot", None)
+        if (
+            snapshot is not None
+            and snapshot.launch_identity
+            and image != snapshot.launch_image
+        ):
+            try:
+                self._update_model_instance(
+                    self._model_instance.id,
+                    model_config_snapshot=snapshot.model_copy(
+                        update={"launch_image": image}
+                    ),
+                )
+                snapshot.launch_image = image
+            except Exception as exc:
+                logger.warning(
+                    "Could not record the launch image: %s", type(exc).__name__
+                )
+        return image
 
     def _fetch_runner_overrides(self) -> List[RunnerOverrideEntryPublic]:
         """Fetch runner overrides fresh from the server at deploy time.
@@ -2093,6 +2278,18 @@ exec "$@"
 
         # 1) Return directly if explicitly provided.
         if model.image_name:
+            if spec is None:
+                frozen_runners = getattr(
+                    getattr(self, "_model_spec", None), "_frozen_pd_runner_roles", {}
+                )
+                role = getattr(getattr(self, "_model_instance", None), "role", None)
+                frozen_runner = frozen_runners.get(role)
+                if frozen_runner and frozen_runner.pull_reference == model.image_name:
+                    self._resolved_runner_image = True
+                    if frozen_runner.artifact:
+                        self._resolved_image_dependencies = dict(
+                            frozen_runner.artifact.dependencies
+                        )
             return model.image_name, None
 
         # 2) Configuration takes priority when backend_version is set
@@ -2259,8 +2456,10 @@ exec "$@"
                 # it onto the deployment would change the defaults its
                 # siblings inherit, and would freeze this role's Auto choice.
                 self._model.backend_version = service_version
-                if not independent_backend and not (
-                    role is not None and role.name == "router"
+                if (
+                    not independent_backend
+                    and not (role is not None and role.name == "router")
+                    and getattr(self._model_instance, "pd_revision_id", None) is None
                 ):
                     spec.backend_version = service_version
                     self._clientset.models.update(
@@ -2291,6 +2490,11 @@ exec "$@"
         cluster is normalized to that form (multi-value clusters always stay in
         space form — equal form can't safely express them).
         """
+        rendered_router_parameters = getattr(
+            self._model, "_rendered_router_parameters", None
+        )
+        if rendered_router_parameters is not None:
+            return list(rendered_router_parameters)
         tokens = flatten_to_argv(self._model.backend_parameters or [])
 
         # Rendered, exactly as `env` values are (`_get_configured_env`). The
@@ -2316,23 +2520,20 @@ exec "$@"
         # which is the right posture here: a user parameter may legitimately
         # contain `{{...}}` that is not ours, and blanking it would turn text
         # the user chose into a plausible-looking wrong value.
+        injection = self._pd_injection()
         variables = self._template_variables()
+        if injection is not None:
+            variables.update(injection.variables)
         tokens = [
             render(token, variables, context="backend parameter") or token
             for token in tokens
         ]
+        if injection is not None:
+            tokens = injection.apply_kv_transfer_override(tokens)
 
-        # The PD role's connector arguments ride in front of the user's. This
-        # is the one seam in this file that every backend's command builder
-        # goes through — each of them extends its argument list with this
-        # result — so it is where a declaration in `pd-modes.yaml` reaches an
-        # actual command line. In front, because argparse lets the later of
-        # two spellings win and a user's parameter is the one that should:
-        # the parameters PD cannot share at all (`--kv-transfer-config`) are
-        # refused outright when they are rendered, not resolved by position.
-        # They are appended already tokenized: `flatten_to_argv` would re-split
-        # a rendered JSON document on its spaces.
-        pd_arguments = self._pd_arguments()
+        # PD defaults have already omitted options replaced or removed by the role.
+        # Keep the rendered defaults tokenized, including connector JSON.
+        pd_arguments = injection.args if injection else []
         if pd_arguments:
             tokens = pd_arguments + tokens
 
@@ -2369,11 +2570,63 @@ exec "$@"
             # Hand the operator InstanceType name to the runtime; the
             # runtime's Kubernetes deployer owns queue admission from here.
             workload.instance_type = selector.type
+            preferred = self._preferred_vgpu_indexes()
+            if preferred:
+                workload.annotations = {
+                    **(workload.annotations or {}),
+                    "device.gpustack.ai/accelerator.preferred-index": ",".join(
+                        str(index) for index in preferred
+                    ),
+                }
         if get_model_instance_workloads(self._model_instance) is None:
             labels = pod_log_labels(self._config, self._model_instance, self._worker.id)
             if labels:
                 workload.labels = {**(workload.labels or {}), **labels}
         return transform_workload_plan(self._config, workload, self._fallback_registry)
+
+    def _preferred_vgpu_indexes(self) -> Optional[List[int]]:
+        """Return healthy GPU indexes of the instance's GPU type when any matching
+        GPU on this worker is in maintenance mode."""
+        worker = getattr(self, "_worker", None)
+        if worker is None:
+            return None
+        status = getattr(worker, "status", None)
+        devices = (status and status.gpu_devices) or []
+        if not devices:
+            return None
+
+        gpu_type = getattr(self._model_instance, "gpu_type", None)
+        if gpu_type is None:
+            distributed = getattr(self._model_instance, "distributed_servers", None)
+            for sw in getattr(distributed, "subordinate_workers", None) or []:
+                if sw.worker_id == worker.id and getattr(sw, "gpu_type", None):
+                    gpu_type = sw.gpu_type
+                    break
+
+        if gpu_type is None:
+            return None
+
+        same_type = [gpu for gpu in devices if getattr(gpu, "type", None) == gpu_type]
+        if not same_type:
+            return None
+
+        from gpustack.utils.gpu_config import is_gpu_in_maintenance
+
+        eligible: List[int] = []
+        has_maintenance = False
+        for gpu in same_type:
+            in_maintenance = is_gpu_in_maintenance(worker, gpu) or bool(
+                getattr(gpu, "maintenance", None) and gpu.maintenance.enabled
+            )
+            if in_maintenance:
+                has_maintenance = True
+                continue
+            if gpu.index is not None:
+                eligible.append(gpu.index)
+
+        if not has_maintenance or not eligible:
+            return None
+        return eligible
 
 
 def _get_service_version_from_versioned_runner(
@@ -2513,7 +2766,9 @@ def read_lora_max_rank(paths: List[str]) -> Optional[int]:
     return max_rank
 
 
-def _refuse_unrendered_router(model, instance, *, command_rendered=False) -> None:
+def _refuse_unrendered_router(
+    model, instance, *, command_rendered=False, allow_sglang_tokenizer=False
+) -> None:
     """The same rule as `_refuse_unrendered`, at the second place it can break.
 
     A router does not go through the injector, so the injector's check never
@@ -2536,7 +2791,21 @@ def _refuse_unrendered_router(model, instance, *, command_rendered=False) -> Non
 
     unrendered = []
     for field in ("image_name",) if command_rendered else ("image_name", "run_command"):
-        for match in _ANY_PLACEHOLDER.finditer(str(getattr(model, field, "") or "")):
+        value = str(getattr(model, field, "") or "")
+        if field == "run_command":
+            overrides = getattr(model, "_rendered_router_parameters", None) or []
+            if overrides:
+                value += " " + shlex.join(overrides)
+        if field == 'run_command' and allow_sglang_tokenizer:
+            from gpustack.worker.sglang_pd_router import TOKENIZER_TEMPLATE
+
+            args = shlex.split(value)
+            if args.count('--tokenizer-path') == 1:
+                index = args.index('--tokenizer-path') + 1
+                if index < len(args) and args[index] == TOKENIZER_TEMPLATE:
+                    args[index] = ''
+            value = shlex.join(args)
+        for match in _ANY_PLACEHOLDER.finditer(value):
             unrendered.append(f"{field}={match.group(0)}")
     for name, value in sorted((getattr(model, "env", None) or {}).items()):
         for match in _ANY_PLACEHOLDER.finditer(str(value)):

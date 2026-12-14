@@ -765,6 +765,32 @@ async def test_router_only_must_gather_excludes_unclassified_workers(must, fits)
 
 
 @pytest.mark.asyncio
+async def test_must_gather_allows_a_cluster_wide_conductor():
+    root, layers = tree([worker(1, "w1", "rack-a"), worker(2, "w2", "rack-b")])
+    base = _capacity_with_router({1: 2, 2: 0}, router_on={1})
+
+    async def capacity(role, ids, placed):
+        if role == "kv-conductor":
+            return {worker_id: int(worker_id == 2) for worker_id in ids}
+        return await base(role, ids, placed)
+
+    got = await solve_group_placement(
+        root,
+        pd(1, 1),
+        capacity,
+        layers,
+        GatherRequest(layer="RackLayer", must=True),
+        attendants=[
+            *_router(),
+            RoleDemand("kv-conductor", replicas=1, cluster_wide=True),
+        ],
+    )
+
+    assert isinstance(got, GroupPlacement)
+    assert set(got.assignments["prefill"]) == {1}
+
+
+@pytest.mark.asyncio
 async def test_a_group_with_no_router_is_unaffected():
     """Every pre-PD deployment and every group whose router role is absent
     takes exactly the path it took before."""

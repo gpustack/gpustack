@@ -64,7 +64,7 @@ def dashboard_api(monkeypatch):
         ),
     )
     monkeypatch.setattr(route, 'resolve_grafana_base_url', lambda *_: 'http://grafana')
-    monkeypatch.setattr('gpustack.server.pd_mode_catalog.get_pd_mode', lambda *_: None)
+    monkeypatch.setattr('gpustack.server.pd.mode_catalog.get_pd_mode', lambda *_: None)
     app = FastAPI()
     register_handlers(app)
     app.dependency_overrides[get_current_user] = lambda: user

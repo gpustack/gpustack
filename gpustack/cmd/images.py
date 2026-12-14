@@ -7,6 +7,7 @@ from gpustack_runtime.cmds import (
     ListImagesSubCommand,
     SaveImagesSubCommand,
     LoadImagesSubCommand,
+    PlatformedImage,
     append_images,
 )
 
@@ -113,8 +114,63 @@ def _append_plugin_images():
             ) from e
 
 
+def _add_platformed_image(
+    platforms_by_image: dict[str, list[str]], image: str, *platforms: str
+) -> None:
+    name = image.removeprefix("docker.io/")
+    entry = platforms_by_image.setdefault(name, [])
+    for platform in platforms:
+        if platform not in entry:
+            entry.append(platform)
+
+
+def _pd_router_images() -> list[PlatformedImage]:
+    """Collect PD CPU router images without requiring database initialization."""
+    from gpustack.schemas.role_images import embedded_role_images
+    from gpustack.utils.motor_kv_conductor import MOTOR_IMAGE, MOTOR_IMAGE_PLATFORM
+    from gpustack.utils.pd_router_launch import (
+        LEGACY_NATIVE_VLLM_ROUTER_IMAGE,
+        NATIVE_VLLM_ROUTER_AMD64_IMAGE,
+    )
+
+    platforms_by_image: dict[str, list[str]] = {}
+    catalog = embedded_role_images()
+    if catalog is not None:
+        active = [img for img in catalog.images if not img.deprecated]
+        for role_image in active:
+            _add_platformed_image(
+                platforms_by_image, role_image.image, role_image.platform
+            )
+        motor_programs = {"MindIE-Motor", "KV Conductor"}
+        if not any(
+            program.name in motor_programs for img in active for program in img.programs
+        ):
+            _add_platformed_image(platforms_by_image, MOTOR_IMAGE, MOTOR_IMAGE_PLATFORM)
+    else:
+        _add_platformed_image(
+            platforms_by_image, NATIVE_VLLM_ROUTER_AMD64_IMAGE, "linux/amd64"
+        )
+        _add_platformed_image(
+            platforms_by_image,
+            LEGACY_NATIVE_VLLM_ROUTER_IMAGE,
+            "linux/amd64",
+            "linux/arm64",
+        )
+        _add_platformed_image(platforms_by_image, MOTOR_IMAGE, MOTOR_IMAGE_PLATFORM)
+
+    return [
+        PlatformedImage(name=name, platforms=platforms)
+        for name, platforms in platforms_by_image.items()
+    ]
+
+
+def _append_pd_router_images():
+    append_images(*_pd_router_images())
+
+
 def setup_images_cmd(subparsers: argparse._SubParsersAction):
     _append_self_image()
+    _append_pd_router_images()
     _append_plugin_images()
     ListImagesSubCommand.register(subparsers)
     SaveImagesSubCommand.register(subparsers)

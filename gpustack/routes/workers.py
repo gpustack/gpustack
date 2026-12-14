@@ -94,7 +94,7 @@ from gpustack.server.services import WorkerService
 from gpustack.cloud_providers.common import key_bytes_to_openssh_pem
 from gpustack.utils.grafana import resolve_grafana_base_url
 from gpustack.utils.labels import LabelFilter
-from gpustack.utils.network import is_offline
+from gpustack.utils.network import is_heartbeat_offline
 
 router = APIRouter()
 system_name_prefix = "system/worker"
@@ -481,7 +481,7 @@ def _maintenance_with_server_liveness(
         and existing.maintenance.worker_proxy_heartbeat_lost is True
         and maintenance.enabled
         and proxy_mode == ModelInstanceProxyModeEnum.WORKER
-        and is_offline(existing.heartbeat_time, envs.WORKER_HEARTBEAT_GRACE_PERIOD)[0]
+        and is_heartbeat_offline(existing, envs.WORKER_HEARTBEAT_GRACE_PERIOD)[0]
         else None
     )
     if maintenance.worker_proxy_heartbeat_lost == heartbeat_lost:
@@ -533,6 +533,7 @@ def update_worker_data(
                     **existing.labels,
                     **worker_in.labels,
                 },
+                "gpu_device_configs": existing.gpu_device_configs,
                 "cluster_id": existing.cluster_id,
                 # worker_uuid is server-assigned identity and the route
                 # ownership key in the proxy plane. A re-registration may

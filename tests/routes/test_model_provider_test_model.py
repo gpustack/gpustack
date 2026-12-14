@@ -75,6 +75,45 @@ def _ok() -> httpx.Response:
     return httpx.Response(200, json={"choices": []})
 
 
+class TestModelOutputTokenParameter:
+    @pytest.mark.parametrize(
+        ("model_name", "expected"),
+        [
+            ("gpt-5", {"max_completion_tokens": 16}),
+            ("gpt-6.2-sol", {"max_completion_tokens": 16}),
+            ("gpt-6.1-terra", {"max_completion_tokens": 16}),
+            ("gpt-6-luna", {"max_completion_tokens": 16}),
+            ("openai/gpt-6.2-sol", {"max_completion_tokens": 16}),
+            ("GPT-6-LUNA", {"max_completion_tokens": 16}),
+            ("openai/gpt-7-mini", {"max_completion_tokens": 16}),
+            ("gpt-10", {"max_completion_tokens": 16}),
+            ("o1-mini", {"max_completion_tokens": 16}),
+            ("o3", {"max_completion_tokens": 16}),
+            ("o4", {"max_completion_tokens": 16}),
+            ("o5", {"max_completion_tokens": 16}),
+            ("gpt-4o", {"max_tokens": 16}),
+            ("gpt-4.1", {"max_tokens": 16}),
+            ("gpt-3.5-turbo", {"max_tokens": 16}),
+            ("gpt-oss-120b", {"max_tokens": 16}),
+        ],
+    )
+    def test_model_family_selects_output_token_parameter(self, model_name, expected):
+        assert route_module._get_model_output_token_dict(model_name) == expected
+
+    @pytest.mark.asyncio
+    async def test_gpt_6_request_sends_max_completion_tokens(self, monkeypatch):
+        asked = _stub_upstream(monkeypatch, lambda _request: _ok())
+
+        result = await _test_model(
+            OpenAIConfig(type=ModelProviderTypeEnum.OPENAI),
+            model_name="gpt-6.2-sol",
+        )
+
+        assert result.accessible is True
+        assert asked[0]["json"]["max_completion_tokens"] == 16
+        assert "max_tokens" not in asked[0]["json"]
+
+
 class TestThinkingRestrictedRetry:
     @pytest.mark.asyncio
     async def test_a_thinking_restricted_rejection_is_retried_with_it_true(

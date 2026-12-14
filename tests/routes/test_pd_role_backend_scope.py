@@ -42,7 +42,16 @@ async def test_pd_model_routes_validate_router_configuration(
         'roles': [
             {'name': 'prefill'},
             {'name': 'decode'},
-            {'name': 'router', 'backend': 'router-custom'},
+            {
+                'name': 'router',
+                'backend': 'Custom',
+                'image_name': 'custom/router:1',
+                'run_command': (
+                    'router --port {{port}}'
+                    if valid_org_command
+                    else 'router {{ORG_UNDECLARED}}'
+                ),
+            },
         ],
         'disaggregation': {'mode': 'custom'},
         'enable_model_route': False,
@@ -71,23 +80,9 @@ async def test_pd_model_routes_validate_router_configuration(
     )
     if cpu is not None:
         payload['roles'][-1]['resources'] = {'cpu': cpu}
-    platform = InferenceBackend(
-        backend_name='router-custom', default_run_command='router {{PLATFORM_ONLY}}'
-    )
-    owner = InferenceBackend(
-        backend_name='router-custom',
-        owner_principal_id=42,
-        default_run_command=(
-            'router --port {{port}}'
-            if valid_org_command
-            else 'router {{ORG_UNDECLARED}}'
-        ),
-    )
 
     def lookup_definition(session, fields):
         name, owner_id = fields['backend_name'], fields['owner_principal_id']
-        if name == 'router-custom':
-            return owner if owner_id == 42 else platform
         return InferenceBackend(
             backend_name=name,
             owner_principal_id=owner_id,
@@ -140,7 +135,7 @@ async def test_pd_model_routes_validate_router_configuration(
     assert response.status_code == (400 if error else 200), response.text
     assert [call.args[1] for call in lookup.call_args_list] == [
         {'backend_name': backend, 'owner_principal_id': scope}
-        for backend in [*engines, 'router-custom']
+        for backend in engines
         for scope in (None, 42)
     ]
     if error is None:

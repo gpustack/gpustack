@@ -93,7 +93,7 @@ version_configs:
     run_command: '--model-path "{{model_path}}"'
 ```
 
-Use an image that supports SGLang's native multi-node startup arguments, including `--nnodes`, `--node-rank`, and `--dist-init-addr`. Managed routing also requires trusted `sglang-router` dependency metadata for the selected image.
+Use an image that supports SGLang's native multi-node startup arguments, including `--nnodes`, `--node-rank`, and `--dist-init-addr`. For managed routing, include `sglang-router` 0.3.2 in the image. GPUStack verifies the `sglang-router` version when dependency metadata is available and attempts startup when metadata is unavailable.
 
 ## Advanced Configuration
 

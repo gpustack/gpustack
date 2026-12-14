@@ -1092,7 +1092,7 @@ async def authenticate_proxy_request_headers(header_dict: Dict[str, str]) -> boo
       server-side (see ``Config.get_derived_gateway_token``), held by the
       gateway and the built-in Prometheus scraper, or
     * a SYSTEM principal's API key, the same check worker WebSocket registration
-      and ``pd_membership`` hops use (``Proxy-Authorization`` rides this
+      and ``pd.membership`` hops use (``Proxy-Authorization`` rides this
       path too).
 
     The gateway token authenticates the hop only, never the target.

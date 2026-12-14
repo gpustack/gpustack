@@ -2,7 +2,7 @@ import asyncio
 import json
 import threading
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from filelock import Timeout
@@ -10,6 +10,21 @@ from filelock import Timeout
 from gpustack.schemas.model_files import ModelFile, ModelFileStateEnum
 from gpustack.schemas.models import SourceEnum
 from gpustack.worker import model_file_manager
+
+
+@pytest.mark.asyncio
+async def test_model_file_watch_opts_in_to_tokenizer_only_rows(monkeypatch):
+    watch = AsyncMock(side_effect=asyncio.CancelledError)
+    clientset = SimpleNamespace(model_files=SimpleNamespace(awatch=watch))
+    manager = model_file_manager.ModelFileManager(1, clientset, MagicMock())
+    monkeypatch.setattr(manager, "_prerun", lambda: None)
+
+    await manager.watch_model_files()
+
+    watch.assert_awaited_once_with(
+        callback=manager._handle_model_file_event,
+        params={"include_tokenizer_only": True},
+    )
 
 
 @pytest.fixture
@@ -275,3 +290,96 @@ def test_prerun_names_manager_and_download_processes(
         initargs=('gpustack_model_file_download',),
     )
     assert manager._download_pool is pool_factory.return_value
+
+
+def test_tokenizer_model_file_uses_its_small_download_task(monkeypatch, tmp_path):
+    from gpustack.schemas.model_files import TOKENIZER_ONLY_SOURCE_INDEX_PREFIX
+
+    model_file = ModelFile(
+        id=4,
+        worker_id=2,
+        source=SourceEnum.HUGGING_FACE,
+        huggingface_repo_id='example/model',
+        source_index=TOKENIZER_ONLY_SOURCE_INDEX_PREFIX + 'a' * 64,
+    )
+    config = SimpleNamespace(cache_dir=str(tmp_path), huggingface_token='token')
+    task = model_file_manager.ModelFileDownloadTask(
+        model_file, config, threading.Event()
+    )
+    task._update_model_file = MagicMock()
+    path = tmp_path / '_tokenizers' / f"{'a' * 64}-{model_file.id}"
+    fetch = MagicMock(return_value=(path, 25))
+    monkeypatch.setattr(model_file_manager.downloaders, 'download_tokenizer', fetch)
+
+    task._download_model_file()
+
+    fetch.assert_called_once_with(
+        model_file, str(tmp_path), 'token', task._check_cancelled
+    )
+    task._update_model_file.assert_called_once_with(
+        model_file.id,
+        state=ModelFileStateEnum.READY,
+        download_progress=100,
+        resolved_paths=[str(path)],
+        size=25,
+    )
+    assert task._download_completed is True
+
+
+def test_cancelled_tokenizer_download_is_not_reported_ready(monkeypatch, tmp_path):
+    from gpustack.schemas.model_files import TOKENIZER_ONLY_SOURCE_INDEX_PREFIX
+
+    model_file = ModelFile(
+        id=4,
+        worker_id=2,
+        source=SourceEnum.HUGGING_FACE,
+        huggingface_repo_id='example/model',
+        source_index=TOKENIZER_ONLY_SOURCE_INDEX_PREFIX + 'a' * 64,
+    )
+    cancel = threading.Event()
+    config = SimpleNamespace(cache_dir=str(tmp_path), huggingface_token=None)
+    task = model_file_manager.ModelFileDownloadTask(model_file, config, cancel)
+    task._update_model_file = MagicMock()
+
+    def fetch(*_args):
+        cancel.set()
+        return tmp_path / '_tokenizers' / 'key', 25
+
+    monkeypatch.setattr(model_file_manager.downloaders, 'download_tokenizer', fetch)
+
+    with pytest.raises(asyncio.CancelledError):
+        task._download_model_file()
+
+    task._update_model_file.assert_not_called()
+    assert task._download_completed is False
+
+
+@pytest.mark.asyncio
+async def test_delete_tokenizer_record_only_removes_its_cache(tmp_path):
+    from gpustack.schemas.model_files import TOKENIZER_ONLY_SOURCE_INDEX_PREFIX
+
+    unrelated = tmp_path / 'model.safetensors'
+    unrelated.write_bytes(b'model')
+    cache = tmp_path / '_tokenizers'
+    cache.mkdir()
+    file = ModelFile(
+        id=4,
+        worker_id=2,
+        source=SourceEnum.HUGGING_FACE,
+        huggingface_repo_id='example/model',
+        source_index=TOKENIZER_ONLY_SOURCE_INDEX_PREFIX + 'a' * 64,
+        resolved_paths=[str(unrelated)],
+        cleanup_on_delete=True,
+    )
+    path = cache / f"{'a' * 64}-{file.id}"
+    path.symlink_to(unrelated)
+    replacement = cache / f"{'a' * 64}-{file.id + 1}"
+    replacement.mkdir()
+    config = SimpleNamespace(cache_dir=str(tmp_path), log_dir=str(tmp_path))
+    manager = model_file_manager.ModelFileManager(2, MagicMock(), config)
+
+    await manager._handle_deletion(file)
+
+    assert not path.is_symlink()
+    assert replacement.is_dir()
+    assert unrelated.read_bytes() == b'model'

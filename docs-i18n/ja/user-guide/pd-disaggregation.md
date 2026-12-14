@@ -197,6 +197,16 @@ NVIDIA Mooncake で共有 Store を使用する場合には、さらに 0.29 以
 
 NVIDIA Mooncake は、推論イメージ内に転送エンジンのランタイムと RDMA 対応が必要です。GPUStack runner イメージは Mooncake の転送および期限切れメトリクスも公開し、転送カウンターは Prefill で読み取ります。GPUStack は一意の Prefill ブートストラップポートを割り当て、ルーターに渡します。vllm-router 0.1.15 では、メンバーシップの変更時にルーターを再起動してブートストラップメタデータを更新するため、トラフィックが短時間中断する場合があります。
 
+### スタンドアロン SGLang Router 向けのトークナイザーファイル { #tokenizer-files-for-the-standalone-sglang-router }
+
+スタンドアロンの `sgl-router` は、KV Event Routing が有効な場合にプレフィックスマッチングのためにモデルのトークナイザーを使用します。ルーターは Docker と Kubernetes の両方でトークナイザーディレクトリを読み取り専用でマウントします。
+
+- Hugging Face および ModelScope のモデルでは、Router Worker はトークナイザーファイルをモデルキャッシュ配下の `_tokenizers` にダウンロードします。これらのファイルはモデルの重みとは別の ModelFile レコードを使用します。
+- `local_path` モデルでは、対象となる各 Router Worker の指定パスでモデルディレクトリを利用できるようにし、`tokenizer.json` と `tokenizer_config.json` を含めてください。ルーターは UID/GID 1000 で動作するため、ディレクトリの通過権限とファイルの読み取り権限が必要です。標準的な所有権では、ディレクトリモード `0755` とファイルモード `0644` で動作します。Kubernetes では、ディレクトリが Worker ボリュームの一部である場合は読み取り専用の subpath を、その他のノードローカルディレクトリの場合は読み取り専用のホストパスを使用します。
+- レシピの `--no-tokenizer` 起動では、モデルのダウンロードとトークナイザーのマウントをスキップします。
+
+リモートモデルでトークナイザーのみのダウンロードパスを使用するには、Server と Router Worker の両方を更新してください。
+
 ## ネットワーク要件 { #networking-requirements }
 
 ### Kubernetes：Pod がクラスターに要求するもの { #on-kubernetes-what-the-pods-ask-the-cluster-for }
@@ -271,4 +281,4 @@ PD では、この設定でアクセラレータ種別の事前確認と、プ�
 - **アイドル中に停止したメンバーは、次のリクエストで初めて検出されます。** 検出はリクエスト経路に沿うため、トラフィックがなければ検出の契機がありません。ルーターのバックグラウンド確認は 1 分ごとです。アイドル後の最初のリクエストは再試行され、その後は停止メンバーを避けてルーティングします。
 - グループのすべてのメンバーは、同じ GPU タイプを使用する必要があります。カードの種類が混在するグループは、アトミックに受け入れられません。
 - ロールは Prefill、Decode、Router に限られます。
-- **プレフィックスを考慮したルーティングは Prefill の選択に使い、Decode の選択には使いません。** 共有プレフィックスの利点があるのは Prefill なので、組み込みモードは近似プレフィックス一致でルーティングします。Decode は生成中ずっとリクエストを保持するため、ラウンドロビンで分散します。`vllm-ascend-mooncake` を含むすべての組み込みモードで、`--prefill-policy cache_aware` と `--decode-policy round_robin` を明示的に設定します。別のポリシーが必要な場合は、ルーターロールのパラメーターで上書きしてください。
+- **ルーティングポリシー。** `vllm-nixl` と `vllm-ascend-mooncake` では、`--enable-igw` が有効な場合、Prefill と Decode は同じグローバルポリシーを使用します。既定値は `cache_aware` です。変更するには Router ロールで `--policy` を指定します。静的な `vllm-mooncake` や SGLang など、段階別ポリシーに対応するモードでは、`--prefill-policy` と `--decode-policy` で個別に設定できます。

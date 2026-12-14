@@ -404,6 +404,35 @@ def test_packaged_glm53_ascend_spec(arch_family):
 
 
 @pytest.mark.parametrize(
+    "vendor,backend,version,omni",
+    [
+        ("ascend", "vLLM", "0.20.2", True),
+        ("nvidia", "SGLang", "0.5.6.post2", False),
+    ],
+)
+@pytest.mark.parametrize(
+    "catalog_file", ["model-catalog.yaml", "model-catalog-modelscope.yaml"]
+)
+def test_packaged_qwen_image_edit_covers_ascend_and_nvidia(
+    catalog_file, vendor, backend, version, omni
+):
+    """Ascend resolves to the omni vLLM spec; NVIDIA keeps its SGLang spec.
+
+    Adding Ascend support must not migrate existing NVIDIA users off SGLang.
+    """
+    catalog_path = pkg_resources.files("gpustack.assets").joinpath(catalog_file)
+    model_set = _packaged_model_sets(str(catalog_path))["Qwen-Image-Edit"]
+    specs = filter_specs_by_gpu([GPUDevice(vendor=vendor)], model_set.specs)
+
+    assert len(specs) == 1
+    spec = specs[0]
+    assert spec.backend == backend
+    assert spec.backend_version == version
+    assert ("--omni" in (spec.backend_parameters or [])) is omni
+    assert spec.gpu_filters.vendor == [vendor]
+
+
+@pytest.mark.parametrize(
     "name,repo_id,reasoning",
     [
         (
@@ -512,6 +541,47 @@ def test_packaged_models_without_a2_recipe(catalog_file):
             [GPUDevice(vendor="ascend", arch_family="Ascend910B3")],
             model_sets[name].specs,
         )
+
+
+# Publisher namespaces ModelScope serves under a dedicated mirror org instead of the
+# upstream one. An id under the upstream namespace resolves to
+# `{"Code": 10010205001, "Message": "... record not found"}`. Confirm with
+# `GET https://modelscope.cn/api/v1/models/<org>/<repo>/repo/files?Revision=master`.
+MODELSCOPE_MIRROR_ORGS = {
+    "openai": "openai-mirror",
+}
+
+
+def test_packaged_modelscope_catalog_ids_match_the_hub():
+    catalog_path = pkg_resources.files("gpustack.assets").joinpath(
+        "model-catalog-modelscope.yaml"
+    )
+    model_set_specs = _packaged_model_set_specs(str(catalog_path))
+    assert model_set_specs
+
+    wrong_org = []
+    for model_set_name, model_specs in model_set_specs.items():
+        assert model_specs, f"{model_set_name}: no specs"
+        for model_spec in model_specs:
+            assert (
+                model_spec.source == SourceEnum.MODEL_SCOPE
+            ), f"{model_set_name}: {model_spec.source} in the ModelScope catalog"
+            assert not model_spec.huggingface_repo_id, (
+                f"{model_set_name}: Hugging Face repo id "
+                f"{model_spec.huggingface_repo_id} in the ModelScope catalog"
+            )
+            repo_id = model_spec.model_scope_model_id
+            assert repo_id, f"{model_set_name}: model_scope source without an id"
+            org, _, repo_name = repo_id.partition("/")
+            mirror_org = MODELSCOPE_MIRROR_ORGS.get(org)
+            if mirror_org is not None:
+                wrong_org.append(
+                    f"{model_set_name}: {repo_id} -> {mirror_org}/{repo_name}"
+                )
+
+    if wrong_org:
+        detail = "\n".join(wrong_org)
+        pytest.fail(f"ModelScope ids must use the org ModelScope serves:\n{detail}")
 
 
 @pytest.mark.skipif(

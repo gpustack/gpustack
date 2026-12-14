@@ -97,7 +97,7 @@ version_configs:
     run_command: '--model-path "{{model_path}}"'
 ```
 
-`--nnodes`, `--node-rank` ve `--dist-init-addr` dahil SGLang'ın yerel çok düğümlü başlatma argümanlarını destekleyen bir imaj kullanın. Yönetilen yönlendirme için seçilen imajın güvenilir `sglang-router` bağımlılık meta verileri de gerekir.
+`--nnodes`, `--node-rank` ve `--dist-init-addr` dahil SGLang'ın yerel çok düğümlü başlatma argümanlarını destekleyen bir imaj kullanın. Yönetilen yönlendirme için imajda `sglang-router` 0.3.2 bulunmalıdır. GPUStack, bağımlılık meta verileri mevcut olduğunda `sglang-router` sürümünü doğrular ve meta veriler mevcut olmadığında başlatmayı dener.
 
 ## Gelişmiş Yapılandırma { #advanced-configuration }
 

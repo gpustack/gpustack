@@ -20,7 +20,9 @@ from gpustack.routes.models import (
     _persist_model_create,
     _persist_model_update,
 )
+from gpustack.schemas.model_revisions import ModelRevision
 from gpustack.schemas.models import Model, ModelCreate, ModelUpdate, SourceEnum
+from gpustack.server.model_revisions import deployment_spec
 
 
 def _decision_model(meta=None):
@@ -115,7 +117,13 @@ async def test_import_overwrite_publishes_the_contract(monkeypatch):
     # publish the contract like the create and PUT paths do.
     model = _decision_model()
     monkeypatch.setattr(
-        models_module, "ensure_baseline", AsyncMock(return_value=object())
+        models_module,
+        "ensure_baseline",
+        AsyncMock(
+            return_value=ModelRevision(
+                id=1, model_id=model.id, revision=1, spec=deployment_spec(model)
+            )
+        ),
     )
     monkeypatch.setattr(models_module, "record_update", AsyncMock())
     monkeypatch.setattr(models_module, "_own_model_routes", AsyncMock([]))
@@ -194,13 +202,13 @@ async def test_import_reports_a_contract_refusal_as_a_client_error(monkeypatch):
     async def refusing(session, existing, entry, created_by):
         raise InvalidException(message="a route also targets a typesafe provider")
 
+    model = _decision_model()
     monkeypatch.setattr(models_module, "_own_model_routes", AsyncMock([]))
-    monkeypatch.setattr(models_module, "lock_model", AsyncMock())
+    monkeypatch.setattr(models_module, "lock_model", AsyncMock(return_value=model))
     monkeypatch.setattr(
         models_module, "_overwrite_blockers", AsyncMock(return_value=[])
     )
     monkeypatch.setattr(models_module, "_persist_model_update", refusing)
-    model = _decision_model()
     item = models_module._ImportItem(
         plan=SimpleNamespace(index=2, name="jev", action=DeploymentActionEnum.UPDATE),
         entry=MagicMock(),
@@ -208,6 +216,6 @@ async def test_import_reports_a_contract_refusal_as_a_client_error(monkeypatch):
     )
 
     with pytest.raises(BadRequestException) as exc_info:
-        await models_module._persist_deployments(MagicMock(), [item], 1, MagicMock())
+        await models_module._persist_deployments(AsyncMock(), [item], 1, MagicMock())
     assert exc_info.value.message.endswith("a route also targets a typesafe provider")
     assert "jev" in exc_info.value.message

@@ -63,7 +63,7 @@ def _instance(*, managed=False, cross=False, role=None):
 @pytest.mark.parametrize('rust', [False, True])
 def test_layout_returns_only_native_component_and_engine_requests(cross, rust):
     allocation = [1, 1] if cross else [2]
-    for role in (None, 'prefill', 'decode'):
+    for role in (None, 'encoder', 'prefill', 'decode'):
         model = _model(rust=rust, pd=role is not None)
         layout = sglang_port_layout(model, role, allocation)
         assert layout.engine_version == '0.5.22'
@@ -351,3 +351,10 @@ def test_generic_cp_launch_checks_model_metadata(flag, is_mla):
     else:
         with pytest.raises(ValueError, match='14 ports.*restart the model deployment'):
             layout.validate_runtime_port_demand(mi, model.backend_parameters)
+
+
+def test_multinode_ipv6_dist_init_addr_brackets_host():
+    model, mi = _model(attention=True, pd=True), _instance(role='prefill', cross=True)
+    mi.worker_ip = 'fd00::1'
+    arguments = sglang_port_layout_for_instance(model, mi).bind(mi, 'fd00::1').arguments
+    assert arguments[:2] == ('--dist-init-addr', '[fd00::1]:40010')

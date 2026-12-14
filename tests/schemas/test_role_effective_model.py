@@ -20,6 +20,7 @@ from gpustack.schemas.models import (
     role_takes_no_accelerator,
     ExtendedKVCacheConfig,
     GPUSelector,
+    GPUTypeSelector,
     KVCacheModeEnum,
     Model,
     ModelConfigSnapshot,
@@ -267,6 +268,29 @@ def test_nested_override_objects_are_projected():
     assert prefill.extended_kv_cache.enabled is True
     # The sibling inherits the Model's (absent) values rather than prefill's.
     assert role_effective_model(model, "decode").gpu_selector is None
+
+
+@pytest.mark.parametrize(
+    "selector",
+    [
+        {"gpu_selector": GPUSelector(gpu_ids=["engine-node:cuda:0"])},
+        {"gpu_type_selector": GPUTypeSelector(type="accelerator-large")},
+    ],
+)
+def test_router_projection_drops_deployment_gpu_pins(selector):
+    model = _model(
+        roles=_pd_roles(),
+        worker_selector={"pool": "shared"},
+        **selector,
+    )
+
+    router = role_effective_model(model, "router")
+    assert router.gpu_selector is None
+    assert router.gpu_type_selector is None
+    assert router.worker_selector == {"pool": "shared"}
+    engine = role_effective_model(model, "prefill")
+    assert engine.gpu_selector == model.gpu_selector
+    assert engine.gpu_type_selector == model.gpu_type_selector
 
 
 def test_every_role_override_field_is_projected():
@@ -631,6 +655,42 @@ def test_backend_family_context_stays_out_of_orm_api_and_snapshot():
         assert (
             get_backend_family(public, {}) == get_backend_family(patch, {}) == "nightly"
         )
+
+
+@pytest.mark.parametrize("role_name", ["prefill", "router"])
+def test_every_frozen_plan_input_survives_projection(role_name):
+    from gpustack.schemas.models import FROZEN_PD_ATTRS
+
+    model = _model(roles=_pd_roles())
+    now = datetime(2026, 8, 21, 10, 0, 0)
+    public = ModelPublic.model_validate(
+        model, update={"created_at": now, "updated_at": now}
+    )
+    values = {name: object() for name in FROZEN_PD_ATTRS}
+    for name, value in values.items():
+        setattr(public, name, value)
+
+    projected = role_effective_model(public, role_name)
+
+    assert {name: getattr(projected, name) for name in FROZEN_PD_ATTRS} == values
+
+
+def test_a_raw_model_projection_leaves_kv_conductor_configuration_unknown():
+    model = _model(roles=_pd_roles())
+    projected = role_effective_model(model, "prefill")
+
+    assert projected._configured_kv_conductor is None
+    assert projected._frozen_pd_role_platforms == {}
+
+    now = datetime(2026, 8, 21, 10, 0, 0)
+    public = ModelPublic.model_validate(
+        model, update={"created_at": now, "updated_at": now}
+    )
+    assert public._configured_kv_conductor is None
+    assert role_effective_model(public, "prefill")._configured_kv_conductor is None
+
+    public._configured_kv_conductor = False
+    assert role_effective_model(public, "prefill")._configured_kv_conductor is False
 
 
 def test_the_projection_is_unhashable_just_like_a_model():

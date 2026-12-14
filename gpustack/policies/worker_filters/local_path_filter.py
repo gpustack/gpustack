@@ -15,8 +15,9 @@ class LocalPathFilter(WorkerFilter):
     Only applies to LOCAL_PATH models.
     """
 
-    def __init__(self, model: Model):
+    def __init__(self, model: Model, *, require_local_path: bool = False):
         self._model = model
+        self._require_local_path = require_local_path
 
     async def filter(self, workers: List[Worker]) -> Tuple[List[Worker], List[str]]:
         """
@@ -28,11 +29,9 @@ class LocalPathFilter(WorkerFilter):
         if self._model.source != SourceEnum.LOCAL_PATH:
             return workers, []
 
-        # Skip if no GPU selector is specified
-        if (
-            self._model.gpu_selector is None
-            or self._model.gpu_selector.gpu_ids is None
-            or len(self._model.gpu_selector.gpu_ids) == 0
+        # Router placement needs a direct path check without a GPU selector.
+        if not self._require_local_path and not (
+            self._model.gpu_selector and self._model.gpu_selector.gpu_ids
         ):
             return workers, []
 

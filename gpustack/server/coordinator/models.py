@@ -26,6 +26,7 @@ class _ModelRegistry:
 
     _REGISTRY: Dict[str, Callable[[], Optional[Type]]] = {
         'worker': lambda: _import_model('gpustack.schemas.workers', 'Worker'),
+        'gpudevice': lambda: _import_model('gpustack.schemas.gpu_devices', 'GPUDevice'),
         'model': lambda: _import_model('gpustack.schemas.models', 'Model'),
         'modelinstance': lambda: _import_model(
             'gpustack.schemas.models', 'ModelInstance'
@@ -102,6 +103,9 @@ class _ModelRegistry:
         ),
         'inferencerunnersource': lambda: _import_model(
             'gpustack.schemas.runner_source', 'InferenceRunnerSource'
+        ),
+        'routerimagesource': lambda: _import_model(
+            'gpustack.schemas.router_source', 'RouterImageSource'
         ),
         'cacheprovidersource': lambda: _import_model(
             'gpustack.schemas.cache_provider_source', 'CacheProviderSource'

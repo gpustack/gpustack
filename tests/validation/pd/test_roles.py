@@ -126,7 +126,7 @@ def test_duplicate_role_name_is_rejected():
 def test_unknown_role_name_is_rejected():
     # The data model allows any name; this validation does not.
     with rejects("Unsupported role name"):
-        validate_roles(_model(roles=[RoleSpec(name="encoder")]))
+        validate_roles(_model(roles=[RoleSpec(name="unsupported-role")]))
 
 
 def test_router_is_pinned_to_one_replica():
@@ -138,6 +138,107 @@ def test_router_is_pinned_to_one_replica():
                     RoleSpec(name="decode"),
                     RoleSpec(name="router", replicas=2),
                 ]
+            )
+        )
+
+
+def test_motor_kv_conductor_can_declare_cpu_resources():
+    validate_roles(
+        _model(
+            roles=[
+                RoleSpec(name="prefill"),
+                RoleSpec(name="decode"),
+                RoleSpec(name="router", backend="MindIE-Motor"),
+                RoleSpec(
+                    name="kv-conductor",
+                    worker_selector={"pool": "cpu"},
+                    resources={"cpu": 2, "memory": 1 << 30},
+                ),
+            ],
+            disaggregation=DisaggregationSpec(
+                mode="vllm-ascend-mooncake",
+                topology="pd",
+                features=["kv_event_routing"],
+            ),
+            replicas=1,
+        )
+    )
+
+
+@pytest.mark.parametrize(
+    "conductor_kwargs",
+    [
+        {"image_name": "example/conductor:1"},
+        {"backend": "Custom", "image_name": "example/conductor:1"},
+    ],
+)
+def test_motor_kv_conductor_accepts_explicit_image_override(conductor_kwargs):
+    validate_roles(
+        _model(
+            roles=[
+                RoleSpec(name="prefill"),
+                RoleSpec(name="decode"),
+                RoleSpec(name="router", backend="MindIE-Motor"),
+                RoleSpec(name="kv-conductor", **conductor_kwargs),
+            ],
+            disaggregation=DisaggregationSpec(
+                mode="vllm-ascend-mooncake",
+                topology="pd",
+                features=["kv_event_routing"],
+            ),
+            replicas=1,
+        )
+    )
+
+
+@pytest.mark.parametrize(
+    ("conductor_kwargs", "error_pattern"),
+    [
+        ({"backend": "KV Conductor"}, "inherits its backend from MindIE-Motor"),
+        ({"backend": "vLLM"}, "inherits its backend from MindIE-Motor"),
+        ({"backend": "Custom"}, "inherits its backend from MindIE-Motor"),
+        ({"backend_version": "0.1.0"}, "cannot set backend_version"),
+        (
+            {"image_name": "example/conductor:1", "backend_version": "0.1.0"},
+            "cannot set backend_version",
+        ),
+        ({"image_name": "   "}, "image_name cannot be blank"),
+    ],
+)
+def test_motor_kv_conductor_rejects_standalone_backend_or_version(
+    conductor_kwargs, error_pattern
+):
+    with rejects(error_pattern):
+        validate_roles(
+            _model(
+                roles=[
+                    RoleSpec(name="prefill"),
+                    RoleSpec(name="decode"),
+                    RoleSpec(name="router", backend="MindIE-Motor"),
+                    RoleSpec(name="kv-conductor", **conductor_kwargs),
+                ],
+                disaggregation=DisaggregationSpec(
+                    mode="vllm-ascend-mooncake",
+                    topology="pd",
+                    features=["kv_event_routing"],
+                ),
+                replicas=1,
+            )
+        )
+
+
+def test_conductor_role_requires_motor_events():
+    with rejects("MindIE-Motor KV Event Routing"):
+        validate_roles(
+            _model(
+                roles=[
+                    RoleSpec(name="prefill"),
+                    RoleSpec(name="decode"),
+                    RoleSpec(name="router", backend="MindIE-Motor"),
+                    RoleSpec(name="kv-conductor"),
+                ],
+                disaggregation=_pd(),
+                replicas=1,
             )
         )
 
@@ -626,5 +727,165 @@ def test_static_hybrid_hand_written_router_keeps_independent_role_parameters():
                 RoleSpec(name="router", run_command="my-router"),
             ],
             disaggregation=_pd(PDModeEnum.VLLM_MOONCAKE),
+        )
+    )
+
+
+def test_custom_mode_accepts_mindie_motor_and_kv_conductor():
+    validate_roles(
+        _model(
+            roles=[
+                RoleSpec(name="prefill"),
+                RoleSpec(name="decode"),
+                RoleSpec(
+                    name="router",
+                    backend="MindIE-Motor",
+                    image_name="example/custom-motor:dev",
+                ),
+                RoleSpec(
+                    name="kv-conductor",
+                    run_command="my-conductor --listen {{worker_ip}}:{{port}}",
+                    worker_selector={"pool": "cpu"},
+                    resources={"cpu": 2, "memory": 1 << 30},
+                ),
+            ],
+            disaggregation=DisaggregationSpec(mode=PDModeEnum.CUSTOM, topology="pd"),
+            replicas=1,
+        )
+    )
+
+
+def test_custom_mode_mindie_motor_requires_image_and_rejects_conductor_for_other_routers():
+    with rejects("MindIE-Motor in custom transport requires an image"):
+        validate_roles(
+            _model(
+                roles=[
+                    RoleSpec(name="prefill"),
+                    RoleSpec(name="decode"),
+                    RoleSpec(name="router", backend="MindIE-Motor"),
+                ],
+                disaggregation=DisaggregationSpec(
+                    mode=PDModeEnum.CUSTOM, topology="pd"
+                ),
+                replicas=1,
+            )
+        )
+
+    with rejects("custom transport with MindIE-Motor"):
+        validate_roles(
+            _model(
+                roles=[
+                    RoleSpec(name="prefill"),
+                    RoleSpec(name="decode"),
+                    RoleSpec(
+                        name="router",
+                        backend="Custom",
+                        image_name="example/router:1",
+                        run_command="router --port {{port}}",
+                    ),
+                    RoleSpec(name="kv-conductor"),
+                ],
+                disaggregation=DisaggregationSpec(
+                    mode=PDModeEnum.CUSTOM, topology="pd"
+                ),
+                replicas=1,
+            )
+        )
+
+
+@pytest.mark.parametrize("gpu_ids", [None, []])
+def test_pd_role_rejects_gpus_per_replica_without_gpu_ids(gpu_ids):
+    from gpustack.schemas.models import GPUSelector
+
+    with rejects("gpu_selector.gpus_per_replica requires gpu_selector.gpu_ids"):
+        validate_roles(
+            _model(
+                roles=[
+                    RoleSpec(
+                        name="prefill",
+                        gpu_selector=GPUSelector(gpu_ids=gpu_ids, gpus_per_replica=8),
+                    ),
+                    RoleSpec(name="decode"),
+                    RoleSpec(name="router"),
+                ],
+                disaggregation=_pd(),
+                replicas=1,
+            )
+        )
+
+
+def test_pd_role_allows_unchanged_stored_count_only_selector_and_rejects_changes():
+    from gpustack.schemas.models import GPUSelector, Model
+
+    count_only = GPUSelector(gpu_ids=None, gpus_per_replica=8)
+    roles = [
+        RoleSpec(name="prefill", gpu_selector=count_only),
+        RoleSpec(name="decode"),
+        RoleSpec(name="router"),
+    ]
+    stored = Model(
+        id=1,
+        name="pd",
+        source="local_path",
+        local_path="/models/qwen",
+        backend="vLLM",
+        replicas=1,
+        disaggregation=_pd(),
+        roles=roles,
+    )
+    # Unrelated updates (stop, start, role scaling, router env) keep working
+    # when the stored role's count-only selector is unchanged.
+    validate_roles(
+        _model(roles=roles, disaggregation=_pd(), replicas=0),
+        stored=stored,
+    )
+    scaled_roles = [
+        RoleSpec(
+            name="prefill",
+            replicas=2,
+            gpu_selector=GPUSelector(gpu_ids=[], gpus_per_replica=8),
+        ),
+        RoleSpec(name="decode"),
+        RoleSpec(name="router", env={"LOG_LEVEL": "debug"}),
+    ]
+    validate_roles(
+        _model(roles=scaled_roles, disaggregation=_pd(), replicas=1),
+        stored=stored,
+    )
+
+    # Modifying the count-only selector or adding one on another role is rejected.
+    modified_roles = [
+        RoleSpec(
+            name="prefill",
+            gpu_selector=GPUSelector(gpu_ids=None, gpus_per_replica=4),
+        ),
+        RoleSpec(name="decode"),
+        RoleSpec(name="router"),
+    ]
+    with rejects("gpu_selector.gpus_per_replica requires gpu_selector.gpu_ids"):
+        validate_roles(
+            _model(roles=modified_roles, disaggregation=_pd(), replicas=1),
+            stored=stored,
+        )
+
+
+def test_pd_role_allows_gpus_per_replica_with_gpu_type_selector():
+    from gpustack.schemas.models import GPUSelector, GPUTypeSelector
+
+    validate_roles(
+        _model(
+            roles=[
+                RoleSpec(
+                    name="prefill",
+                    gpu_selector=GPUSelector(gpu_ids=[], gpus_per_replica=1),
+                    gpu_type_selector=GPUTypeSelector(
+                        type="a10g-pool", accelerator_sliced_memory_percentage=25
+                    ),
+                ),
+                RoleSpec(name="decode"),
+                RoleSpec(name="router"),
+            ],
+            disaggregation=_pd(),
+            replicas=1,
         )
     )

@@ -22,6 +22,7 @@ from gpustack.client.model_instance_client import ModelInstanceClient
 from gpustack.schemas.model_files import ModelFileStateEnum
 from gpustack.schemas.models import (
     BackendEnum,
+    DisaggregationSpec,
     DistributedServerCoordinateModeEnum,
     DistributedServers,
     ModelInstance,
@@ -32,6 +33,7 @@ from gpustack.schemas.models import (
     ModelInstanceStateEnum,
     ModelInstanceSubordinateWorker,
     ModelInstanceUpdate,
+    PDRevisionState,
     RouterCPURejection,
     SourceEnum,
 )
@@ -146,6 +148,7 @@ async def test_instance_deleted_watch_filters_private_changes(data):
         data=data,
         changed_fields={
             'model_config_snapshot': (None, {}),
+            'adapter_state': (None, {'motor_v1': {'next_id': 2}}),
             'state': ('running', 'error'),
         },
     )
@@ -645,6 +648,108 @@ def report_api(monkeypatch):
         service=service,
         session=session,
     )
+
+
+def _unbound_pd_api_model(api, monkeypatch):
+    api.instance.group_id = "1-v1"
+    api.instance.role = "prefill"
+    model = new_model(
+        1,
+        "test",
+        huggingface_repo_id="org/repo",
+        disaggregation=DisaggregationSpec(mode="vllm-nixl"),
+        pd_revision_state=None,
+    )
+    monkeypatch.setattr(routes.Model, "one_by_id", AsyncMock(return_value=model))
+    return model
+
+
+@pytest.mark.asyncio
+async def test_unbound_v23_pd_member_can_retry_and_launch_without_preview(
+    report_api, monkeypatch
+):
+    api = report_api
+    _unbound_pd_api_model(api, monkeypatch)
+    api.instance.distributed_servers = None
+    api.instance.state = ModelInstanceStateEnum.ERROR
+    monkeypatch.setattr(routes, "model_members_stale", AsyncMock(return_value=False))
+    payload = {
+        **api.instance.model_dump(mode="json"),
+        "state": "scheduled",
+        "restart_count": 1,
+    }
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=api.app), base_url="http://test"
+    ) as client:
+        response = await client.put("/model-instances/7", json=payload)
+        assert response.status_code == 200, response.text
+        assert api.instance.state == "scheduled"
+        checked = await client.get("/model-instances/7?check_configuration=true")
+        assert checked.status_code == 200, checked.text
+
+    api.instance.distributed_servers = DistributedServers(workloads=[])
+    registered = await put(api, generation=1)
+    assert registered.status_code == 200, registered.text
+
+
+@pytest.mark.asyncio
+async def test_bound_registration_reads_launch_revision_with_pending_edits(
+    report_api, monkeypatch
+):
+    api = report_api
+    model = _unbound_pd_api_model(api, monkeypatch)
+    model.pd_revision_state = PDRevisionState(running_revision_id=11, execution_id="v1")
+    model.backend_parameters = ["--tensor-parallel-size=4"]
+    api.instance.pd_revision_id = 11
+    frozen = model.model_copy(
+        update={"backend_parameters": ["--tensor-parallel-size=1"]}
+    )
+    resolve = AsyncMock(return_value=frozen)
+    monkeypatch.setattr(routes, "load_pd_execution_model", resolve, raising=False)
+    monkeypatch.setattr(routes, "model_members_stale", AsyncMock(return_value=True))
+    validate = MagicMock()
+    monkeypatch.setattr(routes, "_validate_external_rank_layout", validate)
+
+    response = await put(api)
+
+    assert response.status_code == 200, response.text
+    resolve.assert_awaited_once_with(api.session, model, 11)
+    assert validate.call_args.args[1].backend_parameters == ["--tensor-parallel-size=1"]
+    assert model.backend_parameters == ["--tensor-parallel-size=4"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("binding", ["bound", "superseded", "orphan_group"])
+@pytest.mark.parametrize("principal", [PrincipalType.USER, PrincipalType.SYSTEM])
+async def test_pd_instance_delete_allows_bound_members_without_stale_check(
+    report_api, monkeypatch, binding, principal
+):
+    api = report_api
+    api.ctx.user.kind = principal
+    if principal == PrincipalType.USER:
+        api.ctx.is_platform_admin = True
+        api.ctx.scoped_cluster_id = None
+    model = _unbound_pd_api_model(api, monkeypatch)
+    api.instance.state = ModelInstanceStateEnum.RUNNING
+    api.instance.pd_revision_id = 11
+    api.instance.group_id = "1-prior" if binding == "orphan_group" else "1-v1"
+    model.pd_revision_state = PDRevisionState(
+        running_revision_id=11,
+        target_revision_id=12 if binding == "superseded" else None,
+        execution_id="next" if binding == "superseded" else "v1",
+    )
+    stale = AsyncMock(return_value=True)
+    monkeypatch.setattr(routes, "model_members_stale", stale)
+    api.service.delete = AsyncMock(return_value=True)
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=api.app), base_url="http://test"
+    ) as client:
+        response = await client.delete("/model-instances/7")
+
+    assert response.status_code == 200, response.text
+    api.service.delete.assert_awaited_once_with(api.instance)
+    stale.assert_not_awaited()
 
 
 async def put(api, items=None, generation=0, **fields):
@@ -2738,14 +2843,14 @@ async def test_visible_dashboard_keeps_missing_grafana_configuration_error(
 @pytest.mark.parametrize(
     'fields',
     [
-        {'image': 'runner-image'},
         {'router_version': '0.3.2'},
+        {'image': '   '},
         {'image': '', 'router_version': '0.3.2'},
         {'image': '   ', 'router_version': '0.3.2'},
         {'image': 'runner-image', 'router_version': 'unknown'},
     ],
 )
-def test_engine_component_image_evidence_requires_a_known_pair(fields):
+def test_engine_component_image_evidence_rejects_invalid_values(fields):
     with pytest.raises(ValidationError):
         _sg_component(api_port=40000, dp_size=4, **fields)
 
@@ -2766,11 +2871,51 @@ def test_engine_component_image_evidence_is_optional_and_never_on_cpu():
         )
 
 
-@pytest.mark.parametrize('change', ['image', 'version', 'erase'])
-def test_registered_engine_image_evidence_is_immutable(report_api, change):
+@pytest.mark.asyncio
+@pytest.mark.parametrize('router_version', [None, '0.3.2'])
+async def test_engine_registration_persists_image_with_optional_router_version(
+    report_api, monkeypatch, router_version
+):
+    api = report_api
+    image = 'vendor/sglang:ppu'
+    model = new_model(
+        1,
+        'sg',
+        huggingface_repo_id='org/sg',
+        backend='SGLang',
+        image_name=image,
+        owner_principal_id=api.instance.owner_principal_id,
+        backend_parameters=['--dp=4'],
+    )
+    monkeypatch.setattr(routes.Model, 'one_by_id', AsyncMock(return_value=model))
+    api.instance.port = 40000
+    api.instance.ports = [40000, 40001, 40002]
     items = [
         _sg_component(
-            api_port=40000, dp_size=4, image='selected-image', router_version='0.3.2'
+            api_port=40000, dp_size=4, image=image, router_version=router_version
+        ).model_dump(mode='json'),
+        _sg_component('sglang_smg', api_port=40001, metrics_port=40002).model_dump(
+            mode='json'
+        ),
+    ]
+    response = await put(api, items)
+    assert response.status_code == 200, response.text
+    component = api.instance.distributed_servers.workloads[0].component
+    assert component.image == image
+    assert component.router_version == router_version
+
+
+@pytest.mark.parametrize('change', ['image', 'version', 'erase'])
+@pytest.mark.parametrize('router_version', [None, '0.3.2'])
+def test_registered_engine_image_evidence_is_immutable(
+    report_api, change, router_version
+):
+    items = [
+        _sg_component(
+            api_port=40000,
+            dp_size=4,
+            image='selected-image',
+            router_version=router_version,
         ),
         _sg_component('sglang_smg', api_port=40001, metrics_port=40002),
     ]
@@ -2784,10 +2929,12 @@ def test_registered_engine_image_evidence_is_immutable(report_api, change):
     if change == 'image':
         payload[0].component.image = 'different-image'
     elif change == 'version':
-        payload[0].component.router_version = 'unknown'
+        payload[0].component.router_version = (
+            '0.3.2' if router_version is None else None
+        )
     else:
         payload[0].component.image = payload[0].component.router_version = None
-    with pytest.raises((ConflictException, ValidationError)):
+    with pytest.raises(ConflictException):
         routes._merge_workload_report(
             report_api.instance,
             report_api.ctx,
@@ -2796,6 +2943,7 @@ def test_registered_engine_image_evidence_is_immutable(report_api, change):
             ),
         )
     assert items[0].component.image == 'selected-image'
+    assert items[0].component.router_version == router_version
 
 
 @pytest.fixture
@@ -3356,6 +3504,30 @@ def router_report_api(report_api, monkeypatch):
     monkeypatch.setattr(ModelInstanceService, 'update', api.service.update)
     api.model = model
     return api
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('state', ['initializing', 'error'])
+async def test_conductor_snapshot_preserves_scheduler_cpu_claim(
+    router_report_api, state
+):
+    api = router_report_api
+    row = api.instance
+    row.role = 'kv-conductor'
+    row.state = ModelInstanceStateEnum.SCHEDULED
+    row.group_id = None
+    payload = row.model_dump(mode='json')
+    payload['state'] = state
+    payload['computed_resource_claim']['cpu_millicores'] = 1000
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=api.app), base_url='http://test'
+    ) as client:
+        response = await client.put('/model-instances/7', json=payload)
+
+    assert response.status_code == 200, response.text
+    assert row.state == ModelInstanceStateEnum(state)
+    assert row.computed_resource_claim.cpu_millicores == 2000
 
 
 @pytest.mark.asyncio

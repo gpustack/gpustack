@@ -1,13 +1,27 @@
 from datetime import date, datetime
-from typing import ClassVar, Optional
+from typing import ClassVar, Dict, Optional
 
 from pydantic import ConfigDict
-from sqlalchemy import BigInteger, Boolean, Column, Integer, false
+from sqlalchemy import JSON, BigInteger, Boolean, Column, Integer, false
 from sqlmodel import Field, SQLModel
 
 from gpustack.mixins import BaseModelMixin
 from gpustack.schemas.common import UTCDateTime
 from gpustack.schemas.model_usage import OperationEnum
+
+# The only two outcomes a usage-detail row can record: ``200`` for a request
+# that completed, ``500`` for one that failed or was interrupted. The gateway
+# plugin reports the value; a report without one is classified by ingest from
+# ``completed`` (see ``metrics_collector._resolve_status_code``).
+USAGE_STATUS_OK = 200
+USAGE_STATUS_ERROR = 500
+USAGE_STATUS_CODES = (USAGE_STATUS_OK, USAGE_STATUS_ERROR)
+
+# The outcome classes the audit page filters by: ``success`` is a 2xx response,
+# ``failure`` anything from 4xx up (client refused, upstream error, timeout).
+USAGE_STATUS_SUCCESS = "success"
+USAGE_STATUS_FAILURE = "failure"
+USAGE_DETAILS_STATUSES = (USAGE_STATUS_SUCCESS, USAGE_STATUS_FAILURE)
 
 
 class ModelUsageDetails(SQLModel, BaseModelMixin, table=True):
@@ -50,6 +64,8 @@ class ModelUsageDetails(SQLModel, BaseModelMixin, table=True):
     consumer_principal_id: Optional[int] = Field(
         default=None, sa_column=Column(Integer)
     )
+    consumer_name: Optional[str] = Field(default=None)
+    consumer_principal_kind: Optional[str] = Field(default=None)
     provider_id: Optional[int] = Field(default=None, sa_column=Column(Integer))
     provider_name: Optional[str] = Field(default=None)
     provider_type: Optional[str] = Field(default=None)
@@ -60,6 +76,9 @@ class ModelUsageDetails(SQLModel, BaseModelMixin, table=True):
     access_key: Optional[str] = Field(default=None)
     api_key_is_custom: Optional[bool] = Field(default=None)
     date: date
+    request_count: int = Field(
+        default=1, sa_column=Column(BigInteger, nullable=False, server_default='1')
+    )
     prompt_token_count: int = Field(
         default=..., sa_column=Column(BigInteger, nullable=False)
     )
@@ -68,6 +87,15 @@ class ModelUsageDetails(SQLModel, BaseModelMixin, table=True):
     )
     prompt_cached_token_count: int = Field(
         default=0, sa_column=Column(BigInteger, nullable=False, default=0)
+    )
+    # Media generation units, same meaning as on ``ModelUsage``.
+    image_count: int = Field(
+        default=0,
+        sa_column=Column(BigInteger, nullable=False, default=0, server_default='0'),
+    )
+    image_pixel_count: int = Field(
+        default=0,
+        sa_column=Column(BigInteger, nullable=False, default=0, server_default='0'),
     )
     # True iff the canonical usage chunk was observed before the stream
     # ended (token counts above are authoritative). False means the request
@@ -79,6 +107,19 @@ class ModelUsageDetails(SQLModel, BaseModelMixin, table=True):
     completed: bool = Field(
         default=False,
         sa_column=Column(Boolean, nullable=False, server_default=false()),
+    )
+    # Per-request outcome, ``USAGE_STATUS_OK`` (200) or ``USAGE_STATUS_ERROR``
+    # (500). Two values on purpose: the audit page and billing reconciliation
+    # need "did this request succeed", not the full HTTP status vocabulary, and
+    # a 200 / 500 pair keeps the filter and the export column unambiguous.
+    #
+    # Nullable in the database, with no server default: during a rolling
+    # upgrade a replica on the previous release writes rows without the
+    # column, and those hold NULL — "outcome not recorded" — which the reads
+    # derive from ``completed``. Ingest always sets the value, and the Python
+    # default keeps a row built without it from reading as unknown.
+    status_code: Optional[int] = Field(
+        default=USAGE_STATUS_ERROR, sa_column=Column(Integer, nullable=True)
     )
     operation: Optional[OperationEnum] = Field(default=None)
     # Wall-clock anchors reported by the proxy (UnixMilli on the wire,
@@ -122,6 +163,23 @@ class ModelUsageDetails(SQLModel, BaseModelMixin, table=True):
     # mints none, when the endpoint returns no JSON at all (TTS, image), and
     # when no response arrived.
     upstream_response_id: Optional[str] = Field(default=None)
+    # The request's URI path as the proxy saw it (``/v1/chat/completions``),
+    # i.e. the OpenAI-compatible endpoint that was called. The FACT behind
+    # ``operation``: the operation is a classification of the path, so it is
+    # stored as the raw path and the operation is derived from it at ingest.
+    # A new endpoint therefore lands here with a path and no operation rather
+    # than as nothing — the row stays attributable while the enum catches up.
+    request_path: Optional[str] = Field(default=None)
+    # The HTTP method the caller used (``POST``), upper-cased at the gateway.
+    # Recorded beside the path: the two together name the endpoint.
+    request_method: Optional[str] = Field(default=None)
+    # Caller-supplied attribution (the gateway plugin's ``attributionHeaders``:
+    # user agent, app id, …) as a JSON object. Free-form on purpose: the
+    # operator picks the headers, so the keys are data rather than columns.
+    # NULL when the request carried none of the configured headers.
+    tags: Optional[Dict[str, str]] = Field(
+        default=None, sa_column=Column(JSON, nullable=True)
+    )
 
     model_config = ConfigDict(protected_namespaces=())
 
@@ -153,6 +211,8 @@ class ModelUsageDetailsArchive(SQLModel, BaseModelMixin, table=True):
     consumer_principal_id: Optional[int] = Field(
         default=None, sa_column=Column(Integer)
     )
+    consumer_name: Optional[str] = Field(default=None)
+    consumer_principal_kind: Optional[str] = Field(default=None)
     provider_id: Optional[int] = Field(default=None, sa_column=Column(Integer))
     provider_name: Optional[str] = Field(default=None)
     provider_type: Optional[str] = Field(default=None)
@@ -163,6 +223,9 @@ class ModelUsageDetailsArchive(SQLModel, BaseModelMixin, table=True):
     access_key: Optional[str] = Field(default=None)
     api_key_is_custom: Optional[bool] = Field(default=None)
     date: date
+    request_count: int = Field(
+        default=1, sa_column=Column(BigInteger, nullable=False, server_default='1')
+    )
     prompt_token_count: int = Field(
         default=..., sa_column=Column(BigInteger, nullable=False)
     )
@@ -171,6 +234,15 @@ class ModelUsageDetailsArchive(SQLModel, BaseModelMixin, table=True):
     )
     prompt_cached_token_count: int = Field(
         default=0, sa_column=Column(BigInteger, nullable=False, default=0)
+    )
+    # Media generation units, same meaning as on ``ModelUsage``.
+    image_count: int = Field(
+        default=0,
+        sa_column=Column(BigInteger, nullable=False, default=0, server_default='0'),
+    )
+    image_pixel_count: int = Field(
+        default=0,
+        sa_column=Column(BigInteger, nullable=False, default=0, server_default='0'),
     )
     # True iff the canonical usage chunk was observed before the stream
     # ended (token counts above are authoritative). False means the request
@@ -182,6 +254,12 @@ class ModelUsageDetailsArchive(SQLModel, BaseModelMixin, table=True):
     completed: bool = Field(
         default=False,
         sa_column=Column(Boolean, nullable=False, server_default=false()),
+    )
+    # Nullable with no server default, for the reason the hot table's is: an
+    # older replica's row arrives by the archiver's ``INSERT ... SELECT`` with
+    # NULL, and it is derived from ``completed`` where it is read.
+    status_code: Optional[int] = Field(
+        default=USAGE_STATUS_ERROR, sa_column=Column(Integer, nullable=True)
     )
     operation: Optional[OperationEnum] = Field(default=None)
     started_at: Optional[datetime] = Field(
@@ -196,5 +274,22 @@ class ModelUsageDetailsArchive(SQLModel, BaseModelMixin, table=True):
     # that only worked before archival would be the wrong half of the feature.
     request_id: Optional[str] = Field(default=None, index=True)
     upstream_response_id: Optional[str] = Field(default=None)
+    # The request's URI path as the proxy saw it (``/v1/chat/completions``),
+    # i.e. the OpenAI-compatible endpoint that was called. The FACT behind
+    # ``operation``: the operation is a classification of the path, so it is
+    # stored as the raw path and the operation is derived from it at ingest.
+    # A new endpoint therefore lands here with a path and no operation rather
+    # than as nothing — the row stays attributable while the enum catches up.
+    request_path: Optional[str] = Field(default=None)
+    # The HTTP method the caller used (``POST``), upper-cased at the gateway.
+    # Recorded beside the path: the two together name the endpoint.
+    request_method: Optional[str] = Field(default=None)
+    # Caller-supplied attribution (the gateway plugin's ``attributionHeaders``:
+    # user agent, app id, …) as a JSON object. Free-form on purpose: the
+    # operator picks the headers, so the keys are data rather than columns.
+    # NULL when the request carried none of the configured headers.
+    tags: Optional[Dict[str, str]] = Field(
+        default=None, sa_column=Column(JSON, nullable=True)
+    )
 
     model_config = ConfigDict(protected_namespaces=())

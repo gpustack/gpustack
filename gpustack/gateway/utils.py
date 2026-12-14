@@ -19,7 +19,7 @@ from typing import (
 )
 from tenacity import retry, stop_after_attempt, wait_fixed
 from fastapi import HTTPException
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 from starlette.datastructures import Headers
 from gpustack.config.config import Config
 from gpustack.gateway.plugins import plugin_entry
@@ -1229,6 +1229,65 @@ def model_instances_registry_list(
     return registries
 
 
+def _is_pending_tunnel_worker(worker: Optional[Worker]) -> bool:
+    return (
+        worker is not None
+        and not maintenance_inference_path_unavailable(worker)
+        and worker.proxy_mode == ModelInstanceProxyModeEnum.TUNNEL
+        and worker.get_proxy_address() is None
+    )
+
+
+def _pending_tunnel_workload_service_names(
+    model_instance: Union[ModelInstance, ModelInstancePublic],
+    workers: Optional[Dict[int, Worker]],
+) -> Set[str]:
+    endpoint_names: Set[str] = set()
+    has_pending_tunnel = False
+    for endpoint in model_instance_endpoints(model_instance):
+        worker = (workers or {}).get(endpoint.worker_id)
+        owns_endpoint = _owns_endpoint(worker, model_instance, endpoint)
+        if owns_endpoint and maintenance_inference_path_unavailable(worker):
+            continue
+        if owns_endpoint and _is_pending_tunnel_worker(worker):
+            has_pending_tunnel = True
+            endpoint_names.add(f"{endpoint.registry_name}.static")
+            continue
+        registry = model_instance_registry(
+            model_instance, worker=worker, endpoint=endpoint
+        )
+        if registry is None:
+            return set()
+        endpoint_names.add(registry.get_service_name())
+    return endpoint_names if has_pending_tunnel else set()
+
+
+def pending_tunnel_service_names(
+    model_instances: List[Union[ModelInstance, ModelInstancePublic]],
+    workers: Optional[Dict[int, Worker]] = None,
+) -> Set[str]:
+    """Return service names for RUNNING instances on TUNNEL workers whose
+    tunnel proxy address is not yet populated.
+
+    A worker restarting into tunnel mode updates ``proxy_mode`` before its
+    WebSocket tunnel connects and populates ``proxy_address``. Keeping the
+    deployment's static service names in ai-proxy across that window avoids
+    stripping upstream credential injection while routing transitions onto
+    the tunnel proxy.
+    """
+    names: Set[str] = set()
+    for model_instance in model_instances:
+        if get_model_instance_workloads(model_instance) is not None:
+            names.update(
+                _pending_tunnel_workload_service_names(model_instance, workers)
+            )
+            continue
+        worker = (workers or {}).get(model_instance.worker_id)
+        if _is_pending_tunnel_worker(worker):
+            names.add(f"{model_instance_prefix(model_instance)}.static")
+    return names
+
+
 @retry(stop=stop_after_attempt(5), wait=wait_fixed(2))
 async def ensure_model_ingress(
     ingress_name: str,
@@ -1733,6 +1792,15 @@ async def ensure_fallback_filter(
     namespace: str,
     networking_istio_api: NetworkingIstioIoV1Alpha3Api,
 ):
+    """Ensure the per-route fallback redirect EnvoyFilter of the legacy
+    (non-LB) fallback path, named after the route itself.
+
+    An LB route does not use it: its redirect policy rides the LB
+    reconciler's ``gpustack-lb-<route>`` filter, and the fallback plugin
+    calls this with ``DELETED`` to remove the legacy CR (the cleanup matches
+    every managed filter named after the route; the LB filter's prefix keeps
+    it out of that set).
+    """
     if event_type == EventType.DELETED:
         await cleanup_fallback_filters(
             namespace=namespace,
@@ -1824,6 +1892,124 @@ class AiProxyOverride(BaseModel):
     tool_call_validation: Optional[Literal["off", "strict"]] = Field(
         default=None, alias="toolCallValidation"
     )
+
+
+# Headers whose value must never be recorded as a usage tag, whatever an
+# operator lists: the standard carriers of a credential, and GPUStack's own
+# ``X-GPUStack-*`` namespace — the auth token ``token_usage_plugin`` injects,
+# the identity the ext-auth plugin asserts once it has verified a key, and
+# whatever else is added there later. A recorded tag is returned by the
+# audit API and written into exports, so a value that authenticates a caller
+# must not be able to reach either through a configuration entry.
+#
+# An identifier is not refused for being an identifier: the caller's access
+# key is looked up by it and authenticates nothing on its own (the secret
+# key does), so a header that carries only that — Higress's ``X-Mse-Consumer``
+# among them — is attribution like any other.
+#
+# ``x-hi-original-auth`` is refused because it is not an identifier: ai-proxy
+# copies the caller's whole ``Authorization`` value into it so a fallback hop
+# can re-authenticate, and an internal redirect replays the request headers
+# as the previous pass left them, through the whole filter chain again. On
+# that pass the header is on the request before the usage plugin reads it.
+_CREDENTIAL_HEADERS = frozenset(
+    {
+        "authorization",
+        "proxy-authorization",
+        "cookie",
+        "set-cookie",
+        "x-api-key",
+        "x-hi-original-auth",
+    }
+)
+_GATEWAY_HEADER_PREFIX = "x-gpustack-"
+
+
+class AttributionHeaderSpec(BaseModel):
+    """One ``attributionHeaders[]`` entry: a request header and the tag name
+    its value is stored under. ``attribute`` is optional — absent, the plugin
+    stores the value under the header's own (lower-cased) name, which is
+    what the default does for the user agent.
+
+    A header is read from the request as the caller sent it, so it is
+    attribution the caller controls: it can assert nothing about who they
+    are, and a header that carries a credential is refused here rather than
+    trusted to an operator's judgement.
+    """
+
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+
+    header: str = Field(min_length=1)
+    # A tag key, so: no whitespace, and it starts with a letter or digit.
+    attribute: Optional[str] = Field(
+        default=None, pattern=r"^[A-Za-z0-9][A-Za-z0-9_.-]*$"
+    )
+
+    @model_validator(mode="after")
+    def _refuse_credential_headers(self) -> "AttributionHeaderSpec":
+        # HTTP header names are case-insensitive, so the comparison is too.
+        name = self.header.strip().lower()
+        if name in _CREDENTIAL_HEADERS or name.startswith(_GATEWAY_HEADER_PREFIX):
+            raise ValueError(
+                f"header {self.header!r} carries a credential or is the "
+                "gateway's own; it cannot be recorded as a usage tag"
+            )
+        return self
+
+
+class TokenUsageOverride(BaseModel):
+    """``gateway_plugin["gpustack-token-usage"].config``.
+
+    Shaped like the CR's ``defaultConfig``. ``attribution_headers`` is the
+    list of request headers recorded as tags on every usage-detail row
+    (``user_agent``, an app id, …). A header is read from the request as the
+    caller sent it, so it is attribution the caller controls: a header that
+    carries a credential is refused, not trusted to the operator.
+    """
+
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+
+    attribution_headers: Optional[List[AttributionHeaderSpec]] = Field(
+        default=None, alias="attributionHeaders"
+    )
+
+
+# Recorded unless the operator replaces the list: the client's user agent
+# is the first question asked of an audit row ("what was calling us"), and
+# unlike an end-user header it asserts nothing about who the caller is. No
+# ``attribute``: the tag is stored under the header's own name, ``user-agent``.
+DEFAULT_ATTRIBUTION_HEADERS = [AttributionHeaderSpec(header="user-agent")]
+
+
+def token_usage_override(cfg: Optional[Config]) -> TokenUsageOverride:
+    entry = plugin_entry("gpustack-token-usage", cfg)
+    if entry is None or not entry.config:
+        return TokenUsageOverride()
+    try:
+        return TokenUsageOverride.model_validate(entry.config)
+    except ValidationError as e:
+        # Each problem with where it is and what is wrong with it: an entry
+        # is refused for more than one reason, and "which field" alone does
+        # not tell an operator what to change.
+        problems = "; ".join(
+            ".".join(str(part) for part in error["loc"]) + ": " + error["msg"]
+            for error in e.errors()
+        )
+        raise ValueError(
+            "Invalid gateway_plugin.gpustack-token-usage.config: " + problems
+        ) from e
+
+
+def attribution_headers(cfg: Optional[Config]) -> List[Dict[str, str]]:
+    """The ``attributionHeaders`` CR value: the operator's list, else the default."""
+    override = token_usage_override(cfg)
+    specs = override.attribution_headers
+    if specs is None:
+        specs = DEFAULT_ATTRIBUTION_HEADERS
+    # An unset ``attribute`` is left out of the CR rather than sent as null:
+    # the plugin then stores under the header's own name, and the rendered
+    # config reads the way an operator would write it.
+    return [spec.model_dump(exclude_none=True) for spec in specs]
 
 
 def ai_proxy_override(cfg: Optional[Config]) -> AiProxyOverride:

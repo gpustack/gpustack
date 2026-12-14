@@ -32,7 +32,14 @@ from gpustack.schemas.inference_backend_source import (
     InferenceBackendSource,
     normalize_backend_yaml,
 )
-from gpustack.schemas.runner_source import InferenceRunnerSource, normalize_runner_json
+from gpustack.schemas.runner_source import (
+    InferenceRunnerSource,
+    normalize_runner_json,
+)
+from gpustack.schemas.router_source import (
+    RouterImageSource,
+    normalize_router_json,
+)
 from gpustack.server.catalog import get_builtin_model_catalog_file
 from gpustack.server.db import async_session
 from gpustack.server.update_check import is_dev_version
@@ -86,6 +93,9 @@ class OfficialKind(NamedTuple):
     - ``repo``: the source repo it is published from
     - ``filename``: the file beside the index (catalog swaps in its ModelScope
       variant — see ``official_filename``)
+    - ``optional``: whether an OTA server index that omits ``filename`` (e.g.
+      an older self-hosted OTA mirror) skips cleanly instead of recording an
+      error
     """
 
     name: str
@@ -93,6 +103,7 @@ class OfficialKind(NamedTuple):
     normalize: Callable[[str], str]
     repo: str
     filename: str
+    optional: bool = False
 
 
 class OfficialRef(BaseModel):
@@ -127,6 +138,14 @@ OFFICIAL_KINDS = (
         normalize_runner_json,
         "gpustack/runner",
         "runner.py.json",
+    ),
+    OfficialKind(
+        "router",
+        RouterImageSource,
+        normalize_router_json,
+        "gpustack/runner",
+        "router.py.json",
+        optional=True,
     ),
 )
 
@@ -409,12 +428,23 @@ async def _apply_official_kind(
     index: Dict[str, Any],
     revalidate: bool,
     ota_server_url: Optional[str] = None,
-) -> Tuple[bool, OfficialRef]:
+    *,
+    allow_missing_optional: bool = True,
+) -> Tuple[bool, Optional[OfficialRef]]:
     """Bring one kind up to what the OTA server publishes: whether the row was written,
-    and the ref its content is now at. ``ValueError`` when the OTA server does not
-    publish this kind's file, or serves one its index does not describe."""
+    and the ref its content is now at (or ``None`` when an ``optional`` kind is
+    absent from the OTA server's index and ``allow_missing_optional`` is true).
+    ``ValueError`` when the OTA server does not publish the kind's file, or serves
+    one its index does not describe."""
     filename = await official_filename(kind)
-    published = (index.get("files") or {}).get(filename) or {}
+    files = index.get("files") or {}
+    if allow_missing_optional and kind.optional and filename not in files:
+        logger.debug(
+            f"OTA server index does not publish optional {filename}; "
+            f"skipping official {kind.name} refresh."
+        )
+        return False, None
+    published = files.get(filename) or {}
     ref, remote_hash = published.get("ref"), published.get("sha256")
     if not ref or not remote_hash:
         raise ValueError(f"the OTA server does not publish {filename}")
@@ -469,9 +499,13 @@ async def _refresh_official(
     for kind, source in due:
         key = _source_key(kind.source_cls, OFFICIAL_SOURCE_NAME)
         try:
-            result.changed[kind.name], official_ref = await _apply_official_kind(
+            changed, official_ref = await _apply_official_kind(
                 session, client, kind, source, index, revalidate, ota_server_url
             )
+            if official_ref is None:
+                _last_refresh_attempt[key] = now
+                continue
+            result.changed[kind.name] = changed
             result.refs[kind.name] = official_ref
             _applied_ref[key] = official_ref
             _last_refresh_attempt[key] = now
@@ -555,7 +589,7 @@ async def refresh_official_kind(
     session: AsyncSession,
     kind: OfficialKind,
     ota_server_url: Optional[str] = None,
-) -> Tuple[bool, OfficialRef]:
+) -> Tuple[bool, Optional[OfficialRef]]:
     """Bring one kind's OFFICIAL slot up to what the OTA server publishes, now:
     whether the row was written, and the ref its content is at.
 
@@ -590,10 +624,12 @@ async def refresh_official_kind(
             index,
             revalidate=False,
             ota_server_url=ota_server_url,
+            allow_missing_optional=False,
         )
 
     key = _source_key(kind.source_cls, OFFICIAL_SOURCE_NAME)
-    _applied_ref[key] = official_ref
+    if official_ref is not None:
+        _applied_ref[key] = official_ref
     _last_refresh_attempt[key] = datetime.now(timezone.utc)
     return changed, official_ref
 
@@ -642,7 +678,8 @@ class SourceRefresher:
                     session, kind, self.ota_server_url
                 )
             scoped.changed[kind.name] = changed
-            scoped.refs[kind.name] = ref
+            if ref is not None:
+                scoped.refs[kind.name] = ref
             return changed
         except ValueError as e:
             scoped.errors[kind.name] = str(e)

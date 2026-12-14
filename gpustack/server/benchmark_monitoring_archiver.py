@@ -15,6 +15,7 @@ from sqlmodel import select
 
 from gpustack.monitoring import benchmarks as collectors
 from gpustack.monitoring.benchmark_payload import (
+    NON_AUTO_RETRYABLE_ERRORS,
     BenchmarkPayloadError,
     BenchmarkPayloadStore,
     database_now,
@@ -23,7 +24,7 @@ from gpustack.monitoring.benchmark_payload import (
 )
 from gpustack.monitoring.histogram_bounds import QUANTILES
 from gpustack.monitoring.time_range import MonitoringInterval
-from gpustack.schemas.benchmark import Benchmark
+from gpustack.schemas.benchmark import MAX_BENCHMARK_RESULT_POINTS, Benchmark
 from gpustack.schemas.benchmark_monitoring import (
     BenchmarkModelMetrics,
     BenchmarkMonitoringContext,
@@ -44,7 +45,9 @@ logger = logging.getLogger(__name__)
 _TERMINAL = {'completed', 'stopped', 'error', 'unreachable'}
 _LEASE_SECONDS = 30
 _POLL_SECONDS = 5
-_MAX_SCOPES = 2048
+# Budget enough scopes for MAX_BENCHMARK_RESULT_POINTS (500) stages,
+# where each stage captures up to 9 scopes plus 9 for the run window.
+_MAX_SCOPES = max(2048, 9 * (1 + MAX_BENCHMARK_RESULT_POINTS))
 # Keep each range query below Prometheus' evaluation limit.
 _MAX_RANGE_POINTS = 10000
 
@@ -496,7 +499,17 @@ class BenchmarkMonitoringArchiver:
                 reason,
             )
             try:
-                await self.store.fail(lease, reason, retry_seconds=self.flush_interval)
+                if reason in NON_AUTO_RETRYABLE_ERRORS:
+                    await self.store.fail(
+                        lease,
+                        reason,
+                        retry_seconds=None,
+                        retention_days=self.retention_days,
+                    )
+                else:
+                    await self.store.fail(
+                        lease, reason, retry_seconds=self.flush_interval
+                    )
             except Exception as exc:
                 logger.warning(
                     'Benchmark monitoring failure could not be recorded for %s (%s)',

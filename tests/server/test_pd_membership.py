@@ -18,8 +18,8 @@ from types import SimpleNamespace
 import pytest
 
 from gpustack.schemas.models import ModelInstanceStateEnum, RoleNameEnum
-from gpustack.server import pd_membership
-from gpustack.server.pd_membership import (
+from gpustack.server.pd import membership as pd_membership
+from gpustack.server.pd.membership import (
     MembershipOutcome,
     desired_members,
     router_addresses,
@@ -32,7 +32,10 @@ def _instance(role, port, state=ModelInstanceStateEnum.RUNNING, ip="10.0.0.1"):
 
 def _model():
     return SimpleNamespace(
-        id=1, name="pd", cluster_id=1, disaggregation=SimpleNamespace(mode="vllm-nixl")
+        id=1,
+        name="pd",
+        cluster_id=1,
+        disaggregation=SimpleNamespace(mode="vllm-nixl", topology=None),
     )
 
 
@@ -61,6 +64,13 @@ def test_a_member_is_addressed_the_way_the_router_stores_it():
         "http://10.0.0.1:40011": "decode"
     }
     assert desired_members(_model(), [_instance("decode", None)]) == {}
+
+
+def test_ipv6_router_and_member_addresses_are_bracketed():
+    peer = _instance("decode", 40011, ip="2001:db8::1")
+    router = _instance("router", 40012, ip="2001:db8::2")
+    assert desired_members(_model(), [peer]) == {"http://[2001:db8::1]:40011": "decode"}
+    assert router_addresses([router]) == ["[2001:db8::2]:40012"]
 
 
 def _managed_member():
@@ -157,7 +167,7 @@ async def test_a_recipe_that_declares_the_api_without_launching_it_is_not_a_fail
     guards, so the mode it needs is constructed and the test survives a recipe
     that flips either way.
     """
-    from gpustack.server.pd_mode_catalog import get_pd_mode
+    from gpustack.server.pd.mode_catalog import get_pd_mode
 
     shipped = get_pd_mode("vllm-nixl")
     assert shipped.router.membership_api.available is True
@@ -397,7 +407,7 @@ async def test_the_proxy_is_passed_to_every_call_not_just_the_read():
         async def close(self):
             return None
 
-    from gpustack.server.pd_mode_catalog import get_pd_mode
+    from gpustack.server.pd.mode_catalog import get_pd_mode
 
     mode = get_pd_mode("vllm-nixl")
     assert mode.router.membership_api_usable, "the recipe must launch the flag"
@@ -458,7 +468,7 @@ async def test_no_proxy_leaves_the_direct_path_unchanged():
         async def close(self):
             return None
 
-    from gpustack.server.pd_mode_catalog import get_pd_mode
+    from gpustack.server.pd.mode_catalog import get_pd_mode
 
     outcome = await pd_membership.reconcile(
         _model(),
@@ -581,11 +591,85 @@ def _prefill_with_bootstrap(port=40010, bootstrap=9001):
     return instance
 
 
+def test_sglang_bootstrap_port_change_invalidates_settled_membership():
+    prefill = _prefill_with_bootstrap()
+    members = desired_members(_model(), [prefill])
+    before = pd_membership.membership_fingerprint(
+        "sglang-mooncake", members, [], instances=[prefill]
+    )
+    prefill.named_ports["bootstrap"].base = 9002
+    assert desired_members(_model(), [prefill]) == members
+    assert before != pd_membership.membership_fingerprint(
+        "sglang-mooncake", members, [], instances=[prefill]
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "stale",
+    [{"worker_type": "decode"}, {"bootstrap_port": 9000}],
+)
+@pytest.mark.parametrize("corrected", [True, False])
+async def test_router_replaces_stale_peer_metadata_and_checks_readback(
+    monkeypatch, stale, corrected
+):
+    from gpustack.server.pd.mode_catalog import get_pd_mode
+
+    monkeypatch.setattr(pd_membership, "_ADMISSION_WINDOW_SECONDS", 0)
+    peer_url = "http://10.0.0.1:40010"
+    expected = {
+        "id": "prefill-id",
+        "url": peer_url,
+        "worker_type": "prefill",
+        "bootstrap_port": 9001,
+    }
+    workers = [{**expected, **stale}]
+    writes = []
+
+    class Response:
+        status = 200
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+        async def json(self):
+            return {"workers": list(workers)}
+
+    class Client:
+        def request(self, method, url, **kwargs):
+            assert url.startswith("http://[2001:db8::2]:40012/workers")
+            if method == "DELETE":
+                assert url.endswith("/workers/prefill-id")
+                writes.append(method)
+                workers.clear()
+            elif method == "POST":
+                assert kwargs["json"] == {
+                    key: value for key, value in expected.items() if key != "id"
+                }
+                writes.append(method)
+                workers.append(expected if corrected else {**expected, **stale})
+            return Response()
+
+    outcome = await pd_membership.reconcile(
+        _model(),
+        get_pd_mode("sglang-mooncake"),
+        [_prefill_with_bootstrap()],
+        "2001:db8::2:40012",
+        client=Client(),
+    )
+    assert writes == ["DELETE", "POST"]
+    assert outcome.ok is corrected, outcome
+    assert outcome.registered == ([peer_url] if corrected else [])
+
+
 def test_a_bootstrap_port_reaches_the_body_as_a_number():
     """A string here is refused with `invalid type: string "9001", expected
     u16` and the member never registers — the group then has a prefill the
     router does not know about, which reads like a scheduling problem."""
-    from gpustack.server.pd_mode_catalog import get_pd_mode
+    from gpustack.server.pd.mode_catalog import get_pd_mode
 
     api = get_pd_mode("sglang-mooncake").router.membership_api
     ports = pd_membership.desired_member_ports([_prefill_with_bootstrap()])
@@ -603,7 +687,7 @@ def test_a_role_without_the_band_simply_omits_the_key():
     """Decode has no bootstrap service, so the key is absent rather than null:
     a null would be a claim about a port, and one `body` has to describe both
     roles without growing a per-role section."""
-    from gpustack.server.pd_mode_catalog import get_pd_mode
+    from gpustack.server.pd.mode_catalog import get_pd_mode
 
     api = get_pd_mode("sglang-mooncake").router.membership_api
     body = pd_membership._body(api, "http://10.0.0.1:40011", "decode", "pd", {})
@@ -628,16 +712,22 @@ async def test_a_member_is_removed_by_the_id_the_registry_reports():
     in that position. Taking the id off the probe is right whichever way the
     router names a member, and needs no version check against the image.
     """
-    from gpustack.server.pd_mode_catalog import get_pd_mode
+    from gpustack.server.pd.mode_catalog import get_pd_mode
 
     seen = []
     uuid = "cd144cb9-2026-4854-9478-7b67c10de9ca"
+    encoder = {
+        "id": "encoder-registry-owner",
+        "url": "http://10.0.0.3:40098",
+        "worker_type": "encoder",
+    }
     workers = [
         {
             "id": uuid,
             "url": "http://10.0.0.1:40099",
             "worker_type": "prefill",
-        }
+        },
+        encoder,
     ]
 
     class _Response:
@@ -689,6 +779,7 @@ async def test_a_member_is_removed_by_the_id_the_registry_reports():
     assert not any("40099" in url for url in deletes), deletes
     assert outcome.ok is True
     assert outcome.registered == ["http://10.0.0.1:40010"]
+    assert encoder in workers
 
 
 @pytest.mark.asyncio
@@ -698,7 +789,7 @@ async def test_a_router_without_the_route_is_not_a_failed_registration():
     its peers from the command line and serves fine. Reading its 404 as an
     unreadable registry would park a healthy group in PARTIAL and then spend
     the restart budget on a route that cannot appear."""
-    from gpustack.server.pd_mode_catalog import get_pd_mode
+    from gpustack.server.pd.mode_catalog import get_pd_mode
 
     class _Response:
         status = 404
@@ -739,7 +830,7 @@ def test_the_sglang_recipes_need_no_flag_to_make_membership_usable():
     """The difference from the vLLM fork, stated where a reader will hit it:
     there is no `--enable-igw` equivalent here, so `usable` follows from
     `available` alone."""
-    from gpustack.server.pd_mode_catalog import get_pd_mode
+    from gpustack.server.pd.mode_catalog import get_pd_mode
 
     for name in ("sglang-mooncake", "sglang-nixl"):
         mode = get_pd_mode(name)
@@ -921,7 +1012,9 @@ async def test_an_unchanged_group_does_not_reach_the_router_a_second_time(
         id=4244,
         roles=[SimpleNamespace(name="router", run_command=None)],
         name="pd",
-        disaggregation=SimpleNamespace(mode=SimpleNamespace(value="vllm-nixl")),
+        disaggregation=SimpleNamespace(
+            mode=SimpleNamespace(value="vllm-nixl"), topology=None
+        ),
         restart_on_error=False,
     )
     instances = [
@@ -964,6 +1057,118 @@ async def test_an_unchanged_group_does_not_reach_the_router_a_second_time(
 
 
 @pytest.mark.asyncio
+async def test_dynamic_routers_reconcile_only_live_members_of_their_group(monkeypatch):
+    from unittest.mock import AsyncMock
+    from gpustack.server import controllers
+
+    model = _model()
+    model.disaggregation.mode = SimpleNamespace(value="vllm-nixl")
+    model.restart_on_error = True
+    routers = [
+        _instance("router", port, ip="2001:db8::1") for port in (8001, 8002, 8003)
+    ]
+    peers = [_instance("prefill", port) for port in (8101, 8102)]
+    for router, group_id in zip(routers, ("group-a", "group-b", "group-a")):
+        router.group_id = group_id
+        router.id = router.port
+        router.worker_id = 1
+    peers[0].group_id, peers[1].group_id = "group-a", "group-b"
+    routers[-1].draining_since = object()
+    reconcile = AsyncMock(
+        side_effect=[
+            MembershipOutcome(ok=False, reason="registration failed"),
+            MembershipOutcome(ok=False, unreadable=True),
+        ]
+    )
+    monkeypatch.setattr(pd_membership, "reconcile", reconcile)
+    monkeypatch.setattr(
+        controllers, "_router_dial", AsyncMock(return_value=("2001:db8::1", None, None))
+    )
+    try:
+        await controllers._reconcile_dynamic_router_membership(
+            None, model, peers + routers, None
+        )
+        assert [
+            (
+                [peer.port for peer in call.args[2] if peer.role == "prefill"],
+                call.args[3],
+            )
+            for call in reconcile.await_args_list
+        ] == [([8101], "[2001:db8::1]:8001"), ([8102], "[2001:db8::1]:8002")]
+        outcome = pd_membership.outcome_for(model.id)
+        assert outcome.unreadable
+        assert outcome.unreadable_router_ids == [routers[1].id]
+    finally:
+        pd_membership.forget(model.id)
+
+
+@pytest.mark.asyncio
+async def test_dynamic_router_reconcile_commits_read_transaction_unconditionally(
+    monkeypatch,
+):
+    from unittest.mock import AsyncMock
+    from gpustack.server import controllers
+
+    model = _model()
+    model.disaggregation.mode = SimpleNamespace(value="sglang-mooncake")
+    router = _instance("router", 8001, ip="10.0.0.1")
+    router.id = 101
+    router.worker_id = 1
+    router.group_id = "g1"
+    peer = _instance("prefill", 8101)
+    peer.group_id = "g1"
+
+    events = []
+
+    async def _dial(_session, _router):
+        events.append("dial")
+        return "10.0.0.1", None, None
+
+    async def _commit():
+        events.append("commit")
+
+    async def _reconcile(*_args, **_kwargs):
+        events.append("reconcile")
+        return MembershipOutcome(ok=True)
+
+    session = SimpleNamespace(commit=AsyncMock(side_effect=_commit))
+    monkeypatch.setattr(controllers, "_router_dial", _dial)
+    monkeypatch.setattr(pd_membership, "reconcile", _reconcile)
+    pd_membership.forget(model.id)
+    try:
+        await controllers._reconcile_dynamic_router_membership(
+            session, model, [peer, router], None
+        )
+        assert events == ["dial", "commit", "reconcile"]
+    finally:
+        pd_membership.forget(model.id)
+
+
+def test_restart_budget_waits_for_consecutive_failures_of_the_same_router():
+    model_id = 4252
+    limit = pd_membership.RESTART_AFTER_UNREADABLE_PASSES
+
+    def report(router_id):
+        pd_membership.record(
+            model_id,
+            MembershipOutcome(
+                ok=False, unreadable=True, unreadable_router_ids=[router_id]
+            ),
+        )
+
+    try:
+        for index in range(limit * 2):
+            report(index % 2)
+        assert not pd_membership.should_restart_router(model_id)
+        for _ in range(limit):
+            report(2)
+        assert pd_membership.should_restart_router(model_id, 2)
+        assert not pd_membership.should_restart_router(model_id, 1)
+    finally:
+        pd_membership.forget(model_id)
+
+
+@pytest.mark.asyncio
 async def test_a_deleted_model_takes_its_membership_state_with_it(monkeypatch):
     """`forget` was only ever reached from the status pass, and a deleted row
     is exactly what that pass stops seeing — so every PD group ever deleted
@@ -1003,6 +1208,27 @@ def test_dynamic_pd_members_use_current_worker_addresses_consistently(addresses)
     assert not any('10.0.0.' in url for url in members)
 
 
+def test_dynamic_member_snapshot_tracks_only_pd_registry_peers():
+    from gpustack.utils.pd_router_membership import router_peer_snapshot
+
+    prefill = _managed_member()
+    encoder = _managed_member()
+    encoder.id = 8
+    encoder.role = "encoder"
+    for workload in encoder.distributed_servers.workloads:
+        workload.dp_rank_placements[0].api_port += 10
+    members = [prefill, encoder]
+
+    assert {peer["role"] for peer in router_peer_snapshot(members, "g1")} == {
+        "prefill",
+        "encoder",
+    }
+    snapshot = pd_membership.desired_member_snapshot(members)
+    assert {f"http://{peer['ip']}:{peer['port']}" for peer in snapshot} == set(
+        desired_members(_model(), members)
+    )
+
+
 def test_managed_pd_peer_resolution_keeps_headless_fragments_off_the_router():
     from gpustack.schemas.models import DPRankPlacement
     from gpustack.worker.pd_router import group_peer_addresses
@@ -1023,7 +1249,7 @@ async def test_dynamic_membership_reconcile_matches_current_address_snapshot(
     monkeypatch,
 ):
     from unittest.mock import AsyncMock
-    from gpustack.server.pd_mode_catalog import get_pd_mode
+    from gpustack.server.pd.mode_catalog import get_pd_mode
 
     instances = [_managed_member()]
     addresses = {1: '10.9.0.1', 2: '10.9.0.2'}
@@ -1060,7 +1286,7 @@ async def test_dynamic_membership_reconcile_matches_current_address_snapshot(
 async def test_router_addresses_refresh_workers_and_exclude_deleted_rows(monkeypatch):
     from unittest.mock import AsyncMock
     from gpustack.schemas.workers import Worker
-    from gpustack.server.pd_router_membership import router_worker_ips
+    from gpustack.server.pd.router_membership import router_worker_ips
 
     refresh = AsyncMock(
         return_value=[
@@ -1080,12 +1306,14 @@ async def test_current_worker_query_failure_does_not_change_router_membership(
     monkeypatch,
 ):
     from unittest.mock import AsyncMock
-    from gpustack.server import controllers, pd_router_membership
+    from gpustack.server import controllers
+    from gpustack.server.pd import router_membership as pd_router_membership
 
     model = _model()
     model.disaggregation.mode = SimpleNamespace(value='vllm-nixl')
     model.roles = [SimpleNamespace(name='router', run_command=None)]
     router = _instance('router', 42000)
+    router.group_id = 'g1'
     monkeypatch.setattr(
         pd_router_membership,
         'router_worker_ips',
@@ -1110,7 +1338,7 @@ async def test_failed_managed_pd_members_are_removed_even_when_none_are_ready(
     monkeypatch,
 ):
     from unittest.mock import AsyncMock
-    from gpustack.server.pd_mode_catalog import get_pd_mode
+    from gpustack.server.pd.mode_catalog import get_pd_mode
 
     instance = _managed_member()
     instance.distributed_servers.workloads = []
@@ -1166,7 +1394,7 @@ async def test_managed_epoch_refresh_replaces_only_changed_members(
     monkeypatch, previous
 ):
     from unittest.mock import AsyncMock
-    from gpustack.server.pd_mode_catalog import get_pd_mode
+    from gpustack.server.pd.mode_catalog import get_pd_mode
 
     instance = _managed_member()
     instances = [instance, _instance("decode", 42001)]
@@ -1222,8 +1450,9 @@ async def test_managed_epoch_refresh_waits_for_confirmed_old_member_removal(
     monkeypatch, readable
 ):
     from unittest.mock import AsyncMock
-    from gpustack.server.pd_mode_catalog import get_pd_mode
+    from gpustack.server.pd.mode_catalog import get_pd_mode
 
+    monkeypatch.setattr(pd_membership, "_REMOVAL_WINDOW_SECONDS", 0)
     instance = _managed_member()
     registry = {
         url: pd_membership.RegistryEntry(role)
@@ -1468,7 +1697,7 @@ async def test_hybrid_pd_dynamic_registration_keeps_base_urls_and_waits_for_read
     monkeypatch, mode, admitted
 ):
     from unittest.mock import AsyncMock
-    from gpustack.server.pd_mode_catalog import get_pd_mode
+    from gpustack.server.pd.mode_catalog import get_pd_mode
 
     prefill = _hybrid_member()
     decode = _instance('decode', 42001)
@@ -1531,7 +1760,7 @@ async def test_hybrid_pd_epoch_refresh_replaces_changed_side_and_keeps_healthy_p
     monkeypatch, mode
 ):
     from unittest.mock import AsyncMock
-    from gpustack.server.pd_mode_catalog import get_pd_mode
+    from gpustack.server.pd.mode_catalog import get_pd_mode
 
     prefill = _hybrid_member()
     decode = _hybrid_member(role='decode', instance_id=8, port=42000)
@@ -1577,3 +1806,375 @@ async def test_hybrid_pd_epoch_refresh_replaces_changed_side_and_keeps_healthy_p
     assert all(
         workload.state == 'running' for workload in decode.distributed_servers.workloads
     )
+
+
+@pytest.mark.asyncio
+async def test_refresh_preserves_unrelated_stale_peer_until_after_add_missing(
+    monkeypatch,
+):
+    from gpustack.server.pd.mode_catalog import get_pd_mode
+
+    monkeypatch.setattr(pd_membership, "_REMOVAL_WINDOW_SECONDS", 0)
+    monkeypatch.setattr(pd_membership, "_ADMISSION_WINDOW_SECONDS", 0)
+    p_refresh = _prefill_with_bootstrap(port=40010, bootstrap=9001)
+    p_new = _prefill_with_bootstrap(port=40030, bootstrap=9003)
+    p_new.worker_ip = "10.0.0.3"
+
+    workers = [
+        {
+            "id": "p-refresh",
+            "url": "http://10.0.0.1:40010",
+            "worker_type": "prefill",
+            "bootstrap_port": 9000,
+        },
+        {
+            "id": "p-old",
+            "url": "http://10.0.0.2:40020",
+            "worker_type": "prefill",
+            "bootstrap_port": 9002,
+        },
+    ]
+    writes = []
+
+    class _Response:
+        status = 200
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+        async def json(self):
+            return {"workers": list(workers)}
+
+        async def text(self):
+            return ""
+
+    class _Client:
+        def request(self, method, url, **kwargs):
+            if method == "DELETE":
+                member_id = url.rsplit("/", 1)[-1]
+                writes.append(("DELETE", member_id))
+                workers[:] = [w for w in workers if w["id"] != member_id]
+            elif method == "POST":
+                body = kwargs["json"]
+                writes.append(("POST", body["url"]))
+                workers.append({**body, "id": f"added-{body['url']}"})
+            return _Response()
+
+    outcome = await pd_membership.reconcile(
+        _model(),
+        get_pd_mode("sglang-mooncake"),
+        [p_refresh, p_new],
+        "10.0.0.1:40012",
+        client=_Client(),
+    )
+    assert outcome.ok is True, outcome
+    assert outcome.registered == ["http://10.0.0.1:40010", "http://10.0.0.3:40030"]
+    assert writes[0] == ("DELETE", "p-refresh")
+    assert writes.index(("POST", "http://10.0.0.3:40030")) < writes.index(
+        ("DELETE", "p-old")
+    )
+    assert writes.index(("POST", "http://10.0.0.1:40010")) < writes.index(
+        ("DELETE", "p-old")
+    )
+
+
+class _MockRegistryResponse:
+    def __init__(self, workers, status=200):
+        self._workers = workers
+        self.status = status
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        return False
+
+    async def json(self):
+        return {"workers": list(self._workers)}
+
+    async def text(self):
+        return ""
+
+
+@pytest.mark.asyncio
+async def test_refresh_polls_until_async_202_delete_clears_and_readds_in_same_cycle(
+    monkeypatch,
+):
+    from gpustack.server.pd.mode_catalog import get_pd_mode
+
+    monkeypatch.setattr(pd_membership, "_REMOVAL_WINDOW_SECONDS", 2.0)
+    monkeypatch.setattr(pd_membership, "_REMOVAL_POLL_SECONDS", 0.01)
+    monkeypatch.setattr(pd_membership, "_ADMISSION_WINDOW_SECONDS", 2.0)
+    monkeypatch.setattr(pd_membership, "_ADMISSION_POLL_SECONDS", 0.01)
+
+    workers = [
+        {
+            "id": "p-async",
+            "url": "http://10.0.0.1:40010",
+            "worker_type": "prefill",
+            "bootstrap_port": 9000,
+        }
+    ]
+    pending_delete_polls = 0
+    counts = {"GET": 0, "DELETE": 0, "POST": 0}
+
+    class _Client:
+        def request(self, method, url, **kwargs):
+            nonlocal pending_delete_polls
+            counts[method] += 1
+            if method == "GET":
+                if pending_delete_polls > 0:
+                    pending_delete_polls -= 1
+                    if pending_delete_polls == 0:
+                        workers[:] = [w for w in workers if w["id"] != "p-async"]
+                return _MockRegistryResponse(workers, 200)
+            if method == "DELETE":
+                pending_delete_polls = 3  # 2 reads still see it, 3rd read clears it
+                return _MockRegistryResponse(workers, 202)
+            workers.append({**kwargs["json"], "id": "p-readded"})
+            return _MockRegistryResponse(workers, 202)
+
+    outcome = await pd_membership.reconcile(
+        _model(),
+        get_pd_mode("sglang-mooncake"),
+        [_prefill_with_bootstrap(port=40010, bootstrap=9001)],
+        "10.0.0.1:40012",
+        client=_Client(),
+    )
+    assert outcome.ok is True, outcome
+    assert outcome.registered == ["http://10.0.0.1:40010"]
+    assert counts["DELETE"] == 1
+    assert counts["POST"] == 1
+    assert counts["GET"] >= 4
+
+
+@pytest.mark.asyncio
+async def test_stuck_refresh_still_adds_unrelated_new_peers_while_returning_not_ok(
+    monkeypatch,
+):
+    from gpustack.server.pd.mode_catalog import get_pd_mode
+
+    monkeypatch.setattr(pd_membership, "_REMOVAL_WINDOW_SECONDS", 0)
+    p_refresh = _prefill_with_bootstrap(port=40010, bootstrap=9001)
+    p_new = _prefill_with_bootstrap(port=40030, bootstrap=9003)
+    p_new.worker_ip = "10.0.0.3"
+
+    workers = [
+        {
+            "id": "p-refresh",
+            "url": "http://10.0.0.1:40010",
+            "worker_type": "prefill",
+            "bootstrap_port": 9000,
+        },
+        {
+            "id": "p-old",
+            "url": "http://10.0.0.2:40020",
+            "worker_type": "prefill",
+            "bootstrap_port": 9002,
+        },
+    ]
+    deleted_ids = []
+    posted_urls = []
+
+    class _Response:
+        status = 200
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+        async def json(self):
+            return {"workers": list(workers)}
+
+        async def text(self):
+            return ""
+
+    class _Client:
+        def request(self, method, url, **kwargs):
+            if method == "DELETE":
+                deleted_ids.append(url.rsplit("/", 1)[-1])
+                # Deliberately do NOT remove p-refresh from workers.
+            elif method == "POST":
+                posted_urls.append(kwargs["json"]["url"])
+                workers.append({**kwargs["json"], "id": "p-new"})
+            return _Response()
+
+    outcome = await pd_membership.reconcile(
+        _model(),
+        get_pd_mode("sglang-mooncake"),
+        [p_refresh, p_new],
+        "10.0.0.1:40012",
+        client=_Client(),
+    )
+    assert outcome.ok is False
+    assert outcome.unreadable is False
+    assert outcome.reason == "the router has not released obsolete PD members"
+    assert deleted_ids == ["p-refresh"]
+    assert posted_urls == ["http://10.0.0.3:40030"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("raw_port,expected_port", [(True, 1), (False, 0)])
+async def test_boolean_bootstrap_port_in_registry_is_rejected(raw_port, expected_port):
+    from gpustack.server.pd.mode_catalog import get_pd_mode
+
+    api = get_pd_mode("sglang-mooncake").router.membership_api
+    peer_url = "http://10.0.0.1:40010"
+
+    class _Response:
+        status = 200
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+        async def json(self):
+            return {
+                "workers": [
+                    {
+                        "id": "p1",
+                        "url": peer_url,
+                        "worker_type": "prefill",
+                        "bootstrap_port": raw_port,
+                    }
+                ]
+            }
+
+    class _Client:
+        def request(self, method, url, **kwargs):
+            return _Response()
+
+    read = await pd_membership._read_registry(_Client(), api, "http://10.0.0.1:40012")
+    assert read.entries is not None
+    assert read.entries[peer_url].bootstrap_port is None
+    assert (
+        pd_membership._registered_members(
+            api,
+            {peer_url: "prefill"},
+            read.entries,
+            {peer_url: {"bootstrap": expected_port}},
+        )
+        == set()
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "failure,unreadable",
+    [("timeout", False), ("client_error", True), ("os_error", True)],
+)
+async def test_reconcile_only_transport_errors_mark_unreadable(
+    monkeypatch, failure, unreadable
+):
+    import asyncio
+    import aiohttp
+    from gpustack.server.pd.mode_catalog import get_pd_mode
+
+    if failure == "timeout":
+        # The router answered the first read and then stalled on the writes:
+        # alive, so the deadline must not feed the restart streak.
+        monkeypatch.setattr(pd_membership, "_RECONCILE_DEADLINE_SECONDS", 0.05)
+        reads = []
+
+        async def _slow_read(*args, **kwargs):
+            reads.append(1)
+            if len(reads) > 1:
+                await asyncio.sleep(1.0)
+            return pd_membership.RegistryRead(entries={})
+
+        async def _slow_add(*args, **kwargs):
+            await asyncio.sleep(1.0)
+
+        monkeypatch.setattr(pd_membership, "_read_registry", _slow_read)
+        monkeypatch.setattr(pd_membership, "_add_missing", _slow_add)
+    else:
+        exc = (
+            aiohttp.ClientError("boom")
+            if failure == "client_error"
+            else OSError("net down")
+        )
+
+        async def _raising_read(*args, **kwargs):
+            raise exc
+
+        monkeypatch.setattr(pd_membership, "_read_registry", _raising_read)
+
+    outcome = await pd_membership.reconcile(
+        _model(),
+        get_pd_mode("vllm-nixl"),
+        [_instance("prefill", 40010)],
+        "10.0.0.1:40012",
+        client=object(),
+    )
+    assert outcome.ok is False
+    assert outcome.unreadable is unreadable
+
+
+def test_note_restart_ordered_scopes_unreadable_clearing_to_router_ids():
+    model_id = 4253
+    limit = pd_membership.RESTART_AFTER_UNREADABLE_PASSES
+    pd_membership.forget(model_id)
+    try:
+        pd_membership.record(
+            model_id,
+            MembershipOutcome(ok=False, unreadable=True, unreadable_router_ids=[1]),
+        )
+        for _ in range(limit - 1):
+            pd_membership.record(
+                model_id,
+                MembershipOutcome(
+                    ok=False, unreadable=True, unreadable_router_ids=[1, 2]
+                ),
+            )
+        assert pd_membership.should_restart_router(model_id, 1) is True
+        assert pd_membership.should_restart_router(model_id, 2) is False
+
+        pd_membership.note_restart_ordered(model_id, router_ids=[1])
+        assert pd_membership.should_restart_router(model_id, 1) is False
+        assert pd_membership.should_restart_router(model_id, 2) is False
+
+        # One more unreadable pass completes router 2's streak without resetting it.
+        pd_membership.record(
+            model_id,
+            MembershipOutcome(ok=False, unreadable=True, unreadable_router_ids=[2]),
+        )
+        assert pd_membership.should_restart_router(model_id, 2) is True
+    finally:
+        pd_membership.forget(model_id)
+
+
+@pytest.mark.asyncio
+async def test_await_registration_respects_reconcile_deadline(monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from gpustack.server.pd.mode_catalog import get_pd_mode
+
+    monkeypatch.setattr(pd_membership, "_RECONCILE_DEADLINE_SECONDS", 0.08)
+    monkeypatch.setattr(pd_membership, "_ADMISSION_WINDOW_SECONDS", 5.0)
+    monkeypatch.setattr(pd_membership, "_ADMISSION_POLL_SECONDS", 0.5)
+
+    async def _always_empty(*args, **kwargs):
+        return pd_membership.RegistryRead(entries={})
+
+    monkeypatch.setattr(pd_membership, "_read_registry", _always_empty)
+    monkeypatch.setattr(pd_membership, "_add_missing", AsyncMock())
+    monkeypatch.setattr(pd_membership, "_remove_stale", AsyncMock(return_value=[]))
+
+    outcome = await pd_membership.reconcile(
+        _model(),
+        get_pd_mode("vllm-nixl"),
+        [_instance("prefill", 40010)],
+        "10.0.0.1:40012",
+        client=object(),
+    )
+
+    assert outcome.ok is False
+    assert outcome.unreadable is False
+    assert "did not admit" in (outcome.reason or "")

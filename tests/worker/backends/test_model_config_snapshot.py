@@ -9,12 +9,14 @@ import pytest
 from gpustack.schemas.inference_backend import InferenceBackend
 from gpustack.schemas.models import (
     BackendEnum,
+    DistributedServerCoordinateModeEnum,
     DistributedServers,
     Model,
     ModelConfigSnapshot,
     ModelInstance,
     ModelInstancePublic,
     ModelInstanceStateEnum,
+    ModelInstanceSubordinateWorker,
     RoleSpec,
     SourceEnum,
     role_effective_model,
@@ -211,6 +213,36 @@ def test_model_read_failure_still_aborts_initialization(monkeypatch, config):
     assert "Model unavailable" in update.state_message
 
 
+def test_follower_initialization_failure_reports_only_its_own_member(
+    monkeypatch, config
+):
+    """One follower's failure must not be written to the shared instance row.
+
+    That row drives the whole group: recording a follower's failure there fails
+    every other node and names the wrong owner. The follower has its own entry.
+    """
+    instance, client, _ = _startup(monkeypatch, config, worker_id=2)
+    instance.distributed_servers = DistributedServers(
+        mode=DistributedServerCoordinateModeEnum.INITIALIZE_LATER,
+        subordinate_workers=[
+            ModelInstanceSubordinateWorker(worker_id=2, worker_name="worker-2")
+        ],
+    )
+    client.model_instances.get.return_value = instance
+    client.models.get.side_effect = RuntimeError("Model unavailable")
+
+    with pytest.raises(SystemExit) as error:
+        VLLMServer(client, instance, config, 2, InferenceBackend(backend_name="vllm"))
+
+    assert error.value.code == 1
+    update = client.model_instances.update.call_args.kwargs["model_update"]
+    assert update.state == ModelInstanceStateEnum.STARTING
+    member = update.distributed_servers.subordinate_workers[0]
+    assert member.worker_id == 2
+    assert member.state == ModelInstanceStateEnum.ERROR
+    assert "Model unavailable" in member.state_message
+
+
 @pytest.mark.parametrize("failure_stage", ["read", "write"])
 def test_failed_snapshot_on_restart_cannot_reuse_previous_launch(
     monkeypatch, config, failure_stage
@@ -310,3 +342,23 @@ def test_child_rebinds_family_before_capturing_launch_inputs(monkeypatch, config
     assert server._model.backend_version == "nightly"
     assert snapshot.backend_parameters == ["--A"]
     assert "backend_family" not in snapshot.model_dump()
+
+
+@pytest.mark.parametrize(
+    "repository,expected",
+    [
+        ("docker.io/gpustack/runner", "docker.io/gpustack/runner"),
+        ("gpustack/runner", "quay.io/gpustack/runner"),
+    ],
+)
+def test_bound_manifest_mirrors_only_an_unqualified_repository(repository, expected):
+    digest = "@sha256:" + "a" * 64
+    server = SimpleNamespace(
+        _resolve_image=lambda backend: (repository + digest, None),
+        _model_instance=SimpleNamespace(pd_revision_id=7),
+        _config=SimpleNamespace(
+            system_default_container_registry="quay.io", container_namespace=None
+        ),
+        _fallback_registry="quay.io",
+    )
+    assert InferenceServer._get_configured_image(server) == expected + digest

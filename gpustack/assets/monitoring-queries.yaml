@@ -48,6 +48,12 @@ profiles:
     kind: gauge
     expressions:
       sample: ${family}${selector}
+  conductor_index:
+    kind: gauge
+    expressions:
+      sample: >-
+        (${family}${selector}) and
+        ((gpustack:kv_conductor_sampled_at_seconds${selector}) >= time() - 45)
   scheduler_queue_total:
     kind: gauge
     # SGLang emits a total and optional per-priority breakdowns. An empty
@@ -384,6 +390,98 @@ metrics:
     measurement_scope: router_observed_request
     query_profile: histogram
     section: pd
+  encoder_requests:
+    family: gpustack:encoder_requests_total
+    kind: counter
+    unit: requests/s
+    measurement_scope: encoder_processed_requests
+    query_profile: counter
+    section: pd
+    backend_overrides:
+      vllm:
+        # The native counter includes every finished reason.
+        family: gpustack:request_success_total
+  encoder_pending_requests:
+    family: gpustack:encoder_dp_pending_requests
+    kind: gauge
+    unit: requests
+    measurement_scope: encoder_pending_requests
+    query_profile: gauge
+    section: pd
+    backend_overrides:
+      vllm:
+        family: gpustack:num_requests_waiting
+  encoder_queue_wait:
+    family: gpustack:encoder_queue_wait_seconds
+    kind: histogram
+    unit: seconds
+    measurement_scope: encoder_queue_wait
+    query_profile: histogram
+    section: pd
+    backend_overrides:
+      vllm:
+        family: gpustack:request_queue_time_seconds
+  encoder_preprocess:
+    family: gpustack:encoder_preprocess_seconds
+    kind: histogram
+    unit: seconds
+    measurement_scope: encoder_preprocess
+    query_profile: histogram
+    section: pd
+  encoder_forward:
+    family: gpustack:encoder_model_forward_seconds
+    kind: histogram
+    unit: seconds
+    measurement_scope: encoder_model_forward
+    query_profile: histogram
+    section: pd
+  encoder_transfer:
+    family: gpustack:encoder_transfer_seconds
+    kind: histogram
+    unit: seconds
+    measurement_scope: encoder_transfer
+    query_profile: histogram
+    section: pd
+  encoder_e2e:
+    family: gpustack:encoder_request_e2e_latency_seconds
+    kind: histogram
+    unit: seconds
+    measurement_scope: encoder_request_e2e
+    query_profile: histogram
+    section: pd
+    backend_overrides:
+      vllm:
+        family: gpustack:e2e_request_latency_seconds
+  encoder_cache_hit_rate:
+    family: gpustack:encoder_cache_hit_files_total
+    kind: counter
+    unit: percent
+    measurement_scope: encoder_file_cache_lookup_ratio
+    query_profile: counter
+    section: pd
+    denominator: gpustack:encoder_cache_total_files_total
+    scale: 100
+  router_endpoint_inflight:
+    family: gpustack:motor_router_endpoint_inflight_requests
+    kind: gauge
+    unit: requests
+    measurement_scope: router_endpoint_state
+    query_profile: gauge
+    section: pd
+  router_endpoint_load:
+    family: gpustack:motor_router_endpoint_load_score
+    kind: gauge
+    unit: score
+    measurement_scope: router_endpoint_state
+    query_profile: gauge
+    section: pd
+  kv_conductor_index_blocks:
+    family: gpustack:kv_conductor_index_blocks
+    kind: gauge
+    unit: blocks
+    measurement_scope: kv_conductor_index
+    query_profile: conductor_index
+    section: pd
 hardware_metrics:
   gpu_utilization:
     family: worker_gpu_utilization_percent
@@ -482,6 +580,27 @@ charts:
     - router_requests
     - router_request_duration
     - router_health
+    - router_endpoint_inflight
+    - router_endpoint_load
+    apis:
+    - model_runtime
+  model.encoder:
+    description: Independent Encoder load, vision stages and file cache
+    metrics:
+    - encoder_requests
+    - encoder_pending_requests
+    - encoder_queue_wait
+    - encoder_preprocess
+    - encoder_forward
+    - encoder_transfer
+    - encoder_e2e
+    - encoder_cache_hit_rate
+    apis:
+    - model_runtime
+  model.kv_conductor_index:
+    description: Fresh KV blocks indexed by the managed Conductor
+    metrics:
+    - kv_conductor_index_blocks
     apis:
     - model_runtime
   model.ttft:

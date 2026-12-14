@@ -250,6 +250,33 @@ def test_manual_dp_uses_merged_environment_for_sparse_updates():
     )
 
 
+def test_sparse_effective_spec_keeps_stored_values_for_omitted_fields():
+    from gpustack.schemas.models import PlacementStrategyEnum
+    from gpustack.validation.pd.common import effective_model_spec
+
+    stored = Model(
+        id=1,
+        name="example",
+        replicas=0,
+        worker_selector={"zone": "inference"},
+        placement_strategy=PlacementStrategyEnum.BINPACK,
+        description="keep unless explicitly cleared",
+    )
+    request = ModelUpdate(
+        name="example",
+        source="local_path",
+        local_path="/models/example",
+        description=None,
+    )
+    effective = effective_model_spec(request, stored)
+
+    assert effective.replicas == 0
+    assert effective.worker_selector == {"zone": "inference"}
+    assert effective.placement_strategy == PlacementStrategyEnum.BINPACK
+    assert effective.description is None
+    assert "replicas" not in request.model_fields_set
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize('env', [{}, None, {'GPUSTACK_MANUAL_DP': '0'}])
 @pytest.mark.parametrize(
@@ -531,3 +558,83 @@ def test_update_keeps_a_stored_six_field_cron_round_tripping():
         ModelUpdate.model_validate(_schedule_payload("0 0 8 * * *", "0 20 * * *")),
         stored,
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("gpu_ids", [None, []])
+async def test_validate_gpu_ids_rejects_gpus_per_replica_without_gpu_ids(gpu_ids):
+    from gpustack.schemas.models import GPUSelector
+
+    model = ModelCreate(
+        name="count-only",
+        source=SourceEnum.LOCAL_PATH,
+        local_path="/models/qwen",
+        backend="vLLM",
+        gpu_selector=GPUSelector(gpu_ids=gpu_ids, gpus_per_replica=8),
+    )
+    with pytest.raises(BadRequestException) as exc_info:
+        await models_routes.validate_gpu_ids(MagicMock(), model, cluster_id=1)
+    assert "gpu_selector.gpu_ids" in exc_info.value.message
+
+
+def test_validate_platform_backend_parameters_handles_null_gpu_ids():
+    from gpustack.schemas.models import GPUSelector
+
+    model = ModelCreate(
+        name="cpu-only",
+        source=SourceEnum.LOCAL_PATH,
+        local_path="/models/qwen.gguf",
+        backend="llama-box",
+        backend_parameters=["--gpu-layers", "0"],
+        gpu_selector=GPUSelector(gpu_ids=None, gpus_per_replica=1),
+    )
+    models_routes._validate_platform_backend_parameters(model)
+
+
+@pytest.mark.asyncio
+async def test_stored_count_only_gpu_selector_allows_sparse_updates_and_rejects_changes(
+    monkeypatch,
+):
+    from gpustack.schemas.models import GPUSelector
+
+    monkeypatch.setattr(models, "validate_pd_config", AsyncMock())
+    stored = Model(
+        id=1,
+        name="legacy-count-only",
+        source=SourceEnum.LOCAL_PATH,
+        local_path="/models/qwen",
+        backend="vLLM",
+        replicas=0,
+        gpu_selector=GPUSelector(gpu_ids=None, gpus_per_replica=8),
+    )
+
+    # Sparse updates and equivalent empty-list echoes that do not alter the
+    # stored selector remain allowed.
+    for patch in (
+        {"replicas": 1},
+        {"env": {"A": "1"}},
+        {"replicas": 1, "gpu_selector": {"gpu_ids": [], "gpus_per_replica": 8}},
+    ):
+        incoming = ModelUpdate.model_validate(
+            {
+                "name": stored.name,
+                "source": stored.source,
+                "local_path": stored.local_path,
+                **patch,
+            }
+        )
+        await models.validate_model_in(MagicMock(), incoming, stored=stored)
+
+    # Changing a count-only selector without supplying gpu_ids is rejected.
+    changed = ModelUpdate.model_validate(
+        {
+            "name": stored.name,
+            "source": stored.source,
+            "local_path": stored.local_path,
+            "replicas": 1,
+            "gpu_selector": {"gpu_ids": None, "gpus_per_replica": 4},
+        }
+    )
+    with pytest.raises(BadRequestException) as exc_info:
+        await models.validate_model_in(MagicMock(), changed, stored=stored)
+    assert "gpu_selector.gpu_ids" in exc_info.value.message

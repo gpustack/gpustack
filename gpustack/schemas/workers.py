@@ -7,6 +7,7 @@ from pydantic import (
     BaseModel,
     PositiveInt,
     field_validator,
+    model_validator,
     Field as PydanticField,
 )
 from urllib.parse import urlparse
@@ -32,7 +33,7 @@ from gpustack.schemas.common import (
 from typing import List
 from sqlalchemy.orm import declarative_base
 
-from gpustack.utils.network import is_offline
+from gpustack.utils.network import is_heartbeat_offline
 from .clusters import ClusterProvider, Cluster, WorkerPool
 
 if TYPE_CHECKING:
@@ -181,6 +182,26 @@ class GPUDeviceStatus(GPUDeviceInfo):
     """
 
 
+class GPUMaintenance(BaseModel):
+    enabled: bool = False
+    message: Optional[str] = None
+
+
+class GPUDeviceConfig(BaseModel):
+    uuid: Optional[str] = None
+    type: Optional[str] = None
+    index: Optional[int] = None
+    labels: Dict[str, str] = Field(default_factory=dict)
+    maintenance: Optional[GPUMaintenance] = None
+
+
+class GPUDeviceStatusPublic(GPUDeviceStatus):
+    model_config = ConfigDict(from_attributes=True)
+
+    labels: Dict[str, str] = Field(default_factory=dict)
+    maintenance: Optional[GPUMaintenance] = Field(default=None)
+
+
 GPUDevicesStatus = List[GPUDeviceStatus]
 
 
@@ -295,10 +316,20 @@ class Maintenance(BaseModel):
     )
 
 
+PD_CONFIGURED_KV_CONDUCTOR = "configured_kv_conductor"
+PD_SGLANG_TOKENIZER_ONLY = "sglang_tokenizer_only"
+
+
 class WorkerStatus(SystemInfo):
     """
     rpc_servers: Deprecated
     """
+
+    pd_execution_versions: List[int] = Field(default_factory=list)
+    """Stored PD plan schemas this Worker can execute."""
+
+    pd_execution_features: List[str] = Field(default_factory=list)
+    """Optional features supported by the Worker's stored PD plan runtime."""
 
     gpu_devices: Optional[GPUDevicesStatus] = Field(
         sa_column=Column(JSON), default=None
@@ -354,6 +385,10 @@ class WorkerStatus(SystemInfo):
             uptime=UptimeInfo(uptime=0, boot_time=""),
             gpu_devices=[],
         )
+
+
+class WorkerPublicStatus(WorkerStatus):
+    gpu_devices: Optional[List[GPUDeviceStatusPublic]] = Field(default=None)
 
 
 class WorkerStatusStored(BaseModel):
@@ -453,6 +488,16 @@ class WorkerBase(WorkerCreate):
             "automatic selection."
         ),
     )
+    # Administrator-managed per-GPU control-plane configuration (labels and
+    # maintenance), stored separately from worker-reported status so frequent
+    # status flushes never overwrite operator changes.
+    gpu_device_configs: Optional[Dict[str, GPUDeviceConfig]] = Field(
+        default=None,
+        sa_column=Column(
+            pydantic_column_type(Dict[str, GPUDeviceConfig]), nullable=True
+        ),
+    )
+
     state: WorkerStateEnum = WorkerStateEnum.NOT_READY
     heartbeat_time: Optional[datetime] = Field(
         sa_column=Column(UTCDateTime), default=None
@@ -484,8 +529,8 @@ class WorkerBase(WorkerCreate):
         if self.state == WorkerStateEnum.NOT_READY and self.state_message is not None:
             return
 
-        is_not_ready_flag, last_heartbeat_str = is_offline(
-            self.heartbeat_time,
+        is_not_ready_flag, last_heartbeat_str = is_heartbeat_offline(
+            self,
             envs.WORKER_HEARTBEAT_GRACE_PERIOD,
             datetime.now(timezone.utc),
         )
@@ -671,8 +716,24 @@ class WorkerPublic(
         ),
     )
 
+    status: Optional[WorkerPublicStatus] = None
+    gpu_device_configs: Optional[Dict[str, GPUDeviceConfig]] = Field(
+        default=None, exclude=True
+    )
     worker_uuid: Optional[str] = Field(default=None, exclude=True)
     machine_id: Optional[str] = Field(default=None, exclude=True)
+
+    @model_validator(mode="after")
+    def _merge_gpu_device_configs(self) -> "WorkerPublic":
+        if (
+            self.gpu_device_configs is not None
+            and self.status is not None
+            and self.status.gpu_devices
+        ):
+            from gpustack.utils.gpu_config import apply_gpu_configs_to_status_model
+
+            apply_gpu_configs_to_status_model(self.status, self.gpu_device_configs)
+        return self
 
 
 class WorkerRegistrationPublic(WorkerPublic):

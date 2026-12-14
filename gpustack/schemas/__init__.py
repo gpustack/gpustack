@@ -26,6 +26,10 @@ from gpustack.schemas.runner_source import (
     RunnerOverrideEntryPublic,
     RunnerOverrideEntriesPublic,
 )
+from gpustack.schemas.router_source import (
+    RouterImageSource,
+    RouterOverrideEntry,
+)
 from gpustack.schemas.catalog_source import (  # noqa: F401  table registration
     CatalogSource,
     CatalogModelEntry,
@@ -330,6 +334,8 @@ __all__ = [
     "RunnerOverrideEntry",
     "RunnerOverrideEntryPublic",
     "RunnerOverrideEntriesPublic",
+    "RouterImageSource",
+    "RouterOverrideEntry",
     "CatalogSource",
     "CatalogModelEntry",
     "InferenceBackendSource",
