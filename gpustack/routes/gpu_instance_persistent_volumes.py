@@ -85,6 +85,7 @@ async def get_gpu_instance_persistent_volumes(
                 fields=fields,
                 fuzzy_fields=fuzzy_fields,
                 event_transform=_inject_attachments_into_event,
+                send_delete_for_previously_delivered=True,
             ),
             media_type="text/event-stream",
         )

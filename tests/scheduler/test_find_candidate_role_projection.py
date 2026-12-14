@@ -16,14 +16,66 @@ import pytest
 from gpustack.policies.resource_view import ResourceView
 
 from gpustack.scheduler import scheduler
+from gpustack.schemas.model_revisions import PDExecutionConfig
 from gpustack.schemas.model_sets import ModelSpec
 from gpustack.schemas.models import (
     BackendEnum,
+    ComputedResourceClaim,
     DisaggregationSpec,
+    DistributedServerCoordinateModeEnum,
+    DistributedServers,
     Model,
+    ModelInstanceSubordinateWorker,
+    ModelPublic,
     PDModeEnum,
     RoleSpec,
 )
+from gpustack.schemas.pd_modes import PDPeerStyleEnum
+from gpustack.schemas.workers import PD_CONFIGURED_KV_CONDUCTOR
+from gpustack.worker.pd_execution import project_pd_execution_model
+from tests.utils.model import new_model_instance
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('managed', [False, True])
+async def test_apply_candidate_preserves_family_backend_identity_and_coordination(
+    managed,
+):
+    model = _model(backend='vendor-vllm')
+    backend_families = {'vendor-vllm': BackendEnum.VLLM}
+    instance = new_model_instance(1, 'mi', model.id)
+    instance.backend = model.backend
+    if managed:
+        instance.distributed_servers = DistributedServers(workloads=[])
+    follower = ModelInstanceSubordinateWorker(worker_id=8, gpu_indexes=[0])
+    candidate = SimpleNamespace(
+        worker=SimpleNamespace(
+            id=7, name='node-a', ip='10.0.0.7', ifname='eth0', advertise_address=None
+        ),
+        computed_resource_claim=ComputedResourceClaim(vram={0: 1}),
+        gpu_indexes=[0],
+        gpu_type='cuda',
+        gpu_addresses=None,
+        subordinate_workers=[follower],
+    )
+
+    assert await scheduler.apply_candidate_to_instance(
+        AsyncMock(),
+        model,
+        instance,
+        candidate,
+        commit=False,
+        admission={1: instance},
+        backend_families=backend_families,
+    )
+    assert instance.backend == 'vendor-vllm'
+    assert instance.worker_id == 7
+    assert instance.distributed_servers.subordinate_workers == [follower]
+    assert instance.distributed_servers.workloads == ([] if managed else None)
+    assert (
+        instance.distributed_servers.mode
+        == DistributedServerCoordinateModeEnum.INITIALIZE_LATER
+    )
 
 
 def _model(**kwargs):
@@ -71,6 +123,7 @@ class _RecordingSelector:
         type(self).seen.append(self)
 
     async def select_candidates(self, workers):
+        self.workers = workers
         return []
 
     def get_messages(self):
@@ -129,6 +182,183 @@ async def _run(model, role=None):
     )
 
 
+@pytest.mark.asyncio
+async def test_bound_cpu_router_selects_only_its_manifest_platform(harness):
+    model = ModelPublic.model_validate(
+        {
+            **_pd_model().model_dump(),
+            'created_at': '2026-11-30T00:00:00Z',
+            'updated_at': '2026-11-30T00:00:00Z',
+        }
+    )
+    config = PDExecutionConfig.model_validate(
+        {
+            'revision': 1,
+            'spec': model.model_dump(),
+            'plan': {
+                'mode': 'vllm-nixl',
+                'topology': 'pd',
+                'router': 'vLLM Router',
+                'recipe_revision': 1,
+                'catalog_digest': 'sha256:fixture',
+                'mode_spec': {'name': 'vllm-nixl'},
+                'roles': {
+                    role.name: {
+                        'backend': role.backend if role.name != 'router' else 'Custom',
+                        'command_source': 'recipe',
+                        'artifact': {
+                            'image_name': 'example/image',
+                            'manifest_digest': 'sha256:' + 'a' * 64,
+                            'platform': (
+                                'linux/arm64/v8'
+                                if role.name == 'router'
+                                else 'linux/amd64'
+                            ),
+                        },
+                    }
+                    for role in model.roles
+                },
+            },
+        }
+    )
+    model = project_pd_execution_model(model, config)
+    assert '_frozen_pd_role_platforms' not in model.model_dump()
+    x86 = _worker()
+    x86.status = SimpleNamespace(
+        kernel=SimpleNamespace(name='Linux', architecture='x86_64')
+    )
+    arm = SimpleNamespace(
+        id=8,
+        name='node-b',
+        status=SimpleNamespace(
+            kernel=SimpleNamespace(name='Linux', architecture='aarch64')
+        ),
+    )
+    await scheduler.find_candidate(
+        None, SimpleNamespace(cache_dir=None), model, [x86, arm], [], role='router'
+    )
+    _, selected = _selected(harness)
+    assert selected.workers == [arm]
+
+
+@pytest.mark.parametrize(
+    ("worker_arch", "platform", "expected"),
+    [
+        ("aarch64", "linux/arm64/v8", True),
+        ("arm64", "linux/aarch64/v8", True),
+        ("x86_64", "linux/amd64/v1", True),
+        ("amd64", "linux/x86_64/v1", True),
+        ("x86_64", "Linux/X86_64", True),
+        ("aarch64", "LINUX/AARCH64", True),
+        ("x86_64", "linux/amd64/v2", False),
+        ("x86_64", "linux/amd64/v3", False),
+        ("aarch64", "linux/arm64/v9", False),
+        ("armv7l", "linux/arm/v7", False),
+        ("armv7l", "linux/armv7l", True),
+        ("x86_64", "linux", False),
+        ("x86_64", "linux/amd64/v1/extra", False),
+        ("x86_64", None, True),
+    ],
+)
+def test_worker_matches_artifact_platform_normalization(
+    worker_arch, platform, expected
+):
+    from gpustack.scheduler.pd_artifact_platform import (
+        worker_matches_artifact_platform,
+    )
+
+    worker = SimpleNamespace(
+        status=SimpleNamespace(
+            kernel=SimpleNamespace(name="Linux", architecture=worker_arch)
+        )
+    )
+    assert worker_matches_artifact_platform(worker, platform) is expected
+
+
+@pytest.mark.asyncio
+async def test_conductor_can_use_a_standalone_cpu_worker(harness):
+    model = _pd_model()
+    model.worker_selector = {"pool": "engines"}
+    model.roles.append(RoleSpec(name="kv-conductor", backend="KV Conductor"))
+    ready_worker = SimpleNamespace(
+        id=7,
+        name="cpu-worker",
+        ip="192.0.2.10",
+        status=SimpleNamespace(
+            kernel=SimpleNamespace(name="Linux", architecture="aarch64"),
+            pd_execution_features=[PD_CONFIGURED_KV_CONDUCTOR],
+            gpu_devices=[],
+        ),
+    )
+    old_worker = SimpleNamespace(
+        id=8,
+        name="old-cpu-worker",
+        ip="192.0.2.11",
+        status=SimpleNamespace(
+            kernel=SimpleNamespace(name="Linux", architecture="aarch64"),
+            pd_execution_features=[],
+            gpu_devices=[],
+        ),
+    )
+    await scheduler.find_candidate(
+        None,
+        SimpleNamespace(cache_dir=None),
+        model,
+        [ready_worker, old_worker],
+        [],
+        role="kv-conductor",
+    )
+    name, selector = _selected(harness)
+    assert name == "CustomBackendResourceFitSelector"
+    assert selector.cpu_only
+    assert selector.model.worker_selector is None
+    assert selector.workers == [ready_worker]
+    filters = harness.filters_seen[0]
+    assert not any(
+        isinstance(rule, (scheduler.PDModeRuntimeFilter, scheduler.LocalPathFilter))
+        for rule in filters
+    )
+
+
+@pytest.mark.asyncio
+async def test_tokenizer_router_checks_local_path_without_gpu_ids(monkeypatch):
+    from gpustack.client.worker_filesystem_client import WorkerFilesystemClient
+    from gpustack.utils.model_tokenizer import TOKENIZER_TEMPLATE
+
+    model = _pd_model()
+    model._frozen_pd_router = SimpleNamespace(
+        backend="sgl-router",
+        image_source="role_catalog",
+        required_args=["--tokenizer-path", TOKENIZER_TEMPLATE],
+    )
+    model._frozen_pd_mode = SimpleNamespace(
+        router=SimpleNamespace(
+            peers=SimpleNamespace(style=PDPeerStyleEnum.SGLANG_WORKER_URLS),
+            sglang_kv_events=True,
+        )
+    )
+    workers = [_worker(), SimpleNamespace(id=8, name="missing")]
+    probe = AsyncMock(
+        side_effect=[
+            SimpleNamespace(exists=True),
+            SimpleNamespace(exists=False),
+        ]
+    )
+    monkeypatch.setattr(WorkerFilesystemClient, "path_exists", probe)
+    [rule] = [
+        rule
+        for rule in scheduler.placement_worker_filters(model, "router")
+        if isinstance(rule, scheduler.LocalPathFilter)
+    ]
+
+    candidates, messages = await rule.filter(workers)
+
+    assert model.gpu_selector is None
+    assert candidates == workers[:1]
+    assert "missing" in messages[0]
+    assert probe.await_count == 2
+
+
 def _selected(harness):
     """The one selector that got built, and the model it was built with."""
     built = [(name, cls.seen[0]) for name, cls in harness.selectors.items() if cls.seen]
@@ -160,7 +390,9 @@ async def test_managed_smg_ram_refusal_uses_the_reservation_constant(
         scheduler, 'build_candidate_selector', lambda *a, **kw: selector
     )
     monkeypatch.setattr(scheduler, '_incompatible_cohort_message', lambda *a: None)
-    monkeypatch.setattr(scheduler, 'sglang_smg_mode', lambda model: True)
+    monkeypatch.setattr(
+        scheduler, 'sglang_smg_mode', lambda model, *, backend_family: True
+    )
     monkeypatch.setattr(
         scheduler, 'ROUTER_DEFAULT_MEMORY', reserve_gib * 1024**3, raising=False
     )
@@ -270,22 +502,27 @@ async def test_find_candidate_does_not_mutate_the_model(harness):
 @pytest.mark.parametrize('managed', [False, True])
 @pytest.mark.parametrize('mode', ['external', 'hybrid', 'multi-port-external'])
 @pytest.mark.parametrize('port_range', ['40000-40003', '40000-40063'])
+@pytest.mark.parametrize('backend', [BackendEnum.VLLM, 'vendor-vllm'])
 async def test_pending_instance_keeps_its_port_mode_after_manual_dp_edit(
-    harness, monkeypatch, managed, mode, port_range
+    harness, monkeypatch, managed, mode, port_range, backend
 ):
     from uuid import uuid4
     from gpustack.policies.base import ModelInstanceScheduleCandidate
     from gpustack.scheduler import port_budget
-    from gpustack.schemas.models import DistributedServers
     from gpustack.schemas.port_reservations import WorkerPortAvailability
     from tests.utils.model import new_model_instance
 
     env = {'GPUSTACK_MANUAL_DP': '1' if managed else '0', 'OTHER': 'preserved'}
     model = _model(
+        backend=backend,
         backend_parameters=[f'--data-parallel-{mode}-lb', '--tp=2', '--dp=2'],
         env=env.copy(),
     )
+    backend_families = (
+        {backend: BackendEnum.VLLM} if backend != BackendEnum.VLLM else {}
+    )
     pending = new_model_instance(10, 'pending', model.id)
+    pending.backend = backend
     if managed:
         pending.distributed_servers = DistributedServers(workloads=[])
     worker = _admission_worker()
@@ -314,6 +551,7 @@ async def test_pending_instance_keeps_its_port_mode_after_manual_dp_edit(
         [worker],
         [pending],
         exclude_instance_id=pending.id,
+        backend_families=backend_families,
     )
 
     if managed and mode != 'hybrid' and port_range == '40000-40003':
@@ -376,7 +614,9 @@ async def test_pending_instance_keeps_gpu_count_validation_after_manual_dp_edit(
         vllm_resource_fit_selector, 'estimate_model_vram', AsyncMock(return_value=0)
     )
     monkeypatch.setattr(
-        vllm_resource_fit_selector, 'estimate_offloaded_lookup_bytes', lambda *_: 0
+        vllm_resource_fit_selector,
+        'estimate_offloaded_lookup_bytes',
+        lambda *_, **__: 0,
     )
     monkeypatch.setattr(
         scheduler, 'pick_highest_score_candidate', lambda found: next(iter(found), None)
@@ -447,6 +687,56 @@ async def test_the_router_uses_the_cpu_only_selector(harness):
     assert len(custom.seen) == 1
     assert custom.seen[0].cpu_only is True
     assert not harness.selectors["VLLMResourceFitSelector"].seen
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("mode", "router_backend"),
+    [
+        ("vllm-nixl", "vLLM Router"),
+        ("sglang-mooncake", "sgl-router"),
+        ("sglang-mooncake", "SGLang Model Gateway"),
+    ],
+)
+@pytest.mark.parametrize("pin_engine_gpus", [False, True])
+async def test_router_capacity_does_not_require_an_engine_worker(
+    harness, monkeypatch, mode, router_backend, pin_engine_gpus
+):
+    from gpustack.policies.base import WorkerFilterChain
+    from gpustack.schemas.inference_backend import InferenceBackend
+    from gpustack.schemas.models import GPUSelector
+    from gpustack.schemas.pd_mode_resolution import PDResolvedRole
+    from gpustack.schemas.runner_source import RunnerOverrideEntry
+    from tests.fixtures.workers.fixtures import linux_cpu_1
+
+    model = _pd_model()
+    worker = linux_cpu_1()
+    model.cluster_id = worker.cluster_id
+    model.disaggregation = DisaggregationSpec(mode=PDModeEnum(mode))
+    model.roles[-1].backend = router_backend
+    model._frozen_pd_router = PDResolvedRole(
+        backend=router_backend, command_source="recipe", image_source="role_catalog"
+    )
+    if pin_engine_gpus:
+        model.gpu_selector = GPUSelector(gpu_ids=["engine-node:cuda:0"])
+    monkeypatch.setattr(scheduler, "WorkerFilterChain", WorkerFilterChain)
+    monkeypatch.setattr(InferenceBackend, "all", AsyncMock(return_value=[]))
+    monkeypatch.setattr(RunnerOverrideEntry, "all", AsyncMock(return_value=[]))
+    with patch(
+        "gpustack.policies.worker_filters.backend_framework_filter.async_session"
+    ):
+        await scheduler.find_candidate(
+            None,
+            SimpleNamespace(cache_dir=None),
+            model,
+            [worker],
+            [],
+            role="router",
+        )
+
+    _, selector = _selected(harness)
+    assert selector.workers == [worker]
+    assert selector.model.gpu_selector is None
 
 
 @pytest.mark.asyncio
@@ -663,7 +953,15 @@ async def test_port_admission_filters_candidates_before_the_score_chain(
     order = []
 
     async def admit(
-        session, effective, requested_role, found, workers, instances, excluded
+        session,
+        effective,
+        requested_role,
+        found,
+        workers,
+        instances,
+        excluded,
+        *,
+        backend_family,
     ):
         assert found == candidates and requested_role == role
         order.append('ports')

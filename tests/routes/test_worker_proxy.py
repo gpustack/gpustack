@@ -11,17 +11,26 @@ non-streaming generation.
 import asyncio
 import json
 from contextlib import asynccontextmanager
+from types import SimpleNamespace
 from typing import AsyncIterator, List, Optional, Tuple, Union
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from aiohttp import ClientSession, web
 from fastapi import FastAPI, Request
 from httpx import ASGITransport, AsyncClient
+from starlette.middleware import Middleware
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
 from gpustack import envs
 from gpustack.api.auth import worker_proxy_auth
 from gpustack.api.exceptions import register_handlers
+from gpustack.gateway.utils import router_header_key
+from gpustack.logging import _ApplicationLogFormatter
 from gpustack.routes.worker import proxy as worker_proxy
+from gpustack.utils.model_instance_workers import ModelInstanceEndpoint
 from gpustack.utils.stall import stall_error_sse
 
 # Small enough to keep the suite fast, large enough not to be flaky on a loaded
@@ -180,6 +189,113 @@ def _build_worker_app(port: int, instance_id: Optional[int] = None) -> FastAPI:
         return await call_next(request)
 
     return app
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("trace_enabled", "steps", "expected_status", "error"),
+    [
+        (True, [(0, b"data: [DONE]\n\n")], 200, None),
+        (True, [(0, None)], 504, "504"),
+        (True, [(0, b"data: token\n\n"), (0, None)], 200, "timeout"),
+        (False, [(0, b"data: [DONE]\n\n")], 200, None),
+        (False, [(0, b"data: token\n\n"), (0, None)], 200, "timeout"),
+    ],
+)
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/v1/chat/completions",
+        "/v1-openai/chat/completions",
+        "/v2/rerank",
+        "/v1/complete",
+        "/v1/messages/count_tokens",
+    ],
+)
+async def test_worker_trace_reaches_engine_and_covers_proxy_stream(
+    monkeypatch, caplog, trace_enabled, steps, expected_status, error, path
+):
+    req_id = "Tenant-a/0012"
+    trace_id = "a" * 32
+    incoming_span_id = "b" * 16
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider(shutdown_on_exit=False)
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    app = _build_worker_app(9900, instance_id=7)
+    app.dependency_overrides.pop(worker_proxy_auth)
+    app.state.token = "worker-token"
+    app.state.config = SimpleNamespace(token="registration-token")
+    app.state.routed_target = ModelInstanceEndpoint(
+        42, 7, 1, 9900, instance_name="llm-7"
+    )
+    if trace_enabled:
+        app.user_middleware.append(
+            Middleware(worker_proxy.WorkerProxyTracingMiddleware)
+        )
+    tracer = provider.get_tracer(__name__)
+    app.state.inference_tracer = tracer if trace_enabled else None
+    monkeypatch.setattr(envs, "PROXY_TTFT_TIMEOUT", 0.02)
+    monkeypatch.setattr(envs, "PROXY_STREAM_IDLE_TIMEOUT", 0.02)
+
+    def body(_chunk_size):
+        assert not exporter.get_finished_spans()
+        return ScriptedBody(steps)
+
+    upstream = SimpleNamespace(
+        status=200,
+        headers={"content-type": "text/event-stream"},
+        content=SimpleNamespace(iter_chunked=body),
+        close=Mock(),
+    )
+    session = SimpleNamespace(request=AsyncMock(return_value=upstream))
+    app.state.http_client = app.state.http_client_no_proxy = session
+    incoming_traceparent = f"00-{trace_id}-{incoming_span_id}-01"
+    with tracer.start_as_current_span("extension"):
+        async with AsyncClient(
+            transport=ASGITransport(app), base_url="http://worker"
+        ) as client:
+            response = await client.post(
+                f"{path}?private=secret",
+                headers={
+                    "Authorization": "Bearer worker-token",
+                    router_header_key: "routed",
+                    "traceparent": incoming_traceparent,
+                    "x-request-id": req_id,
+                },
+            )
+    provider.shutdown()
+    assert response.status_code == expected_status
+    upstream.close.assert_called()
+    headers = session.request.await_args.kwargs["headers"]
+    assert headers["x-request-id"] == req_id
+    if error == "timeout":
+        assert response.content.endswith(stall_error_sse())
+        (record,) = (
+            record for record in caplog.records if "mid-stream" in record.getMessage()
+        )
+        exported = json.loads(_ApplicationLogFormatter("worker").format(record))
+        assert exported["request_id"] == req_id
+        assert exported["model_instance_id"] == 7
+        assert ("trace_id" in exported) is trace_enabled
+    spans = [s for s in exporter.get_finished_spans() if s.name != "extension"]
+    if not trace_enabled:
+        assert spans == []
+        assert headers["traceparent"] == incoming_traceparent
+        return
+    (span,) = spans
+    assert span.parent.span_id == int(incoming_span_id, 16)
+    assert span.attributes["gpustack.request_id"] == req_id
+    assert span.attributes["gpustack.model_instance_id"] == 7
+    assert span.attributes["gpustack.model_instance_name"] == "llm-7"
+    assert span.attributes["gpustack.model_id"] == 42
+    assert span.attributes["http.route"] == path
+    assert span.attributes["http.response.status_code"] == expected_status
+    assert span.attributes.get("error.type") == error
+    assert "secret" not in str(dict(span.attributes))
+    assert headers["traceparent"].split("-")[1:3] == [
+        trace_id,
+        f"{span.context.span_id:016x}",
+    ]
 
 
 @asynccontextmanager
@@ -589,6 +705,89 @@ def _consumed() -> asyncio.Event:
 
 class TestCancelOnClientDisconnect:
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("outcome", ["success", "error", "cancelled"])
+    async def test_disconnect_racing_watcher_cancellation_discards_only_success(
+        self, outcome
+    ):
+        listening = asyncio.Event()
+        discarded = []
+
+        async def disconnect_during_cancel():
+            listening.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                return {"type": "http.disconnect"}
+
+        async def work():
+            await listening.wait()
+            if outcome == "error":
+                raise RuntimeError("upstream failed")
+            if outcome == "cancelled":
+                raise asyncio.CancelledError()
+            return "upstream"
+
+        with pytest.raises(worker_proxy._ClientDisconnected):
+            await asyncio.wait_for(
+                worker_proxy._cancel_on_client_disconnect(
+                    _ScriptedReceive(disconnect_during_cancel),
+                    work(),
+                    _consumed(),
+                    discard=discarded.append,
+                ),
+                1,
+            )
+        assert discarded == (["upstream"] if outcome == "success" else [])
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("timing", ["once", "twice", "late_result"])
+    async def test_handler_cancellation_discards_completed_upstream(self, timing):
+        discarded = []
+        listening = asyncio.Event()
+        watcher_cancelled = asyncio.Event()
+        cancel_twice = timing != "once"
+
+        async def never_disconnects():
+            listening.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                if cancel_twice:
+                    watcher_cancelled.set()
+                    await asyncio.Event().wait()
+                raise
+
+        async def work():
+            await listening.wait()
+            task.cancel()
+            if timing == "late_result":
+                try:
+                    await asyncio.Event().wait()
+                except asyncio.CancelledError:
+                    pass
+            return "upstream"
+
+        task = asyncio.create_task(
+            worker_proxy._cancel_on_client_disconnect(
+                _ScriptedReceive(never_disconnects),
+                work(),
+                _consumed(),
+                discard=discarded.append,
+            )
+        )
+        try:
+            if cancel_twice:
+                await asyncio.wait_for(watcher_cancelled.wait(), 1)
+                task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task, 1)
+        finally:
+            if not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+        assert discarded == ["upstream"]
+
+    @pytest.mark.asyncio
     async def test_result_is_returned_while_client_stays(self):
         async def never_disconnects():
             await asyncio.sleep(STALL)
@@ -661,6 +860,44 @@ class TestCancelOnClientDisconnect:
         )
         assert result == "upstream"
         assert received == []
+
+
+@pytest.mark.asyncio
+async def test_stream_read_failure_closes_upstream_response():
+    body = ScriptedBody([(0, b"data: first\n\n"), (0, ConnectionResetError("reset"))])
+    upstream = SimpleNamespace(
+        status=200,
+        headers={"content-type": "text/event-stream"},
+        content=SimpleNamespace(iter_chunked=lambda size: body),
+        close=Mock(),
+    )
+    client = SimpleNamespace(request=AsyncMock(return_value=upstream))
+    app = _build_worker_app(12345)
+    app.state.http_client = client
+    app.state.http_client_no_proxy = client
+    messages = [{"type": "http.request", "body": b"{}", "more_body": False}]
+
+    async def receive():
+        if messages:
+            return messages.pop(0)
+        await asyncio.Event().wait()
+
+    request = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/proxy/v1/chat/completions",
+            "query_string": b"",
+            "headers": [],
+            "app": app,
+        },
+        receive,
+    )
+    request.state.x_target_port = "12345"
+    response = await worker_proxy.proxy("v1/chat/completions", request)
+    with pytest.raises(ConnectionResetError, match="reset"):
+        await _collect(response.body_iterator)
+    upstream.close.assert_called_once()
 
 
 @pytest.fixture
@@ -951,6 +1188,7 @@ async def test_tunnel_model_resolver_checks_identity_and_releases_session(
     worker = SimpleNamespace(
         id=1,
         ip='10.0.0.2',
+        state='ready',
         cluster_id=11,
         deleted_at=None,
         system_principal_id=9,
@@ -2099,3 +2337,60 @@ def test_hybrid_getter_checks_watch_worker_and_local_fences(hybrid_instance, cha
         )
         is None
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('upstream_status', [200, 405, 503])
+async def test_video_delete_is_forwarded_once_with_original_method_and_result(
+    upstream_status,
+):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, MagicMock
+
+    payload = {'id': 'native-video', 'deleted': upstream_status == 200}
+    upstream = SimpleNamespace(
+        status=upstream_status,
+        headers={'content-type': 'application/json'},
+        content=SimpleNamespace(
+            iter_chunked=lambda _: ScriptedBody([(0, json.dumps(payload).encode())])
+        ),
+        close=MagicMock(),
+    )
+    transport = SimpleNamespace(request=AsyncMock(return_value=upstream))
+    app = _build_worker_app(40000)
+    app.state.http_client = app.state.http_client_no_proxy = transport
+    async with AsyncClient(
+        transport=ASGITransport(app=app), base_url='http://worker'
+    ) as client:
+        result = await client.delete('/v1/videos/native-video?source=playground')
+    assert result.status_code == upstream_status
+    assert result.json() == payload
+    transport.request.assert_awaited_once()
+    forwarded = transport.request.await_args.kwargs
+    assert forwarded['method'] == 'DELETE'
+    assert (
+        forwarded['url']
+        == 'http://127.0.0.1:40000/v1/videos/native-video?source=playground'
+    )
+    upstream.close.assert_called()
+
+
+@pytest.mark.asyncio
+async def test_video_delete_still_requires_worker_proxy_authentication():
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    from fastapi import HTTPException
+
+    async def deny():
+        raise HTTPException(status_code=403, detail='Worker proxy credentials required')
+
+    app = _build_worker_app(40000)
+    app.dependency_overrides[worker_proxy_auth] = deny
+    upstream = SimpleNamespace(request=AsyncMock())
+    app.state.http_client = app.state.http_client_no_proxy = upstream
+    async with AsyncClient(
+        transport=ASGITransport(app=app), base_url='http://worker'
+    ) as client:
+        result = await client.delete('/v1/videos/native-video')
+    assert result.status_code == 403
+    upstream.request.assert_not_awaited()

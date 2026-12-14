@@ -36,7 +36,7 @@ By default, GPUStack estimates the VRAM requirement for the model instance based
 You can customize the parameters to fit your needs. The following vLLM parameters might be useful:
 
 - `--gpu-memory-utilization` (default: 0.9): The fraction of GPU memory to use for the model instance.
-- `--max-model-len`: Model context length. For large-context models, GPUStack automatically sets this parameter to `8192` to simplify model deployment, especially in resource constrained environments. You can customize this parameter to fit your needs.
+- `--max-model-len`: Model context length. During deployment evaluation in the UI, GPUStack automatically recommends a resource-aware default up to `131072` (using the model's native limit when `<= 131072` and memory allows, or stepping down through standard tiers `131072`, `65536`, `32768`, `16384`, and `8192` based on model architecture and available GPU memory) and pre-populates this parameter so you can review or customize it. When deploying via CLI/API without specifying `--max-model-len`, vLLM uses the model's native maximum context length.
 - `--tensor-parallel-size`: Number of tensor parallel replicas. By default, GPUStack sets this parameter given the GPU resources available and the estimation of the model's memory requirement. You can customize this parameter to fit your needs.
 
 For more details, please refer to [vLLM CLI Reference](https://docs.vllm.ai/en/stable/cli/serve/).
@@ -56,7 +56,7 @@ Please refer to the vLLM [documentation](https://docs.vllm.ai/en/stable/models/s
 - **Video Tasks**: Video generation and editing (e.g., `Wan2.2`)
 - **Audio Tasks**: Speech synthesis, voice cloning, and more (e.g., `Qwen3-TTS`)
 
-GPUStack integrates with vLLM-Omni to deliver a seamless experience for deploying and managing omni-modal models. When a model is deployed via the vLLM backend, GPUStack automatically detects whether it is omni-modal based on its metadata and sets the required parameters for vLLM-Omni.
+GPUStack integrates with vLLM-Omni to deliver a seamless experience for deploying and managing omni-modal models. When a model is deployed via the vLLM backend, GPUStack automatically detects whether it is omni-modal based on its metadata and sets the required parameters for vLLM-Omni. Deployments in the `video` category automatically receive `--omni`; the selected runner image must include a compatible vLLM-Omni installation.
 
 #### Distributed Inference Across Workers (Experimental)
 
@@ -108,7 +108,7 @@ By default, GPUStack estimates the VRAM requirement for the model instance based
 When needed, GPUStack also sets several parameters automatically for large-context models. Common SGLang parameters include:
 
 - `--mem-fraction-static` (default: `0.9`): The per-GPU allocatable VRAM fraction. The scheduler uses this value for resource matching and candidate selection. You can override it via the model's `backend_parameters`.
-- `--context-length`: Model context length. For large-context models, if the automatically estimated context length exceeds device capability, GPUStack sets this parameter to `8192` to simplify deployment in resource-constrained environments. You can customize this parameter as needed.
+- `--context-length`: Model context length. During deployment evaluation in the UI, GPUStack automatically recommends a resource-aware default up to `131072` (using the model's native limit when `<= 131072` and memory allows, or stepping down through standard tiers `131072`, `65536`, `32768`, `16384`, and `8192` based on model architecture and available GPU memory) and pre-populates this parameter so you can review or customize it. When deploying via CLI/API without specifying `--context-length`, SGLang uses the model's native maximum context length.
 - `--tp-size`: Tensor parallel size. When not explicitly provided, GPUStack infers and sets this parameter based on the selected GPUs.
 - `--pp-size`: Pipeline parallel size. In multi-node deployments, GPUStack determines a combination of `--tp-size` and `--pp-size` according to the model and cluster configuration.
 - Multi-node arguments: `--nnodes`, `--node-rank`, `--dist-init-addr`. When distributed inference is enabled, GPUStack injects these arguments to initialize multi-node communication.
@@ -119,7 +119,7 @@ For more details, please refer to [SGLang documentation](https://docs.sglang.ai/
 
 Please refer to the SGLang [documentation](https://docs.sglang.ai/supported_models/generative_models.html) for supported models.
 
-SGLang also supports image models. The ones we have verified include: Qwen-Image, Flux 1 Dev. For more information, please refer to the [SGLang Diffusion documentation](https://lmsys.org/blog/2025-11-07-sglang-diffusion/).
+SGLang Diffusion also supports image and video generation. Verified image models include Qwen-Image and Flux 1 Dev. Video-generation deployments use the `video` category; video understanding models remain in the `llm` category. See [Video generation](../integrations/inference-apis.md#video-generation) for the asynchronous job workflow. Reference-image and reference-video support depends on the selected model and engine version.
 
 ### Supported Features
 

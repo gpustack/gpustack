@@ -14,13 +14,76 @@ from typing import (
 )
 
 import aiohttp
+from fastapi import status
 
+from gpustack import envs
+from gpustack.observability.tracing import (
+    set_http_status,
+    worker_request_span,
+)
 from gpustack.schemas.workers import Worker
 from gpustack.utils.network import use_proxy_env_for_url
 
 logger = logging.getLogger(__name__)
 
 _TIMEOUT = 15
+_LOG_READ_IDLE_TIMEOUT = 120
+_DEFAULT_LOG_STREAM_IDLE_TIMEOUT = 1800
+
+
+def log_stream_idle_timeout_seconds() -> int:
+    """Idle read bound in seconds for a live log stream with no total deadline."""
+    return (
+        envs.PROXY_TIMEOUT
+        if envs.PROXY_TIMEOUT > 0
+        else _DEFAULT_LOG_STREAM_IDLE_TIMEOUT
+    )
+
+
+def build_log_stream_timeout(
+    follow: bool, timeout_seconds: Optional[int] = None
+) -> aiohttp.ClientTimeout:
+    """Build the worker-request timeout for a log endpoint.
+
+    Non-follow reads transfer a finite snapshot (possibly gigabytes over a slow
+    link), so they avoid a total deadline and bound only connect and read
+    stalls.
+
+    Follow reads with a positive ``timeout_seconds`` enforce that total
+    deadline. When ``timeout_seconds`` is ``0`` or omitted, a ``sock_read``
+    idle bound still reaps hung or silently partitioned workers instead of
+    holding the upstream connection indefinitely.
+    """
+    if not follow:
+        return aiohttp.ClientTimeout(
+            total=None,
+            sock_connect=5,
+            sock_read=_LOG_READ_IDLE_TIMEOUT,
+        )
+    if timeout_seconds and timeout_seconds > 0:
+        return aiohttp.ClientTimeout(total=timeout_seconds, sock_connect=5)
+    return aiohttp.ClientTimeout(
+        total=None,
+        sock_connect=5,
+        sock_read=log_stream_idle_timeout_seconds(),
+    )
+
+
+def format_log_stream_exception(
+    e: Exception, timeout: Optional[aiohttp.ClientTimeout]
+) -> Tuple[str, int]:
+    """Format a safe client-facing error message for a failed log stream."""
+    if not isinstance(e, TimeoutError):
+        msg = f"Unable to read logs: {type(e).__name__}"
+    else:
+        duration = ""
+        if timeout is not None:
+            if timeout.total is not None:
+                duration = f" ({timeout.total} seconds)"
+            elif timeout.sock_read is not None:
+                duration = f" (idle for {timeout.sock_read} seconds)"
+        msg = f"Log stream timed out{duration}. Please reopen the log page."
+    return f"\x1b[999;1H{msg}\n", status.HTTP_500_INTERNAL_SERVER_ERROR
 
 
 async def is_worker_reachable(
@@ -104,11 +167,10 @@ async def _request_to_worker(
     url = _build_url(worker, path)
     params = _convert_params(params)
 
+    proxy_address = worker.get_proxy_address()
     use_env_proxy = use_proxy_env_for_url(url)
     client = (
-        proxy_client
-        if use_env_proxy and worker.get_proxy_address() is None
-        else no_proxy_client
+        proxy_client if use_env_proxy and proxy_address is None else no_proxy_client
     )
 
     if client is None:
@@ -122,32 +184,36 @@ async def _request_to_worker(
 
     if timeout is None:
         timeout = aiohttp.ClientTimeout(total=_TIMEOUT, sock_connect=5)
-    resp = None
-    try:
-        resp = await client.request(
-            method=method,
-            url=url,
-            params=params,
-            data=data,
-            headers=req_headers,
-            timeout=timeout,
-            proxy=worker.get_proxy_address(),
-        )
-        if resp.status >= 400 and raise_on_error:
-            error_text = await resp.text()
-            raise aiohttp.ClientError(
-                f"Worker request failed: {worker.id} {method} {url} "
-                f"status={resp.status}, error={error_text}"
+    with worker_request_span(
+        req_headers, method, worker.id, proxy_address is not None
+    ) as span:
+        resp = None
+        try:
+            resp = await client.request(
+                method=method,
+                url=url,
+                params=params,
+                data=data,
+                headers=req_headers,
+                timeout=timeout,
+                proxy=proxy_address,
             )
-        yield resp
-    except aiohttp.ClientError:
-        raise
-    except Exception as e:
-        logger.error(f"Worker request failed: {worker.id} {method} {url}: {e}")
-        raise
-    finally:
-        if resp is not None:
-            resp.close()
+            set_http_status(span, resp.status, client=True)
+            if resp.status >= 400 and raise_on_error:
+                error_text = await resp.text()
+                raise aiohttp.ClientError(
+                    f"Worker request failed: {worker.id} {method} {url} "
+                    f"status={resp.status}, error={error_text}"
+                )
+            yield resp
+        except aiohttp.ClientError:
+            raise
+        except Exception as e:
+            logger.error(f"Worker request failed: {worker.id} {method} {url}: {e}")
+            raise
+        finally:
+            if resp is not None:
+                resp.close()
 
 
 async def request_to_worker(

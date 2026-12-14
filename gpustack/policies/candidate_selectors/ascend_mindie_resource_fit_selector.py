@@ -4,6 +4,7 @@ from typing import Dict, List, Optional, Tuple
 
 from gpustack_runtime.deployer.__utils__ import compare_versions
 
+from gpustack.utils.inference_backend import ScopedBackendFamilies
 from gpustack.policies.resource_view import ResourceView
 from gpustack.policies.base import (
     Allocatable,
@@ -55,8 +56,17 @@ class AscendMindIEResourceFitSelector(ScheduleCandidatesSelector):
         model_instances: List[ModelInstance],
         *,
         resource_view: ResourceView,
+        backend_family: Optional[str] = None,
+        families_by_owner: Optional[ScopedBackendFamilies] = None,
     ):
-        super().__init__(config, model, model_instances, resource_view=resource_view)
+        super().__init__(
+            config,
+            model,
+            model_instances,
+            resource_view=resource_view,
+            backend_family=backend_family,
+            families_by_owner=families_by_owner,
+        )
 
         # Diagnostic message to be set to the model instance.
         self._diagnostic_messages: List[str] = []

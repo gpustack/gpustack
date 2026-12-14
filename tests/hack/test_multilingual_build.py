@@ -816,6 +816,20 @@ def test_version_navigation_refuses_unsupported_material_bundle(tmp_path):
     assert not list(assets.glob("bundle.docs-*.min.js"))
 
 
+def _search_site(node: str, site: Path, language: str, queries):
+    worker_dir = site / "assets/javascripts/workers"
+    pattern = "search.ja.*.min.js" if language == "ja" else "search.*.min.js"
+    worker = next(worker_dir.glob(pattern))
+    script = (ROOT / "tests/fixtures/docs_search_worker.cjs").read_text()
+    result = subprocess.run(
+        [node, "-e", script, str(site), str(worker), json.dumps(queries)],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    return json.loads(result.stdout)
+
+
 @pytest.mark.parametrize(
     "language,queries",
     [
@@ -832,18 +846,83 @@ def test_new_language_workers_find_native_queries(
     output = multilingual_source / "site"
     builder.build_language(multilingual_source / "mkdocs.yml", output)
     site = output / language
-    worker = next((site / "assets/javascripts/workers").glob("search.*.min.js"))
     index = json.loads((site / "search/search_index.json").read_text())
     assert index["config"]["lang"] == [language]
     assert (site / f"assets/javascripts/lunr/min/lunr.{language}.min.js").is_file()
-    script = (ROOT / "tests/fixtures/docs_search_worker.cjs").read_text()
-    result = subprocess.run(
-        [node, "-e", script, str(site), str(worker), json.dumps(queries)],
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-    for query, matches in json.loads(result.stdout).items():
+    for query, matches in _search_site(node, site, language, queries).items():
         assert any(
             location.startswith("user-guide/guide/") for location in matches
         ), query
+
+
+@pytest.mark.parametrize("offline", [False, True])
+def test_language_workers_find_technical_identifiers(
+    multilingual_source, offline, monkeypatch
+):
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("Node.js is required to exercise the bundled browser worker")
+    monkeypatch.setenv("DOCS_COMMIT", "1234567890abcdef")
+    configuration = multilingual_source / "mkdocs.yml"
+    for language in i18n.LANGUAGES:
+        if language != "en":
+            shutil.copy2(
+                ROOT / f"docs-i18n/mkdocs/{language}.yml",
+                multilingual_source / f"docs-i18n/mkdocs/{language}.yml",
+            )
+        source = multilingual_source / (
+            "docs" if language == "en" else f"docs-i18n/{language}"
+        )
+        with (source / "user-guide/guide.md").open("a", encoding="utf-8") as guide:
+            guide.write(
+                "\nSet `GPUSTACK_KV_TRANSFER_IFNAME` for the cache service. "
+                "Check the memory configuration.\n"
+            )
+            if language == "ja":
+                guide.write("\nこれを確認します。\n")
+    if offline:
+        configuration = multilingual_source / "mkdocs.offline.yml"
+        configuration.write_text(
+            yaml.safe_dump(
+                {
+                    "INHERIT": "mkdocs.yml",
+                    "site_url": "",
+                    "extra": {"offline": True, "version": None},
+                    "hooks": [
+                        "hack/mkdocs_offline.py",
+                        "hack/mkdocs_i18n.py",
+                        "hack/mkdocs_multilingual.py",
+                    ],
+                }
+            )
+        )
+    output = multilingual_source / "site"
+    builder.build_language(configuration, output)
+    native_queries = {
+        "en": "Cluster",
+        "zh": "集群",
+        "ja": "言語モデル",
+        "ru": "управление",
+        "tr": "küme",
+    }
+    missing = []
+    for language, native_query in native_queries.items():
+        site = output / i18n.language_prefix(language)
+        queries = [
+            "GPUSTACK_KV_TRANSFER_IFNAME",
+            "gpustack_kv_transfer_ifname",
+            "GPUSTACK_KV_TRANSFER_IFNAM",
+            "cache service",
+            "service",
+            "memory",
+            "configuration",
+            native_query,
+        ]
+        if language == "ja":
+            queries.append("これ")
+        for query, matches in _search_site(node, site, language, queries).items():
+            if not any(
+                location.startswith("user-guide/guide/") for location in matches
+            ):
+                missing.append((language, query))
+    assert not missing

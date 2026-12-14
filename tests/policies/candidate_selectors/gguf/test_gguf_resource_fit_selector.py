@@ -1783,3 +1783,46 @@ async def test_gpu_layers_all_does_not_fall_back_to_partial_offload(
     assert [
         c.computed_resource_claim.offload_layers for c in candidates
     ] == expected_offload_layers
+
+
+def test_gguf_selector_validates_distributed_limit_with_families_by_owner():
+    from gpustack.schemas.models import BackendEnum, DistributedServers
+
+    worker = linux_nvidia_1_4090_24gx1()
+    existing_model = Model(
+        id=2,
+        name="custom-vllm-model",
+        source="local_path",
+        local_path="/models/custom",
+        backend="vendor-vllm",
+        owner_principal_id=7,
+    )
+    existing_instance = ModelInstance(
+        id=20,
+        name="custom-vllm-inst",
+        model_id=2,
+        model_name="custom-vllm-model",
+        worker_id=worker.id,
+        state=ModelInstanceStateEnum.RUNNING,
+        backend="vendor-vllm",
+        distributed_servers=DistributedServers(
+            subordinate_workers=[ModelInstanceSubordinateWorker(worker_id=99)]
+        ),
+    )
+    existing_instance.model = existing_model
+    gguf_model = new_model(
+        1,
+        "test-gguf",
+        1,
+        "Meta-Llama-3-70B-Instruct-GGUF",
+        huggingface_filename="*Q4_K_M*.gguf",
+    )
+
+    selector = GGUFResourceFitSelector(
+        gguf_model,
+        [existing_instance],
+        resource_view=ResourceView([existing_instance]),
+        families_by_owner={7: {"vendor-vllm": BackendEnum.VLLM}},
+    )
+
+    assert selector._validate_distributed_limit_per_worker(worker) is True

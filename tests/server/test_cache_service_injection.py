@@ -20,7 +20,14 @@ from gpustack.schemas.cache_services import (
     CacheServiceInstance,
     CacheServiceStateEnum,
 )
-from gpustack.schemas.models import ExtendedKVCacheConfig, KVCacheModeEnum
+from gpustack.schemas.inference_backend import InferenceBackend, VersionConfigDict
+from gpustack.schemas.models import (
+    BackendEnum,
+    ExtendedKVCacheConfig,
+    KVCacheModeEnum,
+    RoleSpec,
+    role_effective_model,
+)
 from gpustack.server.cache_services import (
     resolve_instance_cache_config,
     resolve_instance_cache_config_safe,
@@ -169,6 +176,106 @@ async def test_resolve_injects_for_running_managed_instance():
     assert snapshot.args[0] == "--kv-transfer-config"
     assert '"lmcache.mp.host":"tcp://10.0.0.5"' in snapshot.args[1]
     assert '"lmcache.mp.port":9000' in snapshot.args[1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "family,version,shared_argument",
+    [
+        (BackendEnum.VLLM, "0.26.0", "--kv-transfer-config"),
+        (BackendEnum.VLLM, None, "--kv-transfer-config"),
+        (BackendEnum.SGLANG, "0.5.13", "--enable-lmcache"),
+        (BackendEnum.VLLM, "nightly", "--kv-transfer-config"),
+        (BackendEnum.VLLM, "0.20.0", "--kv-transfer-config"),
+        (BackendEnum.VLLM, "0.23.0-custom", "--kv-transfer-config"),
+        (BackendEnum.SGLANG, "26.0.0", "--enable-lmcache"),
+    ],
+)
+async def test_scoped_role_family_resolves_and_supplies_worker_cache_arguments(
+    monkeypatch, family, version, shared_argument
+):
+    from gpustack.worker.backends.sglang import SGLangServer
+    from gpustack.worker.backends.vllm import VLLMServer
+
+    model = shared_cache_model()
+    model.backend = BackendEnum.VLLM
+    model.owner_principal_id = 42
+    model.roles = [
+        RoleSpec(
+            name="prefill",
+            backend="community-engine",
+            backend_version=version,
+            image_name="community/engine:custom" if version else None,
+        ),
+        RoleSpec(name="decode", extended_kv_cache=ExtendedKVCacheConfig(enabled=False)),
+    ]
+    definitions = AsyncMock(
+        return_value=[
+            InferenceBackend(
+                backend_name="community-engine",
+                backend_family=family,
+                owner_principal_id=42,
+                default_version="0.26.0",
+                version_configs=VersionConfigDict.model_validate(
+                    {"0.26.0": {"image_name": "community/engine:custom"}}
+                ),
+            ),
+            InferenceBackend(
+                backend_name="community-engine",
+                backend_family=(
+                    BackendEnum.VLLM
+                    if family == BackendEnum.SGLANG
+                    else BackendEnum.SGLANG
+                ),
+                owner_principal_id=99,
+            ),
+        ]
+    )
+    monkeypatch.setattr(InferenceBackend, "cached_all", definitions)
+    worker = SimpleNamespace(
+        id=2,
+        ip="10.0.0.5",
+        deleted_at=None,
+        status=SimpleNamespace(gpu_devices=[SimpleNamespace(type="cuda")]),
+    )
+    with patch_lookups(managed_cache_service()):
+        snapshot = await resolve_instance_cache_config(
+            MagicMock(), model, worker=worker, role="prefill"
+        )
+        assert (
+            await resolve_instance_cache_config(
+                MagicMock(), model, worker=worker, role="decode"
+            )
+            is None
+        )
+
+    assert model.backend == BackendEnum.VLLM
+    assert model.roles[0].backend == "community-engine"
+    assert model.roles[0].backend_version == version
+    assert definitions.await_count == 1
+    server_class = VLLMServer if family == BackendEnum.VLLM else SGLangServer
+    server = server_class.__new__(server_class)
+    server._model = role_effective_model(model, "prefill")
+    server._model_instance = SimpleNamespace(cache_config=snapshot)
+    server.inference_backend = definitions.return_value[0]
+    image, selected_version = server._resolve_image()
+    assert image == "community/engine:custom"
+    assert selected_version == ("0.26.0" if version is None else None)
+    assert server._resolved_image_dependencies is None
+    args = (
+        server._build_extended_kv_cache_arguments(None)
+        if family == BackendEnum.VLLM
+        else server._get_hicache_arguments()
+    )
+    if shared_argument:
+        assert snapshot.injected
+        assert snapshot.env == {"PYTHONHASHSEED": "0"}
+        assert shared_argument in args
+        assert args == snapshot.args
+    else:
+        assert not snapshot.injected
+        assert "cannot verify" in snapshot.reason.lower()
+        assert not args
 
 
 @pytest.mark.asyncio
@@ -551,10 +658,33 @@ def disaggregated_shared_cache_model(backend_version):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "version", ["0.24.1", "0.25.3", "0.26.0", "0.25.3-custom", None]
+    "backend,version",
+    [
+        (BackendEnum.VLLM, "0.24.1"),
+        (BackendEnum.VLLM, "0.25.3"),
+        (BackendEnum.VLLM, "0.26.0"),
+        (BackendEnum.VLLM, "0.25.3-custom"),
+        (BackendEnum.VLLM, None),
+        ("community-vllm", "nightly"),
+    ],
 )
-async def test_pd_explicit_engine_ranges_do_not_drop_requested_cache(version):
+async def test_pd_explicit_engine_ranges_do_not_drop_requested_cache(
+    monkeypatch, backend, version
+):
     model = disaggregated_shared_cache_model(version)
+    model.backend = backend
+    if backend != BackendEnum.VLLM:
+        monkeypatch.setattr(
+            InferenceBackend,
+            "cached_all",
+            AsyncMock(
+                return_value=[
+                    InferenceBackend(
+                        backend_name=backend, backend_family=BackendEnum.VLLM
+                    )
+                ]
+            ),
+        )
     with patch_lookups(managed_cache_service()):
         snapshot = await resolve_instance_cache_config(
             MagicMock(),

@@ -469,6 +469,28 @@ class TestBuildCommandArgs:
         ):
             assert args[args.index(flag) + 1] == expected
 
+    @pytest.mark.parametrize(
+        "warmup,cooldown,expected",
+        [
+            (None, None, {}),
+            (0, 0, {}),
+            (0, 0.25, {"--cooldown": {"percent": 0.25, "mode": "requests"}}),
+            (2, 0, {"--warmup": {"value": 2, "mode": "requests"}}),
+        ],
+    )
+    def test_only_enabled_transient_phases_are_forwarded(
+        self, warmup, cooldown, expected
+    ):
+        args = BenchmarkRunner._build_command_args(
+            self._runner(warmup=warmup, cooldown=cooldown)
+        )
+
+        assert {
+            flag: json.loads(args[args.index(flag) + 1])
+            for flag in ("--warmup", "--cooldown")
+            if flag in args
+        } == expected
+
     def test_max_error_rate_is_forwarded_only_when_guidellm_accepts_it(self):
         # guidellm's MaxErrorRateConstraint takes a fraction in (0, 1) and rejects
         # the endpoints. 1.0 ("tolerate everything") used to be forwarded verbatim
@@ -993,11 +1015,12 @@ class _Rep:
         ]
 
     def to_metrics(self):
-        return SimpleNamespace(
+        return bm_schemas.BenchmarkMetrics(
             tokens_per_second_mean=self._tps,
             time_to_first_token_mean=self._ttft,
             inter_token_latency_mean=self._tpot,
             request_total=self._total,
+            request_successful=self._successful,
             request_errored=self._errored,
             request_incomplete=self._incomplete,
         )
@@ -1154,6 +1177,52 @@ class TestCollectResultsResilience:
         mgr = _bare_manager(tmp_path)
         assert mgr._collect_results(b).report is worst
 
+    def test_collects_request_counts_without_dumping_metrics(
+        self, tmp_path, monkeypatch
+    ):
+        benchmark = self._benchmark(tmp_path, 2)
+        healthy = _Rep(20)
+        failed = _Rep(10, errored=1, successful=99)
+        self._patch_loader(monkeypatch, {"5__p0.json": healthy, "5__p1.json": failed})
+
+        def unexpected_dump(*args, **kwargs):
+            pytest.fail("request accounting should not serialize the report")
+
+        monkeypatch.setattr(bm_schemas.BenchmarkMetrics, "model_dump", unexpected_dump)
+
+        collected = _bare_manager(tmp_path)._collect_results(benchmark)
+
+        assert collected.loaded == 2
+        assert collected.report is failed
+
+    def test_multi_point_metrics_preserve_representative_termination(
+        self, tmp_path, monkeypatch
+    ):
+        benchmark = self._benchmark(tmp_path, 1)
+        termination = {"reason": "min_requests", "cancelled_at_boundary": 8}
+        selected = _point(
+            2,
+            20,
+            1,
+            total=65,
+            ok=54,
+            request_incomplete=11,
+            raw_metrics={"termination": termination},
+        )
+        report = SimpleNamespace(
+            to_results=lambda **_kwargs: [_point(1, 10, 1), selected],
+            to_metrics=lambda: bm_schemas.BenchmarkMetrics(tokens_per_second_mean=20),
+        )
+        self._patch_loader(monkeypatch, {"5__p0.json": report})
+
+        collected = _bare_manager(tmp_path)._collect_results(benchmark)
+
+        assert collected.metrics.request_total == 65
+        assert collected.metrics.raw_metrics == {
+            "benchmarks": [{"termination": termination}],
+            "termination": termination,
+        }
+
     def test_saturation_probe_is_a_trailing_row_not_a_ramp_point(
         self, tmp_path, monkeypatch
     ):
@@ -1261,7 +1330,7 @@ class TestTerminalSyncRobustness:
         calls = {"metrics": 0}
 
         class _Httpx:
-            def post(self, url, json=None):
+            def post(self, url, json=None, params=None):
                 if "/metrics" in url:
                     calls["metrics"] += 1
                     if calls["metrics"] < 3:
@@ -2236,6 +2305,71 @@ class TestTerminalSyncReportsLostPoints:
         )
 
 
+@pytest.mark.parametrize("with_results", [True, False])
+def test_terminal_failure_log_accounts_for_sampling_cancellations(
+    with_results, monkeypatch
+):
+    from gpustack.worker.schemas.benchmark_runner import GenerativeRequestStats
+
+    termination = {"reason": "min_requests", "cancelled_at_boundary": 8}
+    point = _point(
+        1,
+        5,
+        1,
+        total=65,
+        ok=54,
+        request_incomplete=11,
+        request_errored=0,
+        raw_metrics={"termination": termination},
+    )
+    metrics = bm_schemas.BenchmarkMetrics(
+        request_total=65,
+        request_successful=54,
+        request_errored=0,
+        request_incomplete=11,
+        raw_metrics={"benchmarks": [{"termination": termination}]},
+    )
+    sample = GenerativeRequestStats.model_validate(
+        {
+            "request_id": "interrupted",
+            "info": {"status": "cancelled", "error": "upstream interrupted"},
+            "input_metrics": {},
+            "output_metrics": {},
+        }
+    )
+    log_messages = []
+    state_messages = []
+    mgr = _bare_manager()
+    mgr._collect_results = lambda _b: CollectedResults(
+        results=[point] if with_results else [],
+        metrics=metrics,
+        report=None,
+        loaded=1,
+        skipped=0,
+    )
+    mgr._load_request_samples = lambda _r, limit=None: ([], [sample])
+    mgr._append_benchmark_log = lambda _b, message: log_messages.append(message)
+    mgr._update_benchmark_state_sync = lambda _id, **kwargs: state_messages.append(
+        kwargs["state_message"]
+    )
+    mgr._post_metrics_and_results = lambda *_args: None
+    mgr._write_best_points_and_validity = lambda *_args: None
+
+    def unexpected_dump(*args, **kwargs):
+        pytest.fail("request accounting should not serialize the report")
+
+    monkeypatch.setattr(bm_schemas.BenchmarkMetrics, "model_dump", unexpected_dump)
+
+    mgr._sync_benchmark_metrics(SimpleNamespace(id=1, name="partial"))
+
+    assert "errored=0, incomplete=3" in state_messages[0]
+    assert "upstream interrupted" in log_messages[0]
+    assert (
+        "total=65 successful=54 errored=0 incomplete=3 cancelled_at_boundary=8"
+        in log_messages[0]
+    )
+
+
 class TestAllSloThresholdsReachTheRunner:
     """SLO_THRESHOLDS is the single source of truth. The runner used to keep its own
     hand-written copy of the nine flags, so a threshold added to the model but not to
@@ -2276,7 +2410,7 @@ class TestResultsUploadIsTreatedLikeMetrics:
         calls = {"metrics": 0, "results": 0}
 
         class _Httpx:
-            def post(self, url, json=None):
+            def post(self, url, json=None, params=None):
                 key = "metrics" if url.endswith("/metrics") else "results"
                 calls[key] += 1
                 if key == fail_on and calls[key] <= fail_times:
@@ -2304,7 +2438,7 @@ class TestResultsUploadIsTreatedLikeMetrics:
         payloads = {}
 
         class HttpClient:
-            def post(self, url, json):
+            def post(self, url, json, params=None):
                 payloads[url] = json
                 return object()
 
@@ -2883,6 +3017,41 @@ def _itl_kwargs(metrics):
     return GenerativeBenchmarksReport._point_metrics_kwargs(
         SimpleNamespace(metrics=metrics)
     )
+
+
+def test_worker_report_upload_keeps_per_stage_image_workload(tmp_path):
+    from gpustack.schemas.benchmark import BenchmarkResultCreate
+    from gpustack.worker.schemas.benchmark_runner import (
+        GenerativeBenchmarksReport,
+        SchedulerMetrics,
+    )
+
+    image_data = {
+        "generator_version": "tiled_rgb_v1",
+        "seed": 42,
+    }
+    point = {
+        "config": {"strategy": {"type_": "constant", "rate": 2}},
+        "scheduler_metrics": {key: 100.0 for key in SchedulerMetrics.model_fields},
+        "metrics": _metrics().model_dump(),
+        "start_time": 100.0,
+        "end_time": 106.0,
+        "duration": 6.0,
+        "request_modalities": {
+            "image": {"request_total": 4, "request_successful": 3, "image_count": 8},
+            "text": {"request_total": 6, "request_successful": 6},
+        },
+        "image_workload": image_data,
+    }
+    file = tmp_path / "image-stage.json"
+    file.write_text(json.dumps({"benchmarks": [point]}))
+    report = GenerativeBenchmarksReport.load_file(str(file))
+    result = BenchmarkResultCreate.model_validate(report.to_results()[0])
+
+    assert result.rate == 2
+    assert result.raw_metrics["image_workload"] == image_data
+    assert result.raw_metrics["request_modalities"]["image"]["image_count"] == 8
+    assert result.raw_metrics["request_modalities"]["text"]["request_successful"] == 6
 
 
 class TestMeasuredItlMapping:

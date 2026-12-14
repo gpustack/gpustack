@@ -145,7 +145,7 @@ def _gpu_vendors(config: TemplateConfig) -> List[str]:
         {
             runtime.value
             for runtime in config.runtimes or []
-            if runtime != ManufacturerEnum.UNKNOWN
+            if runtime.value in CANONICAL_GPU_VENDORS
         }
     )
 
@@ -231,6 +231,10 @@ def build_chart_values(config: TemplateConfig) -> Dict[str, Any]:
     if data_dir:
         values["worker"]["dataDir"] = data_dir
 
+    trace_endpoint = config.env.get("GPUSTACK_TRACE_OTLP_ENDPOINT")
+    if trace_endpoint:
+        values["tracing"] = {"endpoint": trace_endpoint}
+
     # Explicit even when empty: the chart's default references the canonical
     # Secret it would otherwise create, and with `create: false` that would
     # leave every pod pointing at a Secret nobody made.
@@ -272,7 +276,13 @@ def build_chart_values(config: TemplateConfig) -> Dict[str, Any]:
             "imageNamespace"
         ] = config.container_namespace
 
-    operator_image = k8s_options.operator_image if k8s_options else None
+    # The resolved reference the bootstrap Job runs, not the raw
+    # ``k8s_options.operator_image``: the Job's image prefixes the cluster's
+    # ``system_default_container_registry`` (which may carry a project path,
+    # e.g. ``registry.example.com/harbor-project``), and resolving the chart's
+    # copy from anything else puts the installer and the operator it installs
+    # on different images.
+    operator_image = config.operator_image
     if operator_image:
         image_registry, image_repository, image_tag = split_image_reference(
             operator_image
@@ -294,9 +304,12 @@ def build_chart_values(config: TemplateConfig) -> Dict[str, Any]:
         }
         values["gpustack-operator"]["image"] = operator_values
         if image_registry:
-            values["gpustack-operator"].setdefault("global", {})[
-                "imageRegistry"
-            ] = image_registry
+            # Assign, not setdefault: the worker image's registry was mirrored
+            # above only as a fallback, and an operator reference that names
+            # its own registry is the more specific fact about where that image
+            # lives.
+            values["gpustack-operator"].setdefault("global", {})
+            values["gpustack-operator"]["global"]["imageRegistry"] = image_registry
 
     merged = _merge_helm_values(
         values, k8s_options.helm_values if k8s_options else None
@@ -310,8 +323,13 @@ def build_chart_values(config: TemplateConfig) -> Dict[str, Any]:
 # worker — see `gpustack.canonicalVendorOrder` in the chart's `_helper.tpl`,
 # which `tests/k8s/test_chart_values.py` checks this against rather than
 # trusting the two copies to stay in step.
+#
+# Exclude `UNKNOWN` (no-GPU sentinel) and `INTEL` (the chart has no DaemonSet
+# template for Intel GPUs; its PCI vendor ID is shared with non-GPU devices).
 CANONICAL_GPU_VENDORS = frozenset(
-    runtime.value for runtime in ManufacturerEnum if runtime != ManufacturerEnum.UNKNOWN
+    runtime.value
+    for runtime in ManufacturerEnum
+    if runtime not in (ManufacturerEnum.UNKNOWN, ManufacturerEnum.INTEL)
 )
 
 

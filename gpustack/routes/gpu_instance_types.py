@@ -241,6 +241,7 @@ async def get_gpu_instance_types(
                 fields=fields,
                 fuzzy_fields=fuzzy_fields,
                 visibility_filter=_make_instance_type_visibility_filter(allowed_ids),
+                send_delete_for_previously_delivered=True,
             ),
             media_type="text/event-stream",
         )

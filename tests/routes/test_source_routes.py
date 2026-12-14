@@ -17,6 +17,7 @@ import httpx
 import pytest
 import pytest_asyncio
 import yaml
+from fastapi import FastAPI
 from gpustack_runner.runner import Runner
 from pydantic import ValidationError
 from sqlalchemy import event as sa_event, select
@@ -49,7 +50,13 @@ from gpustack.schemas.inference_backend_source import (
     reconcile_backend,
 )
 from gpustack.schemas.models import BackendEnum, BackendSourceEnum, Model, SourceEnum
-from gpustack.schemas import runner_source
+from gpustack.schemas import role_images, router_source, runner_source
+from gpustack.schemas.router_source import (
+    CUSTOM_ROUTER_SOURCE_NAME,
+    RouterImageSource,
+    RouterOverrideEntry,
+    reconcile_router_overrides,
+)
 from gpustack.schemas.runner_source import (
     CUSTOM_RUNNER_SOURCE_NAME,
     InferenceRunnerSource,
@@ -57,6 +64,7 @@ from gpustack.schemas.runner_source import (
     reconcile_runner_overrides,
 )
 from gpustack.server import controllers
+from gpustack.server.db import get_session
 from gpustack.server.sources import core as core_module
 from gpustack.server.sources import probe as probe_module
 from gpustack.server.sources import routes as routes_module
@@ -99,6 +107,7 @@ _REAL_ASYNC_CLIENT = httpx.AsyncClient
 _COMMUNITY_BACKEND_SPEC = inference_backend.COMMUNITY_BACKEND_SPEC
 _CATALOG_SPEC = model_sets.CATALOG_SOURCE_SPEC
 _BUILTIN_BACKEND_SPEC = inference_backend.BUILTIN_BACKEND_SPEC
+_ROUTER_SPEC = ota_sources.ROUTER_SOURCE_SPEC
 _CACHE_PROVIDER_SPEC = cache_providers.CACHE_PROVIDER_SOURCE_SPEC
 
 # The document the faked URL fetch returns; a URL-based helper sets it per write.
@@ -281,6 +290,62 @@ class TestCatalogSourceConfig:
     async def session(self):
         async with _make_source_session(CatalogSource, CatalogModelEntry) as session:
             yield session
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("source_type", [SourceTypeEnum.FILE, SourceTypeEnum.URL])
+    async def test_experimental_marker_round_trips_with_stable_id(
+        self, session, monkeypatch, source_type
+    ):
+        document = yaml.safe_load(_catalog("Example"))
+        model_set = document["model_sets"][0]
+        legacy_entry = await CatalogModelEntry.create(
+            session,
+            CatalogModelEntry(kind="model_set", name="Example", payload=model_set),
+        )
+        entry_id = legacy_entry.id
+
+        app = FastAPI()
+        app.include_router(model_sets.router, prefix="/v2/model-sets")
+        app.dependency_overrides[get_session] = lambda: session
+        if source_type == SourceTypeEnum.URL:
+            _install_fake_url_fetch(monkeypatch)
+
+        async with _REAL_ASYNC_CLIENT(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+
+            async def assert_marker(expected):
+                response = await client.get("/v2/model-sets")
+                assert response.status_code == 200
+                (item,) = response.json()["items"]
+                assert item["id"] == entry_id
+                assert item["experimental"] is expected
+
+            await assert_marker(None)
+            for fields, expected in [
+                ({"experimental": True}, True),
+                ({"experimental": False}, False),
+                ({}, None),
+                ({"experimental": None}, None),
+            ]:
+                document["model_sets"] = [{**model_set, **fields}]
+                content = yaml.safe_dump(document)
+                if source_type == SourceTypeEnum.FILE:
+                    upsert = _upsert(source_type=source_type, content=content)
+                else:
+                    monkeypatch.setitem(_REMOTE, "doc", content)
+                    upsert = _upsert(
+                        source_type=source_type, url="https://example.com/c.yaml"
+                    )
+                config = await update_source_config(session, _CATALOG_SPEC, upsert)
+                (stored_set,) = yaml.safe_load(config.custom.content)["model_sets"]
+                assert stored_set.get("experimental") is expected
+                await _catalog_materialized(session)
+                entry = await CatalogModelEntry.one_by_id(session, entry_id)
+                assert entry is not None
+                assert entry.payload["experimental"] is expected
+                assert "experimental" not in entry.payload["specs"][0]
+                await assert_marker(expected)
 
     @pytest.mark.asyncio
     async def test_a_record_this_version_cannot_read_is_named_on_the_way_in(
@@ -925,6 +990,56 @@ class TestBackendSourceConfig:
         _install_fake_url_fetch(monkeypatch)
 
     @pytest.mark.asyncio
+    async def test_family_refresh_preserves_deployed_backend_identity(self, session):
+        document = yaml.safe_load(_backends("my-community", "v1"))
+        document[0]["backend_family"] = "vLLM"
+        await _configure_community(session, yaml.safe_dump(document))
+        await _materialize_backends(session)
+        backend = await InferenceBackend.one_by_field(
+            session, "backend_name", "my-community"
+        )
+        assert backend.backend_family is BackendEnum.VLLM
+        backend_id = backend.id
+        await _deploy(session, "model-a", "my-community", "v1")
+
+        del document[0]["backend_family"]
+        for fields, expected in [
+            ({}, None),
+            ({"backend_family": "SGLang"}, BackendEnum.SGLANG),
+            ({"backend_family": None}, None),
+        ]:
+            document[0].update(fields)
+            _REMOTE["doc"] = yaml.safe_dump(document)
+            await reload_source_config(session, _COMMUNITY_BACKEND_SPEC, None)
+            assert yaml.safe_load(await _configured_content(session)) == document
+            await _materialize_backends(session)
+            backend = await InferenceBackend.one_by_id(session, backend_id)
+            assert backend.backend_family is expected
+            assert backend.backend_name == "my-community"
+            assert backend.backend_source is BackendSourceEnum.COMMUNITY
+            assert backend.version_configs.root["v1"].image_name == "img:v1"
+
+    @pytest.mark.asyncio
+    async def test_url_source_skips_only_the_card_with_an_unknown_family(self, session):
+        document = yaml.safe_load(_backends("my-community", "v1"))
+        document.extend(yaml.safe_load(_backends("future", "v2")))
+        document[0]["backend_family"] = "vLLM"
+        document[1]["backend_family"] = "TensorRT-LLM"
+
+        await _configure_community(session, yaml.safe_dump(document))
+        assert yaml.safe_load(await _configured_content(session)) == document
+        await _materialize_backends(session)
+
+        valid = await InferenceBackend.one_by_field(
+            session, "backend_name", "my-community"
+        )
+        assert valid.backend_family is BackendEnum.VLLM
+        assert (
+            await InferenceBackend.one_by_field(session, "backend_name", "future")
+            is None
+        )
+
+    @pytest.mark.asyncio
     async def test_a_source_write_that_would_take_away_a_version_in_use_is_rejected(
         self, session
     ):
@@ -1366,7 +1481,10 @@ class TestSourceProbe:
     @pytest_asyncio.fixture
     async def session(self):
         async with _make_source_session(
-            CatalogSource, InferenceBackendSource, InferenceRunnerSource
+            CatalogSource,
+            InferenceBackendSource,
+            InferenceRunnerSource,
+            RouterImageSource,
         ) as session:
             yield session
 
@@ -1421,6 +1539,7 @@ class TestSourceProbe:
         assert status.ota_server_url == "https://ota.gpustack.ai/latest"
         assert status.kinds["catalog"].filename == "model-catalog-modelscope.yaml"
         assert status.kinds["built-in-backend"].filename == "runner.py.json"
+        assert status.kinds["router"].filename == "router.py.json"
         assert status.kinds["catalog"].source_type == SourceTypeEnum.OFFICIAL
         assert status.kinds["catalog"].official_masked is False
         assert status.kinds["catalog"].auto_update_hours == 12
@@ -1616,7 +1735,11 @@ class TestSourceProbe:
         # The index serves every kind, but only this one's document was taken —
         # and the siblings have no row at all.
         assert requested == ["index.yaml", "model-catalog-modelscope.yaml"]
-        for source_cls in (InferenceBackendSource, InferenceRunnerSource):
+        for source_cls in (
+            InferenceBackendSource,
+            InferenceRunnerSource,
+            RouterImageSource,
+        ):
             assert (
                 await source_cls.one_by_field(session, "name", OFFICIAL_SOURCE_NAME)
                 is None
@@ -1867,3 +1990,209 @@ class TestCacheProviderSourceConfig:
         assert "LMCache" in [
             provider.name for provider in await get_cache_providers(session)
         ]
+
+
+# --- router source (/v2/ota-sources/router) ---------------------------------
+
+
+def _router_document(*versions: str) -> str:
+    return json.dumps(
+        [
+            {
+                "service": "vllm-router",
+                "service_version": version,
+                "variant": "",
+                "platform": "linux/amd64",
+                "docker_image": f"gpustack/mirrored-vllm-router:v{version}",
+                "image_manifest_digest": "sha256:" + "a" * 64,
+            }
+            for version in versions
+        ]
+    )
+
+
+async def _configure_router(session, document: str, auto_update_hours: int = 0):
+    _REMOTE["doc"] = document
+    return await update_source_config(
+        session,
+        _ROUTER_SPEC,
+        _upsert(
+            source_type=SourceTypeEnum.URL,
+            url="https://example.com/router.py.json",
+            auto_update_hours=auto_update_hours,
+        ),
+    )
+
+
+async def _materialize_routers(session) -> None:
+    await gather_and_merge(session, RouterImageSource, reconcile_router_overrides)
+
+
+async def _deploy_pd_router(session, name: str, version: str) -> Model:
+    from gpustack.schemas.models import DisaggregationSpec, RoleSpec
+
+    return await Model.create(
+        session,
+        Model(
+            name=name,
+            source=SourceEnum.HUGGING_FACE,
+            huggingface_repo_id="org/m",
+            cluster_id=1,
+            replicas=1,
+            backend=BackendEnum.VLLM.value,
+            disaggregation=DisaggregationSpec(mode="vllm-nixl"),
+            roles=[
+                RoleSpec(
+                    name="router",
+                    backend="vLLM Router",
+                    backend_version=version,
+                )
+            ],
+        ),
+    )
+
+
+class TestRouterSourceConfig:
+    @pytest_asyncio.fixture
+    async def session(self):
+        async with _make_source_session(
+            RouterImageSource,
+            RouterOverrideEntry,
+            InferenceRunnerSource,
+            RunnerOverrideEntry,
+            Model,
+        ) as session:
+            yield session
+
+    @pytest.fixture(autouse=True)
+    def _fakes(self, monkeypatch):
+        _install_fake_url_fetch(monkeypatch)
+        embedded = router_source.role_images_from_router_json(
+            _router_document("0.1.16")
+        )
+        monkeypatch.setattr(role_images, "embedded_role_images", lambda: embedded)
+
+    @pytest.mark.asyncio
+    async def test_router_source_get_put_reload_delete_and_url_only(self, session):
+        assert (await get_source_config(session, _ROUTER_SPEC)).custom is None
+
+        # FILE source is rejected (URL-only).
+        with pytest.raises(BadRequestException) as rejected:
+            await update_source_config(
+                session,
+                _ROUTER_SPEC,
+                _upsert(
+                    source_type=SourceTypeEnum.FILE,
+                    content=_router_document("0.1.17"),
+                ),
+            )
+        assert "'url'" in rejected.value.message
+
+        # PUT custom URL stores normalized document.
+        config = await _configure_router(
+            session, _router_document("0.1.17"), auto_update_hours=6
+        )
+        assert config.custom is not None
+        assert config.custom.url == "https://example.com/router.py.json"
+        assert config.custom.auto_update_hours == 6
+        stored = await RouterImageSource.one_by_field(
+            session, "name", CUSTOM_ROUTER_SOURCE_NAME
+        )
+        assert stored is not None
+
+        # Reload with unchanged content -> changed=False; with new content -> changed=True.
+        assert (
+            await reload_source_config(session, _ROUTER_SPEC, None)
+        ).changed is False
+        _REMOTE["doc"] = _router_document("0.1.18")
+        reloaded = await reload_source_config(session, _ROUTER_SPEC, None)
+        assert reloaded.changed is True
+
+        # DELETE drops custom source and restores official layer.
+        deleted = await delete_source_config(session, _ROUTER_SPEC)
+        assert deleted.custom is None
+        assert (
+            await RouterImageSource.one_by_field(
+                session, "name", CUSTOM_ROUTER_SOURCE_NAME
+            )
+            is None
+        )
+
+    @pytest.mark.asyncio
+    async def test_router_source_protects_live_pd_router_versions(self, session):
+        await _configure_router(session, _router_document("0.1.17", "0.1.18"))
+        await _materialize_routers(session)
+        model = await _deploy_pd_router(session, "pd-live", "0.1.18")
+
+        # Updating to a document that drops 0.1.18 is rejected.
+        with pytest.raises(BadRequestException) as rejected:
+            await _configure_router(session, _router_document("0.1.17"))
+        assert "pd-live" in rejected.value.message
+
+        # Deleting custom source (falling back to embedded 0.1.16) is rejected.
+        with pytest.raises(BadRequestException) as rejected:
+            await delete_source_config(session, _ROUTER_SPEC)
+        assert "pd-live" in rejected.value.message
+
+        # Disabling remote (falling back to embedded 0.1.16) is also rejected.
+        with pytest.raises(BadRequestException) as rejected:
+            await update_source_config(
+                session, _ROUTER_SPEC, _upsert(remote_enabled=False)
+            )
+        assert "pd-live" in rejected.value.message
+
+        # Once scaled to zero, deleting succeeds.
+        await model.update(session, {"replicas": 0})
+        config = await delete_source_config(session, _ROUTER_SPEC)
+        assert config.custom is None
+
+    @pytest.mark.asyncio
+    async def test_four_tier_fallback_and_isolation_from_custom_runner(
+        self, session, monkeypatch
+    ):
+        # Seed official OTA router source with 0.1.17.
+        await RouterImageSource.create(
+            session,
+            RouterImageSource(
+                name=OFFICIAL_SOURCE_NAME,
+                source_type=SourceTypeEnum.OFFICIAL,
+                enabled=True,
+                content=router_source.normalize_router_json(_router_document("0.1.17")),
+            ),
+        )
+        await _materialize_routers(session)
+
+        # Tier 2: Official OTA serves 0.1.17.
+        catalog = await role_images.active_role_images(session)
+        assert [img.release for img in catalog.images] == ["0.1.17"]
+
+        # Configuring a custom built-in-backend URL does NOT mask official router.
+        await _configure_runner(session, _runner_document("0.15.0"))
+        await _materialize_runners(session)
+        catalog = await role_images.active_role_images(session)
+        assert [img.release for img in catalog.images] == ["0.1.17"]
+
+        # Tier 1: Custom Router URL overrides official OTA with 0.1.19.
+        await _configure_router(session, _router_document("0.1.19"))
+        await _materialize_routers(session)
+        catalog = await role_images.active_role_images(session)
+        assert [img.release for img in catalog.images] == ["0.1.19"]
+
+        # Dropping custom Router URL falls back to Tier 2 (Official OTA 0.1.17).
+        await delete_source_config(session, _ROUTER_SPEC)
+        await _materialize_routers(session)
+        catalog = await role_images.active_role_images(session)
+        assert [img.release for img in catalog.images] == ["0.1.17"]
+
+        # Turning off remote_enabled falls back to Tier 3 (embedded 0.1.16).
+        await update_source_config(session, _ROUTER_SPEC, _upsert(remote_enabled=False))
+        await _materialize_routers(session)
+        assert await RouterOverrideEntry.all(session) == []
+        catalog = await role_images.active_role_images(session)
+        assert [img.release for img in catalog.images] == ["0.1.16"]
+
+        # Tier 4: When embedded router.py.json is absent, returns empty catalog
+        # so callers fall back to pd-modes.yaml defaults.
+        monkeypatch.setattr(role_images, "embedded_role_images", lambda: None)
+        catalog = await role_images.active_role_images(session)
+        assert catalog.images == []

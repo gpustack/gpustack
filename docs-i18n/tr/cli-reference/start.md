@@ -55,12 +55,16 @@ gpustack start [OPTIONS]
 | `--trusted-proxy-cidrs` değer               | (empty)                                | Ağ geçidinin önünde dağıtılan proxy'lerin CIDR ağları (birden çok ağ için bayrağı yineleyin). İstemci IP çözümlemesi `X-Forwarded-For` listesini bu proxy'ler üzerinden sağdan sola tarar; ayarlanmadığında yalnızca ağ geçidinin kendi gözlemlediği adres kullanılır, böylece istemcinin gönderdiği yönlendirme başlıkları kaynak adresi taklit edemez. Yalnızca öndeki proxy `X-Forwarded-For` başlığını kendisi ekliyorsa alt ağı belirtin. |
 | `--service-discovery-name` değer            | (boş)                                | DNS'teki servis keşfi servisinin adı. Yalnızca servis keşfi kullanılan Kubernetes dağıtımlarında geçerlidir. |
 | `--namespace` değer                         | (boş)                                | GPUStack'in ağ geçidi yönlendirme kurallarını ve model örneklerini dağıtacağı Kubernetes ad alanı. |
+| `--disable-tracing`                         | `False`                              | GPUStack tarafından yönetilen iz dışa aktarımını ve gömülü Tempo'yu devre dışı bırakır. |
+| `--trace-otlp-endpoint` değer               | (boş)                                | İzleri harici bir alıcıya aktarmak için OTLP/gRPC `host:port` adresi. Ayarlandığında gömülü Tempo'yu geçersiz kılar. |
+| `--log-otlp-endpoint` değer                 | (boş)                                | Yapılandırılmış günlük toplama ve dışa aktarmayı etkinleştirmek için tam OTLP/HTTP günlük URL'si (ör. `http://<collector-host>:4318/v1/logs`). |
 
 ### Sunucu seçenekleri { #server-options }
 
 | <div style="width:180px">Bayrak</div>              | <div style="width:100px">Varsayılan</div>           | Açıklama |
 |--------------------------------------------------|--------------------------------------------------|-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | `--port` değer                                   | `80`                                             | Sunucunun bağlanacağı port. |
+| `-t` değer, `--token` değer                      | (boş)                                            | Yalnızca sunucu çalıştıran yeni bir kurulumda belirteç verirseniz yerleşik `Default Cluster` oluşturulur. `--enable-worker` kullanırken belirteci boş bırakırsanız sunucu bir belirteç oluşturur. Yerleşik çalışan düğüm de aynı belirteci kullanır. Sunucu mevcut belirteci korur ve geçerli değeri `<data-dir>/token` dosyasına yazar. |
 | `--tls-port` değer                               | `443`                                            | TLS sunucusunun bağlanacağı port. |
 | `--api-port` değer                               | `30080`                                          | GPUStack API sunucusunun bağlanacağı port. |
 | `--proxy-port` değer                             | `30079`                                          | GPUStack proxy sunucusunun bağlanacağı port. |
@@ -70,6 +74,8 @@ gpustack start [OPTIONS]
 | `--disable-worker`                               | (boş)                                          | (KULLANIMDAN KALDIRILDI) GPUStack sunucusunun yerleşik worker'ını devre dışı bırakır. Yeni kurulumlarda varsayılan olarak yerleşik worker bulunmaz. Gerekirse '--enable-worker' ile etkinleştirin. İki bayrak da ayarlanmazsa geriye uyumluluk için v2.0.1 öncesindeki eski kurulumlarda yerleşik worker varsayılan olarak etkinleştirilir. |
 | `--enable-worker`                                | `False`                                          | GPUStack sunucusunun yerleşik worker'ını etkinleştirir. |
 | `--bootstrap-password` değer                     | Otomatik oluşturulur.                                  | Varsayılan yönetici kullanıcısının ilk parolası. |
+| `--jwt-token-expire-minutes` değer | `120` | Her web arayüzü oturum belirtecinin ve çerezinin dakika cinsinden geçerlilik süresi (1 ile 525600 arası). Etkin oturumlar süre dolmadan yenilenebilir. Şu ortam değişkeniyle de ayarlanabilir `GPUSTACK_JWT_TOKEN_EXPIRE_MINUTES`. |
+| `--log-stream-timeout-seconds` değer | `GPUSTACK_PROXY_TIMEOUT_SECONDS` (varsayılan `1800`) | Çalışana gönderilen canlı günlük isteğinin saniye cinsinden toplam zaman aşımı. Model örnekleri, benchmark'lar ve KV Cache için geçerlidir. `0`, toplam süre sınırını kaldırır; çıktısı olmayan boşta kalmış akışlar yine de `GPUSTACK_PROXY_TIMEOUT_SECONDS` (varsayılan `1800`) sonunda zaman aşımına uğrar. Şu ortam değişkeniyle de ayarlanabilir `GPUSTACK_LOG_STREAM_TIMEOUT_SECONDS`. |
 | `--database-url` değer                           | Yerleşik PostgreSQL.                             | Veritabanının URL'si. PostgreSQL 13.0+, MySQL 8.0.36+ ve openGauss (postgresql:// şeması) ile OceanBase (mysql:// şeması) gibi uyumlu veritabanları desteklenir. Örnek: postgresql://username:password@host:port/dbname veya mysql://username:password@host:port/dbname |
 | `--redis-url` değer                              | None                                             | Hızlı ve paylaşılan duruma ihtiyaç duyan özellikler (LB eklentisinin paylaşılan durum arka ucu) için harici Redis URL'si. Biçim: `redis://host[:port][/db]`. Kimlik bilgileri ağ geçidi CR'sine yazılacağı için kabul edilmez; TLS (`rediss://`) desteklenmez. |
 | `--ssl-keyfile` değer                            | (boş)                                          | SSL anahtar dosyasının yolu. |
@@ -119,24 +125,34 @@ gpustack start [OPTIONS]
 | `--saml-sp-attribute-prefix` değer               | (boş)                                          | --external-auth-\* ile belirtilen öznitelikleri almak için SAML servis sağlayıcısı öznitelik öneki. |
 | `--gateway-concurrency` değer                    | `16`                                             | Yerleşik ağ geçidinin eş zamanlı bağlantı sayısı. |
 | `--disable-builtin-observability`                | `False`                                          | Yerleşik Grafana ve Prometheus servislerini devre dışı bırakır. |
+| `--trace-query-url` value | (boş) | Dağıtım ayrıntılarından Tempo'yu sorgulamak için HTTP(S) temel URL'si. |
 | `--builtin-prometheus-port` değer                | `19090`                                          | Yerleşik Prometheus servisinin portu. |
 | `--builtin-grafana-port` değer                   | `13000`                                          | Yerleşik Grafana servisinin portu. |
 | `--prometheus-url` değer                         | (boş)                                          | Sorgulanacak harici Prometheus'un temel URL'si. Ayarlanmazsa etkin olan yerleşik servis kullanılır. Gözlemlenebilirliği kendi yığınına devreden bir dağıtımda metriklere bağlı özellikleri (model ve PD panoları, bant genişliği öz denetimi) çalışır tutmak için ayarlayın. |
 | `--grafana-url` değer                            | (boş)                                          | Pano yönlendirmeleri ve proxy işlemleri için Grafana temel URL'si. Yalnızca konteyner içinden erişilen bir ana makine adı değil, tarayıcıdan erişilebilir bir adres olmalıdır. Ayarlanırsa yerleşik Grafana ve Prometheus devre dışı bırakılır. Yalnızca harici Grafana için gereklidir. |
 | `--grafana-worker-dashboard-uid` değer           | (boş)                                          | Worker panosu yönlendirmeleri için Grafana pano UID'si. |
 | `--grafana-model-dashboard-uid` değer            | (boş)                                          | Model panosu yönlendirmeleri için Grafana pano UID'si. |
+| `--benchmark-archive-max-total-bytes` değer | `0`                                              | Sunucu, ortak politikayı ilk kez başlatırken uygulanan bayt cinsinden toplam benchmark arşivi kapasitesi. 0 sınırsız demektir. Etkin sınırı Benchmark sayfasındaki Arşiv Depolama bölümünden değiştirin. |
+| `--benchmark-archive-retention-days` değer       | (boş)                                            | Gün cinsinden saklama süresi. Ayarlanmazsa arşiv Benchmark kaydıyla birlikte saklanır. |
+| `--benchmark-archive-sample-step-seconds` değer  | `5`                                              | Grafik noktaları için istenen saniye cinsinden örnekleme aralığı. |
+| `--benchmark-archive-source-interval-seconds` değer | (boş)                                            | Harici Prometheus kaynaklarının saniye cinsinden etkin güncellenme aralığı. |
+| `--benchmark-archive-flush-interval-seconds` değer | `60`                                             | Saniye cinsinden kontrol noktası aralığı. Test bitince son kayıt ayrı olarak planlanır. |
+| `--benchmark-archive-settle-seconds` değer       | `30`                                             | Testten sonra kaynak metriklerin tamamlanması için beklenecek saniye. |
+| `--benchmark-archive-max-concurrency` değer      | `2`                                              | Server başına eşzamanlı arşivleme görevi sınırı. |
+| `--benchmark-archive-max-run-bytes` değer        | `268435456`                                      | Sıkıştırılmış ve açılmış veri için bayt cinsinden boyut sınırı. |
 
 ### Worker seçenekleri { #worker-options }
 
 | <div style="width:180px">Bayrak</div>      | <div style="width:100px">Varsayılan</div> | Açıklama |
 |------------------------------------------|----------------------------------------|----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| `-t` değer, `--token` değer              | Otomatik oluşturulur.                        | Worker kaydında kullanılan paylaşılan sır. |
+| `-t` değer, `--token` değer              | (boş)                                | Çalışan düğümde aynı seçenek hedef kümenin kayıt belirtecini alır. Belirteci `Add Worker` → `Run command` adımından veya yerleşik `Default Cluster` için sunucudaki `<data-dir>/token` dosyasından alabilirsiniz. Düğüm yeniden başlatıldığında tekrar kayıt için bu belirtece ihtiyaç duyar. |
 | `-s` değer, `--server-url` değer         | (boş)                                | Bağlanılacak sunucu. |
 | `--worker-name` değer                    | (boş)                                | Worker düğümünün adı. Varsayılan olarak ana makine adı kullanılır. |
 | `--worker-ip` değer                      | (boş)                                | Worker düğümünün IP adresi. Varsayılan olarak otomatik algılanır. |
 | `--disable-worker-metrics`               | `False`                                | Metrikleri devre dışı bırakır. |
 | `--worker-metrics-port` değer            | `10151`                                | Metriklerin yayımlanacağı port. |
 | `--worker-port` değer                    | `10150`                                | Worker'ın bağlanacağı port. Tüm worker'larda aynı değeri kullanın. |
+| `--worker-trace-proxy-port` değer | (otomatik) | Worker OTLP izleme vekilinin geri döngü adresinde dinlediği port. Varsayılan olarak Worker otomatik atanan portu kaydeder ve yeniden başlatıldığında aynı portu kullanır. (`GPUSTACK_WORKER_TRACE_PROXY_PORT`) |
 | `--service-port-range` değer             | `40000-40063`                          | Çıkarım servislerinin port aralığı, 'N1-N2' biçiminde bir dizeyle belirtilir. Her iki uç dahildir. |
 | `--ray-port-range` değer                 | `41000-41999`                          | Ray servislerinin (vLLM dağıtık dağıtımında kullanılır) port aralığı, 'N1-N2' biçiminde bir dizeyle belirtilir. Her iki uç dahildir. |
 | `--log-dir` değer                        | (boş)                                | Günlüklerin saklanacağı dizin. |
@@ -144,7 +160,7 @@ gpustack start [OPTIONS]
 | `--enable-hf-transfer`                   | `False`                                | [Kullanımdan kaldırıldı] hf_transfer desteği huggingface_hub v1.0 sürümünde kaldırılmıştır; bu bayrak etkisizdir. Varsayılan indirme aracı artık hf_xet'tir. |
 | `--enable-hf-xet`                        | `False`                                | [Kullanımdan kaldırıldı] Model dosyalarını Hugging Face Xet ile indirmeyi etkinleştirir. |
 | `--worker-ifname` değer                  | (boş)                                | Worker düğümünün ağ arayüzü adı. Varsayılan olarak otomatik algılanır. |
-| `--kv-transfer-ifname` değer                      | (boş)                                | Ayrıştırılmış (prefill/decode) dağıtımlarda KV önbellek trafiğini taşıyan ağ arayüzü. Ana makinede yalnızca bir yönlendirilebilir arayüz varsa otomatik algılanır. Birden çok arayüz olduğunda gereklidir; yanlış seçim, motorun karşı uçtan erişilemeyen bir adresi duyurmasına neden olur. |
+| `--kv-transfer-ifname` değer                      | (boş)                                | Yerleşik vLLM NIXL ve SGLang NIXL dağıtımlarında KV aktarım arayüzü. Örnekler arasında Linux ağ arayüzü `ens5f0`, RDMA HCA portu `mlx5_2:1` ve virgülle ayrılmış cihaz listesi `ens5f0,ens6f0` bulunur. Bkz. [KV Aktarım Arayüzü](../user-guide/pd-disaggregation.md#the-kv-transfer-interface). |
 | `--proxy-mode` değer                     | (boş)                                | Model örneklerine erişim için proxy modu: `direct`, `worker` veya `tunnel` (worker'ın sunucuya dışa doğru bağlantı kurduğu, güvenlik duvarı/NAT arkasındaki worker'lara yönelik mod). Varsayılan, yerleşik worker için `direct`, bağımsız worker için `worker` değeridir. |
 | `--benchmark-image-repo` değer           | `gpustack/benchmark-runner`            | GPUStack benchmark konteyneri için varsayılan imaj deposunu geçersiz kılar. `--image-repo` seçeneğinden farklı olarak bu değer olduğu gibi kullanılır; etiketi ekleyin.<br/>`gpustack/benchmark-runner:<tag>` imajı `gpustack` ad alanı dışındaysa, örneğin `awesome.com/amazing-group/amazing-subgroup/gpustack-ai/benchmark-runner:<tag>`, önce üst ad alanını içeren kayıt deposunu `--system-default-container-registry=awesome.com/amazing-group/amazing-subgroup` ile belirtin. Sonra bu bayrağı (veya worker yapılandırma anahtarı `benchmark_image_repo` ya da `GPUSTACK_BENCHMARK_IMAGE_REPO` ortam değişkenini) `gpustack-ai/benchmark-runner:<tag>` olarak ayarlayın. |
 | `--benchmark-dir` değer                  | `<data-dir>/benchmarks`                | Benchmark sonuçlarının saklanacağı dizin. |
@@ -184,6 +200,9 @@ metrics_port: 10161
 disable_metrics: false
 enable_worker: false
 bootstrap_password: your_admin_password
+jwt_token_expire_minutes: 120
+# If omitted, the log stream timeout inherits GPUSTACK_PROXY_TIMEOUT_SECONDS.
+# log_stream_timeout_seconds: 1800
 database_url: postgresql://username:password@host:port/dbname
 # database_url: mysql://username:password@host:port/dbname
 ssl_keyfile: /path/to/keyfile

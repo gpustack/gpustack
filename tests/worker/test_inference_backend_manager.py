@@ -7,6 +7,7 @@ from gpustack.schemas.inference_backend import (
     VersionConfig,
     VersionConfigDict,
 )
+from gpustack.schemas.models import BackendEnum, BackendSourceEnum
 from gpustack.server.bus import Event, EventType
 from gpustack.worker.inference_backend_manager import InferenceBackendManager
 
@@ -423,6 +424,48 @@ def test_sparse_org_row_inherits_platform_scalars():
     manager = create_manager([platform_row, org_row_with_path])
     merged = manager.get_backend_by_name("vLLM", 42)
     assert merged.health_check_path == "/org-health"
+
+
+def test_backend_family_watch_refreshes_only_the_changed_scope():
+    name = "community-vllm"
+    platform = create_backend(id=1, backend_name=name, is_built_in=False)
+    platform.backend_source = BackendSourceEnum.COMMUNITY
+    platform.backend_family = BackendEnum.VLLM
+    org_a = create_backend(
+        id=2, backend_name=name, owner_principal_id=42, is_built_in=False
+    )
+    org_b = create_backend(
+        id=3, backend_name=name, owner_principal_id=43, is_built_in=False
+    )
+    org_b.backend_family = BackendEnum.SGLANG
+    manager = create_manager([platform, org_a, org_b])
+
+    assert manager.get_backend_by_name(name, 42).backend_family is BackendEnum.VLLM
+    assert manager.get_backend_by_name(name, 43).backend_family is BackendEnum.SGLANG
+    manager._clientset.reset_mock()
+
+    def publish(row, family):
+        manager._handle_event(
+            Event(
+                type=EventType.UPDATED,
+                data={**row.model_dump(mode="json"), "backend_family": family},
+            )
+        )
+
+    publish(platform, None)
+    assert manager.get_backend_by_name(name, 42).backend_family is None
+    assert manager.get_backend_by_name(name, 43).backend_family is BackendEnum.SGLANG
+
+    publish(org_a, "SGLang")
+    publish(platform, "vLLM")
+    assert manager.get_backend_by_name(name, 42).backend_family is BackendEnum.SGLANG
+
+    publish(org_a, None)
+    assert manager.get_backend_by_name(name, 42).backend_family is BackendEnum.VLLM
+    assert (
+        manager.get_backend_by_name(name).backend_source is BackendSourceEnum.COMMUNITY
+    )
+    assert manager._clientset.mock_calls == []
 
 
 def test_merged_booleans_follow_collapse_semantics():

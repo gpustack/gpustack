@@ -2,7 +2,7 @@ import asyncio
 import logging
 import time
 from datetime import date, datetime, timezone, tzinfo
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from pydantic import BaseModel
 from sqlmodel import or_
@@ -13,8 +13,16 @@ from gpustack.schemas.api_keys import ApiKey
 from gpustack.schemas.clusters import Cluster
 from gpustack.schemas.model_provider import ModelProvider
 from gpustack.schemas.model_routes import ModelRoute
-from gpustack.schemas.model_usage import ModelUsage, OperationEnum
-from gpustack.schemas.model_usage_details import ModelUsageDetails
+from gpustack.schemas.model_usage import (
+    USAGE_QUANTITY_MAX,
+    ModelUsage,
+    OperationEnum,
+)
+from gpustack.schemas.model_usage_details import (
+    USAGE_STATUS_ERROR,
+    USAGE_STATUS_OK,
+    ModelUsageDetails,
+)
 from gpustack.schemas.models import Model, is_embedding_model, is_reranker_model
 from gpustack.schemas.principals import (
     Principal,
@@ -34,7 +42,8 @@ FLUSH_INTERVAL_SECONDS = 10
 
 # Buffer to accumulate pushed gateway metrics: {key: ModelUsageMetrics}.
 # Key format (see ``_make_buffer_key``):
-#   "{model_id}.{provider_id}.{model}.{user_id}.{access_key}.{operation}.{date}"
+#   "{model_id}.{provider_id}.{model}.{user_id}.{access_key}.{organization_id}."
+#   "{model_route_id}.{cluster_id}.{operation}.{date}"
 # ``operation`` and ``date`` are part of the key so per-operation rollups
 # stay separate and a stream that crosses midnight lands in the period
 # it ends in (anchored on completed_at). ``date`` is computed in the
@@ -64,6 +73,13 @@ class ModelUsageMetrics(BaseModel):
     total_token: int = 0
     input_cached_token: int = 0
     request_count: int = 1
+    # Media generation units (image_generation only; 0 otherwise). Additive
+    # like the token fields, so they roll up by ``+=``. A reporter that does
+    # not send them (older gateway plugins) yields 0 — no image units are
+    # invented server-side because, unlike tokens, there is nothing in the
+    # report to estimate them from.
+    image_count: int = 0
+    image_pixel_count: int = 0
     # ``completed`` is True iff the canonical usage chunk was observed before
     # the stream ended. When False, token fields may be 0 (OpenAI/vLLM) or
     # partial (Anthropic message_start carries input_token early), so the
@@ -82,10 +98,27 @@ class ModelUsageMetrics(BaseModel):
     # chunks -- so ``None`` is the ordinary case, not a degraded one. No
     # duration field beside it: the duration is the two stamps above.
     ttft_ms: Optional[int] = None
+    # Request outcome as the gateway saw it: ``200`` or ``500``. ``None`` when
+    # the report doesn't carry one, in which case the row is classified from
+    # ``completed`` (see ``_resolve_status_code``).
+    status_code: Optional[int] = None
     # Envoy's ``x-request-id``, echoed to the caller by the gateway plugin so
     # there is an id to quote. Not unique per row: a fallback pass is an
     # internal redirect of one downstream request and reports twice.
     request_id: Optional[str] = None
+    # The request's URI path as the proxy saw it (``/v1/chat/completions``).
+    # The fact ``operation`` is classified from: a report carrying a path but
+    # no operation gets one derived on ingest, and a path the enum does not
+    # know still lands on the row.
+    request_path: Optional[str] = None
+    # The HTTP method the caller used (``POST``), beside the path.
+    request_method: Optional[str] = None
+    # Caller-supplied attribution recorded as tags (the plugin's
+    # ``attributionHeaders``: user agent, app id, …). Not constrained to str
+    # here: a header value that arrived as a JSON number would otherwise fail
+    # the whole report and lose the row; ``_bounded_tags`` takes the printed
+    # form and bounds it.
+    attributes: Optional[Dict[str, Any]] = None
     # The model's own id for the response (``chatcmpl-…`` / ``resp_…`` /
     # ``msg_…``), taken verbatim from the upstream body.
     upstream_response_id: Optional[str] = None
@@ -155,6 +188,44 @@ def _bounded_reported_id(value: Optional[str], field: str) -> Optional[str]:
 _TTFT_MS_UPPER_BOUND = 2**31
 
 
+# Tags are caller-controlled text (a user agent string, an app-id header), so
+# the row's size is bounded on ingest rather than trusted: a tag past the
+# per-value cap is dropped like an oversized id (a truncated value would
+# answer a filter wrongly), and past the per-row cap the extra tags are
+# dropped with the rest kept — the row is still attributable.
+_MAX_TAG_VALUE_CHARS = 1024
+_MAX_TAGS_PER_ROW = 16
+
+
+def _bounded_tags(tags: Optional[Dict[str, Any]]) -> Optional[Dict[str, str]]:
+    if not tags:
+        return None
+    bounded: Dict[str, str] = {}
+    for key, raw in tags.items():
+        if len(bounded) >= _MAX_TAGS_PER_ROW:
+            logger.warning(
+                "Gateway usage report carried %d tags, over the %d kept per row; "
+                "the rest are dropped.",
+                len(tags),
+                _MAX_TAGS_PER_ROW,
+            )
+            break
+        # JSON allows a number or a nested object where a string was meant;
+        # the column is text, so the value is taken in its printed form.
+        value = None if raw is None else str(raw)
+        if value is None or len(value) > _MAX_TAG_VALUE_CHARS:
+            logger.warning(
+                "Gateway usage report carried tag %r of %s characters, over the "
+                "%d the row holds; storing it as absent.",
+                key,
+                "none" if value is None else len(value),
+                _MAX_TAG_VALUE_CHARS,
+            )
+            continue
+        bounded[str(key)] = value
+    return bounded or None
+
+
 def _bounded_ttft_ms(value: Optional[int]) -> Optional[int]:
     """A reported TTFT, or ``None`` if it could not be stored.
 
@@ -174,6 +245,44 @@ def _bounded_ttft_ms(value: Optional[int]) -> Optional[int]:
     return None
 
 
+def _resolve_status_code(metric: ModelUsageMetrics) -> int:
+    """The two-valued outcome stored on the audit row.
+
+    The gateway plugin reports the upstream's own HTTP status (``200``,
+    ``429``, ``503``, …) and treats any 2xx as a normally completed request,
+    so a 2xx is kept as ``200`` and every other reported value collapses to
+    ``500``: the column distinguishes "succeeded" from "did not", and a 4xx,
+    a 5xx or a proxy-remapped 502 all mean the request did not succeed. A
+    report without a code — the upstream never answered, or an older plugin
+    — is classified by whether the canonical usage chunk arrived, so rows
+    written before the plugin reported the field and the migration's
+    backfill agree on every old row.
+    """
+    reported = metric.status_code
+    if reported is not None:
+        return USAGE_STATUS_OK if 200 <= reported < 300 else USAGE_STATUS_ERROR
+    return USAGE_STATUS_OK if metric.completed else USAGE_STATUS_ERROR
+
+
+# ``request_method`` is a short token, and the column is 16 characters.
+_MAX_REQUEST_METHOD_CHARS = 16
+
+
+def _bounded_request_method(value: Optional[str]) -> Optional[str]:
+    """The reported method, upper-cased, or ``None`` if it could not be stored.
+
+    The method comes off the wire like the ids beside it, and a long or
+    non-standard token would overflow the column and fail the whole row —
+    which, since the flush re-buffers the batch, would stop usage
+    persisting for good. Dropped rather than truncated: a shortened method
+    is not a method anyone called, where an absent one reads as not recorded.
+    """
+    if not value:
+        return None
+    method = value.upper()
+    return method if len(method) <= _MAX_REQUEST_METHOD_CHARS else None
+
+
 def _unixmilli_to_naive_utc(ms: Optional[int]) -> Optional[datetime]:
     """Convert a UnixMilli stamp to naive UTC, or None if absent / non-positive.
 
@@ -187,11 +296,11 @@ def _unixmilli_to_naive_utc(ms: Optional[int]) -> Optional[datetime]:
     return datetime.fromtimestamp(ms / 1000.0, tz=timezone.utc).replace(tzinfo=None)
 
 
-# Shared with the metered_usage read API so the daily token rollup and the
-# GPU/storage views share one timezone (see ``gpustack.utils.rollup_tz``).
-# Resolved once at import time; tests monkeypatch this attribute to pin a
-# deterministic timezone independent of the host's ``TZ``.
-_ROLLUP_TZ: tzinfo = resolve_rollup_tz()
+# Shared with the dashboard and metered_usage read APIs so daily rollups and
+# reads follow the same DST-aware timezone (see ``gpustack.utils.rollup_tz``).
+# ``None`` resolves dynamically on every call; tests may monkeypatch this
+# attribute to pin a deterministic timezone independent of the host's ``TZ``.
+_ROLLUP_TZ: Optional[tzinfo] = None
 
 
 def _resolve_metric_datetime(
@@ -203,8 +312,8 @@ def _resolve_metric_datetime(
     lands in the period it ends in (per the proxy contract). Falls back to
     ``started_at`` and finally to server ``now`` if both are absent.
 
-    The returned ``date`` is bucketed in ``_ROLLUP_TZ`` — **not** UTC — so a
-    request completing at e.g. ``2026-05-27T16:30Z`` (= ``2026-05-28 00:30``
+    The returned ``date`` is bucketed in the rollup timezone — **not** UTC — so
+    a request completing at e.g. ``2026-05-27T16:30Z`` (= ``2026-05-28 00:30``
     in Asia/Shanghai) lands in the May-28 bucket instead of being attributed
     to the previous UTC day. The returned ``datetime`` stays naive UTC so
     downstream audit / lifecycle stamps keep matching ``UTCDateTime``.
@@ -214,7 +323,8 @@ def _resolve_metric_datetime(
         or _unixmilli_to_naive_utc(metric.started_at)
         or datetime.now(timezone.utc).replace(tzinfo=None)
     )
-    bucket_date = dt.replace(tzinfo=timezone.utc).astimezone(_ROLLUP_TZ).date()
+    tz = _ROLLUP_TZ if _ROLLUP_TZ is not None else resolve_rollup_tz()
+    bucket_date = dt.replace(tzinfo=timezone.utc).astimezone(tz).date()
     return bucket_date, dt
 
 
@@ -238,6 +348,7 @@ def _make_buffer_key(metric: ModelUsageMetrics) -> str:
             metric.access_key,
             metric.organization_id,
             metric.model_route_id,
+            metric.cluster_id,
             operation,
             metric_date.isoformat(),
         ]
@@ -282,6 +393,56 @@ def _resolve_usage_tokens(
     return prompt_tokens, completion_tokens
 
 
+def _saturating_add(a: int, b: int) -> int:
+    """Sum two usage quantities without leaving the BIGINT column range."""
+    return min(a + b, USAGE_QUANTITY_MAX)
+
+
+def _sanitize_image_units(metric: ModelUsageMetrics) -> None:
+    """Bound reporter-supplied image units to ``[0, USAGE_QUANTITY_MAX]`` in place.
+
+    Runs before the metric reaches either buffer, so a malformed report can
+    neither cancel valid usage it is rolled up with (a negative value) nor
+    fail the flush batch (a value the BIGINT columns cannot hold), and the
+    rollup and detail rows always carry the same bounded numbers.
+    """
+    metric.image_count = min(max(metric.image_count, 0), USAGE_QUANTITY_MAX)
+    metric.image_pixel_count = min(max(metric.image_pixel_count, 0), USAGE_QUANTITY_MAX)
+
+
+# Endpoint path suffix -> operation, longest first so ``/chat/completions``
+# is not read as ``/completions``. Same suffix matching as the gateway
+# plugins (``enableOnPathSuffix``), so ``/v1``, ``/v1-openai`` and
+# ``/model/proxy/...`` prefixes all resolve.
+_OPERATION_BY_PATH_SUFFIX = (
+    ("/chat/completions", OperationEnum.CHAT_COMPLETION),
+    ("/audio/transcriptions", OperationEnum.AUDIO_TRANSCRIPTION),
+    ("/images/generations", OperationEnum.IMAGE_GENERATION),
+    ("/images/edits", OperationEnum.IMAGE_GENERATION),
+    ("/audio/speech", OperationEnum.AUDIO_SPEECH),
+    ("/completions", OperationEnum.COMPLETION),
+    ("/embeddings", OperationEnum.EMBEDDING),
+    ("/rerank", OperationEnum.RERANK),
+)
+
+
+def operation_from_path(
+    path: Optional[str], method: Optional[str] = None
+) -> Optional[OperationEnum]:
+    """The operation a reported endpoint performs, or ``None`` if unknown.
+
+    Every mapped endpoint is a POST; another method on the same path is not
+    that operation.
+    """
+    if not path or (method and method.upper() != "POST"):
+        return None
+    path = path.rstrip("/")
+    for suffix, operation in _OPERATION_BY_PATH_SUFFIX:
+        if path.endswith(suffix):
+            return operation
+    return None
+
+
 async def accumulate_gateway_metrics(metrics: List[ModelUsageMetrics]):
     async with gateway_buffers_lock:
         # Product invariant: every inference request resolves to a route
@@ -305,11 +466,26 @@ async def accumulate_gateway_metrics(metrics: List[ModelUsageMetrics]):
             # One copy at the top + one for details keeps both buffers, the
             # caller, and the audit trail isolated from one another.
             metric = incoming.model_copy()
+            _sanitize_image_units(metric)
+            # Tags are caller-controlled text, so they are bounded here, before
+            # either buffer holds the row: the details buffer's cap counts
+            # rows, not what one row carries, and a failed flush re-queues
+            # exactly what is in it — an oversized value would otherwise sit
+            # in memory for as long as the database is unreachable.
+            metric.attributes = _bounded_tags(metric.attributes)
+            if metric.operation is None:
+                metric.operation = operation_from_path(
+                    metric.request_path, metric.request_method
+                )
             # Backfill estimated tokens before either buffer sees the metric:
             # the rollup buffer aggregates by += and would otherwise lose the
             # per-row byte/chunk context needed for estimation later on.
             _estimate_partial_usage(metric)
             gateway_details_buffer.append(metric.model_copy())
+            # The rollup does not record tags — only the detail row, which
+            # holds its own copy — so the entry the flush merges into for the
+            # rest of the window does not carry them.
+            metric.attributes = None
             key = _make_buffer_key(metric)
             existing = gateway_metrics_buffer.get(key)
             if existing is None:
@@ -320,6 +496,12 @@ async def accumulate_gateway_metrics(metrics: List[ModelUsageMetrics]):
                 existing.total_token += metric.total_token
                 existing.input_cached_token += metric.input_cached_token
                 existing.request_count += metric.request_count
+                existing.image_count = _saturating_add(
+                    existing.image_count, metric.image_count
+                )
+                existing.image_pixel_count = _saturating_add(
+                    existing.image_pixel_count, metric.image_pixel_count
+                )
         _trim_details_buffer_locked()
         _maybe_warn_missing_route_id(missing_route_id_count, missing_route_id_sample)
 
@@ -436,6 +618,7 @@ async def create_or_update_model_usage(
             "access_key": metric.access_key,
             "operation": metric.operation,
             "consumer_principal_id": metric.consumer_principal_id,
+            "cluster_id": metric.cluster_id,
             "date": metric.date,
         },
     )
@@ -446,6 +629,12 @@ async def create_or_update_model_usage(
         current_usage.completion_token_count += metric.completion_token_count
         current_usage.prompt_cached_token_count += metric.prompt_cached_token_count
         current_usage.request_count += metric.request_count
+        current_usage.image_count = _saturating_add(
+            current_usage.image_count, metric.image_count
+        )
+        current_usage.image_pixel_count = _saturating_add(
+            current_usage.image_pixel_count, metric.image_pixel_count
+        )
         # Refresh route name snapshot to the latest non-NULL value so that
         # a mid-day rename converges to one consistent label per (route_id,
         # date) cell. A NULL incoming name means the route was deleted
@@ -818,8 +1007,8 @@ async def store_usage_metrics(
                     metric, model_by_id.get(metric.model_id)
                 )
                 metric_date, _ = _resolve_metric_datetime(metric)
-                # Consumer display-name + kind snapshot (ModelUsage-only; kept
-                # out of the shared snapshot so the detail table isn't touched).
+                # Capture consumer display attributes alongside the stable
+                # principal ID for historical organization labels.
                 consumer_id = snapshot.get("consumer_principal_id")
                 consumer_info = (
                     consumer_info_by_id.get(consumer_id)
@@ -828,10 +1017,19 @@ async def store_usage_metrics(
                 )
                 model_usage = ModelUsage(
                     date=metric_date,
+                    cluster_id=(
+                        metric.cluster_id
+                        if metric.cluster_id is not None
+                        else getattr(
+                            model_by_id.get(metric.model_id), "cluster_id", None
+                        )
+                    ),
                     prompt_token_count=prompt_tokens,
                     completion_token_count=completion_tokens,
                     prompt_cached_token_count=metric.input_cached_token,
                     request_count=metric.request_count,
+                    image_count=metric.image_count,
+                    image_pixel_count=metric.image_pixel_count,
                     operation=metric.operation,
                     consumer_name=consumer_info[0] if consumer_info else None,
                     consumer_principal_kind=(
@@ -866,10 +1064,8 @@ async def store_usage_metrics(
                 prompt_tokens, completion_tokens = _resolve_usage_tokens(
                     metric, model_by_id.get(metric.model_id)
                 )
-                # cluster_id only lives on the audit/details rows, not on
-                # the dashboard rollup (ModelUsage). Prefer the metric's
-                # own cluster_id (captured at request time, survives model
-                # deletes); fall back to the live model only when the
+                # Prefer the request-time cluster snapshot, which survives model
+                # deletion; fall back to the live model only when the
                 # ingest source didn't carry one (older gateway clients).
                 cluster_id = metric.cluster_id
                 if cluster_id is None:
@@ -882,15 +1078,25 @@ async def store_usage_metrics(
                 session.add(
                     ModelUsageDetails(
                         date=metric_date,
+                        consumer_name=consumer_info_by_id.get(
+                            snapshot.get('consumer_principal_id'), (None, None)
+                        )[0],
+                        consumer_principal_kind=consumer_info_by_id.get(
+                            snapshot.get('consumer_principal_id'), (None, None)
+                        )[1],
                         cluster_id=cluster_id,
+                        request_count=metric.request_count,
                         prompt_token_count=prompt_tokens,
                         completion_token_count=completion_tokens,
                         prompt_cached_token_count=metric.input_cached_token,
+                        image_count=metric.image_count,
+                        image_pixel_count=metric.image_pixel_count,
                         # Persist the completion flag so downstream billing
                         # can tell authoritative token counts from estimated
                         # ones, and gate per-request charges (image/tts/stt)
                         # on actual completion.
                         completed=metric.completed,
+                        status_code=_resolve_status_code(metric),
                         operation=metric.operation,
                         # Proxy-reported wall-clock — preserved as NULL when
                         # the report didn't carry it, so reconciliation jobs
@@ -911,6 +1117,11 @@ async def store_usage_metrics(
                         upstream_response_id=_bounded_reported_id(
                             metric.upstream_response_id, "upstream_response_id"
                         ),
+                        request_path=_bounded_reported_id(
+                            metric.request_path, "request_path"
+                        ),
+                        request_method=_bounded_request_method(metric.request_method),
+                        tags=_bounded_tags(metric.attributes),
                         # Audit timestamps still pinned to the request's
                         # wall-clock so the row's lifecycle stamps don't
                         # drift by the flush interval.

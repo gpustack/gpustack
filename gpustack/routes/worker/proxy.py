@@ -14,15 +14,25 @@ from typing import (
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import Response, StreamingResponse, JSONResponse
 from starlette.background import BackgroundTask
+from starlette.types import ASGIApp, Receive, Scope, Send
 
-from gpustack.api.auth import worker_proxy_auth
+from gpustack.api.auth import api_key_header_auth, bearer_auth, worker_proxy_auth
 from gpustack.api.exceptions import (
     GatewayTimeoutException,
     ServiceUnavailableException,
     NotFoundException,
+    UnauthorizedException,
     ErrorResponse,
 )
 from gpustack import envs
+from gpustack.observability.tracing import (
+    PUBLIC_INFERENCE_PATHS,
+    current_inference_span,
+    inject_trace_context,
+    set_span_error,
+    trace_inference_http,
+    trace_log_fields,
+)
 from gpustack.utils.network import use_proxy_env_for_url
 from gpustack.utils.stall import stall_error_sse
 from gpustack.gateway.utils import router_header_key
@@ -64,6 +74,52 @@ def _is_event_stream(content_type: Optional[str]) -> bool:
     return _EVENT_STREAM_CONTENT_TYPE in (content_type or "").lower()
 
 
+class WorkerProxyTracingMiddleware:
+    """Trace authenticated inference through the Worker response relay."""
+
+    def __init__(self, app: ASGIApp):
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if (
+            scope["type"] != "http"
+            or scope["method"] != "POST"
+            or scope["path"].removeprefix("/proxy") not in PUBLIC_INFERENCE_PATHS
+        ):
+            await self.app(scope, receive, send)
+            return
+        tracer = getattr(scope["app"].state, "inference_tracer", None)
+        state = scope.get("state", {})
+        endpoint = state.get("model_instance_endpoint")
+        if tracer is None or endpoint is None:
+            await self.app(scope, receive, send)
+            return
+        request = Request(scope, receive)
+        try:
+            await worker_proxy_auth(
+                request,
+                bearer_token=await bearer_auth(request),
+                x_api_key=await api_key_header_auth(request),
+            )
+        except UnauthorizedException:
+            # Let the router return its authentication error without a span.
+            await self.app(scope, receive, send)
+            return
+        await trace_inference_http(
+            self.app,
+            scope,
+            receive,
+            send,
+            tracer,
+            "POST inference proxy",
+            {
+                "http.request.method": "POST",
+                "gpustack.model_id": endpoint.model_id,
+                "gpustack.model_instance_id": endpoint.instance_id,
+            },
+        )
+
+
 async def _read_first_chunk(
     body_iter: AsyncIterator[bytes], timeout: Optional[float]
 ) -> Optional[bytes]:
@@ -89,6 +145,8 @@ async def _stream_body(
     body_iter: AsyncIterator[bytes],
     first_chunk: Optional[bytes],
     idle_timeout: Optional[float],
+    *,
+    log_context: Optional[dict] = None,
 ) -> AsyncIterator[bytes]:
     """Stream the response body, bounding the gap between chunks.
 
@@ -115,9 +173,12 @@ async def _stream_body(
         except StopAsyncIteration:
             return
         except (asyncio.TimeoutError, TimeoutError):
+            set_span_error(current_inference_span(), "timeout")
             logger.error(
-                f"Upstream stopped sending data for {idle_timeout}s mid-stream, "
-                "terminating the response with an error event"
+                "Upstream stopped sending data for %ss mid-stream, "
+                "terminating the response with an error event",
+                idle_timeout,
+                extra={**(log_context or {}), **trace_log_fields()},
             )
             yield stall_error_sse()
             return
@@ -160,51 +221,36 @@ async def _cancel_on_client_disconnect(
 
     ``discard`` releases a result that completed but can no longer be used.
     """
+
+    def discard_if_completed(task: asyncio.Task[T]) -> None:
+        if not task.cancelled() and task.exception() is None:
+            discard(task.result())
+
     work = asyncio.create_task(coro)
     watcher = asyncio.create_task(_wait_for_client_disconnect(request, body_consumed))
     try:
         await asyncio.wait({work, watcher}, return_when=asyncio.FIRST_COMPLETED)
-    except asyncio.CancelledError:
+        if not watcher.done():
+            watcher.cancel()
+            # An outer cancellation must propagate even while the watcher stops.
+            await asyncio.gather(watcher, return_exceptions=True)
+            if watcher.cancelled():
+                return work.result()
+
+        # A successful watcher consumed the disconnect, including when it raced
+        # cancellation. If listening failed, propagate that error instead.
+        watcher.result()
+        raise _ClientDisconnected()
+    except BaseException:
         work.cancel()
         watcher.cancel()
-        raise
-
-    if not watcher.done():
-        watcher.cancel()
-        try:
-            await watcher
-        except asyncio.CancelledError:
-            pass
+        if work.done():
+            discard_if_completed(work)
         else:
-            # The watcher raced the cancellation and already consumed the
-            # http.disconnect message; nobody is listening anymore.
-            result = work.result()
-            discard(result)
-            raise _ClientDisconnected()
-        return work.result()
-
-    # The watcher finished: either the client disconnected, or listening for
-    # it failed, in which case that error is propagated rather than being
-    # mistaken for a disconnect.
-    watcher_error = watcher.exception()
-    if work.done():
-        # Both finished in the same loop iteration. The disconnect message has
-        # already been consumed here, so the StreamingResponse's own
-        # disconnect watch would never fire and the response would be relayed
-        # to nobody until the upstream finished: discard it instead.
-        if not work.cancelled() and work.exception() is None:
-            discard(work.result())
-    else:
-        work.cancel()
-        try:
-            await work
-        except asyncio.CancelledError:
-            # Only the deliberate cancellation is absorbed.
-            pass
-
-    if watcher_error is not None:
-        raise watcher_error
-    raise _ClientDisconnected()
+            # A second cancellation can interrupt the wait, but not result cleanup.
+            work.add_done_callback(discard_if_completed)
+        await asyncio.gather(work, watcher, return_exceptions=True)
+        raise
 
 
 def _filter_response_headers(resp_headers) -> List[Tuple[str, str]]:
@@ -220,7 +266,7 @@ def _filter_response_headers(resp_headers) -> List[Tuple[str, str]]:
 
 @router.api_route(
     "/proxy/{path:path}",
-    methods=["GET", "POST", "OPTIONS", "HEAD"],
+    methods=["GET", "POST", "DELETE", "OPTIONS", "HEAD"],
 )
 async def proxy(path: str, request: Request):  # noqa: C901
     worker_ip_getter: Callable[[], str] = request.app.state.worker_ip_getter
@@ -242,6 +288,27 @@ async def proxy(path: str, request: Request):  # noqa: C901
             url = f"{url}?{request.url.query}"
         headers = dict(request.headers)
         headers.pop("host", None)
+        span = current_inference_span()
+        inject_trace_context(headers, span)
+        target_instance_id = getattr(request.state, "x_target_instance_id", None)
+        request_id = request.headers.get("x-request-id") or None
+        if request_id:
+            span.set_attribute("gpustack.request_id", request_id)
+        log_context = {
+            "request_id": request_id,
+            "model_instance_id": target_instance_id,
+        }
+        if span.is_recording() and target_instance_id:
+            span.set_attribute("gpustack.model_instance_id", int(target_instance_id))
+            endpoint = getattr(request.state, "model_instance_endpoint", None)
+            if endpoint is not None:
+                span.set_attribute("gpustack.model_id", endpoint.model_id)
+                if endpoint.instance_name:
+                    span.set_attribute(
+                        "gpustack.model_instance_name", endpoint.instance_name
+                    )
+            if f"/{path}" in PUBLIC_INFERENCE_PATHS:
+                span.set_attribute("http.route", f"/{path}")
         # Read the header while popping it: aiohttp sets its own framing, and
         # checking after the pop would never see a chunked upload.
         transfer_encoding = headers.pop("transfer-encoding", "")
@@ -341,19 +408,28 @@ async def proxy(path: str, request: Request):  # noqa: C901
         # Recorded here rather than off the status code alone because an SSE 200
         # arrives before prefill, which would let a wedged instance report
         # itself healthy.
-        target_instance_id = getattr(request.state, "x_target_instance_id", None)
         if resp.status < 400 and target_instance_id:
             record_fn = getattr(request.app.state, "record_successful_inference", None)
             if record_fn:
                 record_fn(int(target_instance_id))
 
+        async def stream_response():
+            try:
+                async for chunk in _stream_body(
+                    body_iter,
+                    first_chunk,
+                    envs.PROXY_STREAM_IDLE_TIMEOUT if streaming else None,
+                    log_context=log_context,
+                ):
+                    yield chunk
+            finally:
+                # A failed or cancelled stream may never run the background task.
+                resp.close()
+
         response = StreamingResponse(
-            _stream_body(
-                body_iter,
-                first_chunk,
-                envs.PROXY_STREAM_IDLE_TIMEOUT if streaming else None,
-            ),
+            stream_response(),
             status_code=resp.status,
+            # Also close when disconnect handling prevents iteration from starting.
             background=BackgroundTask(resp.close),
         )
         # Use append (not the headers= constructor kwarg) so duplicate header

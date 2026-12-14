@@ -63,7 +63,7 @@ def test_the_rule_is_read_off_the_recipe_not_a_list_of_names():
     accepted set is exactly the set of recipes whose roles carry the key in
     their connector descriptor."""
     from gpustack.validation.pd.roles import _mode_renders_connector_key
-    from gpustack.server.pd_mode_catalog import get_pd_mode
+    from gpustack.server.pd.mode_catalog import get_pd_mode
 
     for mode in PDModeEnum:
         recipe = get_pd_mode(mode.value)

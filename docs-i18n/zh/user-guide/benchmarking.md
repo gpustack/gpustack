@@ -41,6 +41,26 @@ GPUStack 可以对运行中的模型实例执行基准测试。基准测试由 W
 2. 找到要查看的基准测试。
 3. 单击基准测试名称，查看结果和配置快照。
 
+## 已保存的监控 { #saved-monitoring }
+
+GPUStack 将新建基准测试的监控数据存入 Server 数据库。默认使用内置 PostgreSQL，也可通过 `--database-url` 配置数据库。即使部署资源已移除，仍可在「阶段与监控」回看整场和各测点已有的曲线。源指标不全时，归档可能只覆盖一部分。拥有归档硬件详情查看权限的用户可在保存状态旁看到压缩后的大小。基准测试结果可独立查看。
+
+路由基准测试会在创建时记录所选部署中正在运行的副本。如果 GPUStack 检测到已记录的副本重启、重新分配资源或被移除，本次基准测试的实时监控将不可用。归档保留变更前符合条件的数据，并标记为部分覆盖。
+
+归档采用压缩存储，压缩前后的数据都受单次运行上限约束，默认为 256 MiB。容量测量使用了两场各约 6 分钟的基准测试数据，普通部署与 PD 部署的数据压缩后分别约为 177 KiB 和 528 KiB。更大规模的运行可能产生更大的归档。请将归档空间纳入数据库容量规划和备份。
+
+平台管理员可在「基准测试」页的「归档存储」设置全局容量上限。默认值为 `0`，表示全局容量不限。设置上限后，各组织共同使用按压缩后字节数计算的额度。单个组织用尽可用额度后，所有组织会暂停新增或增大归档。最后一次成功保存的内容仍可查看。
+
+每次保存都通过一条数据库语句写入压缩归档。使用 MySQL 兼容数据库时，请检查实际生效的 `max_allowed_packet`，将 `--benchmark-archive-max-run-bytes` 设在数据包限制以下，并为 SQL 编码和元数据留出空间。[MySQL 数据包限制](https://dev.mysql.com/doc/refman/8.0/en/packet-too-large.html) · [OceanBase 数据包限制](https://en.oceanbase.com/docs/common-oceanbase-database-10000000003681766)
+
+已封存的归档在上次修复结束后，至少要等一个归档写入间隔（默认 60 秒）才可再次修复。
+
+## 复用基准测试配置 { #reuse-a-benchmark-configuration }
+
+向 `POST /v2/benchmarks/export-config` 发送包含最多 20 个基准测试 ID 的 JSON 数组（例如 `[12, 13]`），即可获取测试配置数组。`source` 中的原目标名称仅供参考。导出时会过滤敏感环境变量并遮蔽 URL 中的凭据。分享或运行前请检查 `env`，并在目标环境中补齐所需凭据。
+
+为每个配置指定唯一的 `name`，并添加 `target`，例如 `{"model_name": "new-model", "cluster_id": 3}`，其中集群 ID 来自目标服务器。也可以用目标服务器的 `model_id` 代替模型名称，指定 `model_instance_name`，或在路由模式下添加 `route_name`。向 `POST /v2/benchmarks/import-config` 发送单个配置或最多 20 个配置组成的数组。整批校验通过后才会创建测试。合成数据集保留固定种子，`dataset_seed_random` 为 `true` 时重新生成种子。
+
 ## 导出基准测试结果 { #export-benchmark-results }
 
 1. 进入 `Benchmarks` 页面。

@@ -1933,6 +1933,7 @@ async def test_watch_stream_maps_verbs_and_drops_bookmark():
     # ADDED→1, MODIFIED→2, DELETED→3; BOOKMARK produces no frame.
     assert [p["type"] for p in payloads] == [1, 2, 3]
     assert all(p["data"]["name"] == "it-a" for p in payloads)
+    assert all("changes_unknown" not in p for p in payloads)
     # The DELETED frame carries the object's pre-deletion state.
     assert payloads[2]["data"]["status"]["phase"] == "Terminating"
     assert ops.closed  # client released on stream teardown

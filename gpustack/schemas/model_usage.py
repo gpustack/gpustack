@@ -8,6 +8,12 @@ from sqlmodel import Field, SQLModel
 from gpustack.mixins.active_record import ActiveRecordMixin
 
 
+# Largest value the BIGINT usage quantity columns hold on every supported
+# database. Quantities derived from client or reporter input are clamped to
+# it: one out-of-range value would fail the whole usage flush batch.
+USAGE_QUANTITY_MAX = 2**63 - 1
+
+
 class OperationEnum(str, Enum):
     COMPLETION = "completion"
     CHAT_COMPLETION = "chat_completion"
@@ -15,7 +21,7 @@ class OperationEnum(str, Enum):
     RERANK = "rerank"
     IMAGE_GENERATION = "image_generation"
     AUDIO_SPEECH = "audio_speech"
-    AUDIO_TRANSCRIPTION = "audit_transcription"
+    AUDIO_TRANSCRIPTION = "audio_transcription"
 
 
 class ModelUsage(SQLModel, ActiveRecordMixin, table=True):
@@ -38,6 +44,7 @@ class ModelUsage(SQLModel, ActiveRecordMixin, table=True):
     provider_name: Optional[str] = Field(default=None)
     provider_type: Optional[str] = Field(default=None)
     cluster_name: Optional[str] = Field(default=None)
+    cluster_id: Optional[int] = Field(default=None, sa_column=Column(Integer))
     api_key_id: Optional[int] = Field(default=None, sa_column=Column(Integer))
     api_key_name: Optional[str] = Field(default=None)
     access_key: Optional[str] = Field(default=None)
@@ -73,6 +80,22 @@ class ModelUsage(SQLModel, ActiveRecordMixin, table=True):
     )
     request_count: int = Field(
         default=..., sa_column=Column(BigInteger, nullable=False)
+    )
+    # Media generation units — see ``ImageRequestParams`` and
+    # ``compute_image_usage`` in ``gpustack/schemas/images.py`` for how they
+    # are derived. Image generation is metered per image and per pixel, not
+    # per token, so these are the quantities that make an
+    # ``image_generation`` row meaningful; they stay 0 for text operations.
+    image_count: int = Field(
+        default=0,
+        sa_column=Column(BigInteger, nullable=False, default=0, server_default='0'),
+    )
+    # Sum of width x height over every generated image. 0 when the request
+    # did not carry a parseable ``size`` (e.g. ``auto``); ``image_count`` is
+    # still authoritative then.
+    image_pixel_count: int = Field(
+        default=0,
+        sa_column=Column(BigInteger, nullable=False, default=0, server_default='0'),
     )
     operation: Optional[OperationEnum] = Field(default=None)
 

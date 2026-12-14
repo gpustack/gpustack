@@ -1,4 +1,4 @@
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Union
 
 from pydantic import BaseModel, Field
 
@@ -21,7 +21,7 @@ class GGUFParseRequest(BaseModel):
     )
 
     # Optional override parameters for special scenarios
-    tensor_split: Optional[List[int]] = Field(
+    tensor_split: Optional[List[Union[int, float]]] = Field(
         default=None, description="Override tensor split"
     )
     rpc: Optional[List[str]] = Field(default=None, description="Override RPC servers")

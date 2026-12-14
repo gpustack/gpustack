@@ -36,6 +36,7 @@ from gpustack.routes.gpu_instances_helper import (
     display_name_label,
     order_by_display_label,
 )
+from gpustack.server.bus import is_id_only
 from gpustack.server.db import async_session
 from gpustack.server.deps import SessionDep, TenantContextDep
 
@@ -100,6 +101,7 @@ async def get_gpu_instance_persistent_volume_types(
                 fields={},
                 fuzzy_fields=fuzzy_fields,
                 visibility_filter=filter_func,
+                send_delete_for_previously_delivered=True,
             ),
             media_type="text/event-stream",
         )
@@ -255,6 +257,8 @@ def ensure_writable(obj, ctx: TenantContext):
 def is_visible(obj, ctx: TenantContext) -> bool:
     if bypass_tenant_filter(ctx):
         return True
+    if is_id_only(obj):
+        return False
     # Caller's own Org always sees its PV types.
     if (
         ctx.current_principal_id is not None
@@ -274,6 +278,8 @@ def is_manageable(obj, ctx: TenantContext) -> bool:
     """
     if bypass_tenant_filter(ctx):
         return True
+    if is_id_only(obj):
+        return False
     return (
         ctx.current_principal_id is not None
         and obj.owner_principal_id == ctx.current_principal_id

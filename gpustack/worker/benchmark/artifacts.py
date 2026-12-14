@@ -16,9 +16,8 @@ cannot find, so the symptom is a curve that silently loses points. Keep the two
 sides together.
 
 Every ``*.dual_json`` output produces a pair — a trimmed ``.json`` summary and a
-``.full.json`` companion holding the untrimmed record. Only the summary is read;
-:func:`is_point_file` exists mainly to keep the companion (and the probe, whose
-name also starts with the id) out of the point set.
+``.full.json`` companion holding the untrimmed record. Only the summary is read
+for result collection.
 """
 
 import os
@@ -85,7 +84,7 @@ def list_benchmark_files(benchmark_dir: str, benchmark_id: int) -> List[str]:
         Names of the benchmark's JSON reports and sidecars.
     """
     prefix = f"{benchmark_id}__"
-    single = {f"{benchmark_id}.json", f"{benchmark_id}.full.json"}
+    single = {f"{benchmark_id}.json", f"{benchmark_id}{_FULL_SUFFIX}"}
     return [
         name
         for name in os.listdir(benchmark_dir)

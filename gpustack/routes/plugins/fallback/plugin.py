@@ -16,7 +16,7 @@ runs one ``calculate_destinations`` pass for everyone) and arrives via
 ``ctx.fallback_destinations``; what to do with it is this plugin's.
 """
 
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 import logging
 
@@ -54,13 +54,28 @@ class FallbackPlugin(RoutePlugin):
         from gpustack.routes.plugins.artifacts import RouteArtifactCollector
 
         collector = ctx.collector or RouteArtifactCollector()
-        await self._declare_mapper_rules(ctx, collector)
-        await self._ensure_fallback_path(ctx)
+        # Decided once per pass: the mapper rules and the fallback path
+        # have to agree on which mode the route is in.
+        lb_enabled = await self._lb_enabled(ctx)
+        await self._declare_mapper_rules(ctx, collector, lb_enabled)
+        await self._ensure_fallback_path(ctx, lb_enabled)
         if ctx.collector is None:
             await collector.flush(ctx.cfg, ctx.extensions_api)
 
+    @staticmethod
+    async def _lb_enabled(ctx: RouteReconcileContext) -> bool:
+        from gpustack.routes.plugins.lb.gateway import lb_module_available
+        from gpustack.routes.plugins.lb.reconciler import route_lb_enabled
+
+        if ctx.event_is_delete or not lb_module_available(ctx.cfg):
+            return False
+        return await route_lb_enabled(ctx.cfg, ctx.session, ctx.model_route)
+
     async def _declare_mapper_rules(
-        self, ctx: RouteReconcileContext, collector: Any
+        self,
+        ctx: RouteReconcileContext,
+        collector: Any,
+        lb_enabled: Optional[bool] = None,
     ) -> None:
         """The mapper CR's fallback rules: on a fallback pass the model name
         must still resolve via modelMapping, and the rules dual-attach the
@@ -76,6 +91,21 @@ class FallbackPlugin(RoutePlugin):
             prefix = ""
         full_ingress_name = f"{prefix}{ctx.ingress_name}"
         if ctx.event_is_delete:
+            collector.set_rules(
+                cr_name=mcp_handler.gpustack_model_mapper_name,
+                owner=MAPPER_RULE_OWNER,
+                ingresses=[full_ingress_name],
+                rules=[],
+            )
+            return
+        if lb_enabled is None:
+            lb_enabled = await self._lb_enabled(ctx)
+        if lb_enabled:
+            # LB re-selection mode: fallback targets render as fallback-tier
+            # candidates carrying their own modelMappers entries in the LB
+            # rule, and the fallback ingress is reclaimed below -- so the
+            # mapper's fallback rules would address an ingress that no
+            # longer exists. Strip what an earlier pass declared.
             collector.set_rules(
                 cr_name=mcp_handler.gpustack_model_mapper_name,
                 owner=MAPPER_RULE_OWNER,
@@ -116,9 +146,46 @@ class FallbackPlugin(RoutePlugin):
             rules=expected_rules,
         )
 
-    async def _ensure_fallback_path(self, ctx: RouteReconcileContext) -> None:
+    async def _ensure_fallback_path(
+        self, ctx: RouteReconcileContext, lb_enabled: Optional[bool] = None
+    ) -> None:
         from gpustack.gateway import utils as mcp_handler
         from gpustack.server.bus import EventType
+
+        # LB re-selection mode: with LB active on this route the redirected
+        # request re-enters the route itself and gpustack-lb re-selects
+        # within its candidate pool (fallback-declared targets render as a
+        # fallback tier there). The fallback ingress is reclaimed — it
+        # would otherwise still match x-higress-fallback-from and steal the
+        # redirect. The redirect policy itself rides the LB reconciler's
+        # per-route EnvoyFilter (gpustack-lb-<route>, together with the
+        # cluster_header patch), so this plugin's legacy filter under the
+        # bare route name is removed: two filters patching one route would
+        # leave which custom_response wins undefined.
+        if lb_enabled is None:
+            lb_enabled = await self._lb_enabled(ctx)
+        if lb_enabled:
+            await mcp_handler.ensure_model_ingress(
+                ingress_class_name=ctx.cfg.gateway_ingress_class,
+                event_type=EventType.DELETED,
+                ingress_name=mcp_handler.fallback_ingress_name(ctx.ingress_name),
+                route_name=ctx.effective_name or ctx.model_route.name,
+                namespace=ctx.cfg.get_namespace(),
+                destinations=[],
+                networking_api=ctx.networking_api,
+                included_generic_route=False,
+                included_proxy_route=ctx.model_route.generic_proxy,
+            )
+            # The DELETED path clears every managed filter named after
+            # this route, which is exactly the legacy redirect filter; the
+            # LB filter is prefixed gpustack-lb- and does not match.
+            await mcp_handler.ensure_fallback_filter(
+                event_type=EventType.DELETED,
+                ingress_name=ctx.ingress_name,
+                namespace=ctx.cfg.get_namespace(),
+                networking_istio_api=ctx.istio_networking_api,
+            )
+            return
 
         # The redirect must exist only when the fallback actually has a
         # place to go. A declared fallback target whose model is stopped

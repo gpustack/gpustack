@@ -61,16 +61,20 @@ GPUStack は、設定用のさまざまな環境変数をサポートします�
 | `GPUSTACK_DB_MAX_OVERFLOW` | データベース接続プールの最大オーバーフロー数。 | `20`    | サーバー |
 | `GPUSTACK_DB_POOL_TIMEOUT` | データベース接続プールのタイムアウト（秒）。 | `30`    | サーバー |
 | `GPUSTACK_DB_POOL_RECYCLE` | データベース接続の再利用時間（秒）。 | `1800`  | サーバー |
+| `GPUSTACK_DB_IDLE_IN_TRANSACTION_SESSION_TIMEOUT_SECONDS` | PostgreSQL の `idle_in_transaction_session_timeout`（秒）。トランザクションを開いたままアイドル状態のセッションを終了し、リークしたセッションによるプール枯渇を防ぎます。実行中のクエリには影響しません。`0` で無効化。PostgreSQL 以外では無視されます。 | `28800` | サーバー |
+| `GPUSTACK_DATA_MIGRATION` | `true` にすると、起動時にデータディレクトリ内の旧組み込み SQLite データベースを移行します。[移行](migration.md)を参照してください。 | `false` | サーバー |
 
 ### ネットワーク設定 { #network-configuration }
 
 | 変数 | 説明 | デフォルト | 適用先 |
 | ---------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------- | --------------- |
 | `GPUSTACK_PROXY_TIMEOUT_SECONDS`               | プロキシする推論リクエストの絶対的な時間上限（秒）。 | `1800`  | サーバーとワーカー |
+| `GPUSTACK_LOG_STREAM_TIMEOUT_SECONDS` | Worker へのリアルタイムログリクエストの合計時間上限（秒）。モデルインスタンス、ベンチマーク、KV Cache に適用されます。`0` を指定すると合計時間の上限が無効になりますが、出力のないアイドルストリームは引き続き `GPUSTACK_PROXY_TIMEOUT_SECONDS`（デフォルトは `1800`）でタイムアウトします。 | `GPUSTACK_PROXY_TIMEOUT_SECONDS` (デフォルトは `1800`) | サーバー |
 | `GPUSTACK_PROXY_TTFT_TIMEOUT_SECONDS`          | ストリーミング応答の最初のチャンクを待つ時間の上限（秒）。キュー待ちとプリフィルを含むため、余裕のある値にします。 | `300`   | サーバーとワーカー |
 | `GPUSTACK_PROXY_STREAM_IDLE_TIMEOUT_SECONDS`   | ストリーミング応答開始後のチャンク間の最大間隔（秒）。本文が最後にまとめて届く非ストリーミング応答には適用しません。 | `60`    | サーバーとワーカー |
 | `GPUSTACK_PROXY_UPSTREAM_IDLE_TIMEOUT_SECONDS` | Higress のアップストリーム接続プールのアイドルタイムアウト（秒）。アイドル接続を回収する設定で、リクエストの継続時間を制限するものではありません。 | `3`     | サーバー |
 | `GPUSTACK_TCP_CONNECTOR_LIMIT`                 | HTTP クライアントの TCP コネクター上限。 | `1000`  | サーバーとワーカー |
+| `GPUSTACK_SKIP_RESERVE_EPHEMERAL_PORTS` | 起動時に GPUStack の設定済みポート範囲を `/proc/sys/net/ipv4/ip_local_reserved_ports` に書き込む処理をスキップします。ホスト側で予約を管理している場合や、予約によりエフェメラルポートが不足する場合に使用します。 | `false` | ワーカー |
 
 ### サーバーキャッシュ設定 { #server-cache-configuration }
 
@@ -82,7 +86,7 @@ GPUStack は、設定用のさまざまな環境変数をサポートします�
 
 | 変数 | 説明 | デフォルト | 適用先 |
 | ----------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------- | --------------- |
-| `GPUSTACK_JWT_TOKEN_EXPIRE_MINUTES` | JWT トークンの有効期限（分）。 | `120`   | サーバー |
+| `GPUSTACK_JWT_TOKEN_EXPIRE_MINUTES` | Web UI の各セッショントークンとその Cookie の有効期間（分、1〜525600）。使用中のセッションは有効期限前に更新できます。 | `120` | サーバー |
 | `GPUSTACK_PROVIDER_TEST_EGRESS_ALLOWLIST` | 呼び出し元が指定するベース URL に接続するプロバイダーエンドポイント（`/get-models`、`/test-model`、`/test-decision-model`）の接続先を許可する CIDR、IP アドレス、DNS 名の一覧。ホスト名が指定名と一致またはドット境界で終わる場合、あるいは名前解決された全アドレスが指定 CIDR 内にある場合にのみ許可します。それ以外（http(s) 以外のベース URL を含む）は拒否します。空の場合は制限なし。例：`api.openai.com,10.0.1.0/24,vllm.internal.corp` | （空） | サーバー |
 
 ### ゲートウェイ設定 { #gateway-configuration }
@@ -119,6 +123,24 @@ TLS バージョンの設定は `GPUSTACK_GATEWAY_MIRROR_INGRESS_NAME` で
 | `GPUSTACK_HIGRESS_EXT_AUTH_TIMEOUT_MS`                | ゲートウェイの認証呼び出しタイムアウト（ミリ秒）。 | `gateway_plugin.gpustack-ext-auth.config.authz.timeout`    | `30000`                              | サーバー |
 | `GPUSTACK_GATEWAY_AI_STATISTICS_PLUGIN_CONTENT_TYPES` | トークン使用量を計測するコンテンツタイプのコンマ区切り一覧。 | `gateway_plugin.ai-statistics.config.enable_content_types` | `application/json,text/event-stream` | サーバー |
 
+### 推論の可観測性の設定 { #inference-observability-configuration }
+
+| 変数 | 説明 | デフォルト | 対象 |
+| --- | --- | --- | --- |
+| `GPUSTACK_DISABLE_TRACING` | GPUStack が管理するトレースのエクスポートと組み込み Tempo を無効にします。 | `false` | サーバー & ワーカー |
+| `GPUSTACK_TRACE_OTLP_ENDPOINT` | トレースのエクスポート先となる外部の OTLP/gRPC `host:port`。設定すると、デフォルトの組み込み Tempo レシーバーに代わって使用されます。 | — | サーバー & ワーカー |
+| `GPUSTACK_TRACE_ADVERTISE_ENDPOINT` | 新しく生成するワーカー登録コマンドに含める外部 OTLP/gRPC レシーバーの `host:port`。組み込み Tempo を使用する場合など、サーバーのトレース取り込み API が有効なときは、GPUStack はこの設定を無視します。 | — | サーバー |
+| `GPUSTACK_TRACE_QUERY_URL` | デプロイの詳細画面でトレースを検索するための Tempo の HTTP(S) ベース URL。 | — | サーバー |
+| `GPUSTACK_LOG_OTLP_ENDPOINT` | OTLP/HTTP の完全なログ取り込み URL。例は `http://<collector-host>:4318/v1/logs` です。設定すると構造化ログのエクスポートが有効になります。 | — | サーバー & ワーカー |
+| `GPUSTACK_LOG_REDACT_PATTERNS` | エクスポートするログの一致箇所をマスクするための、空でない RE2 正規表現の JSON 配列です。[エクスポートするログのマスキング](user-guide/observability.md#redact-exported-logs)を参照してください。 | `[]` | サーバー & ワーカー |
+
+### トレースストレージの設定 { #trace-storage-configuration }
+
+| 変数 | 説明 | デフォルト | 対象 |
+| --- | --- | --- | --- |
+| `GPUSTACK_BUILTIN_TEMPO_OTLP_LISTEN_ADDRESS` | Docker 組み込み Tempo の OTLP/gRPC レシーバーが待ち受ける IP アドレスです（デフォルトのポートは `4317`）。リモートワーカーを使用する場合は、デフォルトのループバックアドレスを使用します。ワーカーのローカルトレースプロキシは認証が必要なサーバー API を経由してスパンを送信し、Tempo のクライアント証明書はサーバーに保持されます。 | `127.0.0.1` | サーバー |
+| `GPUSTACK_BUILTIN_TEMPO_RETENTION` | Docker に組み込まれた Tempo のブロック保持期間です。`72h` のように正の Go の期間を指定します。無効な値の場合は警告が記録され、`168h` が使われます。[推論ログとトレース](user-guide/observability.md#inference-logs-and-traces)を参照してください。 | `168h` | サーバー |
+
 ### 使用量追跡の設定 { #usage-tracking-configuration }
 
 | 変数 | 説明 | デフォルト | 適用先 |
@@ -140,6 +162,8 @@ TLS バージョンの設定は `GPUSTACK_GATEWAY_MIRROR_INGRESS_NAME` で
 | `GPUSTACK_USAGE_EVENTS_ARCHIVE_CRON`               | リソースイベントの定期アーカイブの Cron 式（UTC）。このスケジュールに関係なく、サーバー起動時にも 1 回実行します。 | `30 3 * * *` | サーバー |
 | `GPUSTACK_USAGE_EVENTS_ARCHIVE_BATCH_SIZE`         | リソースイベントのアーカイブ移動のバッチあたりの行数。 | `5000`       | サーバー |
 | `GPUSTACK_USAGE_BREAKDOWN_MAX_NO_PAGINATION_ROWS`  | ページ分割しない（`page=-1`）内訳が返せる最大バケット数。傾向グラフとエクスポートは全系列を一度に取得します。超過リクエストは黙って切り詰めず、HTTP 400 で拒否します。大規模なダッシュボードでは増やし、メモリーを制限するには減らします。 | `50000`      | サーバー |
+| `GPUSTACK_USAGE_EXPORT_MAX_ROWS` | 使用量エクスポートの 1 シートあたりの最大行数。シートごとに個別に数えます。超過するとエクスポートは拒否されますが、リクエストで `split: auto` を指定した場合は複数ファイルに分割して 1 つのアーカイブで返し、合計行数はこの値を超えることがあります。データベースは各結果全体を先に計算するため、引き上げる際は注意してください。 | `100000` | サーバー |
+| `GPUSTACK_USAGE_EXPORT_SOFT_ROWS` | 最大シートの行数がこの値を超えると、UI は使用量エクスポートに時間がかかる可能性を警告します。エクスポート自体は実行されます。 | `10000` | サーバー |
 
 !!! note "`GPUSTACK_TIMEZONE` の範囲と夏時間"
 
@@ -205,6 +229,7 @@ TLS バージョンの設定は `GPUSTACK_GATEWAY_MIRROR_INGRESS_NAME` で
 |------------------------------------------------------------------|---------------------------------------------------------------------------------------------------------------------------------|---------|----------------|
 | `GPUSTACK_WORKER_HEARTBEAT_INTERVAL`                             | ワーカーのハートビート間隔（秒）。 | `30`    | ワーカー |
 | `GPUSTACK_WORKER_STATUS_SYNC_INTERVAL`                           | ワーカーの状態同期間隔（秒）。 | `30`    | ワーカー |
+| `GPUSTACK_KV_TRANSFER_IFNAME`                                    | ワーカーの起動時に読み込まれ、組み込みの vLLM NIXL と SGLang NIXL のデプロイで KV 転送に使用するインターフェースを指定します。設定例には、Linux インターフェース `ens5f0`、RDMA HCA ポート `mlx5_2:1`、カンマ区切りのデバイス一覧 `ens5f0,ens6f0` があります。[KV 転送のインターフェース](user-guide/pd-disaggregation.md#the-kv-transfer-interface)を参照してください。 | （空）     | ワーカー |
 | `GPUSTACK_WORKER_UNREACHABLE_CHECK_MODE`                         | ワーカー到達不能チェックのモード。選択肢：`auto`、`enabled`、`disabled`。`auto` はワーカー数が 50 を超えるとチェックを無効にします。 | `auto`  | サーバー |
 | `GPUSTACK_WORKER_HEARTBEAT_GRACE_PERIOD`                         | ワーカーハートビートの猶予時間（秒）。 | `150`   | サーバー |
 | `GPUSTACK_MODEL_INSTANCE_RESCHEDULE_GRACE_PERIOD`                | モデルインスタンスの再スケジュールの猶予時間（秒）。 | `300`   | サーバー |
@@ -216,6 +241,7 @@ TLS バージョンの設定は `GPUSTACK_GATEWAY_MIRROR_INGRESS_NAME` で
 | `GPUSTACK_MODEL_INSTANCE_HEALTH_CHECK_INTERVAL`                  | モデルインスタンスのヘルスチェック間隔（秒）。 | `3`     | ワーカー |
 | `GPUSTACK_DISABLE_OS_FILELOCK`                                   | OS のファイルロックを無効化。 | `false` | ワーカー |
 | `GPUSTACK_ENABLE_CUDA_MINOR_VERSION_COMPATIBILITY`               | CUDA のマイナーバージョンが低いデバイスで、より高いマイナーバージョンのイメージを実行できるようにします。ワーカー全体またはモデルごとに設定でき、モデル側が優先されます。 | `false` | ワーカーとモデル |
+| `GPUSTACK_HOST_IPC` | 推論コンテナがホストの IPC 名前空間に参加するかどうか。未設定の場合、[キャッシュサービス](user-guide/cache-service-management.md)に接続されたデプロイのみが host IPC を使用します（CUDA-IPC ゼロコピー転送に必要）。ワーカー全体またはモデル単位で `true`/`false` を設定して上書きできます（モデル単位が優先）。例：PodSecurity ポリシーで `hostIPC` Pod が拒否される Kubernetes クラスターでは `false` に設定し、キャッシュはホストコピーにフォールバックします。host IPC 下では Docker は `shm_size` を無視します。キャッシュサービスの env を通じてキャッシュサービスコンテナにも適用できます。 | （空） | ワーカーとモデル |
 | `GPUSTACK_RESTART_IN_FLIGHT_LAPSE_SECONDS`                       | 最初の再起動が再構築中に、`POST /models/{id}/restart` が 2 回目の要求を HTTP 409 で拒否する期間。この保護がないと、2 回目の解体処理が最初に作った置換リソースを削除します。`running` に到達しないデプロイメントも再起動できるよう、自動失効します。イメージ取得とディスクからの重み読込を伴うコールドスタートより長く設定します。 | `900`   | サーバー |
 | `GPUSTACK_SERVE_LOG_MAX_BYTES`                                   | 1 つのサービングログの 1 回の再起動あたりのバイト上限。超過後は先頭を保持し、末尾をローテーションし、間にマーカーを表示します。`0` は上限なし。 | `67108864` | ワーカー |
 | `GPUSTACK_SERVE_LOG_HEAD_BYTES`                                  | 一度だけ書き込み、その後は書き換えず保持する先頭部分の容量。全体上限の半分以下に制限され、`0` は最初の 1 行だけ保持します。 | `8388608` | ワーカー |
@@ -236,18 +262,18 @@ TLS バージョンの設定は `GPUSTACK_GATEWAY_MIRROR_INGRESS_NAME` で
 | <div style="width:180px">変数</div>                   | 説明 | デフォルト | 適用先 |
 |-----------------------------------------------------------|-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|---------|----------------|
 | `GPUSTACK_MODEL_SERVING_COMMAND_SCRIPT_DISABLED`          | サービングコマンドスクリプトの自動実行を無効化。`1` または `true` にすると、パッケージのインストールなどの準備を行うスクリプトを実行しません。 | `0`     | モデル |
-| `PYPI_PACKAGES_INSTALL`                                   | モデルの提供環境に追加でインストールする PyPI パッケージ。複数は空白区切りで指定します。利用可能なら `uv pip install`、なければ `pip install` を使用します。 | （空） | モデル |
+| `PYPI_PACKAGES_INSTALL`                                   | モデル提供環境またはベンチマークコンテナーの起動前に追加でインストールする PyPI パッケージ。複数は空白区切りで指定します。利用可能なら `uv pip install`、なければ `pip install` を使用します。ベンチマークで使用する場合は、ベンチマークの `env` フィールドで設定します（例：`transformers` のアップグレードやトークナイザー依存パッケージのインストール）。 | （空） | モデル & ベンチマーク |
 | `GPUSTACK_MODEL_RAM_CLAIM`                                | ユーザーが申告するモデルの RAM 要件（バイト）。スケジューラーの容量計画に使用します。 | （空） | モデル |
 | `GPUSTACK_MODEL_VRAM_CLAIM`                               | ユーザーが申告するモデルの VRAM 要件（バイト）。スケジューラーの容量計画に使用します。 | （空） | モデル |
 | `GPUSTACK_APPLY_QWEN3_RERANKER_TEMPLATES`                 | リクエスト本文に Qwen3 リランカーのテンプレートを適用します。https://huggingface.co/Qwen/Qwen3-Reranker-0.6B の手順を参照。 | （空） | モデル |
-| `GPUSTACK_SKIP_MODEL_EVALUATION`                          | デプロイ時のモデル評価または検証を省略します。 | （空） | モデル |
+| `GPUSTACK_SKIP_MODEL_EVALUATION`                          | デプロイのトップレベルの `env` に `1` などの空でない値を設定すると、モデルのメタデータ評価でエラーが発生してもプレビューを続行します。カタログのモデル仕様でこの値を既定値として指定できます。プレビューでは引き続き入力を検証し、可能な場合はリソースを見積もります。PD では P/D ペアのチェックとアクセラレータ種別の事前確認も省略します。実際のスケジューリングと起動時のチェックは引き続き行います。 | （空） | モデル |
 | `GPUSTACK_MANUAL_DP` | GPUStack 2.3.1 より後に追加。`1` に設定すると、新しい vLLM MP バージョンでも複数の独立したデプロイメントで DP を手動構成できます。 | `0` | モデル |
 | `GPUSTACK_SKIP_GPU_COUNT_CHECK`                           | 手動選択した GPU 数と並列処理の world size（tp×pp×dp）の一致チェックを省略します。GPU を手動選択した場合のみ有効で、自動スケジューリングには影響しません。並列パラメーターと選択 GPU 数を意図的に変える単一ノードの手動デプロイに使用します。 | （空） | モデル |
 | `GPUSTACK_DISABLE_METRICS`                                | モデルのメトリクス公開と収集を無効化。 | （空） | モデル |
 | `GPUSTACK_MODEL_HEALTH_CHECK_PATH`                        | モデルが公開する HTTP ヘルスチェックパスを指定。 | （空） | モデル |
 | `GPUSTACK_MODEL_RUNTIME_UID`                              | コンテナー内で動くプロセスのユーザー権限を制御。 | （空） | モデル |
 | `GPUSTACK_MODEL_RUNTIME_GID`                              | コンテナー内で動くプロセスのグループ権限を制御。 | （空） | モデル |
-| `GPUSTACK_MODEL_RUNTIME_SHM_SIZE_GIB`                     | コンテナーの共有メモリーサイズ（GiB）。 | `10.0`  | モデル |
+| `GPUSTACK_MODEL_RUNTIME_SHM_SIZE_GIB`                     | コンテナーの共有メモリー（`/dev/shm`）サイズ（GiB）。デフォルトはワーカーの割り当て可能 RAM の 50% です（コンテナーにメモリー制限がある場合はその 50% を上限とし、ワーカーのメモリー情報を取得できない場合は `10.0` GiB にフォールバックします）。host IPC が有効な場合（`GPUSTACK_HOST_IPC=true` またはキャッシュサービスに接続されている場合）は無視されます。 | `50% RAM` | モデル |
 | `GPUSTACK_MODEL_INFERENCE_HEALTH_CHECK_ENABLED`           | このモデルの推論ヘルスチェックを有効化。有効時は、GPUStack が最小限の推論要求を定期的に送り、正常な応答を確認します。 | `false` | モデル |
 | `GPUSTACK_MODEL_INFERENCE_HEALTH_CHECK_INTERVAL`          | 推論ヘルスチェック間隔（秒、最小 `60`）。この期間内に成功した推論トラフィックがあれば、能動的なチェックを省略します。 | `300`   | モデル |
 | `GPUSTACK_MODEL_INFERENCE_HEALTH_CHECK_TIMEOUT`           | 各定期推論ヘルスチェック要求のタイムアウト（秒）。デフォルトは SGLang PD エンジンロールで 25、それ以外で 15 です。明示した値を優先します。 | `15/25` | モデル |

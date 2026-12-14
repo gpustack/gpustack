@@ -54,10 +54,13 @@ async def test_evaluation_records_layout_even_with_existing_metadata(monkeypatch
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("override_scope", ["model", "roles"])
+@pytest.mark.parametrize("skip_evaluation", [False, True])
 async def test_architecture_override_preserves_source_layout(
-    monkeypatch, override_scope
+    monkeypatch, override_scope, skip_evaluation
 ):
     model = _model()
+    if skip_evaluation:
+        model.env = {"GPUSTACK_SKIP_MODEL_EVALUATION": "1"}
     parameters = ['--hf-overrides={"architectures":["Qwen3ForCausalLM"]}']
     if override_scope == "model":
         model.backend_parameters = parameters
@@ -198,7 +201,7 @@ def test_layout_recovery_keeps_the_groups_conservative_connector(recovered_confi
     "override", ["bad-json", "model_type=qwen3", "[1]", "null", "1"]
 )
 def test_unreadable_layout_overrides_use_the_catalog_fallback(override):
-    from gpustack.server.pd_mode_catalog import get_pd_mode
+    from gpustack.server.pd.mode_catalog import get_pd_mode
 
     model = _model()
     model.backend_parameters = ["--hf-overrides", override]

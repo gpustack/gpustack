@@ -120,6 +120,7 @@ async def get_gpu_instances(
                 fields=fields,
                 fuzzy_fields=fuzzy_fields,
                 event_transform=_inject_type_snapshot_detail_into_event,
+                send_delete_for_previously_delivered=True,
             ),
             media_type="text/event-stream",
         )

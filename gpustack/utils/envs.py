@@ -1,7 +1,18 @@
 import os
+import re
 import subprocess
 from pathlib import Path
 from typing import Dict, List, Optional
+
+SKIP_MODEL_EVALUATION_ENV = "GPUSTACK_SKIP_MODEL_EVALUATION"
+_URL_CREDENTIALS_RE = re.compile(r"(://)([^/\s?#]+)@")
+WORKER_CA_ENV_KEYS = ("SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE")
+BENCHMARK_RESERVED_ENV_PREFIXES = ("GPUSTACK_",)
+
+
+def is_reserved_benchmark_env_key(key: str) -> bool:
+    """Return whether a key is reserved by GPUStack and disallowed in benchmark.env."""
+    return key.startswith(BENCHMARK_RESERVED_ENV_PREFIXES) or key in WORKER_CA_ENV_KEYS
 
 
 def extract_unix_vars_of_source(script_paths: List[Path]) -> Dict[str, str]:
@@ -74,14 +85,23 @@ def get_gpustack_env_bool(env_var: str) -> Optional[bool]:
     return None
 
 
+def should_skip_model_evaluation(env: Optional[Dict[str, str]]) -> bool:
+    """Enable the deployment opt-out for any non-empty value."""
+    return bool(env and env.get(SKIP_MODEL_EVALUATION_ENV))
+
+
 def is_docker_env() -> bool:
     return os.path.exists("/.dockerenv")
 
 
+def _redact_url_credentials(value: str) -> str:
+    return _URL_CREDENTIALS_RE.sub(r"\1***@", value)
+
+
 def sanitize_env(env: Dict[str, str]) -> Dict[str, str]:
     """
-    Sanitize the environment variables by removing any keys that are not valid
-    environment variable names.
+    Sanitize environment variables for logging and export by dropping sensitive
+    keys and redacting embedded credentials in URL values.
     """
     prefixes = ("GPUSTACK_",)
     suffixes = (
@@ -97,9 +117,11 @@ def sanitize_env(env: Dict[str, str]) -> Dict[str, str]:
         "_pass",
     )
     return {
-        k: v
+        k: _redact_url_credentials(v) if isinstance(v, str) else v
         for k, v in env.items()
-        if not k.startswith(prefixes) and not k.endswith(suffixes)
+        if not k.startswith(prefixes)
+        and not k.endswith(suffixes)
+        and k not in ("OTEL_EXPORTER_OTLP_HEADERS", "OTEL_EXPORTER_OTLP_TRACES_HEADERS")
     }
 
 

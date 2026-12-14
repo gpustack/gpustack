@@ -2,12 +2,24 @@ from datetime import datetime, timezone
 import functools
 import json
 import logging
+import re
 import time
-from typing import Type, Union
+from typing import Any, Optional, Set, Type, Union
+from uuid import uuid4
 from fastapi import Request, Response, status
-from fastapi.responses import FileResponse, StreamingResponse, JSONResponse
+from fastapi.responses import (
+    FileResponse,
+    StreamingResponse,
+    JSONResponse,
+    PlainTextResponse,
+)
 from jwt import DecodeError, ExpiredSignatureError
+from pydantic import ValidationError
+from starlette._utils import get_route_path
+from starlette.datastructures import MutableHeaders
 from starlette.middleware.base import BaseHTTPMiddleware
+from starlette.requests import ClientDisconnect
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from openai.types.chat import ChatCompletion, ChatCompletionChunk
 from openai.types import CompletionUsage
 from openai.types.audio.transcription_create_response import (
@@ -16,16 +28,30 @@ from openai.types.audio.transcription_create_response import (
 from openai.types.create_embedding_response import (
     Usage as EmbeddingUsage,
 )
-from gpustack.api.exceptions import ErrorResponse
+from gpustack.api.exceptions import ErrorResponse, request_error_log_path
+from gpustack.observability.tracing import (
+    trace_inference_http,
+    trace_log_fields,
+)
 from gpustack.routes.rerank import RerankResponse, RerankUsage
-from gpustack.schemas.images import ImageGenerationChunk, ImagesResponse
+from gpustack.schemas.images import (
+    ImageGenerationChunk,
+    ImagesResponse,
+    compute_image_usage,
+    COMPLETED_IMAGE_EVENTS,
+    finished_image_indexes,
+    terminal_image_count,
+)
 from gpustack.schemas.model_usage import OperationEnum
 from gpustack.schemas.api_keys import ApiKey
 from gpustack.schemas.models import Model
 from gpustack.schemas.users import User
 from gpustack.security import JWTManager
-from gpustack import envs
-from gpustack.api.auth import SESSION_COOKIE_NAME
+from gpustack.api.auth import (
+    OIDC_ID_TOKEN_COOKIE_NAME,
+    SESSION_COOKIE_NAME,
+    SSO_LOGIN_COOKIE_NAME,
+)
 
 from gpustack.server.metrics_collector import (
     ModelUsageMetrics,
@@ -33,8 +59,95 @@ from gpustack.server.metrics_collector import (
 )
 from gpustack.api.types.openai_ext import CreateEmbeddingResponseExt, CompletionExt
 
-
 logger = logging.getLogger(__name__)
+inference_access_logger = logging.getLogger("gpustack.inference.access")
+
+GPUSTACK_REQUEST_ID_HEADER = "X-GPUStack-Request-Id"
+_VLLM_PD_RESPONSE_ID = re.compile(
+    r"(?:chatcmpl-|cmpl-)"
+    r"(___prefill_addr_[A-Za-z0-9_.:\[\]-]{1,256}"
+    r"___decode_addr_[A-Za-z0-9_.:\[\]-]{1,256}_[0-9a-fA-F]{32})"
+)
+
+
+class InferenceAccessMiddleware:
+    """Assign a request ID before authentication and optionally log responses."""
+
+    def __init__(self, app: ASGIApp, paths: Set[str], *, log_access: bool = False):
+        self.app = app
+        self.paths = paths
+        self.log_access = log_access
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http" or scope["method"] != "POST":
+            await self.app(scope, receive, send)
+            return
+        path = get_route_path(scope)
+        if path not in self.paths:
+            await self.app(scope, receive, send)
+            return
+
+        request_id = str(uuid4())
+        headers = MutableHeaders(scope=scope)
+        # Public callers cannot choose the platform trace or sampling decision.
+        for name in ("traceparent", "tracestate"):
+            del headers[name]
+        headers["X-Request-Id"] = request_id
+        del headers[GPUSTACK_REQUEST_ID_HEADER]
+        access = {"request_id": request_id, "method": "POST", "path": path}
+        state = scope.setdefault("state", {})
+        state["inference_request_id"] = request_id
+        if self.log_access:
+            state["inference_access"] = access
+        start = time.monotonic()
+
+        async def send_with_request_id(message: Message) -> None:
+            if message["type"] == "http.response.start":
+                access["response_code"] = message["status"]
+                MutableHeaders(scope=message)[GPUSTACK_REQUEST_ID_HEADER] = request_id
+            await send(message)
+
+        async def record_access(scope: Scope, receive: Receive, send: Send) -> None:
+            try:
+                await self.app(scope, receive, send)
+            except ClientDisconnect:
+                raise
+            except Exception:
+                if "response_code" not in access:
+                    response = PlainTextResponse(
+                        "Internal Server Error",
+                        status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                    )
+                    await response(scope, receive, send)
+                raise
+            finally:
+                access["duration"] = round((time.monotonic() - start) * 1000)
+                if self.log_access:
+                    inference_access_logger.info(
+                        "POST %s %s request_id=%s",
+                        path,
+                        access.get("response_code", "-"),
+                        request_id,
+                        extra={**access, **trace_log_fields()},
+                    )
+
+        tracer = getattr(scope["app"].state, "inference_tracer", None)
+        if tracer is None:
+            await record_access(scope, receive, send_with_request_id)
+        else:
+            await trace_inference_http(
+                record_access,
+                scope,
+                receive,
+                send_with_request_id,
+                tracer,
+                f"POST {path}",
+                {
+                    "http.request.method": "POST",
+                    "http.route": path,
+                    "gpustack.request_id": request_id,
+                },
+            )
 
 
 @functools.lru_cache(maxsize=1)
@@ -65,7 +178,7 @@ class RequestTimeMiddleware(BaseHTTPMiddleware):
             logger.exception(
                 "Unhandled exception in request %s %s",
                 request.method,
-                request.url.path,
+                request_error_log_path(request),
             )
             response = JSONResponse(
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -138,6 +251,28 @@ class ModelUsageMiddleware(BaseHTTPMiddleware):
         return response
 
 
+def _capture_pd_coordinator_id(request: Request, response: Union[dict, str]) -> None:
+    if getattr(request.state, "pd_coordinator_id_checked", False):
+        return
+    access = getattr(request.state, "inference_access", None)
+    if access is None:
+        return
+    if isinstance(response, str):
+        try:
+            response = json.loads(response)
+        except (ValueError, RecursionError):
+            return
+
+    response_id = response.get("id") if isinstance(response, dict) else None
+    if not isinstance(response_id, str) or not response_id:
+        return
+
+    request.state.pd_coordinator_id_checked = True
+    match = _VLLM_PD_RESPONSE_ID.fullmatch(response_id)
+    if match:
+        access["pd_coordinator_id"] = match[1]
+
+
 async def process_request(
     request: Request,
     response: StreamingResponse,
@@ -167,19 +302,30 @@ async def process_request(
         response_body = b"".join([chunk async for chunk in response.body_iterator])
         try:
             usage = None
+            generated_image_count = None
             if (
                 response.headers.get("content-type")
                 .lower()
                 .startswith("application/json")
             ):
                 response_dict = json.loads(response_body)
+                _capture_pd_coordinator_id(request, response_dict)
                 response_instance = response_class(**response_dict)
                 if hasattr(response_instance, "usage"):
                     usage = response_instance.usage
+                if isinstance(response_instance, ImagesResponse):
+                    if response_instance.data is not None:
+                        generated_image_count = len(response_instance.data)
 
-            await record_model_usage(request, usage, operation)
+            await record_model_usage(
+                request,
+                usage,
+                operation,
+                generated_image_count=generated_image_count,
+            )
         except Exception as e:
-            logger.error(f"Error processing model usage: {e}")
+            # Parser and validation errors can include the model response.
+            logger.error("Error processing model usage (%s)", type(e).__name__)
         response = Response(
             content=response_body,
             status_code=response.status_code,
@@ -227,7 +373,22 @@ async def record_model_usage(
     request: Request,
     usage: Union[CompletionUsage, EmbeddingUsage, RerankUsage, None],
     operation: OperationEnum,
+    generated_image_count: Optional[int] = None,
+    completed: bool = True,
 ):
+    """Report one direct-path inference request to the usage collector.
+
+    Args:
+        request: The inference request; ``request.state`` carries the
+            resolved user / model / api key.
+        usage: The OpenAI-style usage block from the response, if any.
+        operation: The inference operation the request path maps to.
+        generated_image_count: For image generation, the number of images
+            the response returned. ``None`` (e.g. streamed responses) falls
+            back to the ``n`` the request asked for.
+        completed: False for an image stream that failed or ended early
+            without a usage event; its partial image counts still apply.
+    """
     total_tokens = getattr(usage, 'total_tokens', 0) or 0
     prompt_tokens = getattr(usage, 'prompt_tokens', total_tokens) or total_tokens
     completion_tokens = (
@@ -267,12 +428,15 @@ async def record_model_usage(
                 request, user, raw_organization_id
             )
 
-    # Reaching this function means the canonical usage chunk was observed,
-    # so the report is ``completed=True``. Wall-clock anchors come from
-    # RequestTimeMiddleware (start) and now (completion); the unified
-    # flusher uses ``completed_at`` to choose the billing period.
+    # Wall-clock anchors come from RequestTimeMiddleware (start) and now
+    # (completion); the unified flusher uses ``completed_at`` to choose the
+    # billing period.
     now = datetime.now(timezone.utc)
     started_at = getattr(request.state, "start_time", None)
+    first_response_at = getattr(request.state, "first_token_time", None)
+    ttft_ms = None
+    if started_at is not None and first_response_at is not None:
+        ttft_ms = max(0, int((first_response_at - started_at).total_seconds() * 1000))
     if started_at is None:
         # Falling back to ``now`` means request duration collapses to ~0,
         # which silently breaks SLO/latency analytics built off of
@@ -287,9 +451,21 @@ async def record_model_usage(
         total_token=total_tokens,
         input_cached_token=input_cached_tokens,
         request_count=1,
-        completed=True,
+        completed=completed,
         started_at=int(started_at.timestamp() * 1000),
         completed_at=int(now.timestamp() * 1000),
+        ttft_ms=ttft_ms,
+        request_id=getattr(request.state, "inference_request_id", None),
+        # The middleware knows the path outright; the operation above is its
+        # classification, and the path is what gets stored as the fact. Read
+        # like the state attributes beside it: a caller may hand over a
+        # request that carries neither, and neither is worth losing the row.
+        request_path=getattr(getattr(request, "url", None), "path", None),
+        # Upper-cased here too: ASGI passes the method through as sent, and
+        # the stored form is upper-case whatever the caller wrote.
+        request_method=(
+            request.method.upper() if getattr(request, "method", None) else None
+        ),
         user_id=user.id if user is not None else None,
         model_id=model.id,
         model_route_id=getattr(request.state, "model_route_id", None),
@@ -301,6 +477,11 @@ async def record_model_usage(
         operation=operation,
         organization_id=organization_id,
     )
+    if operation == OperationEnum.IMAGE_GENERATION:
+        metric.image_count, metric.image_pixel_count = compute_image_usage(
+            getattr(request.state, "image_request_params", None),
+            generated_image_count,
+        )
     await accumulate_gateway_metrics([metric])
 
 
@@ -320,10 +501,142 @@ async def handle_streaming_response(
                 ):
                     yield processed_chunk
             except Exception as e:
-                logger.error(f"Error processing streaming response: {e}")
+                logger.error(
+                    "Error processing streaming response (%s)", type(e).__name__
+                )
                 yield chunk
+        # Reached only when the upstream stream ended on its own; a client
+        # disconnect cancels the generator before this point, so an
+        # abandoned generation is never billed. Image streams are metered
+        # here, exactly once, whether or not the backend sent a usage event:
+        # the images are the billable unit.
+        if operation == OperationEnum.IMAGE_GENERATION:
+            await _record_streamed_image_usage(request, response.status_code)
 
-    return StreamingResponse(streaming_generator(), headers=response.headers)
+    return StreamingResponse(
+        streaming_generator(),
+        status_code=response.status_code,
+        headers=response.headers,
+    )
+
+
+# Final image frames without ``finish_reason``; see terminal_image_count.
+_FINAL_IMAGE_FRAME = re.compile(
+    r'"type"\s*:\s*"image(?:_generation\.completed|_edit\.completed)?"'
+)
+
+
+async def _record_streamed_image_usage(request: Request, status_code: int) -> None:
+    """Meter an image generation stream that reached its end.
+
+    A stream that failed (non-2xx or an ``error`` event) or ended without
+    ``[DONE]`` is metered only for the images it finished, and not at all
+    when it finished none. The requested ``n`` is used only for a clean,
+    terminated stream without per-image chunks.
+
+    Args:
+        request: The inference request; ``request.state`` carries what the
+            stream reported.
+        status_code: The HTTP status of the upstream response.
+    """
+    failed = not 200 <= status_code < 300 or getattr(
+        request.state, "image_stream_failed", False
+    )
+    usage = getattr(request.state, "image_stream_usage", None)
+    # A usage event marks a finished stream even if [DONE] never follows.
+    done = usage is not None or getattr(request.state, "stream_done", False)
+    generated_image_count = _streamed_image_count(request)
+    if not generated_image_count and (failed or not done):
+        return
+    try:
+        await record_model_usage(
+            request,
+            usage,
+            OperationEnum.IMAGE_GENERATION,
+            generated_image_count=generated_image_count,
+            completed=done and not failed,
+        )
+    except Exception as e:
+        logger.error("Error recording streamed image usage (%s)", type(e).__name__)
+
+
+def _track_streamed_images(request: Request, data: str) -> None:
+    """Remember which images an image generation stream has finished, and
+    whether it reported an error."""
+    try:
+        payload = json.loads(data.strip())
+    except ValueError:
+        return
+    if not isinstance(payload, dict):
+        return
+    # Some backends send ``"error": null`` on every chunk.
+    if payload.get("error"):
+        request.state.image_stream_failed = True
+    delivered = terminal_image_count(payload)
+    if delivered:
+        request.state.streamed_images_delivered = (
+            getattr(request.state, "streamed_images_delivered", 0) + delivered
+        )
+        return
+    # No set until an image finishes, so a clean stream can fall back to ``n``.
+    finished_indexes = finished_image_indexes(payload)
+    if not finished_indexes:
+        return
+    finished = getattr(request.state, "streamed_images_finished", None)
+    if finished is None:
+        finished = set()
+        request.state.streamed_images_finished = finished
+    finished.update(finished_indexes)
+
+
+def _streamed_image_count(request: Request) -> Optional[int]:
+    """Images an image stream finished, or ``None`` when it finished none.
+
+    ``None`` lets the metering of a clean stream fall back to the requested ``n``.
+    """
+    finished = getattr(request.state, "streamed_images_finished", None)
+    delivered = getattr(request.state, "streamed_images_delivered", None)
+    if finished is None and delivered is None:
+        return None
+    return len(finished or ()) + (delivered or 0)
+
+
+def _scan_image_event(request: Request, data: str) -> None:
+    """Track an image stream event that can finish an image or fail it.
+
+    Base64 progress chunks are skipped unparsed.
+    """
+    if (
+        '"finish_reason"' in data
+        or '"error"' in data
+        or _FINAL_IMAGE_FRAME.search(data)
+    ):
+        _track_streamed_images(request, data)
+
+
+def _keep_image_event_usage(
+    request: Request, operation: OperationEnum, response_dict: Any
+) -> bool:
+    """Keep the usage of an image event that is not an image chunk.
+
+    OpenAI's ``image_*.completed`` events carry usage in their own shape. The
+    usage still marks the stream as finished. Any other image chunk that
+    fails the schema is forwarded as is and logged, not metered from.
+
+    Returns:
+        Whether the chunk was an image stream chunk and was handled.
+    """
+    if operation != OperationEnum.IMAGE_GENERATION:
+        return False
+    if (
+        not isinstance(response_dict, dict)
+        or response_dict.get("type") not in COMPLETED_IMAGE_EVENTS
+    ):
+        logger.warning("Image stream chunk does not match the schema; forwarded as is")
+        return True
+    if response_dict.get("usage"):
+        request.state.image_stream_usage = response_dict["usage"]
+    return True
 
 
 async def process_chunk(
@@ -345,19 +658,31 @@ async def process_chunk(
 
         data = line.split('data: ')[-1]
         if data.startswith('[DONE]'):
+            request.state.stream_done = True
             yield "data: [DONE]\n\n".encode("utf-8")
             continue
 
+        if operation == OperationEnum.IMAGE_GENERATION:
+            _scan_image_event(request, data)
+
         if '"usage":' in data:
-            response_dict = None
+            response_dict = json.loads(data)
+            _capture_pd_coordinator_id(request, response_dict)
             try:
-                response_dict = json.loads(data.strip())
-            except Exception as e:
-                raise e
-            response_chunk = response_class(**response_dict)
+                response_chunk = response_class(**response_dict)
+            except ValidationError:
+                if not _keep_image_event_usage(request, operation, response_dict):
+                    raise
+                yield f"{line}\n\n".encode("utf-8")
+                continue
 
             if is_usage_chunk(response_chunk):
-                await record_model_usage(request, response_chunk.usage, operation)
+                if operation == OperationEnum.IMAGE_GENERATION:
+                    # A client can still drop the stream after this event;
+                    # keep it for the stream-end record instead of billing now.
+                    request.state.image_stream_usage = response_chunk.usage
+                else:
+                    await record_model_usage(request, response_chunk.usage, operation)
 
                 # Fill rate metrics. These are extended info not included in OAI APIs.
                 # llama-box provides them out-of-the-box. Align with other backends here.
@@ -368,6 +693,8 @@ async def process_chunk(
                 "utf-8"
             )
         else:
+            if "___prefill_addr_" in line:
+                _capture_pd_coordinator_id(request, line.removeprefix("data: "))
             yield f"{line}\n\n".encode("utf-8")
 
 
@@ -413,22 +740,51 @@ class RefreshTokenMiddleware(BaseHTTPMiddleware):
         jwt_manager: JWTManager = request.app.state.jwt_manager
         token = request.cookies.get(SESSION_COOKIE_NAME)
 
-        if token:
+        set_cookies = response.headers.getlist("set-cookie")
+
+        # The endpoint owns the session when it sets or clears its cookie.
+        if token and not any(
+            cookie.startswith(f"{SESSION_COOKIE_NAME}=") for cookie in set_cookies
+        ):
             try:
                 payload = jwt_manager.decode_jwt_token(token)
                 if payload:
-                    # Check if the token is about to expire (less than 15 minutes left)
-                    if payload['exp'] - time.time() < 15 * 60:
+                    # Renew once remaining lifetime falls below 15 minutes, or
+                    # half the configured lifetime for shorter sessions so fresh
+                    # tokens are not re-signed on every request.
+                    renewal_window = min(15 * 60, jwt_manager.expires_in_seconds / 2)
+                    if payload['exp'] - time.time() < renewal_window:
                         new_token = jwt_manager.create_jwt_token(
                             username=payload['sub']
+                        )
+                        cookie_kwargs = dict(
+                            httponly=True,
+                            max_age=jwt_manager.expires_in_seconds,
+                            expires=jwt_manager.expires_in_seconds,
+                            samesite="lax",
+                            secure=request.url.scheme == "https",
                         )
                         response.set_cookie(
                             key=SESSION_COOKIE_NAME,
                             value=new_token,
-                            httponly=True,
-                            max_age=envs.JWT_TOKEN_EXPIRE_MINUTES * 60,
-                            expires=envs.JWT_TOKEN_EXPIRE_MINUTES * 60,
+                            **cookie_kwargs,
                         )
+                        # Slide companion SSO cookies alongside the session so
+                        # logout can still reach the IdP for active users.
+                        for cookie_name in (
+                            SSO_LOGIN_COOKIE_NAME,
+                            OIDC_ID_TOKEN_COOKIE_NAME,
+                        ):
+                            cookie_value = request.cookies.get(cookie_name)
+                            if cookie_value and not any(
+                                cookie.startswith(f"{cookie_name}=")
+                                for cookie in set_cookies
+                            ):
+                                response.set_cookie(
+                                    key=cookie_name,
+                                    value=cookie_value,
+                                    **cookie_kwargs,
+                                )
             except (ExpiredSignatureError, DecodeError):
                 pass
 

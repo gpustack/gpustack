@@ -78,7 +78,8 @@ class ModelFileManager:
             try:
                 logger.debug("Started watching model files.")
                 await self._clientset.model_files.awatch(
-                    callback=self._handle_model_file_event
+                    callback=self._handle_model_file_event,
+                    params={"include_tokenizer_only": True},
                 )
             except asyncio.CancelledError:
                 break
@@ -245,17 +246,14 @@ class ModelFileManager:
 
     async def _delete_model_file(self, model_file: ModelFile):
         try:
-            if model_file.resolved_paths:
-                for resolved_path in model_file.resolved_paths:
-                    paths = (
-                        await asyncio.to_thread(glob.glob, resolved_path)
-                        if '*' in resolved_path
-                        else [resolved_path]
-                    )
-                    for path in paths:
-                        await asyncio.to_thread(delete_path, path)
-
-            await self._delete_incomplete_model_files(model_file)
+            if model_file.tokenizer_only:
+                await asyncio.to_thread(
+                    downloaders.delete_tokenizer_cache,
+                    model_file,
+                    self._config.cache_dir,
+                )
+            else:
+                await self._delete_model_file_paths(model_file)
 
             # Clean up download log file when deleting model file
             await asyncio.to_thread(
@@ -274,6 +272,17 @@ class ModelFileManager:
                 state=ModelFileStateEnum.ERROR,
                 state_message=f"Deletion failed: {str(e)}",
             )
+
+    async def _delete_model_file_paths(self, model_file: ModelFile):
+        for resolved_path in model_file.resolved_paths or []:
+            paths = (
+                await asyncio.to_thread(glob.glob, resolved_path)
+                if '*' in resolved_path
+                else [resolved_path]
+            )
+            for path in paths:
+                await asyncio.to_thread(delete_path, path)
+        await self._delete_incomplete_model_files(model_file)
 
     def _create_download_task(self, model_file: ModelFile):
         if model_file.id in self._active_downloads:
@@ -354,6 +363,9 @@ class ModelFileDownloadTask:
             api_key=read_worker_token(self._config.data_dir),
         )
         self._clientset = ClientSet(**client_options)
+        if self._model_file.tokenizer_only:
+            self._setup_instance_log_files()
+            return
         if self._model_file.source == SourceEnum.HUGGING_FACE:
             # Progress is best-effort. Bound its requests so cancellation can
             # join callbacks and reporters without waiting for the API default.
@@ -658,6 +670,10 @@ class ModelFileDownloadTask:
             f"Downloading model file: {self._model_file.readable_source}"
         )
 
+        if self._model_file.tokenizer_only:
+            self._download_tokenizer_file()
+            return
+
         is_modelscope = self._model_file.source == SourceEnum.MODEL_SCOPE
         is_huggingface = self._model_file.source == SourceEnum.HUGGING_FACE
         stop_progress = threading.Event()
@@ -722,6 +738,26 @@ class ModelFileDownloadTask:
             download_progress=100,
             resolved_paths=model_paths,
             **extra,
+        )
+        self._write_to_instance_download_logs(
+            f"Successfully downloaded {self._model_file.readable_source}"
+        )
+
+    def _download_tokenizer_file(self):
+        path, size = downloaders.download_tokenizer(
+            self._model_file,
+            self._config.cache_dir,
+            self._config.huggingface_token,
+            self._check_cancelled,
+        )
+        self._check_cancelled()
+        self._download_completed = True
+        self._update_model_file(
+            self._model_file.id,
+            state=ModelFileStateEnum.READY,
+            download_progress=100,
+            resolved_paths=[str(path)],
+            size=size,
         )
         self._write_to_instance_download_logs(
             f"Successfully downloaded {self._model_file.readable_source}"

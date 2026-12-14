@@ -18,7 +18,7 @@ from gpustack.schemas.model_routes import (
     ModelRouteTargetListParams,
 )
 from gpustack.schemas.principals import OrgRole, PrincipalType
-from gpustack.server.bus import Event, EventBus, EventType
+from gpustack.server.bus import Event, EventBus, EventType, Subscriber
 
 
 def _ctx(scope):
@@ -139,7 +139,39 @@ async def test_target_watch_tracks_parent_changes(monkeypatch, parents):
         ctx=_ctx("org"), params=ModelRouteTargetListParams(watch=True)
     )
     frames = [json.loads(frame) async for frame in response.body_iterator]
-    assert [frame["data"]["id"] for frame in frames] == [1, 4]
+    assert [(frame["type"], frame["id"]) for frame in frames] == [
+        (EventType.CREATED.value, 1),
+        (EventType.CREATED.value, 4),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_target_watch_preserves_coalesced_model_summary(monkeypatch, parents):
+    subscriber = Subscriber()
+    target = _target(1)
+    summary = {"id": 1, "name": "model-a", "state": "running", "replicas": 2}
+    for ready in (1, 2):
+        await subscriber.enqueue(
+            Event(
+                type=EventType.UPDATED,
+                data=target,
+                changed_fields={"model": ({}, {**summary, "ready_replicas": ready})},
+            )
+        )
+    assert subscriber.queue.qsize() == 1
+    event = await subscriber.receive()
+    expected = {**summary, "ready_replicas": 2}
+    assert event.changed_fields["model"] == ({}, expected)
+
+    async def subscribe(**kwargs):
+        yield event
+
+    monkeypatch.setattr(ModelRouteTarget, "subscribe", subscribe)
+    response = await model_routes.get_model_route_targets(
+        ctx=_ctx("org"), params=ModelRouteTargetListParams(watch=True)
+    )
+    (frame,) = [json.loads(frame) async for frame in response.body_iterator]
+    assert frame["changed_fields"]["model"] == [{}, expected]
 
 
 @pytest.mark.asyncio

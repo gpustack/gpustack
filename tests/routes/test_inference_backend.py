@@ -2,19 +2,62 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from gpustack.api.exceptions import BadRequestException, InternalServerErrorException
+from gpustack.api.exceptions import (
+    BadRequestException,
+    ForbiddenException,
+    InternalServerErrorException,
+)
 from gpustack.api.tenant import TenantContext
 from gpustack.routes import inference_backend as ib_route
 from gpustack.schemas import Worker
 from gpustack.schemas.inference_backend import (
     InferenceBackend,
+    InferenceBackendCreate,
     InferenceBackendUpdate,
     VersionConfig,
     VersionConfigDict,
 )
-from gpustack.schemas.models import BackendSourceEnum, Model
-from gpustack.schemas.principals import Principal, PrincipalType
+from gpustack.schemas.models import BackendEnum, BackendSourceEnum, Model
+from gpustack.schemas.principals import OrgRole, Principal, PrincipalType
 from gpustack.schemas.runner_source import RunnerOverrideEntry
+from gpustack.schemas.inference_backend_source import normalize_backend_yaml
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'reserved_name',
+    [
+        'sglang router',
+        'vLLM Router',
+        'vllm router',
+        'sgl-router',
+        'SGLang Model Gateway',
+        'MindIE-Motor',
+        'mindie-motor',
+    ],
+)
+async def test_builtin_pd_router_names_are_reserved(
+    monkeypatch,
+    reserved_name,
+):
+    monkeypatch.setattr(ib_route, 'validate_owner_principal', MagicMock())
+    session = MagicMock()
+    ctx = _all_mode_admin_ctx()
+    source_yaml = f'backend_name: {reserved_name}\n'
+    with pytest.raises(BadRequestException) as json_create:
+        await ib_route.create_inference_backend(
+            session, ctx, InferenceBackendCreate(backend_name=reserved_name)
+        )
+    with pytest.raises(BadRequestException) as yaml_create:
+        await ib_route.create_inference_backend_from_yaml(
+            session, ctx, {'content': source_yaml}
+        )
+    assert all(
+        'duplicates with built-in backends' in error.value.message
+        for error in (json_create, yaml_create)
+    )
+    with pytest.raises(ValueError, match='built-in Router'):
+        normalize_backend_yaml(f'- {source_yaml}', strict=True)
 
 
 def _org_ctx(current_principal_id: int) -> TenantContext:
@@ -24,9 +67,33 @@ def _org_ctx(current_principal_id: int) -> TenantContext:
         user=user,
         is_platform_admin=False,
         current_principal_id=current_principal_id,
-        org_role=None,
+        org_role=OrgRole.OWNER,
         current_is_personal_scope=False,
     )
+
+
+def test_legacy_community_source_keeps_other_cards_after_router_promotion():
+    import yaml
+
+    from gpustack.schemas.inference_backend_source import normalize_backend_yaml
+
+    old = yaml.safe_dump(
+        [
+            {
+                'backend_name': 'sgl-router',
+                'version_configs': {'0.1.0': {'image_name': 'test:v1'}},
+            },
+            {
+                'backend_name': 'another-backend',
+                'version_configs': {'1': {'image_name': 'test:v1'}},
+            },
+        ]
+    )
+    assert [
+        row['backend_name'] for row in yaml.safe_load(normalize_backend_yaml(old))
+    ] == ['another-backend']
+    with pytest.raises(ValueError, match='built-in Router'):
+        normalize_backend_yaml(old, strict=True)
 
 
 def _platform_community_backend() -> InferenceBackend:
@@ -57,6 +124,7 @@ async def test_redirect_seeds_org_row_with_platform_versions_on_bare_enable(
     Platform catalog versions so its version isn't blank in the
     uncollapsed "All" view."""
     platform = _platform_community_backend()
+    platform.backend_family = BackendEnum.VLLM
     # A bare enable: the community catalog endpoint clears version_configs,
     # so the payload arrives with none.
     backend_in = InferenceBackendUpdate(
@@ -79,6 +147,7 @@ async def test_redirect_seeds_org_row_with_platform_versions_on_bare_enable(
 
     assert created.owner_principal_id == 42
     assert created.backend_source == BackendSourceEnum.COMMUNITY
+    assert created.backend_family is None
     assert set(created.version_configs.root.keys()) == {"v1", "v2"}
     assert created.version_configs.root["v1"].image_name == "img:v1"
 
@@ -95,6 +164,7 @@ async def test_redirect_payload_versions_override_platform_versions(monkeypatch)
     platform = _platform_community_backend()
     backend_in = InferenceBackendUpdate(
         backend_name="my-community",
+        backend_family="SGLang",
         backend_source=BackendSourceEnum.COMMUNITY,
         enabled=True,
         version_configs=VersionConfigDict(
@@ -117,8 +187,50 @@ async def test_redirect_payload_versions_override_platform_versions(monkeypatch)
     )
 
     assert set(created.version_configs.root.keys()) == {"v1", "v2", "v3"}
+    assert created.backend_family is BackendEnum.SGLANG
     assert created.version_configs.root["v1"].image_name == "org-override:v1"
     assert created.version_configs.root["v2"].image_name == "img:v2"
+
+
+@pytest.mark.asyncio
+async def test_backend_family_redirect_cannot_write_before_authorization(monkeypatch):
+    backend = _platform_community_backend()
+    ctx = _org_ctx(42)
+    ctx.org_role = OrgRole.MEMBER
+    monkeypatch.setattr(InferenceBackend, "one_by_id", AsyncMock(return_value=backend))
+    monkeypatch.setattr(InferenceBackend, "one_by_fields", AsyncMock(return_value=None))
+    create = AsyncMock()
+    monkeypatch.setattr(InferenceBackend, "create", create)
+    backend_in = InferenceBackendUpdate(
+        backend_name=backend.backend_name, backend_family="SGLang"
+    )
+
+    with pytest.raises(ForbiddenException):
+        await ib_route.update_inference_backend(None, ctx, backend.id, backend_in)
+    create.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_backend_family_redirect_cannot_rename_builtin_backend(monkeypatch):
+    backend = InferenceBackend(
+        id=1,
+        backend_name="vLLM",
+        is_built_in=True,
+        backend_source=BackendSourceEnum.BUILT_IN,
+    )
+    monkeypatch.setattr(InferenceBackend, "one_by_id", AsyncMock(return_value=backend))
+    monkeypatch.setattr(InferenceBackend, "one_by_fields", AsyncMock(return_value=None))
+    create = AsyncMock()
+    monkeypatch.setattr(InferenceBackend, "create", create)
+    backend_in = InferenceBackendUpdate(
+        backend_name="vendor-custom", backend_family="SGLang"
+    )
+
+    with pytest.raises(ForbiddenException):
+        await ib_route.update_inference_backend(
+            None, _org_ctx(42), backend.id, backend_in
+        )
+    create.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -282,7 +394,7 @@ async def test_delete_backend_fails_closed_when_usage_query_fails(monkeypatch):
 
     monkeypatch.setattr(
         Model,
-        "all_by_field",
+        "all_by_fields",
         AsyncMock(side_effect=RuntimeError(db_error)),
     )
     monkeypatch.setattr(InferenceBackend, "one_by_id", AsyncMock(return_value=backend))
@@ -414,3 +526,424 @@ async def test_backend_options_expose_the_same_command_defaults_as_worker_resolu
         == platform.version_configs.root['v1'].run_command
     )
     assert set(owner.version_configs.root) == {'v2'}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("from_yaml", [False, True])
+async def test_custom_backend_framework_must_use_custom_framework(
+    monkeypatch, from_yaml
+):
+    import yaml
+
+    from gpustack.schemas.inference_backend import InferenceBackendCreate
+
+    monkeypatch.setattr(InferenceBackend, "one_by_fields", AsyncMock(return_value=None))
+    create = AsyncMock(side_effect=lambda session, backend: backend)
+    monkeypatch.setattr(InferenceBackend, "create", create)
+    version = {"image_name": "example/ocr:1", "built_in_frameworks": ["cann"]}
+    spec = {
+        "backend_name": "ascend-ocr-custom",
+        "default_version": "v1",
+        "version_configs": {"v1": version},
+    }
+
+    async def create_from_spec():
+        ctx = _all_mode_admin_ctx()
+        if from_yaml:
+            return await ib_route.create_inference_backend_from_yaml(
+                None, ctx, {"content": yaml.safe_dump(spec)}
+            )
+        return await ib_route.create_inference_backend(
+            None, ctx, InferenceBackendCreate.model_validate(spec)
+        )
+
+    with pytest.raises(BadRequestException) as error:
+        await create_from_spec()
+    assert "version_configs.v1.built_in_frameworks" in error.value.message
+    assert "custom_framework" in error.value.message
+    create.assert_not_awaited()
+
+    version.pop("built_in_frameworks")
+    version["custom_framework"] = "cann"
+    saved = await create_from_spec()
+    assert saved.version_configs.root["v1"].custom_framework == "cann"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("from_yaml", [False, True])
+async def test_community_get_put_preserves_frameworks_and_custom_versions(
+    monkeypatch, from_yaml
+):
+    import yaml
+
+    backend = _platform_community_backend()
+    backend.version_configs.root["v2"].built_in_frameworks = []
+    monkeypatch.setattr(InferenceBackend, "one_by_id", AsyncMock(return_value=backend))
+    update = AsyncMock()
+    monkeypatch.setattr(InferenceBackend, "update", update)
+    ctx = _all_mode_admin_ctx()
+    initial = await ib_route.get_inference_backend(None, ctx, backend.id)
+    payload = initial.model_dump(mode="json")
+    payload["enabled"] = True
+    payload["version_configs"]["new-custom"] = {
+        "image_name": "example/override:1",
+        "custom_framework": "ascend",
+    }
+
+    if from_yaml:
+        await ib_route.update_inference_backend_from_yaml(
+            None, ctx, backend.id, {"content": yaml.safe_dump(payload)}
+        )
+    else:
+        await ib_route.update_inference_backend(
+            None, ctx, backend.id, InferenceBackendUpdate.model_validate(payload)
+        )
+    versions = update.await_args.args[1]["version_configs"].root
+    assert versions["v1"].built_in_frameworks == ["vllm"]
+    assert versions["v2"].built_in_frameworks == []
+    assert versions["new-custom"].custom_framework == "ascend"
+
+
+@pytest.mark.asyncio
+async def test_community_patch_without_version_configs_keeps_user_versions(monkeypatch):
+    backend = _platform_community_backend()
+    backend.version_configs.root["local-custom"] = VersionConfig(
+        image_name="example/local:1", custom_framework="cann"
+    )
+    monkeypatch.setattr(InferenceBackend, "one_by_id", AsyncMock(return_value=backend))
+    update = AsyncMock()
+    monkeypatch.setattr(InferenceBackend, "update", update)
+
+    await ib_route.update_inference_backend(
+        None,
+        _all_mode_admin_ctx(),
+        backend.id,
+        InferenceBackendUpdate(backend_name=backend.backend_name, enabled=True),
+    )
+
+    changed = update.await_args.args[1]
+    assert "version_configs" not in changed
+
+
+@pytest.mark.asyncio
+async def test_kv_conductor_is_not_exposed_as_standalone_backend(monkeypatch):
+    from gpustack.schemas.inference_backend import get_built_in_backend
+
+    builtins = get_built_in_backend()
+    assert all(row.backend_name != 'KV Conductor' for row in builtins)
+    assert {row.backend_name for row in builtins} == {
+        'vLLM',
+        'SGLang',
+        'MindIE',
+        'VoxBox',
+        'Custom',
+    }
+    rows = [row for row in builtins if row.backend_name != 'Custom']
+    for index, row in enumerate(rows, start=1):
+        row.id = index
+        row.enabled = True
+        row.backend_source = BackendSourceEnum.BUILT_IN
+
+    monkeypatch.setattr(
+        ib_route, '_fetch_visible_backend_rows', AsyncMock(return_value=rows)
+    )
+    monkeypatch.setattr(Worker, 'all', AsyncMock(return_value=[]))
+    monkeypatch.setattr(RunnerOverrideEntry, 'all', AsyncMock(return_value=[]))
+    monkeypatch.setattr(
+        ib_route,
+        'merge_list_runners',
+        lambda *args, **kwargs: ({}, VersionConfigDict(), None),
+    )
+
+    management = await ib_route.merge_runner_versions_to_db(MagicMock())
+    deployment = (await ib_route.list_backend_configs(MagicMock(), None)).items
+    for view in (management, deployment):
+        assert all(row.backend_name != 'KV Conductor' for row in view)
+        assert {row.backend_name for row in view}.isdisjoint(
+            {'vLLM Router', 'sgl-router', 'SGLang Model Gateway', 'MindIE-Motor'}
+        )
+
+
+@pytest.mark.asyncio
+async def test_init_built_in_backends_does_not_seed_builtin_pd_routers(
+    monkeypatch,
+):
+    from gpustack.server.controllers import InferenceBackendController
+
+    engine_vllm = InferenceBackend(
+        id=1,
+        backend_name='vLLM',
+        is_built_in=True,
+        backend_source=BackendSourceEnum.BUILT_IN,
+        owner_principal_id=None,
+    )
+    monkeypatch.setattr(
+        InferenceBackend,
+        'one_by_fields',
+        AsyncMock(
+            side_effect=lambda _session, query: (
+                engine_vllm if query['backend_name'] == 'vLLM' else None
+            )
+        ),
+    )
+    create, update = AsyncMock(), AsyncMock()
+    monkeypatch.setattr(InferenceBackend, 'create', create)
+    monkeypatch.setattr(InferenceBackend, 'update', update)
+
+    await InferenceBackendController()._init_built_in_backends(MagicMock())
+
+    created_names = [call.args[1].backend_name for call in create.await_args_list]
+    assert set(created_names) == {'SGLang', 'MindIE', 'VoxBox'}
+    assert set(created_names).isdisjoint(
+        {'vLLM Router', 'sgl-router', 'SGLang Model Gateway', 'MindIE-Motor'}
+    )
+    update.assert_not_awaited()
+
+
+def _scoped_backend(
+    *,
+    backend_id: int,
+    owner_principal_id: int,
+    backend_name: str = "vLLM",
+    version_configs=None,
+) -> InferenceBackend:
+    return InferenceBackend(
+        id=backend_id,
+        backend_name=backend_name,
+        owner_principal_id=owner_principal_id,
+        backend_source=BackendSourceEnum.BUILT_IN,
+        version_configs=version_configs,
+    )
+
+
+def _model(
+    *,
+    name: str,
+    owner_principal_id: int,
+    backend: str = "vLLM",
+    backend_version=None,
+    replicas: int = 1,
+) -> Model:
+    return Model(
+        name=name,
+        owner_principal_id=owner_principal_id,
+        backend=backend,
+        backend_version=backend_version,
+        replicas=replicas,
+    )
+
+
+def _mock_model_usage(monkeypatch, models):
+    def matching_models(fields):
+        return [
+            model
+            for model in models
+            if all(getattr(model, key) == value for key, value in fields.items())
+        ]
+
+    async def all_by_fields(session, fields, **kwargs):
+        return matching_models(fields)
+
+    async def all_by_field(session, field, value, **kwargs):
+        return matching_models({field: value})
+
+    monkeypatch.setattr(Model, "all_by_fields", all_by_fields)
+    monkeypatch.setattr(Model, "all_by_field", all_by_field)
+
+
+async def _delete_backend(monkeypatch, backend: InferenceBackend):
+    monkeypatch.setattr(InferenceBackend, "one_by_id", AsyncMock(return_value=backend))
+    monkeypatch.setattr(ib_route, "assert_org_owned_writable", MagicMock())
+    delete_mock = AsyncMock()
+    monkeypatch.setattr(InferenceBackend, "delete", delete_mock)
+
+    await ib_route.delete_inference_backend(
+        MagicMock(), _org_ctx(backend.owner_principal_id or 1), backend.id
+    )
+    return delete_mock
+
+
+@pytest.mark.asyncio
+async def test_delete_scoped_backend_ignores_running_models_of_other_owners(
+    monkeypatch,
+):
+    """Deleting owner 56's scoped row must not be blocked by owner 66's model."""
+    backend = _scoped_backend(backend_id=39, owner_principal_id=56)
+    _mock_model_usage(
+        monkeypatch,
+        [_model(name="owner-66-running", owner_principal_id=66)],
+    )
+
+    delete_mock = await _delete_backend(monkeypatch, backend)
+
+    delete_mock.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_delete_scoped_backend_blocks_on_running_model_of_same_owner(
+    monkeypatch,
+):
+    """A running model owned by the scoped backend's owner still blocks delete."""
+    backend = _scoped_backend(backend_id=40, owner_principal_id=66)
+    _mock_model_usage(
+        monkeypatch,
+        [_model(name="owner-66-running", owner_principal_id=66)],
+    )
+    delete_mock = AsyncMock()
+    monkeypatch.setattr(InferenceBackend, "delete", delete_mock)
+    monkeypatch.setattr(InferenceBackend, "one_by_id", AsyncMock(return_value=backend))
+    monkeypatch.setattr(ib_route, "assert_org_owned_writable", MagicMock())
+
+    with pytest.raises(BadRequestException) as exc_info:
+        await ib_route.delete_inference_backend(MagicMock(), _org_ctx(66), backend.id)
+
+    assert exc_info.value.status_code == 400
+    assert "owner-66-running" in exc_info.value.message
+    delete_mock.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_delete_platform_custom_backend_checks_models_for_all_owners(
+    monkeypatch,
+):
+    """Platform custom backends retain the global usage check."""
+    backend = InferenceBackend(
+        id=1,
+        backend_name="platform-custom",
+        owner_principal_id=None,
+        backend_source=BackendSourceEnum.CUSTOM,
+    )
+    _mock_model_usage(
+        monkeypatch,
+        [
+            _model(
+                name="owner-66-running",
+                owner_principal_id=66,
+                backend="platform-custom",
+            )
+        ],
+    )
+    monkeypatch.setattr(InferenceBackend, "one_by_id", AsyncMock(return_value=backend))
+    monkeypatch.setattr(ib_route, "assert_org_owned_writable", MagicMock())
+    delete_mock = AsyncMock()
+    monkeypatch.setattr(InferenceBackend, "delete", delete_mock)
+
+    with pytest.raises(BadRequestException) as exc_info:
+        await ib_route.delete_inference_backend(MagicMock(), _org_ctx(1), backend.id)
+
+    assert exc_info.value.status_code == 400
+    assert "owner-66-running" in exc_info.value.message
+    delete_mock.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_remove_platform_version_checks_models_for_all_owners(monkeypatch):
+    """Platform version removal keeps the global usage check."""
+    backend = InferenceBackend(
+        id=1,
+        backend_name="platform-custom",
+        owner_principal_id=None,
+        backend_source=BackendSourceEnum.CUSTOM,
+        version_configs=VersionConfigDict(
+            root={
+                "v1-custom": VersionConfig(
+                    image_name="custom:v1", built_in_frameworks=None
+                )
+            }
+        ),
+    )
+    _mock_model_usage(
+        monkeypatch,
+        [
+            _model(
+                name="owner-66-running",
+                owner_principal_id=66,
+                backend="platform-custom",
+                backend_version="v1-custom",
+            )
+        ],
+    )
+
+    with pytest.raises(BadRequestException) as exc_info:
+        await ib_route._validate_version_removal(
+            MagicMock(), backend, VersionConfigDict(root={})
+        )
+
+    assert exc_info.value.status_code == 400
+    assert "owner-66-running" in exc_info.value.message
+
+
+@pytest.mark.asyncio
+async def test_delete_scoped_backend_without_models_succeeds(monkeypatch):
+    """A scoped row with no association in its own owner scope is deletable."""
+    backend = _scoped_backend(backend_id=39, owner_principal_id=56)
+    _mock_model_usage(monkeypatch, [])
+
+    delete_mock = await _delete_backend(monkeypatch, backend)
+
+    delete_mock.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_remove_scoped_version_blocks_on_same_owner_model(monkeypatch):
+    """Removing a scoped custom version checks a running model of that owner."""
+    backend = _scoped_backend(
+        backend_id=40,
+        owner_principal_id=66,
+        version_configs=VersionConfigDict(
+            root={
+                "v1-custom": VersionConfig(
+                    image_name="custom:v1", built_in_frameworks=None
+                )
+            }
+        ),
+    )
+    _mock_model_usage(
+        monkeypatch,
+        [
+            _model(
+                name="owner-66-running",
+                owner_principal_id=66,
+                backend_version="v1-custom",
+            )
+        ],
+    )
+
+    with pytest.raises(BadRequestException) as exc_info:
+        await ib_route._validate_version_removal(
+            MagicMock(), backend, VersionConfigDict(root={})
+        )
+
+    assert exc_info.value.status_code == 400
+    assert "owner-66-running" in exc_info.value.message
+    assert "v1-custom" in exc_info.value.message
+
+
+@pytest.mark.asyncio
+async def test_remove_scoped_version_ignores_model_of_another_owner(monkeypatch):
+    """Another owner's use of the same version must not block removal."""
+    backend = _scoped_backend(
+        backend_id=40,
+        owner_principal_id=66,
+        version_configs=VersionConfigDict(
+            root={
+                "v1-custom": VersionConfig(
+                    image_name="custom:v1", built_in_frameworks=None
+                )
+            }
+        ),
+    )
+    _mock_model_usage(
+        monkeypatch,
+        [
+            _model(
+                name="owner-56-running",
+                owner_principal_id=56,
+                backend_version="v1-custom",
+            )
+        ],
+    )
+
+    await ib_route._validate_version_removal(
+        MagicMock(), backend, VersionConfigDict(root={})
+    )
