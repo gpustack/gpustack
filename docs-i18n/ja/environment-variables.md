@@ -71,7 +71,7 @@ GPUStack は、設定用のさまざまな環境変数をサポートします�
 | `GPUSTACK_PROXY_TIMEOUT_SECONDS`               | プロキシする推論リクエストの絶対的な時間上限（秒）。 | `1800`  | サーバーとワーカー |
 | `GPUSTACK_LOG_STREAM_TIMEOUT_SECONDS` | Worker へのリアルタイムログリクエストの合計時間上限（秒）。モデルインスタンス、ベンチマーク、KV Cache に適用されます。`0` を指定すると合計時間の上限が無効になりますが、出力のないアイドルストリームは引き続き `GPUSTACK_PROXY_TIMEOUT_SECONDS`（デフォルトは `1800`）でタイムアウトします。 | `GPUSTACK_PROXY_TIMEOUT_SECONDS` (デフォルトは `1800`) | サーバー |
 | `GPUSTACK_PROXY_TTFT_TIMEOUT_SECONDS`          | ストリーミング応答の最初のチャンクを待つ時間の上限（秒）。キュー待ちとプリフィルを含むため、余裕のある値にします。 | `300`   | サーバーとワーカー |
-| `GPUSTACK_PROXY_STREAM_IDLE_TIMEOUT_SECONDS`   | ストリーミング応答開始後のチャンク間の最大間隔（秒）。本文が最後にまとめて届く非ストリーミング応答には適用しません。 | `60`    | サーバーとワーカー |
+| `GPUSTACK_PROXY_STREAM_IDLE_TIMEOUT_SECONDS`   | ストリーミング応答開始後のチャンク間の最大間隔（秒）。本文が最後にまとめて届く非ストリーミング応答には適用しません。長いツール呼び出しの引数を生成している間は何も送信しないバックエンドがあるため、小さすぎない値にしてください。`0` にするとこのチェックを無効化し、`GPUSTACK_PROXY_TIMEOUT_SECONDS` のみが適用されます。 | `300`    | サーバーとワーカー |
 | `GPUSTACK_PROXY_UPSTREAM_IDLE_TIMEOUT_SECONDS` | Higress のアップストリーム接続プールのアイドルタイムアウト（秒）。アイドル接続を回収する設定で、リクエストの継続時間を制限するものではありません。 | `3`     | サーバー |
 | `GPUSTACK_TCP_CONNECTOR_LIMIT`                 | HTTP クライアントの TCP コネクター上限。 | `1000`  | サーバーとワーカー |
 | `GPUSTACK_SKIP_RESERVE_EPHEMERAL_PORTS` | 起動時に GPUStack の設定済みポート範囲を `/proc/sys/net/ipv4/ip_local_reserved_ports` に書き込む処理をスキップします。ホスト側で予約を管理している場合や、予約によりエフェメラルポートが不足する場合に使用します。 | `false` | ワーカー |
