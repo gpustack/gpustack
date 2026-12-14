@@ -242,6 +242,7 @@ _SGLANG_SPECULATIVE = {
     "--speculative-draft-model": "draft_model",
     "--speculative-num-draft-tokens": "num_draft_tokens",
 }
+SPECULATIVE_ALGORITHM_PATTERN = re.compile(r"[a-z][a-z0-9_]*")
 _SPECULATIVE_COUNTS = (
     "num_draft_tokens",
     "ngram_min_match_length",
@@ -355,7 +356,13 @@ def split_speculative(
             except (TypeError, ValueError):
                 return params, None
     if "algorithm" in spec:
-        spec["algorithm"] = str(spec["algorithm"]).lower()
+        # Preserve the raw parameters if SpeculativeConfig cannot represent them.
+        if not isinstance(spec["algorithm"], str):
+            return params, None
+        algorithm = spec["algorithm"].lower()
+        if not SPECULATIVE_ALGORITHM_PATTERN.fullmatch(algorithm):
+            return params, None
+        spec["algorithm"] = algorithm
     return rest, {"enabled": True, **spec}
 
 

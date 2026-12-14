@@ -310,6 +310,13 @@ def test_split_speculative_takes_the_speculative_decoding_parameters_set(
         pytest.param(
             "llama-box", ['--speculative-config={"method":"mtp"}'], id="other-backend"
         ),
+        pytest.param(
+            "vLLM", ['--speculative-config={"method":"eagle-3"}'], id="not-a-name"
+        ),
+        pytest.param(
+            "vLLM", ['--speculative-config={"method":null}'], id="null-method"
+        ),
+        pytest.param("vLLM", ["--speculative-config.method=true"], id="boolean-method"),
     ],
 )
 def test_split_speculative_leaves_what_the_config_cannot_hold(backend, params):
