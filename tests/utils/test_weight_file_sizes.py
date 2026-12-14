@@ -6,9 +6,12 @@ from transformers import PretrainedConfig
 
 from gpustack.policies.candidate_selectors import VLLMResourceFitSelector
 from gpustack.policies.resource_view import ResourceView
-from gpustack.scheduler.calculator import calculate_llm_model_weight_size
-from gpustack.schemas.models import BackendEnum, Model, SourceEnum
-from gpustack.utils.hub import get_model_weight_size
+from gpustack.scheduler.calculator import (
+    calculate_diffusion_model_weight_size,
+    calculate_llm_model_weight_size,
+)
+from gpustack.schemas.models import BackendEnum, CategoryEnum, Model, SourceEnum
+from gpustack.utils.hub import get_diffusion_model_weight_size, get_model_weight_size
 from tests.fixtures.workers.fixtures import linux_nvidia_1_4090_24gx1
 from tests.utils.model import new_model
 
@@ -106,3 +109,94 @@ async def test_model_with_both_formats_fits_the_gpu_its_weights_fit(config):
         candidates = await selector.select_candidates([linux_nvidia_1_4090_24gx1()])
 
     assert [c.gpu_indexes for c in candidates] == [[0]]
+
+
+# The (path, size) pairs of a diffusers repository whose model_index.json lists the
+# "unet" component, and the size of the one copy of the weights the pipeline loads.
+DIFFUSION_WEIGHT_FILE_CASES = [
+    pytest.param(
+        {
+            "unet/diffusion_pytorch_model.safetensors": 100,
+            "unet/diffusion_pytorch_model.fp16.safetensors": 50,
+            "unet/openvino_model.bin": 100,
+            "unet/onnx/model.onnx_data": 100,
+            "unet/openvino/openvino_model.bin": 100,
+            "unet/onnx/model.safetensors": 100,
+        },
+        100,
+        id="variant-and-openvino-copies",
+    ),
+    pytest.param(
+        {
+            "unet/diffusion_pytorch_model.safetensors": 100,
+            "unet/diffusion_pytorch_model.bin": 100,
+            "unet/diffusion_pytorch_model.fp16.safetensors": 50,
+            "unet/diffusion_pytorch_model.non_ema.safetensors": 100,
+        },
+        100,
+        id="safetensors-bin-fp16-non-ema",
+    ),
+    pytest.param(
+        {
+            "unet/model-00001-of-00002.safetensors": 60,
+            "unet/model-00002-of-00002.safetensors": 40,
+            "unet/model.fp16-00001-of-00002.safetensors": 30,
+            "unet/model.fp16-00002-of-00002.safetensors": 20,
+            "unet/model.safetensors.index.json": 1,
+        },
+        100,
+        id="sharded-default-beside-sharded-variant",
+    ),
+    pytest.param(
+        {
+            "unet/diffusion_pytorch_model.bin": 100,
+            "unet/diffusion_pytorch_model.fp16.bin": 50,
+        },
+        100,
+        id="bin-only",
+    ),
+    pytest.param(
+        {
+            "unet/diffusion_pytorch_model.fp16.safetensors": 50,
+            "unet/diffusion_pytorch_model.non_ema.safetensors": 90,
+        },
+        90,
+        id="variant-only-counts-the-largest",
+    ),
+]
+
+
+@pytest.mark.parametrize("files, expected", DIFFUSION_WEIGHT_FILE_CASES)
+def test_hub_diffusion_weight_size_counts_one_copy_per_component(files, expected):
+    model = Model(
+        source=SourceEnum.HUGGING_FACE,
+        huggingface_repo_id="test/repo",
+        categories=[CategoryEnum.IMAGE],
+    )
+    listing = [{"name": name, "size": size} for name, size in files.items()]
+    listing.append({"name": "model_index.json", "size": 1})
+
+    with (
+        patch(
+            "gpustack.utils.hub.read_repo_file_content",
+            return_value={"_class_name": "Pipeline", "unet": ["diffusers", "UNet"]},
+        ),
+        patch("gpustack.utils.hub.list_repo", return_value=listing),
+    ):
+        assert get_diffusion_model_weight_size(model) == expected
+
+
+@pytest.mark.parametrize("files, expected", DIFFUSION_WEIGHT_FILE_CASES)
+def test_local_diffusion_weight_size_counts_one_copy_per_component(
+    tmp_path, files, expected
+):
+    (tmp_path / "model_index.json").write_text(
+        '{"_class_name": "Pipeline", "unet": ["diffusers", "UNet"]}'
+    )
+    for name, size in files.items():
+        file_path = tmp_path / name
+        file_path.parent.mkdir(parents=True, exist_ok=True)
+        with open(file_path, "wb") as f:
+            os.ftruncate(f.fileno(), size)
+
+    assert calculate_diffusion_model_weight_size(str(tmp_path)) == expected
