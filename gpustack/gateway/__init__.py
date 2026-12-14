@@ -566,6 +566,98 @@ def transformer_plugin(cfg: Config) -> Tuple[str, WasmPluginSpec]:
     return resource_name, expected_spec
 
 
+class TokenEstimationOverride(BaseModel):
+    """The router's ``tokenEstimation`` block as an operator may set it.
+
+    Shaped like the plugin's own key (``extensions/gpustack-generic-proxy-router``,
+    ``parseTokenEstimation``), field for field; an unknown key fails
+    validation here rather than being ignored by the plugin. ``None`` leaves
+    a key out of the CR so the plugin's default governs -- except an explicit
+    ``encoding: null``, which the plugin reads as its off switch and which
+    ``token_estimation_config`` therefore renders as a null rather than
+    dropping.
+    """
+
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+
+    # The only vocabulary the plugin ships; anything else is a startup
+    # error in the wasm VM rather than a fallback.
+    encoding: Optional[Literal["o200k_base"]] = None
+    # Calibration against the served model's own tokenizer: a positive
+    # multiplier on the o200k_base count. Finite only: YAML's ``.inf`` is a
+    # float to pydantic, and a non-finite number has no place in the CR.
+    ratio: Optional[float] = Field(default=None, gt=0, allow_inf_nan=False)
+    # Bodies above this size are not examined at all. Unset = no gate.
+    max_body_bytes: Optional[int] = Field(default=None, ge=1, alias="maxBodyBytes")
+    # Path-driven requests are not read by default; on, they are buffered
+    # so the ``contextTokens`` / ``hasImage`` group conditions can match
+    # them. Model routes are body-driven, so they are measured either way.
+    # Strict: lax mode reads "yes" / "on" as True, and the plugin would reject
+    # the same text at startup.
+    buffer_path_driven: Optional[bool] = Field(
+        default=None, alias="bufferPathDriven", strict=True
+    )
+
+
+class GenericProxyRouterOverride(BaseModel):
+    """``gateway_plugin.gpustack-generic-proxy-router.config``: the keys an
+    operator may set on the router's deployment-level ``defaultConfig``."""
+
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+
+    token_estimation: Optional[TokenEstimationOverride] = Field(
+        default=None, alias="tokenEstimation"
+    )
+
+
+def generic_proxy_router_override(cfg: Optional[Config]) -> GenericProxyRouterOverride:
+    entry = plugin_entry("gpustack-generic-proxy-router", cfg)
+    if entry is None or not entry.config:
+        return GenericProxyRouterOverride()
+    try:
+        return GenericProxyRouterOverride.model_validate(entry.config)
+    except ValidationError as e:
+        # Field locations only: the error text embeds the rejected values,
+        # and startup logs the exception with its chain -- so the pydantic
+        # error is not attached as the cause either.
+        locations = ", ".join(
+            ".".join(str(part) for part in error["loc"]) for error in e.errors()
+        )
+        raise ValueError(
+            "Invalid gateway_plugin.gpustack-generic-proxy-router.config: "
+            f"unsupported or misspelled field(s): {locations}"
+        ) from None
+
+
+def token_estimation_config(cfg: Optional[Config]) -> Dict[str, Any]:
+    """The ``tokenEstimation`` defaultConfig keys, or nothing when unset.
+
+    The plugin measures by default (on, o200k_base, ratio 1.0), so a route
+    with a ``contextTokens`` / ``hasImage`` group needs nothing here; this
+    block is how an operator tunes the estimate or turns measurement off.
+    Its shape must reach the plugin exactly: ``tokenEstimation: null`` and
+    ``encoding: null`` are the plugin's off switch and are rendered as
+    explicit nulls rather than dropped, while an unset key stays out so the
+    plugin's default governs. Rendered when the router CR is written
+    (``generic_proxy_router_plugin``, at startup): the reconcile path only
+    touches ``aliasNameMapping``, so a change to config.yaml applies after
+    a restart.
+    """
+    override = generic_proxy_router_override(cfg)
+    if "token_estimation" not in override.model_fields_set:
+        return {}
+    token_estimation = override.token_estimation
+    if token_estimation is None:
+        return {"tokenEstimation": None}
+    block = token_estimation.model_dump(exclude_none=True, by_alias=True)
+    if (
+        "encoding" in token_estimation.model_fields_set
+        and token_estimation.encoding is None
+    ):
+        block["encoding"] = None
+    return {"tokenEstimation": block}
+
+
 def generic_proxy_router_plugin(cfg: Config) -> Tuple[str, WasmPluginSpec]:
     """
     Generic-proxy router. Operates in two complementary modes per request and
@@ -655,6 +747,11 @@ def generic_proxy_router_plugin(cfg: Config) -> Tuple[str, WasmPluginSpec]:
             "videoRegexes": [dict(rule) for rule in async_video_regexes],
             "videoIdRewriteOnRouteNamePrefix": [model_route_ingress_prefix],
             "aliasNameMapping": {},
+            # The measurement behind the LB plugin's contextTokens / hasImage
+            # group conditions; absent when the operator set nothing, which
+            # leaves the plugin's defaults (and path-driven requests
+            # unmeasured).
+            **token_estimation_config(cfg),
         },
         defaultConfigDisable=False,
         failStrategy="FAIL_OPEN",
