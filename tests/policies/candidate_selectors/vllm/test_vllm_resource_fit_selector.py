@@ -1305,11 +1305,9 @@ async def test_auto_schedule_single_work_single_gpu(config):
         candidates = await resource_fit_selector.select_candidates(workers)
         _ = await placement_scorer.score(candidates)
 
-        expect_msg = [
-            """- The model requires approximately 75.23 GiB of VRAM.
+        expect_msg = ["""- The model requires approximately 75.23 GiB of VRAM.
 - With --gpu-memory-utilization=0.9, all GPUs combined need to provide at least 83.59 GiB of total VRAM and each GPU needs 90% of allocatable VRAM.
-- The current available GPU only has 24.23 GiB allocatable VRAM (100.00%)."""
-        ]
+- The current available GPU only has 24.23 GiB allocatable VRAM (100.00%)."""]
         assert resource_fit_selector._messages == expect_msg
 
 
