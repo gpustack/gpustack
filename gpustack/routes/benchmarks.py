@@ -148,7 +148,7 @@ from gpustack.monitoring.benchmarks import (
     load_benchmark_history,
     verify_benchmark_run,
 )
-from sqlalchemy.exc import StatementError
+from sqlalchemy.exc import IntegrityError, StatementError
 from sqlalchemy.orm import defer
 
 logger = logging.getLogger(__name__)
@@ -1534,8 +1534,8 @@ async def create_benchmark(
     return (await _create_benchmarks(session, ctx, [benchmark_in], request))[0]
 
 
-@router.post("/import", response_model=List[BenchmarkPublic])
-async def import_benchmarks(
+@router.post("/import-config", response_model=List[BenchmarkPublic])
+async def import_benchmark_configs(
     session: SessionDep,
     ctx: TenantContextDep,
     configs: BenchmarkImport | List[BenchmarkImport],
@@ -1549,6 +1549,24 @@ async def import_benchmarks(
         )
     return await _create_benchmarks(
         session, ctx, [item.to_create() for item in items], request
+    )
+
+
+def _is_benchmark_name_conflict(exc: IntegrityError) -> bool:
+    # SQLAlchemy chains the original asyncpg error with its constraint metadata.
+    original = exc.orig
+    cause = getattr(original, "__cause__", None) or original
+    if getattr(cause, "sqlstate", None) == "23505":
+        return getattr(cause, "constraint_name", None) == "ix_benchmarks_name"
+
+    # asyncmy reports the key at the end of the duplicate-entry message,
+    # optionally qualified by the table name.
+    args = getattr(original, "args", ())
+    return (
+        len(args) == 2
+        and args[0] == 1062
+        and re.search(r"['`](?:benchmarks\.)?ix_benchmarks_name['`]$", str(args[1]))
+        is not None
     )
 
 
@@ -1592,6 +1610,11 @@ async def _create_benchmarks(
         if isinstance(exc, StatementError):
             # Bound parameters can contain credentials from the benchmark environment.
             exc.hide_parameters = True
+        if isinstance(exc, IntegrityError) and _is_benchmark_name_conflict(exc):
+            await session.rollback()
+            raise AlreadyExistsException(
+                message="One of the submitted benchmark names already exists."
+            ) from None
         logger.exception(
             "Failed to create benchmarks (%d of %d staged)", len(created), len(pending)
         )
@@ -2040,7 +2063,7 @@ async def get_benchmark_logs(  # noqa: C901
 
 
 async def _benchmarks_for_export(
-    session: SessionDep, ctx: TenantContext, ids: List[int]
+    session: SessionDep, ctx: TenantContext, ids: List[int], *, include_raw: bool
 ) -> Sequence[Benchmark]:
     if not ids:
         raise BadRequestException(message="No benchmark ids provided.")
@@ -2055,7 +2078,10 @@ async def _benchmarks_for_export(
         *tenant_list_conditions(ctx, Benchmark),
     ]
     return await Benchmark.all_by_fields(
-        session, fields={}, extra_conditions=extra_conditions
+        session,
+        fields={},
+        extra_conditions=extra_conditions,
+        options=None if include_raw else [defer(Benchmark.raw_metrics)],
     )
 
 
@@ -2068,10 +2094,14 @@ async def export_benchmark_configs(
     session: SessionDep, ctx: TenantContextDep, ids: List[int]
 ) -> List[BenchmarkConfig]:
     """Export reusable workload settings and display-only source names as JSON."""
-    benchmarks = await _benchmarks_for_export(session, ctx, ids)
+    benchmarks = await _benchmarks_for_export(session, ctx, ids, include_raw=False)
     configs = []
     for benchmark in benchmarks:
-        fields = benchmark.model_dump(include=set(BenchmarkConfigBase.model_fields))
+        fields = {
+            name: getattr(benchmark, name) for name in BenchmarkConfigBase.model_fields
+        }
+        if fields["target_mode"] is None:
+            fields["target_mode"] = BenchmarkTargetModeEnum.INSTANCE
         if benchmark.env is not None:
             fields["env"] = sanitize_env(benchmark.env) or None
         source = BenchmarkTargetReference(
@@ -2089,7 +2119,7 @@ async def export_benchmarks(
     ctx: TenantContextDep,
     ids: list[int],
 ):
-    benchmarks = await _benchmarks_for_export(session, ctx, ids)
+    benchmarks = await _benchmarks_for_export(session, ctx, ids, include_raw=True)
     exclude_fields = [
         "id",
         "run_id",

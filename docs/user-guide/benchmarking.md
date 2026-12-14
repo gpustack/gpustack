@@ -79,7 +79,7 @@ Give each configuration a unique `name` and add a `target` such as
 `{"model_name": "new-model", "cluster_id": 3}` using the destination cluster ID.
 You can specify a local `model_id` instead of a name, select a specific
 `model_instance_name`, or add `route_name` in route mode. Send one configuration
-or an array of up to 20 to `POST /v2/benchmarks/import`. GPUStack validates the
+or an array of up to 20 to `POST /v2/benchmarks/import-config`. GPUStack validates the
 whole batch before creating any runs. Synthetic datasets keep pinned seeds and
 draw fresh seeds when `dataset_seed_random` is `true`.
 

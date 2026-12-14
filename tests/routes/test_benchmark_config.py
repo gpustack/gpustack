@@ -4,9 +4,11 @@ from datetime import datetime, timezone
 from unittest.mock import AsyncMock, Mock
 
 import pytest
+import yaml
+from asyncpg import UniqueViolationError
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-from sqlalchemy.exc import StatementError
+from sqlalchemy.exc import IntegrityError, StatementError
 
 from gpustack.api.exceptions import register_handlers
 from gpustack.api.tenant import TenantContext, get_tenant_context
@@ -144,10 +146,10 @@ def test_round_trip_retargets_and_preserves_seed_policy(client, monkeypatch, ses
         for condition in conditions
     )
 
-    assert client.post("/benchmarks/import", json=configs).status_code == 422
+    assert client.post("/benchmarks/import-config", json=configs).status_code == 422
     for config in configs:
         config["target"] = {"model_name": "destination"}
-    response = client.post("/benchmarks/import", json=configs)
+    response = client.post("/benchmarks/import-config", json=configs)
     assert response.status_code == 200, response.text
     pinned, random = response.json()
     assert (pinned["dataset_seed"], pinned["dataset_seed_random"]) == (42, False)
@@ -187,6 +189,31 @@ def test_export_omits_empty_env(client, monkeypatch, env):
     assert "env" not in response.json()[0]
 
 
+def test_export_defaults_null_target_mode_to_instance(client, monkeypatch):
+    row = _source(target_mode=None)
+    monkeypatch.setattr(Benchmark, "all_by_fields", AsyncMock(return_value=[row]))
+    response = client.post("/benchmarks/export-config", json=[1])
+    assert response.status_code == 200
+    assert response.json()[0]["target_mode"] == "model_instance"
+    assert row.target_mode is None
+
+
+def test_only_full_export_loads_raw_metrics(client, session):
+    row = _source(raw_metrics={"requests": [1, 2]})
+    session.exec.return_value = Mock()
+    session.exec.return_value.all.return_value = [row]
+
+    config = client.post("/benchmarks/export-config", json=[1])
+    assert config.status_code == 200
+    assert "benchmarks.raw_metrics" not in str(session.exec.await_args.args[0])
+    assert "raw_metrics" not in config.json()[0]
+
+    full = client.post("/benchmarks/export", json=[1])
+    assert full.status_code == 200
+    assert "benchmarks.raw_metrics" in str(session.exec.await_args.args[0])
+    assert yaml.safe_load(full.text)["benchmarks"][0]["raw_metrics"] == row.raw_metrics
+
+
 @pytest.mark.parametrize(
     "target, expected_route",
     [
@@ -216,7 +243,7 @@ def test_route_reference_is_display_only(
     (config,) = client.post("/benchmarks/export-config", json=[1]).json()
     assert config["source"]["route_name"] == "old-route"
     config["target"] = target
-    response = client.post("/benchmarks/import", json=config)
+    response = client.post("/benchmarks/import-config", json=config)
     assert response.status_code == 200
     Model.one_by_id.assert_awaited_once_with(session, 2)
     model = Model.one_by_id.return_value
@@ -232,7 +259,7 @@ def test_route_reference_is_display_only(
 
 
 def test_explicit_seed_without_provenance_is_pinned(client):
-    response = client.post("/benchmarks/import", json=_config(dataset_seed=42))
+    response = client.post("/benchmarks/import-config", json=_config(dataset_seed=42))
     assert response.status_code == 200
     assert response.json()[0]["dataset_seed"] == 42
     assert response.json()[0]["dataset_seed_random"] is False
@@ -256,7 +283,7 @@ def test_explicit_seed_without_provenance_is_pinned(client):
 )
 def test_rejects_invalid_config_before_writing(client, session, fields, status):
     response = client.post(
-        "/benchmarks/import", json=[_config(), _config(name="second", **fields)]
+        "/benchmarks/import-config", json=[_config(), _config(name="second", **fields)]
     )
     assert response.status_code == status
     Benchmark.create.assert_not_awaited()
@@ -270,25 +297,26 @@ def test_batch_limits(client, count):
         == 400
     )
     assert (
-        client.post("/benchmarks/import", json=[_config()] * count).status_code == 400
+        client.post("/benchmarks/import-config", json=[_config()] * count).status_code
+        == 400
     )
     Benchmark.create.assert_not_awaited()
 
 
 def test_missing_and_hidden_destination(client):
     Model.one_by_fields.return_value = None
-    response = client.post("/benchmarks/import", json=_config())
+    response = client.post("/benchmarks/import-config", json=_config())
     assert response.status_code == 400
     assert "Model 'destination' not found" in response.json()["message"]
     Model.one_by_fields.return_value = Model(id=6, owner_principal_id=11)
-    assert client.post("/benchmarks/import", json=_config()).status_code == 404
+    assert client.post("/benchmarks/import-config", json=_config()).status_code == 404
     Benchmark.create.assert_not_awaited()
 
 
 @pytest.mark.parametrize("name", ["Bench", "bench"])
 def test_duplicate_batch_names_rejected_before_writing(client, session, name):
     response = client.post(
-        "/benchmarks/import", json=[_config(name="Bench"), _config(name=name)]
+        "/benchmarks/import-config", json=[_config(name="Bench"), _config(name=name)]
     )
     assert response.status_code == 409
     assert (
@@ -301,7 +329,7 @@ def test_duplicate_batch_names_rejected_before_writing(client, session, name):
 
 def test_existing_name_rejected_before_writing(client):
     Benchmark.one_by_field.return_value = _source(name="copy")
-    response = client.post("/benchmarks/import", json=_config())
+    response = client.post("/benchmarks/import-config", json=_config())
     assert response.status_code == 409
     assert response.json()["message"] == "Benchmark with name 'copy' already exists."
     Benchmark.create.assert_not_awaited()
@@ -317,10 +345,43 @@ def test_existing_name_rejected_before_writing(client):
 def test_batch_write_failure_rolls_back(client, session, error, status, message):
     Benchmark.create.side_effect = [_source(), error]
     response = client.post(
-        "/benchmarks/import", json=[_config(), _config(name="second")]
+        "/benchmarks/import-config", json=[_config(), _config(name="second")]
     )
     assert response.status_code == status
     assert response.json()["message"] == message
+    assert Benchmark.create.await_count == 2
+    session.rollback.assert_awaited_once()
+    session.commit.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    "driver, key, status",
+    [
+        ("asyncpg", "ix_benchmarks_name", 409),
+        ("asyncpg", "other_key", 500),
+        ("asyncmy", "ix_benchmarks_name", 409),
+        ("asyncmy", "benchmarks.ix_benchmarks_name", 409),
+        ("asyncmy", "other_key", 500),
+    ],
+)
+def test_only_name_conflicts_return_409_on_write(
+    client, session, caplog, driver, key, status
+):
+    if driver == "asyncpg":
+        cause = UniqueViolationError()
+        cause.constraint_name = key
+        original = Exception()
+        original.__cause__ = cause
+    else:
+        original = Exception(1062, f"Duplicate entry 'second' for key '{key}'")
+    error = IntegrityError("INSERT INTO benchmarks ...", {"env": "secret"}, original)
+    Benchmark.create.side_effect = [_source(), error]
+
+    response = client.post(
+        "/benchmarks/import-config", json=[_config(), _config(name="second")]
+    )
+    assert response.status_code == status
+    assert "secret" not in response.text and "secret" not in caplog.text
     assert Benchmark.create.await_count == 2
     session.rollback.assert_awaited_once()
     session.commit.assert_not_awaited()
@@ -331,7 +392,7 @@ def test_write_failure_logs_traceback_without_sql_parameters(client, caplog):
         "write failed", "INSERT INTO benchmarks ...", {"env": "secret"}, None
     )
     Benchmark.create.side_effect = error
-    response = client.post("/benchmarks/import", json=_config())
+    response = client.post("/benchmarks/import-config", json=_config())
     assert response.status_code == 500
     assert "write failed" not in response.text
     assert any(
