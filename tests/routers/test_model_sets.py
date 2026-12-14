@@ -558,3 +558,15 @@ async def test_draft_model_search_combines_with_algorithm():
     assert [item.name for item in result.items] == ["gpt-oss-120b-EAGLE3"]
     result = await call_drafts(search="gpt oss", algorithm="medusa")
     assert result.items == []
+
+
+@pytest.mark.asyncio
+async def test_only_recipe_aware_clients_receive_virtual_cards(monkeypatch):
+    from gpustack.schemas.model_sets import ModelSetPublic
+
+    async def combined(session, sets, owner):
+        return [*sets, ModelSetPublic(name="Recipes only", recipe_id="recipe")]
+
+    monkeypatch.setattr("gpustack.routes.model_sets.catalog_with_recipes", combined)
+    assert not any(item.recipe_id for item in (await call()).items)
+    assert (await call(include_recipes=True)).items[-1].recipe_id == "recipe"

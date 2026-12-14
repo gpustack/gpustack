@@ -14,15 +14,23 @@ A catalog model's recipe carries both kinds; a model only upstream has a recipe
 of its own.
 """
 
+import re
 from datetime import date
 from enum import Enum
-from typing import Any, ClassVar, Dict, List, Optional
+from typing import Any, ClassVar, Dict, List, Literal, Optional
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    create_model,
+    field_validator,
+    model_validator,
+)
 
 from gpustack.schemas.common import ListParams
 from gpustack.schemas.gpu_filters import GPUFilters
-from gpustack.schemas.model_sets import SizeUnit
+from gpustack.schemas.model_sets import ModelSpec, SizeUnit
 from gpustack.schemas.models import ModelSource, SourceEnum
 from gpustack.schemas.source import validate_icon
 
@@ -75,15 +83,38 @@ class RecipeHardware(BaseModel):
     # Globs over the device name, any one matching; none matches every card
     # of the vendor.
     gpu_names: List[str] = Field(default_factory=list)
-    gpu_count: int = 1
+    gpu_count: int = Field(default=1, ge=1)
     # Workers one replica spans, each with ``gpu_count`` of the cards; more
     # than one deploys it distributed across workers.
-    worker_count: int = 1
+    worker_count: int = Field(default=1, ge=1)
     # One card's memory, for display.
     memory_gb: Optional[int] = None
 
 
-class RecipeFeatureMode(BaseModel):
+_SECRET = re.compile(
+    r"(?:^|[_-])(?:token|api[_-]?key|secret|password|passwd|private[_-]?key|credentials?|authorization|access[_-]?key)(?:$|[_-])",
+    re.I,
+)
+
+
+def public_env(env: Dict[str, str]) -> Dict[str, str]:
+    """Filter credentials before a catalog spec becomes a shared recipe."""
+    return {key: value for key, value in env.items() if not _SECRET.search(key)}
+
+
+class RecipeEnvironment(BaseModel):
+    model_config = ConfigDict(hide_input_in_errors=True)
+    env: Dict[str, str] = Field(default_factory=dict)
+
+    @field_validator("env")
+    @classmethod
+    def _public_env(cls, env: Dict[str, str]) -> Dict[str, str]:
+        if public_env(env) != env:
+            raise ValueError("Set credentials on the deployment, outside the recipe.")
+        return env
+
+
+class RecipeFeatureMode(RecipeEnvironment):
     """One way a feature can be on, e.g. the draft method of speculative
     decoding; enabling the feature in it adds its own arguments and env."""
 
@@ -91,10 +122,9 @@ class RecipeFeatureMode(BaseModel):
     label: str = ""
     description: str = ""
     args: List[str] = Field(default_factory=list)
-    env: Dict[str, str] = Field(default_factory=dict)
 
 
-class RecipeFeature(BaseModel):
+class RecipeFeature(RecipeEnvironment):
     """An optional part of a configuration, toggled at deploy time."""
 
     # Unique per backend; what a variant's ``features`` names.
@@ -105,7 +135,6 @@ class RecipeFeature(BaseModel):
     default: bool = True
     # Added to the variant's parameters and env while the feature is on.
     args: List[str] = Field(default_factory=list)
-    env: Dict[str, str] = Field(default_factory=dict)
     # Further ways it can be on; one is picked while it is.
     modes: List[RecipeFeatureMode] = Field(default_factory=list)
     # The mode it starts in where a variant names none.
@@ -121,6 +150,10 @@ class RecipeOrigin(BaseModel):
     # vllm-recipes, sgl-cookbook, or a catalog's own.
     source: str
     url: Optional[str] = None
+    # Only set when materializing an owned custom row.
+    custom_recipe_id: Optional[int] = None
+    revision: Optional[int] = None
+    owner_principal_id: Optional[int] = None
     # The upstream commit it was synced at.
     ref: Optional[str] = None
     # The upstream's own names of what it was written for.
@@ -134,7 +167,7 @@ class RecipeOrigin(BaseModel):
 ROUTER_ROLE = "router"
 
 
-class RecipeRole(BaseModel):
+class RecipeRole(RecipeEnvironment):
     """One role of a disaggregated variant: prefill or decode, one member of
     it on the cards it takes; or the router GPUStack runs for the PD mode,
     which takes none."""
@@ -144,12 +177,12 @@ class RecipeRole(BaseModel):
     # Cards the member takes on each of its workers, and over how many
     # workers; several deploys it distributed across workers. Not the
     # router's: it loads no model.
-    gpu_count: int = 1
-    worker_count: int = 1
+    gpu_count: int = Field(default=1, ge=1)
+    worker_count: int = Field(default=1, ge=1)
+    replicas: int = Field(default=1, ge=1)
     # What prefill or decode adds to the variant's own parameters and env,
     # which both run; the router's alone, as a proxy takes no model's.
     backend_parameters: List[str] = Field(default_factory=list)
-    env: Dict[str, str] = Field(default_factory=dict)
 
 
 class RecipeDisaggregation(BaseModel):
@@ -174,12 +207,49 @@ class RecipeDisaggregation(BaseModel):
         return next((r for r in self.roles if r.name == ROUTER_ROLE), None)
 
 
-class RecipeVariant(BaseModel):
+# Only deployment options may be applied to an existing form. Model identity,
+# ownership, routing and cluster placement remain the caller's.
+_DEPLOYMENT_FIELDS = (
+    "categories",
+    "meta",
+    "description",
+    "replicas",
+    "placement_strategy",
+    "cpu_offloading",
+    "distributed_inference_across_workers",
+    "worker_selector",
+    "gpu_selector",
+    "gpu_type_selector",
+    "image_name",
+    "run_command",
+    "native_anthropic_api",
+    "restart_on_error",
+    "distributable",
+    "extended_kv_cache",
+    "speculative_config",
+    "scaling_schedule",
+    "generic_proxy",
+    "lora_list",
+    "huggingface_filename",
+    "model_scope_file_path",
+    "gather",
+)
+RecipeDeployment = create_model(
+    "RecipeDeployment",
+    __config__=ConfigDict(extra="forbid"),
+    **{
+        name: (ModelSpec.model_fields[name].rebuild_annotation(), None)
+        for name in _DEPLOYMENT_FIELDS
+    },
+)
+
+
+class RecipeVariant(RecipeEnvironment):
     """One deployable configuration: a checkpoint, on a backend, laid out one
     way on the hardware it was written for."""
 
     # Unique within the recipe.
-    name: str
+    name: str = Field(pattern=r"\S")
     backend: str
     # A pip-style specifier, e.g. ">=0.31.0"; None accepts any version.
     backend_version: Optional[str] = None
@@ -228,7 +298,6 @@ class RecipeVariant(BaseModel):
     hardware: Optional[RecipeHardware] = None
     gpu_filters: Optional[GPUFilters] = None
     backend_parameters: List[str] = Field(default_factory=list)
-    env: Dict[str, str] = Field(default_factory=dict)
     # Prefill and decode apart, each with its own parameters beside these.
     disaggregation: Optional[RecipeDisaggregation] = None
     # Further deployment fields a catalog spec sets, e.g. ``image_name`` or
@@ -247,6 +316,15 @@ class RecipeVariant(BaseModel):
     # Who has run it as written: GPUStack, the upstream, or nobody yet.
     verification: RecipeVerificationEnum = RecipeVerificationEnum.UPSTREAM_PROVIDED
     origin: RecipeOrigin
+
+    @field_validator(
+        "deployment", mode="before", json_schema_input_type=RecipeDeployment
+    )
+    @classmethod
+    def _deployment(cls, value: Dict[str, Any]) -> Dict[str, Any]:
+        return RecipeDeployment.model_validate(value).model_dump(
+            mode="json", exclude_unset=True
+        )
 
     def model_source(self) -> ModelSource:
         if self.source == SourceEnum.MODEL_SCOPE:
@@ -289,6 +367,8 @@ class RecipeModel(BaseModel):
 class Recipe(BaseModel):
     """How to deploy one model: its checkpoints and the configurations
     written for them."""
+
+    model_config = ConfigDict(hide_input_in_errors=True)
 
     # The model's repository, e.g. ``Qwen/Qwen3-8B``; unique in a document.
     name: str
@@ -346,9 +426,23 @@ class Recipe(BaseModel):
 
 
 class RecipeDocument(BaseModel):
-    schema_version: int = 1
+    model_config = ConfigDict(hide_input_in_errors=True)
+    schema_version: Literal[1] = 1
     synced_at: Optional[date] = None
-    recipes: List[Recipe] = Field(default_factory=list)
+    recipes: List[Recipe]
+
+    @model_validator(mode="after")
+    def _validate_entries(self) -> "RecipeDocument":
+        names = set()
+        for recipe in self.recipes:
+            if not recipe.name.strip() or recipe.name in names:
+                raise ValueError("Recipe names must be nonempty and unique.")
+            names.add(recipe.name)
+            if len({v.name for v in recipe.variants}) != len(recipe.variants):
+                raise ValueError(f"{recipe.name}: duplicate configuration name.")
+            if any(v.origin.custom_recipe_id is not None for v in recipe.variants):
+                raise ValueError("A recipe source cannot name a custom row.")
+        return self
 
 
 # --- API ----------------------------------------------------------------------
@@ -401,6 +495,7 @@ class RecipeVariantRow(BaseModel):
 
 class RecipePublic(Recipe):
     id: str
+    revision: str
 
 
 class RecipeIdentifyRequest(ModelSource):
@@ -434,6 +529,11 @@ class RecipeSourceRequest(BaseModel):
     model_scope_file_path: Optional[str] = None
     local_path: Optional[str] = None
     cluster_id: Optional[int] = None
+
+    @model_validator(mode="after")
+    def _validate_source(self) -> "RecipeSourceRequest":
+        self.model_source()
+        return self
 
     def model_source(self) -> Optional[ModelSource]:
         if self.source is None:
@@ -496,6 +596,7 @@ class RecipeFeatureChoice(BaseModel):
 
 
 class RecipeRenderRequest(RecipeSourceRequest):
+    revision: Optional[str] = None
     variant: str
     # Feature name -> choice; a feature left out takes the variant's default.
     features: Dict[str, RecipeFeatureChoice] = Field(default_factory=dict)

@@ -45,13 +45,13 @@ async def get_model_sets(
     ctx: TenantContextDep,
     params: ListParamsDep,
     search: str = None,
+    include_recipes: bool = False,
     categories: Optional[List[str]] = Query(None, description="Filter by categories."),
 ):
-    # Each set carries the recipe it is deployed through, and the models only
-    # upstream recipes cover are listed beside the catalog's.
-    model_sets = await catalog_with_recipes(
-        session, await list_catalog_model_sets(session), viewing_org(ctx)
-    )
+    # Clients deploying by numeric set ID cannot deploy recipe-only cards.
+    model_sets = await list_catalog_model_sets(session)
+    if include_recipes:
+        model_sets = await catalog_with_recipes(session, model_sets, viewing_org(ctx))
 
     if search:
         # Matching ignores separators, which admits loose matches; ranking by

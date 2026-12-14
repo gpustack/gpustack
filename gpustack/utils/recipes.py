@@ -241,6 +241,8 @@ _SGLANG_SPECULATIVE = {
     "--speculative-draft-model-path": "draft_model",
     "--speculative-draft-model": "draft_model",
     "--speculative-num-draft-tokens": "num_draft_tokens",
+    "--speculative-ngram-min-match-window-size": "ngram_min_match_length",
+    "--speculative-ngram-max-match-window-size": "ngram_max_match_length",
 }
 SPECULATIVE_ALGORITHM_PATTERN = re.compile(r"[a-z][a-z0-9_]*")
 _SPECULATIVE_COUNTS = (

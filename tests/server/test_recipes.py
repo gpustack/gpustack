@@ -223,6 +223,9 @@ async def test_a_local_copy_is_matched_by_fingerprint_and_its_quantization(
 
     response = await service.identify(None, source, [])
 
+    if not expected:
+        assert not response.matches
+        return
     (match,) = response.matches
     assert match.matched_by == RecipeMatchedByEnum.FINGERPRINT
     assert match.variants == expected
@@ -1373,7 +1376,7 @@ def catalog_spec_variant(**spec):
         (
             {"vendor": "nvidia", "compute_capability": ">=10.0"},
             [linux_nvidia_26_H200_141gx8()],
-            RecipeFitEnum.COMPATIBLE,
+            RecipeFitEnum.INCOMPATIBLE,
         ),
         (
             {"vendor": "ascend"},
@@ -1406,12 +1409,12 @@ def test_a_catalog_spec_version_is_the_one_version_it_runs(
     assert (result.fit, result.version) == (fit, version)
 
 
-def test_a_catalog_spec_naming_no_version_is_left_to_the_scheduler():
+def test_an_unavailable_backend_cannot_be_selected_by_default():
     _, catalog_variant = catalog_spec_variant(backend="Unreleased")
     result = service.static_fit(
         catalog_variant, [linux_nvidia_26_H200_141gx8()], catalog()
     )
-    assert (result.fit, result.version) == (RecipeFitEnum.MATCHED, None)
+    assert (result.fit, result.version) == (RecipeFitEnum.INCOMPATIBLE, None)
 
 
 def test_upstream_variants_no_version_gpustack_runs_satisfies_are_not_offered():
@@ -2080,3 +2083,99 @@ async def test_the_configuration_list_without_a_page_returns_every_row(
 
     assert len(listed.items) == len(RECIPE.variants)
     assert listed.pagination.totalPage == 1
+
+
+def test_recipe_ids_keep_reserved_names_and_paths_distinct():
+    names = ["Org/ABC", "Org--ABC", "*", "any-model", "variants", "/data/A", "/data/a"]
+    ids = {service.recipe_id(name) for name in names}
+    assert len(ids) == len(names)
+    assert "variants" not in ids
+    assert all("/" not in rid for rid in ids)
+    assert service.recipe_id("ORG/abc") == service.recipe_id("org/ABC")
+
+
+def test_local_catalog_specs_keep_their_checkpoint_and_runtime():
+    local = dict(
+        source="local_path",
+        local_path="/data/A",
+        backend="vLLM",
+        backend_version="b5000",
+        backend_parameters=["--tp=2"],
+    )
+    for specs in [[local], [local, model_set().specs[0]]]:
+        recipe = service.catalog_recipe(model_set(specs=specs), SourceTypeEnum.BUILTIN)
+        assert len(recipe.variants) == len(specs)
+        variant = recipe.variants[0]
+        assert variant.backend_version == "==b5000"
+        result = service.render_variant(recipe, variant, {})
+        assert result.model_source.local_path == "/data/A"
+        assert result.backend_parameters == ["--tp=2"]
+
+
+def test_checkpoint_aliases_exclude_auxiliary_downloads():
+    recipe = OTHER.model_copy(
+        update={
+            "modelscope_ids": {
+                "org/Other-1B": "mirror/Other",
+                "org/Draft": "mirror/Draft",
+            }
+        }
+    )
+    index = service.RecipeIndex.build([recipe])
+    assert "mirror/draft" not in index.by_repo
+    assert index.by_repo["mirror/other"] == index.by_repo["org/other-1b"]
+    assert service.variants_for_repo(recipe, "mirror/Other") == [
+        recipe.variants[0].name
+    ]
+
+
+def test_an_imported_catalog_configuration_overrides_its_spec():
+    catalog = service.catalog_recipe(model_set(), SourceTypeEnum.BUILTIN)
+    imported = catalog.model_copy(deep=True)
+    imported.variants[0].origin.source = "custom"
+    imported.variants[0].backend_parameters = ["--changed"]
+    service.join_upstream(catalog, imported)
+    (only,) = catalog.variants
+    assert only.name == imported.variants[0].name
+    assert only.backend_parameters == ["--changed"]
+
+
+def test_detail_and_render_use_the_same_cluster_owner(monkeypatch):
+    from types import SimpleNamespace
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from gpustack.routes import recipes as routes
+    from gpustack.server.deps import get_session, get_tenant_context
+    from tests.server.test_custom_recipes import tenant
+
+    from gpustack.api.exceptions import register_handlers
+
+    app = FastAPI()
+    register_handlers(app)
+    app.include_router(routes.router, prefix="/recipes")
+    app.dependency_overrides[get_session] = lambda: object()
+    app.dependency_overrides[get_tenant_context] = lambda: tenant(admin=True)
+    cluster = SimpleNamespace(id=25, owner_principal_id=2)
+    monkeypatch.setattr(routes.Cluster, "one_by_id", AsyncMock(return_value=cluster))
+    monkeypatch.setattr(service, "cluster_workers", AsyncMock(return_value=[]))
+    getter = AsyncMock(return_value=OTHER)
+    monkeypatch.setattr(service, "get_recipe", getter)
+    client = TestClient(app)
+    path = "/recipes/org--other-1b"
+    detail = client.get(path, params={"cluster_id": 25})
+    assert detail.status_code == 200
+    data = {
+        "cluster_id": 25,
+        "variant": OTHER.variants[0].name,
+        "revision": detail.json()["revision"],
+    }
+    assert client.post(path + "/render", json=data).status_code == 200
+    assert [call.args[-1] for call in getter.await_args_list] == [2, 2]
+    assert (
+        client.post(path + "/render", json={**data, "revision": "stale"}).status_code
+        == 409
+    )
+    assert (
+        client.post(path + "/evaluate", json={"source": "model_scope"}).status_code
+        == 422
+    )

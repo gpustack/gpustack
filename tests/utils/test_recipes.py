@@ -339,3 +339,21 @@ def test_split_speculative_writes_other_keys_as_they_read_back():
         '--speculative-config.max_model_len="65536"',
         '--speculative-config.rejection={"method":"block"}',
     ]
+
+
+def test_sglang_ngram_window_bounds_are_structured():
+    rest, spec = split_speculative(
+        "SGLang",
+        [
+            "--speculative-algorithm=NGRAM",
+            "--speculative-ngram-min-match-window-size=2",
+            "--speculative-ngram-max-match-window-size=7",
+        ],
+    )
+    assert not rest
+    assert spec == {
+        "enabled": True,
+        "algorithm": "ngram",
+        "ngram_min_match_length": 2,
+        "ngram_max_match_length": 7,
+    }

@@ -9,12 +9,14 @@ recipes, and only then, so no other Org sees them.
 """
 
 from datetime import datetime
+from hashlib import sha256
 from typing import Any, Dict, List, Optional
 
-from pydantic import BaseModel, ConfigDict
-from sqlalchemy import JSON, Column, ForeignKey, Integer, UniqueConstraint
+from pydantic import BaseModel, ConfigDict, ValidationError, model_validator
+from sqlalchemy import JSON, Column, ForeignKey, Integer, String, UniqueConstraint
 from sqlmodel import SQLModel, Field as SQLField
 
+from gpustack.api.exceptions import ClientFacingValidationError
 from gpustack.mixins import BaseModelMixin
 from .recipes import Recipe, RecipeOrigin, RecipeVariant
 
@@ -39,14 +41,35 @@ class CustomRecipeBase(SQLModel):
     )
 
 
+def model_key(name: str) -> str:
+    """Hub names are case insensitive, local paths are case sensitive."""
+    name = name.strip().rstrip("/")
+    return name if name.startswith("/") else name.lower()
+
+
+def recipe_scope_key(owner: Optional[int], name: str) -> str:
+    """A bounded, collation-independent lookup key for an immutable owner and model."""
+    return sha256(f"{owner}:{model_key(name)}".encode()).hexdigest()
+
+
+def _scope_key(context) -> str:
+    params = context.get_current_parameters()
+    return recipe_scope_key(params.get("owner_principal_id"), params["name"])
+
+
+_revision = Column(Integer, nullable=False)
+
+
 class CustomRecipe(CustomRecipeBase, BaseModelMixin, table=True):
     __tablename__ = "custom_recipes"
-    # One per model in each Org. The platform's, whose owner is NULL, which a
-    # unique constraint does not compare, are kept one per model by the routes.
+    # The scope key includes the owner even for platform rows with a NULL FK.
+    scope_key: str = SQLField(
+        sa_column=Column(String(64), nullable=False, default=_scope_key)
+    )
+    revision: int = SQLField(default=1, sa_column=_revision)
+    __mapper_args__ = {"version_id_col": _revision}
     __table_args__ = (
-        UniqueConstraint(
-            "name", "owner_principal_id", name="uix_custom_recipes_name_per_owner"
-        ),
+        UniqueConstraint("scope_key", name="uix_custom_recipes_name_per_owner"),
     )
     id: Optional[int] = SQLField(default=None, primary_key=True)
 
@@ -63,8 +86,21 @@ class CustomRecipeIn(Recipe):
 
     variants: List[CustomRecipeVariantIn]
 
+    @model_validator(mode="wrap")
+    @classmethod
+    def _validate_document(cls, value, handler):
+        # The HTTP validation handler can display raw input. Keep credentials
+        # out of errors even when several roles have invalid environments.
+        try:
+            return handler(value)
+        except ValidationError as exc:
+            first = exc.errors(include_input=False)[0]
+            path = ".".join(map(str, first["loc"]))
+            raise ClientFacingValidationError(f"{path}: {first['msg']}") from exc
+
 
 class CustomRecipePublic(BaseModel):
+    revision: int
     id: int
     name: str
     owner_principal_id: Optional[int] = None
