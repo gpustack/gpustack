@@ -150,10 +150,13 @@ def _load_model_set(
 
 def _load_recipes(
     raw_recipes: List[Any], strict: bool, unknown_fields: Set[str]
-) -> List[Dict[str, Any]]:
+) -> Optional[List[Dict[str, Any]]]:
     """The recipes a catalog lists, each checked against the recipe schema; an
     unreadable one is dropped, or named with ``strict``. Unknown field names of
-    a recipe and its variants land in ``unknown_fields``."""
+    a recipe and its variants land in ``unknown_fields``.
+
+    Return None when all listed recipes are unreadable so the platform
+    recipes remain available. An explicit empty list disables them."""
     recipes: List[Dict[str, Any]] = []
     for raw in raw_recipes:
         name = raw.get("name") if isinstance(raw, dict) else None
@@ -172,6 +175,9 @@ def _load_recipes(
         for raw_variant in raw.get("variants") or []:
             if isinstance(raw_variant, dict):
                 unknown_fields.update(unknown_keys(raw_variant, RecipeVariant))
+    if raw_recipes and not recipes:
+        logger.warning("Ignoring the catalog's recipes because none are readable")
+        return None
     return recipes
 
 

@@ -67,7 +67,11 @@ from gpustack.schemas.recipes import (
 from gpustack.schemas.runner_source import RunnerOverrideEntry, merged_runners
 from gpustack.schemas.source import SourceTypeEnum
 from gpustack.server.cache import evaluation_defaults_revision
-from gpustack.server.catalog import only_modelscope, sort_model_sets
+from gpustack.server.catalog import (
+    catalog_entry_marks,
+    only_modelscope,
+    sort_model_sets,
+)
 from gpustack.server.recipe_titles import title_variants
 from gpustack.schemas.workers import GPUDeviceStatus, Worker, WorkerStateEnum
 from gpustack.utils.model_catalog import filter_specs_by_gpu
@@ -205,6 +209,11 @@ class RecipeIndex:
         return index
 
     def _add_recipe(self, rid: str, recipe: Recipe) -> None:
+        # Titled on copies: a variant may be another index's too, as an Org's
+        # shares the platform's, and its title depends on the recipe's others.
+        recipe = recipe.model_copy(
+            update={"variants": [v.model_copy() for v in recipe.variants]}
+        )
         title_variants(recipe.variants)
         self.recipes[rid] = recipe
         for model in recipe.models:
@@ -492,7 +501,8 @@ def join_upstream(recipe: Recipe, upstream: Recipe) -> None:
     for model in upstream.models:
         own = known.get(model.repo_id.lower())
         if own is None:
-            recipe.models.append(model)
+            # A copy: another upstream recipe joining may fill it in.
+            recipe.models.append(model.model_copy())
         elif not own.fingerprint and model.fingerprint:
             # A catalog spec names its checkpoint but never read it.
             own.fingerprint = model.fingerprint
@@ -502,41 +512,27 @@ def join_upstream(recipe: Recipe, upstream: Recipe) -> None:
         recipe.first_synced_at = upstream.first_synced_at
 
 
-async def _entry_marks(session: AsyncSession, kind: str) -> Tuple:
-    """What identifies the state of the catalog rows of ``kind``: each one's
-    id, payload hash and source, read without their payloads. The source
-    decides whether a configuration shows as GPUStack's or an admin's, and
-    moves alone when another catalog carries the same record."""
-    rows = await session.exec(
-        select(
-            CatalogModelEntry.id,
-            CatalogModelEntry.payload_hash,
-            CatalogModelEntry.source_name,
-            CatalogModelEntry.source_type,
-        )
-        .where(CatalogModelEntry.kind == kind)
-        .order_by(CatalogModelEntry.id)
-    )
-    return tuple(tuple(row) for row in rows.all())
+def _read_recipes(payloads: List[Tuple[str, Dict[str, Any]]]) -> Tuple[Recipe, ...]:
+    recipes: List[Recipe] = []
+    for name, payload in payloads:
+        try:
+            recipes.append(Recipe(**payload))
+        except Exception as e:
+            logger.warning(f"Skipping unreadable recipe {name}: {e}")
+    recipes.sort(key=lambda r: r.name)
+    return tuple(recipes)
 
 
-async def _upstream_recipes(session: AsyncSession) -> Tuple[Tuple, Tuple[Recipe, ...]]:
-    """The recipes of the recipe document in service, as the catalog sources
-    materialized them, with what identifies that state of them. Their payloads
-    are read only when a row has changed since the last call."""
-    marks = await _entry_marks(session, KIND_RECIPE)
+async def _upstream_recipes(session: AsyncSession, marks: Tuple) -> Tuple[Recipe, ...]:
+    """Read and parse recipe payloads only when their catalog rows change."""
     cached = _index_cache.get("upstream")
     if cached and cached[0] == marks:
-        return cached
-    recipes: List[Recipe] = []
-    for entry in await CatalogModelEntry.all_by_field(session, "kind", KIND_RECIPE):
-        try:
-            recipes.append(Recipe(**entry.payload))
-        except Exception as e:
-            logger.warning(f"Skipping unreadable recipe {entry.name}: {e}")
-    recipes.sort(key=lambda r: r.name)
-    _index_cache["upstream"] = (marks, tuple(recipes))
-    return _index_cache["upstream"]
+        return cached[1]
+    entries = await CatalogModelEntry.all_by_field(session, "kind", KIND_RECIPE)
+    payloads = [(entry.name, entry.payload) for entry in entries]
+    recipes = await asyncio.to_thread(_read_recipes, payloads)
+    _index_cache["upstream"] = (marks, recipes)
+    return recipes
 
 
 # The platform's index for one state of the catalog table, rebuilt when a row
@@ -546,6 +542,9 @@ _index_cache: Dict[str, Any] = {}
 # its own is rebuilt from the platform's when either changes.
 _ORG_INDEXES = 32
 _org_indexes: "OrderedDict[int, Tuple[Tuple, RecipeIndex]]" = OrderedDict()
+# One index build at a time: each runs in a thread, and requests arriving
+# while one runs wait for it rather than each building the same.
+_index_lock = asyncio.Lock()
 
 
 # (backend, vendor, vendor variant): the hardware an upstream variant needs a
@@ -565,13 +564,18 @@ def runnable_upstream(
 ) -> List[Recipe]:
     """The upstream recipes with only the variants a backend version GPUStack
     runs satisfies, and without the recipes left with none: a model that needs
-    a newer engine than GPUStack ships is not offered until it does."""
+    a newer engine than GPUStack ships is not offered until it does.
+
+    An admin's own configuration is kept whatever version it names: it may be
+    for a backend of an Org's own, or a version GPUStack has deprecated, and
+    its fit says whether a cluster runs it."""
     kept: List[Recipe] = []
     for recipe in recipes:
         variants = [
             v
             for v in recipe.variants
-            if _platform(v) is None
+            if v.verification == RecipeVerificationEnum.CUSTOM_PROVIDED
+            or _platform(v) is None
             or resolve_version(v.backend_version, versions.get(_platform(v), ()))
         ]
         if not variants:
@@ -600,11 +604,15 @@ async def load_recipe_index(
     index = await _platform_index(session)
     if owner_principal_id is None:
         return index
+    # Keep the inputs and signature together across awaits. Another request
+    # may refresh the platform index while this Org waits for the lock.
+    signature = _index_cache["signature"]
+    upstream, versions, catalog = _index_cache["inputs"]
     rows = await custom_recipes_of(session, owner_principal_id)
     if not rows:
         return index
     key = (
-        _index_cache["signature"],
+        signature,
         tuple(sorted((row.id, custom_recipe_digest(row)) for row in rows)),
     )
     cached = _org_indexes.get(owner_principal_id)
@@ -612,36 +620,63 @@ async def load_recipe_index(
         _org_indexes.move_to_end(owner_principal_id)
         return cached[1]
 
-    upstream, versions, backends, catalog = _index_cache["inputs"]
-    upstream = list(merge_custom_recipes({r.name: r for r in upstream}, rows).values())
-    versions = dict(versions)
-    for platform in {p for r in upstream for v in r.variants if (p := _platform(v))}:
-        if platform not in versions:
-            versions[platform] = backends.platform_versions(*platform)
-    index = RecipeIndex.build(runnable_upstream(upstream, versions), catalog)
-    _org_indexes[owner_principal_id] = (key, index)
-    _org_indexes.move_to_end(owner_principal_id)
-    while len(_org_indexes) > _ORG_INDEXES:
-        _org_indexes.popitem(last=False)
+    async with _index_lock:
+        cached = _org_indexes.get(owner_principal_id)
+        if cached is not None and cached[0] == key:
+            return cached[1]
+
+        # The Org's own configurations are kept whatever version they name
+        # (see ``runnable_upstream``), so the platform's versions serve.
+        def build() -> RecipeIndex:
+            merged = merge_custom_recipes({r.name: r for r in upstream}, rows)
+            return RecipeIndex.build(
+                runnable_upstream(merged.values(), versions), catalog
+            )
+
+        index = await asyncio.to_thread(build)
+        _org_indexes[owner_principal_id] = (key, index)
+        _org_indexes.move_to_end(owner_principal_id)
+        while len(_org_indexes) > _ORG_INDEXES:
+            _org_indexes.popitem(last=False)
     return index
+
+
+def _read_catalog(
+    entries: List[Tuple[str, Dict[str, Any], SourceTypeEnum, str]],
+) -> List[Tuple[ModelSet, SourceTypeEnum, str]]:
+    """The catalog's model sets, each with its source's type and name, in
+    catalog display order."""
+    catalog: List[Tuple[ModelSet, SourceTypeEnum, str]] = []
+    for name, payload, source_type, source_name in entries:
+        try:
+            catalog.append((ModelSet(**payload), source_type, source_name))
+        except Exception as e:
+            logger.warning(f"Skipping catalog entry {name} for recipes: {e}")
+    order = {
+        id(m): i for i, m in enumerate(sort_model_sets([m for m, _, _ in catalog]))
+    }
+    catalog.sort(key=lambda item: order[id(item[0])])
+    return catalog
 
 
 async def _platform_index(session: AsyncSession) -> RecipeIndex:
     """Every recipe of the platform: the catalog's, joined by the upstream
     ones GPUStack's backend versions can run. The catalog's payloads and the
-    backends are read only when something changed since the index was built.
+    backends are read only when something changed since the index was built,
+    and the index is built off the event loop: it validates every recipe,
+    and every request listing the catalog waits on it.
 
     The backends are told changed by ``evaluation_defaults_revision``, which
     a write to one retires on every server, and the runner overrides by their
     ids, which a reconcile replaces whole. The signature is read before the
     backends, so a write landing in between is seen on the next call.
     """
-    upstream_marks, upstream = await _upstream_recipes(session)
+    upstream_marks = await catalog_entry_marks(session, KIND_RECIPE)
     overrides = await session.exec(
         select(RunnerOverrideEntry.id).order_by(RunnerOverrideEntry.id)
     )
     signature = (
-        await _entry_marks(session, KIND_MODEL_SET),
+        await catalog_entry_marks(session, KIND_MODEL_SET),
         upstream_marks,
         await evaluation_defaults_revision(),
         tuple(overrides.all()),
@@ -649,29 +684,23 @@ async def _platform_index(session: AsyncSession) -> RecipeIndex:
     if _index_cache.get("signature") == signature:
         return _index_cache["index"]
 
-    backends = await load_backend_catalog(session, None)
-    platforms = {p for r in upstream for v in r.variants if (p := _platform(v))}
-    versions = {p: backends.platform_versions(*p) for p in platforms}
-    entries = await CatalogModelEntry.all_by_fields(session, {"kind": KIND_MODEL_SET})
-    catalog: List[Tuple[ModelSet, SourceTypeEnum, str]] = []
-    for entry in entries:
-        try:
-            catalog.append(
-                (ModelSet(**entry.payload), entry.source_type, entry.source_name)
-            )
-        except Exception as e:
-            logger.warning(f"Skipping catalog entry {entry.name} for recipes: {e}")
-    order = {
-        id(m): i for i, m in enumerate(sort_model_sets([m for m, _, _ in catalog]))
-    }
-    catalog.sort(key=lambda item: order[id(item[0])])
+    async with _index_lock:
+        if _index_cache.get("signature") == signature:
+            return _index_cache["index"]
+        upstream = await _upstream_recipes(session, upstream_marks)
+        backends = await load_backend_catalog(session, None)
+        rows = await CatalogModelEntry.all_by_fields(session, {"kind": KIND_MODEL_SET})
+        entries = [(e.name, e.payload, e.source_type, e.source_name) for e in rows]
 
-    index = RecipeIndex.build(runnable_upstream(upstream, versions), catalog)
-    _index_cache.update(
-        signature=signature,
-        index=index,
-        inputs=(upstream, versions, backends, catalog),
-    )
+        def build() -> Tuple[RecipeIndex, Tuple]:
+            platforms = {p for r in upstream for v in r.variants if (p := _platform(v))}
+            versions = {p: backends.platform_versions(*p) for p in platforms}
+            catalog = _read_catalog(entries)
+            index = RecipeIndex.build(runnable_upstream(upstream, versions), catalog)
+            return index, (upstream, versions, catalog)
+
+        index, inputs = await asyncio.to_thread(build)
+        _index_cache.update(signature=signature, index=index, inputs=inputs)
     return index
 
 

@@ -53,6 +53,7 @@ from gpustack.schemas.router_source import (
 from gpustack.server.catalog import get_builtin_model_catalog_file
 from gpustack.server.catalog_recipes import (
     RECIPES_FILENAME,
+    draws_on_platform,
     inline_recipe_fields,
     load_recipe_document,
     recipe_fields,
@@ -452,8 +453,13 @@ async def _due_official_rows(
             await source.update(session, {"enabled": False})
         # A masked catalog slot still serves an admin's catalog: beneath one
         # that includes the platform's entries, and with its recipes beside
-        # one that lists none. So it keeps updating while remote content is.
-        if not source.enabled and not (masked and kind.companion is not None):
+        # one that lists none. So it keeps updating while remote content is,
+        # and only then: one the admin's replaces whole is never served.
+        if not source.enabled and not (
+            masked
+            and kind.companion is not None
+            and await draws_on_platform(await kind.source_cls.all(session))
+        ):
             continue
         key = _source_key(kind.source_cls, OFFICIAL_SOURCE_NAME)
         # ``auto_update_hours`` gates whether this refreshes at all, so it is

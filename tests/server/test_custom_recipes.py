@@ -11,7 +11,12 @@ from gpustack.schemas.custom_recipes import (
     RecipeVariantRef,
 )
 from gpustack.schemas.models import SourceEnum
-from gpustack.schemas.recipes import Recipe, RecipeNote, RecipeVerificationEnum
+from gpustack.schemas.recipes import (
+    Recipe,
+    RecipeNote,
+    RecipeVariant,
+    RecipeVerificationEnum,
+)
 from gpustack.server import custom_recipes as service
 from gpustack.server.recipes import RecipeIndex
 from gpustack.utils.recipes import model_fingerprint
@@ -506,8 +511,31 @@ def test_configurations_export_with_what_they_use_and_nothing_the_server_derives
     }
 
 
-def test_an_export_names_no_configuration_but_those_made_in_the_ui():
-    document, count = exported(None)
+def test_default_export_includes_only_the_orgs_own_ui_configurations():
+    recipe = exportable_recipe()
+    # The platform's, made in the UI, which the Org sees beside its own.
+    recipe.variants.append(
+        RecipeVariant(
+            **variant("theirs:fp8", repo="org/New-8B-FP8", origin={"source": "custom"})
+        )
+    )
+    rows = [
+        CustomRecipe(
+            name="org/New-8B",
+            # A name can also match an upstream variant in the visible index.
+            recipe={
+                "variants": [
+                    variant("mine:fp8", repo="org/New-8B-FP8"),
+                    variant("vllm:tp"),
+                ]
+            },
+        )
+    ]
+    index = RecipeIndex(recipes={"org/New-8B": recipe})
+    content, count = service.export_recipe_document(
+        index, None, service.custom_recipe_names(rows)
+    )
+    document = yaml.safe_load(content)
 
     assert count == 1
     (recipe,) = document["recipes"]

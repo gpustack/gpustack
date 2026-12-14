@@ -188,6 +188,17 @@ async def catalog_source_contents(
     ]
 
 
+async def draws_on_platform(sources: Iterable[CatalogSource]) -> bool:
+    """Whether the platform's catalog serves beside the admin's own in
+    service: one of theirs includes the platform's entries, or none lists
+    recipes of its own, so the platform's recipes serve. True with none of
+    theirs in service."""
+    custom = _custom_sources(sources)
+    if not custom or all(s.recipe_content is None for s in custom):
+        return True
+    return await _layered(custom)
+
+
 async def recipe_layers(sources: Iterable[CatalogSource]) -> List[CatalogSource]:
     """The sources whose recipe documents are in service, bottom first.
 
@@ -249,33 +260,73 @@ async def reconcile_recipe_entries(session: AsyncSession) -> None:
             await _rewrite_recipe_entries(session)
 
 
-async def _desired_recipes(
-    layers: List[CatalogSource], customs: List[CustomRecipe]
-) -> Dict[str, Tuple[Recipe, str, SourceTypeEnum]]:
-    desired: Dict[str, Tuple[Recipe, str, SourceTypeEnum]] = {}
+# The recipe documents of the layers in service, parsed, by content hash: a
+# write of a recipe managed in the UI rewrites the rows from them again.
+_documents: Dict[str, RecipeDocument] = {}
+
+
+async def _layer_documents(layers: List[CatalogSource]) -> List[RecipeDocument]:
+    """Each layer's recipe document, parsed in a thread the first time its
+    content is seen; the documents no layer serves any more are let go."""
+    documents: List[Tuple[str, RecipeDocument]] = []
     for source in layers:
-        document = await asyncio.to_thread(load_recipe_document, source.recipe_content)
+        digest = source.recipe_content_hash or sha256_of(source.recipe_content or "")
+        if digest not in _documents:
+            _documents[digest] = await asyncio.to_thread(
+                load_recipe_document, source.recipe_content
+            )
+        documents.append((digest, _documents[digest]))
+    for digest in set(_documents) - {d for d, _ in documents}:
+        del _documents[digest]
+    return [document for _, document in documents]
+
+
+# A desired recipe row: its payload, payload hash, and the source it is
+# stamped with.
+_DesiredRow = Tuple[Dict[str, Any], str, str, SourceTypeEnum]
+
+
+def _desired_rows(
+    layers: List[CatalogSource],
+    documents: List[RecipeDocument],
+    customs: List[CustomRecipe],
+) -> Dict[str, _DesiredRow]:
+    """The recipe rows the layers and the recipes managed in the UI make, by
+    name. Reads the parsed ``documents`` without changing them: they are
+    kept for the next rewrite."""
+    unvouched = {"verification": RecipeVerificationEnum.CUSTOM_PROVIDED}
+    desired: Dict[str, Tuple[Recipe, str, SourceTypeEnum]] = {}
+    for source, document in zip(layers, documents):
         own = source.source_type in (SourceTypeEnum.FILE, SourceTypeEnum.URL)
         for recipe in document.recipes:
             # Only the platform's recipes vouch for themselves; an admin's are
             # shown as theirs, as a custom catalog's specs are.
             if own:
-                for variant in recipe.variants:
-                    variant.verification = RecipeVerificationEnum.CUSTOM_PROVIDED
+                variants = [v.model_copy(update=unvouched) for v in recipe.variants]
+                recipe = recipe.model_copy(update={"variants": variants})
             desired[recipe.name] = (recipe, source.name, source.source_type)
     merged = merge_custom_recipes({n: d[0] for n, d in desired.items()}, customs)
-    # One of a model no document has is stamped as the UI's own.
-    return {
-        name: (
-            recipe,
-            *(
-                desired[name][1:]
-                if name in desired
-                else (CUSTOM_RECIPES_SOURCE_NAME, SourceTypeEnum.FILE)
-            ),
+    rows: Dict[str, _DesiredRow] = {}
+    # Names are compared case-insensitively by MySQL, and recipe ids by
+    # lower case alike: the first of names differing only by case is kept.
+    taken: Dict[str, str] = {}
+    for name, recipe in merged.items():
+        if name.lower() in taken:
+            logger.warning(
+                f"Skipping recipe {name}: its name differs from recipe "
+                f"{taken[name.lower()]}'s only by case"
+            )
+            continue
+        taken[name.lower()] = name
+        # One of a model no document has is stamped as the UI's own.
+        source_name, source_type = (
+            desired[name][1:]
+            if name in desired
+            else (CUSTOM_RECIPES_SOURCE_NAME, SourceTypeEnum.FILE)
         )
-        for name, recipe in merged.items()
-    }
+        payload = recipe.model_dump(mode="json", exclude_defaults=True)
+        rows[name] = (payload, payload_digest(payload), source_name, source_type)
+    return rows
 
 
 async def _rewrite_recipe_entries(session: AsyncSession) -> None:
@@ -290,21 +341,29 @@ async def _rewrite_recipe_entries(session: AsyncSession) -> None:
     if _reconciled.get("key") == (sources, await _recipe_rows(session)):
         return
 
-    desired = await _desired_recipes(layers, customs)
+    documents = await _layer_documents(layers)
+    # Off the loop: every recipe is merged and dumped, and they run to
+    # megabytes.
+    desired = await asyncio.to_thread(_desired_rows, layers, documents, customs)
     existing = {
         row.name: row
         for row in await CatalogModelEntry.all_by_field(session, "kind", KIND_RECIPE)
     }
+    # The rows going away go first: a recipe renamed only by case is a new
+    # name to the rows here, and the same one to MySQL's unique key.
+    for name, row in existing.items():
+        if name not in desired:
+            await row.delete(session, auto_commit=False)
+    await session.flush()
     written = []
-    for name, (recipe, source_name, source_type) in desired.items():
-        payload = recipe.model_dump(mode="json", exclude_defaults=True)
+    for name, (payload, digest, source_name, source_type) in desired.items():
         fields = {
             "payload": payload,
-            "payload_hash": payload_digest(payload),
+            "payload_hash": digest,
             "source_name": source_name,
             "source_type": source_type,
         }
-        written.append((name, fields["payload_hash"]))
+        written.append((name, digest))
         row = existing.get(name)
         if row is None:
             await CatalogModelEntry.create(
@@ -316,8 +375,5 @@ async def _rewrite_recipe_entries(session: AsyncSession) -> None:
         # takes one now.
         elif any(getattr(row, k) != v for k, v in fields.items() if k != "payload"):
             await row.update(session, fields, auto_commit=False)
-    for name, row in existing.items():
-        if name not in desired:
-            await row.delete(session, auto_commit=False)
     await session.commit()
     _reconciled["key"] = (sources, tuple(sorted(written)))

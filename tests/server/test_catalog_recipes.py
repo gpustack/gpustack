@@ -5,7 +5,7 @@ import httpx
 import pytest
 import pytest_asyncio
 import yaml
-from sqlalchemy import update as sa_update
+from sqlalchemy import text, update as sa_update
 from sqlalchemy.ext.asyncio import create_async_engine
 from sqlmodel import SQLModel
 from sqlmodel.ext.asyncio.session import AsyncSession
@@ -51,10 +51,12 @@ def _catalog(**fields) -> str:
 @pytest.fixture(autouse=True)
 def forget_reconciled():
     catalog_recipes._reconciled.clear()
+    catalog_recipes._documents.clear()
     recipe_service._index_cache.clear()
     recipe_service._org_indexes.clear()
     yield
     catalog_recipes._reconciled.clear()
+    catalog_recipes._documents.clear()
     recipe_service._index_cache.clear()
     recipe_service._org_indexes.clear()
 
@@ -150,6 +152,15 @@ def test_a_catalog_holds_its_recipes_to_their_schema():
             _catalog(recipes=[{"name": "org/A", "title": "A", "icon": "javascript:x"}]),
             strict=True,
         )
+
+
+def test_a_catalog_whose_recipes_are_all_unreadable_lists_none():
+    content = normalize_catalog_yaml(
+        _catalog(model_sets=[{"name": "Set"}], recipes=[{"name": "org/A"}])
+    )
+
+    # None listed, rather than an empty list replacing the platform's.
+    assert "recipes" not in yaml.safe_load(content)
 
 
 def test_a_catalog_says_whether_it_includes_the_platform_s_entries():
@@ -761,7 +772,7 @@ async def test_an_org_s_view_follows_its_recipes(session):
     first = await recipe_service.load_recipe_index(session, 7)
     assert await recipe_service.load_recipe_index(session, 7) is first
 
-    (mine, _) = sorted(
+    mine, _ = sorted(
         await CustomRecipe.all_by_field(session, "owner_principal_id", 7),
         key=lambda r: r.name,
     )
@@ -1062,3 +1073,211 @@ async def test_recipes_managed_in_the_ui_join_one_recipe_in_the_order_of_their_n
         "org/A-FP8",
         "org/Z",
     ]
+
+
+async def _names_ignore_case(session):
+    """Compare recipe names as MySQL's unique key does, case-insensitively."""
+    await session.exec(
+        text(
+            "CREATE UNIQUE INDEX uix_recipe_name_nocase "
+            "ON catalog_model_entries (kind, name COLLATE NOCASE)"
+        )
+    )
+    await session.commit()
+
+
+@pytest.mark.asyncio
+async def test_a_recipe_renamed_by_case_is_rewritten_where_names_ignore_case(session):
+    await _names_ignore_case(session)
+    builtin = await CatalogSource.create(
+        session, _source("builtin", SourceTypeEnum.BUILTIN, _recipes("deepseek-v3"))
+    )
+    await catalog_recipes.reconcile_recipe_entries(session)
+
+    renamed = _recipes("DeepSeek-V3")
+    await builtin.update(
+        session,
+        {"recipe_content": renamed, "recipe_content_hash": sha256_of(renamed)},
+    )
+    await catalog_recipes.reconcile_recipe_entries(session)
+
+    assert set(await _recipe_rows(session)) == {"org/DeepSeek-V3"}
+
+
+@pytest.mark.asyncio
+async def test_of_recipes_named_alike_but_for_case_the_first_is_kept(session):
+    await _names_ignore_case(session)
+    await CatalogSource.create(
+        session, _source("builtin", SourceTypeEnum.BUILTIN, _recipes("A"))
+    )
+    await CustomRecipe.create(
+        session,
+        CustomRecipe(
+            name="org/a",
+            recipe={
+                "name": "org/a",
+                "title": "a",
+                "variants": [_variant("x", "org/X")],
+            },
+        ),
+    )
+
+    await catalog_recipes.reconcile_recipe_entries(session)
+
+    assert set(await _recipe_rows(session)) == {"org/A"}
+
+
+@pytest.mark.asyncio
+async def test_a_recipe_document_is_parsed_once_however_often_the_rows_are_rewritten(
+    session, monkeypatch
+):
+    load = catalog_recipes.load_recipe_document
+    parsed = []
+
+    def counted(raw):
+        parsed.append(raw)
+        return load(raw)
+
+    monkeypatch.setattr(catalog_recipes, "load_recipe_document", counted)
+    await CatalogSource.create(
+        session, _source("builtin", SourceTypeEnum.BUILTIN, _recipes("A"))
+    )
+    await catalog_recipes.reconcile_recipe_entries(session)
+
+    # A recipe managed in the UI written: the rows are rewritten.
+    await CustomRecipe.create(
+        session,
+        CustomRecipe(
+            name="org/X",
+            recipe={
+                "name": "org/X",
+                "title": "X",
+                "variants": [_variant("x", "org/X")],
+            },
+        ),
+    )
+    await catalog_recipes.reconcile_recipe_entries(session)
+
+    assert set(await _recipe_rows(session)) == {"org/A", "org/X"}
+    assert len(parsed) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("owner", [None, 7])
+async def test_one_s_own_configuration_is_offered_whatever_version_it_names(
+    session, owner
+):
+    # As one for a backend of an Org's own, or a version GPUStack deprecated:
+    # no backend version of the platform's satisfies it.
+    pinned = _variant(
+        "pinned",
+        "org/B",
+        backend_version="==b5000",
+        hardware={"id": "h200", "label": "H200", "vendor": "nvidia"},
+    )
+    await CustomRecipe.create(
+        session,
+        CustomRecipe(
+            name="org/B",
+            recipe={"name": "org/B", "title": "B", "variants": [pinned]},
+            owner_principal_id=owner,
+        ),
+    )
+    await catalog_recipes.reconcile_recipe_entries(session)
+
+    index = await recipe_service.load_recipe_index(session, owner)
+
+    assert _variant_names(index, "org--b") == ["pinned"]
+
+
+@pytest.mark.asyncio
+async def test_an_org_s_view_leaves_the_titles_every_org_sees_as_they_are(session):
+    # A catalog model of two checkpoints alike but for their publisher: the
+    # platform's recipe of one, and an Org's own of the other, join it.
+    specs = [
+        {"source": "huggingface", "huggingface_repo_id": repo, "mode": "standard"}
+        for repo in ("org/A", "mirror/A")
+    ]
+    payload = {"name": "A", "specs": specs}
+    await CatalogModelEntry.create(
+        session,
+        CatalogModelEntry(
+            kind=KIND_MODEL_SET,
+            name="A",
+            payload=payload,
+            payload_hash=payload_digest(payload),
+        ),
+    )
+    platform = yaml.safe_dump(
+        {
+            "recipes": [
+                {"name": "org/A", "title": "A", "variants": [_variant("vllm:tp")]}
+            ]
+        }
+    )
+    await CatalogSource.create(
+        session, _source("builtin", SourceTypeEnum.BUILTIN, platform)
+    )
+    await catalog_recipes.reconcile_recipe_entries(session)
+    await CustomRecipe.create(
+        session,
+        CustomRecipe(
+            name="mirror/A",
+            recipe={
+                "name": "mirror/A",
+                "title": "A",
+                "variants": [_variant("mirror", "mirror/A")],
+            },
+            owner_principal_id=7,
+        ),
+    )
+
+    def titles(index):
+        return [(v.name, v.title) for v in index.recipes["a"].variants]
+
+    seen = titles(await recipe_service.load_recipe_index(session))
+    mine = titles(await recipe_service.load_recipe_index(session, 7))
+
+    # The Org's view tells the two apart; every other view is as it was.
+    assert len({title for _, title in mine}) == len(mine)
+    assert titles(await recipe_service.load_recipe_index(session)) == seen
+
+
+@pytest.mark.asyncio
+async def test_reads_arriving_while_the_index_is_built_wait_for_it(
+    session, monkeypatch
+):
+    read = recipe_service._read_recipes
+    reads = []
+
+    def counted_read(payloads):
+        reads.append(payloads)
+        return read(payloads)
+
+    monkeypatch.setattr(recipe_service, "_read_recipes", counted_read)
+    build = recipe_service.RecipeIndex.build
+    builds = []
+
+    def counted(*args):
+        builds.append(args)
+        return build(*args)
+
+    monkeypatch.setattr(recipe_service.RecipeIndex, "build", counted)
+    await CatalogSource.create(
+        session, _source("builtin", SourceTypeEnum.BUILTIN, _recipes("A"))
+    )
+    await catalog_recipes.reconcile_recipe_entries(session)
+
+    async with _session() as other:
+        await CatalogSource.create(
+            other, _source("builtin", SourceTypeEnum.BUILTIN, _recipes("A"))
+        )
+        await catalog_recipes.reconcile_recipe_entries(other)
+        first, second = await asyncio.gather(
+            recipe_service.load_recipe_index(session),
+            recipe_service.load_recipe_index(other),
+        )
+
+    assert first is second
+    assert len(reads) == 1
+    assert len(builds) == 1
