@@ -847,15 +847,17 @@ class ModelProviderBase(SQLModel):
 
 
 class ModelProviderUpdate(ModelProviderBase):
-    api_tokens: List[MaskedAPIToken] = PydanticField(
-        default=[],
+    # Request-side token semantics: ``None`` (or omitted) keeps the stored
+    # tokens untouched, ``[]`` clears them -- a self-hosted service may not
+    # require auth at all -- and a non-empty list replaces them.
+    api_tokens: Optional[List[MaskedAPIToken]] = PydanticField(
+        default=None,
     )
 
     @field_validator("api_tokens")
     def check_api_tokens(cls, v):
-        if v is not None:
-            if not isinstance(v, list) or len(v) == 0:
-                raise ValueError("api_tokens must be a non-empty list")
+        if v is not None and not isinstance(v, list):
+            raise ValueError("api_tokens must be a list")
         return v
 
 
@@ -910,7 +912,15 @@ class ModelProvider(ModelProviderBase, BaseModelMixin, table=True):
         return ModelProviderPublic.model_validate(dict_data)
 
 
-class ModelProviderPublic(ModelProviderUpdate, PublicFields):
+class ModelProviderPublic(ModelProviderBase, PublicFields):
+    # Masked view of the stored tokens: one ``{hash}`` entry per token, or an
+    # empty list for a tokenless provider. Built by the server only -- this
+    # is a response model, so it must accept every row the table can hold
+    # rather than impose the request-side constraints.
+    api_tokens: List[MaskedAPIToken] = PydanticField(
+        default=[],
+    )
+
     # The owning Org. Server-set on create from the caller's tenant
     # context (the DB column is NOT NULL — providers have no "Global"
     # notion, unlike instance templates / inference backends). Kept
