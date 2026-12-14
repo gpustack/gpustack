@@ -3635,9 +3635,10 @@ class TestADeletedRowDoesNotBlockTheQueue:
             bm_schemas.BenchmarkStateEnum.RUNNING,
         ],
     )
-    def test_reap_skips_same_execution_in_non_terminal_states(self, state):
-        """A row still QUEUED/PENDING/RUNNING for this worker and run_id has not
-        ended — e.g. sync ticked while _start_benchmark's RUNNING patch was in flight.
+    def test_reap_skips_starting_execution_in_non_terminal_states(self, state):
+        """While a worker is transitioning a benchmark to RUNNING, a matching
+        PENDING, QUEUED, or RUNNING row on the server is still active and must
+        not be reaped.
         """
         mgr = self._mgr_with_get(
             status_code=200,
@@ -3648,6 +3649,7 @@ class TestADeletedRowDoesNotBlockTheQueue:
                 "run_id": "run-1",
             },
         )
+        mgr._mark_starting_benchmark(255)
         mgr._active_benchmark_id = 255
         mgr._benchmark_by_id[255] = SimpleNamespace(
             id=255, name="b255", namespace=None, run_id="run-1"
@@ -3669,7 +3671,9 @@ class TestADeletedRowDoesNotBlockTheQueue:
         ],
     )
     def test_reap_stops_active_benchmark_in_terminal_states(self, monkeypatch, state):
-        """Terminal states (and UNREACHABLE) confirm the active run ended."""
+        """Terminal states (and UNREACHABLE) confirm the active run ended even
+        if a start transition is still in flight.
+        """
         deleted = []
         monkeypatch.setattr(
             bm, "delete_workload", lambda *a, **k: deleted.append("workload")
@@ -3683,6 +3687,7 @@ class TestADeletedRowDoesNotBlockTheQueue:
                 "run_id": "run-1",
             },
         )
+        mgr._mark_starting_benchmark(255)
         mgr._active_benchmark_id = 255
         mgr._finalize_partial_analysis = lambda _b: None
         mgr._dump_benchmark_logs_to_file = lambda _b: None
@@ -3708,12 +3713,14 @@ class TestADeletedRowDoesNotBlockTheQueue:
         self, monkeypatch, payload
     ):
         """A QUEUED row reassigned to another worker or restarted with a new run_id
-        is no longer this worker's active execution."""
+        is no longer this worker's active execution, even while starting.
+        """
         deleted = []
         monkeypatch.setattr(
             bm, "delete_workload", lambda *a, **k: deleted.append("workload")
         )
         mgr = self._mgr_with_get(status_code=200, payload=payload)
+        mgr._mark_starting_benchmark(255)
         mgr._active_benchmark_id = 255
         mgr._benchmark_by_id[255] = SimpleNamespace(
             id=255, name="b255", namespace=None, run_id="run-1"
@@ -3728,9 +3735,10 @@ class TestADeletedRowDoesNotBlockTheQueue:
     def test_start_benchmark_survives_sync_tick_before_running_patch_commits(
         self, tmp_path, monkeypatch
     ):
-        """Reproduces #7130: sync_benchmark_state landing after _set_active_benchmark
-        and before the RUNNING patch lands must not kill the provisioning process
-        or poison _torn_down_ids."""
+        """A sync tick that observes QUEUED while _start_benchmark's RUNNING patch
+        is in flight must leave the provisioning process alive, preserve the active
+        slot, and avoid recording the benchmark as torn down.
+        """
         import asyncio
 
         server_row = {
@@ -3832,6 +3840,7 @@ class TestADeletedRowDoesNotBlockTheQueue:
 
         assert terminated == []
         assert mgr._active_benchmark_id == 2
+        assert not mgr._is_starting_benchmark(2)
         assert not mgr._is_torn_down(2)
         assert mgr._provisioning_processes[2].is_alive()
 
