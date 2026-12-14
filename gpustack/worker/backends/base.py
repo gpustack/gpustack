@@ -1316,12 +1316,14 @@ class InferenceServer(ABC):
         env.setdefault("HCCL_CONNECT_TIMEOUT", "7200")
         # -- Enable RDMA PCIe direct post with no strict mode for better performance.
         env.setdefault("HCCL_RDMA_PCIE_DIRECT_POST_NOSTRICT", "TRUE")
-        if not is_ascend_310p(self._get_selected_gpu_devices()):
+        selected_devices = self._get_selected_gpu_devices()
+        if not is_ascend_310p(selected_devices):
             # -- Disable HCCL execution timeout for better stability.
             env.setdefault("HCCL_EXEC_TIMEOUT", "0")
-            # -- Schedule communication by AI Vector directly with ROCE
-            # instead of AI CPU.
-            env.setdefault("HCCL_OP_EXPANSION_MODE", "AIV")
+            if not is_ascend_a5(selected_devices):
+                # -- Schedule communication by AI Vector directly with ROCE
+                # instead of AI CPU.
+                env.setdefault("HCCL_OP_EXPANSION_MODE", "AIV")
 
     @lru_cache
     def _get_selected_gpu_devices(self) -> GPUDevicesStatus:
@@ -2690,6 +2692,21 @@ def is_ascend_310p(devices: GPUDevicesStatus) -> bool:
     return bool(devices) and all(
         gpu.vendor == ManufacturerEnum.ASCEND.value
         and get_ascend_cann_variant(gpu.arch_family) == "310p"
+        for gpu in devices
+    )
+
+
+def is_ascend_a5(devices: GPUDevicesStatus) -> bool:
+    """
+    Check if the model instance is running on Ascend A5 (Ascend 950).
+
+    An empty device list is not a match, for the same reason as
+    :func:`is_ascend_310p`.
+    """
+
+    return bool(devices) and all(
+        gpu.vendor == ManufacturerEnum.ASCEND.value
+        and get_ascend_cann_variant(gpu.arch_family) == "950"
         for gpu in devices
     )
 
