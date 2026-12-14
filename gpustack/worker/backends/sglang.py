@@ -51,6 +51,7 @@ from gpustack.worker.backends.base import (
     cal_distributed_parallelism_arguments,
     is_ascend,
     is_ascend_310p,
+    is_ascend_a5,
     read_lora_max_rank,
 )
 
@@ -602,11 +603,13 @@ class SGLangServer(InferenceServer):
         env["HCCL_RDMA_PCIE_DIRECT_POST_NOSTRICT"] = env.pop(
             "HCCL_RDMA_PCIE_DIRECT_POST_NOSTRICT", "TRUE"
         )
-        if not is_ascend_310p(self._get_selected_gpu_devices()):
+        selected_devices = self._get_selected_gpu_devices()
+        if not is_ascend_310p(selected_devices):
             # -- Disable HCCL execution timeout for better stability.
             env["HCCL_EXEC_TIMEOUT"] = env.pop("HCCL_EXEC_TIMEOUT", "0")
-            # -- Enable the communication is scheduled by AI Vector directly with ROCE, instead of AI CPU.
-            env["HCCL_OP_EXPANSION_MODE"] = env.pop("HCCL_OP_EXPANSION_MODE", "AIV")
+            if not is_ascend_a5(selected_devices):
+                # -- Enable the communication is scheduled by AI Vector directly with ROCE, instead of AI CPU.
+                env["HCCL_OP_EXPANSION_MODE"] = env.pop("HCCL_OP_EXPANSION_MODE", "AIV")
 
     def _build_command_args(
         self,

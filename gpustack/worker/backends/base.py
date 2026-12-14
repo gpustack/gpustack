@@ -2297,6 +2297,21 @@ def is_ascend_310p(devices: GPUDevicesStatus) -> bool:
     )
 
 
+def is_ascend_a5(devices: GPUDevicesStatus) -> bool:
+    """
+    Check if the model instance is running on Ascend A5 (Ascend 950).
+
+    An empty device list is not a match, for the same reason as
+    :func:`is_ascend_310p`.
+    """
+
+    return bool(devices) and all(
+        gpu.vendor == ManufacturerEnum.ASCEND.value
+        and get_ascend_cann_variant(gpu.arch_family) == "950"
+        for gpu in devices
+    )
+
+
 def is_ascend(devices: GPUDevicesStatus) -> bool:
     """
     Check if all devices are Ascend.
