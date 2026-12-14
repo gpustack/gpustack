@@ -35,6 +35,7 @@ from gpustack.worker.backends.base import (
     InferenceServer,
     is_ascend,
     is_ascend_310p,
+    is_ascend_a5,
     read_lora_max_rank,
     _parse_image_cuda_version,
 )
@@ -3379,6 +3380,31 @@ def _gpu(vendor: str, arch_family=None):
 )
 def test_is_ascend_310p(name, devices, expected):
     actual = is_ascend_310p(devices)
+    assert actual == expected, f"case {name} expected {expected}, but got {actual}"
+
+
+@pytest.mark.parametrize(
+    "name, devices, expected",
+    [
+        ("no device selected", [], False),
+        ("single Ascend950PR", [_gpu("ascend", "Ascend950PR")], True),
+        (
+            "several A5",
+            [_gpu("ascend", "Ascend950PR"), _gpu("ascend", "Ascend950DT")],
+            True,
+        ),
+        ("Ascend but not A5", [_gpu("ascend", "Ascend910B4")], False),
+        ("Ascend 310P", [_gpu("ascend", "Ascend310P1")], False),
+        ("NVIDIA", [_gpu("nvidia")], False),
+        (
+            "A5 mixed with another Ascend generation",
+            [_gpu("ascend", "Ascend950PR"), _gpu("ascend", "Ascend910B4")],
+            False,
+        ),
+    ],
+)
+def test_is_ascend_a5(name, devices, expected):
+    actual = is_ascend_a5(devices)
     assert actual == expected, f"case {name} expected {expected}, but got {actual}"
 
 
@@ -6857,6 +6883,21 @@ def test_sglang_inherits_shared_ascend_and_distributed_env(monkeypatch, is_distr
         assert "HCCL_SOCKET_IFNAME" not in env
         assert "GLOO_SOCKET_IFNAME" not in env
         assert "TP_SOCKET_IFNAME" not in env
+
+
+@pytest.mark.parametrize("arch_family", ["Ascend950PR", "Ascend950DT"])
+def test_set_ascend_env_skips_aiv_expansion_on_ascend_a5(arch_family):
+    server = _StubServer.__new__(_StubServer)
+    server._get_selected_gpu_devices = lambda: [_gpu("ascend", arch_family)]
+
+    env: dict[str, str] = {}
+    server._set_ascend_env(env)
+    assert env["HCCL_EXEC_TIMEOUT"] == "0"
+    assert "HCCL_OP_EXPANSION_MODE" not in env
+
+    explicit_env = {"HCCL_OP_EXPANSION_MODE": "AIV"}
+    server._set_ascend_env(explicit_env)
+    assert explicit_env["HCCL_OP_EXPANSION_MODE"] == "AIV"
 
 
 @pytest.mark.parametrize("engine", _ENGINE_SETUP)
