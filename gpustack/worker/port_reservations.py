@@ -1,4 +1,5 @@
 from contextlib import contextmanager
+import os
 import threading
 from typing import Dict, Iterable, Iterator, Optional, Set, Tuple, Union
 from uuid import UUID, uuid4
@@ -15,11 +16,24 @@ from gpustack.client import ClientSet
 from gpustack.schemas.models import ModelInstance, member_worker_ids
 from gpustack.schemas.port_reservations import PortClaimResult
 from gpustack.utils import network
-from gpustack.utils.model_instance_workers import get_model_instance_workloads
+from gpustack.utils.model_instance_workers import (
+    WORKLOAD_RESTART_COUNT_LABEL,
+    get_model_instance_workloads,
+)
 from gpustack.utils.runtime import is_benchmark_workload, is_cache_service_workload
 
 _TERMINAL_POD_PHASES = frozenset({"Succeeded", "Failed"})
 _kubernetes_deployer_active = False
+_kubernetes_deployer_lock = threading.Lock()
+_kubernetes_deployer_instance: Optional[KubernetesDeployer] = None
+
+
+def _has_kubernetes_config() -> bool:
+    """Return True when in-cluster env or kubeconfig indicates Kubernetes."""
+    if os.environ.get("KUBERNETES_SERVICE_HOST"):
+        return True
+    get_client = getattr(KubernetesDeployer, "_get_client", None)
+    return callable(get_client) and get_client() is not None
 
 
 def _is_kubernetes_deployer() -> bool:
@@ -41,19 +55,30 @@ def _is_kubernetes_deployer() -> bool:
     if KubernetesDeployer.is_supported():
         _kubernetes_deployer_active = True
         return True
-    if (
-        not PodmanDeployer.is_supported()
-        and KubernetesDeployer._get_client() is not None
-    ):
+    if not PodmanDeployer.is_supported() and _has_kubernetes_config():
+        _kubernetes_deployer_active = True
         return True
     return False
 
 
+def _get_kubernetes_deployer() -> KubernetesDeployer:
+    """Return a cached KubernetesDeployer instance for workload listing."""
+    global _kubernetes_deployer_instance
+    deployer_map = getattr(runtime_deployer, "_DEPLOYERS_MAP", None)
+    if isinstance(deployer_map, dict):
+        deployer = deployer_map.get("kubernetes")
+        if deployer is not None:
+            return deployer
+    if _kubernetes_deployer_instance is None:
+        with _kubernetes_deployer_lock:
+            if _kubernetes_deployer_instance is None:
+                _kubernetes_deployer_instance = KubernetesDeployer()
+    return _kubernetes_deployer_instance
+
+
 def _list_kubernetes_workloads():
     """List workloads directly from the Kubernetes deployer without fallback."""
-    deployer_map = getattr(runtime_deployer, "_DEPLOYERS_MAP", {})
-    deployer = deployer_map.get("kubernetes") or KubernetesDeployer()
-    return deployer.list()
+    return _get_kubernetes_deployer().list()
 
 
 def model_instance_workload_names(instance: ModelInstance, worker_id: int) -> Set[str]:
@@ -81,7 +106,8 @@ def _pod_host_ports(pod) -> Set[int]:
         return set()
     spec = getattr(pod, "spec", None)
     if spec is None:
-        return set()
+        pod_name = getattr(getattr(pod, "metadata", None), "name", None) or "<unknown>"
+        raise RuntimeError(f"Non-terminal Kubernetes Pod {pod_name} is missing spec")
     host_network = bool(getattr(spec, "host_network", False))
     ports: Set[int] = set()
     containers = list(getattr(spec, "containers", None) or []) + list(
@@ -106,6 +132,7 @@ def _is_own_runtime_workload(
     cache_instance_id: Optional[int],
     own_model_workloads: Set[str],
     own_cache_workloads: Set[str],
+    own_model_restart_count: Optional[int] = None,
 ) -> bool:
     """Check whether a runtime workload belongs to the requesting owner."""
     labels = getattr(status, "labels", None) or {}
@@ -121,6 +148,13 @@ def _is_own_runtime_workload(
         return name is not None and name in own_cache_workloads
     if model_instance_id is None:
         return False
+    restart_label = labels.get(WORKLOAD_RESTART_COUNT_LABEL)
+    if (
+        restart_label is not None
+        and own_model_restart_count is not None
+        and restart_label != str(own_model_restart_count)
+    ):
+        return False
     owner_id = labels.get("gpustack.ai/model-instance-id")
     if owner_id is not None:
         return owner_id == str(model_instance_id)
@@ -133,6 +167,7 @@ def _collect_kubernetes_runtime_ports(
     cache_instance_id: Optional[int] = None,
     own_model_workloads: Optional[Set[str]] = None,
     own_cache_workloads: Optional[Set[str]] = None,
+    own_model_restart_count: Optional[int] = None,
 ) -> Tuple[Dict[Tuple[str, str], Set[int]], bool]:
     """Read host ports claimed by non-terminal Kubernetes Pods on this node.
 
@@ -165,6 +200,7 @@ def _collect_kubernetes_runtime_ports(
             cache_instance_id=cache_instance_id,
             own_model_workloads=own_models,
             own_cache_workloads=own_caches,
+            own_model_restart_count=own_model_restart_count,
         ):
             continue
         ports = _pod_host_ports(pod)
@@ -458,6 +494,7 @@ class WorkerPortReservations:
         cache_instance_id: Optional[int] = None,
         own_model_workloads: Optional[Set[str]] = None,
         own_cache_workloads: Optional[Set[str]] = None,
+        own_model_restart_count: Optional[int] = None,
     ) -> Tuple[Set[int], bool]:
         """Read host ports claimed by runtime Pods without holding the lock."""
         claimed, pending_cleanup = _collect_kubernetes_runtime_ports(
@@ -465,6 +502,7 @@ class WorkerPortReservations:
             cache_instance_id=cache_instance_id,
             own_model_workloads=own_model_workloads,
             own_cache_workloads=own_cache_workloads,
+            own_model_restart_count=own_model_restart_count,
         )
         ports: Set[int] = set()
         for owned in claimed.values():
@@ -502,6 +540,7 @@ class WorkerPortReservations:
         taken = PortReservationSnapshot()
         own_model_workloads: Set[str] = set()
         own_cache_workloads: Set[str] = set()
+        own_model_restart_count: Optional[int] = None
         for instance in models or []:
             if worker_id not in member_worker_ids(instance):
                 continue
@@ -510,6 +549,7 @@ class WorkerPortReservations:
                 own_model_workloads.update(
                     model_instance_workload_names(instance, worker_id)
                 )
+                own_model_restart_count = instance.restart_count or 0
             else:
                 taken.reserve(
                     "model",
@@ -536,6 +576,7 @@ class WorkerPortReservations:
             cache_instance_id=cache_instance_id,
             own_model_workloads=own_model_workloads,
             own_cache_workloads=own_cache_workloads,
+            own_model_restart_count=own_model_restart_count,
         )
         for (owner_name, source), ports in runtime_claimed.items():
             taken.reserve("pod", owner_name, ports, source)

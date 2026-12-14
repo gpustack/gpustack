@@ -29,7 +29,9 @@ def _isolate_runtime_deployer_probes(monkeypatch):
     """Keep unit tests independent of host Docker, Podman, and kubeconfig state."""
     from gpustack.worker import port_reservations
 
+    monkeypatch.delenv("KUBERNETES_SERVICE_HOST", raising=False)
     monkeypatch.setattr(port_reservations, "_kubernetes_deployer_active", False)
+    monkeypatch.setattr(port_reservations, "_kubernetes_deployer_instance", None)
     monkeypatch.setattr(
         port_reservations.runtime_envs, "GPUSTACK_RUNTIME_DEPLOY", "auto"
     )
