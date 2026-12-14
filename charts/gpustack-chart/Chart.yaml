@@ -19,7 +19,7 @@ annotations:
 dependencies:
   # Local chart preserves the GPUStack mirror image paths.
   - name: higress-core
-    version: "2.2.6"
+    version: "2.2.8"
     condition: higress-core.enabled
   # The operator's chart version and appVersion are kept equal upstream, and its
   # image tag defaults to `v<appVersion>`, so this pin selects the operator image

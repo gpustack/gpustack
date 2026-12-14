@@ -72,8 +72,8 @@ If you set `higress-core.enabled=false`, install a compatible Higress instance b
 # Add the Higress Helm repository
 helm repo add higress.io https://higress.io/helm-charts
 
-# Install higress-core v2.2.6
-helm install higress higress.io/higress-core -n higress-system --create-namespace --version 2.2.6
+# Install higress-core v2.2.8
+helm install higress higress.io/higress-core -n higress-system --create-namespace --version 2.2.8
 ```
 
 Verify the IngressClass is available:

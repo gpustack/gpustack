@@ -145,8 +145,8 @@ images, and `global.hub` alone leaves them on the public Higress registry.
 
 - Mirror `higress-registry.cn-hangzhou.cr.aliyuncs.com/higress/promtail:2.9.4`
   to `myregistry.example.com/higress/promtail:2.9.4`.
-- Mirror `higress-registry.cn-hangzhou.cr.aliyuncs.com/higress/plugin-server:2.2.6`
-  to `myregistry.example.com/higress/plugin-server:2.2.6`.
+- Mirror `higress-registry.cn-hangzhou.cr.aliyuncs.com/higress/plugin-server:2.2.8`
+  to `myregistry.example.com/higress/plugin-server:2.2.8`.
 
 Add the settings for the components you use to your Helm values file. This
 example enables both:
@@ -165,7 +165,7 @@ higress-core:
     enablePluginServer: true
   pluginServer:
     hub: myregistry.example.com
-    tag: "2.2.6"
+    tag: "2.2.8"
 ```
 
 Set Promtail's `repository` to the full repository path and supply the tag
