@@ -39,7 +39,6 @@ from gpustack.utils.model_instance_workers import (
 )
 from gpustack.schemas.model_routes import (
     ModelRoute,
-    ModelRouteTarget,
     MyModel,
     effective_route_name,
 )
@@ -220,18 +219,19 @@ async def _capture_image_request_params(
 
 
 async def _attribute_unavailable_route(
-    session: AsyncSession, model_route: ModelRoute
+    model_route_service: ModelRouteService, model_route: ModelRoute
 ) -> None:
-    """Attribute an unavailable route when all of its live targets share a model."""
+    """Attribute a native-inference outage when its route has one local model.
+
+    The native inference tracer is active only when gateway mode is disabled;
+    in gateway modes the span is not recording and this helper does nothing.
+    """
     span = current_inference_span()
     if not span.is_recording() or getattr(model_route, "deleted_at", None) is not None:
         return
 
     try:
-        route_targets = await ModelRouteTarget.all_by_fields(
-            session,
-            fields={"route_id": model_route.id, "deleted_at": None},
-        )
+        model_ids = await model_route_service.get_live_target_model_ids(model_route.id)
     except Exception:
         logger.warning(
             "Failed to load targets for unavailable model route %s",
@@ -240,10 +240,8 @@ async def _attribute_unavailable_route(
         )
         return
 
-    model_ids = [target.model_id for target in route_targets]
-    if model_ids and all(model_id == model_ids[0] for model_id in model_ids):
-        if model_ids[0] is not None:
-            span.set_attribute("gpustack.model_id", model_ids[0])
+    if len(model_ids) == 1 and model_ids[0] is not None:
+        span.set_attribute("gpustack.model_id", model_ids[0])
 
 
 async def proxy_request_by_model(
@@ -297,7 +295,7 @@ async def proxy_request_by_model(
                     message="Model not found",
                     is_openai_exception=True,
                 )
-            await _attribute_unavailable_route(session, model_route)
+            await _attribute_unavailable_route(model_route_service, model_route)
             raise ServiceUnavailableException(
                 message="No running instances available",
                 is_openai_exception=True,

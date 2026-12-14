@@ -8,7 +8,6 @@ from httpx import ASGITransport, AsyncClient
 
 from gpustack.api.exceptions import NotFoundException, ServiceUnavailableException
 from gpustack.routes import openai as openai_route
-from gpustack.schemas.model_routes import ModelRouteTarget
 from tests.utils.mock import mock_async_session
 
 _SOFT_DELETED_ROUTE = object()
@@ -54,15 +53,17 @@ def _stub_resolution(monkeypatch, *, route, targets=(), recording=True):
         "get_by_name",
         AsyncMock(return_value=route),
     )
-    all_targets = AsyncMock(return_value=list(targets))
+    get_live_target_model_ids = AsyncMock(
+        return_value=list(dict.fromkeys(target.model_id for target in targets))
+    )
     monkeypatch.setattr(
-        ModelRouteTarget,
-        "all_by_fields",
-        all_targets,
+        openai_route.ModelRouteService,
+        "get_live_target_model_ids",
+        get_live_target_model_ids,
     )
     span = _RecordingSpan(recording=recording)
     monkeypatch.setattr(openai_route, "current_inference_span", lambda: span)
-    return span, all_targets
+    return span, get_live_target_model_ids
 
 
 def _request():
@@ -75,7 +76,7 @@ def _request():
 @pytest.mark.asyncio
 async def test_unknown_model_name_is_not_found(monkeypatch):
     """No route by that name really is a 404."""
-    span, all_targets = _stub_resolution(monkeypatch, route=None)
+    span, get_live_target_model_ids = _stub_resolution(monkeypatch, route=None)
 
     with pytest.raises(NotFoundException) as exc:
         await openai_route.proxy_request_by_model(
@@ -85,7 +86,7 @@ async def test_unknown_model_name_is_not_found(monkeypatch):
     assert exc.value.status_code == 404
     assert exc.value.message == "Model not found"
     assert "gpustack.model_id" not in span.attributes
-    all_targets.assert_not_awaited()
+    get_live_target_model_ids.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -112,6 +113,13 @@ async def test_unknown_model_name_is_not_found(monkeypatch):
             True,
             None,
             id='local-and-provider',
+        ),
+        pytest.param(
+            [SimpleNamespace(model_id=None)],
+            None,
+            True,
+            None,
+            id='provider-only',
         ),
         pytest.param([], None, True, None, id='no-targets'),
         pytest.param(
@@ -155,14 +163,14 @@ async def test_deployed_model_with_no_active_target_is_unavailable(
         name="qwen3",
         deleted_at="deleted" if route_deleted else None,
     )
-    span, all_targets = _stub_resolution(
+    span, get_live_target_model_ids = _stub_resolution(
         monkeypatch,
         route=route,
         targets=targets,
         recording=recording,
     )
     if lookup_side_effect is not None and not route_deleted:
-        all_targets.side_effect = lookup_side_effect
+        get_live_target_model_ids.side_effect = lookup_side_effect
 
     with pytest.raises(ServiceUnavailableException) as exc:
         await openai_route.proxy_request_by_model(
@@ -176,13 +184,9 @@ async def test_deployed_model_with_no_active_target_is_unavailable(
     else:
         assert span.attributes["gpustack.model_id"] == expected_model_id
     if recording and not route_deleted:
-        all_targets.assert_awaited_once()
-        assert all_targets.call_args.kwargs["fields"] == {
-            "route_id": 7,
-            "deleted_at": None,
-        }
+        get_live_target_model_ids.assert_awaited_once_with(7)
     else:
-        all_targets.assert_not_awaited()
+        get_live_target_model_ids.assert_not_awaited()
     if isinstance(lookup_side_effect, RuntimeError):
         assert "Failed to load targets for unavailable model route 7" in caplog.text
 
