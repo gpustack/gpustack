@@ -23,7 +23,11 @@ from gpustack.schemas.models import ModelInstanceDeploymentMetadata
 from gpustack.utils.command import find_parameter, format_backend_parameters
 from gpustack.utils.envs import sanitize_env
 from gpustack.utils.runtime import set_container_rdma
-from gpustack.worker.backends.base import InferenceServer, is_ascend_310p
+from gpustack.worker.backends.base import (
+    InferenceServer,
+    is_ascend_310p,
+    is_ascend_a5,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -1603,9 +1607,13 @@ class AscendMindIEServer(InferenceServer):
             env["HCCL_RDMA_PCIE_DIRECT_POST_NOSTRICT"] = env.pop(
                 "HCCL_RDMA_PCIE_DIRECT_POST_NOSTRICT", "TRUE"
             )
-            if not is_ascend_310p(self._get_selected_gpu_devices()):
+            selected_devices = self._get_selected_gpu_devices()
+            if not is_ascend_310p(selected_devices):
                 env["HCCL_EXEC_TIMEOUT"] = env.pop("HCCL_EXEC_TIMEOUT", "0")
-                env["HCCL_OP_EXPANSION_MODE"] = env.pop("HCCL_OP_EXPANSION_MODE", "AIV")
+                if not is_ascend_a5(selected_devices):
+                    env["HCCL_OP_EXPANSION_MODE"] = env.pop(
+                        "HCCL_OP_EXPANSION_MODE", "AIV"
+                    )
             # NB(thxCode): For deterministic calculation, needs the following environment variables.
             # LCCL_DETERMINISTIC=1
             # ATB_WORKSPACE_MEM_ALLOC_GLOBAL=1
