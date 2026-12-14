@@ -449,7 +449,7 @@ def _diffusers_weight_variant(name: str) -> Optional[str]:
     and model-00001-of-00002.fp16.safetensors, or None for the default weights.
     """
     stem = _SHARD_SUFFIX_PATTERN.sub("", os.path.splitext(name)[0])
-    parts = stem.rsplit(".", 1)
+    parts = stem.split(".", 1)
     return parts[1] if len(parts) == 2 else None
 
 
@@ -463,8 +463,8 @@ def sum_diffusion_component_weight_sizes(files: Iterable[Tuple[str, int]]) -> in
     - variants such as *.fp16.safetensors or *.non_ema.bin are loaded only when the
       variant is requested, so the default weights count when there are any, and the
       largest variant otherwise.
-    - openvino_model.bin and the files in nested directories such as onnx/ or
-      openvino/ are exports for other runtimes.
+    - openvino_*.bin and the files in nested directories such as onnx/ or
+      openvino/ are exports for other runtimes, and training_args.bin is not weights.
     - safetensors win over bin, see sum_weight_file_sizes.
     Example: https://huggingface.co/stabilityai/stable-diffusion-xl-base-1.0
 
@@ -477,7 +477,8 @@ def sum_diffusion_component_weight_sizes(files: Iterable[Tuple[str, int]]) -> in
     for name, size in files:
         if (
             "/" in name
-            or name == "openvino_model.bin"
+            or name.startswith("openvino_")
+            or name == "training_args.bin"
             or not name.endswith((".safetensors", ".bin", ".pt", ".pth"))
         ):
             continue

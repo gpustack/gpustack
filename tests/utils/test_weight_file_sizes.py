@@ -1,3 +1,4 @@
+import json
 import os
 from unittest.mock import AsyncMock, patch
 
@@ -111,8 +112,15 @@ async def test_model_with_both_formats_fits_the_gpu_its_weights_fit(config):
     assert [c.gpu_indexes for c in candidates] == [[0]]
 
 
+DIFFUSION_MODEL_INDEX = {
+    "_class_name": "Pipeline",
+    "unet": ["diffusers", "UNet"],
+    "vae": ["diffusers", "AutoencoderKL"],
+}
+
 # The (path, size) pairs of a diffusers repository whose model_index.json lists the
-# "unet" component, and the size of the one copy of the weights the pipeline loads.
+# "unet" and "vae" components, and the size of the one copy of the weights the
+# pipeline loads.
 DIFFUSION_WEIGHT_FILE_CASES = [
     pytest.param(
         {
@@ -151,6 +159,9 @@ DIFFUSION_WEIGHT_FILE_CASES = [
         {
             "unet/diffusion_pytorch_model.bin": 100,
             "unet/diffusion_pytorch_model.fp16.bin": 50,
+            "unet/openvino_model.bin": 100,
+            "unet/openvino_model_fp16.bin": 50,
+            "unet/training_args.bin": 1,
         },
         100,
         id="bin-only",
@@ -159,9 +170,41 @@ DIFFUSION_WEIGHT_FILE_CASES = [
         {
             "unet/diffusion_pytorch_model.fp16.safetensors": 50,
             "unet/diffusion_pytorch_model.non_ema.safetensors": 90,
+            "unet/openvino_model.bin": 100,
+            "unet/training_args.bin": 1,
         },
         90,
         id="variant-only-counts-the-largest",
+    ),
+    pytest.param(
+        {
+            "unet/diffusion_pytorch_model.fp16.safetensors": 50,
+            "unet/diffusion_pytorch_model.non_ema.fp16.safetensors": 45,
+        },
+        50,
+        id="multi-dot-variant-is-its-own-variant",
+    ),
+    pytest.param(
+        {
+            "unet/model-00001-of-00002.fp16.safetensors": 30,
+            "unet/model-00002-of-00002.fp16.safetensors": 20,
+            "unet/model-00001-of-00002.non_ema.safetensors": 50,
+            "unet/model-00002-of-00002.non_ema.safetensors": 40,
+        },
+        90,
+        id="shard-before-variant",
+    ),
+    pytest.param(
+        {
+            "unet/diffusion_pytorch_model.safetensors": 100,
+            "unet/diffusion_pytorch_model.fp16.safetensors": 50,
+            "vae/diffusion_pytorch_model.safetensors": 10,
+            "vae/diffusion_pytorch_model.fp16.safetensors": 5,
+            "safety_checker/model.safetensors": 1000,
+            "sd_xl_base_1.0.safetensors": 1000,
+        },
+        110,
+        id="listed-components-only",
     ),
 ]
 
@@ -179,7 +222,7 @@ def test_hub_diffusion_weight_size_counts_one_copy_per_component(files, expected
     with (
         patch(
             "gpustack.utils.hub.read_repo_file_content",
-            return_value={"_class_name": "Pipeline", "unet": ["diffusers", "UNet"]},
+            return_value=DIFFUSION_MODEL_INDEX,
         ),
         patch("gpustack.utils.hub.list_repo", return_value=listing),
     ):
@@ -190,9 +233,7 @@ def test_hub_diffusion_weight_size_counts_one_copy_per_component(files, expected
 def test_local_diffusion_weight_size_counts_one_copy_per_component(
     tmp_path, files, expected
 ):
-    (tmp_path / "model_index.json").write_text(
-        '{"_class_name": "Pipeline", "unet": ["diffusers", "UNet"]}'
-    )
+    (tmp_path / "model_index.json").write_text(json.dumps(DIFFUSION_MODEL_INDEX))
     for name, size in files.items():
         file_path = tmp_path / name
         file_path.parent.mkdir(parents=True, exist_ok=True)
