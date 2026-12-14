@@ -72,8 +72,36 @@ Ayarlar:
 
 Küçük ve büyük bir model arasında uçtan uca bir yönlendirme örneği için [LB Politikalarıyla Yönlendirme](../tutorials/routing-with-lb-policies.md) konusuna bakın.
 
-Yedek hedefler (`fallback_status_codes`) ayrı bir yedekleme eklentisi tarafından işlenir ve LB adayı seçimine katılmaz. Bir rota, LB adayları arasındaki trafik dağıtımını olağanüstü durum kurtarma için yedek hedeflerle birleştirebilir.
+### Hedef Grupları { #target-groups }
 
+Hedef grupları, ağırlıklar veya ilke eklentileri uygulanmadan önce her istek için rotanın aday havuzunu daraltır. Her hedef, grup adlarından oluşan bir `groups` listesi taşır; rotanın LB eklentisi yapılandırması bu grupları `plugins.lb.groups` altında sıralı bir `{name, match}` girdi listesi olarak tanımlar:
+
+- `name` — hedeflerin katılmak için kullandığı seçici; küçük harf DNS etiketi stili (`a-z`, `0-9`, `-`, harfle başlar, en fazla 63 karakter), rota içinde benzersizdir.
+- `match` — birlikte VE'lenen koşullar; tüm koşulları sağlayan ilk grup kazanır ve yalnızca adını listeleyen hedefler aday olarak kalır. Koşullar:
+    - `headers[]` — `exact` veya `prefix` seçeneklerinden tam olarak biriyle istek başlığı `name`.
+    - `context_length` — istek gövdesinin bayt cinsinden uzunluğu `min` / `max` aralığında. Ölçülemeyen bir sınır hiçbir zaman eşleşmez; bu durumda istek tam havuzda kalır.
+    - `context_tokens` — isteğin **tahmini** prompt token sayısı `min` / `max` aralığında: baytlardan türetilmiş bir oran değil, ağ geçidinin proxy yönlendiricisinin istek metni üzerinde yaptığı gerçek belirteç sayımı. Yönlendiricinin ölçmediği istekler hiçbir sınırla eşleşmez. `context_length` ile karşılıklı dışlar (eklenti yalnızca baytları değerlendirir, token sınırlarını yok sayar); bu koşulu içeren bir LB eklentisi sürümü ve `gpustack-generic-proxy-router` 1.3.0 veya üzeri gerekir. Yönlendirici varsayılan olarak ölçüm yapar; etkinleştirmek için ayrı bir ağ geçidi ayarı gerekmez.
+    - `has_image` — `true` / `false`: istek görüntü içerik parçaları taşıyor mu. `false` gerçek bir koşuldur ("bu havuz görme desteklemez"), "ayarlanmadı" değil. `context_tokens` ile aynı eklenti sürümünü gerektirir.
+    - Boş bir `match` her şeyle eşleşir: her istek grubun üyelerine daraltılır.
+
+`match.model` desteklenmez ve 422 ile reddedilir: bir rota tek bir model adına hizmet verir, bu nedenle istenen modele göre gruplandırmanın ayırt edeceği bir şey yoktur.
+
+Hiçbir grupla eşleşmeyen istek, gruplu olsun veya olmasın tam aday havuzu tarafından karşılanır. Bir hedef birden fazla gruba ait olabilir. Yedek hedefler hiçbir zaman gruplara katılmaz. Bir LB rotasında `fallback_status_codes` yalnızca hedefi yedekleme katmanı adayı olarak işaretler — kodların kendisi karşılaştırılmaz; hangi grup eşleşmiş olursa olsun yedekleme katmanına yalnızca ana katman tükendiğinde veya bütçesi harcandığında geçilir.
+
+Adlar rota işlenirken çözülür: rotanın tanımlamadığı bir adı listeleyen hedef yalnızca tam havuzda kalır ve hiçbir hedefin listelemediği bir tanım bırakılır (sunucu günlüğünde bir uyarıyla). Tipik kullanımlar, bir trafik sınıfını (bir kiracı başlığı, uzun bağlam isteği) belirli hedeflere sabitlemek ve geri kalan her şeyin ağırlıklı dağılımı korumasını sağlamaktır.
+
+### Yeniden Seçim Bütçesi { #re-selection-budget }
+
+Bir hedef yönlendirilebilir bir durum koduyla başarısız olduğunda istek rotaya yeniden girer ve LB eklentisi onu **farklı bir** hedefe yönlendirir. Bunu iki bütçe sınırlar, katman başına bir tane, ve ikisi de varsayılan olarak 0'dır (yeniden seçim yok):
+
+- `plugins.lb.max_reselections`: isteğin başka bir **ana katman** hedefine kaç kez yönlendirilebileceği.
+- `plugins.lb.fallback_max_reselections`: ilk hedeften sonra başka bir **yedekleme katmanı** hedefine kaç kez yönlendirilebileceği.
+
+Bunlar yeniden seçim sayar, yeniden deneme saymaz: aynı hedefe istek hiçbir zaman iki kez gönderilmez, dolayısıyla üç hedefli bir rota bütçeden bağımsız olarak üç denemede durur. `max_reselections: 0` ile ilk hata doğrudan yedekleme katmanına gider; `fallback_max_reselections: 0` ile yedekleme katmanının ilk hedefi tüm denemedir. İki bütçe bağımsız sayılır: ana bütçenin tükenmesi bir yedek hedefe ulaşılıp ulaşılmayacağını belirlemez. İkisi de tükendiğinde LB eklentisi ek yönlendirme yapmadan `no_candidate` 503 yanıtını anında verir.
+
+Yedekleme katmanı da olmayan ve `max_reselections` 0'dan büyük olmayan bir rota hiçbir yönlendirme politikası almaz; üst katmanın kendi 4xx/5xx'i (çok uzun bir istem için `400`, sağlayıcıdan `401`, `429`) istemciye değişmeden ulaşır. `max_reselections` ayrıca geçilecek ikinci bir ana katman hedefi gerektirir; tek hedefli bir rota hatayı bütçeden bağımsız olarak geçirir.
+
+Yedek hedefler (`fallback_status_codes`), rotanın LB aday havuzunun yedekleme katmanını oluşturur: normal trafiğe katılmazlar ve yalnızca ana katman tükendiğinde veya bütçesi harcandığında kullanılırlar.
 ## Rota Erişimini Yetkilendir { #authorize-route-access }
 
 1. `Routes` sayfasına gidin.
