@@ -441,8 +441,18 @@ def sum_weight_file_sizes(files: Iterable[Tuple[str, int]]) -> int:
 
 
 _WEIGHT_SHARD_SUFFIX = re.compile(r"-\d+-of-\d+$")
-# Weight files that diffusers never loads into a PyTorch pipeline.
-_NON_PYTORCH_WEIGHT_FILES = {"openvino_model.bin"}
+# Files with a weight extension that diffusers never loads into a PyTorch
+# pipeline: OpenVINO exports (openvino_model.bin, openvino_model_fp16.bin, ...)
+# and training state saved next to fine-tuned weights.
+_NON_PIPELINE_WEIGHT_PREFIXES = ("openvino_",)
+_NON_PIPELINE_WEIGHT_FILES = {"training_args.bin"}
+
+
+def _is_pipeline_weight_file(name: str) -> bool:
+    return not (
+        name.startswith(_NON_PIPELINE_WEIGHT_PREFIXES)
+        or name in _NON_PIPELINE_WEIGHT_FILES
+    )
 
 
 def _diffusers_weight_variant(name: str) -> Optional[str]:
@@ -463,7 +473,8 @@ def sum_diffusion_component_weight_sizes(files: Iterable[Tuple[str, int]]) -> in
     A component directory often ships the same weights several times: as
     variants (diffusion_pytorch_model.fp16.safetensors, *.non_ema.*), in
     several formats (*.safetensors and *.bin) and for other runtimes
-    (openvino_model.bin, files in nested onnx/ or openvino/ directories).
+    (openvino_*.bin, files in nested onnx/ or openvino/ directories), and
+    fine-tuned components may carry training state such as training_args.bin.
     A pipeline loads one copy: the default (non-variant) weights from the
     component directory itself, preferring *.safetensors over *.bin.
     When a component ships only variant weights, the largest variant counts.
@@ -477,7 +488,7 @@ def sum_diffusion_component_weight_sizes(files: Iterable[Tuple[str, int]]) -> in
     """
     by_variant: Dict[Optional[str], List[Tuple[str, int]]] = defaultdict(list)
     for name, size in files:
-        if "/" in name or name in _NON_PYTORCH_WEIGHT_FILES:
+        if "/" in name or not _is_pipeline_weight_file(name):
             continue
         if not name.endswith((".safetensors", ".bin", ".pt", ".pth")):
             continue

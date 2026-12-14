@@ -146,9 +146,40 @@ DIFFUSION_COMPONENT_CASES = [
         id="sharded-default-weights-beside-sharded-variant",
     ),
     pytest.param(
-        {"diffusion_pytorch_model.bin": 80, "config.json": 1},
+        {
+            "diffusion_pytorch_model.bin": 80,
+            "openvino_model.bin": 80,
+            "openvino_model_fp16.bin": 40,
+            "config.json": 1,
+        },
         80,
-        id="bin-only",
+        id="bin-only-skips-openvino-exports",
+    ),
+    pytest.param(
+        {
+            "diffusion_pytorch_model.fp16.safetensors": 50,
+            "training_args.bin": 1,
+        },
+        50,
+        id="variant-only-ignores-training-state",
+    ),
+    pytest.param(
+        {
+            "diffusion_pytorch_model.fp16.safetensors": 50,
+            "diffusion_pytorch_model.non_ema.fp16.safetensors": 50,
+        },
+        50,
+        id="multi-dot-variant-is-its-own-variant",
+    ),
+    pytest.param(
+        {
+            "model-00001-of-00002.fp16.safetensors": 30,
+            "model-00002-of-00002.fp16.safetensors": 20,
+            "model-00001-of-00002.bf16.safetensors": 35,
+            "model-00002-of-00002.bf16.safetensors": 25,
+        },
+        60,
+        id="shard-before-variant",
     ),
     pytest.param(
         {
