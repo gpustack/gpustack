@@ -257,6 +257,7 @@ def get_4xx_5xx_fallback_value(
     extra_req_headers: Optional[Dict[str, str]] = None,
     include_response_headers: bool = True,
     max_internal_redirects: Optional[int] = None,
+    fallback_status_codes: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
     response_headers = [
         {
@@ -348,20 +349,38 @@ def get_4xx_5xx_fallback_value(
             }
         }
 
+    codes = (
+        sorted(
+            {
+                code.value if isinstance(code, Enum) else str(code)
+                for code in fallback_status_codes
+            }
+        )
+        if fallback_status_codes is not None
+        else ["4xx", "5xx"]
+    )
+    if not codes:
+        raise ValueError("fallback_status_codes must not be empty")
+    invalid = [code for code in codes if code not in ("4xx", "5xx")]
+    if invalid:
+        raise ValueError(f"Invalid fallback status codes: {invalid}")
+
+    # Envoy's PredicateList (or_matcher) requires min_items: 2, so a single
+    # status class must use single_predicate directly.
+    predicates = [predicate_response_code(code) for code in codes]
+    status_predicate = (
+        predicates[0]
+        if len(predicates) == 1
+        else {"or_matcher": {"predicate": predicates}}
+    )
+
     # matcher
     matcher = {
         "on_match": {"action": action},
         "predicate": {
             "and_matcher": {
                 "predicate": [
-                    {
-                        "or_matcher": {
-                            "predicate": [
-                                predicate_response_code("4xx"),
-                                predicate_response_code("5xx"),
-                            ]
-                        }
-                    },
+                    status_predicate,
                     {
                         "not_matcher": {
                             "or_matcher": {
@@ -400,6 +419,7 @@ def get_ingress_fallback_envoyfilter(
     extra_req_headers: Optional[Dict[str, str]] = None,
     include_response_headers: bool = True,
     max_internal_redirects: Optional[int] = None,
+    fallback_status_codes: Optional[List[str]] = None,
 ) -> EnvoyFilter:
     object_match = EnvoyConfigObjectMatch(
         context=MatchContextEnum.GATEWAY,
@@ -430,6 +450,7 @@ def get_ingress_fallback_envoyfilter(
                             extra_req_headers,
                             include_response_headers=include_response_headers,
                             max_internal_redirects=max_internal_redirects,
+                            fallback_status_codes=fallback_status_codes,
                         ),
                     ),
                 )
