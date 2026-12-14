@@ -704,15 +704,22 @@ def test_vllm_pd_logs_keep_native_engine_and_coordinator_ids():
             for pattern in patterns
         )
 
-    router = (
-        "2026-11-16 08:01:00 DEBUG vllm_router_rs::routers::http::vllm_pd_router: "
-        f"src/routers/http/vllm_pd_router.rs:1323: Generated vLLM request ID: {coordinator}"
-    )
-    assert any(
-        (match := pattern.fullmatch(router))
-        and match.groupdict() == {"pd_coordinator_id": coordinator}
-        for pattern in patterns
-    )
+    for router in (
+        (
+            "2026-11-16 08:01:00 DEBUG vllm_router_rs::routers::http::vllm_pd_router: "
+            f"src/routers/http/vllm_pd_router.rs:1323: Generated vLLM request ID: {coordinator}"
+        ),
+        (
+            "\x1b[2m2026-11-16T08:01:00.123456Z\x1b[0m \x1b[34mDEBUG\x1b[0m "
+            "vllm_router_rs::routers::http::vllm_pd_router: "
+            f"src/routers/http/vllm_pd_router.rs:1323: Generated vLLM request ID: {coordinator}"
+        ),
+    ):
+        assert any(
+            (match := pattern.fullmatch(router))
+            and match.groupdict() == {"pd_coordinator_id": coordinator}
+            for pattern in patterns
+        )
 
 
 def test_alloy_engine_format_accepts_pd_router_runtime_logs():
@@ -738,7 +745,8 @@ def test_alloy_engine_format_accepts_pd_router_runtime_logs():
         r'not IsMatch\(log\.body, ("(?:[^"\\]|\\.)*")\)',
         common_config,
     ).group(1)
-    filter_pattern = json.loads(filter_literal).replace("[[:space:]]", r"\s")
+    filter_pattern = json.loads(filter_literal)
+    assert filter_pattern == k8s_pattern
 
     multiline_re = re.compile(k8s_pattern)
     filter_re = re.compile(filter_pattern)
