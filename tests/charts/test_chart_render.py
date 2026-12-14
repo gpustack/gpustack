@@ -1500,6 +1500,31 @@ class TestGuards:
             "docker.io/gpustack/mirrored-higress-pilot",
         } <= images
 
+    def test_gateway_api_injector_names_the_same_gateway_image(self):
+        docs = render(
+            "--set",
+            "higress-core.global.enableGatewayAPI=true",
+            "--set",
+            "higress-core.global.enableGatewayAPIDeploymentController=true",
+        )
+        # The deployment controller moves the gateway from a DaemonSet to a
+        # Deployment, so match the container rather than the workload kind.
+        gateway_image = next(
+            container["image"]
+            for doc in docs
+            if doc["kind"] in ("DaemonSet", "Deployment")
+            for container in doc["spec"]["template"]["spec"]["containers"]
+            if container["name"] == "higress-gateway"
+        )
+        injector = next(
+            doc
+            for doc in docs
+            if doc["kind"] == "ConfigMap"
+            and doc["metadata"]["name"] == "istio-sidecar-injector"
+        )
+        values = json.loads(injector["data"]["values"])
+        assert values["gatewayImage"] == gateway_image
+
     def test_requires_an_image_tag(self):
         result = subprocess.run(
             [HELM, "template", "gpustack", CHART],
