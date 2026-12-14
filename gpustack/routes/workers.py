@@ -1287,8 +1287,9 @@ async def create_worker_status(
     }
     input_dict["heartbeat_time"] = heartbeat_time
 
+    existing_status = getattr(user.worker, "status", None)
     old_proxy_ready = (
-        user.worker.status.proxy_ready if user.worker.status is not None else None
+        existing_status.proxy_ready if existing_status is not None else None
     )
     new_proxy_ready = input.status.proxy_ready if input.status is not None else None
     proxy_ready_changed = False
