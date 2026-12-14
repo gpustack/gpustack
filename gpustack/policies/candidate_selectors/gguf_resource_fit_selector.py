@@ -653,7 +653,14 @@ class GGUFResourceFitSelector(ScheduleCandidatesSelector):
                 return True
 
     def _should_skip_for_manual_scheduling(self, candidate_func) -> bool:
-        # Skip conditions for manual scheduling.
+        # Skip conditions for manual or GPU-label-scoped scheduling.
+        if (
+            self._model.gpu_selector
+            and self._model.gpu_selector.label_selector
+            and candidate_func == self.find_single_worker_cpu_candidates
+        ):
+            return True
+
         if self._selected_gpu_ids:
             if candidate_func == self.find_single_worker_cpu_candidates:
                 return True

@@ -1436,7 +1436,10 @@ class MemFractionStaticCalculator:
         cmp_list = [self._tp_size, self._select_tp_size]
         if (
             self._model.gpu_selector
-            and self._model.gpu_selector.gpu_ids
+            and (
+                self._model.gpu_selector.gpu_ids
+                or self._model.gpu_selector.label_selector
+            )
             and self._model.gpu_selector.gpus_per_replica
         ):
             cmp_list.append(self._model.gpu_selector.gpus_per_replica)

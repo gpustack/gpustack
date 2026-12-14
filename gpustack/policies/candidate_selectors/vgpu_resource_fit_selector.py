@@ -1,7 +1,7 @@
 import logging
 import math
 import re
-from typing import List, Optional
+from typing import Dict, List, Optional
 
 from gpustack.utils.inference_backend import ScopedBackendFamilies
 from gpustack.policies.resource_view import ResourceView
@@ -429,6 +429,18 @@ class VGPUResourceFitSelector(ScheduleCandidatesSelector):
                 return device.type
         return ""
 
+    def _get_worker_pool_gpu_indexes(
+        self, worker: Worker, detail: GPUInstanceTypeDetail
+    ) -> Optional[List[int]]:
+        indexes: List[int] = []
+        for device in (worker.status.gpu_devices if worker.status else None) or []:
+            idx = getattr(device, "index", None)
+            if idx is not None and _device_matches_pool(
+                device.vendor or "", device.name or "", detail
+            ):
+                indexes.append(idx)
+        return indexes or None
+
     def _create_slice_claim(self) -> ComputedResourceClaim:
         # The vram key is a placeholder card index: without card-level
         # selection the real index is only known after the device plugin
@@ -445,6 +457,14 @@ class VGPUResourceFitSelector(ScheduleCandidatesSelector):
         subordinate_workers: Optional[List[Worker]] = None,
     ) -> ModelInstanceScheduleCandidate:
         gpu_type = self._get_worker_gpu_type(worker, detail)
+        eligible_by_worker: Dict[int, List[int]] = {}
+        primary_indexes = self._get_worker_pool_gpu_indexes(worker, detail)
+        if primary_indexes is not None:
+            eligible_by_worker[worker.id] = primary_indexes
+        for w in subordinate_workers or []:
+            sub_indexes = self._get_worker_pool_gpu_indexes(w, detail)
+            if sub_indexes is not None:
+                eligible_by_worker[w.id] = sub_indexes
         subordinates = [
             ModelInstanceSubordinateWorker(
                 worker_id=w.id,
@@ -465,4 +485,5 @@ class VGPUResourceFitSelector(ScheduleCandidatesSelector):
             computed_resource_claim=self._create_slice_claim(),
             subordinate_workers=subordinates or None,
             estimated_vram_claim=getattr(self, "_vram_claim", None) or None,
+            eligible_gpu_indexes_by_worker=eligible_by_worker or None,
         )

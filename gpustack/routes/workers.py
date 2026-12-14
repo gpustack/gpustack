@@ -533,6 +533,7 @@ def update_worker_data(
                     **existing.labels,
                     **worker_in.labels,
                 },
+                "gpu_device_configs": existing.gpu_device_configs,
                 "cluster_id": existing.cluster_id,
                 # worker_uuid is server-assigned identity and the route
                 # ownership key in the proxy plane. A re-registration may

@@ -5,6 +5,8 @@ Bundles the pre-release schema changes for v2.4.0:
 1. ``inference_backends.backend_family``: the engine family a backend
    belongs to, used to match placement constraints against selector families.
    ``benchmarks.env``: the environment a benchmark run carries.
+   ``workers.gpu_device_configs``: per-GPU control-plane labels and
+   maintenance settings keyed by GPU UUID with slot fallback.
 
 2. ``image_count`` / ``image_pixel_count`` on ``model_usages``,
    ``model_usage_details`` and ``model_usage_details_archive``: image
@@ -294,6 +296,10 @@ def upgrade() -> None:
         op.add_column('inference_backends', sa.Column('backend_family', sa.String(255), nullable=True))
     if table_exists('benchmarks') and not column_exists('benchmarks', 'env'):
         op.add_column('benchmarks', sa.Column('env', sa.JSON(), nullable=True))
+    if table_exists('workers') and not column_exists('workers', 'gpu_device_configs'):
+        op.add_column(
+            'workers', sa.Column('gpu_device_configs', sa.JSON(), nullable=True)
+        )
 
     _upgrade_image_usage_columns()
     _upgrade_usage_details_status_code()
@@ -319,6 +325,8 @@ def downgrade() -> None:
     _downgrade_usage_details_status_code()
     _downgrade_image_usage_columns()
 
+    if table_exists('workers') and column_exists('workers', 'gpu_device_configs'):
+        op.drop_column('workers', 'gpu_device_configs')
     if table_exists('benchmarks') and column_exists('benchmarks', 'env'):
         op.drop_column('benchmarks', 'env')
     if table_exists('inference_backends') and column_exists('inference_backends', 'backend_family'):

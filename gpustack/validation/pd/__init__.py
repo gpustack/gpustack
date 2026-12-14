@@ -24,6 +24,7 @@ async def validate_pd_config(
     owner_principal_id: Optional[int] = None,
     plan_verified: bool = False,
     for_evaluation: bool = False,
+    skip_runtime_availability: bool = False,
 ) -> None:
     """Validate the effective PD configuration before accepting a deployment.
 
@@ -37,6 +38,8 @@ async def validate_pd_config(
             for the effective deployment. This skips the legacy PD option and
             runtime compatibility checks.
         for_evaluation: The read-only resource check can run before a plan is confirmed.
+        skip_runtime_availability: Skip live cluster accelerator availability checks
+            when stopping or pausing an existing deployment without changing its PD mode.
     """
     from gpustack.validation.pd.pairing import validate_role_pairing
     from gpustack.validation.pd.placement import validate_gather_layer
@@ -95,7 +98,14 @@ async def validate_pd_config(
         skip_compatibility=skip_evaluation,
         backend_families=backend_families,
     )
-    if not skip_evaluation and not plan_verified:
+    unchanged_pd_mode = stored is not None and getattr(
+        stored.disaggregation, "mode", None
+    ) == getattr(effective.disaggregation, "mode", None)
+    if not (
+        skip_evaluation
+        or plan_verified
+        or (skip_runtime_availability and unchanged_pd_mode)
+    ):
         await validate_pd_mode_runtime(
             session,
             model_in,

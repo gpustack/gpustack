@@ -300,8 +300,10 @@ class CustomBackendResourceFitSelector(ScheduleCandidatesSelector):
                 self.find_single_worker_multi_gpu_candidates,
             ]
 
-            # Add CPU-only candidates if supported
-            if self._model.cpu_offloading:
+            # Add CPU-only candidates if supported and no GPU label selector is set
+            if self._model.cpu_offloading and not (
+                self._model.gpu_selector and self._model.gpu_selector.label_selector
+            ):
                 candidate_functions.append(self._find_cpu_only_candidates)
 
         for candidate_func in candidate_functions:
@@ -331,6 +333,26 @@ class CustomBackendResourceFitSelector(ScheduleCandidatesSelector):
             and candidate_func != self.find_manual_gpu_selection_candidates
         ):
             return True
+
+        if (
+            not self._cpu_only
+            and self._model.gpu_selector
+            and self._model.gpu_selector.label_selector
+            and candidate_func == self._find_cpu_only_candidates
+        ):
+            return True
+
+        if self._gpu_count and not self._selected_gpu_workers:
+            if (
+                self._gpu_count > 1
+                and candidate_func == self.find_single_worker_single_gpu_candidates
+            ):
+                return True
+            if (
+                self._gpu_count == 1
+                and candidate_func == self.find_single_worker_multi_gpu_candidates
+            ):
+                return True
 
         return False
 
@@ -426,14 +448,21 @@ class CustomBackendResourceFitSelector(ScheduleCandidatesSelector):
         largest_worker_vram = 0
         largest_worker_gpu_count = 0
 
+        target_gpu_count = (
+            self._gpu_count
+            if self._gpu_count and not self._selected_gpu_workers
+            else None
+        )
+        min_gpus = target_gpu_count if target_gpu_count is not None else 2
+
         workers_by_gpu_type = group_workers_by_gpu_type(workers)
         for gpu_type, workers_of_type in workers_by_gpu_type.items():
             for worker in workers_of_type:
                 if not worker.status or not worker.status.gpu_devices:
                     continue
 
-                if len(worker.status.gpu_devices) < 2:
-                    continue  # Need at least 2 GPUs for multi-GPU
+                if len(worker.status.gpu_devices) < min_gpus:
+                    continue  # Need at least min_gpus for multi-GPU
 
                 allocatable = self._resource_view.allocatable(worker, gpu_type)
 
@@ -460,6 +489,19 @@ class CustomBackendResourceFitSelector(ScheduleCandidatesSelector):
                     available_gpus.append((gpu_index, available_vram))
                     total_available_vram += available_vram
 
+                selected_gpus = (
+                    sorted(available_gpus, key=lambda item: item[1], reverse=True)[
+                        :target_gpu_count
+                    ]
+                    if target_gpu_count is not None
+                    else available_gpus
+                )
+                selected_vram = (
+                    sum(vram for _, vram in selected_gpus)
+                    if target_gpu_count is not None
+                    else total_available_vram
+                )
+
                 # Per card, not the weights split across them: the fraction is
                 # what each engine rank seizes on the card it runs on, so a
                 # four-way split does not make it a quarter each. Without a
@@ -467,17 +509,17 @@ class CustomBackendResourceFitSelector(ScheduleCandidatesSelector):
                 # weights are split as they always were -- booking the whole
                 # estimate on every card would reserve it N times over.
                 required_vram = (
-                    sum(claim_by_index.values())
+                    sum(claim_by_index[idx] for idx, _ in selected_gpus)
                     if self._whole_card_fraction is not None
                     else self._vram_claim
                 )
 
                 # Check if total VRAM is sufficient
-                if total_available_vram >= required_vram and len(available_gpus) >= 2:
+                if selected_vram >= required_vram and len(selected_gpus) >= min_gpus:
                     # Check RAM requirement
                     if allocatable.ram >= self._ram_claim:
                         # Distribute VRAM evenly across GPUs
-                        gpu_indexes = [gpu[0] for gpu in available_gpus]
+                        gpu_indexes = [gpu[0] for gpu in selected_gpus]
                         vram_per_gpu = self._vram_claim // len(gpu_indexes)
                         vram_distribution = {
                             idx: max(vram_per_gpu, claim_by_index.get(idx, 0))
@@ -492,9 +534,9 @@ class CustomBackendResourceFitSelector(ScheduleCandidatesSelector):
                         )
                         candidates.append(candidate)
                 # Track largest worker VRAM for diagnostics
-                if total_available_vram > largest_worker_vram:
-                    largest_worker_vram = total_available_vram
-                    largest_worker_gpu_count = len(available_gpus)
+                if selected_vram > largest_worker_vram:
+                    largest_worker_vram = selected_vram
+                    largest_worker_gpu_count = len(selected_gpus)
 
         if not candidates and largest_worker_gpu_count >= 2:
             # Only emit the multi-GPU diagnostic when at least one worker with
