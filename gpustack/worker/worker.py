@@ -1,9 +1,10 @@
 import asyncio
 from collections import defaultdict
 from contextlib import AsyncExitStack, asynccontextmanager, suppress
+import inspect
 import logging
 from threading import Lock, Thread
-from typing import Callable, Optional, Tuple
+from typing import Optional, Tuple
 import json
 import os
 import uuid
@@ -79,23 +80,6 @@ from gpustack.api.auth import BearerTokenAuthenticator
 logger = logging.getLogger(__name__)
 
 _TRACE_PROXY_RETRY_SECONDS = 15
-
-
-class _ReadySignalingUvicornServer(uvicorn.Server):
-    """Uvicorn server that notifies a callback once sockets are bound and started."""
-
-    def __init__(
-        self,
-        config: uvicorn.Config,
-        on_started: Optional[Callable[[], None]] = None,
-    ):
-        super().__init__(config)
-        self._on_started = on_started
-
-    async def startup(self, sockets=None) -> None:
-        await super().startup(sockets=sockets)
-        if self.started and self._on_started is not None:
-            self._on_started()
 
 
 class Worker:
@@ -305,11 +289,14 @@ class Worker:
         if self._api_ready:
             return
         self._api_ready = True
-        Thread(
-            target=self._worker_manager.sync_worker_status,
-            name="worker-api-ready-status-sync",
-            daemon=True,
-        ).start()
+        worker_manager = getattr(self, "_worker_manager", None)
+        sync_status = getattr(worker_manager, "sync_worker_status", None)
+        if callable(sync_status):
+            Thread(
+                target=sync_status,
+                name="worker-api-ready-status-sync",
+                daemon=True,
+            ).start()
 
     def start(self):
         setup_logging(self._config.debug)
@@ -618,10 +605,16 @@ class Worker:
                 logger.info(f"Serving worker on {self._config.get_gateway_port()}.")
         else:
             logger.info(worker_api_message)
-        server = _ReadySignalingUvicornServer(
-            config,
-            on_started=self._on_api_server_started,
-        )
+        server = uvicorn.Server(config)
+        original_startup = getattr(server, "startup", None)
+        if inspect.iscoroutinefunction(original_startup):
+
+            async def _startup_and_signal(sockets=None) -> None:
+                await original_startup(sockets=sockets)
+                if server.started:
+                    self._on_api_server_started()
+
+            server.startup = _startup_and_signal
 
         try:
             await server.serve()
