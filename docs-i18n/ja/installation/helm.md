@@ -155,11 +155,13 @@ helm install gpustack-server oci://registry-1.docker.io/gpustack/gpustack-chart 
   --set 'worker.gpuVendors={nvidia}'
 ```
 
-`worker.gpuVendors` の対応値：`nvidia`、`mthreads`、`amd`、`ascend`、`hygon`、`metax`、`iluvatar`、`cambricon`、`thead`。
+`worker.gpuVendors` の対応値：`nvidia`、`mthreads`、`amd`、`ascend`、`hygon`、`metax`、`iluvatar`、`cambricon`、`thead`、`intel`。
 
 !!! note
 
     各 GPU DaemonSet には、Node Feature Discovery が通知する PCI デバイス存在確認用の `nodeSelector` ラベル（NVIDIA では `feature.node.kubernetes.io/pci-10de.present: "true"` など）が自動付与されます。クラスターに **NFD が必要です**。ない場合は必要なラベルを持つノードがなく、すべてのワーカー Pod が `Pending` のままになります。
+
+    `intel` ベンダーは例外です。Intel の PCI ベンダー ID（`8086`）は NIC や統合 GPU と共有されているため、チャートは Intel のディスプレイクラスデバイス向けに `feature.node.kubernetes.io/pci-03_8086.present` を公開する NFD `NodeFeatureRule` をインストールし、それに基づいて選択します。CPU ワーカーはそれらのノードを避けます。これには NFD の `NodeFeatureRule` CRD が必要です。代わりに独自のラベルを使用する場合（同梱のルールもスキップされます）は、`worker.intel.nodeSelector` を設定します（例：`--set-string 'worker.intel.nodeSelector.intel\.feature\.node\.kubernetes\.io/gpu=true'`）。統合 GPU のみを搭載したノードもデフォルトルールに一致しますが、ワーカーは統合 GPU を無視し、アクセラレーターを報告しません。モデル Pod は `worker.intel.injectionPolicy`（デフォルトは `Env` で、Kubernetes スケジューラーが管理しない特権 Pod）を通じて Intel カードを取得します。詳細は [Intel GPU 要件](requirements.md#intel-gpu) を参照してください。
 
 GPU ベンダーを 1 つ以上指定すると（`worker.gpuVendors` が空でない場合）、すべてのワーカー Pod に必須の `podAntiAffinity`（topologyKey=hostname）が追加されます。2 つのワーカーが同じノードを共有しないため、`hostNetwork: true` のポート競合を防止できます。
 
