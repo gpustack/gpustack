@@ -434,6 +434,11 @@ class VLLMServer(InferenceServer):
                 ports=ray_ports,
             )
 
+        host_ipc = self._host_ipc_enabled()
+        shm_size = self._resolve_shm_size(
+            container_config, resources, host_ipc=host_ipc
+        )
+
         logger.info(
             "%s vLLM workload: %s",
             "Preparing" if managed else "Creating",
@@ -444,6 +449,8 @@ class VLLMServer(InferenceServer):
             f"command: [{' '.join(command) if command else ''}], "
             f"arguments: [{' '.join(command_args) if command_args else ''}], "
             f"ports: [{','.join([str(port.internal) for port in ports])}], "
+            f"shm_size: {self._format_shm_size_for_log(shm_size, host_ipc)}, "
+            f"host_ipc: {host_ipc}, "
             f"envs(inconsistent input items mean unchangeable):{os.linesep}"
             f"{os.linesep.join(f'{k}={v}' for k, v in sorted(sanitize_env(env).items()))}"
         )
@@ -455,8 +462,8 @@ class VLLMServer(InferenceServer):
             # CUDA-IPC transfer path imports the engine's KV buffers by IPC
             # handle. Everything else keeps the private /dev/shm sized by
             # shm_size.
-            host_ipc=self._host_ipc_enabled(),
-            shm_size=int(container_config.shm_size_gib * (1 << 30)),
+            host_ipc=host_ipc,
+            shm_size=shm_size,
             containers=(
                 [run_container]
                 if not sidecar_container
