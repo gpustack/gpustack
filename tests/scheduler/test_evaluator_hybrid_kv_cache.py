@@ -1035,3 +1035,28 @@ async def test_placed_check_inspects_run_command_with_user_last_wins(
     else:
         assert message is not None
         assert expected in message
+
+
+def test_narrow_worker_gpus_prefers_strict_intersection_then_index_fallback():
+    """Strict (gpu_type, index) intersection isolates same-index devices of
+    another type, while a mismatched type falls back to index rather than
+    exposing unselected devices of gpu_type."""
+    from gpustack.schemas.workers import GPUDeviceStatus, Worker, WorkerStatus
+
+    worker = Worker(
+        id=1,
+        name="worker-1",
+        status=WorkerStatus(
+            gpu_devices=[
+                GPUDeviceStatus(vendor="nvidia", type="cuda", index=0, name="A100"),
+                GPUDeviceStatus(vendor="amd", type="rocm", index=0, name="MI300"),
+                GPUDeviceStatus(vendor="amd", type="rocm", index=2, name="MI300"),
+            ]
+        ),
+    )
+
+    exact = evaluator._narrow_worker_gpus(worker, [0], "cuda")
+    assert [(g.type, g.index) for g in exact.status.gpu_devices] == [("cuda", 0)]
+
+    fallback = evaluator._narrow_worker_gpus(worker, [2], "cuda")
+    assert [(g.type, g.index) for g in fallback.status.gpu_devices] == [("rocm", 2)]

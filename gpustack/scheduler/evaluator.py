@@ -944,17 +944,30 @@ def _narrow_worker_gpus(
 ) -> Worker:
     if not worker.status or not worker.status.gpu_devices:
         return worker
-    devices = list(worker.status.gpu_devices)
-    if gpu_type:
-        matched = [g for g in devices if g.type == gpu_type or g.name == gpu_type]
+    all_devices = list(worker.status.gpu_devices)
+    selected = set(gpu_indexes) if gpu_indexes else None
+    devices = all_devices
+    if gpu_type and selected is not None:
+        matched = [
+            g
+            for g in all_devices
+            if (g.type == gpu_type or g.name == gpu_type) and g.index in selected
+        ]
         if matched:
             devices = matched
-    if gpu_indexes:
-        selected = set(gpu_indexes)
-        matched = [g for g in devices if g.index in selected]
+        else:
+            by_index = [g for g in all_devices if g.index in selected]
+            if by_index:
+                devices = by_index
+    elif selected is not None:
+        matched = [g for g in all_devices if g.index in selected]
         if matched:
             devices = matched
-    if len(devices) == len(worker.status.gpu_devices):
+    elif gpu_type:
+        matched = [g for g in all_devices if g.type == gpu_type or g.name == gpu_type]
+        if matched:
+            devices = matched
+    if len(devices) == len(all_devices):
         return worker
     return worker.model_copy(
         update={"status": worker.status.model_copy(update={"gpu_devices": devices})}
@@ -980,13 +993,15 @@ def _placed_workers_for_candidate(
     return placed
 
 
-def _candidate_node_gpu_count(gpu_indexes: Optional[List[int]], claim) -> int:
+def _candidate_node_gpu_count(
+    gpu_indexes: Optional[List[int]], claim, *, is_subordinate: bool = False
+) -> int:
     if gpu_indexes:
         return len(gpu_indexes)
     vram = getattr(claim, "vram", None) if claim else None
     if vram:
         return len(vram)
-    return 1
+    return 0 if is_subordinate else 1
 
 
 def _candidate_has_pipeline_parallel(
@@ -1033,13 +1048,19 @@ def _candidate_has_pipeline_parallel(
                 candidate.gpu_indexes, candidate.computed_resource_claim
             ),
             *(
-                _candidate_node_gpu_count(sub.gpu_indexes, sub.computed_resource_claim)
+                _candidate_node_gpu_count(
+                    sub.gpu_indexes, sub.computed_resource_claim, is_subordinate=True
+                )
                 for sub in candidate.subordinate_workers
             ),
         ]
         try:
             return validate_multinode_topology(gpu_per_node, user).pp > 1
-        except ValueError:
+        except ValueError as e:
+            logger.debug(
+                "vLLM local KV cache: could not validate topology for "
+                f"candidate ({gpu_per_node}): {e}; assuming no pipeline parallelism"
+            )
             return False
 
     # Ray multi-node fallback derives pp >= nnodes (> 1) when user omits tp/pp/dp.
