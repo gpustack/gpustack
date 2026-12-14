@@ -11,7 +11,10 @@ from gpustack.schemas.port_reservations import (
     WorkerPortAvailability,
 )
 from gpustack.utils import network
-from gpustack.worker.port_reservations import model_instance_ports
+from gpustack.worker.port_reservations import (
+    model_instance_ports,
+    model_instance_workload_names,
+)
 from gpustack.utils.model_instance_workers import get_model_instance_workloads
 
 router = APIRouter(dependencies=[Depends(worker_auth)])
@@ -50,6 +53,21 @@ def _availability(
             pending_cleanup = taken.pending_cleanup
     else:
         busy = manager._port_reservations.local_ports(instance_id)
+        tracked = (
+            manager._model_instance_by_instance_id.get(instance_id)
+            if instance_id is not None
+            else None
+        )
+        own_model_workloads = (
+            model_instance_workload_names(tracked, manager._worker_id)
+            if tracked is not None
+            else None
+        )
+        runtime_busy, pending_cleanup = manager._port_reservations.runtime_ports(
+            model_instance_id=instance_id,
+            own_model_workloads=own_model_workloads,
+        )
+        busy.update(runtime_busy)
     # Claims recheck occupancy under the lock; the advisory socket scan must
     # leave allocations and cleanup free to proceed while it probes the range.
     occupied = set(busy)
