@@ -54,6 +54,8 @@ GPUStack 提供模型路由管理能力。通过模型路由，可以实现模�
 
 默认情况下，网关只在路径以 `/responses` 或 `/messages` 结尾时检查请求体中的键。对于 `/v1/chat/completions`，仅设置 `prompt_cache_key` 无法让同一会话的请求持续路由到同一目标。请将 `session-id` 作为 `Header` 添加到键链中，并在同一会话的每次请求中发送相同的 `session-id` 值。
 
+如果客户端只能发送 `prompt_cache_key`，可在路由 API 请求的 `plugins["session-affinity"]` 中将 `enableOnPathSuffix` 设为 `["/responses", "/messages", "/v1/chat/completions"]`。这样既保留了默认后缀，也支持聊天补全请求。网关在检查请求体中的键时会缓冲一份请求体副本。
+
 #### 最少在途请求 { #least-inflight-request }
 
 根据各目标正在处理的请求数评分，优先将请求路由到在途请求最少的目标。

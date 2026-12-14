@@ -54,6 +54,8 @@ Aynı oturumun isteklerini aynı hedefe yönlendirerek istem önbelleklerinin ye
 
 Varsayılan olarak ağ geçidi, istek gövdesindeki anahtarları yalnızca `/responses` veya `/messages` ile biten yollarda denetler. `/v1/chat/completions` için `prompt_cache_key` tek başına aynı oturumdaki istekleri aynı hedefe yönlendirmeye yetmez. Anahtar zincirine `session-id` değerini `Header` olarak ekleyin ve oturumdaki her istekte aynı `session-id` değerini gönderin.
 
+İstemciniz yalnızca `prompt_cache_key` gönderebiliyorsa rota API’sine gönderdiğiniz isteğin `plugins["session-affinity"]` bölümünde `enableOnPathSuffix` değerini `["/responses", "/messages", "/v1/chat/completions"]` olarak ayarlayın. Böylece varsayılan son ekleri koruyarak sohbet tamamlama yolunu da eklersiniz. Ağ geçidi, gövdedeki bir anahtarı denetlerken istek gövdesinin bir kopyasını arabellekte tutar.
+
 #### En Az İşlenmekte Olan İstek { #least-inflight-request }
 
 Hedefleri o anda işledikleri istek sayısına göre puanlar ve en az isteği işleyen hedefi tercih eder.

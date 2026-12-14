@@ -50,6 +50,8 @@ Route requests of the same session to the same target, keeping prompt caches war
 
 By default, the gateway checks body keys only on paths ending in `/responses` or `/messages`. On `/v1/chat/completions`, `prompt_cache_key` alone cannot keep a session on the same target. Add `session-id` as a `Header` in the key chain and send the same `session-id` value with every request in the session.
 
+If your client can only send `prompt_cache_key`, set `enableOnPathSuffix` to `["/responses", "/messages", "/v1/chat/completions"]` under `plugins["session-affinity"]` in the route API payload. This keeps the default suffixes and adds chat completions. The gateway buffers a copy of the request body when it checks a body key.
+
 #### Least Inflight Request
 
 Score targets by their number of inflight requests and prefer routing requests to the target with the fewest inflight requests.
