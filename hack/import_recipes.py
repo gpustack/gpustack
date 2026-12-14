@@ -16,6 +16,8 @@ nothing else:
 
 Filtering, recorded per entry in the report:
 
+- checkpoints in ``hack/recipes/excluded-checkpoints.yaml`` are omitted from
+  both upstream imports and the configurations kept from previous syncs;
 - hardware GPUStack does not run on, or not mapped, is skipped;
 - configurations that need a nightly build or a non-release image are skipped:
   an image tag carries the version a GPUStack backend version stands in for, and
@@ -80,6 +82,7 @@ DEFAULT_CATALOGS = [
     REPOSITORY_ROOT / "gpustack" / "assets" / "model-catalog-modelscope.yaml",
 ]
 HARDWARE_FILE = REPOSITORY_ROOT / "hack" / "recipes" / "hardware.yaml"
+EXCLUDED_CHECKPOINTS_FILE = HARDWARE_FILE.with_name("excluded-checkpoints.yaml")
 MODELSCOPE_FILE = REPOSITORY_ROOT / "hack" / "recipes" / "modelscope.yaml"
 LOGOS_FILE = REPOSITORY_ROOT / "hack" / "recipes" / "logos.yaml"
 # Served at /static/catalog_icons, like the catalog's own icons.
@@ -776,6 +779,25 @@ class RecipeDraft:
     def add_repo(self, repo_id: str) -> None:
         if repo_id.lower() not in {r.lower() for r in self.repo_ids}:
             self.repo_ids.append(repo_id)
+
+    def exclude_checkpoints(self, excluded: Set[str], report: Report) -> bool:
+        """Keep deployable checkpoints and use the first survivor as primary
+        if the upstream page is named after an excluded checkpoint."""
+        removed = [r for r in self.repo_ids if r.lower() in excluded]
+        if not removed:
+            return True
+        for repo in removed:
+            report.skip(repo, "excluded checkpoint")
+        self.repo_ids = [r for r in self.repo_ids if r.lower() not in excluded]
+        self.variants = [
+            v for v in self.variants if v["repo_id"].lower() not in excluded
+        ]
+        if not self.variants:
+            return False
+        if self.name.lower() in excluded:
+            self.name = self.repo_ids[0]
+            self.title = self.name.split("/")[-1]
+        return True
 
 
 def recipe_key(name: str) -> str:
@@ -1583,12 +1605,15 @@ class SGLangImporter:
         except (OSError, subprocess.CalledProcessError):
             return None
 
-    def groups(self) -> List[SGLangGroup]:
+    def groups(self, excluded: Set[str]) -> List[SGLangGroup]:
         """Each model's checkpoints, a quantized one with the model it
         quantizes."""
         by_stem: Dict[str, Dict[str, List[Dict[str, Any]]]] = {}
         for path in sorted((self._checkout / SGLANG_COMMANDS).glob("*.json")):
             repo_id = path.stem.replace("--", "/", 1)
+            if repo_id.lower() in excluded:
+                self._report.skip(repo_id, "excluded checkpoint")
+                continue
             entries = json.loads(path.read_text())
             if isinstance(entries, list) and entries:
                 by_stem.setdefault(model_stem(repo_id), {})[repo_id] = entries
@@ -1782,12 +1807,44 @@ class SGLangImporter:
 # --- assembling -------------------------------------------------------------------------
 
 
-def load_existing(path: Path) -> Dict[str, Dict[str, Any]]:
+def load_excluded_checkpoints() -> Set[str]:
+    repos = yaml.safe_load(EXCLUDED_CHECKPOINTS_FILE.read_text()) or []
+    return {repo.lower() for repo in repos}
+
+
+def load_existing(
+    path: Path, excluded: Set[str], report: Report
+) -> Dict[str, Dict[str, Any]]:
     if not path.exists():
         return {}
     with open(path) as f:
         document = yaml.safe_load(f) or {}
-    return {recipe_key(r["name"]): r for r in document.get("recipes") or []}
+    existing = {}
+    for recipe in document.get("recipes") or []:
+        draft = RecipeDraft(
+            name=recipe["name"],
+            title=recipe["title"],
+            repo_ids=[m["repo_id"] for m in recipe["models"]],
+            variants=recipe["variants"],
+        )
+        if not draft.exclude_checkpoints(excluded, report):
+            continue
+        if draft.name != recipe["name"]:
+            recipe.update(
+                name=draft.name,
+                title=draft.title,
+                home=f"{HF_ENDPOINT}/{draft.name}",
+                model_created_at=None,
+            )
+        if len(draft.repo_ids) != len(recipe["models"]):
+            recipe["models"] = [
+                m for m in recipe["models"] if m["repo_id"] in draft.repo_ids
+            ]
+            recipe["variants"] = draft.variants
+            if "modelscope_ids" in recipe:
+                recipe = with_modelscope_ids(recipe, recipe["modelscope_ids"])
+        existing[recipe_key(draft.name)] = recipe
+    return existing
 
 
 # --- ModelScope ---------------------------------------------------------------------------
@@ -2251,7 +2308,8 @@ def import_recipes(  # noqa: C901
     report = Report()
     catalog_repos = catalog_repos or set()
     hardware = load_hardware()
-    existing = load_existing(output)
+    excluded = load_excluded_checkpoints()
+    existing = load_existing(output, excluded, report)
 
     drafts: Dict[str, RecipeDraft] = {}
     vllm = VLLMImporter(fetcher, hardware, report, vllm_api)
@@ -2261,7 +2319,9 @@ def import_recipes(  # noqa: C901
         if reason:
             report.skip(recipe["hf_id"], reason)
             continue
-        drafts[recipe_key(recipe["hf_id"])] = vllm.build(recipe, taxonomy)
+        draft = vllm.build(recipe, taxonomy)
+        if draft.exclude_checkpoints(excluded, report):
+            drafts[recipe_key(draft.name)] = draft
 
     sglang = (
         SGLangImporter(sglang_checkout, hardware, report, sglang_release)
@@ -2276,7 +2336,7 @@ def import_recipes(  # noqa: C901
             for repo in draft.repo_ids:
                 owners.setdefault(repo.lower(), key)
                 owners.setdefault(model_stem(repo), key)
-        for group in sglang.groups():
+        for group in sglang.groups(excluded):
             key = next(
                 (
                     owners[name]
