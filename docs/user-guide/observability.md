@@ -190,7 +190,9 @@ logging:
     - '\b1[3-9][0-9]{9}\b'
 ```
 
-Recreate the Docker containers or upgrade the Helm release to apply the rules. Check the exported records in your log backend by `request_id`. The rules affect new exports from the GPUStack-managed Alloy. Original records remain available through `docker logs`, `kubectl logs`, or the runtime's log files. Previously exported records and traces are outside these rules. Invalid rules can prevent Alloy from exporting logs while GPUStack continues serving requests.
+Recreate the Docker containers or upgrade the Helm release to apply the rules. Check the exported records in your log backend by `request_id`. The rules affect new exports from the GPUStack-managed Alloy. Original records remain available through `docker logs`, `kubectl logs`, or the runtime's log files. Previously exported records and traces are outside these rules.
+
+For Docker log export, malformed `GPUSTACK_LOG_REDACT_PATTERNS` makes the prerun step exit before GPUStack services start, so the container does not finish starting. The value must be a valid JSON array whose entries are non-empty strings. The container log reports `Failed to pre-check the configuration: GPUSTACK_LOG_REDACT_PATTERNS must be a JSON array of strings` or identifies an entry as `GPUSTACK_LOG_REDACT_PATTERNS[<index>] must be a non-empty RE2 expression`. Correct the JSON or the identified entry, then recreate the container. This prerun check does not compile non-empty RE2 expressions; an expression that Alloy cannot compile can still stop log export while GPUStack serves requests.
 
 ### Look Up a Request
 
