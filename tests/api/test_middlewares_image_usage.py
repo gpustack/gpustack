@@ -573,3 +573,59 @@ async def test_request_without_any_size_meters_no_pixels(captured_metrics):
     (metric,) = captured_metrics
     assert metric.image_count == 2
     assert metric.image_pixel_count == 0
+
+
+@pytest.mark.asyncio
+async def test_completed_image_stream_with_org_header_is_not_cancelled_on_disconnect(
+    captured_metrics, monkeypatch
+):
+    """Streamed image usage must be recorded before the terminal body frame is
+    forwarded so Starlette's StreamingResponse disconnect listener cannot
+    cancel usage recording while organization resolution awaits."""
+    import asyncio
+    from fastapi.responses import StreamingResponse
+
+    async def slow_resolve_org(request, user, raw_header):
+        for _ in range(3):
+            await asyncio.sleep(0)
+        return raw_header
+
+    monkeypatch.setattr(middlewares, "_resolve_direct_consumer_org", slow_resolve_org)
+
+    response_finished = asyncio.Event()
+    sent = []
+
+    async def receive():
+        await response_finished.wait()
+        return {"type": "http.disconnect"}
+
+    async def send(message):
+        sent.append(message)
+        if message["type"] == "http.response.body" and not message.get(
+            "more_body", False
+        ):
+            response_finished.set()
+
+    async def inner(scope, inner_receive, inner_send):
+        async def body_iter():
+            yield f"data: {json.dumps(_image_event(0, 'stop', 100.0))}\n\n".encode()
+            yield b"data: [DONE]\n\n"
+
+        response = StreamingResponse(body_iter(), media_type="text/event-stream")
+        await response(scope, inner_receive, inner_send)
+
+    app = middlewares.ModelUsageMiddleware(inner)
+    scope = {
+        "type": "http",
+        "method": "POST",
+        "path": "/v1/images/generations",
+        "headers": [(b"x-organization-id", b"7")],
+        "state": _state(ImageRequestParams(n=1, size="512x512"), stream=True),
+    }
+    await app(scope, receive, send)
+
+    assert response_finished.is_set()
+    (metric,) = captured_metrics
+    assert metric.organization_id == "7"
+    assert metric.image_count == 1
+    assert metric.completed is True

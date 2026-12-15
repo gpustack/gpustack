@@ -395,26 +395,24 @@ class _ModelUsageResponder:
         chunk = message.get("body", b"")
         more_body = message.get("more_body", False)
         if self._is_stream:
+            out_message = message
             if chunk:
                 out = await _process_streaming_chunk_bytes(
                     chunk, self._request, self._stream_response_class, self._operation
                 )
-                await self._send(
-                    {
-                        "type": "http.response.body",
-                        "body": out,
-                        "more_body": more_body,
-                    }
-                )
-            else:
-                await self._send(message)
-            # Reached only when the upstream stream ended on its own; a client
-            # disconnect aborts before a terminal frame is delivered, so an
-            # abandoned generation is never billed. Image streams are metered
-            # here, exactly once, whether or not the backend sent a usage event:
-            # the images are the billable unit.
+                out_message = {
+                    "type": "http.response.body",
+                    "body": out,
+                    "more_body": more_body,
+                }
+            # Record streamed image usage before forwarding the terminal frame
+            # (more_body=False): once the terminal frame reaches the ASGI
+            # server, uvicorn signals http.disconnect and Starlette's
+            # StreamingResponse disconnect listener can cancel this task while
+            # usage recording awaits organization resolution.
             if not more_body and self._operation == OperationEnum.IMAGE_GENERATION:
                 await _record_streamed_image_usage(self._request, self._status_code)
+            await self._send(out_message)
             return
 
         if chunk:
@@ -927,25 +925,27 @@ class RefreshTokenMiddleware:
             await self.app(scope, receive, send)
             return
 
-        refreshed_cookies = _maybe_refresh_session_cookies(scope, cookies, token)
-        if refreshed_cookies is None:
-            await self.app(scope, receive, send)
-            return
-
         async def send_with_refreshed_cookie(message: Message) -> None:
             if message["type"] == "http.response.start":
                 raw_headers = message.get("headers", ())
                 set_cookies = Headers(raw=raw_headers).getlist("set-cookie")
                 # The endpoint owns the session when it sets or clears its cookie.
+                # Evaluate renewal when response headers are emitted so
+                # long-running requests use the remaining lifetime at response
+                # time rather than request entry.
                 if not _response_sets_cookie(set_cookies, SESSION_COOKIE_NAME):
-                    headers = list(raw_headers)
-                    for cookie_name, cookie_bytes in refreshed_cookies:
-                        if (
-                            cookie_name == SESSION_COOKIE_NAME
-                            or not _response_sets_cookie(set_cookies, cookie_name)
-                        ):
-                            headers.append((b"set-cookie", cookie_bytes))
-                    message = {**message, "headers": headers}
+                    refreshed_cookies = _maybe_refresh_session_cookies(
+                        scope, cookies, token
+                    )
+                    if refreshed_cookies:
+                        headers = list(raw_headers)
+                        for cookie_name, cookie_bytes in refreshed_cookies:
+                            if (
+                                cookie_name == SESSION_COOKIE_NAME
+                                or not _response_sets_cookie(set_cookies, cookie_name)
+                            ):
+                                headers.append((b"set-cookie", cookie_bytes))
+                        message = {**message, "headers": headers}
             await send(message)
 
         await self.app(scope, receive, send_with_refreshed_cookie)
