@@ -40,6 +40,7 @@ from gpustack.utils.hub import (
     get_pretrained_config,
     get_diffusers_model_index,
     read_repo_file_content,
+    sum_diffusion_component_weight_sizes,
     sum_weight_file_sizes,
 )
 from gpustack.utils.model_config import safe_pretrained_config_from_dict
@@ -1425,7 +1426,8 @@ def calculate_diffusion_model_weight_size(path: str) -> int:
     Logic:
     1. Read model_index.json to get pipeline components
     2. Scan subdirectories defined in pipeline
-    3. Sum up weight files (.safetensors, .bin, .pt, .pth)
+    3. Sum up the weight files the pipeline loads, see
+       sum_diffusion_component_weight_sizes
 
     Args:
         path: Directory path containing model_index.json
@@ -1444,8 +1446,6 @@ def calculate_diffusion_model_weight_size(path: str) -> int:
 
     if not os.path.isdir(path):
         raise NotADirectoryError(f"The specified path '{path}' is not a directory.")
-
-    weight_file_extensions = (".safetensors", ".bin", ".pt", ".pth")
 
     # Read pipeline definition
     pipeline_data = read_model_index_json(path)
@@ -1471,9 +1471,11 @@ def calculate_diffusion_model_weight_size(path: str) -> int:
         # Scan files in component directory
         try:
             with os.scandir(component_path) as entries:
-                for entry in entries:
-                    if entry.is_file() and entry.name.endswith(weight_file_extensions):
-                        total_size += entry.stat().st_size
+                total_size += sum_diffusion_component_weight_sizes(
+                    (entry.name, entry.stat().st_size)
+                    for entry in entries
+                    if entry.is_file()
+                )
         except PermissionError:
             logger.error(f"Permission denied scanning directory: {component_path}")
             raise
