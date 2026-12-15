@@ -102,31 +102,70 @@ async def test_clone_source_access(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "config_url,proxy_url,field",
+    "config,proxy_url,expected",
     [
-        pytest.param("http://1.2.3.4:99999/v1", None, "openaiCustomUrl", id="url-port"),
         pytest.param(
-            "192.168.50.14/v1", None, "openaiCustomUrl", id="url-without-scheme"
+            {"type": "openai", "openaiCustomUrl": "http://1.2.3.4:99999/v1"},
+            None,
+            "provider URL has an invalid port",
+            id="url-port",
+        ),
+        # urlparse().port accepts 0, but 0 is not a destination port.
+        pytest.param(
+            {"type": "openai", "openaiCustomUrl": "http://1.2.3.4:0/v1"},
+            None,
+            "provider URL has an invalid port",
+            id="url-port-zero",
+        ),
+        pytest.param(
+            {"type": "openai", "openaiCustomUrl": "192.168.50.14/v1"},
+            None,
+            "provider URL must be an absolute URL",
+            id="url-without-scheme",
+        ),
+        # No gateway object can carry credentials, and the 400 must not echo
+        # them back.
+        pytest.param(
+            {"type": "openai", "openaiCustomUrl": "http://user:pass@1.2.3.4/v1"},
+            None,
+            "provider URL must not embed credentials",
+            id="url-credentials",
         ),
         # Has a query string but the path is empty: the "must include a path"
         # rule is decided on the parsed path, so it is refused too.
-        pytest.param("http://host/?x=1", None, "openaiCustomUrl", id="url-query-only"),
         pytest.param(
-            "https://destination.example/v1",
+            {"type": "openai", "openaiCustomUrl": "http://host/?x=1"},
+            None,
+            "must include a path",
+            id="url-query-only",
+        ),
+        # Every provider type renders through get_base_url(), not only OpenAI.
+        pytest.param(
+            {
+                "type": "ollama",
+                "ollamaServerHost": "ollama.example.com",
+                "ollamaServerPort": 99999,
+            },
+            None,
+            "provider URL has an invalid port",
+            id="other-provider-endpoint",
+        ),
+        pytest.param(
+            {"type": "openai"},
             "http://proxy.example.com:99999",
-            "proxy_url",
+            "proxy_url has an invalid port",
             id="proxy-port",
         ),
         pytest.param(
-            "https://destination.example/v1",
+            {"type": "openai"},
             "ftp://proxy.example.com",
-            "proxy_url",
+            "proxy_url must be an absolute URL",
             id="proxy-scheme",
         ),
     ],
 )
 async def test_create_rejects_unusable_endpoint(
-    provider_store, config_url, proxy_url, field
+    provider_store, config, proxy_url, expected
 ):
     # An endpoint the gateway cannot render must not be persisted: its
     # registry is derived from these two fields.
@@ -141,7 +180,7 @@ async def test_create_rejects_unusable_endpoint(
             "name": "bad-endpoint",
             "proxy_url": proxy_url,
             "api_tokens": [{"input": "test-new-token"}],
-            "config": {"type": "openai", "openaiCustomUrl": config_url},
+            "config": config,
             "models": [{"name": "x", "category": "llm"}],
         }
     )
@@ -149,7 +188,8 @@ async def test_create_rejects_unusable_endpoint(
     with pytest.raises(InvalidException) as raised:
         await route_module.create_model_provider(None, ctx, input)
 
-    assert field in raised.value.message
+    assert expected in raised.value.message
+    assert "user:pass" not in raised.value.message
     provider_store.create.assert_not_awaited()
 
 

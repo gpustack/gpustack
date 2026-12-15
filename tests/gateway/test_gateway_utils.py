@@ -220,6 +220,9 @@ def test_provider_registry_skips_unusable_endpoint(caplog, url):
 
     assert reg is None
     assert "provider-bad-endpoint" in caplog.text
+    # The warning is logged on every reconcile pass, so it must not echo the
+    # stored URL back.
+    assert url not in caplog.text
 
 
 def test_provider_proxy_skips_unusable_endpoint(caplog):
@@ -258,6 +261,142 @@ def test_provider_proxy_socks5():
     assert proxy.serverPort == 1080
     assert proxy.type == "SOCKS5"
     assert provider_registry(provider).proxyName == "provider-11-proxy"
+
+
+@pytest.mark.parametrize(
+    "proxy_url,expected_type",
+    [
+        # Higress parses http/https/socks4/socks5 only, so socks5h must render
+        # as SOCKS5 rather than as a type it would treat as unknown.
+        pytest.param("socks5h://proxy.example.com", "SOCKS5", id="socks5h"),
+        pytest.param("socks5://proxy.example.com", "SOCKS5", id="socks5"),
+    ],
+)
+def test_provider_proxy_portless_socks_defaults_to_1080(proxy_url, expected_type):
+    provider = ModelProvider(
+        id=14,
+        name="provider-portless-socks",
+        config=OpenAIConfig(type=ModelProviderTypeEnum.OPENAI),
+        proxy_url=proxy_url,
+    )
+
+    proxy = provider_proxy(provider)
+
+    assert proxy is not None
+    assert proxy.serverAddress == "proxy.example.com"
+    assert proxy.serverPort == 1080
+    assert proxy.type == expected_type
+
+
+def test_provider_registry_does_not_duplicate_proxy_warning(caplog):
+    # cleanup_mcpbridge_registry renders the registry and the proxy in the same
+    # pass; the registry must not add a second warning of its own.
+    provider = ModelProvider(
+        id=15,
+        name="provider-bad-proxy",
+        config=OpenAIConfig(
+            type=ModelProviderTypeEnum.OPENAI,
+            openaiCustomUrl="https://provider.example.com/v1",
+        ),
+        proxy_url="http://proxy.example.com:99999",
+    )
+
+    with caplog.at_level("WARNING"):
+        provider_registry(provider)
+    assert "Skipping proxy" not in caplog.text
+
+    with caplog.at_level("WARNING"):
+        provider_proxy(provider)
+    assert caplog.text.count("Skipping proxy") == 1
+
+
+def test_provider_proxy_treats_empty_url_as_unset(caplog):
+    # The write path stores "no proxy" as an empty string for some clients; it
+    # must not warn on every reconcile pass.
+    provider = ModelProvider(
+        id=16,
+        name="provider-empty-proxy",
+        config=OpenAIConfig(type=ModelProviderTypeEnum.OPENAI),
+        proxy_url="",
+    )
+
+    with caplog.at_level("WARNING"):
+        assert provider_proxy(provider) is None
+
+    assert caplog.text == ""
+
+
+def test_provider_registry_skips_legacy_credentials_endpoint(caplog):
+    # A row persisted before the write path rejected credentials has userinfo
+    # in its URL. It cannot be rendered into a registry domain, so it is
+    # skipped, and the warning must not echo the credentials.
+    provider = ModelProvider(
+        id=17,
+        name="provider-legacy-credentials",
+        config=OpenAIConfig(
+            type=ModelProviderTypeEnum.OPENAI,
+            openaiCustomUrl="http://user:pass@1.2.3.4/v1",
+        ),
+    )
+
+    with caplog.at_level("WARNING"):
+        assert provider_registry(provider) is None
+
+    assert "must not embed credentials" in caplog.text
+    assert "user:pass" not in caplog.text
+
+
+def test_provider_registry_skips_malformed_ipv6_endpoint(caplog):
+    # get_base_url() parses the endpoint itself, so this raises before
+    # parse_provider_url() sees it; it must skip the provider, not the pass.
+    provider = ModelProvider(
+        id=18,
+        name="provider-malformed",
+        config=OpenAIConfig(
+            type=ModelProviderTypeEnum.OPENAI,
+            openaiCustomUrl="http://[::1/v1",
+        ),
+    )
+
+    with caplog.at_level("WARNING"):
+        assert provider_registry(provider) is None
+
+    assert "provider-malformed" in caplog.text
+
+
+def test_provider_registry_trailing_colon_ip():
+    # netloc would render "1.2.3.4::80"; the authority is built from the parsed
+    # host and the default port instead.
+    provider = ModelProvider(
+        id=19,
+        name="provider-trailing-colon",
+        config=OpenAIConfig(
+            type=ModelProviderTypeEnum.OPENAI,
+            openaiCustomUrl="http://1.2.3.4:/v1",
+        ),
+    )
+
+    reg = provider_registry(provider)
+
+    assert reg is not None
+    assert reg.domain == "1.2.3.4:80"
+
+
+def test_provider_registry_brackets_ipv6_domain():
+    provider = ModelProvider(
+        id=20,
+        name="provider-ipv6",
+        config=OpenAIConfig(
+            type=ModelProviderTypeEnum.OPENAI,
+            openaiCustomUrl="http://[::1]:8080/v1",
+        ),
+    )
+
+    reg = provider_registry(provider)
+
+    assert reg is not None
+    assert reg.type == "static"
+    assert reg.domain == "[::1]:8080"
 
 
 def test_provider_registry_omits_unrenderable_proxy_name(caplog):
