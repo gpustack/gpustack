@@ -183,10 +183,14 @@ class RecipeIndex:
         for recipe in upstream:
             for repo in recipe_repos(recipe):
                 by_repo.setdefault(repo, []).append(recipe)
-        by_name = {recipe.name: recipe for recipe in upstream}
+        by_name = {model_key(recipe.name): recipe for recipe in upstream}
 
         joined: Set[str] = set()
         for model_set, source_type, source_name in catalog:
+            # A skipped card must not claim any upstream checkpoints.
+            rid = recipe_id(model_set.name)
+            if index._id_taken(rid, model_set.name):
+                continue
             recipe = catalog_recipe(model_set, source_type, source_name)
             # A set of ModelScope ids among Hugging Face ones deploys the
             # upstream recipes from ModelScope too.
@@ -199,9 +203,6 @@ class RecipeIndex:
                     candidate = on_modelscope(candidate)
                 if candidate is not None:
                     join_upstream(recipe, candidate)
-            rid = recipe_id(model_set.name)
-            if rid in index.recipes:
-                continue
             index._add_recipe(rid, recipe)
             index.model_sets[model_set.name] = rid
 
@@ -211,11 +212,20 @@ class RecipeIndex:
             reverse=True,
         ):
             rid = recipe_id(recipe.name)
-            if rid in index.recipes:
+            if index._id_taken(rid, recipe.name):
                 continue
             index._add_recipe(rid, recipe)
             index.upstream_only.append(rid)
         return index
+
+    def _id_taken(self, rid: str, name: str) -> bool:
+        existing = self.recipes.get(rid)
+        if existing is None:
+            return False
+        logger.warning(
+            "Skipping recipe %s because %s already uses ID %s", name, existing.name, rid
+        )
+        return True
 
     def _add_recipe(self, rid: str, recipe: Recipe) -> None:
         # Titled on copies: a variant may be another index's too, as an Org's
@@ -247,7 +257,7 @@ def _set_upstream(
     checkpoints, then one an admin made for the model, named as the set is,
     whose checkpoints may be none of the set's."""
     repos = sorted({model_key(repo) for repo in _set_repos(model_set)})
-    named = by_name.get(model_set.name)
+    named = by_name.get(model_key(model_set.name))
     return [c for repo in repos for c in by_repo.get(repo, [])] + (
         [named] if named else []
     )
@@ -514,9 +524,9 @@ def join_upstream(recipe: Recipe, upstream: Recipe) -> None:
     recipe.notes.extend(upstream.notes)
     recipe.strategies = {**upstream.strategies, **recipe.strategies}
     recipe.upstream.extend([u for u in upstream.upstream if u not in recipe.upstream])
-    known = {m.repo_id.lower(): m for m in recipe.models}
+    known = {model_key(m.repo_id): m for m in recipe.models}
     for model in upstream.models:
-        own = known.get(model.repo_id.lower())
+        own = known.get(model_key(model.repo_id))
         if own is None:
             # A copy: another upstream recipe joining may fill it in.
             recipe.models.append(model.model_copy())

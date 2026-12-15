@@ -443,9 +443,10 @@ def test_a_catalog_model_is_identified_by_its_upstream_checkpoints_fingerprint()
     assert index.by_fingerprint[FINGERPRINT] == [rid]
 
 
-def test_a_custom_recipe_named_as_a_catalog_model_joins_its_card():
+@pytest.mark.parametrize("name", ["New-8B", "new-8b"])
+def test_a_custom_recipe_named_as_a_catalog_model_joins_its_card(name):
     mine = Recipe(
-        name="New-8B",
+        name=name,
         title="New-8B",
         models=[{"repo_id": "org/New-8B-Tuned"}],
         variants=[
@@ -460,6 +461,21 @@ def test_a_custom_recipe_named_as_a_catalog_model_joins_its_card():
     (rid,) = index.recipes
     assert "mine" in [v.name for v in index.recipes[rid].variants]
     assert rid in index.by_repo["org/new-8b-tuned"]
+
+
+def test_duplicate_catalog_id_cannot_consume_another_recipe(caplog):
+    other = model_set(
+        name="new-8b",
+        specs=[dict(source="huggingface", huggingface_repo_id="org/Other-1B")],
+    )
+    index = service.RecipeIndex.build(
+        [OTHER],
+        [(m, SourceTypeEnum.BUILTIN, "") for m in (model_set(), other)],
+    )
+
+    assert index.model_sets == {"New-8B": "new-8b"}
+    assert index.upstream_only == ["org--other-1b"]
+    assert "new-8b" in caplog.text and "New-8B" in caplog.text
 
 
 def test_a_catalog_sets_standard_mode_comes_first():
