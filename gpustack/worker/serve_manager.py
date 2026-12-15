@@ -2463,7 +2463,11 @@ class ServeManager(ContainerLogPersister):
                 if get_model_instance_workloads(model_instance) is not None:
                     # A stop intent can outlive its local snapshot. Reconcile from
                     # Server authority so that cleanup can recover that ownership.
-                    self._sync_managed_model_instance(model_instance)
+                    if self._sync_managed_model_instance(model_instance):
+                        # A busy lifecycle lock may have deferred the watch callback.
+                        self._clientset.model_instances.complete_replay_from_sync(
+                            model_instance
+                        )
                     continue
                 # Skip if the provision process has not exited yet.
                 if self._is_provisioning(model_instance):

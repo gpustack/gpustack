@@ -2165,6 +2165,58 @@ def test_managed_routing_uses_only_live_watch_cache(rank_instance, watching, pre
     transport.get_httpx_client.assert_not_called()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize('dp_rank', [0, 1])
+async def test_busy_replay_resolves_on_periodic_sync(rank_instance, tmp_path, dp_rank):
+    import threading
+    from datetime import datetime, timezone
+
+    from gpustack.client.model_instance_client import ModelInstanceClient
+    from gpustack.server.bus import Event, EventType
+    from gpustack.worker.serve_manager import ServeManager
+
+    client = ModelInstanceClient(Mock())
+    client.get = Mock(return_value=rank_instance)
+    cfg = SimpleNamespace(log_dir=str(tmp_path), service_port_range='40000-42000')
+    manager = ServeManager(
+        lambda: 1, lambda: SimpleNamespace(model_instances=client), cfg
+    )
+    manager._sync_registered_workloads = Mock()
+    manager._ensure_managed_log_persistence = Mock()
+    rank_instance.created_at = rank_instance.updated_at = datetime.now(timezone.utc)
+    local = rank_instance.model_copy(deep=True)
+    local.distributed_servers.workloads[0].dp_rank_placements[dp_rank].api_port = 40999
+    manager._model_instance_by_instance_id[7] = local
+    client.expect_replay([7], timeout=5)
+    client._watch_started = True
+    event = Event(type=EventType.CREATED, data=rank_instance.model_dump())
+    await client._update_cache_from_event(event)
+    assert (
+        manager.get_instance_endpoint_by_model_instance_id(
+            7, model_id=1, dp_rank=dp_rank
+        )
+        is None
+    )
+    waiting = asyncio.create_task(manager.wait_for_model_instance_replay(7))
+    lock = threading.RLock()
+    manager._model_lifecycle_locks[7] = lock
+    try:
+        with lock:
+            # A lifecycle operation owns this instance while the watch callback
+            # runs on another thread. Other snapshot rows must remain free to run.
+            assert not await manager._handle_model_instance_event_async(event)
+            assert not waiting.done()
+        await asyncio.to_thread(manager.sync_model_instances_state)
+        await asyncio.wait_for(waiting, timeout=1)
+        endpoint = manager.get_instance_endpoint_by_model_instance_id(
+            7, model_id=1, dp_rank=dp_rank
+        )
+        assert endpoint.port == 41000 + dp_rank
+    finally:
+        waiting.cancel()
+        await asyncio.gather(waiting, return_exceptions=True)
+
+
 def _replay_manager(rank_instance, instances, outcome, replay):
     import threading
 

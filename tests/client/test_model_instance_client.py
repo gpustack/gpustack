@@ -111,6 +111,32 @@ async def test_reconnect_does_not_extend_an_existing_wait_or_expire_new_waiters(
 
 
 @pytest.mark.asyncio
+async def test_reconnect_does_not_wake_dropped_targets_or_accept_stale_sync(instance):
+    client = ModelInstanceClient(MagicMock())
+    client._watch_started = True
+    client.expect_replay([7, 8], timeout=5)
+    event = Event(type=EventType.CREATED, data=instance.model_dump())
+    await client._update_cache_from_event(event)
+    previous = client.list().items[0]
+    kept = asyncio.create_task(client.wait_for_replay(7))
+    dropped = asyncio.create_task(client.wait_for_replay(8))
+    try:
+        await asyncio.sleep(0)
+        client.expect_replay([7], timeout=5)
+        await asyncio.sleep(0)
+        assert not dropped.done()
+        await client._update_cache_from_event(event)
+        await asyncio.to_thread(client.complete_replay_from_sync, previous)
+        assert not kept.done()
+        await asyncio.to_thread(client.complete_replay_from_sync, client.get_cached(7))
+        await asyncio.wait_for(kept, timeout=1)
+    finally:
+        kept.cancel()
+        dropped.cancel()
+        await asyncio.gather(kept, dropped, return_exceptions=True)
+
+
+@pytest.mark.asyncio
 async def test_missing_snapshot_row_does_not_delay_every_request():
     client = ModelInstanceClient(MagicMock())
     client.expect_replay([7], timeout=0)
