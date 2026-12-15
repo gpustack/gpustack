@@ -148,6 +148,16 @@ def _check_revision(row: CustomRecipe, revision: int) -> None:
         raise ConflictException(message="Recipe changed. Refresh and try again.")
 
 
+def _merge_base(row: CustomRecipe) -> CustomRecipeIn:
+    """Reject an incompatible stored document without exposing its contents."""
+    try:
+        return CustomRecipeIn.model_validate(row.recipe)
+    except ValueError:
+        raise ConflictException(
+            message="The stored recipe is invalid. Replace it before merging configurations."
+        ) from None
+
+
 @router.post("/import", response_model=CustomRecipeImportResult)
 async def import_custom_recipes(
     session: SessionDep, ctx: TenantContextDep, import_in: CustomRecipeImportRequest
@@ -168,7 +178,7 @@ async def import_custom_recipes(
         recipe_in.name = name
         base = merged.get(name)
         if base is None and name in rows:
-            base = CustomRecipeIn(**rows[name].recipe)
+            base = _merge_base(rows[name])
         merged[name] = merge_recipe_import(base, recipe_in)
     stored = {
         name: await _stored(session, ctx, recipe_in, f"{name}: ")
@@ -231,7 +241,7 @@ async def add_custom_variant(
     row = await _row_for_name(session, _active_owner(ctx), recipe_in.name)
     if row is None:
         return await create_custom_recipe(session, ctx, recipe_in)
-    base = CustomRecipeIn(**row.recipe)
+    base = _merge_base(row)
     if any(v.name == recipe_in.variants[0].name.strip() for v in base.variants):
         raise ConflictException(
             message="A configuration with this name already exists."
