@@ -9,6 +9,7 @@ def pytest_configure(config: pytest.Config) -> None:
         return
 
     # Per-test title changes can flood macOS LaunchServices with notifications.
+    # See https://github.com/dvarrazzo/py-setproctitle/issues/170
     # execnet runs xdist's worker in a separate namespace, so patch only its
     # title helper and leave the application's setproctitle calls intact.
     for plugin in config.pluginmanager.get_plugins():
