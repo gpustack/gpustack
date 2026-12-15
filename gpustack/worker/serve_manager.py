@@ -154,6 +154,7 @@ from gpustack.utils.inference_backend import backend_family_from_definition
 logger = logging.getLogger(__name__)
 
 _MANAGED_LOG_FLUSH_TIMEOUT = 5.0
+_MODEL_INSTANCE_WATCH_RETRY = 5
 
 # Inference health check error message
 _INFERENCE_HEALTH_CHECK_FAILED_MESSAGE = "Inference health check failed."
@@ -2226,6 +2227,10 @@ class ServeManager(ContainerLogPersister):
                 logger.error(f"Error watching models: {e}")
                 await asyncio.sleep(5)
 
+    async def wait_for_model_instance_replay(self, instance_id: int) -> None:
+        """Wait for a previously local route before looking up its current port."""
+        await self._clientset.model_instances.wait_for_replay(instance_id)
+
     async def watch_model_instances_event(self):
         """
         Loop to watch model instances' event and handle.
@@ -2235,15 +2240,20 @@ class ServeManager(ContainerLogPersister):
         logger.debug("Watching model instances event.")
 
         while True:
+            instances = self._clientset.model_instances
             try:
-                await self._clientset.model_instances.awatch(
-                    callback=self._handle_model_instance_event_async
-                )
+                await instances.awatch(callback=self._handle_model_instance_event_async)
             except asyncio.CancelledError:
                 break
             except Exception as e:
                 logger.error(f"Error watching model instances: {e}")
-                await asyncio.sleep(5)
+                # Allow one retry plus a second for the target's snapshot.
+                # Keep only IDs, never ports from the disconnected watch.
+                instances.expect_replay(
+                    tuple(self._model_instance_by_instance_id),
+                    timeout=_MODEL_INSTANCE_WATCH_RETRY + 1,
+                )
+                await asyncio.sleep(_MODEL_INSTANCE_WATCH_RETRY)
 
     async def watch_model_instances(self):
         """

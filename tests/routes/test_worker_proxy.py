@@ -2163,6 +2163,105 @@ def test_managed_routing_uses_only_live_watch_cache(rank_instance, watching, pre
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('outcome', ['ready', 'deleted', 'moved'])
+async def test_worker_proxy_waits_for_its_own_instance_after_disconnect(
+    rank_instance, outcome, monkeypatch
+):
+    from datetime import datetime, timezone
+    from unittest.mock import MagicMock
+
+    from gpustack.client.model_instance_client import ModelInstanceClient
+    from gpustack.schemas.models import ModelInstancePublic
+    from gpustack.server.bus import EventType
+    from gpustack.worker import serve_manager
+
+    transport = MagicMock()
+    instances = ModelInstanceClient(transport)
+    manager = serve_manager.ServeManager.__new__(serve_manager.ServeManager)
+    manager._worker_id_getter = lambda: 1
+    manager._clientset_getter = lambda: SimpleNamespace(model_instances=instances)
+    manager._model_instance_by_instance_id = {7: rank_instance}
+    manager._handle_model_instance_event_async = AsyncMock()
+    monkeypatch.setattr(serve_manager, '_MODEL_INSTANCE_WATCH_RETRY', 0)
+    now = datetime.now(timezone.utc)
+    item = ModelInstancePublic.model_validate(
+        rank_instance, update={'created_at': now, 'updated_at': now}
+    ).model_dump(mode='json')
+
+    def created(data):
+        return json.dumps({'type': EventType.CREATED.value, 'data': data})
+
+    reconnecting, reconnect = asyncio.Event(), asyncio.Event()
+    replaying, replay = asyncio.Event(), asyncio.Event()
+
+    async def initial():
+        yield created(item)
+
+    async def snapshot():
+        yield created({**item, 'id': 8})
+        replaying.set()
+        await replay.wait()
+        if outcome == 'deleted':
+            yield json.dumps({'type': EventType.DELETED.value, 'data': {'id': 7}})
+        else:
+            yield created({**item, 'worker_id': 2 if outcome == 'moved' else 1})
+        await asyncio.Event().wait()
+
+    @asynccontextmanager
+    async def stream(*args, **kwargs):
+        if not manager._handle_model_instance_event_async.await_count:
+            yield SimpleNamespace(status_code=200, aiter_lines=initial)
+        else:
+            reconnecting.set()
+            await reconnect.wait()
+            yield SimpleNamespace(status_code=200, aiter_lines=snapshot)
+
+    transport.get_async_httpx_client.return_value.stream = stream
+    app = FastAPI()
+    app.middleware('http')(worker_proxy.set_port_from_model_name)
+    app.state.serve_manager = manager
+    app.state.get_instance_endpoint_by_model_instance_id = (
+        manager.get_instance_endpoint_by_model_instance_id
+    )
+    forwarded = []
+
+    @app.post('/proxy/v1/rerank')
+    async def target(request: Request):
+        forwarded.append(request.state.x_target_port)
+        return await request.json()
+
+    headers = {'X-GPUStack-Model-Instance': 'model-1-7-dp1.static'}
+    async with AsyncClient(
+        transport=ASGITransport(app=app), base_url='http://worker'
+    ) as client:
+        watcher = asyncio.create_task(manager.watch_model_instances_event())
+        try:
+            await asyncio.wait_for(reconnecting.wait(), timeout=2)
+            pending = asyncio.create_task(
+                client.post('/v1/rerank', headers=headers, json={'query': 'test'})
+            )
+            await asyncio.sleep(0)
+            assert not pending.done()
+            reconnect.set()
+            await asyncio.wait_for(replaying.wait(), timeout=2)
+            assert not pending.done()
+            assert not forwarded
+            replay.set()
+            response = await asyncio.wait_for(pending, timeout=2)
+        finally:
+            watcher.cancel()
+            await asyncio.gather(watcher, return_exceptions=True)
+    if outcome == 'ready':
+        assert response.status_code == 200
+        assert response.json() == {'query': 'test'}
+        assert forwarded == ['41001']
+    else:
+        assert response.status_code == 404
+        assert not forwarded
+    transport.get_httpx_client.assert_not_called()
+
+
+@pytest.mark.asyncio
 async def test_rank_middleware_reports_unsynchronized_watch_as_503():
     from unittest.mock import MagicMock
     from gpustack.api.exceptions import ServiceUnavailableException

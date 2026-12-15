@@ -467,7 +467,7 @@ def localhost_fallback() -> str:
     return "127.0.0.1"
 
 
-def get_model_instance_info_from_model_name(
+async def get_model_instance_info_from_model_name(
     request: Request,
 ) -> Tuple[int, int]:
     """
@@ -481,6 +481,9 @@ def get_model_instance_info_from_model_name(
     except ValueError as exc:
         raise NotFoundException(message="Invalid model destination") from exc
     model_instance_id = target.instance_id
+    manager = getattr(request.app.state, "serve_manager", None)
+    if manager is not None:
+        await manager.wait_for_model_instance_replay(model_instance_id)
     endpoint = request.app.state.get_instance_endpoint_by_model_instance_id(
         model_instance_id,
         model_id=target.model_id,
@@ -503,7 +506,7 @@ async def set_port_from_model_name(request: Request, call_next):
     if model_name is None:
         return await call_next(request)
     try:
-        port, model_instance_id = get_model_instance_info_from_model_name(request)
+        port, model_instance_id = await get_model_instance_info_from_model_name(request)
         request.scope["path"] = f"/proxy{request.url.path}"
         request.state.x_target_port = str(port)
         request.state.x_target_instance_id = model_instance_id

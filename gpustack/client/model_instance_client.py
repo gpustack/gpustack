@@ -1,3 +1,6 @@
+import asyncio
+from typing import Dict, Iterable
+
 from gpustack.api.exceptions import raise_if_response_error
 from gpustack.schemas.model_revisions import PDExecutionConfig
 from gpustack.schemas.models import (
@@ -5,7 +8,9 @@ from gpustack.schemas.models import (
     ModelInstanceMemberReport,
     ModelInstanceStopReport,
 )
+from gpustack.server.bus import Event, EventType
 
+from .generated_http_client import HTTPClient
 from .generated_model_instance_client import (
     ModelInstanceClient as GeneratedModelInstanceClient,
 )
@@ -13,6 +18,45 @@ from .generated_model_instance_client import (
 
 class ModelInstanceClient(GeneratedModelInstanceClient):
     """Worker reporting operations over the generated CRUD client."""
+
+    def __init__(self, client: HTTPClient, enable_cache: bool = True):
+        super().__init__(client, enable_cache=enable_cache)
+        self._pending_replay: Dict[int, asyncio.Event] = {}
+        self._replay_deadline = 0.0
+
+    def expect_replay(self, instance_ids: Iterable[int], timeout: float) -> None:
+        """Allow local targets one reconnect window on the watch event loop."""
+        if not self._enable_cache:
+            return
+        previous = self._pending_replay
+        self._pending_replay = {
+            i: previous.pop(i, None) or asyncio.Event() for i in instance_ids
+        }
+        self._replay_deadline = asyncio.get_running_loop().time() + timeout
+        for ready in previous.values():
+            ready.set()
+
+    async def wait_for_replay(self, instance_id: int) -> None:
+        """Wait only for this target. The caller must still resolve its live endpoint."""
+        pending = self._pending_replay
+        ready = pending.get(instance_id)
+        if ready is None:
+            return
+        try:
+            async with asyncio.timeout_at(self._replay_deadline):
+                await ready.wait()
+        except TimeoutError:
+            # A row deleted during a disconnect won't be replayed. Let the
+            # normal lookup distinguish a cache miss from a disconnected watch.
+            pending.pop(instance_id, None)
+
+    async def _update_cache_from_event(self, event: Event) -> None:
+        await super()._update_cache_from_event(event)
+        # An ID-only deletion can be skipped by the watch callback.
+        if event.id in self._pending_replay and (
+            event.type == EventType.DELETED or self.get_cached(event.id) is not None
+        ):
+            self._pending_replay.pop(event.id).set()
 
     def get(
         self, id: int, use_cache: bool = True, *, check_configuration: bool = False

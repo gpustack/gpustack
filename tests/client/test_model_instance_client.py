@@ -1,3 +1,4 @@
+import asyncio
 from datetime import datetime, timezone
 from unittest.mock import MagicMock
 from uuid import uuid4
@@ -15,6 +16,7 @@ from gpustack.schemas.models import (
     ModelInstanceUpdate,
     SourceEnum,
 )
+from gpustack.server.bus import Event, EventType
 from tests.utils.model import new_model_instance
 
 
@@ -52,6 +54,55 @@ def test_cached_lookup_never_falls_back_to_http(instance, enabled, watching, pre
         with pytest.raises(ServiceUnavailableException):
             client.get_cached(instance.id)
     transport.get_httpx_client.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_replay_cancellation_does_not_cancel_other_waiters(instance):
+    transport = MagicMock()
+    client = ModelInstanceClient(transport)
+    client.expect_replay([7], timeout=5)
+    await asyncio.wait_for(client.wait_for_replay(8), timeout=1)
+    first = asyncio.create_task(client.wait_for_replay(7))
+    second = asyncio.create_task(client.wait_for_replay(7))
+    await asyncio.sleep(0)
+    first.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await first
+    assert not second.done()
+    client._watch_started = True
+    await client._update_cache_from_event(Event(type=EventType.UPDATED, data=instance))
+    await asyncio.wait_for(second, timeout=1)
+    assert client.get_cached(7) == instance
+    transport.get_httpx_client.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_reconnect_does_not_extend_an_existing_wait_or_expire_new_waiters():
+    client = ModelInstanceClient(MagicMock())
+    client.expect_replay([7], timeout=0)
+    first = asyncio.create_task(client.wait_for_replay(7))
+    await asyncio.sleep(0)
+    client.expect_replay([7], timeout=5)
+    await asyncio.wait_for(first, timeout=1)
+    with pytest.raises(ServiceUnavailableException):
+        client.get_cached(7)
+    second = asyncio.create_task(client.wait_for_replay(7))
+    await asyncio.sleep(0)
+    assert not second.done()
+    client._watch_started = True
+    await client._update_cache_from_event(Event(type=EventType.DELETED, data={'id': 7}))
+    await asyncio.wait_for(second, timeout=1)
+    assert client.get_cached(7) is None
+
+
+@pytest.mark.asyncio
+async def test_missing_snapshot_row_does_not_delay_every_request():
+    client = ModelInstanceClient(MagicMock())
+    client.expect_replay([7], timeout=0)
+    client._watch_started = True
+    await asyncio.wait_for(client.wait_for_replay(7), timeout=1)
+    assert client.get_cached(7) is None
+    assert not client._pending_replay
 
 
 @pytest.mark.parametrize(
