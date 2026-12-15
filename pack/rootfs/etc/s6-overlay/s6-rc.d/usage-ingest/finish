@@ -1,0 +1,8 @@
+#!/command/with-contenv bash
+# shellcheck shell=bash
+# shellcheck disable=SC1091,SC1090
+SCRIPT_ROOT=/etc/s6-overlay/scripts
+source "$SCRIPT_ROOT/base.sh"
+EXIT_CODE="$1"
+EXIT_SIGNAL="$2"
+handleOptionalServiceExit "usage-ingest" "$EXIT_CODE" "$EXIT_SIGNAL"

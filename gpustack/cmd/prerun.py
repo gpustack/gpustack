@@ -31,6 +31,7 @@ from gpustack.utils.s6_services import (
     observability_services,
     log_collection_services,
     trace_storage_services,
+    usage_ingest_services,
     all_services,
     gpustack_service_name,
 )
@@ -108,6 +109,9 @@ def ports_for_services(cfg: Config) -> Dict[int, str]:
 
     if cfg.gateway_mode == GatewayModeEnum.embedded:
         gateway_services.set_ports(cfg, ports)
+
+    if cfg.usage_ingest_enabled():
+        usage_ingest_services.set_ports(cfg, ports)
 
     if use_builtin_grafana(cfg):
         observability_services.set_ports(cfg, ports)
@@ -409,6 +413,10 @@ def determine_enabled_services(
     # gateway services
     if cfg.gateway_mode == GatewayModeEnum.embedded:
         services.extend(gateway_services.all_services())
+        # The usage reports of that gateway go to their own process; nothing
+        # else has a usage-ingest service to talk to.
+        if cfg.usage_ingest_enabled():
+            services.extend(usage_ingest_services.all_services())
 
     # embedded observability
     if use_builtin_grafana(cfg):

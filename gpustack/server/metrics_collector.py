@@ -642,8 +642,14 @@ async def flush_gateway_metrics_to_db():
 async def create_or_update_model_usage(
     session: AsyncSession, metric: ModelUsage, auto_commit: bool = True
 ):
+    # The rollup row is read, incremented and written back. More than one
+    # process flushes into it -- the API server and the usage-ingest service
+    # each hold their own buffer -- so the read takes the row lock for the
+    # transaction; without it two flushes into the same cell lose one side's
+    # counts.
     current_usage = await ModelUsage.one_by_fields(
         session=session,
+        for_update=True,
         fields={
             "model_id": metric.model_id,
             "user_id": metric.user_id,
