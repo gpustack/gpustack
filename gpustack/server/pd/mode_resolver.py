@@ -50,6 +50,7 @@ from gpustack.schemas.inference_backend import (
     is_sglang_router_family,
 )
 from gpustack.schemas.models import (
+    Model,
     ModelSpecBase,
     PDCommitContext,
     PDModeEnum,
@@ -102,7 +103,8 @@ from gpustack.server.pd.role_resolution import (
     verified_native_router_bundle,
 )
 from gpustack.utils.inference_backend import merge_backend_definitions
-from gpustack.utils.gpu import group_gpu_ids_by_worker
+from gpustack.utils.gpu import group_gpu_ids_by_worker, make_gpu_id
+from gpustack.utils.gpu_config import get_gpu_labels, is_gpu_in_maintenance
 from gpustack.utils.envs import should_skip_model_evaluation
 from gpustack.utils.motor_kv_conductor import KV_CONDUCTOR_ROLE
 from gpustack.utils.pd_router_launch import has_explicit_pull_reference
@@ -1004,6 +1006,7 @@ def resolve_pd_deployment(  # noqa: C901
     conductor_platforms: Optional[Set[str]] = None,
     catalog: Any = None,
     catalog_digest: Optional[str] = None,
+    stored: Optional[Model] = None,
     _compute_available_features: bool = True,
     _populate_previews: bool = True,
 ) -> PDDeploymentResolution:
@@ -1049,7 +1052,7 @@ def resolve_pd_deployment(  # noqa: C901
             'multiple_vendors', 'Select one accelerator vendor for the group.'
         )
     try:
-        validate_roles(deployment)
+        validate_roles(deployment, stored=stored)
     except (BadRequestException, ValueError) as exc:
         detail = getattr(exc, 'message', str(exc))
         return _failed_resolution('invalid_roles', detail, params={'detail': detail})
@@ -1160,6 +1163,7 @@ def resolve_pd_deployment(  # noqa: C901
                 conductor_platforms=conductor_platforms,
                 catalog=catalog,
                 catalog_digest=digest,
+                stored=stored,
                 _compute_available_features=False,
                 _populate_previews=False,
             )
@@ -1226,6 +1230,8 @@ def _worker_accelerators(workers):
             'arm64': 'linux/arm64',
         }.get(architecture)
         for device in status.gpu_devices or []:
+            if is_gpu_in_maintenance(worker, device):
+                continue
             yield worker, device, platform
 
 
@@ -1291,13 +1297,57 @@ def _workers_for_role(
             else deployment.gpu_selector
         )
     gpu_ids = selector.gpu_ids if selector else None
+    label_selector = getattr(selector, "label_selector", None) if selector else None
     selected_names = group_gpu_ids_by_worker(gpu_ids or [])
-    return [
-        worker
-        for worker in workers
-        if (not selected_names or worker.name in selected_names)
-        and label_matching(labels or {}, worker.labels or {})
-    ]
+    matched: List[Worker] = []
+    for worker in workers:
+        if selected_names and worker.name not in selected_names:
+            continue
+        if not label_matching(labels or {}, worker.labels or {}):
+            continue
+        if role_takes_no_accelerator(deployment, role.name):
+            matched.append(worker)
+            continue
+        selected_gpu_ids = set(selected_names[worker.name]) if selected_names else None
+        status = getattr(worker, "status", None)
+        devices = getattr(status, "gpu_devices", None) if status is not None else None
+        if not devices:
+            if not label_selector and (devices is None or not selected_gpu_ids):
+                matched.append(worker)
+            continue
+        eligible = [
+            gpu
+            for gpu in devices
+            if (
+                selected_gpu_ids is None
+                or (
+                    getattr(gpu, "type", None)
+                    and getattr(gpu, "index", None) is not None
+                    and make_gpu_id(worker.name, gpu.type, gpu.index)
+                    in selected_gpu_ids
+                )
+            )
+            and not is_gpu_in_maintenance(worker, gpu)
+            and (
+                not label_selector
+                or label_matching(label_selector, get_gpu_labels(worker, gpu))
+            )
+        ]
+        if not eligible:
+            continue
+        if len(eligible) == len(devices):
+            matched.append(worker)
+        elif hasattr(worker, "model_copy") and hasattr(status, "model_copy"):
+            matched.append(
+                worker.model_copy(
+                    update={
+                        "status": status.model_copy(update={"gpu_devices": eligible})
+                    }
+                )
+            )
+        else:
+            matched.append(worker)
+    return matched
 
 
 def _shared_router_platform(workers: List[Worker]) -> Optional[str]:
@@ -1752,6 +1802,7 @@ async def load_pd_deployment_resolution(
     *,
     owner_principal_id: int,
     cluster_id: Optional[int],
+    stored: Optional[Model] = None,
     probe: Optional[PDModelProbe] = None,
     resolution_context: Optional[PDResolutionContext] = None,
     skip_remote_probes: bool = False,
@@ -1759,7 +1810,7 @@ async def load_pd_deployment_resolution(
 ) -> PDDeploymentResolution:
     """Resolve against a cluster and owner that the caller has authorized."""
     if deployment.disaggregation is None:
-        return resolve_pd_deployment(deployment, set(), {}, {})
+        return resolve_pd_deployment(deployment, set(), {}, {}, stored=stored)
     workers, catalog, backends, overrides, role_catalog = (
         await _load_resolution_workers_and_catalogs(
             session,
@@ -1838,6 +1889,7 @@ async def load_pd_deployment_resolution(
         role_catalog=role_catalog,
         router_platforms=_cpu_role_platforms(router_workers) if workers else None,
         conductor_platforms=_cpu_role_platforms(conductor_workers) if workers else None,
+        stored=stored,
         _compute_available_features=compute_available_features,
         **resolve_options,
     )

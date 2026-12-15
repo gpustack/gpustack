@@ -3,15 +3,12 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from urllib.parse import parse_qs, urlparse
 
-from fastapi import FastAPI
 from fastapi.testclient import TestClient
 import pytest
 
 from gpustack.api.auth import get_current_user
-from gpustack.api.exceptions import register_handlers
 from gpustack.api.tenant import get_tenant_context
 from gpustack.routes import resource_monitoring as routes
-from gpustack.routes.routes import management_router
 from gpustack.schemas.clusters import Cluster
 from gpustack.schemas.principals import OrgRole, PrincipalType
 from gpustack.schemas.resource_metrics import ResourceMetrics
@@ -31,7 +28,7 @@ PATHS = [
 
 
 @pytest.fixture
-def resource_api(monkeypatch):
+def resource_api(management_app, monkeypatch):
     worker, ctx = _worker(), _context()
     worker.status.gpu_devices[0].core.total = 80
     for name, value in dict(
@@ -85,12 +82,11 @@ def resource_api(monkeypatch):
     session = SimpleNamespace(
         exec=AsyncMock(return_value=SimpleNamespace(all=lambda: []))
     )
-    app = FastAPI()
-    register_handlers(app)
+    app = management_app
+    monkeypatch.setattr(app, 'dependency_overrides', {})
     app.dependency_overrides[get_current_user] = lambda: ctx.user
     app.dependency_overrides[get_tenant_context] = lambda: ctx
     app.dependency_overrides[get_session] = lambda: session
-    app.include_router(management_router)
     return SimpleNamespace(
         app=app,
         worker=worker,

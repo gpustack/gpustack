@@ -44,6 +44,7 @@ async def confirm_pd_plan(
     owner_principal_id: int,
     cluster_id: Optional[int],
     model_id: Optional[int] = None,
+    stored: Optional[Model] = None,
     probe: Optional[PDModelProbe] = None,
 ) -> PDDeploymentPlan:
     """Recompute the authorized plan under the same transaction as the write."""
@@ -55,7 +56,11 @@ async def confirm_pd_plan(
         raise ConflictException(
             message="The deployment revision changed. Refresh the PD preview."
         )
-    resolve_options = {"probe": probe} if probe is not None else {}
+    resolve_options = {}
+    if probe is not None:
+        resolve_options["probe"] = probe
+    if stored is not None:
+        resolve_options["stored"] = stored
     resolution = await load_pd_deployment_resolution(
         session,
         deployment,

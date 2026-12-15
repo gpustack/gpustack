@@ -562,7 +562,10 @@ def test_epd_does_not_inject_encoder_tp_when_the_operator_chooses_resources(
 
     draft = _draft()
     if from_selector:
-        draft.gpu_selector = GPUSelector(gpus_per_replica=2)
+        draft.gpu_selector = GPUSelector(
+            gpu_ids=["worker-1:cuda:0", "worker-1:cuda:1"],
+            gpus_per_replica=2,
+        )
     else:
         draft.run_command = "vllm serve /model --tensor-parallel-size 2"
     result = pd_mode_resolver.resolve_pd_deployment(

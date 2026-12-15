@@ -3,6 +3,7 @@ from typing import Optional, Set
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from gpustack.schemas.workers import Worker, WorkerStateEnum
+from gpustack.utils.gpu_config import is_gpu_in_maintenance
 
 
 async def cluster_vendors(session: AsyncSession, cluster_id: Optional[int]) -> Set[str]:
@@ -39,5 +40,5 @@ async def cluster_vendors(session: AsyncSession, cluster_id: Optional[int]) -> S
             if worker.status and worker.status.gpu_devices
             else []
         )
-        if device.vendor
+        if device.vendor and not is_gpu_in_maintenance(worker, device)
     }

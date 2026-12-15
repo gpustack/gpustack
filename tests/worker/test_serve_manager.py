@@ -251,26 +251,109 @@ def test_worker_allows_unbound_v23_pd_launches_unless_stale(
 
 
 @pytest.mark.parametrize(
-    "mode",
+    "member_state",
     [
-        DistributedServerCoordinateModeEnum.INITIALIZE_LATER,
-        DistributedServerCoordinateModeEnum.RUN_FIRST,
+        ModelInstanceStateEnum.PENDING,
+        ModelInstanceStateEnum.SCHEDULED,
+        ModelInstanceStateEnum.DOWNLOADING,
+        ModelInstanceStateEnum.INITIALIZING,
     ],
 )
+def test_unlaunched_follower_absence_is_not_a_failure(member_state):
+    """A follower waiting for its turn owns no workload yet.
+
+    The instance is already STARTING when the main worker publishes its ports,
+    which is exactly when the followers further down the list have not been
+    launched. A missing workload before this member's turn is not evidence of a
+    dead engine.
+    """
+    manager, clientset = _build_serve_manager(worker_id=2)
+    instance = new_model_instance(
+        1, "distributed", 1, worker_id=1, state=ModelInstanceStateEnum.STARTING
+    )
+    instance.distributed_servers = DistributedServers(
+        mode=DistributedServerCoordinateModeEnum.INITIALIZE_LATER,
+        subordinate_workers=[
+            ModelInstanceSubordinateWorker(worker_id=2, state=member_state)
+        ],
+    )
+    clientset.model_instances.list.return_value = SimpleNamespace(items=[instance])
+    with (
+        patch("gpustack.worker.serve_manager.get_workload", return_value=None),
+        patch.object(manager, "_is_provisioning", return_value=False),
+        patch.object(manager, "_append_log_diagnosis", side_effect=lambda mi, msg: msg),
+        patch.object(manager, "_start_model_instance") as start,
+        patch.object(manager, "_update_model_instance") as update,
+    ):
+        manager.sync_model_instances_state()
+
+    # Its turn has come, so the member is launched and nothing is reported.
+    start.assert_called_once()
+    update.assert_not_called()
+    assert instance.distributed_servers.subordinate_workers[0].state == member_state
+
+
 @pytest.mark.parametrize(
-    "state",
+    "member_state",
     [
+        ModelInstanceStateEnum.PENDING,
+        ModelInstanceStateEnum.SCHEDULED,
+        ModelInstanceStateEnum.DOWNLOADING,
+        ModelInstanceStateEnum.INITIALIZING,
+    ],
+)
+def test_run_first_follower_absence_is_still_a_failure(member_state):
+    """RUN_FIRST launches followers before the main worker.
+
+    Nothing waits for a turn there, so a member without a workload never ran.
+    """
+    manager, clientset = _build_serve_manager(worker_id=2)
+    instance = new_model_instance(
+        1, "distributed", 1, worker_id=1, state=ModelInstanceStateEnum.STARTING
+    )
+    instance.distributed_servers = DistributedServers(
+        mode=DistributedServerCoordinateModeEnum.RUN_FIRST,
+        subordinate_workers=[
+            ModelInstanceSubordinateWorker(worker_id=2, state=member_state)
+        ],
+    )
+    clientset.model_instances.list.return_value = SimpleNamespace(items=[instance])
+    with (
+        patch("gpustack.worker.serve_manager.get_workload", return_value=None),
+        patch.object(manager, "_is_provisioning", return_value=False),
+        patch.object(manager, "_append_log_diagnosis", side_effect=lambda mi, msg: msg),
+        patch.object(manager, "_update_model_instance") as update,
+    ):
+        manager.sync_model_instances_state()
+
+    update.assert_called_once()
+    assert (
+        instance.distributed_servers.subordinate_workers[0].state
+        == ModelInstanceStateEnum.ERROR
+    )
+
+
+@pytest.mark.parametrize(
+    "instance_state",
+    [
+        ModelInstanceStateEnum.PENDING,
         ModelInstanceStateEnum.INITIALIZING,
         ModelInstanceStateEnum.DOWNLOADING,
-        ModelInstanceStateEnum.STARTING,
-        ModelInstanceStateEnum.RUNNING,
     ],
 )
-def test_subordinate_health_check_waits_for_start(state, mode):
+def test_follower_waits_before_the_main_worker_reaches_starting(instance_state):
+    """Nothing is looked up while the main worker is still initializing.
+
+    The follower cannot be launched before the main worker publishes its ports,
+    so its absence there is not a failure to report and the lookup is not
+    performed.
+    """
     manager, clientset = _build_serve_manager(worker_id=2)
-    instance = new_model_instance(1, "distributed", 1, worker_id=1, state=state)
+    instance = new_model_instance(
+        1, "distributed", 1, worker_id=1, state=instance_state
+    )
     instance.distributed_servers = DistributedServers(
-        mode=mode,
+        mode=DistributedServerCoordinateModeEnum.INITIALIZE_LATER,
         subordinate_workers=[ModelInstanceSubordinateWorker(worker_id=2)],
     )
     clientset.model_instances.list.return_value = SimpleNamespace(items=[instance])
@@ -282,15 +365,130 @@ def test_subordinate_health_check_waits_for_start(state, mode):
     ):
         manager.sync_model_instances_state()
 
-    if mode == DistributedServerCoordinateModeEnum.INITIALIZE_LATER and state in (
-        ModelInstanceStateEnum.INITIALIZING,
-        ModelInstanceStateEnum.DOWNLOADING,
+    get.assert_not_called()
+    update.assert_not_called()
+    assert (
+        instance.distributed_servers.subordinate_workers[0].state
+        == ModelInstanceStateEnum.PENDING
+    )
+
+
+def test_launched_follower_with_missing_workload_still_fails():
+    """Once a launch is recorded, a missing workload is a real failure.
+
+    The pid is that record: the start path writes it as the process is spawned,
+    before any container exists, and the Server clears it for a new generation.
+    """
+    manager, clientset = _build_serve_manager(worker_id=2)
+    instance = new_model_instance(
+        1, "distributed", 1, worker_id=1, state=ModelInstanceStateEnum.STARTING
+    )
+    instance.distributed_servers = DistributedServers(
+        mode=DistributedServerCoordinateModeEnum.INITIALIZE_LATER,
+        subordinate_workers=[
+            ModelInstanceSubordinateWorker(
+                worker_id=2,
+                pid=4242,
+                state=ModelInstanceStateEnum.INITIALIZING,
+            )
+        ],
+    )
+    clientset.model_instances.list.return_value = SimpleNamespace(items=[instance])
+    with (
+        patch("gpustack.worker.serve_manager.get_workload", return_value=None),
+        patch.object(manager, "_is_provisioning", return_value=False),
+        patch.object(manager, "_append_log_diagnosis", side_effect=lambda mi, msg: msg),
+        patch.object(manager, "_update_model_instance") as update,
     ):
-        get.assert_not_called()
+        manager.sync_model_instances_state()
+
+    update.assert_called_once()
+    assert (
+        instance.distributed_servers.subordinate_workers[0].state
+        == ModelInstanceStateEnum.ERROR
+    )
+
+
+@pytest.mark.parametrize(
+    "instance_state",
+    [
+        ModelInstanceStateEnum.RUNNING,
+        ModelInstanceStateEnum.ERROR,
+        ModelInstanceStateEnum.UNREACHABLE,
+    ],
+)
+def test_absent_follower_past_the_start_window_is_still_a_failure(instance_state):
+    """Only the main worker's STARTING means the turn has not come yet.
+
+    A RUNNING instance has every member RUNNING, so a member that never launched
+    is an inconsistency that must surface instead of being skipped forever.
+    """
+    manager, clientset = _build_serve_manager(worker_id=2)
+    instance = new_model_instance(
+        1, "distributed", 1, worker_id=1, state=instance_state
+    )
+    instance.distributed_servers = DistributedServers(
+        mode=DistributedServerCoordinateModeEnum.INITIALIZE_LATER,
+        subordinate_workers=[
+            ModelInstanceSubordinateWorker(
+                worker_id=2, state=ModelInstanceStateEnum.INITIALIZING
+            )
+        ],
+    )
+    clientset.model_instances.list.return_value = SimpleNamespace(items=[instance])
+    with (
+        patch("gpustack.worker.serve_manager.get_workload", return_value=None),
+        patch.object(manager, "_is_provisioning", return_value=False),
+        patch.object(manager, "_append_log_diagnosis", side_effect=lambda mi, msg: msg),
+        patch.object(manager, "_update_model_instance") as update,
+    ):
+        manager.sync_model_instances_state()
+
+    if instance_state == ModelInstanceStateEnum.ERROR:
+        # An errored instance is terminal: the member is not rewritten.
         update.assert_not_called()
     else:
-        get.assert_called_once()
         update.assert_called_once()
+        assert (
+            instance.distributed_servers.subordinate_workers[0].state
+            == ModelInstanceStateEnum.ERROR
+        )
+
+
+def test_awaits_first_launch_needs_a_distributed_follower():
+    """Only an INITIALIZE_LATER member can be waiting for its turn."""
+    manager, clientset = _build_serve_manager(worker_id=2)
+    plain = new_model_instance(
+        1, "plain", 1, worker_id=1, state=ModelInstanceStateEnum.STARTING
+    )
+    assert manager._awaits_first_launch(plain) is False
+
+    delegated = new_model_instance(
+        2, "delegated", 1, worker_id=1, state=ModelInstanceStateEnum.STARTING
+    )
+    delegated.distributed_servers = DistributedServers(
+        mode=DistributedServerCoordinateModeEnum.DELEGATED,
+        subordinate_workers=[ModelInstanceSubordinateWorker(worker_id=2)],
+    )
+    assert manager._awaits_first_launch(delegated) is False
+
+    run_first = new_model_instance(
+        3, "run-first", 1, worker_id=1, state=ModelInstanceStateEnum.STARTING
+    )
+    run_first.distributed_servers = DistributedServers(
+        mode=DistributedServerCoordinateModeEnum.RUN_FIRST,
+        subordinate_workers=[ModelInstanceSubordinateWorker(worker_id=2)],
+    )
+    assert manager._awaits_first_launch(run_first) is False
+
+    member_elsewhere = new_model_instance(
+        4, "elsewhere", 1, worker_id=1, state=ModelInstanceStateEnum.STARTING
+    )
+    member_elsewhere.distributed_servers = DistributedServers(
+        mode=DistributedServerCoordinateModeEnum.INITIALIZE_LATER,
+        subordinate_workers=[ModelInstanceSubordinateWorker(worker_id=3)],
+    )
+    assert manager._awaits_first_launch(member_elsewhere) is False
 
 
 def test_sync_model_instances_state_marks_main_unreachable_when_subordinate_unreachable():

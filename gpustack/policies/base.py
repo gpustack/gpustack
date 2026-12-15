@@ -36,6 +36,12 @@ class ModelInstanceScheduleCandidate:
     # cache budget without re-fetching metadata or model weight sizes.
     estimated_vram_claim: Optional[int] = field(default=None, compare=False, repr=False)
     pretrained_config: Optional[Any] = field(default=None, compare=False, repr=False)
+    # Pool-matching GPU indexes observed per worker when scheduling without
+    # explicit gpu_indexes (gpu_type_selector). Used by locked admission to
+    # verify the requested card count still exists in the same pool.
+    eligible_gpu_indexes_by_worker: Optional[Dict[int, List[int]]] = field(
+        default=None, compare=False, repr=False
+    )
 
     def to_log_string(self) -> str:
         log_entries = [

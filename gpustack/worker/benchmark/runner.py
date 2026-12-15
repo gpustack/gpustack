@@ -183,12 +183,24 @@ def _transient_phase_arg(value: float) -> str:
     return json.dumps({"value": int(value), "mode": "requests"})
 
 
+def _skip_instance_backend_validation(backend: Optional[str]) -> bool:
+    """Return whether guidellm's GET {target}/health probe cannot reach this backend.
+
+    MindIE-Motor serves inference, management (/readiness), and health
+    (/health) on separate ports, so its inference port answers 404 to /health.
+    GPUStack has already verified instance readiness via the management port
+    before scheduling the benchmark.
+    """
+    return bool(backend and backend.casefold() == "mindie-motor")
+
+
 class BenchmarkRunner:
     _clientset: ClientSet
     _config: Config
     _benchmark: Benchmark
     _model_path: str
     _model_endpoint: str
+    _model_backend: Optional[str] = None
     _model_backend_parameters: Optional[List[str]]
     _trust_remote_code: Optional[bool] = None
     _model_name: Optional[str] = None
@@ -258,6 +270,7 @@ class BenchmarkRunner:
             self._benchmark_dir = self._config.benchmark_dir
             self._model_path = local_snapshot.resolved_path
             self._model_endpoint = f"http://{instance_snapshot.worker_ip}:{instance_snapshot.ports[0] if instance_snapshot.ports else ''}"
+            self._model_backend = instance_snapshot.backend
             self._model_backend_parameters = instance_snapshot.backend_parameters
             self._trust_remote_code = _snapshot_trust_remote_code(
                 local_snapshot, instance_snapshot
@@ -582,6 +595,11 @@ class BenchmarkRunner:
             # Explicitly apply the worker policy; the backend's own default
             # must not decide whether the gateway certificate is verified.
             backend_kwargs["verify"] = not self._progress_insecure_skip_tls_verify
+        elif _skip_instance_backend_validation(getattr(self, "_model_backend", None)):
+            # MindIE-Motor exposes /health and /readiness on separate ports;
+            # guidellm's validation only probes paths under --target, so probing
+            # the inference port returns 404 before any request is sent.
+            backend_kwargs["validate_backend"] = False
 
         # Load selection — one of three mutually-exclusive shapes, named by
         # benchmark_load_mode so the precedence lives in one place (the result

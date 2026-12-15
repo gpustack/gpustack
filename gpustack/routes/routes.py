@@ -13,6 +13,7 @@ from gpustack.routes import (
     cluster_access,
     config,
     dashboard,
+    dashboard_overview,
     debug,
     draft_models,
     gpu_devices,
@@ -42,6 +43,8 @@ from gpustack.routes import (
     openai,
     workers,
     usage,
+    usage_details,
+    usage_requests,
     resource_usage,
     resource_monitoring,
     cloud_credentials,
@@ -186,6 +189,15 @@ v1_base_router.include_router(users.me_router, prefix="/users", tags=["Users"])
 v1_base_router.include_router(users.directory_router, tags=["Users"])
 v1_base_router.include_router(api_keys.router, prefix="/api-keys", tags=["API Keys"])
 v1_base_router.include_router(usage.router, prefix="/usage", tags=["Usage"])
+# Per-request audit list over model_usage_details (+ archive). Mounted on the
+# authenticated router, but the handler is a door: it refuses anyone who
+# cannot see a whole Org's usage — an ordinary user, and a worker / cluster
+# service account — since a detail row names the API key behind each call.
+v1_base_router.include_router(usage_details.router, prefix="/usage", tags=["Usage"])
+# A user's own requests, over the same rows as the audit list. Open to every
+# user: the rows are pinned to the caller and the item carries nothing about
+# the serving side or anybody else.
+v1_base_router.include_router(usage_requests.router, prefix="/usage", tags=["Usage"])
 v1_base_router.include_router(resource_usage.router, prefix="/usage", tags=["Usage"])
 v1_base_router.include_router(
     me_orgs.router,
@@ -446,6 +458,11 @@ tenant_routers = model_routers + [
     # aggregate ``GET /dashboard``, and ``/usage`` require platform admin
     # or Org owner permissions and use the caller's tenant scope.
     {"router": dashboard.router, "prefix": "/dashboard", "tags": ["Dashboard"]},
+    {
+        "router": dashboard_overview.router,
+        "prefix": "/dashboard",
+        "tags": ["Dashboard"],
+    },
     # cluster_access GET is open to anyone who can see the cluster
     # (cluster-detail audience); POST / DELETE gate inside the
     # handler to platform admin OR cluster owner Org owner

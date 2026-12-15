@@ -140,24 +140,45 @@ def _patch_http_session(request, monkeypatch, *, response=None, error=None):
         if error is not None
         else AsyncMock(return_value=response)
     )
-    request.app.state.http_client = session
-    request.app.state.http_client_no_proxy = session
+    monkeypatch.setattr(request.app.state, "http_client", session, raising=False)
+    monkeypatch.setattr(
+        request.app.state, "http_client_no_proxy", session, raising=False
+    )
+
+
+@pytest.fixture(scope="module")
+def _native_proxy_apps(config):
+    cache = {}
+
+    def get_app(*, trace_otlp_endpoint, log_otlp_endpoint):
+        key = (trace_otlp_endpoint, log_otlp_endpoint)
+        app = cache.get(key)
+        if app is None:
+            app = create_app(
+                config.model_copy(
+                    update={
+                        "gateway_mode": GatewayModeEnum.disabled,
+                        "trace_otlp_endpoint": trace_otlp_endpoint,
+                        "log_otlp_endpoint": log_otlp_endpoint,
+                    }
+                )
+            )
+            cache[key] = app
+        return app
+
+    return get_app
 
 
 @pytest.mark.parametrize("status_code", [200, 400, None])
 @pytest.mark.parametrize("stream", [False, True])
 def test_native_request_id_matches_worker_and_access_log(
-    config, monkeypatch, caplog, status_code, stream
+    _native_proxy_apps, monkeypatch, caplog, status_code, stream
 ):
-    app = create_app(
-        config.model_copy(
-            update={
-                "gateway_mode": GatewayModeEnum.disabled,
-                "log_otlp_endpoint": "http://collector:4318/v1/logs",
-                "trace_otlp_endpoint": "collector:4317",
-            }
-        )
+    app = _native_proxy_apps(
+        trace_otlp_endpoint="collector:4317",
+        log_otlp_endpoint="http://collector:4318/v1/logs",
     )
+    monkeypatch.setattr(app, "dependency_overrides", {})
     app.dependency_overrides[get_current_user] = lambda: SimpleNamespace(id=1)
     _stub_pipeline(monkeypatch)
     returned_headers = {"x-gpustack-request-id": "upstream-id"}
@@ -222,23 +243,23 @@ def test_native_request_id_matches_worker_and_access_log(
 @pytest.mark.parametrize("trace_enabled", [False, True])
 @pytest.mark.parametrize("stream", [False, True])
 def test_public_worker_proxy_context_and_model_usage(
-    config, monkeypatch, trace_enabled, stream
+    _native_proxy_apps, monkeypatch, trace_enabled, stream
 ):
     monkeypatch.delenv("GPUSTACK_RUN_DIR", raising=False)
-    app = create_app(
-        config.model_copy(
-            update={
-                "gateway_mode": GatewayModeEnum.disabled,
-                "trace_otlp_endpoint": "collector:4317" if trace_enabled else None,
-                "log_otlp_endpoint": None,
-            }
-        )
+    app = _native_proxy_apps(
+        trace_otlp_endpoint="collector:4317" if trace_enabled else None,
+        log_otlp_endpoint=None,
     )
+    monkeypatch.setattr(app, "dependency_overrides", {})
     exporter = InMemorySpanExporter()
     provider = TracerProvider(shutdown_on_exit=False)
     provider.add_span_processor(SimpleSpanProcessor(exporter))
-    if trace_enabled:
-        app.state.inference_tracer = provider.get_tracer(__name__)
+    monkeypatch.setattr(
+        app.state,
+        "inference_tracer",
+        provider.get_tracer(__name__) if trace_enabled else None,
+        raising=False,
+    )
 
     async def authenticate(request: Request):
         user = SimpleNamespace(id=1)

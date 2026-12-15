@@ -35,6 +35,7 @@ from gpustack.worker.backends.base import (
     InferenceServer,
     is_ascend,
     is_ascend_310p,
+    is_ascend_a5,
     read_lora_max_rank,
     _parse_image_cuda_version,
 )
@@ -3386,6 +3387,36 @@ def test_is_ascend_310p(name, devices, expected):
     "name, devices, expected",
     [
         ("no device selected", [], False),
+        ("single Ascend950PR", [_gpu("ascend", "Ascend950PR")], True),
+        (
+            "several A5",
+            [_gpu("ascend", "Ascend950PR"), _gpu("ascend", "Ascend950DT")],
+            True,
+        ),
+        ("Ascend but not A5", [_gpu("ascend", "Ascend910B4")], False),
+        ("Ascend 310P", [_gpu("ascend", "Ascend310P1")], False),
+        ("NVIDIA", [_gpu("nvidia")], False),
+        (
+            "A5 mixed with another Ascend generation",
+            [_gpu("ascend", "Ascend950PR"), _gpu("ascend", "Ascend910B4")],
+            False,
+        ),
+        (
+            "Ascend with missing arch_family",
+            [_gpu("ascend", None)],
+            False,
+        ),
+    ],
+)
+def test_is_ascend_a5(name, devices, expected):
+    actual = is_ascend_a5(devices)
+    assert actual == expected, f"case {name} expected {expected}, but got {actual}"
+
+
+@pytest.mark.parametrize(
+    "name, devices, expected",
+    [
+        ("no device selected", [], False),
         ("single Ascend", [_gpu("ascend", "Ascend910B4")], True),
         (
             "several Ascend",
@@ -4744,11 +4775,14 @@ def test_sglang_smg_mode_uses_effective_parallelism(parameters, expected):
         ),
     ],
 )
-def test_sglang_smg_policy_is_native_and_nonmutating(parameters, expected, policy):
+@pytest.mark.parametrize('router_version', [None, '0.3.2', '0.3.2+v0.1.0.ppu2.2.0'])
+def test_sglang_smg_policy_is_native_and_nonmutating(
+    parameters, expected, policy, router_version
+):
     from gpustack.worker.backends.sglang import split_sglang_smg_parameters
 
     original = list(parameters)
-    assert split_sglang_smg_parameters(parameters, {'sglang-router': '0.3.2'}) == (
+    assert split_sglang_smg_parameters(parameters, router_version) == (
         expected,
         policy,
     )
@@ -4775,28 +4809,64 @@ def test_sglang_policy_preserves_opaque_values(value, tokenized):
     ]
     original = list(parameters)
     kwargs = {'tokenized': True} if tokenized else {}
-    assert split_sglang_smg_parameters(
-        parameters, {'sglang-router': '0.3.2'}, **kwargs
-    ) == (['--dp=4', native], 'manual')
+    assert split_sglang_smg_parameters(parameters, '0.3.2', **kwargs) == (
+        ['--dp=4', native],
+        'manual',
+    )
     assert parameters == original
 
 
 @pytest.mark.parametrize(
-    'parameters,dependencies',
+    'parameters,router_version',
     [
-        (['--policy'], {'sglang-router': '0.3.2'}),
-        (['--policy='], {'sglang-router': '0.3.2'}),
-        (['--policy', '--dp=4'], {'sglang-router': '0.3.2'}),
-        (['--policy=consistent_hashing'], {'sglang-router': '0.3.2'}),
-        ([], None),
-        ([], {'sglang-router': '0.5.0'}),
+        (['--policy'], '0.3.2'),
+        (['--policy='], '0.3.2'),
+        (['--policy', '--dp=4'], '0.3.2'),
+        (['--policy=consistent_hashing'], '0.3.2'),
+        (['--policy=consistent_hashing'], None),
+        ([], '0.5.0'),
+        ([], '0.3.2rc1'),
+        ([], '0.3.2.post1'),
+        ([], 'unknown'),
+        ([], ''),
     ],
 )
-def test_sglang_smg_policy_rejects_unknown_capabilities(parameters, dependencies):
+def test_sglang_smg_policy_rejects_invalid_policy_or_router_version(
+    parameters, router_version
+):
     from gpustack.worker.backends.sglang import split_sglang_smg_parameters
 
     with pytest.raises(ValueError):
-        split_sglang_smg_parameters(parameters, dependencies)
+        split_sglang_smg_parameters(parameters, router_version)
+
+
+@pytest.mark.parametrize(
+    'dependencies,expected,error',
+    [
+        (None, None, None),
+        ({'sglang-router': '0.3.2'}, '0.3.2', None),
+        ({'sglang-router': '0.3.2+v0.1.0.ppu2.2.0'}, '0.3.2', None),
+        ({}, None, 'does not include sglang-router'),
+        (
+            {'sglang': '1.0.0', 'torch': '2.14.1+cu130'},
+            None,
+            'does not include sglang-router',
+        ),
+        ({'sglang-router': None}, None, 'does not include sglang-router'),
+        ({'sglang-router': '0.5.0'}, None, "declares '0.5.0'"),
+        ({'sglang-router': '0.3.2rc1'}, None, "declares '0.3.2rc1'"),
+    ],
+)
+def test_resolve_sglang_smg_router_version_handles_probed_and_unprobed_metadata(
+    dependencies, expected, error
+):
+    from gpustack.worker.backends.sglang import resolve_sglang_smg_router_version
+
+    if error is not None:
+        with pytest.raises(ValueError, match=error):
+            resolve_sglang_smg_router_version(dependencies)
+    else:
+        assert resolve_sglang_smg_router_version(dependencies) == expected
 
 
 def test_resolved_image_capabilities_follow_selected_runner_and_reset(monkeypatch):
@@ -4869,7 +4939,7 @@ def _managed_sglang_backend(worker_id=1):
             )
         ]
     backend._worker = types.SimpleNamespace(id=worker_id, ip=f'10.0.0.{worker_id}')
-    backend._smg_image_dependencies = {'sglang-router': '0.3.2'}
+    backend._smg_router_version = '0.3.2'
     backend._get_configured_resources = lambda: {'nvidia.com/gpu': '0'}
     backend._get_configured_mounts = lambda: []
     backend._get_configured_ports = lambda: []
@@ -4947,19 +5017,19 @@ def test_managed_sglang_prepares_engine_and_primary_cpu_smg(
     assert pickle.loads(pickle.dumps((manifests, plans)))[0] == manifests
 
 
-@pytest.mark.parametrize('dependencies', [None, {}, {'sglang-router': 'unknown'}])
-def test_managed_sglang_preparation_rejects_unknown_image_capability(
-    monkeypatch, dependencies
+@pytest.mark.parametrize('router_version', ['unknown', '0.5.0'])
+def test_managed_sglang_preparation_rejects_unsupported_router_version(
+    monkeypatch, router_version
 ):
     backend = _managed_sglang_backend()
     backend._model.backend = 'vendor-sglang'
     backend._backend_family = BackendEnum.SGLANG
-    backend._smg_image_dependencies = dependencies
+    backend._smg_router_version = router_version
     monkeypatch.setattr(
         'gpustack.worker.backends.sglang.create_workload',
         lambda *args: pytest.fail('preparer created runtime'),
     )
-    with pytest.raises(ValueError, match='trusted'):
+    with pytest.raises(ValueError, match='SGLang SMG requires sglang-router 0.3.2'):
         backend._create_workload(
             backend._model_instance.get_deployment_metadata(1),
             ['sglang', 'serve'],
@@ -4969,6 +5039,118 @@ def test_managed_sglang_preparation_rejects_unknown_image_capability(
             'unknown-image',
         )
     backend._workload_plan_callback.assert_not_called()
+
+
+def test_managed_sglang_starts_dpa_with_custom_image_without_metadata(
+    config, monkeypatch
+):
+    backend = _managed_sglang_backend()
+    backend._model.image_name = 'vendor/sglang:ppu'
+    backend._model.backend_parameters = ['--enable-dp-attention', '--dp-size=8']
+    backend._model_spec = backend._model
+    backend._model_path = '/models/sg'
+    backend._config = config
+    backend._fallback_registry = None
+    backend.inference_backend = None
+    mi = backend._model_instance
+    mi.named_ports.update(
+        _sglang_connecting=PortBand(base=40001, count=14),
+        _sglang_smg_api=PortBand(base=40015),
+        _sglang_smg_metrics=PortBand(base=40016),
+    )
+    mi.ports = list(range(40000, 40017))
+    backend._get_configured_env = lambda **kwargs: {}
+    backend._get_serving_command_script = lambda env: None
+    backend._derive_max_model_len = lambda: None
+    backend._get_model_architecture = lambda: []
+    backend._get_selected_gpu_devices = lambda: []
+    backend._update_model_instance = lambda *args, **kwargs: None
+    monkeypatch.setattr(
+        'gpustack.worker.backends.sglang.create_workload',
+        lambda *args: pytest.fail('preparer created runtime'),
+    )
+
+    backend._start()
+
+    (engine, _), (engine_plan, router_plan) = (
+        backend._workload_plan_callback.call_args.args
+    )
+    assert engine.component.dp_size == 8
+    assert engine.component.image == 'vendor/sglang:ppu'
+    assert engine.component.router_version is None
+    argv = engine_plan.containers[0].execution.command
+    assert '--enable-dp-attention' in argv
+    assert '--dp-size=8' in argv
+    assert router_plan.containers[0].image == engine.component.image
+    assert '--dp-aware' in router_plan.containers[0].execution.args
+
+
+@pytest.mark.parametrize(
+    'image,dependencies,expected_router_version,error',
+    [
+        (
+            'gpustack/runner:hggc13.0-sglang0.5.23',
+            {
+                'sglang': '0.5.23+v0.1.0.ppu2.2.1',
+                'sglang-router': '0.3.2+v0.1.0.ppu2.2.0',
+            },
+            '0.3.2',
+            None,
+        ),
+        (
+            'gpustack/runner:cuda13.0-sglang1.0.0',
+            {'sglang': '1.0.0', 'torch': '2.14.1+cu130'},
+            None,
+            'does not include sglang-router',
+        ),
+    ],
+)
+def test_managed_sglang_start_validates_probed_runner_router_metadata(
+    config, monkeypatch, image, dependencies, expected_router_version, error
+):
+    backend = _managed_sglang_backend()
+    backend._model.image_name = None
+    backend._model.backend_parameters = ['--enable-dp-attention', '--dp-size=8']
+    backend._model_spec = backend._model
+    backend._model_path = '/models/sg'
+    backend._config = config
+    backend._fallback_registry = None
+    backend.inference_backend = None
+    mi = backend._model_instance
+    mi.named_ports.update(
+        _sglang_connecting=PortBand(base=40001, count=14),
+        _sglang_smg_api=PortBand(base=40015),
+        _sglang_smg_metrics=PortBand(base=40016),
+    )
+    mi.ports = list(range(40000, 40017))
+    backend._get_configured_env = lambda **kwargs: {}
+    backend._get_serving_command_script = lambda env: None
+    backend._derive_max_model_len = lambda: None
+    backend._get_model_architecture = lambda: []
+    backend._get_selected_gpu_devices = lambda: []
+    backend._update_model_instance = lambda *args, **kwargs: None
+
+    def _resolve_image(*_args, **_kwargs):
+        backend._resolved_image_dependencies = dict(dependencies)
+        return image, None
+
+    backend._resolve_image = _resolve_image
+    monkeypatch.setattr(
+        'gpustack.worker.backends.sglang.create_workload',
+        lambda *args: pytest.fail('preparer created runtime'),
+    )
+
+    if error is not None:
+        with pytest.raises(ValueError, match=error):
+            backend._start()
+        backend._workload_plan_callback.assert_not_called()
+        return
+
+    backend._start()
+    (engine, _), (_, router_plan) = backend._workload_plan_callback.call_args.args
+    assert engine.component.image == image
+    assert engine.component.router_version == expected_router_version
+    assert router_plan.containers[0].image == image
 
 
 @pytest.mark.parametrize(
@@ -6511,11 +6693,13 @@ def test_community_sglang_start_preserves_version_image_and_command(
     if managed:
         server._model.backend_parameters.append("--dp=2")
         server._model_instance.distributed_servers = DistributedServers(workloads=[])
-        with pytest.raises(ValueError, match="trusted sglang-router 0.3.2"):
-            server._start()
-        assert server._resolved_image_dependencies is None
-        server._create_workload.assert_not_called()
-        return
+        server._model_instance.ports = [4000, 4001, 4002, 4003]
+        server._model_instance.named_ports = {
+            '_sglang_engine_api': PortBand(base=4000),
+            '_sglang_connecting': PortBand(base=4001),
+            '_sglang_smg_api': PortBand(base=4002),
+            '_sglang_smg_metrics': PortBand(base=4003),
+        }
 
     server._start()
 
@@ -6524,8 +6708,8 @@ def test_community_sglang_start_preserves_version_image_and_command(
     assert workload["command"] == ["vendor-wrapper", "serve"]
     args = workload["command_args"]
     assert args[:4] == ["--model-path", "/models/llm", "--config", "vendor config"]
-    assert args[-7:] == [
-        "--dtype=float16",
+    assert args[args.index("--dtype=float16") :] == [
+        *server._model.backend_parameters,
         "--host",
         "192.168.50.10",
         "--port",
@@ -6704,6 +6888,21 @@ def test_sglang_inherits_shared_ascend_and_distributed_env(monkeypatch, is_distr
         assert "HCCL_SOCKET_IFNAME" not in env
         assert "GLOO_SOCKET_IFNAME" not in env
         assert "TP_SOCKET_IFNAME" not in env
+
+
+@pytest.mark.parametrize("arch_family", ["Ascend950PR", "Ascend950DT"])
+def test_set_ascend_env_skips_aiv_expansion_on_ascend_a5(arch_family):
+    server = _StubServer.__new__(_StubServer)
+    server._get_selected_gpu_devices = lambda: [_gpu("ascend", arch_family)]
+
+    env: dict[str, str] = {}
+    server._set_ascend_env(env)
+    assert env["HCCL_EXEC_TIMEOUT"] == "0"
+    assert "HCCL_OP_EXPANSION_MODE" not in env
+
+    explicit_env = {"HCCL_OP_EXPANSION_MODE": "AIV"}
+    server._set_ascend_env(explicit_env)
+    assert explicit_env["HCCL_OP_EXPANSION_MODE"] == "AIV"
 
 
 @pytest.mark.parametrize("engine", _ENGINE_SETUP)

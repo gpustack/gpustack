@@ -456,6 +456,16 @@ async def record_model_usage(
         completed_at=int(now.timestamp() * 1000),
         ttft_ms=ttft_ms,
         request_id=getattr(request.state, "inference_request_id", None),
+        # The middleware knows the path outright; the operation above is its
+        # classification, and the path is what gets stored as the fact. Read
+        # like the state attributes beside it: a caller may hand over a
+        # request that carries neither, and neither is worth losing the row.
+        request_path=getattr(getattr(request, "url", None), "path", None),
+        # Upper-cased here too: ASGI passes the method through as sent, and
+        # the stored form is upper-case whatever the caller wrote.
+        request_method=(
+            request.method.upper() if getattr(request, "method", None) else None
+        ),
         user_id=user.id if user is not None else None,
         model_id=model.id,
         model_route_id=getattr(request.state, "model_route_id", None),

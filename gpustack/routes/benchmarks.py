@@ -1,5 +1,6 @@
 from sqlmodel import col
 import asyncio
+import logging
 import math
 import re
 import yaml
@@ -73,7 +74,11 @@ from gpustack.schemas.benchmark import (
     SLO_THRESHOLDS,
     SYNTHETIC_DATASETS,
     Benchmark,
+    BenchmarkConfig,
+    BenchmarkConfigBase,
     BenchmarkCreate,
+    BenchmarkImport,
+    BenchmarkTargetReference,
     BenchmarkFullPublic,
     BenchmarkListParams,
     BenchmarkLoadTypeEnum,
@@ -143,7 +148,10 @@ from gpustack.monitoring.benchmarks import (
     load_benchmark_history,
     verify_benchmark_run,
 )
+from sqlalchemy.exc import IntegrityError, StatementError
 from sqlalchemy.orm import defer
+
+logger = logging.getLogger(__name__)
 
 MAX_EXPORT_RECORDS = 20
 MIN_STAGE_REQUEST_RATE = 0.001
@@ -1523,27 +1531,99 @@ async def create_benchmark(
     benchmark_in: BenchmarkCreate,
     request: Request,
 ):
-    existing = await Benchmark.one_by_field(session, "name", benchmark_in.name)
-    if existing:
-        raise AlreadyExistsException(
-            message=f"Benchmark with name '{benchmark_in.name}' already exists."
+    return (await _create_benchmarks(session, ctx, [benchmark_in], request))[0]
+
+
+@router.post("/import-config", response_model=List[BenchmarkPublic])
+async def import_benchmark_configs(
+    session: SessionDep,
+    ctx: TenantContextDep,
+    configs: BenchmarkImport | List[BenchmarkImport],
+    request: Request,
+):
+    """Create a batch atomically with an explicit destination for each config."""
+    items = configs if isinstance(configs, list) else [configs]
+    if not 1 <= len(items) <= MAX_EXPORT_RECORDS:
+        raise BadRequestException(
+            message=f"Import between 1 and {MAX_EXPORT_RECORDS} configurations."
+        )
+    return await _create_benchmarks(
+        session, ctx, [item.to_create() for item in items], request
+    )
+
+
+def _is_benchmark_name_conflict(exc: IntegrityError) -> bool:
+    # SQLAlchemy chains the original asyncpg error with its constraint metadata.
+    original = exc.orig
+    cause = getattr(original, "__cause__", None) or original
+    if getattr(cause, "sqlstate", None) == "23505":
+        return getattr(cause, "constraint_name", None) == "ix_benchmarks_name"
+
+    # asyncmy reports the key at the end of the duplicate-entry message,
+    # optionally qualified by the table name.
+    args = getattr(original, "args", ())
+    return (
+        len(args) == 2
+        and args[0] == 1062
+        and re.search(r"['`](?:benchmarks\.)?ix_benchmarks_name['`]$", str(args[1]))
+        is not None
+    )
+
+
+async def _create_benchmarks(
+    session: SessionDep,
+    ctx: TenantContext,
+    inputs: Sequence[BenchmarkCreate],
+    request: Request,
+) -> List[Benchmark]:
+    pending = []
+    seen_names = set()
+    for benchmark_in in inputs:
+        name = benchmark_in.name
+        normalized_name = name.casefold()
+        if normalized_name in seen_names:
+            raise AlreadyExistsException(
+                message=f"Duplicate benchmark name '{name}' in this batch."
+            )
+        seen_names.add(normalized_name)
+        if await Benchmark.one_by_field(session, "name", name):
+            raise AlreadyExistsException(
+                message=f"Benchmark with name '{name}' already exists."
+            )
+        pending.append(
+            await validate_and_mutate_benchmark_in(session, benchmark_in, ctx, request)
         )
 
-    mutated = await validate_and_mutate_benchmark_in(
-        session, benchmark_in, ctx, request
-    )
+    created = []
     try:
-        benchmark = await Benchmark.create(session, mutated, auto_commit=False)
-        enroll_archive(session, benchmark)
+        for mutated in pending:
+            benchmark = await Benchmark.create(session, mutated, auto_commit=False)
+            enroll_archive(session, benchmark)
+            created.append(benchmark)
         await session.commit()
-        await session.refresh(benchmark)
-    except Exception:
+        for benchmark in created:
+            await session.refresh(benchmark)
+    except HTTPException:
+        await session.rollback()
+        raise
+    except Exception as exc:
+        if isinstance(exc, StatementError):
+            # Bound parameters can contain credentials from the benchmark environment.
+            exc.hide_parameters = True
+        if isinstance(exc, IntegrityError) and _is_benchmark_name_conflict(exc):
+            await session.rollback()
+            raise AlreadyExistsException(
+                message="One of the submitted benchmark names already exists."
+            ) from None
+        logger.exception(
+            "Failed to create benchmarks (%d of %d staged)", len(created), len(pending)
+        )
         await session.rollback()
         raise InternalServerErrorException(
             message='Failed to create benchmark'
         ) from None
 
-    return benchmark
+    return created
 
 
 @router.put(
@@ -1982,12 +2062,9 @@ async def get_benchmark_logs(  # noqa: C901
         )
 
 
-@router.post("/export")
-async def export_benchmarks(
-    session: SessionDep,
-    ctx: TenantContextDep,
-    ids: list[int],
-):
+async def _benchmarks_for_export(
+    session: SessionDep, ctx: TenantContext, ids: List[int], *, include_raw: bool
+) -> Sequence[Benchmark]:
     if not ids:
         raise BadRequestException(message="No benchmark ids provided.")
 
@@ -1996,6 +2073,53 @@ async def export_benchmarks(
             message=f"Export up to {MAX_EXPORT_RECORDS} records at most."
         )
 
+    extra_conditions = [
+        col(Benchmark.id).in_(ids),
+        *tenant_list_conditions(ctx, Benchmark),
+    ]
+    return await Benchmark.all_by_fields(
+        session,
+        fields={},
+        extra_conditions=extra_conditions,
+        options=None if include_raw else [defer(Benchmark.raw_metrics)],
+    )
+
+
+@router.post(
+    "/export-config",
+    response_model=List[BenchmarkConfig],
+    response_model_exclude_none=True,
+)
+async def export_benchmark_configs(
+    session: SessionDep, ctx: TenantContextDep, ids: List[int]
+) -> List[BenchmarkConfig]:
+    """Export reusable workload settings and display-only source names as JSON."""
+    benchmarks = await _benchmarks_for_export(session, ctx, ids, include_raw=False)
+    configs = []
+    for benchmark in benchmarks:
+        fields = {
+            name: getattr(benchmark, name) for name in BenchmarkConfigBase.model_fields
+        }
+        if fields["target_mode"] is None:
+            fields["target_mode"] = BenchmarkTargetModeEnum.INSTANCE
+        if benchmark.env is not None:
+            fields["env"] = sanitize_env(benchmark.env) or None
+        source = BenchmarkTargetReference(
+            model_name=benchmark.model_name,
+            model_instance_name=benchmark.model_instance_name,
+            route_name=benchmark.snapshot.route_name if benchmark.snapshot else None,
+        )
+        configs.append(BenchmarkConfig(**fields, source=source))
+    return configs
+
+
+@router.post("/export")
+async def export_benchmarks(
+    session: SessionDep,
+    ctx: TenantContextDep,
+    ids: list[int],
+):
+    benchmarks = await _benchmarks_for_export(session, ctx, ids, include_raw=True)
     exclude_fields = [
         "id",
         "run_id",
@@ -2011,13 +2135,6 @@ async def export_benchmarks(
         "state",
         "deleted_at",
     ]
-    extra_conditions = [
-        col(Benchmark.id).in_(ids),
-        *tenant_list_conditions(ctx, Benchmark),
-    ]
-    benchmarks: Sequence[Benchmark] = await Benchmark.all_by_fields(
-        session, fields={}, extra_conditions=extra_conditions
-    )
     image_ids = [b.id for b in benchmarks if b.dataset_name == DATASET_IMAGE_TEXT]
     image_stages: Dict[int, list[dict]] = defaultdict(list)
     if image_ids:

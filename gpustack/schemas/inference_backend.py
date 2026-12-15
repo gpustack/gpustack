@@ -77,6 +77,7 @@ class ContainerEnvConfig(BaseModel):
     user: Optional[int] = None
     group: Optional[int] = None
     shm_size_gib: float = 10.0
+    shm_size_explicit: bool = False
 
 
 class VersionConfig(BaseModel):

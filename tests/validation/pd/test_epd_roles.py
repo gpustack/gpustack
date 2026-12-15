@@ -147,7 +147,10 @@ def test_encoder_replicas_follow_the_gpu_selector():
 
     subject = _epd()
     subject.roles[0].replicas = 2
-    subject.roles[0].gpu_selector = GPUSelector(gpus_per_replica=2)
+    subject.roles[0].gpu_selector = GPUSelector(
+        gpu_ids=["worker-1:cuda:0", "worker-1:cuda:1"],
+        gpus_per_replica=2,
+    )
     validate_roles(subject)
 
 

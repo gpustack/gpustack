@@ -26,7 +26,12 @@ from gpustack.utils.command import (
     format_backend_parameters,
 )
 from gpustack.utils.envs import sanitize_env
-from gpustack.worker.backends.base import InferenceServer, is_ascend_310p
+from gpustack.utils.runtime import set_container_rdma
+from gpustack.worker.backends.base import (
+    InferenceServer,
+    is_ascend_310p,
+    is_ascend_a5,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -1606,9 +1611,13 @@ class AscendMindIEServer(InferenceServer):
             env["HCCL_RDMA_PCIE_DIRECT_POST_NOSTRICT"] = env.pop(
                 "HCCL_RDMA_PCIE_DIRECT_POST_NOSTRICT", "TRUE"
             )
-            if not is_ascend_310p(self._get_selected_gpu_devices()):
+            selected_devices = self._get_selected_gpu_devices()
+            if not is_ascend_310p(selected_devices):
                 env["HCCL_EXEC_TIMEOUT"] = env.pop("HCCL_EXEC_TIMEOUT", "0")
-                env["HCCL_OP_EXPANSION_MODE"] = env.pop("HCCL_OP_EXPANSION_MODE", "AIV")
+                if not is_ascend_a5(selected_devices):
+                    env["HCCL_OP_EXPANSION_MODE"] = env.pop(
+                        "HCCL_OP_EXPANSION_MODE", "AIV"
+                    )
             # NB(thxCode): For deterministic calculation, needs the following environment variables.
             # LCCL_DETERMINISTIC=1
             # ATB_WORKSPACE_MEM_ALLOC_GLOBAL=1
@@ -1911,6 +1920,13 @@ class AscendMindIEServer(InferenceServer):
             files=config_files,
             ports=ports,
         )
+        if self._should_enable_rdma(resources):
+            set_container_rdma(run_container)
+
+        host_ipc = self._host_ipc_enabled()
+        shm_size = self._resolve_shm_size(
+            container_config, resources, host_ipc=host_ipc
+        )
 
         logger.info(
             f"Creating Ascend MindIE container workload: {deployment_metadata.name}"
@@ -1920,6 +1936,8 @@ class AscendMindIEServer(InferenceServer):
             f"command: [{' '.join(command) if command else ''}], "
             f"arguments: [{' '.join(command_args)}], "
             f"ports: [{','.join([str(port.internal) for port in ports])}], "
+            f"shm_size: {self._format_shm_size_for_log(shm_size, host_ipc)}, "
+            f"host_ipc: {host_ipc}, "
             f"envs(inconsistent input items mean unchangeable):{os.linesep}"
             f"{os.linesep.join(f'{k}={v}' for k, v in sorted(sanitize_env(env).items()))}"
         )
@@ -1927,8 +1945,8 @@ class AscendMindIEServer(InferenceServer):
         workload_plan = WorkloadPlan(
             name=deployment_metadata.name,
             host_network=True,
-            host_ipc=self._host_ipc_enabled(),
-            shm_size=int(container_config.shm_size_gib * (1 << 30)),
+            host_ipc=host_ipc,
+            shm_size=shm_size,
             containers=[run_container],
             run_as_user=container_config.user,
             run_as_group=container_config.group,

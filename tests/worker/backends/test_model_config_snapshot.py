@@ -9,12 +9,14 @@ import pytest
 from gpustack.schemas.inference_backend import InferenceBackend
 from gpustack.schemas.models import (
     BackendEnum,
+    DistributedServerCoordinateModeEnum,
     DistributedServers,
     Model,
     ModelConfigSnapshot,
     ModelInstance,
     ModelInstancePublic,
     ModelInstanceStateEnum,
+    ModelInstanceSubordinateWorker,
     RoleSpec,
     SourceEnum,
     role_effective_model,
@@ -209,6 +211,36 @@ def test_model_read_failure_still_aborts_initialization(monkeypatch, config):
     update = client.model_instances.update.call_args.kwargs["model_update"]
     assert update.state == ModelInstanceStateEnum.ERROR
     assert "Model unavailable" in update.state_message
+
+
+def test_follower_initialization_failure_reports_only_its_own_member(
+    monkeypatch, config
+):
+    """One follower's failure must not be written to the shared instance row.
+
+    That row drives the whole group: recording a follower's failure there fails
+    every other node and names the wrong owner. The follower has its own entry.
+    """
+    instance, client, _ = _startup(monkeypatch, config, worker_id=2)
+    instance.distributed_servers = DistributedServers(
+        mode=DistributedServerCoordinateModeEnum.INITIALIZE_LATER,
+        subordinate_workers=[
+            ModelInstanceSubordinateWorker(worker_id=2, worker_name="worker-2")
+        ],
+    )
+    client.model_instances.get.return_value = instance
+    client.models.get.side_effect = RuntimeError("Model unavailable")
+
+    with pytest.raises(SystemExit) as error:
+        VLLMServer(client, instance, config, 2, InferenceBackend(backend_name="vllm"))
+
+    assert error.value.code == 1
+    update = client.model_instances.update.call_args.kwargs["model_update"]
+    assert update.state == ModelInstanceStateEnum.STARTING
+    member = update.distributed_servers.subordinate_workers[0]
+    assert member.worker_id == 2
+    assert member.state == ModelInstanceStateEnum.ERROR
+    assert "Model unavailable" in member.state_message
 
 
 @pytest.mark.parametrize("failure_stage", ["read", "write"])

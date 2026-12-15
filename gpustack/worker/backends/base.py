@@ -1,4 +1,5 @@
 import logging
+import math
 import os
 import re
 import sys
@@ -94,6 +95,8 @@ from gpustack.utils.model_config import (
     safe_pretrained_config_from_dict,
 )
 from gpustack.utils.profiling import time_decorator
+from gpustack.utils.resource_usage import parse_quantity_to_mib
+from gpustack.utils.unit import BYTES_TO_GIB, BYTES_TO_MIB, byte_to_gib
 from gpustack.utils import platform
 from gpustack.observability.trace_proxy import configure_engine_trace_proxy_env
 from gpustack.utils.version import pick_runtime_version
@@ -120,6 +123,31 @@ PD_CONFIGURATION_CHANGED_MESSAGE = (
 # has to mean that rather than falling back to this server's.
 _INHERIT = object()
 lock = threading.Lock()
+
+DEFAULT_SHM_SIZE_GIB = 10.0
+DEFAULT_SHM_SIZE_RAM_RATIO = 0.5
+
+
+def _is_finite_number(value: object) -> bool:
+    """Return True for finite int/float values, excluding booleans."""
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(value)
+    )
+
+
+def _parse_positive_shm_size_gib(raw: Optional[str]) -> Optional[float]:
+    """Parse a positive finite GiB value that converts to at least one byte."""
+    if raw is None or not str(raw).strip():
+        return None
+    try:
+        value = float(raw)
+    except (ValueError, TypeError):
+        return None
+    if math.isfinite(value) and value > 0 and int(value * BYTES_TO_GIB) > 0:
+        return value
+    return None
 
 
 class ModelInstanceStateError(Exception):
@@ -216,6 +244,20 @@ def _normalize_param_format(
 #   - Cache token details require MindIE >= 2.3.0, GPUStack does not auto-inject any cache-related flag for MindIE.
 
 
+def _reporting_worker_id(server) -> Optional[int]:
+    """Whose member entry a state report from this server owns.
+
+    The constructor records the launch worker before anything that can raise,
+    so a report still has an owner when resolving `worker` from the Server did
+    not succeed.
+    """
+    launch_worker_id = getattr(server, "_launch_worker_id", None)
+    if launch_worker_id is not None:
+        return launch_worker_id
+    worker = getattr(server, "_worker", None)
+    return getattr(worker, "id", None)
+
+
 class InferenceServer(ABC):
     _backend_family: Optional[str] = None
     _model_path: Optional[str] = None
@@ -261,6 +303,11 @@ class InferenceServer(ABC):
         setup_logging(debug=cfg.debug)
         setup_runtime_logging()
         set_global_config(cfg)
+
+        # The launch worker id is recorded before anything that can raise, so a
+        # failure report still knows whose member entry it owns. `self._worker`
+        # is resolved from the Server and may not be available yet.
+        self._launch_worker_id = worker_id
 
         try:
             self._clientset = clientset
@@ -339,11 +386,20 @@ class InferenceServer(ABC):
             error_message = f"Failed to initialize: {e}"
             logger.error(error_message)
             try:
-                patch_dict = {
-                    "state_message": error_message,
-                    "state": ModelInstanceStateEnum.ERROR,
-                }
-                self._update_model_instance(mi.id, **patch_dict)
+                # A follower owns only its own entry in `distributed_servers`.
+                # Writing the shared instance row instead would fail the whole
+                # group and name the wrong owner. The worker id comes from this
+                # constructor's argument, which is set before anything above
+                # can raise; `self._worker` is read from the Server and may not
+                # be resolved yet.
+                if mi.worker_id == worker_id:
+                    patch_dict = {
+                        "state_message": error_message,
+                        "state": ModelInstanceStateEnum.ERROR,
+                    }
+                    self._update_model_instance(mi.id, **patch_dict)
+                else:
+                    self._update_subordinate_worker_error(error_message)
             except Exception as ue:
                 logger.error(f"Failed to update model instance: {ue}")
             sys.exit(1)
@@ -370,6 +426,14 @@ class InferenceServer(ABC):
                 data = current.model_dump()
         state = data["state"]
         if state == ModelInstanceStateEnum.ERROR:
+            # Record the reason the wait stopped; the raised error carries no
+            # message, so without this line the exit is unexplained in the log.
+            logger.warning(
+                "Model instance %s is ERROR while waiting for STARTING on worker %s: %s",
+                self._model_instance.name,
+                self._worker.id,
+                data.get("state_message") or "no message",
+            )
             raise ModelInstanceStateError()
         # The instance is already past STARTING, which it will not re-enter
         # without a new launch. While this process is alive the worker skips
@@ -497,7 +561,7 @@ class InferenceServer(ABC):
             return self._clientset.model_instances.report_workloads(
                 id=id,
                 report=build_member_state_report(
-                    self._model_instance, self._worker.id, **kwargs
+                    self._model_instance, _reporting_worker_id(self), **kwargs
                 ),
             )
         mi_public = self._clientset.model_instances.get(id=id)
@@ -570,7 +634,7 @@ class InferenceServer(ABC):
             (
                 i
                 for i, sw in enumerate(mi.distributed_servers.subordinate_workers)
-                if sw.worker_id == self._worker.id
+                if sw.worker_id == _reporting_worker_id(self)
             ),
         )
         mi.distributed_servers.subordinate_workers[sw_pos].state = (
@@ -1280,12 +1344,14 @@ class InferenceServer(ABC):
         env.setdefault("HCCL_CONNECT_TIMEOUT", "7200")
         # -- Enable RDMA PCIe direct post with no strict mode for better performance.
         env.setdefault("HCCL_RDMA_PCIE_DIRECT_POST_NOSTRICT", "TRUE")
-        if not is_ascend_310p(self._get_selected_gpu_devices()):
+        selected_devices = self._get_selected_gpu_devices()
+        if not is_ascend_310p(selected_devices):
             # -- Disable HCCL execution timeout for better stability.
             env.setdefault("HCCL_EXEC_TIMEOUT", "0")
-            # -- Schedule communication by AI Vector directly with ROCE
-            # instead of AI CPU.
-            env.setdefault("HCCL_OP_EXPANSION_MODE", "AIV")
+            if not is_ascend_a5(selected_devices):
+                # -- Schedule communication by AI Vector directly with ROCE
+                # instead of AI CPU.
+                env.setdefault("HCCL_OP_EXPANSION_MODE", "AIV")
 
     @lru_cache
     def _get_selected_gpu_devices(self) -> GPUDevicesStatus:
@@ -1503,6 +1569,30 @@ class InferenceServer(ABC):
                 )
         return resources
 
+    def _should_enable_rdma(
+        self, resources: Optional[ContainerResources] = None
+    ) -> bool:
+        """
+        Return whether the workload container should declare RDMA device and
+        locked-memory injection.
+        """
+        source_model = getattr(self, "_model_spec", None) or getattr(
+            self, "_model", None
+        )
+        role_name = getattr(getattr(self, "_model_instance", None), "role", None)
+        if source_model is not None and role_takes_no_accelerator(
+            source_model, role_name
+        ):
+            return False
+        if resources is not None:
+            return any(k not in ("cpu", "memory") for k in resources)
+        if (
+            getattr(getattr(self, "_model", None), "gpu_type_selector", None)
+            is not None
+        ):
+            return True
+        return bool(self._get_selected_gpu_devices())
+
     def _get_accelerator_free_resources(
         self, resources: ContainerResources
     ) -> ContainerResources:
@@ -1693,8 +1783,28 @@ class InferenceServer(ABC):
             for port in self._model_instance.ports or []
         ]
 
-    @staticmethod
-    def _get_container_env_config(env: Dict[str, str]) -> ContainerEnvConfig:
+    def _get_default_shm_size_bytes(self) -> int:
+        """Compute default /dev/shm size as 50% of worker allocatable RAM.
+
+        Falls back to DEFAULT_SHM_SIZE_GIB when worker memory metadata is
+        unavailable or non-positive.
+        """
+        worker = getattr(self, "_worker", None)
+        status = getattr(worker, "status", None) if worker else None
+        memory = getattr(status, "memory", None) if status else None
+        total_ram = getattr(memory, "total", None) if memory else None
+        if _is_finite_number(total_ram) and total_ram > 0:
+            reserved = getattr(worker, "system_reserved", None)
+            raw_reserved = getattr(reserved, "ram", None) if reserved else None
+            reserved_ram = (
+                max(int(raw_reserved), 0) if _is_finite_number(raw_reserved) else 0
+            )
+            allocatable_ram = max(int(total_ram) - reserved_ram, 0)
+            if allocatable_ram > 0:
+                return max(int(allocatable_ram * DEFAULT_SHM_SIZE_RAM_RATIO), 1)
+        return int(DEFAULT_SHM_SIZE_GIB * BYTES_TO_GIB)
+
+    def _get_container_env_config(self, env: Dict[str, str]) -> ContainerEnvConfig:
         """
         Read container configuration from environment variables passed to the container.
 
@@ -1705,7 +1815,9 @@ class InferenceServer(ABC):
             A ContainerEnvConfig containing container configuration:
             - user: Run as specific UID (int)
             - group: Run as specific GID (int)
-            - shm_size_gib: Shared memory size in GiB (float, default 10.0)
+            - shm_size_gib: Shared memory size in GiB (float; defaults to 50% of
+              worker allocatable RAM, or 10.0 GiB when unavailable)
+            - shm_size_explicit: Whether shm_size_gib came from a valid env override
         """
         config = ContainerEnvConfig()
 
@@ -1730,16 +1842,61 @@ class InferenceServer(ABC):
                 )
 
         # Read shared memory size in GiB
-        shm_str = env.get("GPUSTACK_MODEL_RUNTIME_SHM_SIZE_GIB", "10")
-        try:
-            config.shm_size_gib = float(shm_str)
-        except ValueError:
-            logger.warning(
-                f"Invalid GPUSTACK_MODEL_RUNTIME_SHM_SIZE_GIB value: {shm_str}, using default 10.0"
-            )
-            config.shm_size_gib = 10.0
+        default_shm_gib = self._get_default_shm_size_bytes() / BYTES_TO_GIB
+        shm_str = env.get("GPUSTACK_MODEL_RUNTIME_SHM_SIZE_GIB")
+        if shm_str is not None and str(shm_str).strip() != "":
+            parsed_shm = _parse_positive_shm_size_gib(shm_str)
+            if parsed_shm is not None:
+                config.shm_size_gib = parsed_shm
+                config.shm_size_explicit = True
+            else:
+                logger.warning(
+                    f"Invalid GPUSTACK_MODEL_RUNTIME_SHM_SIZE_GIB value: {shm_str}, "
+                    "falling back to automatic default"
+                )
+                config.shm_size_gib = default_shm_gib
+        else:
+            config.shm_size_gib = default_shm_gib
 
         return config
+
+    def _resolve_shm_size(
+        self,
+        container_config: ContainerEnvConfig,
+        resources: Optional[ContainerResources] = None,
+        host_ipc: bool = False,
+    ) -> int:
+        """Resolve effective /dev/shm size in bytes for the workload.
+
+        Honors an explicit GPUSTACK_MODEL_RUNTIME_SHM_SIZE_GIB override. When
+        using the automatic default and the container declares a memory limit,
+        caps /dev/shm to 50% of that memory limit so tmpfs stays within the
+        container's memory budget.
+        """
+        explicit_shm = bool(getattr(container_config, "shm_size_explicit", False))
+        if host_ipc and explicit_shm:
+            logger.warning(
+                "GPUSTACK_MODEL_RUNTIME_SHM_SIZE_GIB is ignored when host_ipc is "
+                "enabled; the container uses the host's /dev/shm."
+            )
+
+        shm_bytes = int(container_config.shm_size_gib * BYTES_TO_GIB)
+        if not explicit_shm and resources:
+            mem_limit_mib = parse_quantity_to_mib(resources.get("memory"))
+            if mem_limit_mib > 0:
+                mem_limit_shm = int(
+                    mem_limit_mib * BYTES_TO_MIB * DEFAULT_SHM_SIZE_RAM_RATIO
+                )
+                if mem_limit_shm > 0:
+                    shm_bytes = min(shm_bytes, mem_limit_shm)
+        return shm_bytes
+
+    @staticmethod
+    def _format_shm_size_for_log(shm_size: int, host_ipc: bool) -> str:
+        """Format /dev/shm sizing for workload launch logs."""
+        if host_ipc:
+            return "host (ignored under host_ipc)"
+        return f"{byte_to_gib(shm_size)} GiB"
 
     def _get_serving_port(self) -> int:
         """
@@ -2510,11 +2667,63 @@ exec "$@"
             # Hand the operator InstanceType name to the runtime; the
             # runtime's Kubernetes deployer owns queue admission from here.
             workload.instance_type = selector.type
+            preferred = self._preferred_vgpu_indexes()
+            if preferred:
+                workload.annotations = {
+                    **(workload.annotations or {}),
+                    "device.gpustack.ai/accelerator.preferred-index": ",".join(
+                        str(index) for index in preferred
+                    ),
+                }
         if get_model_instance_workloads(self._model_instance) is None:
             labels = pod_log_labels(self._config, self._model_instance, self._worker.id)
             if labels:
                 workload.labels = {**(workload.labels or {}), **labels}
         return transform_workload_plan(self._config, workload, self._fallback_registry)
+
+    def _preferred_vgpu_indexes(self) -> Optional[List[int]]:
+        """Return healthy GPU indexes of the instance's GPU type when any matching
+        GPU on this worker is in maintenance mode."""
+        worker = getattr(self, "_worker", None)
+        if worker is None:
+            return None
+        status = getattr(worker, "status", None)
+        devices = (status and status.gpu_devices) or []
+        if not devices:
+            return None
+
+        gpu_type = getattr(self._model_instance, "gpu_type", None)
+        if gpu_type is None:
+            distributed = getattr(self._model_instance, "distributed_servers", None)
+            for sw in getattr(distributed, "subordinate_workers", None) or []:
+                if sw.worker_id == worker.id and getattr(sw, "gpu_type", None):
+                    gpu_type = sw.gpu_type
+                    break
+
+        if gpu_type is None:
+            return None
+
+        same_type = [gpu for gpu in devices if getattr(gpu, "type", None) == gpu_type]
+        if not same_type:
+            return None
+
+        from gpustack.utils.gpu_config import is_gpu_in_maintenance
+
+        eligible: List[int] = []
+        has_maintenance = False
+        for gpu in same_type:
+            in_maintenance = is_gpu_in_maintenance(worker, gpu) or bool(
+                getattr(gpu, "maintenance", None) and gpu.maintenance.enabled
+            )
+            if in_maintenance:
+                has_maintenance = True
+                continue
+            if gpu.index is not None:
+                eligible.append(gpu.index)
+
+        if not has_maintenance or not eligible:
+            return None
+        return eligible
 
 
 def _get_service_version_from_versioned_runner(
@@ -2578,6 +2787,21 @@ def is_ascend_310p(devices: GPUDevicesStatus) -> bool:
     return bool(devices) and all(
         gpu.vendor == ManufacturerEnum.ASCEND.value
         and get_ascend_cann_variant(gpu.arch_family) == "310p"
+        for gpu in devices
+    )
+
+
+def is_ascend_a5(devices: GPUDevicesStatus) -> bool:
+    """
+    Check if the model instance is running on Ascend A5 (Ascend 950).
+
+    An empty device list is not a match, for the same reason as
+    :func:`is_ascend_310p`.
+    """
+
+    return bool(devices) and all(
+        gpu.vendor == ManufacturerEnum.ASCEND.value
+        and get_ascend_cann_variant(gpu.arch_family) == "950"
         for gpu in devices
     )
 

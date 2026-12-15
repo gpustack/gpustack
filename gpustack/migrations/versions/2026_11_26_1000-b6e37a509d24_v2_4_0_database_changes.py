@@ -1,19 +1,101 @@
 """v2.4.0 database changes.
 
-Add the inference backend family and benchmark env, and meter image
-generation in images and pixels on the model usage tables.
+Bundles the pre-release schema changes for v2.4.0:
+
+1. ``inference_backends.backend_family``: the engine family a backend
+   belongs to, used to match placement constraints against selector families.
+   ``benchmarks.env``: the environment a benchmark run carries.
+   ``workers.gpu_device_configs``: per-GPU control-plane labels and
+   maintenance settings keyed by GPU UUID with slot fallback.
+
+2. ``image_count`` / ``image_pixel_count`` on ``model_usages``,
+   ``model_usage_details`` and ``model_usage_details_archive``: image
+   generation metered in images and pixels. Non-null with a zero server
+   default, so existing rows read as zero.
+
+3. ``model_usage_details.status_code`` / ``model_usage_details_archive.status_code``:
+   the per-request outcome as a two-valued code — ``200`` for a request that
+   completed, ``500`` for one that failed or was interrupted. The gateway
+   plugin reports it; until a report carries one, ingest derives it from the
+   ``completed`` flag, and this revision backfills the rows written before the
+   column existed the same way, so old and new rows answer the same question.
+
+   Nullable with no server default, and it stays that way: during a rolling
+   upgrade a replica on the previous release keeps writing rows without the
+   column, and a default would record each of its successful requests as a
+   failure for good. A NULL outcome is derived from ``completed`` where the
+   rows are read (``routes.usage_details._status_code``), by the rule the
+   backfill uses; making the column NOT NULL is left to a revision that ships
+   once no older writer can remain. The two tables have to stay
+   column-identical — archival is a bulk ``INSERT ... SELECT`` — so the column
+   lands on both or the archiver refuses to start.
+
+   The column lands nullable and without a default, then the backfill fills
+   only the rows without an outcome: on the databases whose DDL commits on
+   its own, an upgrade interrupted between the two steps resumes on the next
+   start rather than leaving past successes marked as failures.
+
+4. ``model_usage_details.request_path`` / ``model_usage_details_archive.request_path``:
+   the request's URI path (``/v1/chat/completions``). The operation is a
+   classification of the path; storing the path lets a new endpoint be
+   recorded before the enum knows it, with the operation derived at ingest.
+   Nullable with no backfill — earlier rows never recorded it.
+
+   ``request_method`` lands beside it in the same revision and the same
+   shape (``String(16)``): the HTTP method the caller used, upper-cased at
+   the gateway. The path and the method together name the endpoint.
+
+5. ``model_usage_details.tags`` / ``model_usage_details_archive.tags``:
+   caller-supplied attribution (the gateway plugin's ``attributionHeaders``,
+   e.g. the user agent) as a JSON object. The keys are whatever the operator
+   configured, so they are data rather than columns. Nullable, no backfill.
+
+6. Indexes on both per-request tables for the reads the audit list and a
+   user's own requests make: every one is bounded by the required date range,
+   and then narrowed to one consumer tenant or to one user.
+   ``(consumer_principal_id, date)``; ``(user_id, date)``. The ``date`` index
+   itself is v2.2's, built under the same name on both tables, so this
+   revision neither creates nor drops it.
+
+7. Versioned PD deployments and image-backed benchmarks: the nullable
+   columns ``model_revisions.plan``, ``models.pd_revision_state``,
+   ``model_instances.pd_revision_id``, ``model_instances.adapter_state``,
+   ``runner_override_entries.artifact`` and ``benchmarks.dataset_image``,
+   and the two tables that resolve a PD router image —
+   ``router_image_sources`` and ``router_override_entries``.
+
+   The columns that interim v2.4 builds accepted are inputs here, not part
+   of the schema: the runner artifact written across
+   ``image_manifest_digest`` / ``image_index_digest`` / ``dependency_probe``
+   / ``bundles`` is folded into ``artifact``, and the Motor state in
+   ``model_instances.motor_membership_state`` into ``adapter_state``, under
+   its ``motor_v1`` namespace. The old columns are dropped once their rows
+   are carried over. A ``bundles`` entry whose version is the one the
+   dependencies pin names that dependency instead of repeating the version.
+   Downgrade discards the consolidated state with the columns it lives in;
+   v2.3 has no reader for it.
+
+8. ``model_route_targets.groups``: the names of the route-level LB groups
+   a target belongs to (JSON array of strings; NULL and [] both mean "in
+   no group"). The group definitions themselves ride
+   ``ModelRoute.meta["lb"]`` and need no column. Same storage shape as
+   ``fallback_status_codes``.
 
 Revision ID: b6e37a509d24
 Revises: f8c4a291bd65
 Create Date: 2026-11-26 10:00:00.000000
+
 """
 
 from typing import Sequence, Union
 
 from alembic import op
 import sqlalchemy as sa
+from sqlalchemy.dialects import mysql
+import sqlmodel
 
-from gpustack.migrations.utils import column_exists, table_exists
+import gpustack
+from gpustack.migrations.utils import column_exists, index_exists, table_exists
 
 revision: str = 'b6e37a509d24'
 down_revision: Union[str, None] = 'f8c4a291bd65'
@@ -28,23 +110,237 @@ _USAGE_TABLES = (
 )
 _IMAGE_USAGE_COLUMNS = ('image_count', 'image_pixel_count')
 
+# The two per-request tables: the hot one and the one the archiver moves
+# rows into. They have to stay column-identical.
+_DETAIL_TABLES = ('model_usage_details', 'model_usage_details_archive')
+
+_STATUS_OK = 200
+_STATUS_ERROR = 500
+
+_JSON = sa.JSON(none_as_null=True)
+_VERSIONED_DEPLOYMENT_COLUMNS = (
+    ('model_revisions', 'plan', _JSON),
+    ('models', 'pd_revision_state', _JSON),
+    ('model_instances', 'pd_revision_id', sa.Integer()),
+    ('model_instances', 'adapter_state', _JSON),
+    ('runner_override_entries', 'artifact', _JSON),
+    ('benchmarks', 'dataset_image', _JSON),
+)
+
+# Column → key in ``runner_override_entries.artifact``. Only the ones present
+# are carried over; a database that never ran an interim build has none.
+_RUNNER_LEGACY_COLUMNS = (
+    ('image_manifest_digest', 'manifest_digest', sa.String(71)),
+    ('image_index_digest', 'index_digest', sa.String(71)),
+    ('dependency_probe', 'dependency_probe', _JSON),
+    ('bundles', 'router_entrypoints', _JSON),
+)
+
+# Rows are carried over in batches, so a large table does not have to be
+# read into memory at once.
+_BATCH_SIZE = 500
+
+
+def _backfill_model_usage_cluster_id() -> None:
+    if not (
+        table_exists('model_usages')
+        and column_exists('model_usages', 'cluster_id')
+        and column_exists('model_usages', 'model_id')
+        and column_exists('model_usages', 'request_count')
+    ):
+        return
+    detail_tables = [
+        name
+        for name in ('model_usage_details', 'model_usage_details_archive')
+        if (
+            table_exists(name)
+            and column_exists(name, 'cluster_id')
+            and column_exists(name, 'model_id')
+            and column_exists(name, 'request_count')
+        )
+    ]
+    if not detail_tables:
+        return
+    conn = op.get_bind()
+    if conn is None or not hasattr(conn, 'execute'):
+        return
+
+    unassigned_rows = conn.execute(
+        sa.text(
+            """
+            SELECT date, model_id, COALESCE(SUM(request_count), 0)
+            FROM model_usages
+            WHERE cluster_id IS NULL
+              AND model_id IS NOT NULL
+            GROUP BY date, model_id
+            """
+        )
+    ).fetchall()
+    unassigned_keys = {
+        (row[0], int(row[1]))
+        for row in unassigned_rows
+        if row[0] is not None and row[1] is not None and int(row[2] or 0) > 0
+    }
+    if not unassigned_keys:
+        return
+
+    all_rollup_rows = conn.execute(
+        sa.text(
+            """
+            SELECT date, model_id, COALESCE(SUM(request_count), 0)
+            FROM model_usages
+            WHERE model_id IS NOT NULL
+            GROUP BY date, model_id
+            """
+        )
+    ).fetchall()
+    rollup_totals = {
+        (row[0], int(row[1])): int(row[2] or 0)
+        for row in all_rollup_rows
+        if row[0] is not None and row[1] is not None
+    }
+
+    clusters_by_key = {}
+    detail_reqs_by_key = {}
+    for name in detail_tables:
+        rows = conn.execute(
+            sa.text(
+                f"""
+                SELECT date, model_id, cluster_id, COALESCE(SUM(request_count), 0)
+                FROM {name}
+                WHERE model_id IS NOT NULL
+                  AND cluster_id IS NOT NULL
+                GROUP BY date, model_id, cluster_id
+                """
+            )
+        ).fetchall()
+        for row in rows:
+            if row[0] is None or row[1] is None or row[2] is None:
+                continue
+            key = (row[0], int(row[1]))
+            if key not in unassigned_keys:
+                continue
+            clusters_by_key.setdefault(key, set()).add(int(row[2]))
+            detail_reqs_by_key[key] = detail_reqs_by_key.get(key, 0) + int(row[3] or 0)
+
+    for key in unassigned_keys:
+        rollup_total = rollup_totals.get(key, 0)
+        clusters = clusters_by_key.get(key)
+        if (
+            rollup_total <= 0
+            or not clusters
+            or len(clusters) != 1
+            or detail_reqs_by_key.get(key, 0) < rollup_total
+        ):
+            continue
+        conn.execute(
+            sa.text(
+                """
+                UPDATE model_usages
+                SET cluster_id = :cluster_id
+                WHERE date = :usage_date
+                  AND model_id = :model_id
+                  AND cluster_id IS NULL
+                """
+            ),
+            {
+                'cluster_id': next(iter(clusters)),
+                'usage_date': key[0],
+                'model_id': key[1],
+            },
+        )
+
+
+def _upgrade_dashboard_usage() -> None:
+    if table_exists('model_usages') and not column_exists('model_usages', 'cluster_id'):
+        op.add_column('model_usages', sa.Column('cluster_id', sa.Integer(), nullable=True))
+    for name in ('model_usage_details', 'model_usage_details_archive'):
+        for column in ('consumer_name', 'consumer_principal_kind'):
+            if table_exists(name) and not column_exists(name, column):
+                op.add_column(name, sa.Column(column, sqlmodel.sql.sqltypes.AutoString(), nullable=True))
+        if table_exists(name) and not column_exists(name, 'request_count'):
+            op.add_column(name, sa.Column('request_count', sa.BigInteger(), nullable=False, server_default='1'))
+    _backfill_model_usage_cluster_id()
+    for name in ('model_usages', 'model_usage_details', 'model_usage_details_archive'):
+        index = f'ix_{name}_dashboard_scope_date'
+        if (
+            table_exists(name)
+            and not index_exists(name, index)
+            and all(
+                column_exists(name, col)
+                for col in ('consumer_principal_id', 'date', 'cluster_id')
+            )
+        ):
+            op.create_index(index, name, ['consumer_principal_id', 'date', 'cluster_id'])
+
+
+def _downgrade_dashboard_usage() -> None:
+    for name in ('model_usages', 'model_usage_details', 'model_usage_details_archive'):
+        index = f'ix_{name}_dashboard_scope_date'
+        if table_exists(name) and index_exists(name, index):
+            op.drop_index(index, table_name=name)
+    for name in ('model_usage_details', 'model_usage_details_archive'):
+        for column in ('consumer_name', 'consumer_principal_kind'):
+            if table_exists(name) and column_exists(name, column):
+                op.drop_column(name, column)
+        if table_exists(name) and column_exists(name, 'request_count'):
+            op.drop_column(name, 'request_count')
+    if table_exists('model_usages') and column_exists('model_usages', 'cluster_id'):
+        op.drop_column('model_usages', 'cluster_id')
+
 
 def upgrade() -> None:
+    """Every step checks for its own objects first.
+
+    The bundle accumulates the pre-release revisions of one release, so a
+    development database may already carry a step that was folded in later.
+    Skipping what is present lets such a database be stamped back to the
+    previous revision and migrated forward instead of rebuilt.
+    """
+    _upgrade_dashboard_usage()
     if table_exists('inference_backends') and not column_exists('inference_backends', 'backend_family'):
         op.add_column('inference_backends', sa.Column('backend_family', sa.String(255), nullable=True))
     if table_exists('benchmarks') and not column_exists('benchmarks', 'env'):
         op.add_column('benchmarks', sa.Column('env', sa.JSON(), nullable=True))
+    if table_exists('workers') and not column_exists('workers', 'gpu_device_configs'):
+        op.add_column(
+            'workers', sa.Column('gpu_device_configs', sa.JSON(), nullable=True)
+        )
 
     _upgrade_image_usage_columns()
+    _upgrade_usage_details_status_code()
+    _upgrade_usage_details_request_path()
+    _upgrade_usage_details_request_method()
+    _upgrade_usage_details_tags()
+    _upgrade_usage_details_indexes()
+
+    _upgrade_lb_target_groups()
+
+    _upgrade_versioned_deployment_columns()
+    _consolidate_runner_artifacts()
+    _consolidate_motor_state()
+    _create_router_source_tables()
 
 
 def downgrade() -> None:
+    _drop_router_source_tables()
+    _downgrade_versioned_deployment_columns()
+
+    _downgrade_lb_target_groups()
+    _downgrade_usage_details_indexes()
+    _downgrade_usage_details_tags()
+    _downgrade_usage_details_request_method()
+    _downgrade_usage_details_request_path()
+    _downgrade_usage_details_status_code()
     _downgrade_image_usage_columns()
 
+    if table_exists('workers') and column_exists('workers', 'gpu_device_configs'):
+        op.drop_column('workers', 'gpu_device_configs')
     if table_exists('benchmarks') and column_exists('benchmarks', 'env'):
         op.drop_column('benchmarks', 'env')
     if table_exists('inference_backends') and column_exists('inference_backends', 'backend_family'):
         op.drop_column('inference_backends', 'backend_family')
+    _downgrade_dashboard_usage()
 
 
 def _upgrade_image_usage_columns() -> None:
@@ -71,3 +367,384 @@ def _downgrade_image_usage_columns() -> None:
         for column in _IMAGE_USAGE_COLUMNS:
             if column_exists(table, column):
                 op.drop_column(table, column)
+
+
+def _upgrade_usage_details_status_code() -> None:
+    # Two steps that each stand on their own. PostgreSQL and openGauss run
+    # the whole revision in one transaction, but MySQL and OceanBase commit
+    # DDL on its own, so an upgrade interrupted between the two steps leaves
+    # a database that the next start resumes from the top. "The column
+    # exists" must therefore not be read as "the rows were backfilled".
+    #
+    # The column then stays nullable and without a server default. During a
+    # rolling upgrade a replica still on the previous release keeps writing
+    # rows without it; a default would stamp ``500`` on every one of its
+    # successful requests, for good — the backfill below only revisits rows
+    # that are NULL, and those would not be. A NULL outcome is instead
+    # derived from ``completed`` where the rows are read, by the same rule
+    # ingest uses for a report without a code (``usage_details._status_code``).
+    # Making it NOT NULL is left to a revision that ships once no older
+    # writer can remain.
+    for table_name in _DETAIL_TABLES:
+        if not table_exists(table_name):
+            continue
+        if not column_exists(table_name, 'status_code'):
+            with op.batch_alter_table(table_name, schema=None) as batch_op:
+                # Nullable, and without a server default: every existing row
+                # gets NULL — "outcome not yet known" — which is exactly what
+                # the backfill keys on.
+                batch_op.add_column(
+                    sa.Column('status_code', sa.Integer(), nullable=True)
+                )
+        # Only the rows still without an outcome, so a replay after an
+        # interruption finishes the backfill instead of skipping it, and one
+        # over a fully migrated table writes nothing. The outcome comes from
+        # the completion flag: one UPDATE per table expressed through
+        # SQLAlchemy so the boolean comparison renders for every supported
+        # dialect without branching on ``dialect.name``; ``completed`` is NOT
+        # NULL, so there is no third branch to cover.
+        table = sa.table(
+            table_name,
+            sa.column('completed', sa.Boolean()),
+            sa.column('status_code', sa.Integer()),
+        )
+        op.execute(
+            table.update()
+            .where(table.c.status_code.is_(None))
+            .values(
+                status_code=sa.case(
+                    (table.c.completed.is_(True), _STATUS_OK), else_=_STATUS_ERROR
+                )
+            )
+        )
+
+
+def _downgrade_usage_details_status_code() -> None:
+    for table_name in _DETAIL_TABLES:
+        if table_exists(table_name) and column_exists(table_name, 'status_code'):
+            with op.batch_alter_table(table_name, schema=None) as batch_op:
+                batch_op.drop_column('status_code')
+
+
+def _upgrade_usage_details_request_path() -> None:
+    # Nullable with no backfill: the path was never recorded before this
+    # column, so there is nothing to derive it from. Rows written from here
+    # on carry it, and the operation is derived from it at ingest.
+    for table_name in _DETAIL_TABLES:
+        if not table_exists(table_name) or column_exists(table_name, 'request_path'):
+            continue
+        with op.batch_alter_table(table_name, schema=None) as batch_op:
+            batch_op.add_column(
+                sa.Column('request_path', sa.String(length=255), nullable=True)
+            )
+
+
+def _downgrade_usage_details_request_path() -> None:
+    for table_name in _DETAIL_TABLES:
+        if table_exists(table_name) and column_exists(table_name, 'request_path'):
+            with op.batch_alter_table(table_name, schema=None) as batch_op:
+                batch_op.drop_column('request_path')
+
+
+def _upgrade_usage_details_request_method() -> None:
+    # Nullable with no backfill, for the same reason as ``request_path``.
+    for table_name in _DETAIL_TABLES:
+        if not table_exists(table_name) or column_exists(table_name, 'request_method'):
+            continue
+        with op.batch_alter_table(table_name, schema=None) as batch_op:
+            batch_op.add_column(
+                sa.Column('request_method', sa.String(length=16), nullable=True)
+            )
+
+
+def _downgrade_usage_details_request_method() -> None:
+    for table_name in _DETAIL_TABLES:
+        if table_exists(table_name) and column_exists(table_name, 'request_method'):
+            with op.batch_alter_table(table_name, schema=None) as batch_op:
+                batch_op.drop_column('request_method')
+
+
+def _upgrade_usage_details_tags() -> None:
+    # The same JSON type as every other JSON column, on every supported
+    # database. The filter options take their DISTINCT over the column cast to
+    # text rather than over the JSON value, so nothing here depends on the
+    # database having an equality operator for JSON (PostgreSQL's ``json`` has
+    # none). No backfill, for the same reason as ``request_path``.
+    for table_name in _DETAIL_TABLES:
+        if not table_exists(table_name) or column_exists(table_name, 'tags'):
+            continue
+        with op.batch_alter_table(table_name, schema=None) as batch_op:
+            batch_op.add_column(sa.Column('tags', sa.JSON(), nullable=True))
+
+
+def _downgrade_usage_details_tags() -> None:
+    for table_name in _DETAIL_TABLES:
+        if table_exists(table_name) and column_exists(table_name, 'tags'):
+            with op.batch_alter_table(table_name, schema=None) as batch_op:
+                batch_op.drop_column('tags')
+
+
+# Name suffix → columns. A read is always bounded by the date range and then
+# narrowed to one consumer tenant (the audit list for an Org) or to one user
+# (their own requests); the platform-wide read has the date column alone.
+#
+# Only the indexes this revision adds. The ``date`` index is not among them:
+# the revision that created the tables (v2.2) already built it on both under
+# the same name, so it is skipped on upgrade and must be left alone on
+# downgrade — dropping it here would leave that revision's own downgrade to
+# drop it a second time and fail.
+_DETAIL_INDEXES = (
+    ('consumer_date', ['consumer_principal_id', 'date']),
+    ('user_date', ['user_id', 'date']),
+)
+
+
+def _upgrade_usage_details_indexes() -> None:
+    for table_name in _DETAIL_TABLES:
+        if not table_exists(table_name):
+            continue
+        for suffix, columns in _DETAIL_INDEXES:
+            name = f'ix_{table_name}_{suffix}'
+            if not index_exists(table_name, name):
+                op.create_index(name, table_name, columns)
+
+
+def _downgrade_usage_details_indexes() -> None:
+    for table_name in _DETAIL_TABLES:
+        if not table_exists(table_name):
+            continue
+        for suffix, _ in _DETAIL_INDEXES:
+            name = f'ix_{table_name}_{suffix}'
+            if index_exists(table_name, name):
+                op.drop_index(name, table_name=table_name)
+
+
+def _upgrade_versioned_deployment_columns() -> None:
+    # All nullable and without a default: a row that predates the column
+    # has nothing to say about it, and the reader treats NULL as "unset".
+    for table, name, column_type in _VERSIONED_DEPLOYMENT_COLUMNS:
+        if table_exists(table) and not column_exists(table, name):
+            op.add_column(table, sa.Column(name, column_type, nullable=True))
+
+
+def _downgrade_versioned_deployment_columns() -> None:
+    for table, name, _ in reversed(_VERSIONED_DEPLOYMENT_COLUMNS):
+        if table_exists(table) and column_exists(table, name):
+            op.drop_column(table, name)
+
+
+def _upgrade_lb_target_groups() -> None:
+    if table_exists('model_route_targets') and not column_exists(
+        'model_route_targets', 'groups'
+    ):
+        op.add_column(
+            'model_route_targets',
+            sa.Column('groups', sa.JSON(), nullable=True),
+        )
+
+
+def _downgrade_lb_target_groups() -> None:
+    if table_exists('model_route_targets') and column_exists(
+        'model_route_targets', 'groups'
+    ):
+        op.drop_column('model_route_targets', 'groups')
+
+
+def _batches(connection, query, identifier):
+    query = query.order_by(identifier).limit(_BATCH_SIZE)
+    batch = connection.execute(query).mappings().all()
+    while batch:
+        yield batch
+        batch = connection.execute(query.where(identifier > batch[-1]['id'])).mappings().all()
+
+
+def _compact_entrypoints(entrypoints, dependencies):
+    result = []
+    for entrypoint in entrypoints:
+        if isinstance(entrypoint, dict):
+            name = entrypoint.get('name')
+            version = entrypoint.get('version')
+            if (
+                entrypoint.get('launch_mode') in ('python_launcher', 'python_module')
+                and 'dependency' not in entrypoint
+                and isinstance(name, str)
+                and isinstance(version, str)
+                and dependencies.get(name) == version
+            ):
+                entrypoint = {**entrypoint, 'dependency': name}
+                del entrypoint['version']
+        result.append(entrypoint)
+    return result
+
+
+def _consolidate_runner_artifacts() -> None:
+    # A row that already carries an artifact was carried over by an earlier
+    # run and is left alone; one with nothing but NULLs has nothing to move.
+    table = 'runner_override_entries'
+    if not table_exists(table):
+        return
+    legacy = tuple(
+        column for column in _RUNNER_LEGACY_COLUMNS if column_exists(table, column[0])
+    )
+    if not legacy:
+        return
+
+    entries = sa.table(
+        table,
+        sa.column('id', sa.Integer()),
+        sa.column('dependencies', _JSON),
+        sa.column('artifact', _JSON),
+        *(sa.column(name, column_type) for name, _, column_type in legacy),
+    )
+    connection = op.get_bind()
+    statement = (
+        entries.update()
+        .where(entries.c.id == sa.bindparam('row_id'))
+        .values(artifact=sa.bindparam('new_artifact'))
+    )
+    for batch in _batches(connection, sa.select(entries), entries.c.id):
+        updates = []
+        for row in batch:
+            if row['artifact'] is not None:
+                continue
+            artifact = {
+                key: row[name] for name, key, _ in legacy if row[name] is not None
+            }
+            if not artifact:
+                continue
+            if 'router_entrypoints' in artifact:
+                artifact['router_entrypoints'] = _compact_entrypoints(
+                    artifact['router_entrypoints'], row['dependencies'] or {}
+                )
+            updates.append({'row_id': row['id'], 'new_artifact': artifact})
+        if updates:
+            connection.execute(statement, updates)
+
+    for name, _, _ in legacy:
+        op.drop_column(table, name)
+
+
+def _consolidate_motor_state() -> None:
+    # The Motor state moves under ``motor_v1`` in the adapter state. A state
+    # already there is the newer one and wins: the old column only holds what
+    # an interim build last wrote.
+    table = 'model_instances'
+    if not table_exists(table) or not column_exists(table, 'motor_membership_state'):
+        return
+    instances = sa.table(
+        table,
+        sa.column('id', sa.Integer()),
+        sa.column('motor_membership_state', _JSON),
+        sa.column('adapter_state', _JSON),
+    )
+    connection = op.get_bind()
+    query = sa.select(instances).where(instances.c.motor_membership_state.is_not(None))
+    statement = (
+        instances.update()
+        .where(instances.c.id == sa.bindparam('row_id'))
+        .values(adapter_state=sa.bindparam('new_state'))
+    )
+    for batch in _batches(connection, query, instances.c.id):
+        updates = []
+        for row in batch:
+            legacy = row['motor_membership_state']
+            current = row['adapter_state']
+            if legacy is not None and (current is None or 'motor_v1' not in current):
+                updates.append(
+                    {
+                        'row_id': row['id'],
+                        'new_state': {'motor_v1': legacy, **(current or {})},
+                    }
+                )
+        if updates:
+            connection.execute(statement, updates)
+    op.drop_column(table, 'motor_membership_state')
+
+
+def _create_router_source_tables() -> None:
+    _create_router_override_entries()
+    _create_router_image_sources()
+
+
+def _create_router_index(table, name, columns, unique):
+    with op.batch_alter_table(table, schema=None) as batch_op:
+        batch_op.create_index(batch_op.f(name), columns, unique=unique)
+
+
+def _create_router_override_entries() -> None:
+    table = 'router_override_entries'
+    index = 'ix_router_override_entries_service'
+    preexisting = table_exists(table)
+    if not preexisting:
+        op.create_table(
+            table,
+            sa.Column('created_at', gpustack.schemas.common.UTCDateTime(), nullable=False),
+            sa.Column('updated_at', gpustack.schemas.common.UTCDateTime(), nullable=False),
+            sa.Column('deleted_at', gpustack.schemas.common.UTCDateTime(), nullable=True),
+            sa.Column('service', sqlmodel.sql.sqltypes.AutoString(), nullable=False),
+            sa.Column(
+                'service_version', sqlmodel.sql.sqltypes.AutoString(), nullable=False
+            ),
+            sa.Column('variant', sqlmodel.sql.sqltypes.AutoString(), nullable=False),
+            sa.Column('platform', sqlmodel.sql.sqltypes.AutoString(), nullable=False),
+            sa.Column('docker_image', sa.Text(), nullable=False),
+            sa.Column('deprecated', sa.Boolean(), nullable=False),
+            sa.Column('artifact', _JSON, nullable=True),
+            sa.Column('source_name', sqlmodel.sql.sqltypes.AutoString(), nullable=False),
+            sa.Column('source_type', sqlmodel.sql.sqltypes.AutoString(), nullable=False),
+            sa.Column('owner_principal_id', sa.Integer(), nullable=True),
+            sa.Column('id', sa.Integer(), nullable=False),
+            sa.PrimaryKeyConstraint('id'),
+        )
+    # A table created just above cannot carry its index; a pre-existing one
+    # is probed, since a development database may have created it without.
+    if not preexisting or not index_exists(table, index):
+        _create_router_index(table, index, ['service'], unique=False)
+
+
+def _create_router_image_sources() -> None:
+    table = 'router_image_sources'
+    index = 'ix_router_image_sources_name'
+    preexisting = table_exists(table)
+    if not preexisting:
+        op.create_table(
+            table,
+            sa.Column('created_at', gpustack.schemas.common.UTCDateTime(), nullable=False),
+            sa.Column('updated_at', gpustack.schemas.common.UTCDateTime(), nullable=False),
+            sa.Column('deleted_at', gpustack.schemas.common.UTCDateTime(), nullable=True),
+            sa.Column('name', sqlmodel.sql.sqltypes.AutoString(), nullable=False),
+            sa.Column('source_type', sqlmodel.sql.sqltypes.AutoString(), nullable=False),
+            sa.Column(
+                'content',
+                sa.Text().with_variant(mysql.LONGTEXT(), 'mysql'),
+                nullable=True,
+            ),
+            sa.Column('url', sqlmodel.sql.sqltypes.AutoString(), nullable=True),
+            sa.Column('content_hash', sqlmodel.sql.sqltypes.AutoString(), nullable=True),
+            sa.Column('remote_hash', sqlmodel.sql.sqltypes.AutoString(), nullable=True),
+            sa.Column('enabled', sa.Boolean(), nullable=False),
+            sa.Column('auto_update_hours', sa.Integer(), nullable=False),
+            sa.Column('owner_principal_id', sa.Integer(), nullable=True),
+            sa.Column('id', sa.Integer(), nullable=False),
+            sa.PrimaryKeyConstraint('id'),
+        )
+    if not preexisting or not index_exists(table, index):
+        _create_router_index(table, index, ['name'], unique=True)
+
+
+def _drop_router_source_tables() -> None:
+    if table_exists('router_image_sources'):
+        if index_exists('router_image_sources', 'ix_router_image_sources_name'):
+            with op.batch_alter_table('router_image_sources', schema=None) as batch_op:
+                batch_op.drop_index(batch_op.f('ix_router_image_sources_name'))
+        op.drop_table('router_image_sources')
+
+    if table_exists('router_override_entries'):
+        if index_exists(
+            'router_override_entries', 'ix_router_override_entries_service'
+        ):
+            with op.batch_alter_table(
+                'router_override_entries', schema=None
+            ) as batch_op:
+                batch_op.drop_index(batch_op.f('ix_router_override_entries_service'))
+        op.drop_table('router_override_entries')

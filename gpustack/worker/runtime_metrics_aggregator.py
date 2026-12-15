@@ -18,7 +18,10 @@ from gpustack.utils.command import find_parameter
 from gpustack.utils.pd_router_command import router_peer_url_host
 from gpustack.utils.motor_kv_conductor import KV_CONDUCTOR_ROLE, kv_conductor_host
 from gpustack.worker.kv_conductor_metrics import add_kv_conductor_metric
-from gpustack.worker.motor_router_metrics import add_motor_router_metric
+from gpustack.worker.motor_router_metrics import (
+    add_motor_router_metric,
+    has_motor_router_ingress_counter,
+)
 from gpustack.utils.metrics import (
     get_builtin_metrics_config,
     get_runtime_metrics_config,
@@ -574,6 +577,9 @@ class RuntimeMetricsAggregator:
         Process metrics for a single endpoint, aggregate to unified and raw.
         """
         instance_id = base_labels.get("model_instance_id", "")
+        motor_request_fallback = base_labels.get(
+            "source_kind"
+        ) == "motor_router" and not has_motor_router_ingress_counter(metrics)
         for source_family_name, family in metrics.items():
             warn_key = ("family", instance_id, source_family_name)
             try:
@@ -586,6 +592,7 @@ class RuntimeMetricsAggregator:
                     unified_metrics,
                     raw_metrics,
                     metrics_config,
+                    motor_request_fallback=motor_request_fallback,
                 )
                 self._warned.pop(warn_key, None)
             except Exception as e:
@@ -605,6 +612,8 @@ class RuntimeMetricsAggregator:
         unified_metrics,
         raw_metrics,
         metrics_config,
+        *,
+        motor_request_fallback: bool = True,
     ):
         """
         Aggregate a single metric family into the unified and raw collections.
@@ -654,7 +663,11 @@ class RuntimeMetricsAggregator:
             )
             if source_kind == 'motor_router':
                 add_motor_router_metric(
-                    unified_metrics, family, sample, platform_labels
+                    unified_metrics,
+                    family,
+                    sample,
+                    platform_labels,
+                    allow_endpoint_request_fallback=motor_request_fallback,
                 )
                 continue
             if not (can_unify and unified_name and cfg):

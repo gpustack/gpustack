@@ -118,6 +118,7 @@ from gpustack.server.deps import (
 )
 from gpustack.schemas.models import (
     DECISION_IMAGE_INPUT_META_KEY,
+    DisaggregationSpec,
     ExtendedKVCacheConfig,
     LoraListEntry,
     apply_decision_image_input_meta,
@@ -810,6 +811,40 @@ def _is_schedule_pause_only_update(
     return all(getattr(model_in, field) == getattr(stored, field) for field in fields)
 
 
+def _validate_gpu_selector_conflicts(effective: ModelSpecBase) -> None:
+    model_type = getattr(effective, "gpu_type_selector", None)
+    model_gpu = getattr(effective, "gpu_selector", None)
+    if model_type is not None and model_gpu is not None:
+        if model_gpu.gpu_ids:
+            raise BadRequestException(
+                message="gpu_type_selector cannot be combined with gpu_selector: "
+                "manual GPU selection and InstanceType-based sliced GPU selection "
+                "are mutually exclusive."
+            )
+        if model_gpu.label_selector:
+            raise BadRequestException(
+                message="gpu_type_selector cannot be combined with gpu_selector.label_selector."
+            )
+    for role in getattr(effective, "roles", None) or []:
+        effective_role_type = (
+            role.gpu_type_selector if role.gpu_type_selector is not None else model_type
+        )
+        effective_role_gpu = (
+            role.gpu_selector if role.gpu_selector is not None else model_gpu
+        )
+        if effective_role_type is not None and effective_role_gpu is not None:
+            if effective_role_gpu.gpu_ids:
+                raise BadRequestException(
+                    message=f"Role '{role.name}': gpu_type_selector cannot be combined "
+                    "with gpu_selector.gpu_ids."
+                )
+            if effective_role_gpu.label_selector:
+                raise BadRequestException(
+                    message=f"Role '{role.name}': gpu_type_selector cannot be combined "
+                    "with gpu_selector.label_selector."
+                )
+
+
 def _validate_sglang_smg_policy(
     model: ModelSpecBase, *, backend_family: Optional[str] = None
 ) -> None:
@@ -875,6 +910,17 @@ async def validate_model_in(
         BackendEnum.SGLANG,
     )
     manual_dp = _validate_manual_dp_config(effective, backend_family=family)
+    # API responses use short LoRA names; compare their stored form when
+    # deciding whether a request only pauses an unchanged deployment.
+    if not generic_custom:
+        validate_and_normalize_lora_list(model_in)
+
+    pause_only = _is_schedule_pause_only_update(model_in, stored)
+    stopping_existing = (
+        stored is not None
+        and isinstance(getattr(effective, "disaggregation", None), DisaggregationSpec)
+        and (pause_only or _max_intended_replicas(effective) == 0)
+    )
     await validate_pd_config(
         session,
         model_in,
@@ -884,16 +930,13 @@ async def validate_model_in(
         backend_families=backend_families,
         plan_verified=plan_verified,
         for_evaluation=for_evaluation,
+        skip_runtime_availability=stopping_existing,
     )
 
-    # API responses use short LoRA names; compare their stored form when
-    # deciding whether a request only pauses an unchanged deployment.
-    if not generic_custom:
-        validate_and_normalize_lora_list(model_in)
-
-    pause_only = _is_schedule_pause_only_update(model_in, stored)
-    if not pause_only and effective.gpu_type_selector is not None:
-        await validate_gpu_type_selector(session, effective, cluster_id=cluster_id)
+    if not pause_only:
+        _validate_gpu_selector_conflicts(effective)
+        if effective.gpu_type_selector is not None:
+            await validate_gpu_type_selector(session, effective, cluster_id=cluster_id)
 
     if (
         not pause_only
@@ -904,6 +947,7 @@ async def validate_model_in(
             session,
             effective,
             cluster_id=cluster_id,
+            stored=stored,
             model_backend=(
                 family
                 if family in (BackendEnum.VLLM, BackendEnum.SGLANG)
@@ -939,7 +983,7 @@ async def validate_model_in(
             )
         )
 
-    _validate_platform_backend_parameters(model_in)
+    _validate_platform_backend_parameters(effective)
     return backend_families
 
 
@@ -962,10 +1006,13 @@ def _validate_platform_backend_parameters(model_in: ModelSpecBase) -> None:
             if (
                 int_param_gpu_layers == 0
                 and model_in.gpu_selector is not None
-                and len(model_in.gpu_selector.gpu_ids) > 0
+                and (
+                    model_in.gpu_selector.gpu_ids
+                    or model_in.gpu_selector.label_selector
+                )
             ):
                 raise BadRequestException(
-                    message="Cannot set --gpu-layers to 0 and manually select GPUs at the same time. Setting --gpu-layers to 0 means running on CPU only."
+                    message="Cannot set --gpu-layers to 0 and select GPUs at the same time. Setting --gpu-layers to 0 means running on CPU only."
                 )
 
         unsupported_params = [
@@ -1099,6 +1146,12 @@ async def validate_gpu_type_selector(
             "manual GPU selection and InstanceType-based sliced GPU selection "
             "are mutually exclusive."
         )
+    if gpu_selector is not None and gpu_selector.label_selector:
+        raise BadRequestException(
+            message="gpu_type_selector cannot be combined with gpu_selector.label_selector: "
+            "GPU label selection and InstanceType-based GPU selection "
+            "are mutually exclusive."
+        )
 
     # Narrowed to the slicing and partition modes, and it needs to be.
     #
@@ -1229,18 +1282,37 @@ async def validate_gpu_ids(  # noqa: C901
     model_in: Union[ModelCreate, ModelUpdate, ModelSpecBase],
     *,
     cluster_id: Optional[int] = None,
+    stored: Optional[Model] = None,
     model_backend: Optional[str] = None,
 ):
     effective_cluster_id = (
         cluster_id if cluster_id is not None else getattr(model_in, "cluster_id", None)
     )
 
-    # A selector can legitimately carry `gpus_per_replica` and no `gpu_ids`:
-    # that's what it looks like when the card is picked by the operator's
-    # device plugin rather than by index, which is also the shape of a
-    # per-role selector. Everything below reads `gpu_ids` as a sequence, so
-    # normalise it once here instead of guarding at each use.
     gpu_ids = model_in.gpu_selector.gpu_ids or []
+
+    if (
+        not gpu_ids
+        and not model_in.gpu_selector.label_selector
+        and model_in.gpu_selector.gpus_per_replica is not None
+        and getattr(model_in, "gpu_type_selector", None) is None
+    ):
+        unchanged_stored = (
+            stored is not None
+            and stored.gpu_selector is not None
+            and not stored.gpu_selector.gpu_ids
+            and not stored.gpu_selector.label_selector
+            and stored.gpu_selector.gpus_per_replica
+            == model_in.gpu_selector.gpus_per_replica
+        )
+        if not unchanged_stored:
+            raise BadRequestException(
+                message=(
+                    "gpu_selector.gpus_per_replica requires gpu_selector.gpu_ids "
+                    "or gpu_selector.label_selector. "
+                    "Omit gpu_selector for automatic scheduling."
+                )
+            )
 
     if gpu_ids and model_in.gpu_selector.gpus_per_replica:
         if len(gpu_ids) < model_in.gpu_selector.gpus_per_replica:
@@ -2565,11 +2637,13 @@ async def _prepare_import_pd_plan(
     ):
         return None
     if request.versioned_pd and request.dry_run:
+        resolve_options = {"stored": stored} if stored is not None else {}
         resolution = await load_pd_deployment_resolution(
             session,
             deployment,
             owner_principal_id=owner_id,
             cluster_id=deployment.cluster_id,
+            **resolve_options,
         )
         entry.pd_preview = resolution
         resolution.can_commit = resolution_can_commit(resolution)
@@ -3394,6 +3468,7 @@ async def _confirm_pd_model_update(
         owner_principal_id=model.owner_principal_id,
         cluster_id=cluster_id,
         model_id=model.id,
+        stored=model,
         **confirm_options,
     )
 

@@ -19,6 +19,7 @@ production; the parts it does not have are noted where they appear.
 
 from __future__ import annotations
 
+import itertools
 import logging
 from dataclasses import dataclass, field
 from typing import (
@@ -716,6 +717,35 @@ def _gatherable_domains(domains: Sequence[TopologyNode]) -> List[TopologyNode]:
     return [d for d in domains if not d.is_unclassified and d.layer != ROOT_LAYER]
 
 
+_MAX_RETRY_ROLES = 4
+_MAX_ROLE_ORDER_RETRIES = 4
+
+
+def _alternate_role_orders(
+    roles: Sequence[RoleDemand],
+    failed_role: Optional[str],
+) -> List[Tuple[RoleDemand, ...]]:
+    """Return bounded alternative role orderings placing ``failed_role`` first.
+
+    Skips retrying when ``failed_role`` was already placed first (with nothing
+    committed before it, no reordering can fit it) or when ``failed_role`` is
+    not among the accelerator roles.
+    """
+    if (
+        len(roles) <= 1
+        or len(roles) > _MAX_RETRY_ROLES
+        or failed_role is None
+        or roles[0].role == failed_role
+    ):
+        return []
+    default = tuple(roles)
+    return [
+        perm
+        for perm in itertools.permutations(roles)
+        if perm != default and perm[0].role == failed_role
+    ][:_MAX_ROLE_ORDER_RETRIES]
+
+
 async def _fit_in_domain(
     domain: TopologyNode,
     layer: str,
@@ -752,6 +782,44 @@ async def _fit_in_domain(
     request -- and the whole cluster otherwise, so a tight domain is not
     rejected over a router that had somewhere else to go.
     """
+    first = await _fit_roles_in_domain(
+        domain,
+        layer,
+        roles,
+        capacity,
+        attendants=attendants,
+        attendant_worker_ids=attendant_worker_ids,
+        preference=preference,
+        cluster_worker_ids=cluster_worker_ids,
+    )
+    if not isinstance(first, GroupInfeasible) or not domain.descendant_worker_ids():
+        return first
+    for alt_roles in _alternate_role_orders(roles, first.role):
+        retry = await _fit_roles_in_domain(
+            domain,
+            layer,
+            alt_roles,
+            capacity,
+            attendants=attendants,
+            attendant_worker_ids=attendant_worker_ids,
+            preference=preference,
+            cluster_worker_ids=cluster_worker_ids,
+        )
+        if isinstance(retry, GroupPlacement):
+            return retry
+    return first
+
+
+async def _fit_roles_in_domain(
+    domain: TopologyNode,
+    layer: str,
+    roles: Sequence[RoleDemand],
+    capacity: CapacityFn,
+    attendants: Sequence[RoleDemand] = (),
+    attendant_worker_ids: Optional[Sequence[int]] = None,
+    preference: Optional[Dict[int, int]] = None,
+    cluster_worker_ids: Sequence[int] = (),
+) -> object:
     worker_ids = domain.descendant_worker_ids()
     total = sum(r.replicas for r in roles)
     if not worker_ids:

@@ -14,6 +14,7 @@ from gpustack.schemas.models import (
 )
 from gpustack.utils.command import format_backend_parameters
 from gpustack.utils.envs import sanitize_env
+from gpustack.utils.runtime import set_container_rdma
 from gpustack.utils.model_instance_workers import WORKLOAD_RESTART_COUNT_LABEL
 from gpustack.utils.model_tokenizer import TokenizerAssetError
 from gpustack.utils.pd_router_launch import (
@@ -237,6 +238,13 @@ class CustomServer(InferenceServer):
             resources=resources,
             ports=ports,
         )
+        if not accelerator_free and self._should_enable_rdma(resources):
+            set_container_rdma(run_container)
+
+        host_ipc = self._host_ipc_enabled()
+        shm_size = self._resolve_shm_size(
+            container_config, resources, host_ipc=host_ipc
+        )
 
         logger.info(
             f"Creating custom backend container workload: {deployment_metadata.name}"
@@ -246,6 +254,8 @@ class CustomServer(InferenceServer):
             f"command: [{' '.join(command) if command else ''}], "
             f"arguments: [{' '.join(command_args)}], "
             f"ports: [{','.join([str(port.internal) for port in ports])}], "
+            f"shm_size: {self._format_shm_size_for_log(shm_size, host_ipc)}, "
+            f"host_ipc: {host_ipc}, "
             f"envs(inconsistent input items mean unchangeable):{os.linesep}"
             f"{os.linesep.join(f'{k}={v}' for k, v in sorted(sanitize_env(env).items()))}"
         )
@@ -261,8 +271,8 @@ class CustomServer(InferenceServer):
             name=deployment_metadata.name,
             labels=labels,
             host_network=True,
-            host_ipc=self._host_ipc_enabled(),
-            shm_size=int(container_config.shm_size_gib * (1 << 30)),
+            host_ipc=host_ipc,
+            shm_size=shm_size,
             containers=[run_container],
             run_as_user=container_config.user,
             run_as_group=container_config.group,

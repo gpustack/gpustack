@@ -70,6 +70,7 @@ from gpustack.schemas.principals import (
     platform_principal_id,
 )
 from gpustack.utils.name import bounded_instance_name
+from gpustack.utils.network import is_heartbeat_offline
 from gpustack.schemas.models import (
     servable_instances,
     BackendEnum,
@@ -120,7 +121,6 @@ from gpustack.utils.inference_backend import (
     load_model_backend_families,
     resolve_backend_family_name,
 )
-from gpustack.utils.network import is_offline
 from gpustack.server.workqueue import WorkEvent, WorkEventType, WorkQueue
 from gpustack.schemas.links import (
     ModelInstanceModelFileLink,
@@ -5708,8 +5708,8 @@ async def sync_model_ai_proxy(
     # routes.
     if model is not None and model.deleted_at is None:
         if live_targets:
-            destinations = await calculate_model_destinations(session, model)
-            if destinations:
+            service_names = await calculate_model_ai_proxy_services(session, model)
+            if service_names:
                 group = mcp_handler.ModelAIProxyGroup(
                     model_id=model.id,
                     api_tokens=await cluster_registration_tokens(
@@ -5717,9 +5717,7 @@ async def sync_model_ai_proxy(
                     ),
                     native_anthropic_api=model.native_anthropic_api,
                 )
-                group.service_names.update(
-                    {registry.get_service_name() for _, _, registry in destinations}
-                )
+                group.service_names.update(service_names)
 
     expected_providers, expected_match_rules = mcp_handler.model_ai_proxy_plugin_spec(
         groups=[group] if group is not None else [],
@@ -5959,26 +5957,17 @@ async def provider_destinations(
     return [(1, provider_model_name, mcp_handler.provider_registry(provider))]
 
 
-async def calculate_model_destinations(
+async def _load_model_destination_inputs(
     session: AsyncSession,
     model: Model,
-    overridden_model_name: Optional[str] = None,
-) -> mcp_handler.DestinationTupleList:
-    """Build destinations for a local-model target. LoRA child routes pass
-    ``overridden_model_name=<base>:<lora>`` so the gateway's modelMapping
-    becomes a self-map (skipped at the fallback rule render), letting the
-    LoRA module name reach vLLM intact.
-    """
-    downstream_model_name = overridden_model_name or model.name
-    # The model name rides the destination tuple and is expressed on the
-    # mapper/lb CR (candidate.modelName, modelMappers) — never as a
-    # distinct service name. Every name a deployment serves, LoRA
-    # included, routes over the deployment's own registries; the wasm
-    # plugin weights and rewrites per candidate, so per-name alias
-    # clusters are not needed.
+) -> Tuple[
+    Optional[mcp_handler.McpBridgeRegistry],
+    List[ModelInstance],
+    Dict[int, Worker],
+]:
     cluster_registry = await get_cluster_registry(session, model.cluster_id)
     if cluster_registry is not None:
-        return [(1, downstream_model_name, cluster_registry)]
+        return cluster_registry, [], {}
 
     instances = await ModelInstance.all_by_field(session, "model_id", model.id)
     instances = [
@@ -5997,23 +5986,69 @@ async def calculate_model_destinations(
     # group got `34% router / 33% prefill / 33% decode`, the router answered
     # correctly and the other two thirds of requests never returned.
     instances = _gateway_registrable_instances(model, instances)
-    worker_list = await Worker.all_by_fields(
-        session=session,
-        fields={
-            "cluster_id": model.cluster_id,
-            "deleted_at": None,
-        },
-        extra_conditions=[
-            Worker.id.in_(
-                [
-                    worker_id
-                    for instance in instances
-                    for worker_id in member_worker_ids(instance)
-                ]
-            )
-        ],
+    worker_ids = [
+        worker_id for instance in instances for worker_id in member_worker_ids(instance)
+    ]
+    worker_list = (
+        await Worker.all_by_fields(
+            session=session,
+            fields={
+                "cluster_id": model.cluster_id,
+                "deleted_at": None,
+            },
+            extra_conditions=[Worker.id.in_(worker_ids)],
+        )
+        if worker_ids
+        else []
     )
-    workers = {worker.id: worker for worker in worker_list}
+    return None, instances, {worker.id: worker for worker in worker_list}
+
+
+async def calculate_model_ai_proxy_services(
+    session: AsyncSession,
+    model: Model,
+) -> Set[str]:
+    """Return all gateway service names for which ai-proxy should inject this
+    deployment's upstream credentials, including RUNNING instances on TUNNEL
+    workers whose tunnel address is not yet populated.
+    """
+    cluster_registry, instances, workers = await _load_model_destination_inputs(
+        session, model
+    )
+    if cluster_registry is not None:
+        return {cluster_registry.get_service_name()}
+    destinations = mcp_handler.model_instances_registry_list(
+        instances,
+        workers,
+        downstream_model_name=model.name,
+    )
+    service_names = {registry.get_service_name() for _, _, registry in destinations}
+    service_names.update(mcp_handler.pending_tunnel_service_names(instances, workers))
+    return service_names
+
+
+async def calculate_model_destinations(
+    session: AsyncSession,
+    model: Model,
+    overridden_model_name: Optional[str] = None,
+) -> mcp_handler.DestinationTupleList:
+    """Build destinations for a local-model target. LoRA child routes pass
+    ``overridden_model_name=<base>:<lora>`` so the gateway's modelMapping
+    becomes a self-map (skipped at the fallback rule render), letting the
+    LoRA module name reach vLLM intact.
+    """
+    downstream_model_name = overridden_model_name or model.name
+    # The model name rides the destination tuple and is expressed on the
+    # mapper/lb CR (candidate.modelName, modelMappers) — never as a
+    # distinct service name. Every name a deployment serves, LoRA
+    # included, routes over the deployment's own registries; the wasm
+    # plugin weights and rewrites per candidate, so per-name alias
+    # clusters are not needed.
+    cluster_registry, instances, workers = await _load_model_destination_inputs(
+        session, model
+    )
+    if cluster_registry is not None:
+        return [(1, downstream_model_name, cluster_registry)]
     return mcp_handler.model_instances_registry_list(
         instances,
         workers,
@@ -6151,9 +6186,10 @@ class WorkerController:
         if worker.state == WorkerStateEnum.MAINTENANCE:
             return maintenance_inference_path_unavailable(worker)
         return (
-            worker.unreachable
+            worker.deleted_at is not None
+            or worker.unreachable
             or worker.state != WorkerStateEnum.READY
-            or is_offline(worker.heartbeat_time, envs.WORKER_HEARTBEAT_GRACE_PERIOD)[0]
+            or is_heartbeat_offline(worker, envs.WORKER_HEARTBEAT_GRACE_PERIOD)[0]
         )
 
     async def _mark_managed_instance_unreachable(
@@ -8652,6 +8688,7 @@ class ModelRouteTargetController:
             # the gateway candidates config, same as a weight or name edit
             "weight",
             "max_running_requests",
+            "groups",
             # The fallback path (fallback ingress, filter, mapper rules)
             # turns on and off with a target's fallback codes
             "fallback_status_codes",
