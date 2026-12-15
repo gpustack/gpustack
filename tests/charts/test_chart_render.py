@@ -11,6 +11,7 @@ fetched, so neither a machine without helm nor an outage at somebody else's
 chart repository turns this suite red.
 """
 
+import json
 import pathlib
 import shutil
 import subprocess
@@ -61,8 +62,8 @@ def chart_dependencies():
     `helm template` resolves dependencies while loading the chart — before any
     value is read — so a missing `charts/` fails every render here regardless of
     what the test asks for, including the ones whose sub-charts are conditioned
-    off. The directory is generated, not committed, so a fresh checkout and a CI
-    runner both start without it.
+    off. The operator chart is generated, not committed, so a fresh checkout
+    and a CI runner both start without it; Higress is checked in under charts/.
 
     `dependency update` rather than `build`: the lock file is not tracked either,
     and `build` refuses a repository that was never `helm repo add`-ed, which is
@@ -627,6 +628,44 @@ class TestGuards:
                 images.add(container["image"])
         strays = sorted(i for i in images if not i.startswith("mirror.example.com/"))
         assert not strays, f"images not pointing at the mirror: {strays}"
+
+    def test_higress_uses_existing_mirror_repositories(self):
+        images = {
+            container["image"].rsplit(":", 1)[0]
+            for doc in render()
+            if doc["kind"] in ("DaemonSet", "Deployment")
+            for container in doc["spec"]["template"]["spec"]["containers"]
+        }
+        assert {
+            "docker.io/gpustack/mirrored-higress-gateway",
+            "docker.io/gpustack/mirrored-higress-higress",
+            "docker.io/gpustack/mirrored-higress-pilot",
+        } <= images
+
+    def test_gateway_api_injector_names_the_same_gateway_image(self):
+        docs = render(
+            "--set",
+            "higress-core.global.enableGatewayAPI=true",
+            "--set",
+            "higress-core.global.enableGatewayAPIDeploymentController=true",
+        )
+        # The deployment controller moves the gateway from a DaemonSet to a
+        # Deployment, so match the container rather than the workload kind.
+        gateway_image = next(
+            container["image"]
+            for doc in docs
+            if doc["kind"] in ("DaemonSet", "Deployment")
+            for container in doc["spec"]["template"]["spec"]["containers"]
+            if container["name"] == "higress-gateway"
+        )
+        injector = next(
+            doc
+            for doc in docs
+            if doc["kind"] == "ConfigMap"
+            and doc["metadata"]["name"] == "istio-sidecar-injector"
+        )
+        values = json.loads(injector["data"]["values"])
+        assert values["gatewayImage"] == gateway_image
 
     def test_requires_an_image_tag(self):
         result = subprocess.run(

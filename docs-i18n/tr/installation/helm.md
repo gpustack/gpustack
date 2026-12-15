@@ -99,7 +99,7 @@ helm repo add higress.io https://higress.io/helm-charts
 # Install higress-core (match the version pinned by the GPUStack chart)
 helm install higress higress.io/higress-core \
   --namespace higress-system --create-namespace \
-  --version 2.1.9
+  --version 2.2.8
 ```
 
 IngressClass'ın mevcut olduğunu ve adının `gateway.ingressClassname` ile eşleştiğini doğrulayın:
@@ -209,7 +209,7 @@ helm install gpustack oci://registry-1.docker.io/gpustack/gpustack-chart \
 
 ### Özel Kayıttan İmaj Çekme { #pulling-images-from-a-private-registry }
 
-Tüm imajları (GPUStack sunucusu/çalışanı, higress eklentileri ve paket halindeki higress-core ağ geçidi/denetleyici/pilot) yansıtılmış özel bir kayıt defterinden çekmek için `global.hub`'i geçersiz kılın. Bu, Helm'in global değerleri yayılımına dayanır, dolayısıyla her imajı kapsayan tek bir ayar vardır:
+GPUStack sunucusu/çalışanı, higress eklentileri ve paket halindeki higress-core ağ geçidi/denetleyici/pilot imajlarını yansıtılmış özel bir kayıt defterinden çekmek için `global.hub`'i geçersiz kılın:
 
 ```bash
 helm install gpustack oci://registry-1.docker.io/gpustack/gpustack-chart \
@@ -219,7 +219,9 @@ helm install gpustack oci://registry-1.docker.io/gpustack/gpustack-chart \
 
 `global.hub` aynı zamanda sunucuya `GPUSTACK_SYSTEM_DEFAULT_CONTAINER_REGISTRY` olarak aktarılarak çıkarım motoru imajlarının (örn. vLLM, llama.cpp) aynı kayıt defterinden çekilmesi sağlanır.
 
-Çekme kimlik bilgilerini sağlamak için chart, `gpustack-image-pull-secret` adında bir `docker-registry` Sırrı oluşturabilir ve bunu tüm bölmelere bağlayabilir:
+Promtail veya Higress'in yerleşik Plugin Server'ını etkinleştirirseniz, [özel imaj depolarını ayrıca yapılandırın](./air-gapped.md#optional-higress-images-for-helm).
+
+GPUStack iş yükleri için çekme kimlik bilgilerini sağlamak üzere chart, `gpustack-image-pull-secret` adında bir `docker-registry` Sırrı oluşturabilir:
 
 ```bash
 helm install gpustack oci://registry-1.docker.io/gpustack/gpustack-chart \

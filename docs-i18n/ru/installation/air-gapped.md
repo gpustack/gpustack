@@ -140,6 +140,36 @@ sudo docker run --rm -it --entrypoint "" \
 
 Более подробную информацию о `load-images` см. в [Справочнике по CLI](../cli-reference/load-images.md).
 
+### Необязательные образы Higress для Helm { #optional-higress-images-for-helm }
+
+Promtail и встроенный Higress Plugin Server по умолчанию отключены. Если вы включаете один из этих компонентов во входящем в комплект чарте Higress, зеркалируйте его образ отдельно. Команды `copy-images` и `save-images` в GPUStack не включают эти образы, а одного `global.hub` недостаточно — они продолжают загружаться из публичного реестра Higress.
+
+- Зеркалируйте `higress-registry.cn-hangzhou.cr.aliyuncs.com/higress/promtail:2.9.4`
+  в `myregistry.example.com/higress/promtail:2.9.4`.
+- Зеркалируйте `higress-registry.cn-hangzhou.cr.aliyuncs.com/higress/plugin-server:2.2.8`
+  в `myregistry.example.com/higress/plugin-server:2.2.8`.
+
+Добавьте настройки используемых компонентов в файл значений Helm. В этом примере включены оба:
+
+```yaml
+global:
+  hub: myregistry.example.com
+higress-core:
+  global:
+    o11y:
+      enabled: true
+      promtail:
+        image:
+          repository: myregistry.example.com/higress/promtail
+          tag: "2.9.4"
+    enablePluginServer: true
+  pluginServer:
+    hub: myregistry.example.com
+    tag: "2.2.8"
+```
+
+Задайте для `repository` Promtail полный путь к репозиторию, а тег укажите отдельно. Для Plugin Server чарт добавляет `/higress/plugin-server` к `pluginServer.hub`, когда используется имя образа по умолчанию. Если реестр требует аутентификации, добавьте Secret для извлечения в `higress-core.gateway.imagePullSecrets` для Promtail и в `higress-core.pluginServer.imagePullSecrets` для Plugin Server.
+
 ## Установка { #installation }
 
 После подготовки внутреннего реестра контейнеров с необходимыми образами вы можете установить GPUStack в изолированной среде.

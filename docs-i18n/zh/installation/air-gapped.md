@@ -136,6 +136,36 @@ sudo docker run --rm -it --entrypoint "" \
 
 `load-images` 的详细信息见 [CLI 参考](../cli-reference/load-images.md)。
 
+### Helm 可选的 Higress 镜像 { #optional-higress-images-for-helm }
+
+Promtail 和 Higress 内置的 Plugin Server 默认处于禁用状态。如果在内置的 Higress chart 中启用了其中任一组件，请单独同步其镜像。GPUStack 的 `copy-images` 和 `save-images` 命令不包含这些镜像，仅设置 `global.hub` 也不会改变它们，仍会从 Higress 公共仓库拉取。
+
+- 将 `higress-registry.cn-hangzhou.cr.aliyuncs.com/higress/promtail:2.9.4`
+  同步到 `myregistry.example.com/higress/promtail:2.9.4`。
+- 将 `higress-registry.cn-hangzhou.cr.aliyuncs.com/higress/plugin-server:2.2.8`
+  同步到 `myregistry.example.com/higress/plugin-server:2.2.8`。
+
+在 Helm values 文件中添加所需组件的配置。以下示例同时启用了两者：
+
+```yaml
+global:
+  hub: myregistry.example.com
+higress-core:
+  global:
+    o11y:
+      enabled: true
+      promtail:
+        image:
+          repository: myregistry.example.com/higress/promtail
+          tag: "2.9.4"
+    enablePluginServer: true
+  pluginServer:
+    hub: myregistry.example.com
+    tag: "2.2.8"
+```
+
+将 Promtail 的 `repository` 设置为完整的仓库路径，并单独指定 tag。对于 Plugin Server，使用默认镜像名时，chart 会在 `pluginServer.hub` 后追加 `/higress/plugin-server`。如果仓库需要认证，请为 Promtail 将拉取 Secret 添加到 `higress-core.gateway.imagePullSecrets`，为 Plugin Server 添加到 `higress-core.pluginServer.imagePullSecrets`。
+
 ## 安装 { #installation }
 
 将所需镜像准备到内部容器镜像仓库后，即可在离线环境中安装 GPUStack。
