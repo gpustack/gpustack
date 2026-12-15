@@ -704,15 +704,131 @@ def test_vllm_pd_logs_keep_native_engine_and_coordinator_ids():
             for pattern in patterns
         )
 
-    router = (
-        "2026-11-16 08:01:00 DEBUG vllm_router_rs::routers::http::vllm_pd_router: "
-        f"src/routers/http/vllm_pd_router.rs:1323: Generated vLLM request ID: {coordinator}"
+    for router in (
+        (
+            "2026-11-16 08:01:00 DEBUG vllm_router_rs::routers::http::vllm_pd_router: "
+            f"src/routers/http/vllm_pd_router.rs:1323: Generated vLLM request ID: {coordinator}"
+        ),
+        (
+            "\x1b[2m2026-11-16T08:01:00.123456Z\x1b[0m \x1b[34mDEBUG\x1b[0m "
+            "vllm_router_rs::routers::http::vllm_pd_router: "
+            f"src/routers/http/vllm_pd_router.rs:1323: Generated vLLM request ID: {coordinator}"
+        ),
+    ):
+        assert any(
+            (match := pattern.fullmatch(router))
+            and match.groupdict() == {"pd_coordinator_id": coordinator}
+            for pattern in patterns
+        )
+
+
+def test_alloy_engine_format_accepts_pd_router_runtime_logs():
+    root = Path(__file__).parents[2]
+    k8s_config = (
+        root / "charts/gpustack-chart/files/alloy/kubernetes.alloy"
+    ).read_text()
+    docker_config = (
+        root / "pack/rootfs/etc/gpustack/logging/docker.alloy.tmpl"
+    ).read_text()
+    common_config = (
+        root / "charts/gpustack-chart/files/alloy/common.alloy"
+    ).read_text()
+
+    k8s_pattern = re.search(r"firstline = `([^`]+)`", k8s_config).group(1)
+    docker_pattern = re.search(r"line_start_pattern = `([^`]+)`", docker_config).group(
+        1
     )
-    assert any(
-        (match := pattern.fullmatch(router))
-        and match.groupdict() == {"pd_coordinator_id": coordinator}
-        for pattern in patterns
+    assert k8s_pattern == docker_pattern
+
+    filter_literal = re.search(
+        r'otelcol\.processor\.filter "engine_format"[\s\S]*?'
+        r'not IsMatch\(log\.body, ("(?:[^"\\]|\\.)*")\)',
+        common_config,
+    ).group(1)
+    filter_pattern = json.loads(filter_literal)
+    assert filter_pattern == k8s_pattern
+
+    multiline_re = re.compile(k8s_pattern)
+    filter_re = re.compile(filter_pattern)
+
+    accepted = [
+        "[2026-12-14 07:12:09 TP0] Prefill batch",
+        "[2026-12-14T08:06:18Z INFO sgl_router] started",
+        "(APIServer pid=12) INFO 11-16 08:01:00 Added request chatcmpl-123.",
+        "DEBUG: vllm-router starting with config",
+        '{"timestamp":"2026-12-14T08:00:00Z","target":"smg::router","message":"ok"}',
+        (
+            "\x1b[2m2026-12-14 07:12:09\x1b[0m \x1b[32m INFO\x1b[0m "
+            "vllm_router_rs::server: registered worker"
+        ),
+        (
+            "\x1b[2m2026-12-14 07:12:09\x1b[0m \x1b[31mERROR\x1b[0m "
+            "vllm_router_rs::routers::http::vllm_pd_router: "
+            "src/routers/http/vllm_pd_router.rs:3075: transfer failed"
+        ),
+        (
+            "2026-11-16 08:01:00 DEBUG vllm_router_rs::routers::http::vllm_pd_router: "
+            "src/routers/http/vllm_pd_router.rs:1323: Generated vLLM request ID: abc"
+        ),
+        (
+            "\x1b[2m2026-12-14T08:06:18.484329Z\x1b[0m \x1b[32m INFO\x1b[0m "
+            "\x1b[2msgl_router::server::routes::chat\x1b[0m: forwarding"
+        ),
+        (
+            "\x1b[2m2026-12-14T08:06:18.484329Z\x1b[0m \x1b[31mERROR\x1b[0m "
+            "\x1b[2msgl_router::server::routes::chat\x1b[0m: backend 503"
+        ),
+        "2026-12-14T08:06:18.484329+08:00  WARN sgl_router::worker: unhealthy",
+        "2026-12-14 07:12:09,123 ERROR worker: failed\n  stack frame line 2",
+    ]
+    rejected = [
+        "Loading safetensors checkpoint shards: 100% Completed | 2/2 [00:01<00:00]",
+        '  File "/usr/local/lib/python3.12/site-packages/vllm/server.py", line 42',
+        "Traceback (most recent call last):",
+        "plain stdout banner without prefix",
+        "2026-12-14 07:12:09 plain text without a log level",
+        "2026-12-14 07:12:09INFO missing whitespace separator",
+        "    at src/routers/http/vllm_pd_router.rs:3075",
+    ]
+
+    for line in accepted:
+        assert multiline_re.search(line), f"multiline pattern rejected: {line!r}"
+        assert filter_re.search(line), f"engine_format filter rejected: {line!r}"
+
+    for line in rejected:
+        assert not multiline_re.search(line), f"multiline pattern accepted: {line!r}"
+        assert not filter_re.search(line), f"engine_format filter accepted: {line!r}"
+
+    payload_drop_literal = re.search(
+        r'otelcol\.processor\.filter "engine_format"[\s\S]*?'
+        r'log\.attributes\["role"\] == "router" and '
+        r'IsMatch\(log\.body, ("(?:[^"\\]|\\.)*")\)',
+        common_config,
     )
+    assert payload_drop_literal is not None
+    payload_drop_re = re.compile(json.loads(payload_drop_literal.group(1)))
+
+    dropped_router_payloads = [
+        (
+            '2026-12-14 07:12:09 DEBUG vllm_router_rs::routers::http::vllm_pd_router: '
+            'Prefill request payload: {"prompt":"secret user prompt"}'
+        ),
+        (
+            "\x1b[2m2026-12-14T08:06:18.484329Z\x1b[0m \x1b[34mDEBUG\x1b[0m "
+            'vllm_router_rs::routers::http::vllm_pd_router: '
+            'Decode request payload: {"messages":[{"role":"user","content":"secret"}]}'
+        ),
+    ]
+    for line in dropped_router_payloads:
+        assert filter_re.search(
+            line
+        ), f"engine_format should recognize record: {line!r}"
+        assert payload_drop_re.search(line), f"router payload filter missed: {line!r}"
+
+    for line in accepted:
+        assert not payload_drop_re.search(
+            line
+        ), f"router payload filter dropped normal log: {line!r}"
 
 
 @pytest.mark.parametrize("bootstrap_room", [0, 6_721_395_813_317_762_539, None])

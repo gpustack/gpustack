@@ -3019,6 +3019,41 @@ def _itl_kwargs(metrics):
     )
 
 
+def test_worker_report_upload_keeps_per_stage_image_workload(tmp_path):
+    from gpustack.schemas.benchmark import BenchmarkResultCreate
+    from gpustack.worker.schemas.benchmark_runner import (
+        GenerativeBenchmarksReport,
+        SchedulerMetrics,
+    )
+
+    image_data = {
+        "generator_version": "tiled_rgb_v1",
+        "seed": 42,
+    }
+    point = {
+        "config": {"strategy": {"type_": "constant", "rate": 2}},
+        "scheduler_metrics": {key: 100.0 for key in SchedulerMetrics.model_fields},
+        "metrics": _metrics().model_dump(),
+        "start_time": 100.0,
+        "end_time": 106.0,
+        "duration": 6.0,
+        "request_modalities": {
+            "image": {"request_total": 4, "request_successful": 3, "image_count": 8},
+            "text": {"request_total": 6, "request_successful": 6},
+        },
+        "image_workload": image_data,
+    }
+    file = tmp_path / "image-stage.json"
+    file.write_text(json.dumps({"benchmarks": [point]}))
+    report = GenerativeBenchmarksReport.load_file(str(file))
+    result = BenchmarkResultCreate.model_validate(report.to_results()[0])
+
+    assert result.rate == 2
+    assert result.raw_metrics["image_workload"] == image_data
+    assert result.raw_metrics["request_modalities"]["image"]["image_count"] == 8
+    assert result.raw_metrics["request_modalities"]["text"]["request_successful"] == 6
+
+
 class TestMeasuredItlMapping:
     """The per-interval ITL is a different metric from the per-request TPOT.
 

@@ -23,7 +23,7 @@ In addition:
 
 - The GPUStack server is deployed as a `StatefulSet` and currently does **not** support more than one replica.
 - By default, the bundled embedded `PostgreSQL` database is used. It is recommended to specify an external database via `server.externalDatabaseURL` for production.
-- Higress plugins are served by a dedicated Deployment installed alongside GPUStack, running on the gpustack server image by default so its plugin modules stay version-locked to the server. The Higress gateway downloads plugins from this service on restart; if the service is unavailable, gateway startup is blocked until the plugins become accessible.
+- Higress plugins are served by a dedicated Deployment installed alongside GPUStack, running on the gpustack server image by default so its plugin modules stay version-locked to the server. The Higress gateway downloads plugins from this service on restart; if the service is unavailable, gateway startup is blocked until the plugins become accessible. Every gateway replica downloads each plugin module from this service at start, all at once, so the service's resources (`higressPlugins.resources`) must carry that burst: a download the service cannot finish within the gateway agent's timeout leaves that gateway pod unready until it is restarted.
 - The bundled `higress-core` sub-chart deploys Higress as the cluster's ingress controller. If another ingress controller is already running, set `higress-core.enabled=false` and point `gateway.ingressClassname` at an existing Higress instance.
 
 ## Install k3s (optional)
@@ -101,7 +101,7 @@ helm repo add higress.io https://higress.io/helm-charts
 # Install higress-core (match the version pinned by the GPUStack chart)
 helm install higress higress.io/higress-core \
   --namespace higress-system --create-namespace \
-  --version 2.1.9
+  --version 2.2.8
 ```
 
 Verify the IngressClass is available, and that its name matches `gateway.ingressClassname`:
@@ -295,7 +295,7 @@ The gateway then carries only client inference traffic, and a gateway restart no
 
 ### Pulling Images From a Private Registry
 
-To pull all images (GPUStack server/worker, higress-plugins, and the bundled higress-core gateway/controller/pilot) from a mirrored private registry, override `global.hub`. This relies on Helm's global-values propagation, so a single setting covers every image:
+To pull the GPUStack server/worker, higress-plugins, and bundled higress-core gateway/controller/pilot images from a mirrored private registry, override `global.hub`:
 
 ```bash
 helm install gpustack-server oci://registry-1.docker.io/gpustack/gpustack-chart \
@@ -305,7 +305,10 @@ helm install gpustack-server oci://registry-1.docker.io/gpustack/gpustack-chart 
 
 `global.hub` is also passed to the server as `GPUSTACK_SYSTEM_DEFAULT_CONTAINER_REGISTRY`, ensuring inference engine images (e.g. vLLM, llama.cpp) are pulled from the same registry.
 
-To supply pull credentials, the chart can create a `docker-registry` Secret named `gpustack-image-pull-secret` and wire it into all pods:
+If you enable Promtail or the Higress built-in Plugin Server, configure their
+[private image repositories separately](./air-gapped.md#optional-higress-images-for-helm).
+
+To supply pull credentials for the GPUStack workloads, the chart can create a `docker-registry` Secret named `gpustack-image-pull-secret`:
 
 ```bash
 helm install gpustack-server oci://registry-1.docker.io/gpustack/gpustack-chart \

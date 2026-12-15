@@ -19,6 +19,7 @@ production; the parts it does not have are noted where they appear.
 
 from __future__ import annotations
 
+import itertools
 import logging
 from dataclasses import dataclass, field
 from typing import (
@@ -53,11 +54,15 @@ class RoleDemand:
     a role taking slices has left behind, while the reverse usually works.
     Classic first-fit-decreasing, and it is the difference between "4P4D fits"
     and "4P4D fits only if you happen to place P first".
+
+    A cluster-wide attendant has independent placement, even when the
+    deployment gathers its GPU roles and router inside a specific domain.
     """
 
     role: str
     replicas: int
     weight: float = 0.0
+    cluster_wide: bool = False
 
 
 @dataclass(frozen=True)
@@ -288,7 +293,7 @@ async def solve_group_placement(
       gather grounds.
     """
     total = sum(r.replicas for r in roles)
-    if total <= 0:
+    if total <= 0 and not attendants:
         return GroupPlacement(layer=NODE_LAYER, assignments={})
 
     if scopes and isinstance(scopes[0], str):
@@ -303,6 +308,10 @@ async def solve_group_placement(
     # honoured the unknown layer by standing down, while the fallback still saw
     # `must` set and stayed switched off.
     enforced = _enforced_gather(names, gather)
+    if total <= 0:
+        return await _fit_attendant_only_group(
+            root, scopes, enforced, capacity, attendants, preference
+        )
     ceiling = names.index(enforced.layer) if enforced.layer else len(scopes) - 1
     best: Optional[GroupInfeasible] = None
 
@@ -358,6 +367,7 @@ async def solve_group_placement(
                 attendant_worker_ids=(
                     None if enforced.must else root.descendant_worker_ids()
                 ),
+                cluster_worker_ids=root.descendant_worker_ids(),
                 preference=preference,
             )
             if isinstance(placement, GroupPlacement):
@@ -400,6 +410,7 @@ async def solve_group_placement(
             # branch, which is both what this call means and the only wording
             # an operator can read.
             attendant_worker_ids=root.descendant_worker_ids(),
+            cluster_worker_ids=root.descendant_worker_ids(),
             preference=preference,
         )
         if isinstance(placement, GroupPlacement):
@@ -433,6 +444,40 @@ async def solve_group_placement(
             role=ordered_roles[0].role,
         )
     return _describe(best, enforced, attendants)
+
+
+async def _fit_attendant_only_group(
+    root: TopologyNode,
+    scopes: Sequence[GatherScope],
+    enforced: GatherRequest,
+    capacity: CapacityFn,
+    attendants: Sequence[RoleDemand],
+    preference: Optional[Dict[int, int]],
+) -> object:
+    if not enforced.must:
+        return await _fit_in_domain(
+            root,
+            root.layer,
+            (),
+            capacity,
+            attendants,
+            attendant_worker_ids=root.descendant_worker_ids(),
+            preference=preference,
+        )
+    # With no accelerator-bearing members, any classified domain at the
+    # required layer can host the Router.
+    scope = next(scope for scope in scopes if scope.name == enforced.layer)
+    for domain in _gatherable_domains(scope.domains):
+        placement = await _fit_in_domain(
+            domain, scope.name, (), capacity, attendants, preference=preference
+        )
+        if isinstance(placement, GroupPlacement):
+            return placement
+    return GroupInfeasible(
+        reason=f"No {scope.name!r} domain has room for the {attendants[0].role!r} role.",
+        layer=scope.name,
+        role=attendants[0].role,
+    )
 
 
 async def _size_domains(
@@ -672,6 +717,35 @@ def _gatherable_domains(domains: Sequence[TopologyNode]) -> List[TopologyNode]:
     return [d for d in domains if not d.is_unclassified and d.layer != ROOT_LAYER]
 
 
+_MAX_RETRY_ROLES = 4
+_MAX_ROLE_ORDER_RETRIES = 4
+
+
+def _alternate_role_orders(
+    roles: Sequence[RoleDemand],
+    failed_role: Optional[str],
+) -> List[Tuple[RoleDemand, ...]]:
+    """Return bounded alternative role orderings placing ``failed_role`` first.
+
+    Skips retrying when ``failed_role`` was already placed first (with nothing
+    committed before it, no reordering can fit it) or when ``failed_role`` is
+    not among the accelerator roles.
+    """
+    if (
+        len(roles) <= 1
+        or len(roles) > _MAX_RETRY_ROLES
+        or failed_role is None
+        or roles[0].role == failed_role
+    ):
+        return []
+    default = tuple(roles)
+    return [
+        perm
+        for perm in itertools.permutations(roles)
+        if perm != default and perm[0].role == failed_role
+    ][:_MAX_ROLE_ORDER_RETRIES]
+
+
 async def _fit_in_domain(
     domain: TopologyNode,
     layer: str,
@@ -680,6 +754,7 @@ async def _fit_in_domain(
     attendants: Sequence[RoleDemand] = (),
     attendant_worker_ids: Optional[Sequence[int]] = None,
     preference: Optional[Dict[int, int]] = None,
+    cluster_worker_ids: Sequence[int] = (),
 ) -> object:
     """Place every role inside one domain, or report how far it got.
 
@@ -707,6 +782,44 @@ async def _fit_in_domain(
     request -- and the whole cluster otherwise, so a tight domain is not
     rejected over a router that had somewhere else to go.
     """
+    first = await _fit_roles_in_domain(
+        domain,
+        layer,
+        roles,
+        capacity,
+        attendants=attendants,
+        attendant_worker_ids=attendant_worker_ids,
+        preference=preference,
+        cluster_worker_ids=cluster_worker_ids,
+    )
+    if not isinstance(first, GroupInfeasible) or not domain.descendant_worker_ids():
+        return first
+    for alt_roles in _alternate_role_orders(roles, first.role):
+        retry = await _fit_roles_in_domain(
+            domain,
+            layer,
+            alt_roles,
+            capacity,
+            attendants=attendants,
+            attendant_worker_ids=attendant_worker_ids,
+            preference=preference,
+            cluster_worker_ids=cluster_worker_ids,
+        )
+        if isinstance(retry, GroupPlacement):
+            return retry
+    return first
+
+
+async def _fit_roles_in_domain(
+    domain: TopologyNode,
+    layer: str,
+    roles: Sequence[RoleDemand],
+    capacity: CapacityFn,
+    attendants: Sequence[RoleDemand] = (),
+    attendant_worker_ids: Optional[Sequence[int]] = None,
+    preference: Optional[Dict[int, int]] = None,
+    cluster_worker_ids: Sequence[int] = (),
+) -> object:
     worker_ids = domain.descendant_worker_ids()
     total = sum(r.replicas for r in roles)
     if not worker_ids:
@@ -721,7 +834,7 @@ async def _fit_in_domain(
             # filters' own lines, which do say. First in the order the caller
             # sorted them: the hungriest role, the same one the sizing pass
             # swept, so its filter chain has already run.
-            role=roles[0].role if roles else None,
+            role=next((role.role for role in (*roles, *attendants)), None),
         )
 
     placement = GroupPlacement(layer=layer, path=domain.path())
@@ -771,19 +884,28 @@ async def _fit_in_domain(
     # the root's workers, and `where is not worker_ids` read that correctly
     # only by accident -- it also reported the root's own domain name, which is
     # the internal layer id `ClusterTopologyLayer`.
-    scoped_to_domain = attendant_worker_ids is None
-    where = worker_ids if scoped_to_domain else list(attendant_worker_ids)
-    for attendant in attendants:
+    for attendant in sorted(attendants, key=lambda demand: not demand.cluster_wide):
+        scoped_to_domain = attendant_worker_ids is None and not attendant.cluster_wide
+        where = (
+            worker_ids
+            if scoped_to_domain
+            else list(attendant_worker_ids or cluster_worker_ids)
+        )
         slots = await capacity(attendant.role, where, placed)
-        if _share_out(slots, attendant.replicas, placed, preference) is None:
+        share = _share_out(slots, attendant.replicas, placed, preference)
+        if share is None:
             unmeasured = len([w for w in where if w not in slots])
             scope = (
                 f"{' / '.join(domain.path())!r}" if scoped_to_domain else "this cluster"
             )
+            prefix = (
+                "The group's accelerator-bearing members fit, but nothing"
+                if total
+                else "Nothing"
+            )
             return GroupInfeasible(
                 reason=(
-                    f"The group's accelerator-bearing members fit, but nothing "
-                    f"in {scope} has room for the {attendant.role!r} role"
+                    f"{prefix} in {scope} has room for the {attendant.role!r} role"
                     + (
                         "."
                         if not unmeasured
@@ -801,6 +923,8 @@ async def _fit_in_domain(
                 available=placed_total,
                 unmeasured=unmeasured,
             )
+        for worker_id, count in share:
+            placed.extend([_Committed(worker_id, attendant.role)] * count)
 
     return placement
 

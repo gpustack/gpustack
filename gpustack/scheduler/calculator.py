@@ -1,5 +1,6 @@
 import argparse
 import asyncio
+from contextvars import ContextVar
 import dataclasses
 import json
 from enum import Enum
@@ -720,6 +721,11 @@ async def _try_parse_on_workers(
     )
 
 
+_CACHED_PRETRAINED_CONFIG: ContextVar[Optional[Tuple[Any, Any]]] = ContextVar(
+    "_CACHED_PRETRAINED_CONFIG", default=None
+)
+
+
 async def get_pretrained_config_with_workers(
     model: Model,
     workers: Optional[List[Worker]] = None,
@@ -745,6 +751,14 @@ async def get_pretrained_config_with_workers(
     Raises:
         ValueError: If config is required but cannot be loaded
     """
+    cached = _CACHED_PRETRAINED_CONFIG.get()
+    if (
+        cached is not None
+        and cached[0] == getattr(model, "model_source_key", None)
+        and cached[1] is not None
+    ):
+        return cached[1]
+
     pretrained_config = None
     timeout_in_seconds = 15
 

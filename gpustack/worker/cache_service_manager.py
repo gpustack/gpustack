@@ -70,7 +70,7 @@ from gpustack.utils.command import (
     merge_flag_arguments,
 )
 from gpustack.utils.config import apply_registry_override_to_image
-from gpustack.utils.runtime import transform_workload_plan
+from gpustack.utils.runtime import set_container_rdma, transform_workload_plan
 
 logger = logging.getLogger(__name__)
 
@@ -382,25 +382,15 @@ class CacheServiceManager:
                 )
 
             self._prepare_data_dirs(component_spec, params)
-            run_container = Container(
+            run_container = self._build_run_container(
                 image=image,
-                name="default",
-                profile=ContainerProfileEnum.RUN,
-                # The manager applies restart_on_error, backoff and retry limits.
-                restart_policy=ContainerRestartPolicyEnum.NEVER,
-                execution=ContainerExecution(
-                    privileged=False,
-                    command=argv if overrides_entrypoint else None,
-                    args=None if overrides_entrypoint else argv,
-                ),
-                envs=[
-                    ContainerEnv(name=name, value=value) for name, value in env.items()
-                ],
-                resources=(
-                    self._gpu_resources()
-                    if component_spec is None or component_spec.gpu_access
-                    else None
-                ),
+                argv=argv,
+                overrides_entrypoint=overrides_entrypoint,
+                env=env,
+                cache_service=cache_service,
+                provider=provider,
+                component_spec=component_spec,
+                component=component,
             )
             workload_plan = WorkloadPlan(
                 name=deployment_metadata.name,
@@ -693,6 +683,74 @@ class CacheServiceManager:
         if envs.HOST_IPC is not None:
             return to_bool(envs.HOST_IPC)
         return component_spec.gpu_access if component_spec is not None else True
+
+    @staticmethod
+    def _should_enable_rdma(
+        cache_service: CacheServicePublic,
+        provider: CacheProvider,
+        component_spec: Optional[CacheProviderComponent],
+        component: str = "",
+    ) -> bool:
+        """
+        Return whether the cache service container should declare RDMA device
+        and locked-memory injection.
+        """
+        raw_fields = (
+            cache_service.config.fields if cache_service.config else None
+        ) or {}
+        effective = {
+            **raw_fields,
+            **resolved_field_values(provider.fields, raw_fields),
+        }
+        transport = (
+            str(effective.get("transport") or effective.get("protocol") or "")
+            .strip()
+            .lower()
+        )
+        if transport == "rdma":
+            if (
+                component_spec is not None
+                and not component_spec.gpu_access
+                and component in ("coordinator", "master")
+            ):
+                return False
+            return True
+        if to_bool(str(effective.get("enable_p2p", ""))):
+            return component_spec is None or component_spec.gpu_access
+        return False
+
+    def _build_run_container(
+        self,
+        image: str,
+        argv: List[str],
+        overrides_entrypoint: bool,
+        env: Dict[str, str],
+        cache_service: CacheServicePublic,
+        provider: CacheProvider,
+        component_spec: Optional[CacheProviderComponent],
+        component: str,
+    ) -> Container:
+        run_container = Container(
+            image=image,
+            name="default",
+            profile=ContainerProfileEnum.RUN,
+            # The manager applies restart_on_error, backoff and retry limits.
+            restart_policy=ContainerRestartPolicyEnum.NEVER,
+            execution=ContainerExecution(
+                privileged=False,
+                command=argv if overrides_entrypoint else None,
+                args=None if overrides_entrypoint else argv,
+            ),
+            envs=[ContainerEnv(name=name, value=value) for name, value in env.items()],
+            resources=(
+                self._gpu_resources()
+                if component_spec is None or component_spec.gpu_access
+                else None
+            ),
+        )
+        if self._should_enable_rdma(cache_service, provider, component_spec, component):
+            set_container_rdma(run_container)
+        return run_container
 
     @staticmethod
     def _build_launch_argv(

@@ -7,7 +7,7 @@ import re
 from typing import Dict, List, Optional, Tuple
 from gpustack.utils.inference_backend import ScopedBackendFamilies
 from gpustack.policies.resource_view import ResourceView
-from gpustack.policies.lookup_table import estimate_offloaded_lookup_bytes
+from gpustack.policies.lookup_table import estimate_offloaded_lookup_bytes_from_weights
 from gpustack.policies.base import (
     Allocatable,
     ModelInstanceScheduleCandidate,
@@ -320,8 +320,12 @@ class VLLMResourceFitSelector(ScheduleCandidatesSelector):
         # Initialize model parameters.
         await self._init_model_parameters(workers)
 
-        offloaded_weights = estimate_offloaded_lookup_bytes(
-            self._model, self._pretrained_config, backend_family=self._backend_family
+        offloaded_weights = await estimate_offloaded_lookup_bytes_from_weights(
+            self._model,
+            self._pretrained_config,
+            self._config.huggingface_token,
+            workers,
+            backend_family=self._backend_family,
         )
         estimate_kwargs = (
             {"offloaded_weights": offloaded_weights} if offloaded_weights else {}
@@ -380,6 +384,8 @@ class VLLMResourceFitSelector(ScheduleCandidatesSelector):
                 candidates = self._validate_managed_candidates(candidates)
             for candidate in candidates:
                 self._finalize_candidate_ram(candidate)
+                candidate.estimated_vram_claim = self._vram_claim
+                candidate.pretrained_config = self._pretrained_config
 
             if len(candidates) >= 1 and candidates[0].overcommit:
                 # Manually selected candidate with overcommit. Also add the message.

@@ -21,12 +21,9 @@ def model_field(model: ModelSpecBase, stored: Optional[Model], name: str) -> Any
     Returns:
         The effective field value, including an explicitly submitted null.
     """
-    value = getattr(model, name, None)
-    if value is not None:
-        return value
-    if stored is not None and name not in getattr(model, "model_fields_set", set()):
+    if stored is not None and name not in model.model_fields_set:
         return getattr(stored, name, None)
-    return value
+    return getattr(model, name, None)
 
 
 def effective_model_spec(

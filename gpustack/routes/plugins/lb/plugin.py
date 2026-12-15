@@ -76,18 +76,25 @@ class LBPlugin(RoutePlugin):
         """The lb section on a route detail response. Both parts come
         straight from ``meta`` — the derived mode was persisted by
         ``refresh_lb_mode`` at the last reconcile, and the policy config
-        is the stored section. Routes with no mode recorded get no
-        section: plain round-robin (or a not-yet-reconciled route) has
+        is the stored section.
+
+        A route is reported when either is on record. ``mode`` is None for
+        a route whose targets are all weight 0 with no capability plugin,
+        but such a route may still carry target groups: the reconciler
+        renders them regardless of the mode, so hiding the section here
+        would show a client an empty policy for a route that routes by
+        group. A route with neither (plain round-robin, nothing stored) has
         nothing to report."""
         sections: Dict[int, Dict[str, Any]] = {}
         for route in routes:
             meta = route.meta or {}
             mode = meta.get(LB_MODE_META_KEY)
-            if mode is None:
+            config = meta.get(META_KEY)
+            if mode is None and config is None:
                 continue
             section: Dict[str, Any] = {"mode": mode}
-            if meta.get(META_KEY) is not None:
-                section["config"] = meta[META_KEY]
+            if config is not None:
+                section["config"] = config
             sections[route.id] = section
         return sections
 

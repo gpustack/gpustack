@@ -5,6 +5,7 @@ from typing import Optional, List, Dict, Tuple
 from gpustack.schemas.models import ModelInstanceDeploymentMetadata
 from gpustack.utils.command import extend_args_no_exist, format_backend_parameters
 from gpustack.utils.envs import sanitize_env
+from gpustack.utils.runtime import set_container_rdma
 from gpustack.worker.backends.base import InferenceServer
 
 from gpustack_runtime.deployer import (
@@ -34,11 +35,7 @@ class VoxBoxServer(InferenceServer):
 
         env = self._get_configured_env()
 
-        command = None
-        if self.inference_backend:
-            command = self.inference_backend.get_container_entrypoint(
-                self._model.backend_version
-            )
+        command = self._get_configured_entrypoint()
 
         command_script = self._get_serving_command_script(env)
 
@@ -117,6 +114,13 @@ class VoxBoxServer(InferenceServer):
             mounts=mounts,
             ports=ports,
         )
+        if self._should_enable_rdma(resources):
+            set_container_rdma(run_container)
+
+        host_ipc = self._host_ipc_enabled()
+        shm_size = self._resolve_shm_size(
+            container_config, resources, host_ipc=host_ipc
+        )
 
         logger.info(f"Creating VoxBox container workload: {deployment_metadata.name}")
         logger.info(
@@ -124,6 +128,8 @@ class VoxBoxServer(InferenceServer):
             f"command: [{' '.join(command) if command else ''}], "
             f"arguments: [{' '.join(command_args)}], "
             f"ports: [{','.join([str(port.internal) for port in ports])}], "
+            f"shm_size: {self._format_shm_size_for_log(shm_size, host_ipc)}, "
+            f"host_ipc: {host_ipc}, "
             f"envs(inconsistent input items mean unchangeable):{os.linesep}"
             f"{os.linesep.join(f'{k}={v}' for k, v in sorted(sanitize_env(env).items()))}"
         )
@@ -131,8 +137,8 @@ class VoxBoxServer(InferenceServer):
         workload_plan = WorkloadPlan(
             name=deployment_metadata.name,
             host_network=True,
-            host_ipc=self._host_ipc_enabled(),
-            shm_size=int(container_config.shm_size_gib * (1 << 30)),
+            host_ipc=host_ipc,
+            shm_size=shm_size,
             containers=[run_container],
             run_as_user=container_config.user,
             run_as_group=container_config.group,

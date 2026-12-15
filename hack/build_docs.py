@@ -119,6 +119,8 @@ def configure_translation(child: dict, config_text: str, translation: dict) -> N
     for field in ("site_name", "site_description"):
         if field in translation:
             child[field] = translation[field]
+    if "search" in translation:
+        child["plugins"] = {"search": translation["search"]}
     child["nav"] = translate_nav(
         config_field(config_text, "nav"), translation.get("nav_translations", {})
     )

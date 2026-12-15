@@ -165,6 +165,22 @@ see while a group comes up:
 A group therefore reports `Partially ready` for a while before it serves, and
 that is the normal path rather than a fault.
 
+### Router CPU placement
+
+GPUStack compares the Router's CPU request (2 cores by default) with the
+Worker's reported CPU capacity, minus other PD Router reservations. A placement
+reserves CPU before its container is created. A Worker without CPU capacity
+telemetry is not eligible, and assignments from older versions without a CPU
+claim start counting when they are placed again.
+
+This is GPUStack's own resource accounting, not Kubernetes node headroom.
+Kubernetes may still reject a Pod with `OutOfcpu`. With **Restart on error**
+enabled, GPUStack keeps the reason. If the Worker supports stop confirmation,
+GPUStack waits for the old Pod to be removed and tries eligible Workers that
+have not rejected this Router in the current recovery cycle. After backoff it
+can start a new cycle when all eligible Workers have been tried. During a
+rolling upgrade, a Worker without stop confirmation still retries locally.
+
 ## Reading a group's state
 
 | What you see | What it means |
@@ -305,6 +321,28 @@ metrics; transfer counters are read on prefill. GPUStack allocates a unique
 prefill bootstrap port and passes
 it to the router. With vllm-router 0.1.15, membership changes restart the router
 to refresh bootstrap metadata; they may briefly interrupt traffic.
+
+### Tokenizer files for the standalone SGLang Router
+
+The standalone `sgl-router` uses the model tokenizer for prefix matching when
+KV Event Routing is enabled. The Router mounts its tokenizer directory
+read-only on Docker and Kubernetes.
+
+- For Hugging Face and ModelScope models, the Router Worker downloads the
+  tokenizer files into its model cache under `_tokenizers`. These files use a
+  separate ModelFile record from the model weights.
+- For a `local_path` model, make the model directory available at the specified
+  path on each eligible Router Worker. Include `tokenizer.json` and
+  `tokenizer_config.json`. The Router runs as UID and GID 1000 and needs
+  permission to traverse the directory and read the files. Directory mode
+  `0755` and file mode `0644` work with standard ownership. On Kubernetes,
+  GPUStack uses a read-only subpath when the directory is part of the Worker
+  volume and a read-only host path for other node-local directories.
+- The recipe's `--no-tokenizer` launch skips the model download and tokenizer
+  mount.
+
+Update both the Server and Router Worker to use the tokenizer-only download
+path for remote models.
 
 ## Networking requirements
 
@@ -472,10 +510,8 @@ and HMA restrictions.
 - All members of a group must use the same GPU type; a group mixing card types
   cannot be admitted atomically.
 - Roles are limited to prefill, decode and router.
-- **Prefix-aware routing is used to pick prefill, and not to pick decode.**
-  Prefill is where a shared prefix pays off, so the built-in modes route it by
-  approximate prefix match; decode holds a request for its whole generation,
-  so it is balanced round-robin to distribute requests. All built-in modes,
-  including `vllm-ascend-mooncake`, explicitly set `--prefill-policy cache_aware`
-  and `--decode-policy round_robin`. Override these in the router role's
-  parameters when a different routing policy is needed.
+- **Routing policy.** With `--enable-igw`, the `vllm-nixl` and
+  `vllm-ascend-mooncake` modes use one global policy for Prefill and Decode.
+  Set `--policy` on the Router role to change it. The default is `cache_aware`.
+  Use `--prefill-policy` and `--decode-policy` for modes that support separate
+  stage policies, including static `vllm-mooncake` and the SGLang modes.

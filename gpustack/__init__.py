@@ -13,5 +13,5 @@ __git_commit__ = 'HEAD'
 # image rejects every flag this server sends for an SLO run, and would report a
 # stop reason the detail page has no text for.
 # Completed-count exclusions require producer evidence in the report.
-__benchmark_runner_version__ = 'v0.0.13'
+__benchmark_runner_version__ = 'v0.0.14'
 __operator_version__ = 'v0.12.2'

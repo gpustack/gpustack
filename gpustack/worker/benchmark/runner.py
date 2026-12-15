@@ -1,6 +1,7 @@
 import json
 import logging
 import os
+import shlex
 import sys
 from typing import Dict, List, Optional
 from urllib.parse import urlencode, urlparse
@@ -13,9 +14,11 @@ from gpustack.logging import setup_logging
 from gpustack.ssl_context import insecure_tls_requested, resolve_ca_bundle
 from gpustack.schemas.benchmark import (
     BenchmarkTargetModeEnum,
-    DATASET_RANDOM,
+    DATASET_IMAGE_TEXT,
     DATASET_SHAREGPT,
     SLO_THRESHOLDS,
+    SYNTHETIC_DATASETS,
+    BenchmarkImageDataset,
     Benchmark,
     BenchmarkDeploymentMetadata,
     BenchmarkLoadModeEnum,
@@ -26,9 +29,19 @@ from gpustack.schemas.benchmark import (
     benchmark_load_mode,
     generate_dataset_seed,
 )
-from gpustack.utils.command import find_bool_parameter, sanitize_args
+from gpustack.utils.command import (
+    build_pypi_packages_install_script,
+    find_bool_parameter,
+    safe_split,
+    sanitize_args,
+)
 from gpustack.utils.config import apply_registry_override_to_image
-from gpustack.utils.envs import filter_env_vars, sanitize_env
+from gpustack.utils.envs import (
+    WORKER_CA_ENV_KEYS,
+    filter_env_vars,
+    is_reserved_benchmark_env_key,
+    sanitize_env,
+)
 from gpustack_runtime.logging import setup_logging as setup_runtime_logging
 from gpustack_runtime import envs as runtime_envs
 from gpustack_runtime.deployer import ContainerFile, ContainerMount
@@ -48,10 +61,58 @@ from gpustack.utils.runtime import transform_workload_plan
 
 logger = logging.getLogger(__name__)
 
+# These published tags predate synthetic image support. Unknown tags and custom
+# images still get a chance to declare support at run time.
+_LEGACY_BENCHMARK_RUNNER_TAGS = {
+    *(f"v0.0.{patch}" for patch in range(1, 14)),
+    "v0.0.4.post1",
+}
 # Where the CA bundle lands inside the benchmark container. It is injected as
 # file content by the runtime (see BenchmarkRunner._progress_ca_file), so this
 # path only has to make sense in the container -- nothing is written on the host.
 PROGRESS_CA_BUNDLE_PATH = "/etc/gpustack/progress-ca-bundle.crt"
+
+_TRUST_REMOTE_CODE_PARAMS = ["trust-remote-code", "trust_remote_code"]
+
+
+def _run_command_trust_remote_code(run_command: Optional[str]) -> bool:
+    """Return whether a model's run_command enables trust-remote-code."""
+    if not run_command or not run_command.strip():
+        return False
+    try:
+        tokens = safe_split(run_command)
+    except ValueError:
+        try:
+            tokens = shlex.split(run_command)
+        except ValueError:
+            tokens = run_command.split()
+    return find_bool_parameter(tokens, _TRUST_REMOTE_CODE_PARAMS, tokenized=True)
+
+
+def _snapshot_trust_remote_code(
+    *snapshots: Optional[ModelInstanceSnapshot],
+) -> bool:
+    """Return whether any inspected snapshot enables trust_remote_code.
+
+    Inspects `backend_parameters`, `injected_backend_parameters`, and
+    `run_command` across the supplied snapshots (e.g. both the local
+    weight-holding member under PD and the endpoint snapshot), supporting both
+    `--trust-remote-code` and `--trust_remote_code`.
+    """
+    seen_ids = set()
+    for snap in snapshots:
+        if snap is None or id(snap) in seen_ids:
+            continue
+        seen_ids.add(id(snap))
+        for params in (
+            getattr(snap, "backend_parameters", None),
+            getattr(snap, "injected_backend_parameters", None),
+        ):
+            if params and find_bool_parameter(params, _TRUST_REMOTE_CODE_PARAMS):
+                return True
+        if _run_command_trust_remote_code(getattr(snap, "run_command", None)):
+            return True
+    return False
 
 
 def resolve_progress_insecure_tls() -> bool:
@@ -122,13 +183,26 @@ def _transient_phase_arg(value: float) -> str:
     return json.dumps({"value": int(value), "mode": "requests"})
 
 
+def _skip_instance_backend_validation(backend: Optional[str]) -> bool:
+    """Return whether guidellm's GET {target}/health probe cannot reach this backend.
+
+    MindIE-Motor serves inference, management (/readiness), and health
+    (/health) on separate ports, so its inference port answers 404 to /health.
+    GPUStack has already verified instance readiness via the management port
+    before scheduling the benchmark.
+    """
+    return bool(backend and backend.casefold() == "mindie-motor")
+
+
 class BenchmarkRunner:
     _clientset: ClientSet
     _config: Config
     _benchmark: Benchmark
     _model_path: str
     _model_endpoint: str
+    _model_backend: Optional[str] = None
     _model_backend_parameters: Optional[List[str]]
+    _trust_remote_code: Optional[bool] = None
     _model_name: Optional[str] = None
     _api_url: str
     _api_key: str
@@ -196,7 +270,11 @@ class BenchmarkRunner:
             self._benchmark_dir = self._config.benchmark_dir
             self._model_path = local_snapshot.resolved_path
             self._model_endpoint = f"http://{instance_snapshot.worker_ip}:{instance_snapshot.ports[0] if instance_snapshot.ports else ''}"
+            self._model_backend = instance_snapshot.backend
             self._model_backend_parameters = instance_snapshot.backend_parameters
+            self._trust_remote_code = _snapshot_trust_remote_code(
+                local_snapshot, instance_snapshot
+            )
             self._model_name = instance_snapshot.model_name
             # `route` mode aims at the deployment instead of the member: the
             # load enters where client traffic does, so a plain model's
@@ -247,7 +325,25 @@ class BenchmarkRunner:
         env = {}
         if not runtime_envs.GPUSTACK_RUNTIME_DEPLOY_MIRRORED_DEPLOYMENT:
             env = filter_env_vars(os.environ)
-            self._drop_worker_ca_env(env)
+
+        benchmark_env = getattr(self._benchmark, "env", None)
+        if benchmark_env:
+            dropped_keys = [
+                k for k in benchmark_env if is_reserved_benchmark_env_key(k)
+            ]
+            if dropped_keys:
+                logger.warning(
+                    "Ignoring reserved benchmark environment variable(s): %s",
+                    ", ".join(sorted(dropped_keys)),
+                )
+            env.update(
+                {
+                    k: v
+                    for k, v in benchmark_env.items()
+                    if not is_reserved_benchmark_env_key(k)
+                }
+            )
+        self._drop_worker_ca_env(env)
 
         inference_https = (
             getattr(self._benchmark, "target_mode", None)
@@ -292,7 +388,7 @@ class BenchmarkRunner:
         ignored, and the value IS valid in the container when it names a standard
         path both images have.
         """
-        for stale in ("SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE"):
+        for stale in WORKER_CA_ENV_KEYS:
             env.pop(stale, None)
 
     def _progress_ca_file(
@@ -349,6 +445,23 @@ class BenchmarkRunner:
             mode=0o644,
         )
 
+    @staticmethod
+    def _get_command_script(env: Optional[Dict[str, str]]) -> Optional[str]:
+        """Build a startup wrapper script when benchmark env requests PyPI packages."""
+        if not env or not (env.get("PYPI_PACKAGES_INSTALL") or "").strip():
+            return None
+
+        return (
+            "#!/bin/sh\n"
+            "set -e\n\n"
+            "#\n"
+            "# Prepare\n"
+            "#\n\n" + build_pypi_packages_install_script(fail_fast=True) + "\n#\n"
+            "# Execute\n"
+            "#\n\n"
+            'exec "$@"\n'
+        )
+
     def _create_workload(
         self,
         deployment_metadata: BenchmarkDeploymentMetadata,
@@ -362,18 +475,41 @@ class BenchmarkRunner:
         )
         if not image:
             raise ValueError("Failed to get image for benchmark runner workload")
+        tag_reference = image.partition("@")[0]
+        image_repo, _, tag = tag_reference.rpartition(":")
+        if (
+            self._benchmark.dataset_name == DATASET_IMAGE_TEXT
+            and (
+                image_repo == "gpustack/benchmark-runner"
+                or image_repo.endswith("/gpustack/benchmark-runner")
+            )
+            and tag in _LEGACY_BENCHMARK_RUNNER_TAGS
+        ):
+            raise ValueError(
+                "Synthetic image and text requires an updated Benchmark Runner image. "
+                "Configure a compatible image on the selected Worker."
+            )
 
         mounts = self._get_configured_mounts()
+        command_script = self._get_command_script(env)
+        if command_script:
+            execution = ContainerExecution(
+                privileged=False,
+                command_script=command_script,
+                args=(command or []) + command_args,
+            )
+        else:
+            execution = ContainerExecution(
+                privileged=False,
+                args=command_args,
+            )
 
         run_container = Container(
             image=image,
             name="default",
             profile=ContainerProfileEnum.RUN,
             restart_policy=ContainerRestartPolicyEnum.NEVER,
-            execution=ContainerExecution(
-                privileged=False,
-                args=command_args,
-            ),
+            execution=execution,
             envs=[
                 ContainerEnv(
                     name=name,
@@ -459,6 +595,11 @@ class BenchmarkRunner:
             # Explicitly apply the worker policy; the backend's own default
             # must not decide whether the gateway certificate is verified.
             backend_kwargs["verify"] = not self._progress_insecure_skip_tls_verify
+        elif _skip_instance_backend_validation(getattr(self, "_model_backend", None)):
+            # MindIE-Motor exposes /health and /readiness on separate ports;
+            # guidellm's validation only probes paths under --target, so probing
+            # the inference port returns 404 before any request is sent.
+            backend_kwargs["validate_backend"] = False
 
         # Load selection — one of three mutually-exclusive shapes, named by
         # benchmark_load_mode so the precedence lives in one place (the result
@@ -550,9 +691,8 @@ class BenchmarkRunner:
             "openai_http_error_detail",
         ]
 
-        # Multi-stage seed policy (auto-tune ramp / manual stages): increment the
-        # seed per stage unless the user pinned it fixed. Only affects the Random
-        # synthetic dataset (file datasets read in file order regardless of seed).
+        # Synthetic workloads derive per-stage seeds unless the user pins
+        # replay to one seed. File datasets retain their file order.
         command_args.append(
             "--seed-increment"
             if self._benchmark.dataset_seed_increment is not False
@@ -585,7 +725,12 @@ class BenchmarkRunner:
             )
             command_args.append("--progress-insecure-skip-tls-verify")
 
-        if find_bool_parameter(self._model_backend_parameters, ["trust-remote-code"]):
+        trust_remote_code = getattr(self, "_trust_remote_code", None)
+        if trust_remote_code is None:
+            trust_remote_code = find_bool_parameter(
+                self._model_backend_parameters, _TRUST_REMOTE_CODE_PARAMS
+            )
+        if trust_remote_code:
             command_args.extend(
                 [
                     "--processor-args",
@@ -605,11 +750,14 @@ class BenchmarkRunner:
                 if value is not None:
                     command_args.extend([flag, str(value)])
         elif (
-            self._benchmark.dataset_name == DATASET_RANDOM
+            self._benchmark.dataset_name in SYNTHETIC_DATASETS
             and self._benchmark.dataset_input_tokens is not None
             and self._benchmark.dataset_output_tokens is not None
         ):
-            data = f"prompt_tokens={self._benchmark.dataset_input_tokens},output_tokens={self._benchmark.dataset_output_tokens}"
+            data_config = {
+                "prompt_tokens": self._benchmark.dataset_input_tokens,
+                "output_tokens": self._benchmark.dataset_output_tokens,
+            }
             # Data distribution — spread token lengths around the mean
             # (guidellm prompt_tokens_stdev/min/max + output_tokens_stdev/min/max).
             for attr, key in (
@@ -622,22 +770,22 @@ class BenchmarkRunner:
             ):
                 value = getattr(self._benchmark, attr, None)
                 if value is not None:
-                    data += f",{key}={value}"
+                    data_config[key] = value
             # Multi-turn synthetic conversations
             if self._benchmark.turns and self._benchmark.turns > 1:
-                data += f",turns={self._benchmark.turns}"
-            # Shared prefix: prefix_buckets is a nested list, so re-encode the whole
-            # data config as JSON (guidellm parses --data starting with "{" as JSON).
-            prefix_buckets = self._benchmark.prefix_buckets
-            if prefix_buckets:
-                data_dict: dict = {}
-                for pair in data.split(","):
-                    k, _, v = pair.partition("=")
-                    k = k.strip()
-                    v = v.strip()
-                    data_dict[k] = int(v) if v.lstrip("-").isdigit() else v
-                data_dict["prefix_buckets"] = prefix_buckets
-                data = json.dumps(data_dict)
+                data_config["turns"] = self._benchmark.turns
+            if self._benchmark.prefix_buckets:
+                data_config["prefix_buckets"] = self._benchmark.prefix_buckets
+            if self._benchmark.dataset_name == DATASET_IMAGE_TEXT:
+                settings = BenchmarkImageDataset.model_validate(
+                    self._benchmark.dataset_image
+                )
+                data_config.update(kind="synthetic_image_text", **settings.model_dump())
+            data = (
+                json.dumps(data_config)
+                if "kind" in data_config or "prefix_buckets" in data_config
+                else ",".join(f"{key}={value}" for key, value in data_config.items())
+            )
             command_args.extend(["--data", data])
 
             # Always send the seed explicitly. Left out, guidellm falls back to

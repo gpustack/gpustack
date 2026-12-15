@@ -27,7 +27,7 @@ translation_status: translated
 
 - Сервер GPUStack развернут как `StatefulSet` и в настоящее время **не** поддерживает более одной реплики.
 - По умолчанию используется встроенная база данных `PostgreSQL`. Для производства рекомендуется указать внешнюю базу данных через `server.externalDatabaseURL`.
-- Плагины Higress обслуживаются специальным развертыванием (Deployment), установленным вместе с GPUStack; по умолчанию оно работает на образе сервера GPUStack, поэтому версии модулей плагинов синхронизированы с сервером. Шлюз Higress загружает плагины из этого сервиса при перезапуске; если сервис недоступен, запуск шлюза блокируется до тех пор, пока плагины не станут доступны.
+- Плагины Higress обслуживаются специальным развертыванием (Deployment), установленным вместе с GPUStack; по умолчанию оно работает на образе сервера GPUStack, поэтому версии модулей плагинов синхронизированы с сервером. Шлюз Higress загружает плагины из этого сервиса при перезапуске; если сервис недоступен, запуск шлюза блокируется до тех пор, пока плагины не станут доступны. Каждая реплика шлюза при запуске одновременно загружает из этого сервиса каждый модуль плагина, поэтому ресурсы сервиса (`higressPlugins.resources`) должны выдерживать этот всплеск: если загрузка не завершается в пределах тайм-аута агента шлюза, Pod шлюза остаётся неготовым до перезапуска.
 - Входящий в комплект субчарт `higress-core` развертывает Higress в качестве входного контроллера кластера. Если другой входящий контроллер уже запущен, установите `higress-core.enabled=false` и укажите `gateway.ingressClassname` на существующий экземпляр Higress.
 
 ## Установите k3s (необязательно) { #install-k3s-optional }
@@ -105,7 +105,7 @@ helm repo add higress.io https://higress.io/helm-charts
 # Install higress-core (match the version pinned by the GPUStack chart)
 helm install higress higress.io/higress-core \
   --namespace higress-system --create-namespace \
-  --version 2.1.9
+  --version 2.2.8
 ```
 
 Убедитесь, что IngressClass доступен и что его имя соответствует `gateway.ingressClassname`:
@@ -302,7 +302,7 @@ worker:
 
 ### Получение образов из частного реестра { #pulling-images-from-a-private-registry }
 
-Чтобы загружать все образы (сервера/воркера GPUStack, higress-plugins и входящих в комплект компонентов higress-core: gateway/controller/pilot) из зеркального частного реестра, переопределите `global.hub`. Благодаря распространению глобальных значений Helm одна настройка применяется ко всем образам:
+Чтобы загружать образы сервера/воркера GPUStack, higress-plugins и входящих в комплект компонентов higress-core (gateway/controller/pilot) из зеркального частного реестра, переопределите `global.hub`:
 
 ```bash
 helm install gpustack-server oci://registry-1.docker.io/gpustack/gpustack-chart \
@@ -312,7 +312,9 @@ helm install gpustack-server oci://registry-1.docker.io/gpustack/gpustack-chart 
 
 `global.hub` также передается на сервер как `GPUSTACK_SYSTEM_DEFAULT_CONTAINER_REGISTRY`, гарантируя, что образы механизма вывода (например, vLLM, llama.cpp) извлекаются из одного и того же реестра.
 
-Чтобы предоставить учетные данные извлечения, чарт может создать секрет `docker-registry` с именем `gpustack-image-pull-secret` и подключить его ко всем модулям:
+Если вы включаете Promtail или встроенный Higress Plugin Server, [настройте их частные репозитории образов отдельно](./air-gapped.md#optional-higress-images-for-helm).
+
+Чтобы предоставить учетные данные извлечения для рабочих нагрузок GPUStack, чарт может создать секрет `docker-registry` с именем `gpustack-image-pull-secret`:
 
 ```bash
 helm install gpustack-server oci://registry-1.docker.io/gpustack/gpustack-chart \

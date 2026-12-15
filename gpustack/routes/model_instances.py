@@ -4,7 +4,8 @@ import sys
 from contextlib import aclosing, suppress
 from typing import AsyncIterator, List, Optional, Tuple
 import aiohttp
-from fastapi import APIRouter, Request, Response, status, HTTPException
+from fastapi import APIRouter, Request, Response, HTTPException
+from pydantic import ValidationError
 from fastapi.responses import (
     StreamingResponse,
     RedirectResponse,
@@ -16,7 +17,19 @@ from gpustack.api.responses import StreamingResponseWithStatusCode
 from gpustack import envs
 from gpustack.server.services import ModelInstanceService
 from gpustack.server.controllers import model_members_stale
-from gpustack.server.worker_request import request_to_worker, stream_to_worker
+from gpustack.server.pd.runtime import (
+    bound_member_may_launch,
+    load_pd_execution_model,
+)
+from gpustack.server.model_revisions import model_revision_by_id
+from gpustack.server.worker_request import (
+    build_log_stream_timeout,
+    format_log_stream_exception,
+    request_to_worker,
+    stream_to_worker,
+)
+from gpustack.utils.name import is_router_recovery_workload_name
+from gpustack.utils.motor_kv_conductor import KV_CONDUCTOR_ROLE
 from gpustack.worker.logs import LogOptionsDep
 from gpustack.api.exceptions import (
     HTTPException as APIHTTPException,
@@ -27,7 +40,8 @@ from gpustack.api.exceptions import (
     InvalidException,
     NotFoundException,
 )
-from gpustack.schemas.workers import Worker
+from gpustack.schemas.workers import PD_CONFIGURED_KV_CONDUCTOR, Worker
+from gpustack.schemas.model_revisions import PDExecutionConfig
 from gpustack.schemas.clusters import Cluster
 from gpustack.schemas.inference_backend import is_built_in_backend
 from gpustack.api.tenant import (
@@ -55,6 +69,8 @@ from gpustack.schemas.models import (
     ModelInstanceUpdate,
     ModelInstancesPublic,
     ModelInstanceStateEnum,
+    RoleNameEnum,
+    RouterCPURejection,
     ServeLogOptionsResponse,
     get_backend,
     role_effective_model,
@@ -92,16 +108,35 @@ from gpustack.utils.model_instance_workers import (
     requires_group_recovery_for_model,
     calculate_group_recovery_policy,
     has_group_recovery_layout,
+    router_cpu_rejection,
+    router_cpu_rejection_message,
 )
 
 router = APIRouter()
+
+
+def _require_launch_binding(model: Model, instance: ModelInstance) -> None:
+    if getattr(instance, "pd_revision_id", None) is not None and not (
+        bound_member_may_launch(model, instance)
+    ):
+        raise ConflictException(
+            message="The deployment configuration changed before launch"
+        )
+
+
+async def _launch_model(session, instance):
+    model = await Model.one_by_id(session, instance.model_id, refresh=True)
+    if model is None:
+        raise ConflictException(message="Model configuration is unavailable")
+    _require_launch_binding(model, instance)
+    return model
 
 
 async def _strip_private_snapshot_changes(event: Event) -> None:
     event.changed_fields = {
         name: values
         for name, values in event.changed_fields.items()
-        if name != "model_config_snapshot"
+        if name not in {"model_config_snapshot", "adapter_state"}
     }
 
 
@@ -217,12 +252,169 @@ async def get_model_instance(
         assert_resource_visible(ctx, model_instance)
         await ModelInstanceService(session).ensure_recovery_policy(model_instance)
     if check_configuration:
-        model = await Model.one_by_id(session, model_instance.model_id, refresh=True)
-        if model is None or await model_members_stale(session, model, [model_instance]):
+        model = await _launch_model(session, model_instance)
+        if getattr(model_instance, "pd_revision_id", None) is None and (
+            await model_members_stale(session, model, [model_instance])
+        ):
             raise ConflictException(
                 message="The deployment configuration changed before launch"
             )
     return model_instance
+
+
+@router.get("/{id}/pd-execution-config", response_model=PDExecutionConfig)
+async def get_pd_execution_config(
+    session: SessionDep,
+    ctx: TenantContextDep,
+    id: int,
+) -> PDExecutionConfig:
+    """Return the immutable launch inputs to Workers assigned to this member."""
+    instance = await ModelInstance.one_by_id(session, id)
+    assert_resource_visible(ctx, instance, not_found_message="Model instance not found")
+    worker = getattr(ctx.user, "worker", None)
+    if (
+        ctx.user.kind != PrincipalType.SYSTEM
+        or worker is None
+        or worker.deleted_at is not None
+        or worker.system_principal_id != ctx.user.id
+        or worker.id not in member_worker_ids(instance)
+        or worker.cluster_id != instance.cluster_id
+    ):
+        raise ForbiddenException(
+            message="A PD execution configuration requires an assigned bound Worker"
+        )
+    if instance.pd_revision_id is None:
+        raise NotFoundException(message="Model instance has no PD execution plan")
+    if instance.deleted_at is not None or instance.draining_since is not None:
+        raise ConflictException(message="Model instance is stopping")
+    revision = await model_revision_by_id(
+        session, instance.model_id, instance.pd_revision_id
+    )
+    if revision is None or revision.plan is None:
+        raise ConflictException(message="The bound PD execution plan is unavailable")
+    try:
+        config = PDExecutionConfig(
+            revision=revision.revision, spec=revision.spec, plan=revision.plan
+        )
+    except ValidationError:
+        raise ConflictException(
+            message="The bound PD execution plan is unsupported"
+        ) from None
+    if instance.role not in config.plan.roles:
+        raise ConflictException(
+            message="The bound PD plan does not define the member's role"
+        )
+    features = getattr(getattr(worker, 'status', None), 'pd_execution_features', None)
+    roles = config.spec.get('roles') or []
+    if PD_CONFIGURED_KV_CONDUCTOR not in (features or []) and any(
+        role.get('name') == RoleNameEnum.KV_CONDUCTOR for role in roles
+    ):
+        if instance.role == RoleNameEnum.KV_CONDUCTOR:
+            raise ConflictException(
+                message="The assigned Worker cannot execute configured KV Conductor roles"
+            )
+        # Older peers regenerate the companion role from the plan and reject an
+        # authored copy. Their own launch options are still frozen in the plan.
+        config.spec = {
+            **config.spec,
+            'roles': [
+                role for role in roles if role.get('name') != RoleNameEnum.KV_CONDUCTOR
+            ],
+        }
+    return config
+
+
+@router.get("/{id}/router-launch-config")
+async def get_motor_router_launch_config(
+    session: SessionDep,
+    ctx: TenantContextDep,
+    id: int,
+    response: Response,
+    group_id: str,
+    pd_revision_id: int,
+    restart_count: int,
+    spec_digest: str,
+):
+    """Read Motor's private launch material as the bound Router Worker."""
+    from gpustack.config.config import get_global_config
+    from gpustack.schemas.motor import MotorMembershipState
+    from gpustack.server.pd.motor_config import (
+        coordinator_config,
+        launch_fence,
+        management_key,
+    )
+    from gpustack.server.pd.motor_membership import (
+        conductor_endpoint,
+        conductor_identity,
+        control_eligible,
+        get_motor_state,
+        set_motor_state,
+    )
+    from gpustack.server.pd.router_membership import router_worker_ips
+    from gpustack.utils.motor_parameters import parse_motor_parameters
+
+    worker = getattr(ctx.user, "worker", None)
+    if ctx.user.kind != PrincipalType.SYSTEM or worker is None:
+        raise ForbiddenException(message="Motor launch requires the assigned Worker")
+    instance = await ModelInstance.one_by_id(session, id, refresh=True, for_update=True)
+    if (
+        instance is None
+        or instance.worker_id != worker.id
+        or instance.cluster_id != worker.cluster_id
+    ):
+        raise ForbiddenException(message="Motor launch requires the assigned Worker")
+    model = await Model.one_by_id(session, instance.model_id, refresh=True)
+    if (
+        not control_eligible(instance)
+        or model is None
+        or model.owner_principal_id != instance.owner_principal_id
+        or not bound_member_may_launch(model, instance)
+        or instance.pd_revision_id != pd_revision_id
+        or instance.group_id != group_id
+        or (instance.restart_count or 0) != restart_count
+        or instance.spec_digest != spec_digest
+    ):
+        raise ConflictException(message="Motor launch generation is no longer active")
+    config = await get_pd_execution_config(session, ctx, id)
+    declared = config.plan.mode_spec.router
+    if declared is None or declared.adapter != "motor_v1":
+        raise ConflictException(message="The bound Router does not use Motor")
+
+    endpoint = None
+    if "kv_event_routing" in config.plan.features:
+        members = await ModelInstance.all_by_field(session, "model_id", model.id)
+        endpoint = conductor_endpoint(
+            instance, members, await router_worker_ips(session, model.cluster_id)
+        )
+        if endpoint is None:
+            raise ConflictException(message="Motor is waiting for its KV Conductor")
+    try:
+        coordinator = coordinator_config(
+            instance,
+            conductor=endpoint,
+            tuning=parse_motor_parameters(
+                config.plan.roles["router"].backend_parameters
+            ),
+        )
+        key = management_key(get_global_config().jwt_secret_key, instance)
+    except ValueError as error:
+        raise ConflictException(message=str(error)) from None
+    if endpoint is not None:
+        state = get_motor_state(instance) or MotorMembershipState()
+        identity = conductor_identity(endpoint)
+        if state.conductor_endpoint != identity:
+            set_motor_state(
+                instance, state.model_copy(update={"conductor_endpoint": identity})
+            )
+            session.add(instance)
+            await session.commit()
+    response.headers["Cache-Control"] = "no-store"
+    return {
+        "launch_identity": launch_fence(instance),
+        "coordinator_config": coordinator,
+        "management_key": key,
+        "conductor_endpoint": endpoint,
+    }
 
 
 def _dashboard_query_target(raw: dict) -> dict:
@@ -422,7 +614,10 @@ async def get_serving_logs(  # noqa: C901
         if source is not None:
             if worker_id is None or container_name or log_options.previous:
                 raise BadRequestException(
-                    message="A source requires worker_id and cannot be combined with container or previous"
+                    message=(
+                        "A source requires worker_id and cannot be combined"
+                        " with container or previous"
+                    )
                 )
         valid_worker_ids = set(member_worker_ids(model_instance))
         # Determine target worker ID
@@ -457,15 +652,14 @@ async def get_serving_logs(  # noqa: C901
     if source is not None:
         await _resolve_visible_log_source(request, model_instance, worker, source)
 
-    timeout = aiohttp.ClientTimeout(total=envs.PROXY_TIMEOUT, sock_connect=5)
-
-    def on_exception(e: Exception, t: aiohttp.ClientTimeout) -> tuple[str, int]:
-        msg = (
-            f"Unable to read logs: {type(e).__name__}"
-            if not isinstance(e, TimeoutError)
-            else f"Log stream timed out ({t.total} seconds). Please reopen the log page."
-        )
-        return f"\x1b[999;1H{msg}\n", status.HTTP_500_INTERNAL_SERVER_ERROR
+    timeout = build_log_stream_timeout(
+        follow=log_options.follow,
+        timeout_seconds=(
+            request.app.state.server_config.log_stream_timeout_seconds
+            if log_options.follow
+            else None
+        ),
+    )
 
     # Both modes stream. Reading the whole body first would hold an entire
     # serving log in the server process, and these run to gigabytes.
@@ -478,7 +672,7 @@ async def get_serving_logs(  # noqa: C901
             no_proxy_client=request.app.state.http_client_no_proxy,
             params=params,
             timeout=timeout,
-            on_exception=on_exception,
+            on_exception=format_log_stream_exception,
             raw=True,
         ),
         media_type="application/octet-stream",
@@ -1258,8 +1452,12 @@ async def create_model_instance(
 ):
     if model_instance_in.model_id is None:
         raise NotFoundException(message="Model not found")
+    if model_instance_in.pd_revision_id is not None:
+        raise BadRequestException(message="PD execution plans are bound by the Server")
     parent = await Model.one_by_id(session, model_instance_in.model_id)
     assert_resource_visible(ctx, parent, not_found_message="Model not found")
+    if is_router_recovery_workload_name(model_instance_in.name):
+        raise BadRequestException(message="Router recovery workload names are reserved")
     # Instances inherit the authorized model's tenant and cluster scope.
     # Explicit bindings must agree with the parent, including a NULL cluster.
     for field in ("owner_principal_id", "cluster_id"):
@@ -1277,6 +1475,8 @@ async def create_model_instance(
             model_instance_in.distributed_servers is not None
             and (
                 model_instance_in.distributed_servers.stop_requested
+                or model_instance_in.distributed_servers.router_cpu_rejection
+                is not None
                 or model_instance_in.distributed_servers.group_recovery is not None
                 or model_instance_in.distributed_servers.recovery_backend is not None
             )
@@ -1284,6 +1484,13 @@ async def create_model_instance(
     ):
         raise BadRequestException(
             message="Managed workloads are initialized by the Server"
+        )
+    if (
+        getattr(model_instance_in.computed_resource_claim, 'cpu_millicores', None)
+        is not None
+    ):
+        raise BadRequestException(
+            message="Router CPU reservations are made by the scheduler"
         )
     try:
         model_instance = await ModelInstance.create(session, model_instance_in)
@@ -1683,10 +1890,11 @@ async def _validate_workload_layout(session, instance, workloads) -> None:
     """Validate a first registration against the allocated, deterministic layout."""
     if not workloads or get_model_instance_workloads(instance, workloads[0].worker_id):
         return
-    model = await Model.one_by_id(session, instance.model_id, refresh=True)
-    if model is None:
-        raise BadRequestException(message="Model configuration is unavailable")
-    if await model_members_stale(session, model, [instance]):
+    model = await _launch_model(session, instance)
+    revision_id = getattr(instance, "pd_revision_id", None)
+    if revision_id is not None:
+        model = await load_pd_execution_model(session, model, revision_id)
+    elif await model_members_stale(session, model, [instance]):
         raise ConflictException(
             message="The deployment configuration changed before registration"
         )
@@ -1806,13 +2014,43 @@ def _merge_legacy_stop_report(instance, ctx, report, current_worker):
     return servers
 
 
+def _preserve_router_identity(
+    instance: ModelInstance,
+    update: ModelInstanceUpdate,
+    reporting_worker_id: Optional[int],
+) -> None:
+    if instance.role == RoleNameEnum.ROUTER.value:
+        _validate_router_worker_update(instance, update, reporting_worker_id)
+        if update.name != instance.name:
+            raise ConflictException(message="Router workload name is server-owned")
+        if update.role != instance.role:
+            raise ConflictException(message="Router role is server-owned")
+        update.computed_resource_claim = instance.computed_resource_claim
+    elif instance.role == KV_CONDUCTOR_ROLE:
+        if update.role != instance.role:
+            raise ConflictException(message="KV Conductor role is server-owned")
+        update.computed_resource_claim = instance.computed_resource_claim
+    elif getattr(update.computed_resource_claim, 'cpu_millicores', None) is not None:
+        raise BadRequestException(
+            message="Router CPU reservations are made by the scheduler"
+        )
+    if update.name != instance.name and is_router_recovery_workload_name(update.name):
+        raise BadRequestException(message="Router recovery workload names are reserved")
+
+
 def _preserve_managed_fields(
-    instance: ModelInstance, update: ModelInstanceUpdate, *, legacy: bool = False
+    instance: ModelInstance,
+    update: ModelInstanceUpdate,
+    *,
+    legacy: bool = False,
+    reporting_worker_id: Optional[int] = None,
 ) -> None:
     """Keep ordinary instance snapshots from changing managed runtime ownership."""
     stored = get_model_instance_workloads(instance)
     incoming = get_model_instance_workloads(update)
     guard = model_instance_legacy_stop(instance)
+    rejection = router_cpu_rejection(instance)
+    _preserve_router_identity(instance, update, reporting_worker_id)
     if (
         update.distributed_servers is None
         and instance.distributed_servers is not None
@@ -1852,6 +2090,11 @@ def _preserve_managed_fields(
         and model_instance_legacy_stop(update) != guard
     ):
         raise ConflictException(message="Stop barriers are server-owned")
+    if getattr(update.distributed_servers, 'router_cpu_rejection', None) not in (
+        None,
+        rejection,
+    ):
+        raise ConflictException(message="Router recovery is server-owned")
     if incoming is not None and incoming != stored:
         raise ConflictException(
             message="Workloads can only be changed through workload_report"
@@ -1876,7 +2119,14 @@ def _preserve_managed_fields(
         update.model_fields_set.discard('model_config_snapshot')
         update.model_config_snapshot = None
         return
-    if stored is None and guard is None:
+    if (
+        stored is None
+        and guard is None
+        and (rejection is None or instance.worker_id is not None)
+    ):
+        _preserve_router_recovery_history(
+            instance, update, rejection, reporting_worker_id
+        )
         return
     # A legacy snapshot may omit the manifest. Preserve it even if the snapshot
     # carries distributed_servers=null or an old subordinate status list.
@@ -1886,6 +2136,60 @@ def _preserve_managed_fields(
             raise ConflictException(
                 message=f"Managed instance field {field} cannot be changed by a snapshot"
             )
+
+
+def _validate_router_worker_update(
+    instance: ModelInstance,
+    update: ModelInstanceUpdate,
+    worker_id: Optional[int],
+) -> None:
+    changes_worker = (
+        "worker_id" in update.model_fields_set
+        and update.worker_id != instance.worker_id
+    )
+    current_generation = instance.restart_count or 0
+    observed_generation = update.restart_count or 0
+    if worker_id is None:
+        if changes_worker or (
+            "restart_count" in update.model_fields_set
+            and observed_generation != current_generation
+        ):
+            raise ConflictException(message="Router assignment is server-owned")
+        return
+    if worker_id != instance.worker_id or changes_worker:
+        raise ConflictException(message="Report does not match the active Router")
+
+    scheduling = update.state == ModelInstanceStateEnum.SCHEDULED
+    # A duplicate restart must not reset a Router that already left SCHEDULED.
+    current_round = observed_generation == current_generation and (
+        not scheduling or instance.state == ModelInstanceStateEnum.SCHEDULED
+    )
+    local_restart = (
+        instance.state == ModelInstanceStateEnum.ERROR
+        and scheduling
+        and observed_generation == current_generation + 1
+    )
+    if not (current_round or local_restart):
+        raise ConflictException(message="Report does not match the active Router")
+
+
+def _preserve_router_recovery_history(
+    instance: ModelInstance,
+    update: ModelInstanceUpdate,
+    rejection: Optional[RouterCPURejection],
+    reporting_worker_id: Optional[int],
+) -> None:
+    if rejection is None:
+        return
+
+    servers = (update.distributed_servers or instance.distributed_servers).model_copy()
+    running = (
+        reporting_worker_id is not None
+        and reporting_worker_id == instance.worker_id
+        and update.state == ModelInstanceStateEnum.RUNNING
+    )
+    servers.router_cpu_rejection = None if running else rejection
+    update.distributed_servers = servers
 
 
 def _preserve_download_state(
@@ -1974,6 +2278,66 @@ async def _preserve_model_config_snapshot(session, instance, update, source, ctx
         source["model_config_snapshot"] = snapshot
 
 
+_PREPARING_STATES = {
+    ModelInstanceStateEnum.SCHEDULED,
+    ModelInstanceStateEnum.INITIALIZING,
+    ModelInstanceStateEnum.DOWNLOADING,
+    ModelInstanceStateEnum.STARTING,
+}
+
+
+def _member_launch_changed(member, update) -> bool:
+    return (
+        "state" in update.model_fields_set
+        and update.state in _PREPARING_STATES
+        and update.state != getattr(member, "state", None)
+    ) or (
+        (pid := getattr(update, "pid", None)) is not None
+        and pid != getattr(member, "pid", None)
+    )
+
+
+def _snapshot_requests_launch(instance, update) -> bool:
+    if (
+        "restart_count" in update.model_fields_set
+        and (update.restart_count or 0) != (instance.restart_count or 0)
+    ) or _member_launch_changed(instance, update):
+        return True
+    old = {
+        member.worker_id: member
+        for member in (
+            instance.distributed_servers.subordinate_workers or []
+            if instance.distributed_servers
+            else []
+        )
+    }
+    return any(
+        _member_launch_changed(old.get(member.worker_id), member)
+        for member in (
+            update.distributed_servers.subordinate_workers or []
+            if update.distributed_servers
+            else []
+        )
+    )
+
+
+async def _check_runtime_report_launch_binding(
+    session, instance, member, report
+) -> None:
+    if not instance.group_id and getattr(instance, "pd_revision_id", None) is None:
+        return
+    preparation = report.preparation
+    if _member_launch_changed(member, report) or (
+        preparation is not None
+        and any(
+            (value := getattr(preparation, field))
+            and value != getattr(member, field, None)
+            for field in preparation.model_fields_set
+        )
+    ):
+        await _launch_model(session, instance)
+
+
 async def _locked_reporting_worker(session, ctx):
     worker = ctx.user.worker
     if ctx.user.kind != PrincipalType.SYSTEM or worker is None:
@@ -2025,13 +2389,13 @@ def _legacy_snapshot_readiness(instance, update, worker):
         setattr(update, key, value)
 
 
-async def _persist_instance_update(session, instance, source):
+async def _persist_instance_update(service, instance, source):
     """Suppress duplicate reports after authorization and generation checks."""
     if isinstance(source, dict) and all(
         getattr(instance, key) == value for key, value in source.items()
     ):
         return
-    await ModelInstanceService(session).update(instance, source)
+    await service.update(instance, source)
 
 
 @router.put("/{id}", response_model=ModelInstancePublic)
@@ -2064,21 +2428,42 @@ async def confirm_model_instance_stop(
     return await _update_model_instance(session, ctx, id, model_instance_in)
 
 
+def _assert_reporting_worker_bound(ctx, worker, current_worker, model_instance) -> None:
+    if (
+        ctx.user.kind == PrincipalType.SYSTEM
+        and worker is not None
+        and (
+            current_worker is None
+            or current_worker.deleted_at is not None
+            or current_worker.system_principal_id != ctx.user.id
+            or current_worker.cluster_id != model_instance.cluster_id
+        )
+    ):
+        raise ForbiddenException(
+            message="Worker identity is no longer bound to this instance and cluster"
+        )
+
+
 async def _update_model_instance(session, ctx, id, model_instance_in):
     member_report = isinstance(model_instance_in, ModelInstanceMemberReport)
     stop_report = isinstance(model_instance_in, ModelInstanceStopReport)
     readiness_snapshot = _worker_readiness_snapshot(model_instance_in, ctx)
-    worker_report = member_report or stop_report or readiness_snapshot
+    cpu_rejection = (
+        router_cpu_rejection_message(model_instance_in.state_message)
+        if isinstance(model_instance_in, ModelInstanceUpdate)
+        and model_instance_in.state == ModelInstanceStateEnum.ERROR
+        else None
+    )
+    worker_report = (
+        member_report or stop_report or readiness_snapshot or cpu_rejection is not None
+    )
     worker = ctx.user.worker if worker_report else None
     current_worker = (
         await _locked_reporting_worker(session, ctx) if worker_report else None
     )
-    if worker_report:
-        model_instance = await ModelInstance.one_by_id(
-            session, id, for_update=True, refresh=True
-        )
-    else:
-        model_instance = await ModelInstance.one_by_id(session, id, for_update=True)
+    model_instance = await ModelInstance.one_by_id(
+        session, id, for_update=True, refresh=True
+    )
     assert_resource_visible(
         ctx,
         model_instance,
@@ -2088,39 +2473,50 @@ async def _update_model_instance(session, ctx, id, model_instance_in):
     if member_report or readiness_snapshot:
         # Authentication can precede a concurrent Worker deletion or rebind.
         # The instance lock serializes registration with the deletion guard.
-        if (
-            ctx.user.kind == PrincipalType.SYSTEM
-            and worker is not None
-            and (
-                current_worker is None
-                or current_worker.deleted_at is not None
-                or current_worker.system_principal_id != ctx.user.id
-                or current_worker.cluster_id != model_instance.cluster_id
-            )
-        ):
-            raise ForbiddenException(
-                message="Worker identity is no longer bound to this instance and cluster"
-            )
+        _assert_reporting_worker_bound(ctx, worker, current_worker, model_instance)
 
-    if stop_report:
+    service = ModelInstanceService(session)
+    router_failure = (
+        cpu_rejection is not None and model_instance.role == RoleNameEnum.ROUTER.value
+    )
+    if router_failure:
+        source = await service.prepare_router_cpu_recovery(
+            model_instance,
+            model_instance_in,
+            cpu_rejection,
+            current_worker,
+            ctx.user.id,
+        )
+    elif stop_report:
         source = {
             "distributed_servers": _merge_legacy_stop_report(
                 model_instance, ctx, model_instance_in, current_worker
             )
         }
     elif member_report:
-        if get_model_instance_workloads(model_instance) is None:
-            source = await _legacy_runtime_fields(
+        if get_model_instance_workloads(model_instance) is not None:
+            source = await _managed_report_fields(
                 session, model_instance, ctx, model_instance_in, current_worker
             )
+        elif model_instance.role == KV_CONDUCTOR_ROLE:
+            source = await _conductor_launch_failure_fields(
+                session, model_instance, ctx, model_instance_in
+            )
         else:
-            source = await _managed_report_fields(
+            source = await _legacy_runtime_fields(
                 session, model_instance, ctx, model_instance_in, current_worker
             )
     else:
         _preserve_download_state(model_instance, model_instance_in)
-        legacy = await _report_uses_group_recovery(session, model_instance)
-        _preserve_managed_fields(model_instance, model_instance_in, legacy=legacy)
+        legacy = False
+        model = None
+        if requires_group_recovery(model_instance):
+            model = await Model.one_by_id(
+                session, model_instance.model_id, refresh=True
+            )
+            legacy = model is not None and requires_group_recovery(
+                model_instance, model
+            )
         if (
             readiness_snapshot
             and not legacy
@@ -2130,12 +2526,31 @@ async def _update_model_instance(session, ctx, id, model_instance_in):
             _legacy_snapshot_readiness(
                 model_instance, model_instance_in, current_worker
             )
+        reporting_worker = (
+            getattr(ctx.user, "worker", None)
+            if getattr(ctx.user, "kind", None) == PrincipalType.SYSTEM
+            else None
+        )
+        _preserve_managed_fields(
+            model_instance,
+            model_instance_in,
+            legacy=legacy,
+            reporting_worker_id=getattr(reporting_worker, "id", None),
+        )
+        if model_instance.group_id and _snapshot_requests_launch(
+            model_instance, model_instance_in
+        ):
+            if model is None:
+                await _launch_model(session, model_instance)
+            else:
+                _require_launch_binding(model, model_instance)
         source = model_instance_in
-    await _preserve_model_config_snapshot(
-        session, model_instance, model_instance_in, source, ctx
-    )
+    if not router_failure:
+        await _preserve_model_config_snapshot(
+            session, model_instance, model_instance_in, source, ctx
+        )
     try:
-        await _persist_instance_update(session, model_instance, source)
+        await _persist_instance_update(service, model_instance, source)
     except APIHTTPException:
         raise
     except Exception as e:
@@ -2212,6 +2627,7 @@ async def _legacy_runtime_fields(session, instance, ctx, report, current_worker)
         member = next(
             w for w in servers.subordinate_workers if w.worker_id == worker.id
         )
+    await _check_runtime_report_launch_binding(session, instance, member, report)
     if (
         instance.state == ModelInstanceStateEnum.ERROR
         or member.state == ModelInstanceStateEnum.ERROR
@@ -2247,6 +2663,41 @@ async def _legacy_runtime_fields(session, instance, ctx, report, current_worker)
         'distributed_servers': servers,
         **({'backend_version': version} if version else {}),
     }
+
+
+async def _conductor_launch_failure_fields(session, instance, ctx, report):
+    """Allow only the assigned Worker to fail the current bound startup."""
+    worker = ctx.user.worker
+    if (
+        ctx.user.kind != PrincipalType.SYSTEM
+        or worker is None
+        or worker.id != instance.worker_id
+        or worker.cluster_id != instance.cluster_id
+    ):
+        raise ForbiddenException(
+            message='Only the assigned Worker may report Conductor startup'
+        )
+    if report.state != ModelInstanceStateEnum.ERROR or report.model_fields_set - {
+        'restart_count',
+        'state',
+        'state_message',
+    }:
+        raise BadRequestException(
+            message='Only Conductor startup failures are accepted'
+        )
+    if (
+        instance.pd_revision_id is None
+        or instance.state != ModelInstanceStateEnum.STARTING
+        or report.restart_count != (instance.restart_count or 0)
+        or instance.draining_since is not None
+        or model_instance_legacy_stop(instance) is not None
+        or (
+            instance.distributed_servers and instance.distributed_servers.stop_requested
+        )
+    ):
+        raise ConflictException(message='Conductor startup has changed')
+    await _launch_model(session, instance)
+    return {'state': report.state, 'state_message': report.state_message}
 
 
 async def _managed_report_fields(
@@ -2285,6 +2736,8 @@ async def _managed_report_fields(
         session, model_instance, model_instance_in.workloads
     )
     if model_instance_in.preparation is not None:
+        if model_instance.group_id:
+            await _launch_model(session, model_instance)
         source.update(
             _managed_preparation_fields(
                 model_instance, worker.id, model_instance_in.preparation
@@ -2347,17 +2800,19 @@ async def delete_model_instance(
     )
 
     if (
-        get_model_instance_workloads(model_instance) is not None
-        and model_instance.group_id
+        model_instance.group_id
+        and getattr(model_instance, "pd_revision_id", None) is None
+        and get_model_instance_workloads(model_instance) is not None
     ):
-        model = await Model.one_by_id(session, model_instance.model_id)
-        instances = await ModelInstance.all_by_field(
-            session, "model_id", model_instance.model_id
-        )
-        if model is not None and await model_members_stale(session, model, instances):
-            raise BadRequestException(
-                message="The PD configuration has changed; restart the model instead."
+        model = await Model.one_by_id(session, model_instance.model_id, refresh=True)
+        if model is not None:
+            instances = await ModelInstance.all_by_field(
+                session, "model_id", model_instance.model_id
             )
+            if await model_members_stale(session, model, instances):
+                raise BadRequestException(
+                    message="The PD configuration has changed; restart the model instead."
+                )
 
     try:
         deleted = await ModelInstanceService(session).delete(model_instance)

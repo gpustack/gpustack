@@ -1,4 +1,5 @@
 from datetime import datetime, timezone
+import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -21,6 +22,7 @@ from gpustack.client.model_instance_client import ModelInstanceClient
 from gpustack.schemas.model_files import ModelFileStateEnum
 from gpustack.schemas.models import (
     BackendEnum,
+    DisaggregationSpec,
     DistributedServerCoordinateModeEnum,
     DistributedServers,
     ModelInstance,
@@ -31,9 +33,12 @@ from gpustack.schemas.models import (
     ModelInstanceStateEnum,
     ModelInstanceSubordinateWorker,
     ModelInstanceUpdate,
+    PDRevisionState,
+    RouterCPURejection,
     SourceEnum,
 )
 from gpustack.schemas.principals import PrincipalType
+from gpustack.schemas.workers import WorkerStatus
 from gpustack.server.deps import get_session, get_tenant_context
 from gpustack.server.controllers import (
     sync_instance_files_state,
@@ -143,6 +148,7 @@ async def test_instance_deleted_watch_filters_private_changes(data):
         data=data,
         changed_fields={
             'model_config_snapshot': (None, {}),
+            'adapter_state': (None, {'motor_v1': {'next_id': 2}}),
             'state': ('running', 'error'),
         },
     )
@@ -260,7 +266,7 @@ async def test_state_report_preserves_controller_download_progress(progress):
     ):
         await update_model_instance(session, ctx, instance.id, report)
 
-    get.assert_awaited_once_with(session, instance.id, for_update=True)
+    get.assert_awaited_once_with(session, instance.id, for_update=True, refresh=True)
     service.update.assert_awaited_once()
     updated = service.update.call_args.args[1]
     assert updated.download_progress == progress
@@ -563,8 +569,16 @@ def test_full_update_cannot_silently_discard_workload_report(field):
         )
 
 
+@pytest.fixture(scope="module")
+def _report_app():
+    app = FastAPI()
+    register_handlers(app)
+    app.include_router(routes.router, prefix="/model-instances")
+    return app
+
+
 @pytest.fixture
-def report_api(monkeypatch):
+def report_api(_report_app, monkeypatch):
     instance = new_model_instance(7, "instance", 1, worker_id=1, gpu_indexes=[0])
     instance.source = SourceEnum.LOCAL_PATH
     instance.created_at = instance.updated_at = datetime.now(timezone.utc)
@@ -619,9 +633,8 @@ def report_api(monkeypatch):
             )
         ),
     )
-    app = FastAPI()
-    register_handlers(app)
-    app.include_router(routes.router, prefix="/model-instances")
+    app = _report_app
+    monkeypatch.setattr(app, "dependency_overrides", {})
     session = MagicMock()
     app.dependency_overrides[get_session] = lambda: session
     session.get = AsyncMock(
@@ -642,6 +655,108 @@ def report_api(monkeypatch):
         service=service,
         session=session,
     )
+
+
+def _unbound_pd_api_model(api, monkeypatch):
+    api.instance.group_id = "1-v1"
+    api.instance.role = "prefill"
+    model = new_model(
+        1,
+        "test",
+        huggingface_repo_id="org/repo",
+        disaggregation=DisaggregationSpec(mode="vllm-nixl"),
+        pd_revision_state=None,
+    )
+    monkeypatch.setattr(routes.Model, "one_by_id", AsyncMock(return_value=model))
+    return model
+
+
+@pytest.mark.asyncio
+async def test_unbound_v23_pd_member_can_retry_and_launch_without_preview(
+    report_api, monkeypatch
+):
+    api = report_api
+    _unbound_pd_api_model(api, monkeypatch)
+    api.instance.distributed_servers = None
+    api.instance.state = ModelInstanceStateEnum.ERROR
+    monkeypatch.setattr(routes, "model_members_stale", AsyncMock(return_value=False))
+    payload = {
+        **api.instance.model_dump(mode="json"),
+        "state": "scheduled",
+        "restart_count": 1,
+    }
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=api.app), base_url="http://test"
+    ) as client:
+        response = await client.put("/model-instances/7", json=payload)
+        assert response.status_code == 200, response.text
+        assert api.instance.state == "scheduled"
+        checked = await client.get("/model-instances/7?check_configuration=true")
+        assert checked.status_code == 200, checked.text
+
+    api.instance.distributed_servers = DistributedServers(workloads=[])
+    registered = await put(api, generation=1)
+    assert registered.status_code == 200, registered.text
+
+
+@pytest.mark.asyncio
+async def test_bound_registration_reads_launch_revision_with_pending_edits(
+    report_api, monkeypatch
+):
+    api = report_api
+    model = _unbound_pd_api_model(api, monkeypatch)
+    model.pd_revision_state = PDRevisionState(running_revision_id=11, execution_id="v1")
+    model.backend_parameters = ["--tensor-parallel-size=4"]
+    api.instance.pd_revision_id = 11
+    frozen = model.model_copy(
+        update={"backend_parameters": ["--tensor-parallel-size=1"]}
+    )
+    resolve = AsyncMock(return_value=frozen)
+    monkeypatch.setattr(routes, "load_pd_execution_model", resolve, raising=False)
+    monkeypatch.setattr(routes, "model_members_stale", AsyncMock(return_value=True))
+    validate = MagicMock()
+    monkeypatch.setattr(routes, "_validate_external_rank_layout", validate)
+
+    response = await put(api)
+
+    assert response.status_code == 200, response.text
+    resolve.assert_awaited_once_with(api.session, model, 11)
+    assert validate.call_args.args[1].backend_parameters == ["--tensor-parallel-size=1"]
+    assert model.backend_parameters == ["--tensor-parallel-size=4"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("binding", ["bound", "superseded", "orphan_group"])
+@pytest.mark.parametrize("principal", [PrincipalType.USER, PrincipalType.SYSTEM])
+async def test_pd_instance_delete_allows_bound_members_without_stale_check(
+    report_api, monkeypatch, binding, principal
+):
+    api = report_api
+    api.ctx.user.kind = principal
+    if principal == PrincipalType.USER:
+        api.ctx.is_platform_admin = True
+        api.ctx.scoped_cluster_id = None
+    model = _unbound_pd_api_model(api, monkeypatch)
+    api.instance.state = ModelInstanceStateEnum.RUNNING
+    api.instance.pd_revision_id = 11
+    api.instance.group_id = "1-prior" if binding == "orphan_group" else "1-v1"
+    model.pd_revision_state = PDRevisionState(
+        running_revision_id=11,
+        target_revision_id=12 if binding == "superseded" else None,
+        execution_id="next" if binding == "superseded" else "v1",
+    )
+    stale = AsyncMock(return_value=True)
+    monkeypatch.setattr(routes, "model_members_stale", stale)
+    api.service.delete = AsyncMock(return_value=True)
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=api.app), base_url="http://test"
+    ) as client:
+        response = await client.delete("/model-instances/7")
+
+    assert response.status_code == 200, response.text
+    api.service.delete.assert_awaited_once_with(api.instance)
+    stale.assert_not_awaited()
 
 
 async def put(api, items=None, generation=0, **fields):
@@ -2357,6 +2472,24 @@ def test_legacy_stop_guard_round_trips_in_existing_json_column(dialect):
     assert restored.workloads is None
 
 
+@pytest.mark.parametrize('dialect', [mysql.dialect(), postgresql.dialect()])
+def test_router_rejection_reads_single_worker_from_existing_json(dialect):
+    legacy = json.dumps(
+        {'router_cpu_rejection': {'worker_id': 1, 'message': 'OutOfcpu'}}
+    )
+    column = ModelInstance.__table__.c.distributed_servers.type
+    read = column.result_processor(dialect, None)
+
+    restored = read(legacy)
+
+    assert restored.router_cpu_rejection.worker_ids == [1]
+    assert restored.router_cpu_rejection.message == 'OutOfcpu'
+    assert not restored.router_cpu_rejection.retry_pending
+    stored = column.bind_processor(dialect)(restored)
+    assert json.loads(stored)['router_cpu_rejection']['worker_ids'] == [1]
+    assert read(stored) == restored
+
+
 def _sg_component(kind='sglang_engine', worker_id=1, **fields):
     from gpustack.schemas.models import ModelInstanceWorkload
 
@@ -2717,14 +2850,14 @@ async def test_visible_dashboard_keeps_missing_grafana_configuration_error(
 @pytest.mark.parametrize(
     'fields',
     [
-        {'image': 'runner-image'},
         {'router_version': '0.3.2'},
+        {'image': '   '},
         {'image': '', 'router_version': '0.3.2'},
         {'image': '   ', 'router_version': '0.3.2'},
         {'image': 'runner-image', 'router_version': 'unknown'},
     ],
 )
-def test_engine_component_image_evidence_requires_a_known_pair(fields):
+def test_engine_component_image_evidence_rejects_invalid_values(fields):
     with pytest.raises(ValidationError):
         _sg_component(api_port=40000, dp_size=4, **fields)
 
@@ -2745,11 +2878,51 @@ def test_engine_component_image_evidence_is_optional_and_never_on_cpu():
         )
 
 
-@pytest.mark.parametrize('change', ['image', 'version', 'erase'])
-def test_registered_engine_image_evidence_is_immutable(report_api, change):
+@pytest.mark.asyncio
+@pytest.mark.parametrize('router_version', [None, '0.3.2'])
+async def test_engine_registration_persists_image_with_optional_router_version(
+    report_api, monkeypatch, router_version
+):
+    api = report_api
+    image = 'vendor/sglang:ppu'
+    model = new_model(
+        1,
+        'sg',
+        huggingface_repo_id='org/sg',
+        backend='SGLang',
+        image_name=image,
+        owner_principal_id=api.instance.owner_principal_id,
+        backend_parameters=['--dp=4'],
+    )
+    monkeypatch.setattr(routes.Model, 'one_by_id', AsyncMock(return_value=model))
+    api.instance.port = 40000
+    api.instance.ports = [40000, 40001, 40002]
     items = [
         _sg_component(
-            api_port=40000, dp_size=4, image='selected-image', router_version='0.3.2'
+            api_port=40000, dp_size=4, image=image, router_version=router_version
+        ).model_dump(mode='json'),
+        _sg_component('sglang_smg', api_port=40001, metrics_port=40002).model_dump(
+            mode='json'
+        ),
+    ]
+    response = await put(api, items)
+    assert response.status_code == 200, response.text
+    component = api.instance.distributed_servers.workloads[0].component
+    assert component.image == image
+    assert component.router_version == router_version
+
+
+@pytest.mark.parametrize('change', ['image', 'version', 'erase'])
+@pytest.mark.parametrize('router_version', [None, '0.3.2'])
+def test_registered_engine_image_evidence_is_immutable(
+    report_api, change, router_version
+):
+    items = [
+        _sg_component(
+            api_port=40000,
+            dp_size=4,
+            image='selected-image',
+            router_version=router_version,
         ),
         _sg_component('sglang_smg', api_port=40001, metrics_port=40002),
     ]
@@ -2763,10 +2936,12 @@ def test_registered_engine_image_evidence_is_immutable(report_api, change):
     if change == 'image':
         payload[0].component.image = 'different-image'
     elif change == 'version':
-        payload[0].component.router_version = 'unknown'
+        payload[0].component.router_version = (
+            '0.3.2' if router_version is None else None
+        )
     else:
         payload[0].component.image = payload[0].component.router_version = None
-    with pytest.raises((ConflictException, ValidationError)):
+    with pytest.raises(ConflictException):
         routes._merge_workload_report(
             report_api.instance,
             report_api.ctx,
@@ -2775,6 +2950,7 @@ def test_registered_engine_image_evidence_is_immutable(report_api, change):
             ),
         )
     assert items[0].component.image == 'selected-image'
+    assert items[0].component.router_version == router_version
 
 
 @pytest.fixture
@@ -3261,7 +3437,12 @@ async def test_snapshot_cannot_forge_or_clear_server_stop_release(
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     'intent',
-    [{'stop_requested': True}, {'group_recovery': False}, {'group_recovery': True}],
+    [
+        {'stop_requested': True},
+        {'group_recovery': False},
+        {'group_recovery': True},
+        {'router_cpu_rejection': {'worker_ids': [1], 'message': 'OutOfcpu'}},
+    ],
 )
 async def test_create_cannot_supply_server_recovery_intent(report_api, intent):
     api = report_api
@@ -3274,6 +3455,379 @@ async def test_create_cannot_supply_server_recovery_intent(report_api, intent):
     ) as client:
         response = await client.post("/model-instances", json=payload)
     assert response.status_code == 400, response.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('method', ['POST', 'PUT'])
+async def test_external_requests_cannot_claim_router_recovery_names(report_api, method):
+    api = report_api
+    payload = api.instance.model_dump(mode='json')
+    payload['name'] = 'router-7-1-rr'
+    payload['distributed_servers'] = None
+    path = '/model-instances' if method == 'POST' else '/model-instances/7'
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=api.app), base_url='http://test'
+    ) as client:
+        response = await client.request(method, path, json=payload)
+
+    assert response.status_code == 400, response.text
+    assert response.json()['message'] == 'Router recovery workload names are reserved'
+    api.service.update.assert_not_awaited()
+
+
+@pytest.fixture
+def router_report_api(report_api, monkeypatch):
+    from gpustack.schemas.models import ComputedResourceClaim
+    from gpustack.server.services import ModelInstanceService
+
+    api = report_api
+    row = api.instance
+    row.role = 'router'
+    row.state = ModelInstanceStateEnum.STARTING
+    row.distributed_servers = DistributedServers()
+    row.port = 40000
+    row.ports = [40000]
+    row.computed_resource_claim = ComputedResourceClaim(ram=1024, cpu_millicores=2000)
+    api.session.get.side_effect = None
+    api.session.get.return_value = SimpleNamespace(
+        id=1,
+        cluster_id=1,
+        system_principal_id=10,
+        deleted_at=None,
+        state='ready',
+        unreachable=False,
+        status=WorkerStatus(supports_router_cpu_recovery=True),
+    )
+    model = new_model(1, 'test', huggingface_repo_id='org/repo', cluster_id=1)
+    model.replicas = 1
+    model.restart_on_error = True
+    monkeypatch.setattr(routes.Model, 'one_by_id', AsyncMock(return_value=model))
+    monkeypatch.setattr(
+        routes.ModelInstance, 'all_by_field', AsyncMock(return_value=[row])
+    )
+    api.session.commit = AsyncMock()
+    service = ModelInstanceService(api.session)
+    api.service.prepare_router_cpu_recovery = service.prepare_router_cpu_recovery
+    monkeypatch.setattr(ModelInstanceService, 'update', api.service.update)
+    api.model = model
+    return api
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('state', ['initializing', 'error'])
+async def test_conductor_snapshot_preserves_scheduler_cpu_claim(
+    router_report_api, state
+):
+    api = router_report_api
+    row = api.instance
+    row.role = 'kv-conductor'
+    row.state = ModelInstanceStateEnum.SCHEDULED
+    row.group_id = None
+    payload = row.model_dump(mode='json')
+    payload['state'] = state
+    payload['computed_resource_claim']['cpu_millicores'] = 1000
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=api.app), base_url='http://test'
+    ) as client:
+        response = await client.put('/model-instances/7', json=payload)
+
+    assert response.status_code == 200, response.text
+    assert row.state == ModelInstanceStateEnum(state)
+    assert row.computed_resource_claim.cpu_millicores == 2000
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('subordinate_workers', [None, []], ids=['null', 'empty-list'])
+@pytest.mark.parametrize('state', ['starting', 'running', 'unreachable'])
+@pytest.mark.parametrize(
+    'restart_on_error, supports_recovery',
+    [(True, True), (True, False), (True, None), (False, True)],
+)
+async def test_router_cpu_rejection_waits_for_stop_before_requeuing(
+    router_report_api, restart_on_error, supports_recovery, subordinate_workers, state
+):
+    from gpustack.server.controllers import ModelController
+
+    api = router_report_api
+    api.model.restart_on_error = restart_on_error
+    row = api.instance
+    previous_name = row.name
+    row.state = ModelInstanceStateEnum(state)
+    row.distributed_servers.subordinate_workers = subordinate_workers
+    if state == 'starting':
+        row.distributed_servers.router_cpu_rejection = RouterCPURejection(
+            worker_ids=[2], message='Earlier rejection'
+        )
+    api.session.get.return_value.status = (
+        None
+        if supports_recovery is None
+        else (
+            WorkerStatus(supports_router_cpu_recovery=True)
+            if supports_recovery
+            else WorkerStatus()
+        )
+    )
+
+    payload = row.model_dump(mode='json')
+    # A legacy Worker may not know the CPU field in the JSON claim.
+    payload['computed_resource_claim'].pop('cpu_millicores')
+    payload.update(
+        state='error',
+        state_message=(
+            "Pod was rejected: Node didn't have enough resource: cpu, "
+            "requested: 2000, used: 6575, capacity: 8000"
+        ),
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=api.app), base_url='http://test'
+    ) as client:
+        response = await client.put('/model-instances/7', json=payload)
+        assert response.status_code == 200, response.text
+        assert row.worker_id == 1
+        assert row.name == previous_name
+        assert row.state == ModelInstanceStateEnum.ERROR
+        assert row.state_message == f"OutOfcpu: {payload['state_message']}"
+        assert row.computed_resource_claim.cpu_millicores == 2000
+        guard = row.distributed_servers.legacy_stop
+        if not restart_on_error or not supports_recovery:
+            assert guard is None
+            if restart_on_error:
+                restart = row.model_dump(mode='json')
+                restart.update(state='scheduled', state_message='', restart_count=1)
+                assert (
+                    await client.put('/model-instances/7', json=restart)
+                ).status_code == 200
+                assert row.state == ModelInstanceStateEnum.SCHEDULED
+                assert row.worker_id == 1
+                assert row.name == previous_name
+            return
+        assert guard.worker_ids == [1]
+
+        api.service.update.reset_mock()
+        assert (await client.put('/model-instances/7', json=payload)).status_code == 200
+        api.service.update.assert_not_awaited()
+
+        # Verify the controller observes both the failure and its stop ACK.
+        await ModelController._sync_managed_model_instances(
+            None, api.session, api.model
+        )
+        assert row.worker_id == 1 and row.restart_count == 0
+        assert row.name == previous_name
+        stale = {**payload, 'state': 'scheduled', 'restart_count': 1}
+        assert (await client.put('/model-instances/7', json=stale)).status_code == 409
+        response = await client.post(
+            '/model-instances/7/stop-confirmation',
+            json={'token': str(guard.token), 'restart_count': 0},
+        )
+        assert response.status_code == 200, response.text
+        await ModelController._sync_managed_model_instances(
+            None, api.session, api.model
+        )
+
+    assert row.state == ModelInstanceStateEnum.PENDING
+    assert row.state_message.startswith('OutOfcpu:')
+    assert row.restart_count == 1
+    assert row.name != previous_name
+    assert row.name == 'router-7-1-rr'
+    assert row.worker_id is row.computed_resource_claim is row.port is row.ports is None
+    assert row.distributed_servers.legacy_stop is None
+    assert row.distributed_servers.router_cpu_rejection.worker_ids == (
+        [1, 2] if state == 'starting' else [1]
+    )
+    assert row.distributed_servers.router_cpu_rejection.retry_pending
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'current_worker,current_generation,current_state',
+    [
+        (2, 1, 'running'),
+        (1, 1, 'starting'),
+        (1, 1, 'running'),
+        (1, 0, 'scheduled'),
+    ],
+)
+async def test_stale_router_cpu_report_does_not_write_instance(
+    router_report_api, current_worker, current_generation, current_state
+):
+    api = router_report_api
+    row = api.instance
+    payload = row.model_dump(mode='json')
+    payload.update(state='error', state_message='OutOfcpu', role=None, restart_count=0)
+    row.worker_id = current_worker
+    row.restart_count = current_generation
+    row.state = ModelInstanceStateEnum(current_state)
+    before = row.model_dump()
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=api.app), base_url='http://test'
+    ) as client:
+        response = await client.put('/model-instances/7', json=payload)
+
+    assert response.status_code == 409, response.text
+    api.session.get.assert_awaited_once()
+    api.lookup.assert_awaited_once_with(api.session, 7, for_update=True, refresh=True)
+    api.service.update.assert_not_awaited()
+    assert row.model_dump() == before
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('serving_path_available', [True, False])
+async def test_running_router_clears_history_without_blocking_startup(
+    router_report_api, serving_path_available
+):
+    api = router_report_api
+    row = api.instance
+    row.state = ModelInstanceStateEnum.SCHEDULED
+    row.restart_count = 2
+    row.distributed_servers.router_cpu_rejection = RouterCPURejection(
+        worker_ids=[2, 3], message='OutOfcpu'
+    )
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=api.app), base_url='http://test'
+    ) as client:
+        stale = row.model_dump(mode='json')
+        stale.update(state='running', restart_count=1, distributed_servers=None)
+        rejected = await client.put('/model-instances/7', json=stale)
+        assert rejected.status_code == 409, rejected.text
+        api.service.update.assert_not_awaited()
+
+        for state in ('initializing', 'starting', 'running'):
+            if state == 'running' and not serving_path_available:
+                api.session.get.return_value.state = 'maintenance'
+                api.session.get.return_value.proxy_mode = 'tunnel'
+                api.session.get.return_value.proxy_address = None
+            payload = row.model_dump(mode='json')
+            payload.update(state=state, distributed_servers=None, state_message='')
+            response = await client.put('/model-instances/7', json=payload)
+            assert response.status_code == 200, response.text
+            running = state == 'running' and serving_path_available
+            expected = 'unreachable' if state == 'running' and not running else state
+            assert row.state == expected
+            history = row.distributed_servers.router_cpu_rejection
+            assert (history is None) == running
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'sender, reported_worker, generation, reported_state',
+    [
+        pytest.param(1, 1, 1, 'starting', id='old-worker'),
+        pytest.param(1, 2, 2, 'starting', id='wrong-sender'),
+        pytest.param(2, 2, 1, 'starting', id='old-generation'),
+        pytest.param(2, 2, 3, 'starting', id='unexpected-next-generation'),
+        pytest.param(2, 2, 2, 'scheduled', id='delayed-local-restart'),
+    ],
+)
+async def test_running_router_rejects_stale_status_without_recovery_history(
+    router_report_api, sender, reported_worker, generation, reported_state
+):
+    api = router_report_api
+    row = api.instance
+    row.state = ModelInstanceStateEnum.RUNNING
+    row.worker_id = 2
+    row.restart_count = 2
+    api.ctx.user.worker.id = sender
+    before = row.model_dump()
+    payload = row.model_dump(mode='json')
+    payload.update(
+        state=reported_state, worker_id=reported_worker, restart_count=generation
+    )
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=api.app), base_url='http://test'
+    ) as client:
+        response = await client.put('/model-instances/7', json=payload)
+
+    assert response.status_code == 409, response.text
+    assert response.json()['reason'] == 'Conflict'
+    api.service.update.assert_not_awaited()
+    assert row.model_dump() == before
+
+
+@pytest.mark.asyncio
+async def test_active_router_worker_cannot_restore_retired_workload_name(
+    router_report_api,
+):
+    api = router_report_api
+    row = api.instance
+    previous_name = row.name
+    row.name = 'router-7-1-rr'
+    row.restart_count = 1
+    payload = row.model_dump(mode='json')
+    payload.update(state='initializing', name=previous_name)
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=api.app), base_url='http://test'
+    ) as client:
+        response = await client.put('/model-instances/7', json=payload)
+
+    assert response.status_code == 409, response.text
+    assert row.name == 'router-7-1-rr'
+    api.lookup.assert_awaited_once_with(api.session, 7, for_update=True, refresh=True)
+    api.service.update.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'change',
+    [{'worker_id': None}, {'worker_id': 2}, {'restart_count': 0}, {'role': None}],
+)
+async def test_router_owner_update_cannot_change_recovery_identity(
+    router_report_api, change
+):
+    api = router_report_api
+    api.ctx.user.kind = PrincipalType.USER
+    row = api.instance
+    row.name = 'router-7-1-rr'
+    row.restart_count = 1
+    payload = row.model_dump(mode='json')
+    payload.update(change)
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=api.app), base_url='http://test'
+    ) as client:
+        response = await client.put('/model-instances/7', json=payload)
+
+    assert response.status_code == 409, response.text
+    api.service.update.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'kind, state, generation, omitted, expected',
+    [
+        (PrincipalType.USER, 'starting', 2, ('worker_id', 'restart_count'), 200),
+        (PrincipalType.SYSTEM, 'running', 2, ('worker_id',), 200),
+        (PrincipalType.SYSTEM, 'running', 2, ('worker_id', 'restart_count'), 409),
+        (PrincipalType.SYSTEM, 'running', 0, ('worker_id', 'restart_count'), 200),
+    ],
+)
+async def test_router_update_with_omitted_assignment_fields(
+    router_report_api, kind, state, generation, omitted, expected
+):
+    api = router_report_api
+    api.ctx.user.kind = kind
+    row = api.instance
+    row.restart_count = generation
+    payload = row.model_dump(mode='json', exclude=set(omitted))
+    payload.update(state=state, state_message='Updated')
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=api.app), base_url='http://test'
+    ) as client:
+        response = await client.put('/model-instances/7', json=payload)
+
+    assert response.status_code == expected, response.text
+    assert row.worker_id == 1
+    assert row.restart_count == generation
+    if expected == 200:
+        assert row.state == state
+        assert row.state_message == 'Updated'
+    else:
+        api.service.update.assert_not_awaited()
 
 
 @pytest.mark.parametrize('headless', [False, True])

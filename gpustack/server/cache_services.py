@@ -31,7 +31,7 @@ from gpustack.server.cache_provider_catalog import (
     get_cache_provider,
     render_injection,
 )
-from gpustack.server.pd_mode_catalog import get_pd_mode
+from gpustack.server.pd.mode_catalog import get_pd_mode
 
 logger = logging.getLogger(__name__)
 

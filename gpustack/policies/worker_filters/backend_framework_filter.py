@@ -2,7 +2,9 @@ import logging
 from typing import Dict, List, Tuple, Optional
 
 from gpustack.policies.base import WorkerFilter
+from gpustack.scheduler.pd_artifact_platform import worker_matches_artifact_platform
 from gpustack.schemas.models import Model, get_backend, BackendEnum
+from gpustack.schemas.role_images import active_role_images
 from gpustack.schemas.workers import Worker
 from gpustack.schemas.inference_backend import (
     InferenceBackend,
@@ -13,9 +15,12 @@ from gpustack.schemas.runner_source import (
     merged_service_runners,
 )
 from gpustack.server.db import async_session
+from gpustack.utils.motor_kv_conductor import (
+    MOTOR_IMAGE_PLATFORM,
+    MOTOR_PROGRAM_VERSION,
+)
 from gpustack_runtime.detector.ascend import get_ascend_cann_variant
 from gpustack_runtime.detector import ManufacturerEnum
-
 
 logger = logging.getLogger(__name__)
 
@@ -26,9 +31,10 @@ class BackendFrameworkFilter(WorkerFilter):
     supports the worker's runtime_framework.
     """
 
-    def __init__(self, model: Model):
+    def __init__(self, model: Model, *, accelerator_free: bool = False):
         self.model = model
         self.backend_name = get_backend(model)
+        self._accelerator_free = accelerator_free
 
     def _get_gpu_query_conditions(
         self, worker: Worker
@@ -157,6 +163,42 @@ class BackendFrameworkFilter(WorkerFilter):
 
         return False
 
+    async def _filter_mindie_motor_workers(
+        self, workers: List[Worker]
+    ) -> Optional[Tuple[List[Worker], List[str]]]:
+        """Match MindIE-Motor workers against active role-image catalog platforms."""
+        async with async_session() as session:
+            role_catalog = await active_role_images(session)
+        version = self.model.backend_version
+        matches = [
+            item
+            for item in role_catalog.programs(
+                "MindIE-Motor", include_deprecated=version is not None
+            )
+            if version is None or item.program.version == version
+        ]
+        platforms = {item.image.platform for item in matches if item.image.platform}
+        if not platforms and version in (None, MOTOR_PROGRAM_VERSION):
+            platforms = {MOTOR_IMAGE_PLATFORM}
+        if not platforms:
+            return None
+        matching = [
+            worker
+            for worker in workers
+            if any(
+                worker_matches_artifact_platform(worker, platform)
+                for platform in platforms
+            )
+        ]
+        messages = []
+        if len(matching) != len(workers):
+            platform_list = ", ".join(sorted(platforms))
+            messages.append(
+                f"Matched {len(matching)}/{len(workers)} Workers for "
+                f"MindIE-Motor image platform {platform_list}."
+            )
+        return matching, messages
+
     async def filter(self, workers: List[Worker]) -> Tuple[List[Worker], List[str]]:
         """
         Filter workers based on backend framework and version compatibility.
@@ -177,6 +219,22 @@ class BackendFrameworkFilter(WorkerFilter):
         # A custom image is supplied by the user and absent from the runner
         # catalog, so there is no runner entry to match it against.
         if self.model.backend == BackendEnum.CUSTOM or self.model.image_name:
+            return workers, []
+
+        # The managed Motor image is CPU-only and comes from the role-image
+        # catalog (RouterOverrideEntry or embedded router.py.json) rather than
+        # the CANN engine catalog.
+        if self.backend_name == "MindIE-Motor":
+            motor_result = await self._filter_mindie_motor_workers(workers)
+            if motor_result is not None:
+                return motor_result
+            return [], [
+                f"No role-image platform found for MindIE-Motor version {self.model.backend_version}."
+            ]
+
+        # The PD resolver selects Router images. Bound placements apply the
+        # artifact's platform filter before evaluating resource capacity.
+        if self._accelerator_free:
             return workers, []
 
         async with async_session() as session:

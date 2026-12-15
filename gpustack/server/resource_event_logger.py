@@ -28,9 +28,6 @@ import logging
 from datetime import datetime, timezone
 from typing import Any, Dict, Optional, Set, Tuple
 
-from sqlalchemy import func
-from sqlmodel import col, select
-
 from gpustack.schemas.gpu_instance_persistent_volumes import GPUInstancePersistentVolume
 from gpustack.schemas.gpu_instances import GPUInstance
 from gpustack.schemas.resource_events import (
@@ -38,6 +35,8 @@ from gpustack.schemas.resource_events import (
     EVENT_TYPE_DELETED,
     EVENT_TYPE_PHASE_LEFT_METERED,
     EVENT_TYPE_PHASE_TO_METERED,
+    RESOURCE_TYPE_CPU_INSTANCE,
+    RESOURCE_TYPE_GPU_INSTANCE,
     RESOURCE_TYPE_PERSISTENT_VOLUME,
     ResourceEvent,
 )
@@ -48,6 +47,7 @@ from gpustack.server.bus import (
     resolve_event_id,
 )
 from gpustack.server.db import async_session
+from gpustack.server.resource_metering_events import latest_lifecycle_events
 from gpustack.server.services import ClusterService, PrincipalService
 from gpustack.utils.resource_usage import (
     instance_resource_type,
@@ -56,6 +56,14 @@ from gpustack.utils.resource_usage import (
 )
 
 logger = logging.getLogger(__name__)
+_INSTANCE_RESOURCE_TYPES = (RESOURCE_TYPE_CPU_INSTANCE, RESOURCE_TYPE_GPU_INSTANCE)
+_INSTANCE_LIFECYCLE_TYPES = (
+    EVENT_TYPE_CREATED,
+    EVENT_TYPE_PHASE_TO_METERED,
+    EVENT_TYPE_PHASE_LEFT_METERED,
+    EVENT_TYPE_DELETED,
+)
+_VOLUME_LIFECYCLE_TYPES = (EVENT_TYPE_CREATED, EVENT_TYPE_DELETED)
 
 
 def _utc_now() -> datetime:
@@ -194,7 +202,7 @@ class ResourceEventLogger:
 
     async def _warmup_state(self) -> None:
         """Seed ``_instance_metered`` / ``_instance_created`` / ``_volume_created``
-        from ``resource_events`` on startup.
+        from live and archived lifecycle events on startup.
 
         The dedup guards are per-process in-memory state. Without rehydrating
         them, a restart sees ``prev_metered=False`` for an instance that is in
@@ -209,46 +217,30 @@ class ResourceEventLogger:
         """
         try:
             async with async_session() as session:
-                # Latest lifecycle event per (resource_type, resource_id),
-                # reduced in SQL instead of loading the whole history: id is the
-                # autoincrement append order, so MAX(id) per group is the most
-                # recent event — one row per resource. resource_type is in the
-                # group key because instance and PV ids are separate spaces and
-                # can collide.
-                latest_ids = (
-                    select(func.max(ResourceEvent.id))
-                    .where(
-                        ResourceEvent.event_type.in_(
-                            [
-                                EVENT_TYPE_CREATED,
-                                EVENT_TYPE_PHASE_TO_METERED,
-                                EVENT_TYPE_PHASE_LEFT_METERED,
-                                EVENT_TYPE_DELETED,
-                            ]
-                        )
-                    )
-                    .group_by(ResourceEvent.resource_type, ResourceEvent.resource_id)
+                # CPU and GPU events share instance IDs. Volumes use a
+                # separate ID space and only open or close once.
+                events = await latest_lifecycle_events(
+                    session,
+                    _INSTANCE_RESOURCE_TYPES,
+                    _INSTANCE_LIFECYCLE_TYPES,
                 )
-                events = (
-                    await session.exec(
-                        select(ResourceEvent).where(ResourceEvent.id.in_(latest_ids))
+                events.extend(
+                    await latest_lifecycle_events(
+                        session,
+                        (RESOURCE_TYPE_PERSISTENT_VOLUME,),
+                        _VOLUME_LIFECYCLE_TYPES,
                     )
-                ).all()
+                )
         except Exception:
             logger.exception("resource_event_logger: startup warmup failed")
             return
 
-        # One row per (resource_type, resource_id) already — the latest event.
-        latest: Dict[Tuple[str, int], ResourceEvent] = {}
         for e in events:
-            if e.resource_id is not None:
-                latest[(e.resource_type, e.resource_id)] = e
-
-        for (resource_type, rid), e in latest.items():
             # A deleted resource is gone (ids aren't reused) — nothing to dedup.
-            if e.event_type == EVENT_TYPE_DELETED:
+            if e.resource_id is None or e.event_type == EVENT_TYPE_DELETED:
                 continue
-            if resource_type == RESOURCE_TYPE_PERSISTENT_VOLUME:
+            rid = e.resource_id
+            if e.resource_type == RESOURCE_TYPE_PERSISTENT_VOLUME:
                 self._volume_created.add(rid)
                 self._volume_metadata[rid] = {
                     "name": e.resource_name,
@@ -258,7 +250,7 @@ class ResourceEventLogger:
             else:
                 self._instance_created.add(rid)
                 self._instance_metadata[rid] = {
-                    "resource_type": resource_type,
+                    "resource_type": e.resource_type,
                     "name": e.resource_name,
                     "owner_principal_id": e.consumer_principal_id,
                     "creator_id": e.creator_id,
@@ -275,32 +267,21 @@ class ResourceEventLogger:
         metadata is missing (e.g. after a failed startup warmup)."""
         try:
             async with async_session() as session:
-                stmt = (
-                    select(ResourceEvent)
-                    .where(
-                        ResourceEvent.resource_id == rid,
-                        ResourceEvent.resource_type != RESOURCE_TYPE_PERSISTENT_VOLUME,
-                        ResourceEvent.event_type.in_(
-                            [
-                                EVENT_TYPE_CREATED,
-                                EVENT_TYPE_PHASE_TO_METERED,
-                                EVENT_TYPE_PHASE_LEFT_METERED,
-                                EVENT_TYPE_DELETED,
-                            ]
-                        ),
-                    )
-                    .order_by(col(ResourceEvent.id).desc())
-                    .limit(1)
+                events = await latest_lifecycle_events(
+                    session,
+                    _INSTANCE_RESOURCE_TYPES,
+                    _INSTANCE_LIFECYCLE_TYPES,
+                    resource_id=rid,
                 )
-                latest = (await session.exec(stmt)).first()
         except Exception:
             logger.exception(
                 "resource_event_logger: failed to look up metadata for instance %s",
                 rid,
             )
             return None
-        if latest is None or latest.event_type == EVENT_TYPE_DELETED:
+        if not events or events[0].event_type == EVENT_TYPE_DELETED:
             return None
+        latest = events[0]
         return (
             {
                 "resource_type": latest.resource_type,
@@ -317,27 +298,21 @@ class ResourceEventLogger:
         in-memory metadata is missing (e.g. after a failed startup warmup)."""
         try:
             async with async_session() as session:
-                stmt = (
-                    select(ResourceEvent)
-                    .where(
-                        ResourceEvent.resource_id == rid,
-                        ResourceEvent.resource_type == RESOURCE_TYPE_PERSISTENT_VOLUME,
-                        ResourceEvent.event_type.in_(
-                            [EVENT_TYPE_CREATED, EVENT_TYPE_DELETED]
-                        ),
-                    )
-                    .order_by(col(ResourceEvent.id).desc())
-                    .limit(1)
+                events = await latest_lifecycle_events(
+                    session,
+                    (RESOURCE_TYPE_PERSISTENT_VOLUME,),
+                    _VOLUME_LIFECYCLE_TYPES,
+                    resource_id=rid,
                 )
-                latest = (await session.exec(stmt)).first()
         except Exception:
             logger.exception(
                 "resource_event_logger: failed to look up metadata for volume %s",
                 rid,
             )
             return None
-        if latest is None or latest.event_type == EVENT_TYPE_DELETED:
+        if not events or events[0].event_type == EVENT_TYPE_DELETED:
             return None
+        latest = events[0]
         return {
             "name": latest.resource_name,
             "owner_principal_id": latest.consumer_principal_id,

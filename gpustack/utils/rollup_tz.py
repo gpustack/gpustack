@@ -15,7 +15,9 @@ Read at call time (not cached) so it stays test-overridable.
 """
 
 import logging
+import os
 from datetime import datetime, timedelta, timezone, tzinfo
+from pathlib import Path
 from typing import Optional
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -27,6 +29,55 @@ logger = logging.getLogger(__name__)
 # actually resolved — envs is imported before logging is configured, so the
 # warning is deferred here rather than logged at import time.
 _legacy_tz_warned = False
+
+
+class _SystemLocalTimezone(tzinfo):
+    """DST-aware tzinfo delegating each instant to the OS local timezone."""
+
+    def utcoffset(self, dt: Optional[datetime]) -> Optional[timedelta]:
+        if dt is None:
+            return datetime.now(timezone.utc).astimezone().utcoffset()
+        return dt.replace(tzinfo=None, fold=dt.fold).astimezone().utcoffset()
+
+    def dst(self, dt: Optional[datetime]) -> Optional[timedelta]:
+        if dt is None:
+            return datetime.now(timezone.utc).astimezone().dst()
+        return dt.replace(tzinfo=None, fold=dt.fold).astimezone().dst()
+
+    def tzname(self, dt: Optional[datetime]) -> Optional[str]:
+        if dt is None:
+            return datetime.now(timezone.utc).astimezone().tzname()
+        return dt.replace(tzinfo=None, fold=dt.fold).astimezone().tzname()
+
+    def fromutc(self, dt: datetime) -> datetime:
+        local = dt.replace(tzinfo=timezone.utc).astimezone()
+        return local.replace(tzinfo=self)
+
+
+_SYSTEM_LOCAL_TZ = _SystemLocalTimezone()
+
+
+def _resolve_os_zoneinfo() -> Optional[ZoneInfo]:
+    """Resolve an IANA ZoneInfo for the OS local timezone when identifiable."""
+    tz_env = os.environ.get("TZ", "").strip()
+    if tz_env:
+        candidate = tz_env[1:] if tz_env.startswith(":") else tz_env
+        try:
+            return ZoneInfo(candidate)
+        except (ZoneInfoNotFoundError, ValueError):
+            pass
+    try:
+        resolved = str(Path("/etc/localtime").resolve())
+    except OSError:
+        resolved = ""
+    marker = "/zoneinfo/"
+    if marker in resolved:
+        zone_name = resolved.split(marker, 1)[1]
+        try:
+            return ZoneInfo(zone_name)
+        except (ZoneInfoNotFoundError, ValueError):
+            pass
+    return None
 
 
 def resolve_rollup_tz() -> tzinfo:
@@ -52,7 +103,10 @@ def resolve_rollup_tz() -> tzinfo:
                 else "GPUSTACK_TIMEZONE"
             )
             logger.warning("Invalid %s=%r, falling back to OS local tz", var, tz_name)
-    return datetime.now(timezone.utc).astimezone().tzinfo or timezone.utc
+    os_zone = _resolve_os_zoneinfo()
+    if os_zone is not None:
+        return os_zone
+    return _SYSTEM_LOCAL_TZ
 
 
 def rollup_offset_minutes(now: Optional[datetime] = None) -> int:

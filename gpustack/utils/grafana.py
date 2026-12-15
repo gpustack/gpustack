@@ -51,7 +51,7 @@ def counted_role(model) -> str:
     """
     # Imported here rather than at module scope: the catalog is a server-side
     # singleton and this module is imported by things that have no server.
-    from gpustack.server.pd_mode_catalog import get_pd_mode
+    from gpustack.server.pd.mode_catalog import get_pd_mode
 
     mode_name = model.disaggregation.mode.value
     mode = get_pd_mode(mode_name)

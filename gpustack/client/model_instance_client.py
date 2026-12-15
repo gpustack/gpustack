@@ -1,4 +1,5 @@
 from gpustack.api.exceptions import raise_if_response_error
+from gpustack.schemas.model_revisions import PDExecutionConfig
 from gpustack.schemas.models import (
     ModelInstancePublic,
     ModelInstanceMemberReport,
@@ -24,6 +25,13 @@ class ModelInstanceClient(GeneratedModelInstanceClient):
         )
         raise_if_response_error(response)
         return ModelInstancePublic.model_validate(response.json())
+
+    def get_pd_execution_config(self, id: int) -> PDExecutionConfig:
+        response = self._client.get_httpx_client().get(
+            f"{self._url}/{id}/pd-execution-config"
+        )
+        raise_if_response_error(response)
+        return PDExecutionConfig.model_validate(response.json())
 
     def report_workloads(
         self,

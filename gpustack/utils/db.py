@@ -9,6 +9,50 @@ from sqlalchemy.dialects.postgresql import base as pg_base
 
 _pg_version_patched = False
 
+OPENGAUSS_SHA256_AUTH_HINT = (
+    "If you are connecting to openGauss, standard PostgreSQL drivers do not "
+    "support openGauss's default sha256-only password format "
+    "(password_encryption_type = 2). Configure password_encryption_type = 1 "
+    "(dual sha256 + md5 storage) or 0 (md5) on openGauss and reset the role "
+    "password with ALTER USER <role> WITH PASSWORD '...'."
+)
+
+
+def opengauss_sha256_auth_hint(exc: BaseException) -> Optional[str]:
+    """Return setup guidance when a PostgreSQL driver fails openGauss's sha256 auth.
+
+    openGauss assigns auth code 10 to its proprietary sha256 handshake, which
+    collides with PostgreSQL's AuthenticationSASL (also code 10). Standard
+    libpq/psycopg2 and asyncpg parse that payload as an unsupported SASL
+    mechanism list.
+    """
+    msg = str(exc).lower()
+    if (
+        "unsupported sasl authentication methods requested by the server" in msg
+        or "none of the server's sasl authentication mechanisms are supported" in msg
+    ):
+        return OPENGAUSS_SHA256_AUTH_HINT
+    return None
+
+
+def connect_with_opengauss_auth_hint(connectable):
+    """Open a sync SQLAlchemy connection and attach openGauss sha256 guidance on failure.
+
+    Only wraps connection establishment so errors raised while running queries
+    or migrations over an established connection pass through untouched.
+    """
+    try:
+        return connectable.connect()
+    except Exception as exc:
+        hint = (
+            opengauss_sha256_auth_hint(exc)
+            if connectable.dialect.name == "postgresql"
+            else None
+        )
+        if hint:
+            raise RuntimeError(f"{exc}\n{hint}") from exc
+        raise
+
 
 # Query parameters dropped before the probe connects. ``options`` uses libpq's
 # ``-c...`` syntax, which asyncpg does not accept. ``target_session_attrs``
@@ -133,7 +177,13 @@ async def is_opengauss(db_url: str) -> bool:
     Returns:
         True when the server identifies itself as openGauss.
     """
-    conn = await asyncpg.connect(dsn=_probe_dsn(db_url))
+    try:
+        conn = await asyncpg.connect(dsn=_probe_dsn(db_url))
+    except Exception as exc:
+        hint = opengauss_sha256_auth_hint(exc)
+        if hint:
+            raise RuntimeError(f"{exc}\n{hint}") from exc
+        raise
     try:
         version_str = await conn.fetchval("SELECT version()")
     finally:

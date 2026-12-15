@@ -414,6 +414,13 @@ class ScheduleCandidatesSelector(ABC):
             self._gpu_count = model.gpu_selector.gpus_per_replica or len(
                 model.gpu_selector.gpu_ids
             )
+        elif (
+            model.gpu_selector
+            and model.gpu_selector.label_selector
+            and model.gpu_selector.gpus_per_replica
+            and not model.gpu_type_selector
+        ):
+            self._gpu_count = model.gpu_selector.gpus_per_replica
 
         # When world_size is set.
         if world_size and world_size > 0:

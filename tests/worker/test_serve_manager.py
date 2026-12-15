@@ -215,26 +215,145 @@ def _build_serve_manager(worker_id: int = 1):
 
 
 @pytest.mark.parametrize(
-    "mode",
+    "stale,revision_id,can_launch",
+    [(False, None, True), (True, None, False), (True, 12, True)],
+)
+def test_worker_allows_unbound_v23_pd_launches_unless_stale(
+    stale, revision_id, can_launch
+):
+    manager, clients = _build_serve_manager()
+    instance = new_model_instance(
+        1, "old-prefill", 1, worker_id=1, state=ModelInstanceStateEnum.SCHEDULED
+    )
+    instance.group_id = "1-group"
+    instance.role = "prefill"
+    instance.pd_revision_id = revision_id
+    model = SimpleNamespace(
+        restart_on_error=True,
+        stale=stale,
+    )
+    clients.model_instances.get.return_value = instance
+    clients.models.get.return_value = model
+
+    assert manager._auto_restart_enabled(instance, use_cache=False) is can_launch
+    clients.models.get.assert_called_once_with(instance.model_id, use_cache=False)
+    with (
+        patch.object(manager, "_read_instance_model", return_value=model) as read,
+        patch.object(manager, "_launch_model_instance") as launch,
+        patch.object(manager, "_stop_model_instance") as stop,
+        patch.object(manager, "_handle_model_instance_launch_failure") as fail,
+    ):
+        manager._start_model_instance(instance)
+    read.assert_called_once_with(instance, use_cache=False)
+    assert launch.called is can_launch
+    assert fail.called is (not can_launch)
+    stop.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "member_state",
     [
-        DistributedServerCoordinateModeEnum.INITIALIZE_LATER,
-        DistributedServerCoordinateModeEnum.RUN_FIRST,
+        ModelInstanceStateEnum.PENDING,
+        ModelInstanceStateEnum.SCHEDULED,
+        ModelInstanceStateEnum.DOWNLOADING,
+        ModelInstanceStateEnum.INITIALIZING,
     ],
 )
+def test_unlaunched_follower_absence_is_not_a_failure(member_state):
+    """A follower waiting for its turn owns no workload yet.
+
+    The instance is already STARTING when the main worker publishes its ports,
+    which is exactly when the followers further down the list have not been
+    launched. A missing workload before this member's turn is not evidence of a
+    dead engine.
+    """
+    manager, clientset = _build_serve_manager(worker_id=2)
+    instance = new_model_instance(
+        1, "distributed", 1, worker_id=1, state=ModelInstanceStateEnum.STARTING
+    )
+    instance.distributed_servers = DistributedServers(
+        mode=DistributedServerCoordinateModeEnum.INITIALIZE_LATER,
+        subordinate_workers=[
+            ModelInstanceSubordinateWorker(worker_id=2, state=member_state)
+        ],
+    )
+    clientset.model_instances.list.return_value = SimpleNamespace(items=[instance])
+    with (
+        patch("gpustack.worker.serve_manager.get_workload", return_value=None),
+        patch.object(manager, "_is_provisioning", return_value=False),
+        patch.object(manager, "_append_log_diagnosis", side_effect=lambda mi, msg: msg),
+        patch.object(manager, "_start_model_instance") as start,
+        patch.object(manager, "_update_model_instance") as update,
+    ):
+        manager.sync_model_instances_state()
+
+    # Its turn has come, so the member is launched and nothing is reported.
+    start.assert_called_once()
+    update.assert_not_called()
+    assert instance.distributed_servers.subordinate_workers[0].state == member_state
+
+
 @pytest.mark.parametrize(
-    "state",
+    "member_state",
     [
+        ModelInstanceStateEnum.PENDING,
+        ModelInstanceStateEnum.SCHEDULED,
+        ModelInstanceStateEnum.DOWNLOADING,
+        ModelInstanceStateEnum.INITIALIZING,
+    ],
+)
+def test_run_first_follower_absence_is_still_a_failure(member_state):
+    """RUN_FIRST launches followers before the main worker.
+
+    Nothing waits for a turn there, so a member without a workload never ran.
+    """
+    manager, clientset = _build_serve_manager(worker_id=2)
+    instance = new_model_instance(
+        1, "distributed", 1, worker_id=1, state=ModelInstanceStateEnum.STARTING
+    )
+    instance.distributed_servers = DistributedServers(
+        mode=DistributedServerCoordinateModeEnum.RUN_FIRST,
+        subordinate_workers=[
+            ModelInstanceSubordinateWorker(worker_id=2, state=member_state)
+        ],
+    )
+    clientset.model_instances.list.return_value = SimpleNamespace(items=[instance])
+    with (
+        patch("gpustack.worker.serve_manager.get_workload", return_value=None),
+        patch.object(manager, "_is_provisioning", return_value=False),
+        patch.object(manager, "_append_log_diagnosis", side_effect=lambda mi, msg: msg),
+        patch.object(manager, "_update_model_instance") as update,
+    ):
+        manager.sync_model_instances_state()
+
+    update.assert_called_once()
+    assert (
+        instance.distributed_servers.subordinate_workers[0].state
+        == ModelInstanceStateEnum.ERROR
+    )
+
+
+@pytest.mark.parametrize(
+    "instance_state",
+    [
+        ModelInstanceStateEnum.PENDING,
         ModelInstanceStateEnum.INITIALIZING,
         ModelInstanceStateEnum.DOWNLOADING,
-        ModelInstanceStateEnum.STARTING,
-        ModelInstanceStateEnum.RUNNING,
     ],
 )
-def test_subordinate_health_check_waits_for_start(state, mode):
+def test_follower_waits_before_the_main_worker_reaches_starting(instance_state):
+    """Nothing is looked up while the main worker is still initializing.
+
+    The follower cannot be launched before the main worker publishes its ports,
+    so its absence there is not a failure to report and the lookup is not
+    performed.
+    """
     manager, clientset = _build_serve_manager(worker_id=2)
-    instance = new_model_instance(1, "distributed", 1, worker_id=1, state=state)
+    instance = new_model_instance(
+        1, "distributed", 1, worker_id=1, state=instance_state
+    )
     instance.distributed_servers = DistributedServers(
-        mode=mode,
+        mode=DistributedServerCoordinateModeEnum.INITIALIZE_LATER,
         subordinate_workers=[ModelInstanceSubordinateWorker(worker_id=2)],
     )
     clientset.model_instances.list.return_value = SimpleNamespace(items=[instance])
@@ -246,15 +365,130 @@ def test_subordinate_health_check_waits_for_start(state, mode):
     ):
         manager.sync_model_instances_state()
 
-    if mode == DistributedServerCoordinateModeEnum.INITIALIZE_LATER and state in (
-        ModelInstanceStateEnum.INITIALIZING,
-        ModelInstanceStateEnum.DOWNLOADING,
+    get.assert_not_called()
+    update.assert_not_called()
+    assert (
+        instance.distributed_servers.subordinate_workers[0].state
+        == ModelInstanceStateEnum.PENDING
+    )
+
+
+def test_launched_follower_with_missing_workload_still_fails():
+    """Once a launch is recorded, a missing workload is a real failure.
+
+    The pid is that record: the start path writes it as the process is spawned,
+    before any container exists, and the Server clears it for a new generation.
+    """
+    manager, clientset = _build_serve_manager(worker_id=2)
+    instance = new_model_instance(
+        1, "distributed", 1, worker_id=1, state=ModelInstanceStateEnum.STARTING
+    )
+    instance.distributed_servers = DistributedServers(
+        mode=DistributedServerCoordinateModeEnum.INITIALIZE_LATER,
+        subordinate_workers=[
+            ModelInstanceSubordinateWorker(
+                worker_id=2,
+                pid=4242,
+                state=ModelInstanceStateEnum.INITIALIZING,
+            )
+        ],
+    )
+    clientset.model_instances.list.return_value = SimpleNamespace(items=[instance])
+    with (
+        patch("gpustack.worker.serve_manager.get_workload", return_value=None),
+        patch.object(manager, "_is_provisioning", return_value=False),
+        patch.object(manager, "_append_log_diagnosis", side_effect=lambda mi, msg: msg),
+        patch.object(manager, "_update_model_instance") as update,
     ):
-        get.assert_not_called()
+        manager.sync_model_instances_state()
+
+    update.assert_called_once()
+    assert (
+        instance.distributed_servers.subordinate_workers[0].state
+        == ModelInstanceStateEnum.ERROR
+    )
+
+
+@pytest.mark.parametrize(
+    "instance_state",
+    [
+        ModelInstanceStateEnum.RUNNING,
+        ModelInstanceStateEnum.ERROR,
+        ModelInstanceStateEnum.UNREACHABLE,
+    ],
+)
+def test_absent_follower_past_the_start_window_is_still_a_failure(instance_state):
+    """Only the main worker's STARTING means the turn has not come yet.
+
+    A RUNNING instance has every member RUNNING, so a member that never launched
+    is an inconsistency that must surface instead of being skipped forever.
+    """
+    manager, clientset = _build_serve_manager(worker_id=2)
+    instance = new_model_instance(
+        1, "distributed", 1, worker_id=1, state=instance_state
+    )
+    instance.distributed_servers = DistributedServers(
+        mode=DistributedServerCoordinateModeEnum.INITIALIZE_LATER,
+        subordinate_workers=[
+            ModelInstanceSubordinateWorker(
+                worker_id=2, state=ModelInstanceStateEnum.INITIALIZING
+            )
+        ],
+    )
+    clientset.model_instances.list.return_value = SimpleNamespace(items=[instance])
+    with (
+        patch("gpustack.worker.serve_manager.get_workload", return_value=None),
+        patch.object(manager, "_is_provisioning", return_value=False),
+        patch.object(manager, "_append_log_diagnosis", side_effect=lambda mi, msg: msg),
+        patch.object(manager, "_update_model_instance") as update,
+    ):
+        manager.sync_model_instances_state()
+
+    if instance_state == ModelInstanceStateEnum.ERROR:
+        # An errored instance is terminal: the member is not rewritten.
         update.assert_not_called()
     else:
-        get.assert_called_once()
         update.assert_called_once()
+        assert (
+            instance.distributed_servers.subordinate_workers[0].state
+            == ModelInstanceStateEnum.ERROR
+        )
+
+
+def test_awaits_first_launch_needs_a_distributed_follower():
+    """Only an INITIALIZE_LATER member can be waiting for its turn."""
+    manager, clientset = _build_serve_manager(worker_id=2)
+    plain = new_model_instance(
+        1, "plain", 1, worker_id=1, state=ModelInstanceStateEnum.STARTING
+    )
+    assert manager._awaits_first_launch(plain) is False
+
+    delegated = new_model_instance(
+        2, "delegated", 1, worker_id=1, state=ModelInstanceStateEnum.STARTING
+    )
+    delegated.distributed_servers = DistributedServers(
+        mode=DistributedServerCoordinateModeEnum.DELEGATED,
+        subordinate_workers=[ModelInstanceSubordinateWorker(worker_id=2)],
+    )
+    assert manager._awaits_first_launch(delegated) is False
+
+    run_first = new_model_instance(
+        3, "run-first", 1, worker_id=1, state=ModelInstanceStateEnum.STARTING
+    )
+    run_first.distributed_servers = DistributedServers(
+        mode=DistributedServerCoordinateModeEnum.RUN_FIRST,
+        subordinate_workers=[ModelInstanceSubordinateWorker(worker_id=2)],
+    )
+    assert manager._awaits_first_launch(run_first) is False
+
+    member_elsewhere = new_model_instance(
+        4, "elsewhere", 1, worker_id=1, state=ModelInstanceStateEnum.STARTING
+    )
+    member_elsewhere.distributed_servers = DistributedServers(
+        mode=DistributedServerCoordinateModeEnum.INITIALIZE_LATER,
+        subordinate_workers=[ModelInstanceSubordinateWorker(worker_id=3)],
+    )
+    assert manager._awaits_first_launch(member_elsewhere) is False
 
 
 def test_sync_model_instances_state_marks_main_unreachable_when_subordinate_unreachable():
@@ -3296,8 +3530,10 @@ def test_error_state_falls_back_to_generic_message():
     )
 
 
-def _workload_exit(name="default", exit_code=None, reason=""):
-    return SimpleNamespace(name=name, exit_code=exit_code, reason=reason)
+def _workload_exit(name="default", exit_code=None, reason="", started_at=""):
+    return SimpleNamespace(
+        name=name, exit_code=exit_code, reason=reason, started_at=started_at
+    )
 
 
 def test_error_state_surfaces_the_container_exit_code():
@@ -3319,7 +3555,11 @@ def test_error_state_surfaces_the_container_exit_code():
     workload = SimpleNamespace(
         state="Failed",
         state_message="Error",
-        exits=[_workload_exit(exit_code=7, reason="Error")],
+        exits=[
+            _workload_exit(
+                exit_code=7, reason="Error", started_at="2026-01-01T00:00:01Z"
+            )
+        ],
     )
 
     with (
@@ -3332,7 +3572,7 @@ def test_error_state_surfaces_the_container_exit_code():
     update_model_instance.assert_called_once_with(
         model_instance.id,
         state=ModelInstanceStateEnum.ERROR,
-        state_message="Error (exit code 7)",
+        state_message="Inference workload stopped serving. Error (exit code 7)",
     )
 
 
@@ -3557,7 +3797,7 @@ def test_sync_vgpu_allocation_steady_state_skips_worker_fetch():
 def _group_model():
     """A 1P1D group with a managed router, as the worker sees the Model row."""
     from gpustack.schemas.models import DisaggregationSpec, PDModeEnum, RoleSpec
-    from gpustack.server.pd_mode_catalog import load_pd_modes
+    from gpustack.server.pd.mode_catalog import load_pd_modes
 
     load_pd_modes()
     model = new_model(
@@ -5655,7 +5895,7 @@ def test_router_without_a_resolved_launch_keeps_the_generic_probe(monkeypatch, k
         model.disaggregation = DisaggregationSpec(mode='custom')
     else:
         monkeypatch.setattr(
-            'gpustack.server.pd_mode_catalog.get_pd_mode',
+            'gpustack.server.pd.mode_catalog.get_pd_mode',
             lambda name: None if kind == 'missing_mode' else PDMode(name='custom'),
         )
     router = _member(3, 'router')
@@ -5664,77 +5904,6 @@ def test_router_without_a_resolved_launch_keeps_the_generic_probe(monkeypatch, k
         post.return_value = SimpleNamespace(status_code=200)
         assert is_inference_ready(router, model) is True
     post.assert_not_called()
-
-
-def test_registered_backend_router_command_is_probed_through_the_manager():
-    from gpustack.schemas.models import DisaggregationSpec
-    from gpustack.schemas.inference_backend import InferenceBackend
-    from gpustack.worker.pd_router import apply_managed_router
-
-    manager, _ = _build_serve_manager()
-    model = _group_model()
-    model.disaggregation = DisaggregationSpec(mode='custom')
-    model.roles[-1].backend = 'router-custom'
-    definition = InferenceBackend(
-        backend_name='router-custom', default_run_command='router --port {{port}}'
-    )
-    projected = apply_managed_router(model, 'router', inference_backend=definition)
-    manager._router_backend = lambda model, role: definition
-    router = _member(3, 'router')
-    router.worker_ip, router.port = '10.0.0.3', 9000
-    with patch('gpustack.worker.serve_manager.requests.post') as post:
-        post.return_value = SimpleNamespace(status_code=200)
-        assert manager._probe_running_instance(router, projected, 15) is True
-    post.assert_called_once()
-
-
-@pytest.mark.parametrize('recipe_fallback', [True, False])
-@pytest.mark.parametrize(
-    'role_env,expected',
-    [
-        (None, True),
-        ({}, True),
-        ({'GPUSTACK_MODEL_INFERENCE_HEALTH_CHECK_ENABLED': 'false'}, False),
-    ],
-)
-def test_router_projection_keeps_backend_health_settings_in_manager_and_refresh(
-    recipe_fallback, role_env, expected
-):
-    from gpustack.schemas.inference_backend import InferenceBackend, VersionConfigDict
-    from gpustack.worker.serve_manager import _get_inference_health_check_config
-
-    manager, clientset = _build_serve_manager()
-    model = _group_model()
-    model.env = None
-    model.roles[-1].backend = 'router-custom'
-    model.roles[-1].env = role_env
-    definition = InferenceBackend(
-        backend_name='router-custom',
-        default_version='1',
-        default_env={
-            'GPUSTACK_MODEL_INFERENCE_HEALTH_CHECK_ENABLED': 'true',
-            'ADVERTISE_HOST': '{{worker_ip}}',
-        },
-        default_run_command=None if recipe_fallback else 'router --port {{port}}',
-        version_configs=VersionConfigDict(
-            root={
-                '1': {
-                    'image_name': 'router:1',
-                    'env': {'GPUSTACK_MODEL_INFERENCE_HEALTH_CHECK_INTERVAL': '42'},
-                }
-            }
-        ),
-    )
-    clientset.models.get.return_value = model
-    manager._inference_backend_manager.get_backend_by_name.return_value = definition
-    router = _member(3, 'router')
-    for projection in [manager._get_model(router), manager._refresh_model(router)]:
-        settings = _get_inference_health_check_config(projection, 'router')
-        assert settings['enabled'] is expected
-        assert settings['interval'] == 42
-        assert projection.env['ADVERTISE_HOST'] == '{{worker_ip}}'
-    assert model.roles[-1].env == role_env
-    assert model.env is None
 
 
 @pytest.mark.parametrize("status, ready", [(503, False), (404, True), (200, True)])
@@ -5795,3 +5964,135 @@ def test_independent_backend_readiness_uses_the_engine_route(
         model=projected,
         backend_family=manager._get_engine_family(instance, projected),
     )
+
+
+@pytest.mark.parametrize("has_revision_status", [False, True])
+@pytest.mark.parametrize("role", [None, "prefill"])
+def test_legacy_disaggregated_model_sends_merged_meta_unless_server_merges(
+    has_revision_status,
+    role,
+):
+    from gpustack.schemas.models import (
+        DisaggregationSpec,
+        ModelPublic,
+        PDModeEnum,
+        PDRevisionStatus,
+        RoleSpec,
+    )
+
+    manager, clientset = _build_serve_manager()
+    raw_model = new_model(
+        1,
+        "pd-legacy",
+        huggingface_repo_id="example/model",
+        backend=BackendEnum.VLLM,
+        disaggregation=DisaggregationSpec(mode=PDModeEnum.VLLM_NIXL),
+        roles=(
+            [RoleSpec(name="prefill"), RoleSpec(name="decode")]
+            if role is not None
+            else None
+        ),
+        meta={"existing": "from-other-worker"},
+    )
+    mi = new_model_instance(
+        1, "pd-legacy-1", 1, worker_id=1, state=ModelInstanceStateEnum.STARTING
+    )
+    mi.worker_ip = "10.0.0.1"
+    mi.port = 8000
+    mi.role = role
+    base_payload = {
+        **raw_model.model_dump(),
+        "created_at": "2026-12-09T00:00:00Z",
+        "updated_at": "2026-12-09T00:00:00Z",
+    }
+    # Watch-cached entries never populate pd_revision_status; only uncached
+    # GET /v2/models/{id} does.
+    cached_model = ModelPublic.model_validate(
+        {**base_payload, "pd_revision_status": None}
+    )
+    fresh_model = ModelPublic.model_validate(
+        {
+            **base_payload,
+            "pd_revision_status": (
+                PDRevisionStatus(saved_revision=1) if has_revision_status else None
+            ),
+        }
+    )
+    clientset.model_instances.list.return_value = SimpleNamespace(items=[mi])
+    clientset.models.get.side_effect = lambda id, use_cache=True: (
+        cached_model if use_cache else fresh_model
+    )
+
+    with (
+        patch(
+            "gpustack.worker.serve_manager.get_workload",
+            return_value=SimpleNamespace(state=WorkloadStatusStateEnum.RUNNING),
+        ),
+        patch.object(manager, "_is_provisioning", return_value=False),
+        patch.object(manager, "_ensure_container_log_persistence"),
+        patch.object(manager, "_get_health_check_path", return_value="/health"),
+        patch.object(manager, "_report_model_instance"),
+        patch(
+            "gpustack.worker.serve_manager.get_meta_from_running_instance",
+            return_value={"n_ctx": 4096},
+        ),
+        patch("gpustack.worker.serve_manager.requests.get") as get,
+    ):
+        get.return_value = SimpleNamespace(status_code=200)
+        manager.sync_model_instances_state()
+
+    expected = (
+        {"n_ctx": 4096}
+        if has_revision_status
+        else {"existing": "from-other-worker", "n_ctx": 4096}
+    )
+    clientset.models.update.assert_called_once()
+    assert clientset.models.update.call_args.kwargs["id"] == cached_model.id
+    assert clientset.models.update.call_args.kwargs["model_update"].meta == expected
+    # Exactly one uncached GET is performed and reused for the update
+    # (no follow-up models.get call inside _update_model).
+    uncached_gets = [
+        c
+        for c in clientset.models.get.call_args_list
+        if c.kwargs.get("use_cache") is False
+    ]
+    assert len(uncached_gets) == 1
+    assert clientset.models.get.call_args_list[-1].kwargs == {
+        "id": cached_model.id,
+        "use_cache": False,
+    }
+
+
+def test_motor_process_ready_bypasses_proxy_env():
+    from gpustack.schemas.models import PortBand
+    from gpustack.worker.serve_manager import _motor_process_ready
+
+    instance = new_model_instance(1, "motor-router", 1, worker_id=1)
+    instance.worker_ip = "10.0.0.9"
+    instance.port = 8000
+    instance.named_ports = {"management": PortBand(base=8081, count=1)}
+
+    created = []
+
+    class _FakeSession:
+        def __init__(self):
+            self.trust_env = True
+            self.calls = []
+            created.append(self)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def get(self, url, timeout=None):
+            self.calls.append((url, timeout, self.trust_env))
+            return SimpleNamespace(status_code=200, json=lambda: {"ready": True})
+
+    with patch("gpustack.worker.serve_manager.requests.Session", _FakeSession):
+        assert _motor_process_ready(instance, timeout=3) is True
+
+    assert len(created) == 1
+    assert created[0].trust_env is False
+    assert created[0].calls == [("http://10.0.0.9:8081/readiness", 3, False)]

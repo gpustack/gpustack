@@ -68,7 +68,8 @@ def chart_dependencies(tmp_path_factory):
 
     `helm template` resolves dependencies while loading the chart — before any
     value is read — so a missing `charts/` fails every render here regardless of
-    what the test asks for, including when its sub-charts are disabled.
+    what the test asks for, including when its sub-charts are disabled. Higress
+    is checked in under charts/, while the operator is downloaded when missing.
 
     `dependency update` rather than `build`: the lock file is not tracked either,
     and `build` refuses a repository that was never `helm repo add`-ed, which is
@@ -998,6 +999,20 @@ class TestServerOnly:
         assert "registration-token" not in names(render(), "Secret")
 
 
+def _cpu_millis(quantity: str) -> int:
+    """Whole millicores in a Kubernetes CPU quantity, e.g. "2" or "500m"."""
+    if quantity.endswith("m"):
+        return int(quantity[:-1])
+    return round(float(quantity) * 1000)
+
+
+def _memory_mi(quantity: str) -> int:
+    """Whole mebibytes in a Kubernetes memory quantity, e.g. "1024Mi" or "1Gi"."""
+    if quantity.endswith("Gi"):
+        return int(quantity[:-2]) * 1024
+    return int(quantity.removesuffix("Mi"))
+
+
 class TestHigressPlugins:
     """The plugin-server Deployment rides the server image by default.
 
@@ -1041,6 +1056,39 @@ class TestHigressPlugins:
         )
         container = self._deployment(docs)["spec"]["template"]["spec"]["containers"][0]
         assert container["image"] == "docker.io/gpustack/higress-plugins:0.5.0.post2"
+
+    def test_default_limits_carry_the_gateway_start_up_burst(self):
+        """The default limits absorb every gateway replica's start-up downloads.
+
+        Each gateway replica downloads each wasm module it references from
+        the plugin server when it starts, one request per reference, all at
+        once -- and the agent abandons a fetch after 15s without retrying, so
+        a plugin server throttled below the burst leaves that gateway pod
+        unready until it is restarted. The defaults must clear the burst of
+        the default gateway (`higress-core.gateway.replicas: 2`).
+        """
+        resources = self._deployment(render())["spec"]["template"]["spec"][
+            "containers"
+        ][0]["resources"]
+        assert _cpu_millis(resources["limits"]["cpu"]) >= 2000
+        assert _memory_mi(resources["limits"]["memory"]) >= 1024
+
+    def test_resources_follow_the_configured_values(self):
+        docs = render(
+            "--set-string",
+            "higressPlugins.resources.requests.cpu=500m",
+            "--set-string",
+            "higressPlugins.resources.requests.memory=256Mi",
+            "--set-string",
+            "higressPlugins.resources.limits.cpu=4",
+            "--set-string",
+            "higressPlugins.resources.limits.memory=2Gi",
+        )
+        container = self._deployment(docs)["spec"]["template"]["spec"]["containers"][0]
+        assert container["resources"] == {
+            "requests": {"cpu": "500m", "memory": "256Mi"},
+            "limits": {"cpu": "4", "memory": "2Gi"},
+        }
 
 
 class TestServerAndWorker:
@@ -1438,6 +1486,44 @@ class TestGuards:
                 images.add(container["image"])
         strays = sorted(i for i in images if not i.startswith("mirror.example.com/"))
         assert not strays, f"images not pointing at the mirror: {strays}"
+
+    def test_higress_uses_existing_mirror_repositories(self):
+        images = {
+            container["image"].rsplit(":", 1)[0]
+            for doc in render()
+            if doc["kind"] in ("DaemonSet", "Deployment")
+            for container in doc["spec"]["template"]["spec"]["containers"]
+        }
+        assert {
+            "docker.io/gpustack/mirrored-higress-gateway",
+            "docker.io/gpustack/mirrored-higress-higress",
+            "docker.io/gpustack/mirrored-higress-pilot",
+        } <= images
+
+    def test_gateway_api_injector_names_the_same_gateway_image(self):
+        docs = render(
+            "--set",
+            "higress-core.global.enableGatewayAPI=true",
+            "--set",
+            "higress-core.global.enableGatewayAPIDeploymentController=true",
+        )
+        # The deployment controller moves the gateway from a DaemonSet to a
+        # Deployment, so match the container rather than the workload kind.
+        gateway_image = next(
+            container["image"]
+            for doc in docs
+            if doc["kind"] in ("DaemonSet", "Deployment")
+            for container in doc["spec"]["template"]["spec"]["containers"]
+            if container["name"] == "higress-gateway"
+        )
+        injector = next(
+            doc
+            for doc in docs
+            if doc["kind"] == "ConfigMap"
+            and doc["metadata"]["name"] == "istio-sidecar-injector"
+        )
+        values = json.loads(injector["data"]["values"])
+        assert values["gatewayImage"] == gateway_image
 
     def test_requires_an_image_tag(self):
         result = subprocess.run(

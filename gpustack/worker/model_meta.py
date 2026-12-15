@@ -5,11 +5,14 @@ from gpustack.schemas.models import (
     BackendEnum,
     ModelInstance,
     Model,
+    RoleNameEnum,
     is_image_or_video_model,
     require_backend_family,
 )
 
 logger = logging.getLogger(__name__)
+
+_MODEL_METADATA_SKIP_ROLES = frozenset((RoleNameEnum.ROUTER, RoleNameEnum.KV_CONDUCTOR))
 
 
 def get_meta_from_running_instance(
@@ -23,6 +26,8 @@ def get_meta_from_running_instance(
     Get the meta information from the running instance (synchronous version).
     """
 
+    if mi is not None and mi.role in _MODEL_METADATA_SKIP_ROLES:
+        return {}
     family = require_backend_family(
         backend, backend_family, role=getattr(mi, "role", None)
     )

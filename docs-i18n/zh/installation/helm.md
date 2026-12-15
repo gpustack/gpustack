@@ -23,7 +23,7 @@
 
 - GPUStack Server 部署为 `StatefulSet`，目前**不支持**多副本。
 - 默认使用内置的内嵌 `PostgreSQL` 数据库。生产环境建议通过 `server.externalDatabaseURL` 指定外部数据库。
-- Higress 插件由与 GPUStack 一同安装的专用 Deployment 提供，默认运行在 GPUStack server 镜像上，使插件模块与 server 版本保持一致。Higress 网关重启时会从此服务下载插件；如果该服务不可用，网关会等待插件可访问后才能启动。
+- Higress 插件由与 GPUStack 一同安装的专用 Deployment 提供，默认运行在 GPUStack server 镜像上，使插件模块与 server 版本保持一致。Higress 网关重启时会从此服务下载插件；如果该服务不可用，网关会等待插件可访问后才能启动。每个网关副本在启动时会同时从该服务下载每一个插件模块，因此该服务的资源（`higressPlugins.resources`）必须能承载这一突发负载：若某次下载未能在网关 agent 的超时时间内完成，该网关 Pod 将一直处于未就绪状态，直到被重启。
 - 内置 `higress-core` 子 Chart 会将 Higress 部署为集群的 Ingress Controller。如果已有其他 Ingress Controller，请设置 `higress-core.enabled=false`，并将 `gateway.ingressClassname` 指向已有 Higress 实例。
 
 ## 安装 k3s（可选） { #install-k3s-optional }
@@ -101,7 +101,7 @@ helm repo add higress.io https://higress.io/helm-charts
 # Install higress-core (match the version pinned by the GPUStack chart)
 helm install higress higress.io/higress-core \
   --namespace higress-system --create-namespace \
-  --version 2.1.9
+  --version 2.2.8
 ```
 
 确认 IngressClass 可用，并且名称与 `gateway.ingressClassname` 一致：
@@ -298,7 +298,7 @@ worker:
 
 ### 从私有镜像仓库拉取镜像 { #pulling-images-from-a-private-registry }
 
-如需从私有镜像仓库拉取所有镜像，包括 GPUStack Server/Worker、higress-plugins 和内置 higress-core gateway/controller/pilot，请覆盖 `global.hub`。Helm 的全局值传播机制可让一个设置应用于所有镜像：
+如需从镜像同步的私有仓库拉取 GPUStack Server/Worker、higress-plugins 和内置 higress-core gateway/controller/pilot 镜像，请覆盖 `global.hub`：
 
 ```bash
 helm install gpustack-server oci://registry-1.docker.io/gpustack/gpustack-chart \
@@ -308,7 +308,9 @@ helm install gpustack-server oci://registry-1.docker.io/gpustack/gpustack-chart 
 
 `global.hub` 还会作为 `GPUSTACK_SYSTEM_DEFAULT_CONTAINER_REGISTRY` 传入 GPUStack Server，确保 vLLM、llama.cpp 等推理引擎镜像从相同仓库拉取。
 
-为提供拉取凭据，Chart 可以创建名为 `gpustack-image-pull-secret` 的 `docker-registry` Secret，并关联到所有 Pod：
+如果启用了 Promtail 或 Higress 内置的 Plugin Server，请[单独配置它们的私有镜像仓库](./air-gapped.md#optional-higress-images-for-helm)。
+
+为 GPUStack 工作负载提供拉取凭据时，Chart 可以创建名为 `gpustack-image-pull-secret` 的 `docker-registry` Secret：
 
 ```bash
 helm install gpustack-server oci://registry-1.docker.io/gpustack/gpustack-chart \

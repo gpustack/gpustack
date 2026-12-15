@@ -168,7 +168,7 @@ Ayrılabilir GPU belleği %90'ın altındaysa ancak modelin daha düşük bir ay
 
 **Not**: Model çalıştırıldıktan sonra bir hatayla karşılaşırsa ve günlükler `CUDA: out of memory` gösteriyorsa, ayrılan GPU belleğinin yetersiz olduğu anlamına gelir. `--gpu-memory-utilization`'de daha fazla ayarlama yapmanız, daha fazla kaynak eklemeniz veya daha küçük bir model dağıtmanız gerekecek.
 
-Modelin bağlam boyutu aynı zamanda gerekli GPU belleğini de etkiler. Daha küçük bir bağlam ayarlamak için `--max-model-len` parametresini ayarlayabilirsiniz. GPUStack'te bu parametre ayarlanmazsa varsayılan değeri 8192'dir. Arka uç parametrelerinde belirtilirse gerçek ayar geçerli olur.
+Modelin bağlam boyutu aynı zamanda gerekli GPU belleğini de etkiler. Daha küçük bir bağlam ayarlamak için `--max-model-len` parametresini (SGLang için `--context-length`) ayarlayabilirsiniz. UI'daki dağıtım değerlendirmesi sırasında GPUStack, `131072`'ye kadar kaynak farkındalıklı bir varsayılan değer önerir (belleğin kısıtlı olduğu GPU'larda `8192`'ye geri döner) ve bunu arka uç parametrelerine önceden doldurur. CLI/API üzerinden dağıtılırken bu parametre belirtilmezse arka uç, modelin yerel maksimum bağlam uzunluğunu kullanır.
 
 Gerektiğinde daha küçük bir bağlama göre ayarlayabilirsiniz, örneğin `--max-model-len=2048`. Ancak her çıkarım isteği için maksimum belirteçlerin `--max-model-len` değerini aşamayacağını unutmayın. Bu nedenle bağlamın çok küçük ayarlanması çıkarımların kesilmesine neden olabilir.
 

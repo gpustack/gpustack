@@ -182,6 +182,25 @@ def test_the_newest_container_log_is_read(tmp_path):
     assert "rdma_create_event_channel" not in text
 
 
+def test_container_exit_diagnoses_memory_from_current_segmented_archive(tmp_path):
+    from gpustack.worker.log_sources import container_log_path
+
+    manager = _manager(tmp_path)
+    mi = _instance()
+    mi.restart_count = 1
+    older = container_log_path(tmp_path / "serve", mi.name, mi.id, 0)
+    older.parent.mkdir(parents=True)
+    older.write_text("ERROR NIXL_ERR_BACKEND: unreachable\n")
+    current = container_log_path(tmp_path / "serve", mi.name, mi.id, 1)
+    current.parent.mkdir(parents=True)
+    current.write_text("ValueError: No available memory for the cache blocks\n")
+
+    message = manager._append_log_diagnosis(mi, "Error (exit code 1)")
+
+    assert "nothing was left for the KV cache" in message
+    assert "NIXL_ERR_BACKEND" not in message
+
+
 def test_a_large_log_is_tailed(tmp_path):
     """An engine's startup log carries a full config dump; the signatures being
     looked for are startup-time and near the end of what matters."""

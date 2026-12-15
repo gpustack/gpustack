@@ -11,6 +11,7 @@ from sqlalchemy.orm.attributes import set_committed_value
 
 from gpustack.api.exceptions import (
     ConflictException,
+    ForbiddenException,
     HTTPException,
     InternalServerErrorException,
 )
@@ -39,8 +40,10 @@ from gpustack.schemas.models import (
     ModelInstanceStateEnum,
     ModelInstanceWorkload,
     ModelInstanceLegacyStop,
+    ModelInstanceUpdate,
     DistributedServers,
     ModelInstanceWorkloadStateEnum,
+    RouterCPURejection,
     member_worker_ids,
 )
 from gpustack.schemas.model_routes import (
@@ -63,7 +66,8 @@ from gpustack.schemas.users import AuthProviderEnum, User
 from gpustack.schemas.clusters import Cluster
 from gpustack.schemas.workers import Worker, WorkerStateEnum
 from gpustack import envs
-from gpustack.utils.network import is_offline
+from gpustack.utils.network import is_heartbeat_offline
+from gpustack.utils.name import router_recovery_workload_name
 from gpustack.server.cache import (
     delete_cache_by_key,
     locked_cached,
@@ -72,6 +76,7 @@ from gpustack.server.cache_services import resolve_instance_cache_config_safe
 from gpustack.server.cache_service_resources import cache_ram_by_worker
 from gpustack.server.worker_allocated_cache import (
     invalidate_cache_workers_ram,
+    invalidate_worker_gpu_configs,
     invalidate_workers_allocated,
 )
 from gpustack.utils.usage_snapshots import propagate_user_rename
@@ -85,6 +90,7 @@ from gpustack.utils.model_instance_workers import (
     get_model_instance_worker_match,
     model_instance_workloads_stopped,
     model_instance_legacy_stop,
+    router_cpu_rejection,
     maintenance_inference_path_unavailable,
     managed_workload_serving_apis,
     model_instance_endpoints,
@@ -597,6 +603,13 @@ class PrincipalService:
         return result
 
 
+def _gpu_configs_history_changed(history) -> bool:
+    attr_history = history.gpu_device_configs.history
+    return bool(attr_history.deleted) or any(
+        val is not None for val in attr_history.added
+    )
+
+
 class WorkerService:
     def __init__(self, session: AsyncSession):
         self.session = session
@@ -661,6 +674,15 @@ class WorkerService:
         self, worker: Worker, source: Union[dict, SQLModel, None] = None, **kwargs
     ):
         history = inspect(worker).attrs
+        gpu_configs_changed = (
+            (isinstance(source, dict) and "gpu_device_configs" in source)
+            or (
+                source is not None
+                and not isinstance(source, dict)
+                and hasattr(source, "gpu_device_configs")
+            )
+            or _gpu_configs_history_changed(history)
+        )
         old_key = (
             (
                 history.cluster_id.history.deleted[0]
@@ -681,6 +703,8 @@ class WorkerService:
             await delete_cache_by_key(
                 self.get_by_cluster_id_name, cluster_id, name, sync_coordinator=False
             )
+        if gpu_configs_changed:
+            await invalidate_worker_gpu_configs([worker.id])
         return result
 
     async def batch_update(
@@ -693,8 +717,11 @@ class WorkerService:
             return 0
 
         old_keys = []
+        gpu_configs_changed_ids = []
         for worker in workers:
             history = inspect(worker).attrs
+            if _gpu_configs_history_changed(history):
+                gpu_configs_changed_ids.append(worker.id)
             old_keys.append(
                 (
                     (
@@ -723,6 +750,9 @@ class WorkerService:
                     name,
                     sync_coordinator=False,
                 )
+
+        if gpu_configs_changed_ids:
+            await invalidate_worker_gpu_configs(gpu_configs_changed_ids)
 
         return updated
 
@@ -780,6 +810,7 @@ class WorkerService:
             worker_name,
             sync_coordinator=False,
         )
+        await invalidate_worker_gpu_configs([worker_id])
         return result
 
 
@@ -1255,6 +1286,36 @@ class CacheServiceInstanceService:
         await invalidate_cache_workers_ram()
 
 
+def format_workload_failure(
+    workload: ModelInstanceWorkload,
+    worker_name: Optional[str] = None,
+) -> str:
+    """Describe a failed workload and name the node to inspect.
+
+    ``worker_name`` is optional: resolving it needs a lookup, and a message
+    without it must stay readable rather than render an empty placeholder. A
+    blank or whitespace-only name is treated as absent.
+    """
+    label = f'"{workload.name}"'
+    if workload.component is not None:
+        label = f"{label} ({workload.component.kind})"
+
+    where = f"Worker {workload.worker_id}"
+    if worker_name and worker_name.strip():
+        where = f"{where} ({worker_name})"
+
+    ranks = ", ".join(
+        f"dp_rank={placement.dp_rank}/node_rank={placement.node_rank}"
+        for placement in workload.dp_rank_placements
+    )
+    detail = f" ({ranks})" if ranks else ""
+
+    return (
+        f"Workload {label} on {where} has {workload.state.value}{detail}. "
+        "Check the workload logs on that worker."
+    )
+
+
 class ModelInstanceService:
     def __init__(self, session: AsyncSession):
         self.session = session
@@ -1392,6 +1453,70 @@ class ModelInstanceService:
         ):
             await self.update(instance, {})
 
+    async def prepare_router_cpu_recovery(
+        self,
+        instance: ModelInstance,
+        update: ModelInstanceUpdate,
+        message: str,
+        worker: Optional[Worker],
+        principal_id: int,
+    ) -> dict:
+        """Atomically fence an admission failure reported by the assigned Worker."""
+        if (
+            worker is None
+            or worker.deleted_at is not None
+            or worker.cluster_id != instance.cluster_id
+            or worker.system_principal_id != principal_id
+        ):
+            raise ForbiddenException(message="CPU rejection requires a bound Worker")
+        if (
+            instance.worker_id != worker.id
+            or update.worker_id != worker.id
+            or (update.restart_count or 0) != (instance.restart_count or 0)
+            or instance.draining_since is not None
+            or instance.spans_workers
+            or get_model_instance_workloads(instance) is not None
+            or instance.state
+            not in (
+                ModelInstanceStateEnum.STARTING,
+                ModelInstanceStateEnum.RUNNING,
+                ModelInstanceStateEnum.UNREACHABLE,
+                ModelInstanceStateEnum.ERROR,
+            )
+        ):
+            raise ConflictException(
+                message="CPU rejection does not match the active Router"
+            )
+        # Do not apply unrelated fields from a legacy snapshot, including a
+        # snapshot that was read before the Server installed the stop barrier.
+        if model_instance_legacy_stop(instance) is not None:
+            return {}
+        source = {"state": ModelInstanceStateEnum.ERROR, "state_message": message}
+        supports_recovery = worker.status is not None and getattr(
+            worker.status, "supports_router_cpu_recovery", False
+        )
+        if not supports_recovery:
+            return source
+        model = await Model.one_by_id(self.session, instance.model_id, refresh=True)
+        if (
+            model is None
+            or model.deleted_at is not None
+            or not model.restart_on_error
+            or model.replicas == 0
+            or model.restarting_since is not None
+            or model.stale
+        ):
+            return source
+
+        servers = await self._legacy_stop_servers(instance, {worker.id: principal_id})
+        previous = router_cpu_rejection(instance)
+        servers.router_cpu_rejection = RouterCPURejection(
+            worker_ids=sorted({worker.id, *(previous.worker_ids if previous else [])}),
+            message=message,
+        )
+        source["distributed_servers"] = servers
+        return source
+
     async def _prepare_recovery_policy(self, instance, source):
         fields = (
             {key: getattr(source, key) for key in source.model_fields_set}
@@ -1419,13 +1544,42 @@ class ModelInstanceService:
             candidate.model_config_snapshot = None
         candidate.distributed_servers = servers
         if servers.group_recovery is None:
+            from gpustack.server.pd.runtime import load_pd_execution_model
+
             model = await Model.one_by_id(self.session, instance.model_id, refresh=True)
             if model is None:
                 raise ConflictException(
                     message='Model is unavailable for launch policy'
                 )
-            role = find_role(model, candidate.role)
-            backend = get_backend(model, role)
+            revision_id = instance.pd_revision_id
+            try:
+                effective = await load_pd_execution_model(
+                    self.session, model, revision_id
+                )
+            except ConflictException:
+                # An existing member can report its state without a usable
+                # plan. A launch still requires a resolved recovery policy.
+                if not (
+                    instance.id is not None
+                    and revision_id is not None
+                    and candidate.pd_revision_id == revision_id
+                    and candidate.group_id == instance.group_id
+                    and candidate.worker_id == instance.worker_id
+                    and not new_round
+                    and candidate.state
+                    in (
+                        ModelInstanceStateEnum.RUNNING,
+                        ModelInstanceStateEnum.UNREACHABLE,
+                        ModelInstanceStateEnum.ERROR,
+                    )
+                    and (source is None or fields)
+                ):
+                    raise
+                if source is None:
+                    return None
+                return {**fields, 'distributed_servers': servers}
+            role = find_role(effective, candidate.role)
+            backend = get_backend(effective, role)
             family = (
                 await resolve_backend_family_name(
                     self.session, backend, model.owner_principal_id, cached=False
@@ -1434,14 +1588,14 @@ class ModelInstanceService:
                 else backend
             )
             servers.group_recovery = requires_group_recovery(
-                candidate, model, backend_family=family
+                candidate, effective, backend_family=family
             )
             if (
                 not is_built_in_backend(candidate.backend)
                 and servers.legacy_stop is None
             ):
                 servers.recovery_backend = independent_recovery_backend(
-                    candidate, model, backend_family=family
+                    candidate, effective, backend_family=family
                 )
         if (
             new_round
@@ -1514,15 +1668,14 @@ class ModelInstanceService:
                     failure is not None
                     and instance.state != ModelInstanceStateEnum.ERROR
                 ):
-                    ranks = ", ".join(
-                        f"dp_rank={p.dp_rank}/node_rank={p.node_rank}"
-                        for p in failure.dp_rank_placements
+                    worker = await WorkerService(self.session).get_by_id(
+                        failure.worker_id
                     )
                     source = {
                         "state": ModelInstanceStateEnum.ERROR,
-                        "state_message": (
-                            f"Workload {failure.name} on Worker {failure.worker_id} "
-                            f"({ranks}) is {failure.state.value}."
+                        "state_message": format_workload_failure(
+                            failure,
+                            worker.name if worker is not None else None,
                         ),
                     }
                 elif (
@@ -1561,8 +1714,17 @@ class ModelInstanceService:
         return due
 
     async def _legacy_recovery(self, instance, allow_restart):
+        if (
+            router_cpu_rejection(instance) is not None
+            and model_instance_legacy_stop(instance) is not None
+        ):
+            if allow_restart and instance.draining_since is None:
+                return await self._managed_restart(instance, None)
+            return {}, None
         model = await Model.one_by_id(self.session, instance.model_id, refresh=True)
-        if model is None or not await requires_group_recovery_for_model(
+        if model is None:
+            return {}, None
+        if not await requires_group_recovery_for_model(
             self.session, instance, model, cached=False
         ):
             return {}, None
@@ -1730,9 +1892,9 @@ class ModelInstanceService:
                     allow_maintenance_offline
                     and worker.state == WorkerStateEnum.MAINTENANCE
                 )
-                or not is_offline(
-                    worker.heartbeat_time, envs.WORKER_HEARTBEAT_GRACE_PERIOD
-                )[0]
+                or not is_heartbeat_offline(worker, envs.WORKER_HEARTBEAT_GRACE_PERIOD)[
+                    0
+                ]
             )
             and (
                 not worker.unreachable
@@ -1923,6 +2085,40 @@ class ModelInstanceService:
                 return False
         return True
 
+    async def _model_for_managed_restart(self, instance: ModelInstance):
+        from gpustack.server.pd.runtime import (
+            bound_member_may_launch,
+            load_pd_execution_model,
+        )
+
+        model = await Model.one_by_id(self.session, instance.model_id, refresh=True)
+        if (
+            model is None
+            or model.deleted_at is not None
+            or model.replicas == 0
+            or model.restarting_since is not None
+        ):
+            return None
+        revision_id = getattr(instance, "pd_revision_id", None)
+        if revision_id is not None:
+            if not bound_member_may_launch(model, instance):
+                return None
+            try:
+                return await load_pd_execution_model(self.session, model, revision_id)
+            except ConflictException as exc:
+                logger.warning(
+                    "Skipping managed restart for model %s instance %s "
+                    "(bound PD revision %s): %s",
+                    instance.model_id,
+                    instance.id,
+                    revision_id,
+                    exc.message,
+                )
+                return None
+        if instance.group_id and model.stale:
+            return None
+        return model
+
     async def _managed_restart(
         self, instance: ModelInstance, workloads: Optional[List[ModelInstanceWorkload]]
     ) -> Tuple[dict, Optional[float]]:
@@ -1932,15 +2128,8 @@ class ModelInstanceService:
             item.state != ModelInstanceWorkloadStateEnum.STOPPED for item in workloads
         ):
             return {}, None
-        model = await Model.one_by_id(self.session, instance.model_id, refresh=True)
-        if (
-            model is None
-            or model.deleted_at is not None
-            or not model.restart_on_error
-            or model.replicas == 0
-            or model.restarting_since is not None
-            or (instance.group_id and model.stale)
-        ):
+        model = await self._model_for_managed_restart(instance)
+        if model is None or not model.restart_on_error:
             return {}, None
         count = instance.restart_count or 0
         delay = min(10 * 2 ** min(count - 1, 5), 300) if count else 0
@@ -1967,11 +2156,34 @@ class ModelInstanceService:
         if workloads is None:
             servers.workloads = None
             servers.legacy_stop = None
-            for worker in servers.subordinate_workers:
+            for worker in servers.subordinate_workers or []:
                 worker.state = ModelInstanceStateEnum.PENDING
                 worker.state_message = None
                 worker.pid = None
             source['pid'] = None
+            if rejection := router_cpu_rejection(instance):
+                # The stop ACK is committed before any Worker or claim changes.
+                servers.router_cpu_rejection = rejection.model_copy(
+                    update={"retry_pending": True}
+                )
+                source.update(
+                    # Runtime deletion is scoped by name, not Worker. Give each
+                    # handoff a name distinct from all previous generations.
+                    name=router_recovery_workload_name(instance.id, count + 1),
+                    state=ModelInstanceStateEnum.PENDING,
+                    state_message=rejection.message,
+                    worker_id=None,
+                    worker_name=None,
+                    worker_ip=None,
+                    worker_advertise_address=None,
+                    worker_ifname=None,
+                    port=None,
+                    ports=None,
+                    named_ports=None,
+                    router_peer_snapshot=None,
+                    model_config_snapshot=None,
+                    computed_resource_claim=None,
+                )
             return source, None
         family = get_backend(model)
         if instance.role is None:
@@ -2198,9 +2410,7 @@ class ModelInstanceService:
             if worker.deleted_at is None
             and not worker.unreachable
             and worker.state != WorkerStateEnum.UNREACHABLE
-            and not is_offline(
-                worker.heartbeat_time, envs.WORKER_HEARTBEAT_GRACE_PERIOD
-            )[0]
+            and not is_heartbeat_offline(worker, envs.WORKER_HEARTBEAT_GRACE_PERIOD)[0]
         }
         return [
             instance
@@ -2326,7 +2536,7 @@ class ModelFileService:
         filtered_results = []
         for result in results:
             self.session.expunge(result)
-            if path in result.resolved_paths:
+            if not result.tokenizer_only and path in result.resolved_paths:
                 filtered_results.append(result)
 
         return filtered_results
