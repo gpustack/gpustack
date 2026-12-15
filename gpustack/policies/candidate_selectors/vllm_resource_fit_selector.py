@@ -524,11 +524,16 @@ class VLLMResourceFitSelector(ScheduleCandidatesSelector):
                     ).tp
                 else:
                     tp = validate_multinode_topology(gpu_per_node, user).tp
-            except ValueError:
+            except ValueError as e:
                 # Projected automatic layouts and manual placements defer
                 # topology enforcement to the candidate builder or backend.
                 # Keep explicit TP (or 1) for the approximate PCP budget.
-                pass
+                logger.debug(
+                    "Falling back to TP=%s for PCP lookup-table budget on %s: %s",
+                    tp,
+                    gpu_per_node,
+                    e,
+                )
         elif user.tp is None and user.pp is None and user.dp is None:
             # Match single-node defaults and the Ray worker's TP fallback.
             tp = gpu_per_node[0] if len(set(gpu_per_node)) == 1 else 1

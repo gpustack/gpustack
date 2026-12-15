@@ -597,3 +597,85 @@ async def test_worker_safetensors_route_accepts_pattern_and_validates(tmp_path):
             path="   ", marker=".engram.", pattern=None
         )
     assert empty_path_exc.value.status_code == 400
+
+
+def test_read_safetensors_uses_single_nonstandard_index_and_prefers_default(tmp_path):
+    """A single *.safetensors.index.json narrows shard reads; model.safetensors.index.json wins."""
+    # 1. Single Ascend-style quant_model_weights.safetensors.index.json prunes shard-2 (corrupt).
+    dir_quant = tmp_path / "quant"
+    dir_quant.mkdir()
+    write_shards(
+        dir_quant,
+        {
+            "quant_model_weights-engram-1.safetensors": safetensors_bytes(ENGRAM),
+            "quant_model_weights-00001.safetensors": b"not-a-safetensors-file",
+            "quant_model_weights.safetensors.index.json": json.dumps(
+                {
+                    "weight_map": {
+                        "model.layers.1.engram.embed.weight": "quant_model_weights-engram-1.safetensors",
+                        "model.layers.0.q_proj.weight": "quant_model_weights-00001.safetensors",
+                    }
+                }
+            ).encode(),
+        },
+    )
+    m_quant = Model(source=SourceEnum.LOCAL_PATH, local_path=str(dir_quant))
+    assert read_safetensors_tensors(m_quant, ".engram.embed.") == ENGRAM
+
+    # 2. Standard model.safetensors.index.json takes precedence when another index exists.
+    dir_both = tmp_path / "both"
+    dir_both.mkdir()
+    write_shards(
+        dir_both,
+        {
+            "model-1.safetensors": safetensors_bytes(ENGRAM),
+            "model-2.safetensors": b"not-a-safetensors-file",
+            "model.safetensors.index.json": json.dumps(
+                {
+                    "weight_map": {
+                        "model.layers.1.engram.embed.weight": "model-1.safetensors",
+                        "model.layers.0.q_proj.weight": "model-2.safetensors",
+                    }
+                }
+            ).encode(),
+            "quant_model_weights.safetensors.index.json": json.dumps(
+                {
+                    "weight_map": {
+                        "model.layers.1.engram.embed.weight": "model-2.safetensors"
+                    }
+                }
+            ).encode(),
+        },
+    )
+    m_both = Model(source=SourceEnum.LOCAL_PATH, local_path=str(dir_both))
+    assert read_safetensors_tensors(m_both, ".engram.embed.") == ENGRAM
+
+    # 3. Multiple non-standard index files fall back to scanning all shards.
+    dir_multi = tmp_path / "multi"
+    dir_multi.mkdir()
+    write_shards(
+        dir_multi,
+        {
+            "shard-1.safetensors": safetensors_bytes(ENGRAM),
+            "shard-2.safetensors": safetensors_bytes(
+                {
+                    "model.layers.0.q_proj.weight": {
+                        "dtype": "BF16",
+                        "data_offsets": [0, 8],
+                    }
+                }
+            ),
+            "a.safetensors.index.json": json.dumps(
+                {"weight_map": {"model.layers.0.q_proj.weight": "shard-2.safetensors"}}
+            ).encode(),
+            "b.safetensors.index.json": json.dumps(
+                {
+                    "weight_map": {
+                        "model.layers.1.engram.embed.weight": "shard-1.safetensors"
+                    }
+                }
+            ).encode(),
+        },
+    )
+    m_multi = Model(source=SourceEnum.LOCAL_PATH, local_path=str(dir_multi))
+    assert read_safetensors_tensors(m_multi, ".engram.embed.") == ENGRAM

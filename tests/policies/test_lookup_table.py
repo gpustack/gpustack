@@ -3286,3 +3286,36 @@ async def test_auto_pcp_managed_lb_skips_invalid_projected_group_without_raising
     assert [member.computed_resource_claim.ram for member in members] == [
         2 * TABLE_RAM
     ] * 4
+
+
+@pytest.mark.asyncio
+async def test_plain_model_skips_safetensors_header_probe():
+    """Models without lookup-table config metadata or flags never probe safetensors headers."""
+    plain_config = SimpleNamespace(
+        architectures=["Qwen3MoeForCausalLM"],
+        num_attention_heads=16,
+        max_position_embeddings=32768,
+    )
+    with patch.object(
+        lookup_table,
+        "read_safetensors_tensors",
+        side_effect=AssertionError("should not probe headers for plain models"),
+    ) as probe:
+        estimate = await estimate_offloaded_lookup_tables(model(), plain_config)
+    assert estimate == LookupTableEstimate()
+    probe.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_empty_header_match_does_not_fall_back_to_config_formula(caplog):
+    """A successful header scan with zero matching tensors keeps full VRAM instead of estimating from config."""
+    m = model()
+    with patch.object(lookup_table, "read_safetensors_tensors", return_value={}):
+        estimate = await estimate_offloaded_lookup_tables(
+            m, lookup_config("Qwen4MoeForConditionalGeneration")
+        )
+    assert estimate.vram_bytes == 0
+    assert estimate.ram_bytes == 0
+    assert estimate.detected is True
+    assert estimate.reason == "no matching lookup table tensors found in weights"
+    assert "No lookup table tensors found in the weights" in caplog.text
