@@ -6,10 +6,12 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 
 from pydantic import BaseModel, field_validator
 from sqlalchemy import insert, text
+from sqlalchemy.ext.asyncio import AsyncConnection
 from sqlmodel import or_
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from gpustack import envs
+from gpustack.server import db
 from gpustack.schemas.api_keys import ApiKey
 from gpustack.schemas.clusters import Cluster
 from gpustack.schemas.model_provider import ModelProvider
@@ -642,43 +644,68 @@ async def flush_gateway_metrics_to_db():
 # Named lock that serializes rollup writes across processes for the duration
 # of one flush transaction.
 _ROLLUP_LOCK_NAME = "gpustack.model_usage_rollup"
+_MYSQL_LOCK_WAIT_SECONDS = 10
 
 
-async def acquire_rollup_write_lock(session: AsyncSession) -> Optional[str]:
-    """Serialize the rollup upserts of one flush against other processes.
+class RollupLockContendedError(Exception):
+    """The rollup lock exists but could not be taken in time."""
+
+
+async def _acquire_rollup_lock(session: AsyncSession) -> Optional[AsyncConnection]:
+    """Take the dialect's named lock over one flush's rollup upserts.
 
     The API server and the usage-ingest service each hold their own buffer
     and flush into the same ``ModelUsage`` cells. A row lock covers the
     read-modify-write on a cell that exists, but the first flush of a new
     cell finds nothing to lock, and the rollup key has nullable columns so a
     unique constraint cannot catch the double insert on every supported
-    database. A database-level named lock held for the whole transaction
-    closes that window; it is coarse on purpose, as a flush is short and
-    runs every few seconds.
+    database. A database-level named lock closes that window; it is coarse
+    on purpose, as a flush is short and runs every few seconds.
+
+    PostgreSQL and openGauss take a transaction-scoped advisory lock that
+    ends with the commit. MySQL's ``GET_LOCK`` belongs to the connection, not
+    the transaction, and the session hands its connection back to the pool
+    at commit, so the lock is taken on a dedicated connection that the caller
+    holds until the flush is over. SQLite has no such lock and is unprotected.
 
     Returns:
-        How the lock was taken, for :func:`release_rollup_write_lock`; None
-        when the dialect holds nothing to release (or has no such lock).
+        The dedicated connection holding a MySQL named lock, which the caller
+        must pass to :func:`_release_rollup_lock`; None where the lock ends
+        with the transaction or the database has none.
+
+    Raises:
+        RollupLockContendedError: The lock exists but was contended for too
+            long. The flush must fail and retry rather than write without it.
     """
     dialect = None
     try:
         dialect = session.get_bind().dialect.name
         if dialect == "postgresql":
-            # Transaction-scoped: released with the commit or rollback.
-            # openGauss connects as postgresql and has the same function.
             await session.execute(
                 text("SELECT pg_advisory_xact_lock(hashtext(:name))"),
                 {"name": _ROLLUP_LOCK_NAME},
             )
             return None
         if dialect == "mysql":
-            # GET_LOCK is session-scoped, so it is released explicitly.
-            result = await session.execute(
-                text("SELECT GET_LOCK(:name, 10)"), {"name": _ROLLUP_LOCK_NAME}
+            lock_connection = await db.engine.connect()
+            try:
+                result = await lock_connection.execute(
+                    text("SELECT GET_LOCK(:name, :wait)"),
+                    {"name": _ROLLUP_LOCK_NAME, "wait": _MYSQL_LOCK_WAIT_SECONDS},
+                )
+                acquired = result.scalar() == 1
+            except Exception:
+                await lock_connection.close()
+                raise
+            if acquired:
+                return lock_connection
+            await lock_connection.close()
+            raise RollupLockContendedError(
+                "timed out waiting for the rollup write lock"
             )
-            if result.scalar() != 1:
-                raise RuntimeError("timed out waiting for the rollup lock")
-            return "mysql"
+        return None
+    except RollupLockContendedError:
+        raise
     except Exception as e:
         # A database without the named-lock function must keep metering
         # rather than fail every flush; the row lock still covers existing
@@ -691,19 +718,22 @@ async def acquire_rollup_write_lock(session: AsyncSession) -> Optional[str]:
             e,
         )
         return None
-    return None
 
 
-async def release_rollup_write_lock(session: AsyncSession, lock: Optional[str]):
-    if lock == "mysql":
-        try:
-            await session.execute(
-                text("SELECT RELEASE_LOCK(:name)"), {"name": _ROLLUP_LOCK_NAME}
-            )
-        except Exception:
-            # The connection is going back to the pool or closing; the lock
-            # ends with it either way.
-            logger.debug("Failed to release the rollup write lock", exc_info=True)
+async def _release_rollup_lock(lock_connection: Optional[AsyncConnection]) -> None:
+    if lock_connection is None:
+        return
+    try:
+        await lock_connection.execute(
+            text("SELECT RELEASE_LOCK(:name)"), {"name": _ROLLUP_LOCK_NAME}
+        )
+    except Exception:
+        logger.debug("Failed to release the rollup write lock", exc_info=True)
+    finally:
+        # Closing releases the named lock even if the statement above failed,
+        # and never returns a lock-owning connection to the pool.
+        await lock_connection.invalidate()
+        await lock_connection.close()
 
 
 async def create_or_update_model_usage(
@@ -1015,8 +1045,10 @@ async def store_usage_metrics(
         m.model_route_id for m in all_metrics if m.model_route_id is not None
     }
     async with async_session() as session:
-        # Only rollups are upserted; a details-only flush needs no lock.
-        rollup_lock = await acquire_rollup_write_lock(session) if metrics else None
+        # Only rollups are upserted; a details-only flush needs no lock. A
+        # contended lock raises here, before anything is written, so the
+        # caller re-buffers and retries the whole batch.
+        rollup_lock = await _acquire_rollup_lock(session) if metrics else None
         try:
             # Load models by name OR id. LoRA requests carry the LoRA route
             # name in `metric.model` (no Model row by that name), so the base
@@ -1262,4 +1294,4 @@ async def store_usage_metrics(
             # drops a flush window's worth of audit rows.
             raise
         finally:
-            await release_rollup_write_lock(session, rollup_lock)
+            await _release_rollup_lock(rollup_lock)

@@ -399,8 +399,8 @@ async def test_rollup_write_lock_is_taken_only_when_rollups_are_written(
 
     acquire = AsyncMock(return_value=None)
     release = AsyncMock()
-    monkeypatch.setattr(mc, "acquire_rollup_write_lock", acquire)
-    monkeypatch.setattr(mc, "release_rollup_write_lock", release)
+    monkeypatch.setattr(mc, "_acquire_rollup_lock", acquire)
+    monkeypatch.setattr(mc, "_release_rollup_lock", release)
 
     await store_usage_metrics([], [_metric(request_id="req-detail-only")])
     acquire.assert_not_awaited()
