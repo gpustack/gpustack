@@ -8,6 +8,7 @@ from httpx import ASGITransport, AsyncClient
 
 from gpustack.api.auth import GATEWAY_AUTH_TOKEN_HEADER
 from gpustack.routes import gateway_metrics
+from gpustack.server import metrics_collector
 from gpustack.usage_ingest import create_usage_ingest_app
 
 _REPORT = {"model": "qwen3-4b", "input_token": 10, "output_token": 5}
@@ -15,16 +16,10 @@ _REPORT = {"model": "qwen3-4b", "input_token": 10, "output_token": 5}
 
 @pytest.fixture
 def ingest(config, monkeypatch):
-    init_db = AsyncMock()
+    connect_db = AsyncMock()
     flush = AsyncMock()
-    monkeypatch.setattr("gpustack.usage_ingest.init_db", init_db)
+    monkeypatch.setattr("gpustack.usage_ingest.connect_db", connect_db)
     monkeypatch.setattr("gpustack.usage_ingest.flush_gateway_metrics", flush)
-
-    async def idle():
-        await asyncio.Event().wait()
-
-    # The periodic flush loop would only sleep for its interval here.
-    monkeypatch.setattr("gpustack.usage_ingest.flush_gateway_metrics_to_db", idle)
     app = create_usage_ingest_app(config)
 
     @asynccontextmanager
@@ -37,7 +32,7 @@ def ingest(config, monkeypatch):
             ) as c:
                 yield c
 
-    return SimpleNamespace(app=app, client=client, init_db=init_db, flush=flush)
+    return SimpleNamespace(app=app, client=client, connect_db=connect_db, flush=flush)
 
 
 @pytest.mark.asyncio
@@ -56,9 +51,64 @@ async def test_usage_ingest_app_accepts_gateway_reports(ingest, monkeypatch):
         (items,) = accumulate.await_args.args
         assert len(items) == 1 and items[0].model == "qwen3-4b"
 
-    ingest.init_db.assert_awaited_once()
+    ingest.connect_db.assert_awaited_once()
     # Reports acknowledged before shutdown are written out on exit.
     ingest.flush.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_shutdown_lets_an_in_flight_flush_finish(config, monkeypatch):
+    """The periodic flush drains the buffers before it writes; stopping the
+    loop must wait for that write rather than cancel it, or the drained batch
+    is lost before the final flush runs."""
+    monkeypatch.setattr("gpustack.usage_ingest.FLUSH_INTERVAL_SECONDS", 0.01)
+    monkeypatch.setattr("gpustack.usage_ingest.connect_db", AsyncMock())
+    writing = asyncio.Event()
+    release = asyncio.Event()
+    calls = []
+
+    async def slow_flush():
+        calls.append("start")
+        writing.set()
+        await release.wait()
+        calls.append("done")
+
+    monkeypatch.setattr("gpustack.usage_ingest.flush_gateway_metrics", slow_flush)
+    app = create_usage_ingest_app(config)
+
+    async with app.router.lifespan_context(app):
+        await writing.wait()
+        # Lifespan exit sets stop while the flush above is still writing.
+        asyncio.get_running_loop().call_soon(release.set)
+
+    assert calls == ["start", "done", "start", "done"]
+
+
+@pytest.mark.asyncio
+async def test_shutdown_reports_reports_it_could_not_write(config, monkeypatch, caplog):
+    """A shutdown flush that fails cannot retry; the count of what was not
+    written is the only trace of it, so it has to be in the log."""
+    monkeypatch.setattr("gpustack.usage_ingest.connect_db", AsyncMock())
+    monkeypatch.setattr("gpustack.usage_ingest.FLUSH_INTERVAL_SECONDS", 0.01)
+
+    async def failing_flush():
+        raise RuntimeError("database gone")
+
+    monkeypatch.setattr("gpustack.usage_ingest.flush_gateway_metrics", failing_flush)
+    app = create_usage_ingest_app(config)
+    async with metrics_collector.gateway_buffers_lock:
+        metrics_collector.gateway_details_buffer.append(
+            metrics_collector.ModelUsageMetrics(model="qwen3-4b")
+        )
+    try:
+        with caplog.at_level("ERROR", logger="gpustack.usage_ingest"):
+            async with app.router.lifespan_context(app):
+                pass
+    finally:
+        async with metrics_collector.gateway_buffers_lock:
+            metrics_collector.gateway_details_buffer.clear()
+
+    assert "0 rollup and 1 detail usage reports" in caplog.text
 
 
 @pytest.mark.asyncio

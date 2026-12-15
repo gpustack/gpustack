@@ -131,10 +131,20 @@ def get_query_count() -> int:
         return _query_counter
 
 
-async def init_db(db_url: str):
+async def connect_db(db_url: str):
+    """Create the engine and its connection hooks without touching the schema.
+
+    For processes that join a server which already migrated: ``init_db``
+    also runs the metadata hooks that drop and recreate shared views, which
+    must not happen under a live API.
+    """
     if db.engine is None:
         db.engine = await init_db_engine(db_url)
         listen_events(db.engine)
+
+
+async def init_db(db_url: str):
+    await connect_db(db_url)
     await create_db_and_tables(db.engine)
 
 

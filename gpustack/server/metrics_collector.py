@@ -5,7 +5,7 @@ from datetime import date, datetime, timezone, tzinfo
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from pydantic import BaseModel, field_validator
-from sqlalchemy import insert
+from sqlalchemy import insert, text
 from sqlmodel import or_
 from sqlmodel.ext.asyncio.session import AsyncSession
 
@@ -639,6 +639,73 @@ async def flush_gateway_metrics_to_db():
             logger.exception("Error in gateway metrics flush loop")
 
 
+# Named lock that serializes rollup writes across processes for the duration
+# of one flush transaction.
+_ROLLUP_LOCK_NAME = "gpustack.model_usage_rollup"
+
+
+async def acquire_rollup_write_lock(session: AsyncSession) -> Optional[str]:
+    """Serialize the rollup upserts of one flush against other processes.
+
+    The API server and the usage-ingest service each hold their own buffer
+    and flush into the same ``ModelUsage`` cells. A row lock covers the
+    read-modify-write on a cell that exists, but the first flush of a new
+    cell finds nothing to lock, and the rollup key has nullable columns so a
+    unique constraint cannot catch the double insert on every supported
+    database. A database-level named lock held for the whole transaction
+    closes that window; it is coarse on purpose, as a flush is short and
+    runs every few seconds.
+
+    Returns:
+        How the lock was taken, for :func:`release_rollup_write_lock`; None
+        when the dialect holds nothing to release (or has no such lock).
+    """
+    dialect = None
+    try:
+        dialect = session.get_bind().dialect.name
+        if dialect == "postgresql":
+            # Transaction-scoped: released with the commit or rollback.
+            # openGauss connects as postgresql and has the same function.
+            await session.execute(
+                text("SELECT pg_advisory_xact_lock(hashtext(:name))"),
+                {"name": _ROLLUP_LOCK_NAME},
+            )
+            return None
+        if dialect == "mysql":
+            # GET_LOCK is session-scoped, so it is released explicitly.
+            result = await session.execute(
+                text("SELECT GET_LOCK(:name, 10)"), {"name": _ROLLUP_LOCK_NAME}
+            )
+            if result.scalar() != 1:
+                raise RuntimeError("timed out waiting for the rollup lock")
+            return "mysql"
+    except Exception as e:
+        # A database without the named-lock function must keep metering
+        # rather than fail every flush; the row lock still covers existing
+        # cells.
+        logger.warning(
+            "Could not take the rollup write lock on %s (%s: %s); flushing "
+            "without it.",
+            dialect,
+            type(e).__name__,
+            e,
+        )
+        return None
+    return None
+
+
+async def release_rollup_write_lock(session: AsyncSession, lock: Optional[str]):
+    if lock == "mysql":
+        try:
+            await session.execute(
+                text("SELECT RELEASE_LOCK(:name)"), {"name": _ROLLUP_LOCK_NAME}
+            )
+        except Exception:
+            # The connection is going back to the pool or closing; the lock
+            # ends with it either way.
+            logger.debug("Failed to release the rollup write lock", exc_info=True)
+
+
 async def create_or_update_model_usage(
     session: AsyncSession, metric: ModelUsage, auto_commit: bool = True
 ):
@@ -948,6 +1015,8 @@ async def store_usage_metrics(
         m.model_route_id for m in all_metrics if m.model_route_id is not None
     }
     async with async_session() as session:
+        # Only rollups are upserted; a details-only flush needs no lock.
+        rollup_lock = await acquire_rollup_write_lock(session) if metrics else None
         try:
             # Load models by name OR id. LoRA requests carry the LoRA route
             # name in `metric.model` (no Model row by that name), so the base
@@ -1192,3 +1261,5 @@ async def store_usage_metrics(
             # records — without this, a transactional rollback silently
             # drops a flush window's worth of audit rows.
             raise
+        finally:
+            await release_rollup_write_lock(session, rollup_lock)
