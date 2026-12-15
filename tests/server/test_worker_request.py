@@ -117,6 +117,68 @@ async def test_is_worker_reachable_respects_total_timeout_budget(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    ("start", "timeout_in_second", "retry_interval_in_second"),
+    [
+        (100.7, 5, 3),
+        (100.3, 20, 3),
+    ],
+)
+async def test_is_worker_reachable_avoids_aiohttp_timeout_ceil_overshoot(
+    monkeypatch, start, timeout_in_second, retry_interval_in_second
+):
+    """Per-attempt ClientTimeout must not trigger aiohttp's whole-second
+    ceiling rounding at the 5-second default threshold, keeping each attempt
+    and total elapsed time within the requested deadline."""
+    from aiohttp.helpers import TimeoutHandle
+
+    now = start
+    attempt_durations = []
+
+    class _FakeLoop:
+        def time(self):
+            return now
+
+        def call_at(self, when, callback):
+            return SimpleNamespace(when=when, callback=callback)
+
+    fake_loop = _FakeLoop()
+
+    async def fake_request(**kwargs):
+        nonlocal now
+        timeout = kwargs["timeout"]
+        before = now
+        handle = TimeoutHandle(
+            fake_loop, timeout.total, ceil_threshold=timeout.ceil_threshold
+        )
+        timer_handle = handle.start()
+        now = timer_handle.when
+        attempt_durations.append((timeout.total, now - before))
+        raise asyncio.TimeoutError()
+
+    async def fake_sleep(seconds):
+        nonlocal now
+        now += seconds
+
+    monkeypatch.setattr(worker_request, "time", SimpleNamespace(monotonic=lambda: now))
+    monkeypatch.setattr(worker_request, "asyncio", SimpleNamespace(sleep=fake_sleep))
+
+    client = SimpleNamespace(request=AsyncMock(side_effect=fake_request))
+    reachable = await worker_request.is_worker_reachable(
+        worker=_worker(),
+        proxy_client=client,
+        no_proxy_client=client,
+        timeout_in_second=timeout_in_second,
+        retry_interval_in_second=retry_interval_in_second,
+    )
+
+    assert reachable is False
+    assert now - start == pytest.approx(timeout_in_second)
+    for requested, actual in attempt_durations:
+        assert actual == pytest.approx(requested)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
     ("exc", "expected_fragment"),
     [
         (asyncio.TimeoutError(), "TimeoutError"),

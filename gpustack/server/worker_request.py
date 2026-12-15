@@ -125,7 +125,13 @@ async def is_worker_reachable(
                 path="healthz",
                 proxy_client=proxy_client,
                 no_proxy_client=no_proxy_client,
-                timeout=aiohttp.ClientTimeout(total=attempt_timeout),
+                # Disable aiohttp's 5s whole-second ceiling rounding so an
+                # attempt at _HEALTHZ_ATTEMPT_TIMEOUT cannot overshoot the
+                # total reachability deadline.
+                timeout=aiohttp.ClientTimeout(
+                    total=attempt_timeout,
+                    ceil_threshold=float("inf"),
+                ),
                 raise_on_error=False,
             ) as resp:
                 if resp.status == 200:

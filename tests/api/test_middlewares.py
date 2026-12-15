@@ -769,17 +769,92 @@ def test_refresh_token_middleware_does_not_override_endpoint_session_cookie(
         for header in response.headers.get_list("set-cookie")
         if header.lstrip().startswith(f"{SESSION_COOKIE_NAME}=")
     ]
+    assert len(session_cookies) == 1
     if action == "logout":
-        assert len(session_cookies) == 1
         assert "max-age=0" in session_cookies[0].lower()
     elif action == "login_other_user":
-        assert len(session_cookies) == 1
         token_val = session_cookies[0].split("=", 1)[1].split(";", 1)[0]
         assert refresh_jwt_manager.decode_jwt_token(token_val)["sub"] == "bob"
     else:
-        assert len(session_cookies) == 1
         token_val = session_cookies[0].split("=", 1)[1].split(";", 1)[0]
         assert refresh_jwt_manager.decode_jwt_token(token_val)["sub"] == "alice"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("remaining_at_entry", "expect_refresh"),
+    [
+        (10, False),
+        (40, True),
+    ],
+)
+async def test_refresh_token_middleware_evaluates_renewal_at_response_time(
+    monkeypatch, remaining_at_entry, expect_refresh
+):
+    """Renewal eligibility must be evaluated when response headers are emitted,
+    not at request entry, so long-running requests neither renew expired tokens
+    nor miss renewal after entering the renewal window."""
+    from datetime import timedelta
+    from gpustack.api.auth import SESSION_COOKIE_NAME
+    from gpustack.security import JWTManager
+
+    jwt_manager = JWTManager(
+        "test-secret-key-for-refresh-middleware-" + "x" * 32,
+        expires_delta=timedelta(seconds=60),
+    )
+    now = 1_800_000_000.0
+    token = _encode_jwt(
+        jwt_manager, {"sub": "alice", "exp": int(now + remaining_at_entry)}
+    )
+
+    real_decode = jwt_manager.decode_jwt_token
+
+    def fake_decode(raw_token):
+        import jwt as pyjwt
+
+        payload = pyjwt.decode(
+            raw_token,
+            jwt_manager.secret_key,
+            algorithms=[jwt_manager.algorithm],
+            options={"verify_exp": False},
+        )
+        if payload["exp"] < now:
+            raise pyjwt.ExpiredSignatureError("Token expired")
+        return payload
+
+    assert real_decode is not None
+    monkeypatch.setattr(jwt_manager, "decode_jwt_token", fake_decode)
+    monkeypatch.setattr(middlewares.time, "time", lambda: now)
+
+    async def slow_endpoint(scope, receive, send):
+        nonlocal now
+        # Simulate a 25-second request before emitting response headers.
+        now += 25.0
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b"ok", "more_body": False})
+
+    sent = []
+
+    async def send(message):
+        sent.append(message)
+
+    app = middlewares.RefreshTokenMiddleware(slow_endpoint)
+    scope = {
+        "type": "http",
+        "method": "GET",
+        "path": "/slow",
+        "scheme": "https",
+        "headers": [(b"cookie", f"{SESSION_COOKIE_NAME}={token}".encode("latin-1"))],
+        "app": SimpleNamespace(state=SimpleNamespace(jwt_manager=jwt_manager)),
+    }
+    await app(scope, AsyncMock(), send)
+
+    set_cookies = [
+        value.decode("latin-1")
+        for key, value in sent[0]["headers"]
+        if key == b"set-cookie"
+    ]
+    assert bool(set_cookies) is expect_refresh
 
 
 @pytest.mark.asyncio

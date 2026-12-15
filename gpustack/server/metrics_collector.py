@@ -4,7 +4,7 @@ import time
 from datetime import date, datetime, timezone, tzinfo
 from typing import Any, Dict, List, Optional, Set, Tuple
 
-from pydantic import BaseModel
+from pydantic import BaseModel, field_validator
 from sqlalchemy import insert
 from sqlmodel import or_
 from sqlmodel.ext.asyncio.session import AsyncSession
@@ -77,6 +77,11 @@ gateway_buffers_lock = asyncio.Lock()
 _MISSING_ROUTE_ID_WARN_INTERVAL_SECONDS = 60.0
 _missing_route_id_last_warned_at: float = 0.0
 _missing_route_id_suppressed: int = 0
+
+
+# Maximum UnixMilli representable across all IANA timezone offsets (UTC-12 to
+# UTC+14) without overflowing datetime bounds.
+_MAX_UNIX_MILLI = int(datetime(9999, 12, 30, tzinfo=timezone.utc).timestamp() * 1000)
 
 
 class ModelUsageMetrics(BaseModel):
@@ -153,6 +158,19 @@ class ModelUsageMetrics(BaseModel):
     # Tenant identifier sourced from the gateway's X-Organization-Id header
     # (configurable via the token-usage plugin's ``organizationIDHeader``).
     organization_id: Optional[str] = None
+
+    @field_validator("started_at", "completed_at")
+    @classmethod
+    def _validate_unix_milli(cls, value: Optional[int]) -> Optional[int]:
+        if value is None or value <= 0:
+            return value
+        if value > _MAX_UNIX_MILLI:
+            raise ValueError("timestamp out of range")
+        try:
+            _unixmilli_to_naive_utc(value)
+        except (OverflowError, OSError, ValueError) as exc:
+            raise ValueError("timestamp out of range") from exc
+        return value
 
 
 # Width of the two reported-id columns, which ``AutoString`` renders as
@@ -457,6 +475,48 @@ def operation_from_path(
 
 
 async def accumulate_gateway_metrics(metrics: List[ModelUsageMetrics]):
+    # Validate and normalize the complete batch before mutating shared buffers
+    # so a failure on any item cannot leave partial updates behind and cause
+    # double-counting on caller retry.
+    missing_route_id_count = 0
+    missing_route_id_sample: Optional[ModelUsageMetrics] = None
+    prepared: List[Tuple[ModelUsageMetrics, ModelUsageMetrics, str]] = []
+    for incoming in metrics:
+        if incoming.model_route_id is None:
+            missing_route_id_count += 1
+            if missing_route_id_sample is None:
+                missing_route_id_sample = incoming
+        # Take ownership before any in-place work:
+        #   * ``_estimate_partial_usage`` mutates token fields directly.
+        #   * The rollup buffer's ``+=`` mutates the stored entry, which
+        #     would also mutate the caller's instance (and bleed into the
+        #     details audit row) if we shared references.
+        # One copy at the top + one for details keeps both buffers, the
+        # caller, and the audit trail isolated from one another.
+        metric = incoming.model_copy()
+        _sanitize_image_units(metric)
+        # Tags are caller-controlled text, so they are bounded here, before
+        # either buffer holds the row: the details buffer's cap counts
+        # rows, not what one row carries, and a failed flush re-queues
+        # exactly what is in it — an oversized value would otherwise sit
+        # in memory for as long as the database is unreachable.
+        metric.attributes = _bounded_tags(metric.attributes)
+        if metric.operation is None:
+            metric.operation = operation_from_path(
+                metric.request_path, metric.request_method
+            )
+        # Backfill estimated tokens before either buffer sees the metric:
+        # the rollup buffer aggregates by += and would otherwise lose the
+        # per-row byte/chunk context needed for estimation later on.
+        _estimate_partial_usage(metric)
+        detail_copy = metric.model_copy()
+        # The rollup does not record tags — only the detail row, which
+        # holds its own copy — so the entry the flush merges into for the
+        # rest of the window does not carry them.
+        metric.attributes = None
+        key = _make_buffer_key(metric)
+        prepared.append((detail_copy, metric, key))
+
     async with gateway_buffers_lock:
         # Product invariant: every inference request resolves to a route
         # (the gateway can't dispatch otherwise). A NULL model_route_id
@@ -464,42 +524,8 @@ async def accumulate_gateway_metrics(metrics: List[ModelUsageMetrics]):
         # "Untracked" bucket reserved for pre-upgrade legacy data. Tally
         # per-batch and surface via a throttled summary so a regressed
         # gateway doesn't flood logs.
-        missing_route_id_count = 0
-        missing_route_id_sample: Optional[ModelUsageMetrics] = None
-        for incoming in metrics:
-            if incoming.model_route_id is None:
-                missing_route_id_count += 1
-                if missing_route_id_sample is None:
-                    missing_route_id_sample = incoming
-            # Take ownership before any in-place work:
-            #   * ``_estimate_partial_usage`` mutates token fields directly.
-            #   * The rollup buffer's ``+=`` mutates the stored entry, which
-            #     would also mutate the caller's instance (and bleed into the
-            #     details audit row) if we shared references.
-            # One copy at the top + one for details keeps both buffers, the
-            # caller, and the audit trail isolated from one another.
-            metric = incoming.model_copy()
-            _sanitize_image_units(metric)
-            # Tags are caller-controlled text, so they are bounded here, before
-            # either buffer holds the row: the details buffer's cap counts
-            # rows, not what one row carries, and a failed flush re-queues
-            # exactly what is in it — an oversized value would otherwise sit
-            # in memory for as long as the database is unreachable.
-            metric.attributes = _bounded_tags(metric.attributes)
-            if metric.operation is None:
-                metric.operation = operation_from_path(
-                    metric.request_path, metric.request_method
-                )
-            # Backfill estimated tokens before either buffer sees the metric:
-            # the rollup buffer aggregates by += and would otherwise lose the
-            # per-row byte/chunk context needed for estimation later on.
-            _estimate_partial_usage(metric)
-            gateway_details_buffer.append(metric.model_copy())
-            # The rollup does not record tags — only the detail row, which
-            # holds its own copy — so the entry the flush merges into for the
-            # rest of the window does not carry them.
-            metric.attributes = None
-            key = _make_buffer_key(metric)
+        for detail_copy, metric, key in prepared:
+            gateway_details_buffer.append(detail_copy)
             existing = gateway_metrics_buffer.get(key)
             if existing is None:
                 gateway_metrics_buffer[key] = metric
