@@ -1326,3 +1326,64 @@ def test_community_migration_moves_a_frameworkless_source_version():
     assert set(public.version_configs.root) == {"v1"}
     assert set(public.built_in_version_configs) == {"v2"}
     assert public.built_in_version_configs["v2"].built_in_frameworks == []
+
+
+@pytest.mark.asyncio
+async def test_race_loser_keeps_the_winners_in_use_version(monkeypatch):
+    """The race loser continues on the winner's row, which may already carry a
+    custom version a model pins. Its payload cannot remove that version either,
+    so the removal check must stay off on that path too."""
+    from sqlalchemy.exc import IntegrityError
+
+    platform = _platform_community_backend()
+    winner = InferenceBackend(
+        id=77,
+        backend_name="my-community",
+        owner_principal_id=42,
+        backend_source=BackendSourceEnum.COMMUNITY,
+        enabled=True,
+        version_configs=VersionConfigDict(
+            root={
+                "v1": VersionConfig(image_name="img:v1", built_in_frameworks=["vllm"]),
+                "winner-custom": VersionConfig(
+                    image_name="example/winner:1", custom_framework="cann"
+                ),
+            }
+        ),
+    )
+    backend_in = InferenceBackendUpdate(
+        backend_name="my-community",
+        backend_source=BackendSourceEnum.COMMUNITY,
+        enabled=True,
+        # Omits "winner-custom", which the winner's Org is serving on.
+        version_configs=VersionConfigDict(
+            root={"v1": VersionConfig(image_name="org-override:v1")}
+        ),
+    )
+    monkeypatch.setattr(InferenceBackend, "one_by_id", AsyncMock(return_value=platform))
+    # First call: the Org lookup misses. Second: the post-rollback re-read
+    # finds the row the winner committed.
+    monkeypatch.setattr(
+        InferenceBackend, "one_by_fields", AsyncMock(side_effect=[None, winner])
+    )
+    monkeypatch.setattr(
+        InferenceBackend,
+        "create",
+        AsyncMock(side_effect=IntegrityError("insert", {}, Exception("duplicate"))),
+    )
+    session = MagicMock()
+    session.rollback = AsyncMock()
+    update = AsyncMock()
+    monkeypatch.setattr(InferenceBackend, "update", update)
+    monkeypatch.setattr(ib_route, "assert_org_owned_writable", MagicMock())
+    monkeypatch.setattr(
+        ib_route, "check_backend_in_use", AsyncMock(return_value=(True, ["m1"]))
+    )
+
+    await ib_route.update_inference_backend(
+        session, _org_ctx(42), platform.id, backend_in
+    )
+
+    written = update.await_args.args[1]["version_configs"].root
+    assert "winner-custom" in written
+    assert written["v1"].image_name == "org-override:v1"
