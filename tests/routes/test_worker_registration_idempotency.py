@@ -437,6 +437,92 @@ async def test_reregistration_with_new_key_preserves_initial_idempotency_key(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    "worker_name,expected_name",
+    [("perf-worker-rot", "perf-worker-rot"), ("", "node-rot")],
+    ids=["explicit-name", "auto-name"],
+)
+async def test_revoked_and_reissued_credentials_cannot_be_replayed_via_initial_key(
+    db_reg_env, worker_name, expected_name
+):
+    """Revoking a worker's API key blocks replay of its initial idempotency key
+    with 403 (never returning the revoked token or creating a duplicate), and
+    re-issuing credentials via cluster re-registration clears the creation
+    idempotency key so the original worker caller cannot obtain the new token."""
+    creator_principal = _principal(kind="worker", principal_id=10, worker_row_id=999)
+    cluster_principal = _principal(kind="cluster", principal_id=11)
+    initial_payload = _payload(name=worker_name, hostname="node-rot")
+    k1_headers = {workers.REGISTRATION_IDEMPOTENCY_HEADER: "key-initial-rot"}
+
+    db_reg_env.principal = creator_principal
+    async with AsyncClient(
+        transport=ASGITransport(app=db_reg_env.app), base_url="http://test"
+    ) as client:
+        first = await client.post(
+            "/v2/workers", json=initial_payload, headers=k1_headers
+        )
+        assert first.status_code == 200, first.text
+        first_body = first.json()
+        assert first_body["name"] == expected_name
+
+        # Revoke the worker's API key without re-registering yet.
+        async with AsyncSession(db_reg_env.engine, expire_on_commit=False) as session:
+            worker_row = await Worker.one_by_id(session, first_body["id"])
+            keys = await ApiKey.all_by_field(
+                session, "user_id", worker_row.system_principal_id
+            )
+            assert len(keys) == 1
+            await session.delete(keys[0])
+            await session.commit()
+
+        # Replaying K1 while revoked must fail with 403 (no dead token, no dup).
+        workers._registration_inflight.clear()
+        revoked_replay = await client.post(
+            "/v2/workers", json=initial_payload, headers=k1_headers
+        )
+        assert revoked_replay.status_code == 403, revoked_replay.text
+        async with AsyncSession(db_reg_env.engine) as session:
+            assert len(await Worker.all(session)) == 1
+
+        # Cluster credential re-registers the worker and mints a fresh token.
+        db_reg_env.principal = cluster_principal
+        rereg_payload = _payload(name=first_body["name"], hostname="node-rot")
+        rereg_payload["worker_uuid"] = first_body["worker_uuid"]
+        reissued = await client.post(
+            "/v2/workers",
+            json=rereg_payload,
+            headers={workers.REGISTRATION_IDEMPOTENCY_HEADER: "key-reissue"},
+        )
+        assert reissued.status_code == 200, reissued.text
+        reissued_body = reissued.json()
+        assert reissued_body["id"] == first_body["id"]
+        assert reissued_body["token"] != first_body["token"]
+
+        async with AsyncSession(db_reg_env.engine) as session:
+            rotated_row = await Worker.one_by_id(session, first_body["id"])
+            assert rotated_row.registration_idempotency_key is None
+
+        # Original worker caller still has no re-registration authority on this
+        # worker and cannot replay K1 to retrieve the newly rotated token.
+        db_reg_env.principal = creator_principal
+        direct_rereg = await client.post("/v2/workers", json=rereg_payload)
+        assert direct_rereg.status_code == 403, direct_rereg.text
+
+        workers._registration_inflight.clear()
+        post_rotation_replay = await client.post(
+            "/v2/workers", json=initial_payload, headers=k1_headers
+        )
+
+    if worker_name:
+        assert post_rotation_replay.status_code == 409, post_rotation_replay.text
+    else:
+        assert post_rotation_replay.status_code == 200, post_rotation_replay.text
+        body = post_rotation_replay.json()
+        assert body["id"] != first_body["id"]
+        assert body["token"] != reissued_body["token"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
     "soft_delete", [False, True], ids=["hard-delete", "soft-delete"]
 )
 async def test_deleted_worker_releases_idempotency_key_and_is_not_replayed(

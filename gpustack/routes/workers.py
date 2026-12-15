@@ -890,6 +890,10 @@ async def _persist_worker_registration(
     if existing_worker is not None:
         if to_create_apikey is not None:
             new_worker.token = new_token
+            # Invalidate the creation idempotency key when credentials are
+            # re-issued so the original creator cannot replay it to obtain
+            # newly rotated credentials without re-registration authority.
+            new_worker.registration_idempotency_key = None
         new_worker.model_fields_set.discard("kv_transfer_ifname")
         # Registration reconciles only the owner derived from the worker's
         # authorized cluster; request fields cannot select the new owner.
@@ -1010,6 +1014,31 @@ def _build_worker_registration_public(
     return WorkerRegistrationPublic.model_validate(worker_dump)
 
 
+def _worker_token_has_active_api_key(
+    worker: Worker, principal: Optional[Principal]
+) -> bool:
+    if not worker.token or principal is None or not principal.api_keys:
+        return False
+    parts = worker.token.split("_", 2)
+    if len(parts) != 3 or not parts[1]:
+        return False
+    access_key = parts[1]
+    now = datetime.datetime.now(datetime.timezone.utc)
+    for key in principal.api_keys:
+        if key.access_key != access_key:
+            continue
+        if key.expires_at is None:
+            return True
+        expires_at = (
+            key.expires_at
+            if key.expires_at.tzinfo is not None
+            else key.expires_at.replace(tzinfo=datetime.timezone.utc)
+        )
+        if expires_at > now:
+            return True
+    return False
+
+
 async def _find_idempotent_worker_registration(
     session: AsyncSession,
     cluster_id: int,
@@ -1027,8 +1056,13 @@ async def _find_idempotent_worker_registration(
             "registration_idempotency_key": idempotency_key,
         },
     )
-    if worker is None or not worker.token or worker.system_principal_id is None:
+    if worker is None:
         return None
+    principal = await _resolve_existing_worker_principal(session, worker)
+    if not _worker_token_has_active_api_key(worker, principal):
+        raise ForbiddenException(
+            message="Worker registration credentials have been revoked"
+        )
     cluster = await Cluster.one_by_id(session, cluster_id)
     if cluster is None or cluster.deleted_at is not None:
         return None
