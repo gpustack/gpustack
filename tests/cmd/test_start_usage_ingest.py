@@ -1,0 +1,50 @@
+import argparse
+
+import pytest
+
+from gpustack.cmd import usage_ingest
+from gpustack.cmd.start import set_server_options, setup_start_cmd
+from gpustack.cmd.usage_ingest import setup_usage_ingest_cmd
+from gpustack.config.config import Config
+
+
+def _parse(argv, setup=setup_start_cmd, command="start"):
+    parser = argparse.ArgumentParser()
+    setup(parser.add_subparsers(dest="command"))
+    return parser.parse_args([command, *argv])
+
+
+@pytest.mark.parametrize(
+    ("argv", "expected_port", "expected_disabled"),
+    [
+        ([], 30081, False),
+        (["--usage-ingest-port", "31000"], 31000, False),
+        (["--disable-usage-ingest"], 30081, True),
+    ],
+)
+def test_usage_ingest_options_reach_config(
+    tmp_path, monkeypatch, argv, expected_port, expected_disabled
+):
+    monkeypatch.delenv("GPUSTACK_USAGE_INGEST_PORT", raising=False)
+    monkeypatch.delenv("GPUSTACK_DISABLE_USAGE_INGEST", raising=False)
+    config_data = {"data_dir": str(tmp_path / "data")}
+
+    set_server_options(_parse(argv), config_data)
+
+    cfg = Config(**config_data)
+    assert cfg.usage_ingest_port == expected_port
+    assert cfg.disable_usage_ingest is expected_disabled
+
+
+def test_serve_usage_parses_the_server_command_line():
+    """The s6 service hands the service the container's own arguments, so it
+    must accept every ``gpustack start`` option and derive the same config."""
+    args = _parse(
+        ["--usage-ingest-port", "31000", "--api-port", "30080"],
+        setup=setup_usage_ingest_cmd,
+        command="serve-usage",
+    )
+
+    assert args.func is usage_ingest.run
+    assert args.usage_ingest_port == 31000
+    assert args.api_port == 30080

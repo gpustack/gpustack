@@ -140,6 +140,8 @@ class Config(WorkerConfig, BaseSettings):
         port: Port to bind the server to. Default is 80.
         tls_port: Port to bind the TLS server to. Default is 443.
         api_port: Port to bind the gpustack API server to. Default is 30080.
+        usage_ingest_port: Port to bind the gateway usage-ingest service to. Default is 30081.
+        disable_usage_ingest: Serve gateway usage reports from the API server instead of the usage-ingest service.
         advertise_address: The address to expose for external access. Auto-detected by default.
         debug: Enable debug mode.
         data_dir: Directory to store data. Default is OS specific.
@@ -237,6 +239,13 @@ class Config(WorkerConfig, BaseSettings):
     # The api_port is used in gpustack server/worker serving API requests.
     api_port: Optional[int] = 30080
     proxy_port: Optional[int] = 30079
+    # Loopback port of the usage-ingest service, the process that receives the
+    # embedded gateway's per-request usage reports so metering runs on its own
+    # core instead of the server's event loop. The API server keeps serving the
+    # same route for other gateway modes and as a fallback.
+    usage_ingest_port: int = Field(default=30081, gt=0, le=65535)
+    # Keep usage reports on the API server instead of the usage-ingest service.
+    disable_usage_ingest: bool = False
     database_port: Optional[int] = 5432
     database_url: Optional[str] = None
     # Redis URL for features that need shared, fast state (the LB
@@ -1120,6 +1129,17 @@ class Config(WorkerConfig, BaseSettings):
             return self.ServerRole.BOTH
         else:
             return self.ServerRole.SERVER
+
+    def usage_ingest_enabled(self) -> bool:
+        """Whether the usage-ingest service receives the gateway's usage reports.
+
+        It exists to take the embedded gateway's per-request reports off the
+        server's event loop. The other gateway modes run outside this host
+        with nothing on loopback to report to, so they keep the API port.
+        """
+        if self.disable_usage_ingest or self.gateway_mode != GatewayModeEnum.embedded:
+            return False
+        return self.server_role() in [Config.ServerRole.SERVER, Config.ServerRole.BOTH]
 
     def use_builtin_tempo(self) -> bool:
         """Return whether the Docker entrypoint should start its local Tempo."""

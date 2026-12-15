@@ -376,7 +376,7 @@ async def test_create_or_update_accumulates_image_units(monkeypatch):
 
     existing = usage(4, 4 * 1024 * 1024)
 
-    async def fake_one_by_fields(session, fields):
+    async def fake_one_by_fields(session, fields, **kwargs):
         return existing
 
     monkeypatch.setattr(ModelUsage, "one_by_fields", fake_one_by_fields)
@@ -388,6 +388,49 @@ async def test_create_or_update_accumulates_image_units(monkeypatch):
 
     assert existing.image_count == 5
     assert existing.image_pixel_count == 4 * 1024 * 1024 + 512 * 512
+    assert existing.request_count == 2
+
+
+@pytest.mark.asyncio
+async def test_create_or_update_locks_rollup_row_before_incrementing(monkeypatch):
+    """The API server and the usage-ingest service each flush their own buffer
+    into the same rollup row, so the read that precedes the increment must
+    hold the row lock for the transaction."""
+    existing = ModelUsage(
+        model_id=7,
+        model_name="qwen3-0.6b",
+        user_id=2,
+        model_route_id=21,
+        date=date(2023, 11, 14),
+        prompt_token_count=1,
+        completion_token_count=1,
+        prompt_cached_token_count=0,
+        request_count=1,
+    )
+    calls = []
+
+    async def fake_one_by_fields(session, fields, **kwargs):
+        calls.append(kwargs)
+        return existing
+
+    monkeypatch.setattr(ModelUsage, "one_by_fields", fake_one_by_fields)
+    monkeypatch.setattr(ModelUsage, "save", AsyncMock())
+
+    incoming = ModelUsage(
+        model_id=7,
+        model_name="qwen3-0.6b",
+        user_id=2,
+        model_route_id=21,
+        date=date(2023, 11, 14),
+        prompt_token_count=10,
+        completion_token_count=5,
+        prompt_cached_token_count=0,
+        request_count=1,
+    )
+    await create_or_update_model_usage(MagicMock(), incoming, auto_commit=False)
+
+    assert calls == [{"for_update": True}]
+    assert existing.prompt_token_count == 11
     assert existing.request_count == 2
 
 
@@ -647,7 +690,7 @@ async def test_create_or_update_refreshes_route_name_on_rename(monkeypatch):
         request_count=1,
     )
 
-    async def fake_one_by_fields(session, fields):
+    async def fake_one_by_fields(session, fields, **kwargs):
         return existing
 
     monkeypatch.setattr(ModelUsage, "one_by_fields", fake_one_by_fields)
@@ -699,7 +742,7 @@ async def test_create_or_update_preserves_route_name_when_incoming_is_null(
         request_count=1,
     )
 
-    async def fake_one_by_fields(session, fields):
+    async def fake_one_by_fields(session, fields, **kwargs):
         return existing
 
     monkeypatch.setattr(ModelUsage, "one_by_fields", fake_one_by_fields)

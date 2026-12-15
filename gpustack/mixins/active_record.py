@@ -390,9 +390,20 @@ class ActiveRecordMixin(ImmutableFieldsMixin):
 
     @classmethod
     async def one_by_fields(
-        cls, session: AsyncSession, fields: dict, options: Optional[List] = None
+        cls,
+        session: AsyncSession,
+        fields: dict,
+        options: Optional[List] = None,
+        *,
+        for_update: bool = False,
     ):
-        """Return the object with the given fields and values. Return None if not found."""
+        """Return the object with the given fields and values. Return None if not found.
+
+        If `for_update` is True, the row is locked until the caller's
+        transaction ends, so a read-modify-write against it is serialized
+        across concurrent writers. Dialects without row locks (SQLite)
+        ignore the clause.
+        """
 
         statement = select(cls)
         for key, value in fields.items():
@@ -400,6 +411,8 @@ class ActiveRecordMixin(ImmutableFieldsMixin):
 
         if options:
             statement = statement.options(*options)
+        if for_update:
+            statement = statement.with_for_update()
 
         result = await session.exec(statement)
         return result.first()

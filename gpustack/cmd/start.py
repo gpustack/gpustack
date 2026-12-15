@@ -247,6 +247,21 @@ def start_cmd_options(parser_server: argparse.ArgumentParser):
         ),
     )
     server_group.add_argument(
+        "--usage-ingest-port",
+        type=int,
+        help="Port to bind the gateway usage-ingest service to (embedded gateway only).",
+        default=get_gpustack_env("USAGE_INGEST_PORT"),
+    )
+    server_group.add_argument(
+        "--disable-usage-ingest",
+        action=OptionalBoolAction,
+        help=(
+            "Serve gateway usage reports from the API server instead of the "
+            "dedicated usage-ingest service."
+        ),
+        default=get_gpustack_env_bool("DISABLE_USAGE_INGEST"),
+    )
+    server_group.add_argument(
         "--bootstrap-password",
         type=str,
         help="Initial password for the default admin user. Random by default.",
@@ -1015,6 +1030,8 @@ def set_server_options(args, config_data: dict):
         "metrics_port",
         "database_port",
         "disable_metrics",
+        "usage_ingest_port",
+        "disable_usage_ingest",
         "database_url",
         "redis_url",
         "disable_worker",

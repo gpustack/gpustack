@@ -161,6 +161,26 @@ def get_gpustack_higress_registry(cfg: Config) -> McpBridgeRegistry:
     return registry
 
 
+USAGE_INGEST_REGISTRY_NAME = "gpustack-usage"
+
+
+def get_usage_ingest_registry(cfg: Config) -> McpBridgeRegistry:
+    """The loopback usage-ingest service as a static Higress service.
+
+    Shaped like the embedded ``gpustack`` registry -- the real port is in
+    ``domain`` -- so the token-usage plugin only switches the service name.
+    Only meaningful when ``cfg.usage_ingest_enabled()``; the other gateway
+    modes have no ingest process on loopback.
+    """
+    return McpBridgeRegistry(
+        type="static",
+        name=USAGE_INGEST_REGISTRY_NAME,
+        port=mcp_registry_port,
+        protocol="http",
+        domain=f"127.0.0.1:{cfg.usage_ingest_port}",
+    )
+
+
 def _redis_registry_from_config(
     cfg: Config, gateway_namespace: Optional[str]
 ) -> Optional[McpBridgeRegistry]:
@@ -204,7 +224,15 @@ async def ensure_mcp_resources(cfg: Config, api_client: k8s_client.ApiClient):
     # WasmPlugin config (a service name, not a raw host) always has a
     # cluster behind it.
     redis_registry = _redis_registry_from_config(cfg, gateway_namespace)
-    registries_to_upsert = [r for r in (target_registry, redis_registry) if r]
+    # Registered alongside the higress registry so the
+    # WasmPlugin config (a service name, not a raw host) always has a
+    # cluster behind it.
+    usage_ingest_registry = (
+        get_usage_ingest_registry(cfg) if cfg.usage_ingest_enabled() else None
+    )
+    registries_to_upsert = [
+        r for r in (target_registry, redis_registry, usage_ingest_registry) if r
+    ]
     try:
         if not default_bridge:
             bridge = McpBridge(
@@ -238,22 +266,32 @@ async def ensure_mcp_resources(cfg: Config, api_client: k8s_client.ApiClient):
                     existing.port = upsert.port
                     existing.protocol = upsert.protocol
                     should_update = True
+            # A registry whose feature was unset or became unusable must not
+            # stay behind: nothing references it, and the stale gateway
+            # config outlives the feature.
+            stale_names = []
             if redis_registry is None:
-                # A redis_url that was unset or became unusable must not
-                # leave its registry behind: nothing references it, and
-                # the stale gateway config outlives the feature.
                 from gpustack.routes.plugins.lb.gateway import REDIS_REGISTRY_NAME
 
-                remaining = [r for r in registries if r.name != REDIS_REGISTRY_NAME]
-                if len(remaining) != len(registries):
-                    default_bridge.spec.registries = remaining
-                    should_update = True
+                stale_names.append(REDIS_REGISTRY_NAME)
+            if usage_ingest_registry is None:
+                stale_names.append(USAGE_INGEST_REGISTRY_NAME)
+            remaining = _without_registries(registries, stale_names)
+            if len(remaining) != len(registries):
+                default_bridge.spec.registries = remaining
+                should_update = True
             if should_update:
                 await api.edit_mcpbridge(
                     namespace=gateway_namespace, name='default', body=default_bridge
                 )
     except ApiException as e:
         raise RuntimeError("Failed to ensure ingress resources") from e
+
+
+def _without_registries(
+    registries: List[McpBridgeRegistry], names: List[str]
+) -> List[McpBridgeRegistry]:
+    return [r for r in registries if r.name not in names]
 
 
 async def ensure_ingress_resources(cfg: Config, api_client: k8s_client.ApiClient):
@@ -766,13 +804,21 @@ def generic_proxy_router_plugin(cfg: Config) -> Tuple[str, WasmPluginSpec]:
 
 def token_usage_plugin(cfg: Config) -> Tuple[str, WasmPluginSpec]:
     registry = get_gpustack_higress_registry(cfg=cfg)
+    if cfg.usage_ingest_enabled():
+        # Reports go to the usage-ingest process, off the server's event loop.
+        service_name, service_port = (
+            f"{USAGE_INGEST_REGISTRY_NAME}.static",
+            mcp_registry_port,
+        )
+    else:
+        service_name, service_port = registry.get_service_name(), registry.port
     resource_name = "gpustack-token-usage"
     expected_spec = WasmPluginSpec(
         defaultConfig={
             'endpoint': {
                 "path": "/v2/usage/gateway-metrics",
-                "service_name": registry.get_service_name(),
-                "service_port": registry.port,
+                "service_name": service_name,
+                "service_port": service_port,
             },
             'header_add': {
                 GATEWAY_AUTH_TOKEN_HEADER: cfg.get_derived_gateway_token(),
