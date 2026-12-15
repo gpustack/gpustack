@@ -5,22 +5,19 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from urllib.parse import parse_qs, urlsplit
 
-from fastapi import FastAPI
 from fastapi.testclient import TestClient
 import pytest
 
 from gpustack.api.auth import get_current_user
-from gpustack.api.exceptions import register_handlers
 from gpustack.api.tenant import TenantContext, get_tenant_context
 from gpustack.routes import models as route
-from gpustack.routes.routes import management_router
 from gpustack.schemas.models import DisaggregationSpec, PDModeEnum
 from gpustack.schemas.principals import OrgRole, PrincipalType
 from gpustack.server.db import get_session
 
 
 @pytest.fixture
-def dashboard_api(monkeypatch):
+def dashboard_api(management_app, monkeypatch):
     user = SimpleNamespace(id=7, kind=PrincipalType.USER, is_admin=False)
     context = TenantContext(
         user=user,
@@ -65,12 +62,11 @@ def dashboard_api(monkeypatch):
     )
     monkeypatch.setattr(route, 'resolve_grafana_base_url', lambda *_: 'http://grafana')
     monkeypatch.setattr('gpustack.server.pd.mode_catalog.get_pd_mode', lambda *_: None)
-    app = FastAPI()
-    register_handlers(app)
+    app = management_app
+    monkeypatch.setattr(app, 'dependency_overrides', {})
     app.dependency_overrides[get_current_user] = lambda: user
     app.dependency_overrides[get_tenant_context] = lambda: context
     app.dependency_overrides[get_session] = lambda: None
-    app.include_router(management_router)
     return SimpleNamespace(
         app=app, model=model, instances=instances, ctx=context, user=user
     )
