@@ -265,6 +265,10 @@ async def read_safetensors_tensors(
         max_length=1024,
         description="Regular expression matching tensor names",
     ),
+    require_index: bool = Query(
+        default=False,
+        description="Only read shards mapped by a valid root safetensors index",
+    ),
 ):
     """
     Read the dtype and data_offsets of matching tensors from the safetensors
@@ -289,6 +293,7 @@ async def read_safetensors_tensors(
             validated_path,
             marker=marker,
             pattern=pattern,
+            require_index=require_index is True,
         )
     except FileNotFoundError as e:
         raise HTTPException(status_code=404, detail=str(e))

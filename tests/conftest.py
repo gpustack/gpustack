@@ -67,10 +67,15 @@ def _disable_live_remote_safetensors_probes():
     from gpustack.schemas.models import SourceEnum
     from gpustack.utils.hub import read_local_safetensors_tensors
 
-    def _local_only_read(model, marker=None, token=None, *, pattern=None):
+    def _local_only_read(
+        model, marker=None, token=None, *, pattern=None, require_index=False
+    ):
         if model.source == SourceEnum.LOCAL_PATH:
             return read_local_safetensors_tensors(
-                model.local_path or "", marker=marker, pattern=pattern
+                model.local_path or "",
+                marker=marker,
+                pattern=pattern,
+                require_index=require_index,
             )
         return None
 

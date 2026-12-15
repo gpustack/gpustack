@@ -579,6 +579,15 @@ async def test_worker_safetensors_route_accepts_pattern_and_validates(tmp_path):
         path=str(tmp_path), marker=None, pattern=r"engram\.embed\.weight$"
     )
     assert result == ENGRAM
+    assert (
+        await worker_read_safetensors_tensors(
+            path=str(tmp_path),
+            marker=None,
+            pattern=r"engram\.embed\.weight$",
+            require_index=True,
+        )
+        == {}
+    )
 
     with pytest.raises(HTTPException) as missing_exc:
         await worker_read_safetensors_tensors(
@@ -679,3 +688,24 @@ def test_read_safetensors_uses_single_nonstandard_index_and_prefers_default(tmp_
     )
     m_multi = Model(source=SourceEnum.LOCAL_PATH, local_path=str(dir_multi))
     assert read_safetensors_tensors(m_multi, ".engram.embed.") == ENGRAM
+
+
+def test_read_safetensors_no_safetensors_files_raises_and_require_index_skips_unindexed(
+    tmp_path,
+):
+    """Directories without .safetensors fail with FileNotFoundError; require_index skips unindexed shards."""
+    bin_only = tmp_path / "bin_only"
+    bin_only.mkdir()
+    (bin_only / "pytorch_model.bin").write_bytes(b"weights")
+    m_bin = Model(source=SourceEnum.LOCAL_PATH, local_path=str(bin_only))
+    with pytest.raises(FileNotFoundError, match="No safetensors files found"):
+        read_safetensors_tensors(m_bin, ".engram.embed.")
+
+    unindexed = tmp_path / "unindexed"
+    unindexed.mkdir()
+    (unindexed / "model-1.safetensors").write_bytes(b"corrupt")
+    m_unindexed = Model(source=SourceEnum.LOCAL_PATH, local_path=str(unindexed))
+    assert (
+        read_safetensors_tensors(m_unindexed, ".engram.embed.", require_index=True)
+        == {}
+    )

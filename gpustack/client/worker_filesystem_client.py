@@ -136,6 +136,7 @@ class WorkerFilesystemClient:
         marker: Optional[str] = None,
         *,
         pattern: Optional[str] = None,
+        require_index: bool = False,
     ) -> Dict[str, Dict]:
         """
         Read the dtype and data_offsets of matching weight tensors on a worker.
@@ -145,6 +146,7 @@ class WorkerFilesystemClient:
             path: The model directory path
             marker: Substring of the dot-prefixed tensor names to match
             pattern: Regular expression matching tensor names
+            require_index: Only scan shards selected by a valid root safetensors index
 
         Returns:
             Tensor names mapped to their dtype and data_offsets
@@ -156,6 +158,8 @@ class WorkerFilesystemClient:
             params["marker"] = marker
         else:
             raise ValueError("Either marker or pattern must be specified")
+        if require_index:
+            params["require_index"] = "true"
         _, body = await request_to_worker(
             worker=worker,
             method="GET",
