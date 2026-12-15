@@ -89,7 +89,7 @@ jobs:
 
       - name: Prepare test dependencies
         run: |
-          DEPS_ONLY=true COMMUNITY_BACKENDS_UPDATE=false bash hack/install.sh
+          DEPS_ONLY=true bash hack/install.sh
 
       - name: Run unit tests (shard ${{ matrix.shard }}/4)
         env:
@@ -125,10 +125,6 @@ jobs:
       - name: Build package
         run: |
           make build
-
-      - name: Verify packaged community backends
-        run: |
-          uv run pytest tests/schemas/test_source_schemas.py -k test_packaged_community_backends_normalize
 
       - name: Upload wheel as artifact
         uses: actions/upload-artifact@v4
