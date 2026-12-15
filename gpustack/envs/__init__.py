@@ -737,3 +737,8 @@ BOOTSTRAP_WITH_EMBEDDED_SOURCES: Optional[bool] = (
     if _bootstrap_with_embedded_sources is None
     else _bootstrap_with_embedded_sources.lower() == "true"
 )
+
+# Optional regex override for identifying offloaded PLE/Engram lookup-table tensors
+# in safetensors headers. When unset or empty, GPUStack uses the built-in pattern
+# matching vLLM's lookup-table offload weights.
+LOOKUP_TABLE_TENSOR_PATTERN = os.getenv("GPUSTACK_LOOKUP_TABLE_TENSOR_PATTERN", "")

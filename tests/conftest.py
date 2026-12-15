@@ -5,6 +5,7 @@ Ensure the local gpustack package is imported before any installed ones.
 import logging
 import os
 import sys
+from unittest.mock import patch
 
 import pytest
 
@@ -57,4 +58,29 @@ def _isolate_runtime_deployer_probes():
             "is_supported",
             staticmethod(lambda: False),
         )
+        yield
+
+
+@pytest.fixture(autouse=True)
+def _disable_live_remote_safetensors_probes():
+    """Prevent selector tests from making live HuggingFace/ModelScope HTTP calls."""
+    from gpustack.schemas.models import SourceEnum
+    from gpustack.utils.hub import read_local_safetensors_tensors
+
+    def _local_only_read(
+        model, marker=None, token=None, *, pattern=None, require_index=False
+    ):
+        if model.source == SourceEnum.LOCAL_PATH:
+            return read_local_safetensors_tensors(
+                model.local_path or "",
+                marker=marker,
+                pattern=pattern,
+                require_index=require_index,
+            )
+        return None
+
+    with patch(
+        "gpustack.policies.lookup_table.read_safetensors_tensors",
+        side_effect=_local_only_read,
+    ):
         yield

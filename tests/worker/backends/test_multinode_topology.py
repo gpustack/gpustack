@@ -1290,9 +1290,11 @@ async def test_manual_dp_candidate_preserves_partial_global_world(
         'gpustack.policies.candidate_selectors.vllm_resource_fit_selector.estimate_model_vram',
         AsyncMock(return_value=0),
     )
+    from gpustack.policies.lookup_table import LookupTableEstimate
+
     monkeypatch.setattr(
-        'gpustack.policies.candidate_selectors.vllm_resource_fit_selector.estimate_offloaded_lookup_bytes',
-        lambda *_: 0,
+        'gpustack.policies.candidate_selectors.vllm_resource_fit_selector.estimate_offloaded_lookup_tables',
+        AsyncMock(return_value=LookupTableEstimate()),
     )
     selector.should_skip_candidate_func = lambda fn: False
     candidate = SimpleNamespace(
