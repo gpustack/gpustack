@@ -32,6 +32,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         name: Checkout code
+        with:
+          fetch-depth: 0
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -64,6 +66,14 @@ jobs:
       - name: Run lint
         run: |
           make lint
+
+      - name: Run PR guardrails
+        env:
+          BASE_REF: ${{ github.event.pull_request.base.sha }}
+          COMMITTED_ONLY: "true"
+          REQUIRE_RELEASE_TAG: "true"
+        run: |
+          make guardrails
 
   test:
     timeout-minutes: 15
