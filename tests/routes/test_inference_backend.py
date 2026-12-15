@@ -13,6 +13,7 @@ from gpustack.schemas import Worker
 from gpustack.schemas.inference_backend import (
     InferenceBackend,
     InferenceBackendCreate,
+    InferenceBackendPublic,
     InferenceBackendUpdate,
     VersionConfig,
     VersionConfigDict,
@@ -1163,7 +1164,6 @@ async def test_a_concurrent_first_edit_continues_on_the_winner_row(monkeypatch):
         enabled=True,
     )
 
-    monkeypatch.setattr(InferenceBackend, "one_by_fields", AsyncMock(return_value=None))
     monkeypatch.setattr(
         InferenceBackend,
         "create",
@@ -1227,3 +1227,102 @@ async def test_first_write_keeps_inherited_versions_the_payload_omits(monkeypatc
     assert set(written) == {"v1", "v2", "platform-custom"}
     assert written["v1"].image_name == "org-override:v1"
     assert written["v2"].image_name == "img:v2"
+
+
+@pytest.mark.asyncio
+async def test_first_write_omitting_an_in_use_inherited_version_is_not_a_removal(
+    monkeypatch,
+):
+    """A first Org PUT that omits an inherited version cannot remove it — the
+    write layers the payload over the seed, so the version survives. Checking
+    removals against the payload alone rejected a valid edit with "Cannot
+    remove version name ..." whenever a model in the Org already pinned that
+    inherited version."""
+    platform = _platform_community_backend()
+    platform.version_configs.root["platform-custom"] = VersionConfig(
+        image_name="example/platform:1", custom_framework="cann"
+    )
+    backend_in = InferenceBackendUpdate(
+        backend_name="my-community",
+        backend_source=BackendSourceEnum.COMMUNITY,
+        enabled=True,
+        # Omits "platform-custom", which a model in this Org is serving on.
+        version_configs=VersionConfigDict(
+            root={"v1": VersionConfig(image_name="org-override:v1")}
+        ),
+    )
+    monkeypatch.setattr(InferenceBackend, "one_by_id", AsyncMock(return_value=platform))
+    monkeypatch.setattr(InferenceBackend, "one_by_fields", AsyncMock(return_value=None))
+    monkeypatch.setattr(
+        InferenceBackend,
+        "create",
+        AsyncMock(side_effect=lambda session, obj, **kwargs: obj),
+    )
+    update = AsyncMock()
+    monkeypatch.setattr(InferenceBackend, "update", update)
+    monkeypatch.setattr(ib_route, "assert_org_owned_writable", MagicMock())
+    # The inherited version is in use: a removal check would reject the write.
+    monkeypatch.setattr(
+        ib_route, "check_backend_in_use", AsyncMock(return_value=(True, ["m1"]))
+    )
+
+    await ib_route.update_inference_backend(
+        MagicMock(), _org_ctx(42), platform.id, backend_in
+    )
+
+    written = update.await_args.args[1]["version_configs"].root
+    assert "platform-custom" in written
+
+
+@pytest.mark.asyncio
+async def test_a_non_race_integrity_error_keeps_its_cause(monkeypatch):
+    """A NOT NULL / FK violation on the seed is not the concurrent-first-edit
+    race and must not be reported as one; the original error stays chained so
+    the real constraint failure is diagnosable."""
+    from sqlalchemy.exc import IntegrityError
+
+    platform = _platform_community_backend()
+    backend_in = InferenceBackendUpdate(
+        backend_name="my-community",
+        backend_source=BackendSourceEnum.COMMUNITY,
+        enabled=True,
+    )
+    cause = Exception("null value in column backend_name violates not-null")
+    monkeypatch.setattr(
+        InferenceBackend,
+        "create",
+        AsyncMock(side_effect=IntegrityError("insert", {}, cause)),
+    )
+    # No winner: not a race, so the retry fails the same way and the error
+    # must surface with its cause rather than as a transient conflict.
+    monkeypatch.setattr(InferenceBackend, "one_by_fields", AsyncMock(return_value=None))
+    session = MagicMock()
+    session.rollback = AsyncMock()
+
+    with pytest.raises(InternalServerErrorException) as error:
+        await ib_route._redirect_global_edit_to_org_row(
+            session, _org_ctx(42), platform, backend_in
+        )
+
+    assert error.value.__cause__ is not None
+    assert "not-null" in str(error.value.__cause__)
+    assert "Concurrent" not in error.value.message
+
+
+def test_community_migration_moves_a_frameworkless_source_version():
+    """A source version that declares no framework normalizes to ``[]``, which
+    still marks it source-owned. The read-time migration must move it into
+    ``built_in_version_configs`` like any other catalog version, otherwise it
+    stays in ``version_configs`` and reads as a user version."""
+    backend = _platform_community_backend()
+    # v1 stays a user version; v2 is a source version declaring no framework.
+    backend.version_configs.root["v1"].built_in_frameworks = None
+    backend.version_configs.root["v1"].custom_framework = "cann"
+    backend.version_configs.root["v2"].built_in_frameworks = []
+    public = InferenceBackendPublic(**backend.model_dump())
+
+    ib_route._migrate_community_built_in_versions(public)
+
+    assert set(public.version_configs.root) == {"v1"}
+    assert set(public.built_in_version_configs) == {"v2"}
+    assert public.built_in_version_configs["v2"].built_in_frameworks == []
