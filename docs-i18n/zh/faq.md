@@ -107,19 +107,17 @@ sudo docker run -d --name gpustack \
 
 ### 可以在同一台宿主机上运行多个 GPUStack Worker 吗？ { #can-i-run-multiple-gpustack-workers-on-the-same-host }
 
-不可以。GPUStack 每台宿主机仅支持运行一个 Worker（Docker 部署中每个 Docker daemon 仅支持一个 Worker；Kubernetes 部署中每个节点仅支持一个 Worker，Helm chart 会按 hostname 强制配置 `podAntiAffinity`）。
+不可以。GPUStack 每台宿主机仅支持运行一个 Worker（每个 Docker daemon 或 Kubernetes 节点一个）。在同一台宿主机上运行多个 Worker（包括在启用 `--enable-worker` 的 Server 同机再启动独立 Worker）不受支持，并会导致冲突：
 
-在同一台宿主机上运行多个 Worker（包括在启用 `--enable-worker` 的 Server 同机再启动独立 Worker）不受支持，并会导致以下冲突：
+- **孤儿工作负载清理**：每个 Worker 会清理宿主机上未分配给自身的 runtime 工作负载，可能会删除另一个 Worker 上正在运行的模型容器。
+- **资源重复统计**：每个 Worker 都会上报宿主机的 GPU、CPU、内存和磁盘，导致调度器对共享硬件超额分配。
+- **端口冲突**：端口预留仅在单个 Worker 进程内生效，共享宿主机网络的 Worker 会在服务端口、Ray 端口及推理引擎端口上发生冲突。
 
-- **孤儿工作负载清理**：每个 Worker 会管理其所在 Docker daemon（或 Kubernetes 节点）上可见的所有 GPUStack runtime 工作负载，并清理未分配给自身的工作负载，从而误删另一个 Worker 上正在运行的模型容器。
-- **资源重复统计**：每个 Worker 都会检测并上报宿主机的 GPU、CPU、内存和磁盘，导致调度器对共享物理硬件超额分配。
-- **宿主机网络与端口冲突**：Worker 的端口预留仅在单个 Worker 进程内生效，共享宿主机网络的多个 Worker 会在服务端口、Ray 端口及推理引擎分配的端口上发生冲突。
-
-如果需要在同一台机器上同时运行 GPUStack Server 和独立 Worker，请在不启用 `--enable-worker` 的情况下运行 Server，再启动单个独立 Worker。如需隔离或指定宿主机上的特定 GPU，请运行单个 Worker，并在部署模型时使用手动 GPU 选择。
+如需在同一台机器上运行 Server 和独立 Worker，请在不启用 `--enable-worker` 的情况下启动 Server，再运行单个独立 Worker。如需指定宿主机上的特定 GPU，请运行单个 Worker，并在部署模型时手动选择 GPU。
 
 !!! note
 
-    仅限测试用途：如果需要在同一台 Docker 宿主机上临时运行多个 Worker，可以在每个 Worker 上设置较大的 `GPUSTACK_WORKER_ORPHAN_WORKLOAD_CLEANUP_GRACE_PERIOD`（例如 `GPUSTACK_WORKER_ORPHAN_WORKLOAD_CLEANUP_GRACE_PERIOD=99999`）以绕过自动孤儿工作负载清理。同时仍需为各 Worker 分别指定独立的数据目录、Worker/服务/Ray 端口以及镜像部署容器名（`GPUSTACK_RUNTIME_DEPLOY_MIRRORED_NAME`），并避免 GPU 重叠。该配置不适用于生产环境。
+    仅限测试用途：可在每个 Worker 上设置较大的 `GPUSTACK_WORKER_ORPHAN_WORKLOAD_CLEANUP_GRACE_PERIOD`（例如 `99999`）以延迟自动孤儿清理，同时分别指定独立的数据目录、端口和 `GPUSTACK_RUNTIME_DEPLOY_MIRRORED_NAME`。超过该宽限期的工作负载仍会被删除，且该配置不适用于生产环境。
 
 ---
 
