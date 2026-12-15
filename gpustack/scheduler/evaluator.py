@@ -164,6 +164,7 @@ from gpustack.utils.vllm_kv_cache import (
     resolve_vllm_target_version,
     uses_vllm_simple_cpu_offload_connector,
     vllm_local_kv_cache_unsupported_reason,
+    worker_platform_arch,
 )
 from gpustack.utils.hub import (
     auth_check,
@@ -1906,6 +1907,31 @@ def _resolve_target_vllm_version(
     )
 
 
+def _make_target_vllm_version_resolver(
+    model: ModelSpecBase,
+    runner_overrides: Optional[List] = None,
+) -> Callable[[Worker, GPUDeviceStatus], Optional[str]]:
+    cache: Dict[
+        Tuple[Optional[str], Optional[str], Optional[str], Optional[str]],
+        Optional[str],
+    ] = {}
+
+    def resolve(worker: Worker, gpu: GPUDeviceStatus) -> Optional[str]:
+        key = (
+            gpu.vendor,
+            gpu.arch_family,
+            getattr(gpu, "runtime_version", None),
+            worker_platform_arch(worker),
+        )
+        if key not in cache:
+            cache[key] = _resolve_target_vllm_version(
+                model, worker, gpu, runner_overrides
+            )
+        return cache[key]
+
+    return resolve
+
+
 def candidate_gpus(
     model: ModelSpecBase, workers: List[Worker]
 ) -> List[GPUDeviceStatus]:
@@ -1952,10 +1978,10 @@ def evaluate_local_extended_kv_cache(
         backend_parameters, extra_arguments
     )
 
+    resolve_version = _make_target_vllm_version_resolver(model, runner_overrides)
+
     def unsupported_reason(worker: Worker, gpu: GPUDeviceStatus) -> Optional[str]:
-        resolved_version = _resolve_target_vllm_version(
-            model, worker, gpu, runner_overrides
-        )
+        resolved_version = resolve_version(worker, gpu)
         return vllm_local_kv_cache_unsupported_reason(
             gpu.vendor,
             gpu.arch_family,
@@ -2108,11 +2134,14 @@ def hybrid_verdict_possible(
 
     if ext.is_local():
         if workers is not None:
+            resolve_version = _make_target_vllm_version_resolver(
+                model, runner_overrides
+            )
             return any(
                 is_vllm_local_kv_cache_vendor_supported(gpu.vendor)
                 and not uses_vllm_simple_cpu_offload_connector(
                     gpu.vendor,
-                    _resolve_target_vllm_version(model, worker, gpu, runner_overrides),
+                    resolve_version(worker, gpu),
                 )
                 for worker, gpu in _candidate_gpu_targets(model, workers)
             )
@@ -2149,10 +2178,11 @@ def evaluate_local_hybrid_kv_cache(
     if not targets:
         return None
 
+    resolve_version = _make_target_vllm_version_resolver(model, runner_overrides)
     if any(
         uses_vllm_simple_cpu_offload_connector(
             gpu.vendor,
-            _resolve_target_vllm_version(model, worker, gpu, runner_overrides),
+            resolve_version(worker, gpu),
         )
         for worker, gpu in targets
     ):
