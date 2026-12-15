@@ -190,7 +190,9 @@ logging:
     - '\b1[3-9][0-9]{9}\b'
 ```
 
-ルールを適用するには、Docker コンテナーを再作成するか Helm リリースをアップグレードします。ログ基盤で `request_id` を使い、エクスポートされたレコードを確認してください。ルールは、GPUStack が管理する Alloy が新たにエクスポートするログに適用されます。元のレコードは `docker logs`、`kubectl logs`、またはランタイムのログファイルで参照できます。すでにエクスポートされたレコードやトレースはルールの対象外です。無効なルールによって Alloy のログエクスポートが止まる場合も、GPUStack はリクエストの処理を続けます。
+ルールを適用するには、Docker コンテナーを再作成するか Helm リリースをアップグレードします。ログ基盤で `request_id` を使い、エクスポートされたレコードを確認してください。ルールは、GPUStack が管理する Alloy が新たにエクスポートするログに適用されます。元のレコードは `docker logs`、`kubectl logs`、またはランタイムのログファイルで参照できます。すでにエクスポートされたレコードやトレースはルールの対象外です。
+
+Docker のログエクスポートでは、不正な形式の `GPUSTACK_LOG_REDACT_PATTERNS` があると、GPUStack のサービスが起動する前にプリラン処理が終了するため、コンテナーは起動を完了できません。値は有効な JSON 配列で、各要素は空でない文字列である必要があります。コンテナーログには `Failed to pre-check the configuration: GPUSTACK_LOG_REDACT_PATTERNS must be a JSON array of strings` と表示されるか、問題のある要素が `GPUSTACK_LOG_REDACT_PATTERNS[<index>] must be a non-empty RE2 expression` と示されます。JSON または示された要素を修正してから、コンテナーを再作成してください。このプリランチェックでは空でない RE2 式のコンパイルまでは行いません。そのため、Alloy がコンパイルできない式では、GPUStack がリクエストの処理を続けていてもログのエクスポートが停止する場合があります。
 
 ### リクエストの検索 { #look-up-a-request }
 
