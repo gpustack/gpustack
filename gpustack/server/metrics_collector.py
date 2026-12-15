@@ -478,68 +478,66 @@ async def accumulate_gateway_metrics(metrics: List[ModelUsageMetrics]):
     # Validate and normalize the complete batch before mutating shared buffers
     # so a failure on any item cannot leave partial updates behind and cause
     # double-counting on caller retry.
+    #
+    # Product invariant: every inference request resolves to a route
+    # (the gateway can't dispatch otherwise). A NULL model_route_id
+    # means an ingest source regressed — the row will pollute the
+    # "Untracked" bucket reserved for pre-upgrade legacy data. Tally
+    # per-batch and surface via a throttled summary so a regressed
+    # gateway doesn't flood logs.
     missing_route_id_count = 0
     missing_route_id_sample: Optional[ModelUsageMetrics] = None
-    prepared: List[Tuple[ModelUsageMetrics, ModelUsageMetrics, str]] = []
+    prepared: List[Tuple[ModelUsageMetrics, str]] = []
     for incoming in metrics:
         if incoming.model_route_id is None:
             missing_route_id_count += 1
             if missing_route_id_sample is None:
                 missing_route_id_sample = incoming
-        # Take ownership before any in-place work:
-        #   * ``_estimate_partial_usage`` mutates token fields directly.
-        #   * The rollup buffer's ``+=`` mutates the stored entry, which
-        #     would also mutate the caller's instance (and bleed into the
-        #     details audit row) if we shared references.
-        # One copy at the top + one for details keeps both buffers, the
-        # caller, and the audit trail isolated from one another.
-        metric = incoming.model_copy()
-        _sanitize_image_units(metric)
+        # Take ownership once per incoming item before any in-place work:
+        # ``_estimate_partial_usage`` and tag bounding mutate fields directly,
+        # and the caller's instance must remain untouched. The rollup buffer
+        # clones lazily on first key insertion so large re-buffering batches
+        # (e.g. DB flush retry) do not hold two copies of every detail row.
+        detail = incoming.model_copy()
+        _sanitize_image_units(detail)
         # Tags are caller-controlled text, so they are bounded here, before
         # either buffer holds the row: the details buffer's cap counts
         # rows, not what one row carries, and a failed flush re-queues
         # exactly what is in it — an oversized value would otherwise sit
         # in memory for as long as the database is unreachable.
-        metric.attributes = _bounded_tags(metric.attributes)
-        if metric.operation is None:
-            metric.operation = operation_from_path(
-                metric.request_path, metric.request_method
+        detail.attributes = _bounded_tags(detail.attributes)
+        if detail.operation is None:
+            detail.operation = operation_from_path(
+                detail.request_path, detail.request_method
             )
         # Backfill estimated tokens before either buffer sees the metric:
         # the rollup buffer aggregates by += and would otherwise lose the
         # per-row byte/chunk context needed for estimation later on.
-        _estimate_partial_usage(metric)
-        detail_copy = metric.model_copy()
-        # The rollup does not record tags — only the detail row, which
-        # holds its own copy — so the entry the flush merges into for the
-        # rest of the window does not carry them.
-        metric.attributes = None
-        key = _make_buffer_key(metric)
-        prepared.append((detail_copy, metric, key))
+        _estimate_partial_usage(detail)
+        key = _make_buffer_key(detail)
+        prepared.append((detail, key))
 
     async with gateway_buffers_lock:
-        # Product invariant: every inference request resolves to a route
-        # (the gateway can't dispatch otherwise). A NULL model_route_id
-        # means an ingest source regressed — the row will pollute the
-        # "Untracked" bucket reserved for pre-upgrade legacy data. Tally
-        # per-batch and surface via a throttled summary so a regressed
-        # gateway doesn't flood logs.
-        for detail_copy, metric, key in prepared:
-            gateway_details_buffer.append(detail_copy)
+        for detail, key in prepared:
+            gateway_details_buffer.append(detail)
             existing = gateway_metrics_buffer.get(key)
             if existing is None:
-                gateway_metrics_buffer[key] = metric
+                # Independent rollup copy keeps ``+=`` mutations isolated from
+                # the detail audit row and strips per-request tags.
+                rollup = detail.model_copy()
+                rollup.attributes = None
+                gateway_metrics_buffer[key] = rollup
             else:
-                existing.input_token += metric.input_token
-                existing.output_token += metric.output_token
-                existing.total_token += metric.total_token
-                existing.input_cached_token += metric.input_cached_token
-                existing.request_count += metric.request_count
+                existing.input_token += detail.input_token
+                existing.output_token += detail.output_token
+                existing.total_token += detail.total_token
+                existing.input_cached_token += detail.input_cached_token
+                existing.request_count += detail.request_count
                 existing.image_count = _saturating_add(
-                    existing.image_count, metric.image_count
+                    existing.image_count, detail.image_count
                 )
                 existing.image_pixel_count = _saturating_add(
-                    existing.image_pixel_count, metric.image_pixel_count
+                    existing.image_pixel_count, detail.image_pixel_count
                 )
         _trim_details_buffer_locked()
         _maybe_warn_missing_route_id(missing_route_id_count, missing_route_id_sample)
