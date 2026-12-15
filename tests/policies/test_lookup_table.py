@@ -3231,3 +3231,58 @@ async def test_auto_external_lb_without_explicit_world_size_finds_four_node_cand
     assert len(candidates) == 1
     members = [candidates[0], *(candidates[0].subordinate_workers or [])]
     assert [len(member.gpu_indexes) for member in members] == [4, 4, 4, 4]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "lb_flag",
+    [
+        "--data-parallel-hybrid-lb",
+        "--data-parallel-external-lb",
+    ],
+)
+async def test_auto_pcp_managed_lb_skips_invalid_projected_group_without_raising(
+    config, lb_flag
+):
+    """Invalid projected managed-LB groups with PCP fall through to valid worker groups."""
+    workers = []
+    for idx, gpu_count in enumerate([8, 8, 4, 4, 4, 4], start=1):
+        worker = deepcopy(linux_nvidia_1_4090_24gx1())
+        worker.id = idx
+        worker.name = f"w{gpu_count}-{idx}"
+        worker.status.memory.total = 80 * GIB
+        worker.system_reserved.ram = 0
+        gpu = worker.status.gpu_devices[0]
+        worker.status.gpu_devices = [deepcopy(gpu) for _ in range(gpu_count)]
+        for g_idx, device in enumerate(worker.status.gpu_devices):
+            device.index = g_idx
+        workers.append(worker)
+
+    m = model(
+        env={"VLLM_PLE_CPU_OFFLOAD": "1"},
+        distributed_inference_across_workers=True,
+        backend_parameters=[
+            "--tp=1",
+            "--pcp=2",
+            "--dp=8",
+            "--dpl=2",
+            lb_flag,
+            "--distributed-executor-backend=mp",
+        ],
+    )
+    selector = VLLMResourceFitSelector(config, m, [], resource_view=ResourceView([]))
+    with (
+        patch(
+            "gpustack.policies.candidate_selectors.base_candidate_selector.get_pretrained_config_with_workers",
+            new=AsyncMock(return_value=lookup_config()),
+        ),
+        patch("gpustack.policies.utils.get_model_weight_size", return_value=80 * GIB),
+    ):
+        candidates = await selector.select_candidates(workers)
+
+    assert len(candidates) == 1
+    members = [candidates[0], *(candidates[0].subordinate_workers or [])]
+    assert [len(member.gpu_indexes) for member in members] == [4, 4, 4, 4]
+    assert [member.computed_resource_claim.ram for member in members] == [
+        2 * TABLE_RAM
+    ] * 4
