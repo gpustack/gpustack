@@ -53,10 +53,6 @@ _PLE_TENSOR_HINT_RE = re.compile(r"(?:^|\.)ple\.ple_embedding\.ngram_embedding(?
 _FLASH_ENGRAM_TENSOR_HINT_RE = re.compile(
     r"(?:^|\.)engram(?:_layer)?\.multi_head_embedding\."
 )
-_FLASH_ENGRAM_ARCHITECTURES = {
-    "HYV4FlashForCausalLM",
-    "HYV4FlashVLForConditionalGeneration",
-}
 _FLOAT_TENSOR_BYTES = {"F16": 2, "BF16": 2, "F32": 4}
 WEIGHT_HEADER_TIMEOUT = 15
 
@@ -123,18 +119,11 @@ def detect_lookup_table_kind_from_config(config: Any) -> Optional[LookupTableKin
     return kind
 
 
-def _supports_dp_shared_memory(config: Any, tensors: Optional[Dict[str, Any]]) -> bool:
-    """Whether the model supports sharing CPU-offloaded tables across local DP ranks.
-
-    vLLM Flash Engram architectures (HYV4Flash) prohibit dp_shared_memory and
-    keep one independent table copy per local DP replica.
-    """
+def _supports_dp_shared_memory(tensors: Optional[Dict[str, Any]]) -> bool:
+    """Whether CPU-offloaded tables can be assumed shared across local DP ranks."""
     if tensors and any(
         _FLASH_ENGRAM_TENSOR_HINT_RE.search(name) is not None for name in tensors
     ):
-        return False
-    architectures = _get(config, "architectures") or []
-    if any(arch in _FLASH_ENGRAM_ARCHITECTURES for arch in architectures):
         return False
     return True
 
@@ -634,7 +623,7 @@ def _finalize_lookup_estimate(  # noqa: C901
     headers_checked: bool,
     backend_family: str,
 ) -> LookupTableEstimate:
-    dp_shared = _supports_dp_shared_memory(config, tensors)
+    dp_shared = _supports_dp_shared_memory(tensors)
     try:
         offload_mode, disabled_reason = _resolve_offload_mode(
             model, kind, config, backend_family=backend_family
