@@ -73,7 +73,8 @@ class WorkerSyncer:
             to_probe = [
                 worker
                 for worker in all_workers
-                if not worker.state.is_provisioning
+                if worker.deleted_at is None
+                and not worker.state.is_provisioning
                 and not _is_in_unreachable_startup_grace(worker, now)
             ]
         elif self._should_probe_unreachable_recovery():
@@ -191,7 +192,13 @@ class WorkerSyncer:
     def _select_recovery_probe_batch(self, workers: list[Worker]) -> list[Worker]:
         """Select up to _AUTO_UNREACHABLE_THRESHOLD unreachable workers round-robin."""
         candidates = sorted(
-            (w for w in workers if not w.state.is_provisioning and w.unreachable),
+            (
+                w
+                for w in workers
+                if w.deleted_at is None
+                and not w.state.is_provisioning
+                and w.unreachable
+            ),
             key=lambda w: w.id or 0,
         )
         limit = self._AUTO_UNREACHABLE_THRESHOLD

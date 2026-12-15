@@ -110,6 +110,8 @@ class WorkerManager:
                     "local OTLP trace proxy to refresh their trace credentials."
                 )
             self._prepare_clients(token)
+            set_worker_name(self._cfg.data_dir, worker_registerred.name)
+            set_legacy_uuid(self._cfg.data_dir, worker_registerred.worker_uuid)
             self._registration_idempotency_key = None
             return self._clientset, worker_registerred.worker_config
         except Exception as e:
@@ -160,8 +162,6 @@ class WorkerManager:
             logger.info(
                 f"Worker {created.name} registered with worker_id {created.id}."
             )
-            set_worker_name(self._cfg.data_dir, created.name)
-            set_legacy_uuid(self._cfg.data_dir, created.worker_uuid)
             return created
         finally:
             # The registration client is single-use. Close it so its pooled

@@ -186,6 +186,14 @@ async def test_auto_mode_recovery_probes_are_capped_and_rotate_round_robin(monke
         )
         worker.compute_state()
         all_workers.append(worker)
+    soft_deleted = _make_worker(
+        999,
+        state=WorkerStateEnum.UNREACHABLE,
+        unreachable=True,
+        heartbeat_time=now,
+    )
+    soft_deleted.deleted_at = now
+    all_workers.append(soft_deleted)
 
     probed_per_cycle = []
     current_cycle = []

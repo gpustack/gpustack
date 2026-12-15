@@ -381,7 +381,6 @@ class Worker:
                 self._config.system_default_container_registry,
             )
 
-            self._serve_manager._inference_backend_manager = inference_backend_manager
             run_periodically_in_thread(
                 self._serve_manager.sync_model_instances_state,
                 envs.MODEL_INSTANCE_HEALTH_CHECK_INTERVAL,

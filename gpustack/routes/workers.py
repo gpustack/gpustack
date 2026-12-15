@@ -624,50 +624,12 @@ def filter_workers_by_fields(
     return to_return
 
 
-def get_existing_worker(
-    cluster_id: int, worker_in: WorkerCreate, workers: List[Worker]
-) -> Optional[Worker]:
-    static_fields = {
-        "deleted_at": None,
-        "cluster_id": cluster_id,
-    }
-
-    if worker_in.name == "":
-        return None
-
-    # find existing worker by external_id or worker_uuid
-    for field in ["external_id", "worker_uuid"]:
-        value = getattr(worker_in, field, None)
-        if value is None:
-            continue
-        fields = {**static_fields, field: value}
-        existing_worker = next(iter(filter_workers_by_fields(workers, fields)), None)
-        if existing_worker is not None:
-            return existing_worker
-
-    # find existing worker by name
-    if worker_in.labels and worker_in.labels.get("gpustack.existence-check"):
-        fields = {"name": worker_in.name}
-        existing_worker = next(iter(filter_workers_by_fields(workers, fields)), None)
-        if existing_worker is not None:
-            if existing_worker.cluster_id != cluster_id:
-                raise AlreadyExistsException(
-                    message=(
-                        f"Worker with name '{worker_in.name}' already exists "
-                        "in another cluster."
-                    )
-                )
-            return existing_worker
-
-    return None
-
-
 def check_existing_worker_ownership(user: Principal, existing_worker: Optional[Worker]):
     """A re-registration may only update the caller's own worker record.
 
-    ``get_existing_worker`` matches caller-supplied keys (external_id,
-    worker_uuid, name + the self-reported existence-check label); none of
-    them proves the matched record belongs to the caller, so a worker
+    ``_find_existing_worker_for_registration`` matches caller-supplied keys
+    (external_id, worker_uuid, name + the self-reported existence-check label);
+    none of them proves the matched record belongs to the caller, so a worker
     credential could otherwise adopt -- and overwrite -- any record it can
     name. Platform admins, server tokens and cluster credentials keep
     cross-worker authority (their scope was resolved beforehand).
@@ -713,6 +675,22 @@ class _IdempotentRegistrationCommitted(Exception):
         self.response = response
 
 
+async def _insert_worker_in_savepoint(
+    session: AsyncSession, to_create: Worker
+) -> Worker:
+    """Insert a worker inside a nested savepoint so IntegrityError rolls back
+    only the savepoint rather than the outer transaction."""
+    obj = Worker.convert_without_saving(to_create)
+    async with session.begin_nested():
+        session.add(obj)
+        await session.flush(obj._get_flush_targets(session))
+    Worker._publish_event_after_commit(session, EventType.CREATED, obj)
+    if session.is_active:
+        await obj._refresh_related_objects(session)
+    await Worker._invalidate_cached_all()
+    return obj
+
+
 async def retry_create_worker(
     session: AsyncSession,
     to_create: Worker,
@@ -726,8 +704,7 @@ async def retry_create_worker(
     if not allow_rename:
         to_create.labels["worker-name"] = to_create.name
         try:
-            async with session.begin_nested():
-                return await Worker.create(session, to_create, auto_commit=False)
+            return await _insert_worker_in_savepoint(session, to_create)
         except IntegrityError:
             raise AlreadyExistsException(
                 message=f"Worker with name '{to_create.name}' already exists."
@@ -754,9 +731,7 @@ async def retry_create_worker(
             )
             to_create.name = current_name
             to_create.labels["worker-name"] = current_name
-            async with session.begin_nested():
-                new_worker = await Worker.create(session, to_create, auto_commit=False)
-            return new_worker
+            return await _insert_worker_in_savepoint(session, to_create)
         except IntegrityError:
             if to_create.registration_idempotency_key:
                 replayed = await _lookup_idempotent_registration(
@@ -1017,7 +992,13 @@ def _build_worker_registration_public(
 def _worker_token_has_active_api_key(
     worker: Worker, principal: Optional[Principal]
 ) -> bool:
-    if not worker.token or principal is None or not principal.api_keys:
+    if (
+        not worker.token
+        or principal is None
+        or principal.deleted_at is not None
+        or not principal.is_active
+        or not principal.api_keys
+    ):
         return False
     parts = worker.token.split("_", 2)
     if len(parts) != 3 or not parts[1]:

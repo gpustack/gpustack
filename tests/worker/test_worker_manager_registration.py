@@ -76,7 +76,7 @@ async def test_register_worker_closes_registration_client(
 @pytest.mark.asyncio
 @pytest.mark.parametrize('worker_version', ['2.3.1', '2.3.0'])
 async def test_version_mismatch_warns_and_continues_registration(
-    monkeypatch, caplog, worker_version
+    monkeypatch, caplog, tmp_path, worker_version
 ):
     manager = worker_manager.WorkerManager.__new__(worker_manager.WorkerManager)
     manager._cfg = SimpleNamespace(get_server_url=lambda: 'https://server.example')
@@ -94,7 +94,7 @@ async def test_version_mismatch_warns_and_continues_registration(
     monkeypatch.setattr(manager, '_register_worker', register)
     monkeypatch.setattr(manager, '_prepare_clients', Mock())
     monkeypatch.setattr(worker_manager, 'write_worker_token', Mock())
-    manager._cfg.data_dir = '/unused'
+    manager._cfg.data_dir = str(tmp_path)
     manager._clientset = object()
 
     await manager.check_server_version()
@@ -204,7 +204,9 @@ async def test_register_retains_idempotency_key_when_local_token_write_fails(
     after the server already committed, the retry reuses the same idempotency
     key so the server replays the committed worker."""
     manager = worker_manager.WorkerManager.__new__(worker_manager.WorkerManager)
-    manager._cfg = config.model_copy(update={"data_dir": str(tmp_path)})
+    manager._cfg = config.model_copy(
+        update={"data_dir": str(tmp_path), "worker_name": None}
+    )
     manager._is_embedded = False
     manager._collector = Mock()
     manager._collector.timed_collect.return_value = SimpleNamespace(
@@ -222,9 +224,11 @@ async def test_register_retains_idempotency_key_when_local_token_write_fails(
     manager._clientset = object()
 
     seen_keys = []
+    seen_names = []
 
-    async def create_async(_payload, idempotency_key=None):
+    async def create_async(payload, idempotency_key=None):
         seen_keys.append(idempotency_key)
+        seen_names.append(payload.name)
         return _registration_public()
 
     registration_client = Mock(spec=worker_manager.WorkerRegistrationClient)
@@ -254,3 +258,4 @@ async def test_register_retains_idempotency_key_when_local_token_write_fails(
     assert len(seen_keys) == 3
     assert seen_keys[0] == seen_keys[1]
     assert seen_keys[2] != seen_keys[1]
+    assert seen_names == ["", "", "worker-1"]

@@ -2,14 +2,13 @@ import asyncio
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock
 
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 import pytest
 import pytest_asyncio
 from sqlalchemy import event
-from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import create_async_engine
 from sqlmodel.ext.asyncio.session import AsyncSession
 
@@ -54,8 +53,9 @@ def _payload(name="perf-worker-1", cluster_id=100, hostname="node-1", labels=Non
     ).model_dump(mode="json")
 
 
-def _create_sqlite_engine():
-    engine = create_async_engine("sqlite+aiosqlite://")
+def _create_sqlite_engine(db_path=None):
+    url = f"sqlite+aiosqlite:///{db_path}" if db_path else "sqlite+aiosqlite://"
+    engine = create_async_engine(url)
 
     @event.listens_for(engine.sync_engine, "connect")
     def _set_sqlite_isolation_level(dbapi_connection, _connection_record):
@@ -69,10 +69,10 @@ def _create_sqlite_engine():
 
 
 @pytest_asyncio.fixture
-async def db_reg_env(monkeypatch):
+async def db_reg_env(monkeypatch, tmp_path):
     """Real SQLite-backed registration environment for testing cross-replica
     durable idempotency, savepoints, soft-deletes, and conflict semantics."""
-    engine = _create_sqlite_engine()
+    engine = _create_sqlite_engine(tmp_path / "reg.db")
     async with engine.begin() as conn:
         for table in (
             Principal.__table__,
@@ -672,42 +672,91 @@ async def test_explicit_name_sets_worker_name_label_and_rejects_duplicates():
 
 
 @pytest.mark.asyncio
-async def test_retry_create_worker_recovers_from_integrity_error_with_savepoint():
-    """Auto-named worker collisions roll back only the nested savepoint and
-    succeed with the next suffix."""
-    session = AsyncMock()
-    nested_cm = AsyncMock()
-    session.begin_nested = MagicMock(return_value=nested_cm)
+async def test_retry_create_worker_recovers_from_integrity_error_with_savepoint(
+    db_reg_env,
+):
+    """Auto-named worker collisions roll back only the nested savepoint without
+    discarding earlier writes or expiring loaded ORM state in the outer
+    transaction, then succeed with the next suffix."""
+    async with AsyncSession(db_reg_env.engine, expire_on_commit=False) as session:
+        session.add(
+            Worker(
+                name="node",
+                hostname="node",
+                ip="192.0.2.1",
+                ifname="eth0",
+                port=10150,
+                worker_uuid="uuid-existing",
+                cluster_id=100,
+                labels={"worker-name": "node"},
+                status=WorkerStatus.get_default_status(),
+            )
+        )
+        await session.commit()
 
-    attempts = {"n": 0}
+    async with AsyncSession(db_reg_env.engine, expire_on_commit=False) as session:
+        cluster = await Cluster.one_by_id(session, 100)
+        outer_marker = Principal(name="outer-tx-marker", kind=PrincipalType.SYSTEM)
+        session.add(outer_marker)
+        await session.flush()
 
-    async def flaky_create(_session, source, auto_commit=False):
-        attempts["n"] += 1
-        if attempts["n"] == 1:
-            raise IntegrityError("INSERT", {}, Exception("duplicate key"))
-        return source
-
-    original_create = Worker.create
-    Worker.create = flaky_create
-    try:
-        worker = Worker(
+        colliding = Worker(
             name="node",
             hostname="node",
-            ip="192.0.2.1",
+            ip="192.0.2.2",
             ifname="eth0",
-            port=10150,
-            worker_uuid="uuid-1",
-            labels={"worker-name": "node"},
+            port=10151,
+            worker_uuid="uuid-new",
+            cluster_id=100,
+            labels={},
             status=WorkerStatus.get_default_status(),
         )
         created = await workers.retry_create_worker(
-            session, worker, related_names=set(), allow_rename=True
+            session, colliding, related_names=set(), allow_rename=True
         )
-    finally:
-        Worker.create = original_create
+        # Outer ORM state and earlier writes remain intact after savepoint rollback.
+        assert cluster.name == "cluster-100"
+        assert created.name == "node-1"
+        await session.commit()
 
-    assert created.name == "node-1"
-    assert session.begin_nested.call_count == 2
+    async with AsyncSession(db_reg_env.engine) as session:
+        marker = await Principal.one_by_field(session, "name", "outer-tx-marker")
+        worker_row = await Worker.one_by_field(session, "name", "node-1")
+        assert marker is not None
+        assert worker_row is not None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reason", ["inactive", "soft-deleted"])
+async def test_inactive_or_deleted_principal_rejects_idempotent_replay(
+    db_reg_env, reason
+):
+    """Idempotent replay rejects workers whose system principal has been
+    deactivated or soft-deleted, matching API authentication semantics."""
+    payload = _payload(name="perf-worker-principal", hostname="node-principal")
+    headers = {workers.REGISTRATION_IDEMPOTENCY_HEADER: f"key-principal-{reason}"}
+    async with AsyncClient(
+        transport=ASGITransport(app=db_reg_env.app), base_url="http://test"
+    ) as client:
+        first = await client.post("/v2/workers", json=payload, headers=headers)
+        assert first.status_code == 200, first.text
+
+        async with AsyncSession(db_reg_env.engine, expire_on_commit=False) as session:
+            worker_row = await Worker.one_by_id(session, first.json()["id"])
+            principal = await Principal.one_by_id(
+                session, worker_row.system_principal_id
+            )
+            if reason == "inactive":
+                principal.is_active = False
+            else:
+                principal.deleted_at = datetime.now(timezone.utc)
+            session.add(principal)
+            await session.commit()
+
+        workers._registration_inflight.clear()
+        replayed = await client.post("/v2/workers", json=payload, headers=headers)
+
+    assert replayed.status_code == 403, replayed.text
 
 
 @pytest.mark.asyncio
