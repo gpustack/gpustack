@@ -1,5 +1,6 @@
 import os
 import logging
+import uuid
 from typing import Optional, Tuple
 
 import httpx
@@ -55,6 +56,7 @@ class WorkerManager:
         self._cfg = cfg
         self._collector = collector
         self.trace_proxy_enabled = False
+        self._registration_idempotency_key: Optional[str] = None
         worker_token = read_worker_token(self._cfg.data_dir)
         if worker_token:
             self._prepare_clients(worker_token)
@@ -83,12 +85,20 @@ class WorkerManager:
         except Exception as e:
             logger.error(f"Failed to update worker status: {e}")
 
+    def _get_registration_idempotency_key(self) -> str:
+        key = getattr(self, "_registration_idempotency_key", None)
+        if not key:
+            key = str(uuid.uuid4())
+            self._registration_idempotency_key = key
+        return key
+
     async def register_with_server(
         self,
     ) -> Tuple[ClientSet, Optional[PredefinedConfigNoDefaults]]:
         # always re-register the worker and retrive the token and config
         try:
             worker_registerred = await self._register_worker()
+            self._registration_idempotency_key = None
             token = worker_registerred.token
             self.trace_proxy_enabled = bool(
                 getattr(worker_registerred, "trace_proxy_enabled", False)
@@ -103,7 +113,8 @@ class WorkerManager:
             self._prepare_clients(token)
             return self._clientset, worker_registerred.worker_config
         except Exception as e:
-            logger.error(f"Failed to register worker: {e}")
+            detail = str(e) or type(e).__name__
+            logger.error(f"Failed to register worker: {detail}")
             raise
 
     async def _register_worker(self) -> WorkerRegistrationPublic:
@@ -142,7 +153,10 @@ class WorkerManager:
                     "worker_version": resolve_version_info()[0],
                 }
             )
-            created = await self._registration_client.create_async(to_register)
+            created = await self._registration_client.create_async(
+                to_register,
+                idempotency_key=self._get_registration_idempotency_key(),
+            )
             logger.info(
                 f"Worker {created.name} registered with worker_id {created.id}."
             )

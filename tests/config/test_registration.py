@@ -1,10 +1,12 @@
+from gpustack import envs
 from gpustack.config import registration
 
 
 class _FakeClientSet:
-    def __init__(self, *, base_url, api_key):
+    def __init__(self, *, base_url, api_key, timeout=None):
         self.base_url = base_url
         self.api_key = api_key
+        self.timeout = timeout
         self.http_client = object()
 
 
@@ -76,3 +78,4 @@ def test_standard_api_key_is_unchanged(monkeypatch, tmp_path):
     client = _registration_client(monkeypatch, tmp_path, token)
 
     assert client.api_key == token
+    assert client.timeout == envs.WORKER_REGISTRATION_TIMEOUT

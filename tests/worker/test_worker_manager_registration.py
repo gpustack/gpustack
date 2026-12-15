@@ -137,3 +137,60 @@ async def test_register_warns_once_when_worker_api_key_changes(
         assert "local OTLP trace proxy" in caplog.text
         assert previous_token not in caplog.text
     assert registration.token not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_register_reuses_idempotency_key_across_timeout_retries_and_logs_type(
+    monkeypatch, caplog, config, tmp_path
+):
+    """Retries after a registration timeout send the same idempotency key, log
+    the exception class name when str(e) is empty, and reset the key after
+    success."""
+    import httpx
+
+    manager = worker_manager.WorkerManager.__new__(worker_manager.WorkerManager)
+    manager._cfg = config.model_copy(update={"data_dir": str(tmp_path)})
+    manager._is_embedded = False
+    manager._collector = Mock()
+    manager._collector.timed_collect.return_value = SimpleNamespace(
+        model_dump=lambda: {
+            "hostname": "worker-host",
+            "ip": "127.0.0.1",
+            "ifname": "eth0",
+            "port": 10100,
+            "worker_uuid": "",
+            "status": WorkerStatus.get_default_status().model_dump(),
+        }
+    )
+    monkeypatch.setattr(worker_manager, "ensure_server_tls_trust", AsyncMock())
+    monkeypatch.setattr(manager, "_prepare_clients", Mock())
+    manager._clientset = object()
+
+    seen_keys = []
+    attempts = {"n": 0}
+
+    async def create_async(_payload, idempotency_key=None):
+        seen_keys.append(idempotency_key)
+        attempts["n"] += 1
+        if attempts["n"] == 1:
+            raise httpx.ReadTimeout("")
+        return _registration_public()
+
+    registration_client = Mock(spec=worker_manager.WorkerRegistrationClient)
+    registration_client.create_async = AsyncMock(side_effect=create_async)
+    registration_client.aclose = AsyncMock()
+    monkeypatch.setattr(
+        worker_manager, "registration_client", Mock(return_value=registration_client)
+    )
+
+    with pytest.raises(httpx.ReadTimeout):
+        await manager.register_with_server()
+    assert "Failed to register worker: ReadTimeout" in caplog.text
+
+    await manager.register_with_server()
+    await manager.register_with_server()
+
+    assert len(seen_keys) == 3
+    assert seen_keys[0] is not None
+    assert seen_keys[0] == seen_keys[1]
+    assert seen_keys[2] != seen_keys[1]

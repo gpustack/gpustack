@@ -5,6 +5,7 @@ import uuid
 import logging
 import asyncio
 from typing import Annotated, Optional, List, Dict, Any, Set, Tuple
+from cachetools import TTLCache
 from sqlalchemy import or_
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
@@ -21,6 +22,7 @@ from gpustack.mixins.immutable import allow_immutable_field_update
 from gpustack.api.exceptions import (
     AlreadyExistsException,
     ConflictException,
+    HTTPException,
     InternalServerErrorException,
     NotFoundException,
     ForbiddenException,
@@ -102,8 +104,14 @@ logger = logging.getLogger(__name__)
 
 
 # Semaphore for creating workers to prevent db contention
-# FIXME: replace with an optimized implementation
 create_worker_semaphore = asyncio.Semaphore(10)
+# Bound concurrent off-loop Argon2 hashes to cap memory overhead during bursts
+_worker_hash_semaphore = asyncio.Semaphore(8)
+
+REGISTRATION_IDEMPOTENCY_HEADER = "X-Idempotency-Key"
+_MAX_REGISTRATION_IDEMPOTENCY_KEY_LEN = 128
+_registration_idempotency_cache: TTLCache = TTLCache(maxsize=2048, ttl=300)
+_registration_inflight: Dict[Tuple, asyncio.Future] = {}
 
 
 def to_worker_public(
@@ -712,16 +720,34 @@ def find_available_worker_name(
 
 
 async def retry_create_worker(
-    session: AsyncSession, to_create: Worker, workers: List[Worker]
+    session: AsyncSession,
+    to_create: Worker,
+    workers: Optional[List[Worker]] = None,
+    *,
+    related_names: Optional[Set[str]] = None,
+    allow_rename: bool = True,
 ) -> Worker:
-    related_workers = filter_workers_by_fields(
-        workers,
-        fields={
-            "deleted_at": None,
-        },
-        fuzzy_fields={"name": to_create.name},
-    )
-    related_names = set(worker.name for worker in related_workers)
+    if not allow_rename:
+        try:
+            async with session.begin_nested():
+                return await Worker.create(session, to_create, auto_commit=False)
+        except IntegrityError:
+            raise AlreadyExistsException(
+                message=f"Worker with name '{to_create.name}' already exists."
+            )
+
+    if related_names is None:
+        related_workers = filter_workers_by_fields(
+            workers or [],
+            fields={
+                "deleted_at": None,
+            },
+            fuzzy_fields={"name": to_create.name},
+        )
+        related_names = set(worker.name for worker in related_workers)
+    else:
+        related_names = set(related_names)
+
     original_name = to_create.name
     current_name = to_create.name
     for i in range(5):
@@ -731,7 +757,8 @@ async def retry_create_worker(
             )
             to_create.name = current_name
             to_create.labels["worker-name"] = current_name
-            new_worker = await Worker.create(session, to_create, auto_commit=False)
+            async with session.begin_nested():
+                new_worker = await Worker.create(session, to_create, auto_commit=False)
             return new_worker
         except IntegrityError:
             logger.warning(
@@ -852,7 +879,9 @@ async def _persist_worker_registration(
     to_create_principal: Optional[Principal],
     existing_principal: Optional[Principal],
     to_create_apikey: Optional[ApiKey],
-    all_workers: List[Worker],
+    all_workers: Optional[List[Worker]] = None,
+    related_names: Optional[Set[str]] = None,
+    allow_rename: bool = True,
     cluster: Cluster,
 ) -> Worker:
     if existing_worker is not None:
@@ -873,7 +902,13 @@ async def _persist_worker_registration(
             )
         worker = existing_worker
     else:
-        worker = await retry_create_worker(session, new_worker, all_workers)
+        worker = await retry_create_worker(
+            session,
+            new_worker,
+            all_workers,
+            related_names=related_names,
+            allow_rename=allow_rename,
+        )
     created_principal = None
     if to_create_principal is not None:
         created_principal = await Principal.create(
@@ -922,27 +957,179 @@ async def _registration_instances(session, worker):
         return result.all()
 
 
-@router.post("", response_model=WorkerRegistrationPublic)
-async def create_worker(user: CurrentUserDep, worker_in: WorkerCreate):
-    cluster_id = _resolve_create_worker_cluster_id(user, worker_in)
+async def _hash_secret_key(secret_key: str) -> str:
+    async with _worker_hash_semaphore:
+        return await asyncio.to_thread(get_secret_hash, secret_key)
+
+
+def _extract_registration_idempotency_key(
+    request: Optional[Request],
+    cluster_id: int,
+    user: Principal,
+    worker_in: WorkerCreate,
+) -> Optional[Tuple]:
+    if request is None:
+        return None
+    raw_key = request.headers.get(REGISTRATION_IDEMPOTENCY_HEADER)
+    if not raw_key:
+        return None
+    key = raw_key.strip()
+    if not key or len(key) > _MAX_REGISTRATION_IDEMPOTENCY_KEY_LEN:
+        return None
+    return (
+        cluster_id,
+        getattr(user, "id", None),
+        is_server_token_principal(user),
+        worker_in.name,
+        key,
+    )
+
+
+def _invalidate_registration_idempotency_cache(worker_id: int) -> None:
+    stale_keys = [
+        key
+        for key, cached in list(_registration_idempotency_cache.items())
+        if cached.id == worker_id
+    ]
+    for key in stale_keys:
+        _registration_idempotency_cache.pop(key, None)
+
+
+async def _find_existing_worker_for_registration(
+    session: AsyncSession, cluster_id: int, worker_in: WorkerCreate
+) -> Optional[Worker]:
+    if worker_in.name == "":
+        return None
+
+    if worker_in.external_id is not None:
+        existing_worker = await Worker.one_by_fields(
+            session,
+            {
+                "deleted_at": None,
+                "cluster_id": cluster_id,
+                "external_id": worker_in.external_id,
+            },
+        )
+        if existing_worker is not None:
+            return existing_worker
+
+    if worker_in.worker_uuid:
+        existing_worker = await Worker.one_by_fields(
+            session,
+            {
+                "deleted_at": None,
+                "cluster_id": cluster_id,
+                "worker_uuid": worker_in.worker_uuid,
+            },
+        )
+        if existing_worker is not None:
+            return existing_worker
+
+    if worker_in.labels and worker_in.labels.get("gpustack.existence-check"):
+        existing_worker = await Worker.one_by_fields(
+            session,
+            {
+                "deleted_at": None,
+                "name": worker_in.name,
+            },
+        )
+        if existing_worker is not None:
+            if existing_worker.cluster_id != cluster_id:
+                raise AlreadyExistsException(
+                    message=(
+                        f"Worker with name '{worker_in.name}' already exists "
+                        "in another cluster."
+                    )
+                )
+            return existing_worker
+
+    return None
+
+
+async def _check_worker_name_conflict_in_db(
+    session: AsyncSession, name: str, existing_id: Optional[int] = None
+) -> None:
+    if name == "":
+        if existing_id is not None:
+            raise InvalidException(message="worker name cannot be empty")
+        return
+
+    statement = select(Worker.id).where(
+        Worker.deleted_at.is_(None),
+        Worker.name == name,
+    )
+    if existing_id is not None:
+        statement = statement.where(Worker.id != existing_id)
+    result = await session.exec(statement.limit(1))
+    if result.first() is not None:
+        raise AlreadyExistsException(
+            message=f"Worker with name '{name}' already exists."
+        )
+
+
+async def _find_related_worker_names(session: AsyncSession, base_name: str) -> Set[str]:
+    if not base_name:
+        return set()
+    statement = select(Worker.name).where(
+        Worker.deleted_at.is_(None),
+        Worker.name.startswith(base_name, autoescape=True),
+    )
+    result = await session.exec(statement)
+    return set(result.all())
+
+
+async def _discover_registration_state(
+    session: AsyncSession,
+    user: Principal,
+    cluster_id: int,
+    worker_in: WorkerCreate,
+) -> Tuple[Optional[Worker], Optional[Set[str]]]:
+    existing_worker = await _find_existing_worker_for_registration(
+        session, cluster_id, worker_in
+    )
+    check_existing_worker_ownership(user, existing_worker)
+    await _check_worker_name_conflict_in_db(
+        session,
+        worker_in.name,
+        existing_id=existing_worker.id if existing_worker else None,
+    )
+    if existing_worker is None and worker_in.external_id is not None:
+        # avoid creating a worker with a non-existent external_id
+        raise NotFoundException(
+            message=f"worker with external_id {worker_in.external_id} not found"
+        )
+    related_names: Optional[Set[str]] = None
+    if existing_worker is None and worker_in.name == "":
+        related_names = await _find_related_worker_names(session, worker_in.hostname)
+    return existing_worker, related_names
+
+
+async def _execute_create_worker(
+    user: Principal,
+    worker_in: WorkerCreate,
+    cluster_id: int,
+    request: Optional[Request] = None,
+) -> WorkerRegistrationPublic:
     async with create_worker_semaphore:
+        if request is not None and await request.is_disconnected():
+            raise asyncio.CancelledError()
+
         # End discovery before locking the Worker so MySQL repeatable reads
         # include assignments committed before that lock was acquired.
         async with async_session() as session:
-            all_workers = await Worker.all_by_fields(session, {"deleted_at": None})
-        async with async_session() as session:
-            existing_worker = get_existing_worker(cluster_id, worker_in, all_workers)
-            check_existing_worker_ownership(user, existing_worker)
-            check_worker_name_conflict(
-                worker_in.name,
-                all_workers,
-                existing_id=existing_worker.id if existing_worker else None,
+            existing_worker, related_names = await _discover_registration_state(
+                session, user, cluster_id, worker_in
             )
-            if existing_worker is None and worker_in.external_id is not None:
-                # avoid creating a worker with a non-existent external_id
-                raise NotFoundException(
-                    message=f"worker with external_id {worker_in.external_id} not found"
-                )
+
+        hashed_suffix = secrets.token_hex(6)
+        access_key = generate_access_key()
+        secret_key = generate_secret_key()
+        new_token = f"{API_KEY_PREFIX}_{access_key}_{secret_key}"
+        hashed_secret_key = (
+            await _hash_secret_key(secret_key) if existing_worker is None else None
+        )
+
+        async with async_session() as session:
             if existing_worker is not None:
                 existing_worker = await Worker.one_by_id(
                     session, existing_worker.id, for_update=True, refresh=True
@@ -968,11 +1155,6 @@ async def create_worker(user: CurrentUserDep, worker_in: WorkerCreate):
 
             worker_config = _build_worker_config_dict(cluster)
 
-            hashed_suffix = secrets.token_hex(6)
-            access_key = generate_access_key()
-            secret_key = generate_secret_key()
-            new_token = f"{API_KEY_PREFIX}_{access_key}_{secret_key}"
-
             new_worker = update_worker_data(
                 worker_in,
                 existing=existing_worker,
@@ -983,7 +1165,7 @@ async def create_worker(user: CurrentUserDep, worker_in: WorkerCreate):
                 token=new_token,
             )
             if new_worker.worker_uuid == "":
-                new_worker.worker_uuid = retry_create_unique_worker_uuid(all_workers)
+                new_worker.worker_uuid = str(uuid.uuid4())
 
             to_create_principal = (
                 Principal(
@@ -994,11 +1176,13 @@ async def create_worker(user: CurrentUserDep, worker_in: WorkerCreate):
                 else None
             )
             existing_api_key = _existing_api_key(existing_principal)
+            if existing_api_key is None and hashed_secret_key is None:
+                hashed_secret_key = await _hash_secret_key(secret_key)
             to_create_apikey = (
                 ApiKey(
                     name=f'{system_name_prefix}-{hashed_suffix}',
                     access_key=access_key,
-                    hashed_secret_key=get_secret_hash(secret_key),
+                    hashed_secret_key=hashed_secret_key,
                     secret_key_digest=new_secret_key_digest(
                         secret_key=secret_key, is_custom=False, access_key=access_key
                     ),
@@ -1016,7 +1200,8 @@ async def create_worker(user: CurrentUserDep, worker_in: WorkerCreate):
                     to_create_principal=to_create_principal,
                     existing_principal=existing_principal,
                     to_create_apikey=to_create_apikey,
-                    all_workers=all_workers,
+                    related_names=related_names,
+                    allow_rename=(worker_in.name == ""),
                     cluster=cluster,
                 )
                 worker_dump = worker.model_dump()
@@ -1029,11 +1214,61 @@ async def create_worker(user: CurrentUserDep, worker_in: WorkerCreate):
                     global_config and global_config.get_trace_ingest_url()
                 )
                 return WorkerRegistrationPublic.model_validate(worker_dump)
+            except HTTPException:
+                await session.rollback()
+                raise
             except Exception as e:
                 await session.rollback()
                 raise InternalServerErrorException(
                     message=f"Failed to create worker: {e}"
                 )
+
+
+@router.post("", response_model=WorkerRegistrationPublic)
+async def create_worker(
+    user: CurrentUserDep, worker_in: WorkerCreate, request: Request = None
+):
+    cluster_id = _resolve_create_worker_cluster_id(user, worker_in)
+    idempotency_key = _extract_registration_idempotency_key(
+        request, cluster_id, user, worker_in
+    )
+    if idempotency_key is None:
+        return await _execute_create_worker(user, worker_in, cluster_id, request)
+
+    while True:
+        cached = _registration_idempotency_cache.get(idempotency_key)
+        if cached is not None:
+            return cached.model_copy(deep=True)
+
+        inflight = _registration_inflight.get(idempotency_key)
+        if inflight is not None:
+            result, exc, cancelled = await asyncio.shield(inflight)
+            if cancelled:
+                continue
+            if exc is not None:
+                raise exc
+            return result.model_copy(deep=True)
+
+        future = asyncio.get_running_loop().create_future()
+        _registration_inflight[idempotency_key] = future
+        try:
+            result = await _execute_create_worker(user, worker_in, cluster_id, request)
+        except asyncio.CancelledError:
+            _registration_inflight.pop(idempotency_key, None)
+            if not future.done():
+                future.set_result((None, None, True))
+            raise
+        except Exception as exc:
+            _registration_inflight.pop(idempotency_key, None)
+            if not future.done():
+                future.set_result((None, exc, False))
+            raise
+        else:
+            _registration_idempotency_cache[idempotency_key] = result
+            _registration_inflight.pop(idempotency_key, None)
+            if not future.done():
+                future.set_result((result, None, False))
+            return result.model_copy(deep=True)
 
 
 @router.put("/{id}", response_model=WorkerPublic)
@@ -1082,6 +1317,7 @@ async def delete_worker(
     assert_resource_visible(ctx, worker, not_found_message="worker not found")
     assert_org_owned_writable(ctx, worker, resource_label="worker")
     worker_uuid = worker.worker_uuid
+    worker_id = worker.id
     try:
         soft = worker.external_id is not None
         await WorkerService(session).delete(worker, soft=soft)
@@ -1089,6 +1325,9 @@ async def delete_worker(
         raise
     except Exception as e:
         raise InternalServerErrorException(message=f"Failed to delete worker: {e}")
+
+    if worker_id is not None:
+        _invalidate_registration_idempotency_cache(worker_id)
 
     # The deleted worker's tunnel keeps its CIDR claims reserved until its
     # socket reports a disconnect, which a half-open tunnel may never do.

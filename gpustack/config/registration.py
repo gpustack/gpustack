@@ -2,6 +2,7 @@ import os
 import time
 from cachetools import TTLCache, cached
 from typing import Optional
+from gpustack import envs
 from gpustack.client import ClientSet
 from gpustack.client.worker_manager_clients import (
     WorkerRegistrationClient,
@@ -54,6 +55,7 @@ def registration_client(
     server_url: str,
     registration_token: Optional[str] = None,
     wait_token_file: bool = False,
+    timeout: Optional[float] = None,
 ) -> WorkerRegistrationClient:
     # if token exists, skip registration
     if registration_token is None and wait_token_file:
@@ -78,6 +80,7 @@ def registration_client(
         clientset = ClientSet(
             base_url=server_url,
             api_key=registration_token,
+            timeout=(envs.WORKER_REGISTRATION_TIMEOUT if timeout is None else timeout),
         )
         return WorkerRegistrationClient(clientset.http_client)
     raise ValueError(

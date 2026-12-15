@@ -195,10 +195,13 @@ class Worker:
 
     @tenacity.retry(
         stop=tenacity.stop_after_attempt(10),
-        wait=tenacity.wait_fixed(3),
+        wait=tenacity.wait_exponential_jitter(initial=2, max=15),
         reraise=True,
         before_sleep=lambda retry_state: logger.debug(
-            f"Retrying to get worker ID (attempt {retry_state.attempt_number}) due to: {retry_state.outcome.exception()}"
+            "Retrying to get worker ID (attempt %s) due to: %s",
+            retry_state.attempt_number,
+            str(retry_state.outcome.exception())
+            or type(retry_state.outcome.exception()).__name__,
         ),
     )
     async def _register(self):
@@ -332,7 +335,12 @@ class Worker:
         try:
             await asyncio.to_thread(self._start_trace_proxy_if_needed)
             self.log_worker_config()
-            inference_backend_manager = InferenceBackendManager(self._clientset)
+            # Start the worker HTTP server early so /healthz responds before
+            # slower backend/registry initialization finishes.
+            self._create_async_task(self._serve_apis())
+            inference_backend_manager = await asyncio.to_thread(
+                InferenceBackendManager, self._clientset
+            )
             if self._exporter_enabled:
                 # Start the runtime metrics cacher.
                 _runtime_metrics_aggregator = RuntimeMetricsAggregator(
@@ -361,14 +369,12 @@ class Worker:
                 envs.WORKER_STATUS_SYNC_INTERVAL,
             )
 
-            # Start the worker server to expose APIs.
-            self._create_async_task(self._serve_apis())
-
             # Start InferenceBackend listener to cache backend data
             self._create_async_task(inference_backend_manager.start_listener())
-            # Trigger cache refresh
-            registration.determine_default_registry(
-                self._config.system_default_container_registry
+            # Trigger cache refresh off the event loop so it does not stall /healthz
+            await asyncio.to_thread(
+                registration.determine_default_registry,
+                self._config.system_default_container_registry,
             )
 
             self._serve_manager._inference_backend_manager = inference_backend_manager
