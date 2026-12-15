@@ -17,7 +17,8 @@ annotations:
     - name: GitHub
       url: https://github.com/gpustack/gpustack
 dependencies:
-  # Local chart preserves the GPUStack mirror image paths.
+  # Checked in as unpacked source so the GPUStack mirror image paths keep
+  # working; charts/higress-core/GPUSTACK-PATCHES.md lists the edits.
   - name: higress-core
     version: "2.2.8"
     condition: higress-core.enabled
