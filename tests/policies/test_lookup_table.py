@@ -3290,28 +3290,38 @@ async def test_auto_pcp_managed_lb_skips_invalid_projected_group_without_raising
 
 @pytest.mark.asyncio
 async def test_plain_model_uses_index_only_probe_without_scanning_shards(tmp_path):
-    """Plain models never scan unindexed shards or non-matching indexed shards."""
+    """Plain models never parse unindexed shards or non-matching indexed shards."""
+    from gpustack.utils import hub
+
     plain_config = SimpleNamespace(
         architectures=["Qwen3MoeForCausalLM"],
         num_attention_heads=16,
         max_position_embeddings=32768,
     )
 
-    # 1. Unindexed plain model: corrupt shard would raise if opened.
+    # 1. Unindexed plain model: shard headers must not be parsed.
     unindexed = tmp_path / "unindexed"
     unindexed.mkdir()
-    (unindexed / "model-00001.safetensors").write_bytes(b"corrupt")
+    _write_fake_safetensors(
+        unindexed / "model-00001.safetensors",
+        {"model.layers.0.mlp.weight": {"dtype": "BF16", "data_offsets": [0, 8]}},
+    )
     m_unindexed = model(source=SourceEnum.LOCAL_PATH, local_path=str(unindexed))
     m_unindexed.huggingface_repo_id = None
-    assert (
-        await estimate_offloaded_lookup_tables(m_unindexed, plain_config)
-        == LookupTableEstimate()
-    )
+    with patch.object(hub, "_parse_safetensors_header") as parse_header:
+        assert (
+            await estimate_offloaded_lookup_tables(m_unindexed, plain_config)
+            == LookupTableEstimate()
+        )
+        parse_header.assert_not_called()
 
-    # 2. Indexed plain model: index has no lookup tensors, so shard is never opened.
+    # 2. Indexed plain model: index has no lookup tensors, so shard headers are never parsed.
     indexed = tmp_path / "indexed"
     indexed.mkdir()
-    (indexed / "model-00001.safetensors").write_bytes(b"corrupt")
+    _write_fake_safetensors(
+        indexed / "model-00001.safetensors",
+        {"model.layers.0.mlp.weight": {"dtype": "BF16", "data_offsets": [0, 8]}},
+    )
     (indexed / "model.safetensors.index.json").write_text(
         json.dumps(
             {"weight_map": {"model.layers.0.mlp.weight": "model-00001.safetensors"}}
@@ -3319,10 +3329,12 @@ async def test_plain_model_uses_index_only_probe_without_scanning_shards(tmp_pat
     )
     m_indexed = model(source=SourceEnum.LOCAL_PATH, local_path=str(indexed))
     m_indexed.huggingface_repo_id = None
-    assert (
-        await estimate_offloaded_lookup_tables(m_indexed, plain_config)
-        == LookupTableEstimate()
-    )
+    with patch.object(hub, "_parse_safetensors_header") as parse_header:
+        assert (
+            await estimate_offloaded_lookup_tables(m_indexed, plain_config)
+            == LookupTableEstimate()
+        )
+        parse_header.assert_not_called()
 
 
 @pytest.mark.asyncio
