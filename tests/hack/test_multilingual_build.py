@@ -840,3 +840,21 @@ def test_new_language_workers_find_native_queries(
         assert any(
             location.startswith("user-guide/guide/") for location in matches
         ), query
+
+
+def test_parallel_build_docs_publishes_all_languages(multilingual_source):
+    output = multilingual_source / "parallel-site"
+
+    builder.build_docs(multilingual_source, destination=output, max_workers=4)
+
+    expected_titles = {
+        "en": "Cluster management",
+        "zh": "集群管理",
+        "ja": "クラスター管理",
+        "ru": "Управление кластерами",
+        "tr": "Küme yönetimi",
+    }
+    for language, title in expected_titles.items():
+        page = output / i18n.language_prefix(language) / "user-guide/guide/index.html"
+        assert page.is_file()
+        assert title in page.read_text(encoding="utf-8")
