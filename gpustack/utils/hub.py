@@ -689,6 +689,10 @@ def read_safetensors_tensors(
             index_name = _find_safetensors_index(names)
             if index_name is None:
                 return None
+            if require_index:
+                return read_repo_file_content(
+                    model, index_name, token, raise_on_error=True
+                )
             return read_repo_file_content(model, index_name, token)
 
         sessions: List[requests.Session] = []

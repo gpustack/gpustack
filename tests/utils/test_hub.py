@@ -709,3 +709,53 @@ def test_read_safetensors_no_safetensors_files_raises_and_require_index_skips_un
         read_safetensors_tensors(m_unindexed, ".engram.embed.", require_index=True)
         == {}
     )
+
+
+def test_read_safetensors_require_index_transient_error_not_cached(config, monkeypatch):
+    """A transient index read error with require_index=True raises and does not poison cache."""
+    files = {
+        "model-1.safetensors": safetensors_bytes(SHARDS["model-1.safetensors"]),
+        "model.safetensors.index.json": json.dumps(INDEX).encode(),
+    }
+    index_calls = 0
+
+    def flaky_read_index(model, file_path, token=None, *, raise_on_error=False):
+        nonlocal index_calls
+        index_calls += 1
+        assert raise_on_error is True
+        if index_calls == 1:
+            raise TimeoutError("transient index timeout")
+        return INDEX
+
+    def parse_metadata(repo_id, name):
+        return SimpleNamespace(
+            tensors={
+                tensor: SimpleNamespace(**info)
+                for tensor, info in SHARDS[name].items()
+                if tensor != "__metadata__"
+            }
+        )
+
+    monkeypatch.setattr(
+        hub,
+        "HfApi",
+        lambda token: SimpleNamespace(parse_safetensors_file_metadata=parse_metadata),
+    )
+    monkeypatch.setattr(
+        hub, "list_repo", lambda *_, **__: [{"name": n, "size": 1} for n in files]
+    )
+    monkeypatch.setattr(hub, "read_repo_file_content", flaky_read_index)
+    m = Model(
+        source=SourceEnum.HUGGING_FACE,
+        huggingface_repo_id="org/transient-require-index",
+    )
+
+    with pytest.raises(TimeoutError, match="transient index timeout"):
+        read_safetensors_tensors(m, ".engram.embed.", require_index=True)
+    assert index_calls == 1
+
+    # Retry succeeds and populates the cache; a third call hits cache.
+    assert read_safetensors_tensors(m, ".engram.embed.", require_index=True) == ENGRAM
+    assert index_calls == 2
+    assert read_safetensors_tensors(m, ".engram.embed.", require_index=True) == ENGRAM
+    assert index_calls == 2
