@@ -1027,7 +1027,7 @@ async def _find_idempotent_worker_registration(
             "registration_idempotency_key": idempotency_key,
         },
     )
-    if worker is None or not worker.token:
+    if worker is None or not worker.token or worker.system_principal_id is None:
         return None
     cluster = await Cluster.one_by_id(session, cluster_id)
     if cluster is None or cluster.deleted_at is not None:
@@ -1284,7 +1284,10 @@ async def _commit_worker_registration(
         )
         if new_worker.worker_uuid == "":
             new_worker.worker_uuid = str(uuid.uuid4())
-        if idempotency_key is not None:
+        # Only persist the creation idempotency key on initial registration so
+        # subsequent UUID-based re-registrations do not overwrite it and cause
+        # delayed initial retries to create duplicate workers.
+        if existing_worker is None and idempotency_key is not None:
             new_worker.registration_idempotency_key = idempotency_key
 
         to_create_principal = (

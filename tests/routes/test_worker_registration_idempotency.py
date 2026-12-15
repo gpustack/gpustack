@@ -7,6 +7,7 @@ from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 import pytest
 import pytest_asyncio
+from sqlalchemy import event
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import create_async_engine
 from sqlmodel.ext.asyncio.session import AsyncSession
@@ -52,11 +53,25 @@ def _payload(name="perf-worker-1", cluster_id=100, hostname="node-1", labels=Non
     ).model_dump(mode="json")
 
 
+def _create_sqlite_engine():
+    engine = create_async_engine("sqlite+aiosqlite://")
+
+    @event.listens_for(engine.sync_engine, "connect")
+    def _set_sqlite_isolation_level(dbapi_connection, _connection_record):
+        dbapi_connection.isolation_level = None
+
+    @event.listens_for(engine.sync_engine, "begin")
+    def _emit_sqlite_begin(conn):
+        conn.exec_driver_sql("BEGIN")
+
+    return engine
+
+
 @pytest_asyncio.fixture
 async def db_reg_env(monkeypatch):
     """Real SQLite-backed registration environment for testing cross-replica
     durable idempotency, savepoints, soft-deletes, and conflict semantics."""
-    engine = create_async_engine("sqlite+aiosqlite://")
+    engine = _create_sqlite_engine()
     async with engine.begin() as conn:
         for table in (
             Principal.__table__,
@@ -87,7 +102,9 @@ async def db_reg_env(monkeypatch):
     monkeypatch.setattr(workers, "async_session", session_context)
     monkeypatch.setattr(workers, "_build_worker_config_dict", lambda cluster: {})
     monkeypatch.setattr(
-        workers, "_hash_secret_key", AsyncMock(return_value="hashed-secret")
+        workers,
+        "_hash_secret_key",
+        AsyncMock(side_effect=lambda secret: f"hashed-{secret}"),
     )
     monkeypatch.setattr(workers, "get_global_config", lambda: None)
     monkeypatch.setattr(services, "delete_cache_by_key", AsyncMock())
@@ -347,6 +364,75 @@ async def test_idempotency_is_scoped_by_key_principal_and_name(
     else:
         assert second.status_code == 200, second.text
         assert second.json()["id"] != first.json()["id"]
+        async with AsyncSession(db_reg_env.engine) as session:
+            worker_rows = await Worker.all(session)
+            principal_rows = await Principal.all(session)
+            apikey_rows = await ApiKey.all(session)
+            assert len(worker_rows) == 2
+            assert all(w.system_principal_id is not None for w in worker_rows)
+            assert len({w.system_principal_id for w in worker_rows}) == 2
+            assert {w.system_principal_id for w in worker_rows} == {
+                p.id for p in principal_rows
+            }
+            assert {k.user_id for k in apikey_rows} == {p.id for p in principal_rows}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "worker_name,expected_name",
+    [("", "node-1"), ("perf-worker-1", "perf-worker-1")],
+    ids=["auto-name", "explicit-name"],
+)
+async def test_reregistration_with_new_key_preserves_initial_idempotency_key(
+    db_reg_env, worker_name, expected_name
+):
+    """A UUID-based re-registration with a new X-Idempotency-Key (K2) preserves
+    the worker's original creation idempotency key (K1), so a delayed initial
+    request carrying K1 still replays the existing worker instead of creating a
+    duplicate or returning 409."""
+    initial_payload = _payload(name=worker_name, hostname="node-1")
+    k1_headers = {workers.REGISTRATION_IDEMPOTENCY_HEADER: "key-initial-k1"}
+    k2_headers = {workers.REGISTRATION_IDEMPOTENCY_HEADER: "key-rereg-k2"}
+
+    async with AsyncClient(
+        transport=ASGITransport(app=db_reg_env.app), base_url="http://test"
+    ) as client:
+        first = await client.post(
+            "/v2/workers", json=initial_payload, headers=k1_headers
+        )
+        assert first.status_code == 200, first.text
+        first_body = first.json()
+        assert first_body["name"] == expected_name
+
+        # Worker persists worker_uuid and later re-registers with a fresh key K2.
+        rereg_payload = _payload(name=first_body["name"], hostname="node-1")
+        rereg_payload["worker_uuid"] = first_body["worker_uuid"]
+        rereg = await client.post("/v2/workers", json=rereg_payload, headers=k2_headers)
+        assert rereg.status_code == 200, rereg.text
+        assert rereg.json()["id"] == first_body["id"]
+
+        # Delayed initial request carrying K1 arrives on another replica.
+        workers._registration_inflight.clear()
+        delayed = await client.post(
+            "/v2/workers", json=initial_payload, headers=k1_headers
+        )
+
+    assert delayed.status_code == 200, delayed.text
+    delayed_body = delayed.json()
+    assert delayed_body["id"] == first_body["id"]
+    assert delayed_body["name"] == expected_name
+    assert delayed_body["worker_uuid"] == first_body["worker_uuid"]
+    assert delayed_body["token"] == first_body["token"]
+
+    async with AsyncSession(db_reg_env.engine) as session:
+        worker_rows = await Worker.all(session)
+        principal_rows = await Principal.all(session)
+        apikey_rows = await ApiKey.all(session)
+        assert len(worker_rows) == 1
+        assert worker_rows[0].system_principal_id == principal_rows[0].id
+        assert len(principal_rows) == 1
+        assert len(apikey_rows) == 1
+        assert apikey_rows[0].user_id == principal_rows[0].id
 
 
 @pytest.mark.asyncio
@@ -388,6 +474,15 @@ async def test_deleted_worker_releases_idempotency_key_and_is_not_replayed(
 
     assert second.status_code == 200, second.text
     assert second.json()["worker_uuid"] != first.json()["worker_uuid"]
+    second_access_key = second.json()["token"].split("_", 2)[1]
+    async with AsyncSession(db_reg_env.engine) as session:
+        second_row = await Worker.one_by_id(session, second.json()["id"])
+        assert second_row is not None
+        assert second_row.system_principal_id is not None
+        principal = await Principal.one_by_id(session, second_row.system_principal_id)
+        assert principal is not None
+        apikeys = await ApiKey.all_by_field(session, "user_id", principal.id)
+        assert any(k.access_key == second_access_key for k in apikeys)
 
 
 @pytest.mark.asyncio
@@ -395,7 +490,7 @@ async def test_explicit_name_sets_worker_name_label_and_rejects_duplicates():
     """Explicitly named workers always receive the built-in worker-name label
     (without mutating the caller's labels dict) and raise AlreadyExists on
     unique-name collisions rather than renaming to '<name>-1'."""
-    engine = create_async_engine("sqlite+aiosqlite://")
+    engine = _create_sqlite_engine()
     async with engine.begin() as conn:
         for table in (
             Principal.__table__,
