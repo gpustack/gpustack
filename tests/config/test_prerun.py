@@ -799,6 +799,37 @@ def test_alloy_engine_format_accepts_pd_router_runtime_logs():
         assert not multiline_re.search(line), f"multiline pattern accepted: {line!r}"
         assert not filter_re.search(line), f"engine_format filter accepted: {line!r}"
 
+    payload_drop_literal = re.search(
+        r'otelcol\.processor\.filter "engine_format"[\s\S]*?'
+        r'log\.attributes\["role"\] == "router" and '
+        r'IsMatch\(log\.body, ("(?:[^"\\]|\\.)*")\)',
+        common_config,
+    )
+    assert payload_drop_literal is not None
+    payload_drop_re = re.compile(json.loads(payload_drop_literal.group(1)))
+
+    dropped_router_payloads = [
+        (
+            '2026-12-14 07:12:09 DEBUG vllm_router_rs::routers::http::vllm_pd_router: '
+            'Prefill request payload: {"prompt":"secret user prompt"}'
+        ),
+        (
+            "\x1b[2m2026-12-14T08:06:18.484329Z\x1b[0m \x1b[34mDEBUG\x1b[0m "
+            'vllm_router_rs::routers::http::vllm_pd_router: '
+            'Decode request payload: {"messages":[{"role":"user","content":"secret"}]}'
+        ),
+    ]
+    for line in dropped_router_payloads:
+        assert filter_re.search(
+            line
+        ), f"engine_format should recognize record: {line!r}"
+        assert payload_drop_re.search(line), f"router payload filter missed: {line!r}"
+
+    for line in accepted:
+        assert not payload_drop_re.search(
+            line
+        ), f"router payload filter dropped normal log: {line!r}"
+
 
 @pytest.mark.parametrize("bootstrap_room", [0, 6_721_395_813_317_762_539, None])
 def test_sglang_pd_attempt_id_preserves_bootstrap_room(bootstrap_room):
