@@ -73,6 +73,13 @@ def client():
         yield api
 
 
+def _assert_invalid_id(response, name):
+    assert response.status_code == 422, response.text
+    error = response.json()
+    assert error["reason"] == "Invalid"
+    assert re.search(rf"\b{re.escape(name)}\b", error["message"]), error
+
+
 @pytest.mark.parametrize("method,path,name", list(_database_id_queries()))
 def test_database_id_query_range(client, method, path, name):
     params = DATES if path in ("/v2/usage/details", "/v2/usage/requests") else {}
@@ -86,9 +93,24 @@ def test_database_id_query_range(client, method, path, name):
         return client.request(method, path, params={**params, name: values}, json=body)
 
     assert request(2**31 - 1).status_code == 204
-    assert request(2**31).status_code == 422
+    _assert_invalid_id(request(2**31), name)
     if path != "/v2/inference-backends/list":
-        assert request(-(2**31) - 1).status_code == 422
+        _assert_invalid_id(request(-(2**31) - 1), name)
+
+
+@pytest.mark.parametrize(
+    "path,filters",
+    [
+        ("/v2/model-instances", ["id", "model_id", "worker_id", "cluster_id"]),
+        ("/v2/cache-services", ["id", "worker_id", "cluster_id"]),
+    ],
+)
+def test_combined_filters_identify_the_invalid_id(client, path, filters):
+    params = dict.fromkeys(filters, 1)
+    assert client.get(path, params=params).status_code == 204
+    for name in filters:
+        response = client.get(path, params={**params, name: 2**31})
+        _assert_invalid_id(response, name)
 
 
 @pytest.mark.parametrize(
@@ -123,4 +145,7 @@ def test_cluster_id_query_contract(client, path, params, expected):
 def test_usage_export_id_range(client, resource, name, endpoint, value, expected):
     path = f"/v2/usage/{resource}/{endpoint}"
     response = client.post(path, json={**DATES, name: value})
-    assert response.status_code == expected
+    if expected == 422:
+        _assert_invalid_id(response, name)
+    else:
+        assert response.status_code == expected
