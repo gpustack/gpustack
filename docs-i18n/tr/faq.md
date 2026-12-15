@@ -113,6 +113,22 @@ sudo docker run -d --name gpustack \
     gpustack/gpustack
 ```
 
+### Aynı ana bilgisayarda birden fazla GPUStack Worker çalıştırabilir miyim? { #can-i-run-multiple-gpustack-workers-on-the-same-host }
+
+Hayır. GPUStack ana bilgisayar başına yalnızca bir Worker destekler (Docker dağıtımlarında Docker daemon başına bir, Kubernetes'te ise Helm chart'ın ana bilgisayar adına göre `podAntiAffinity` zorunlu kıldığı düğüm başına bir Worker).
+
+Aynı ana bilgisayarda birden fazla Worker çalıştırmak — `--enable-worker` ile başlatılmış bir sunucunun yanında bağımsız bir Worker çalıştırmak dahil — desteklenmez ve çakışmalara yol açar:
+
+- **Sahipsiz iş yükü temizliği**: Her Worker kendi Docker daemon'ında (veya Kubernetes düğümünde) görünen tüm GPUStack çalışma zamanı iş yüklerini yönetir ve kendisine atanmamış iş yüklerini kaldırır; bu da başka bir Worker'ın çalışan model konteynerlerini siler.
+- **Kaynakların çift sayılması**: Her Worker ana bilgisayarın GPU, CPU, bellek ve disk kaynaklarını algılayıp raporlar; bu da zamanlayıcının paylaşılan fiziksel donanımı aşırı tahsis etmesine neden olur.
+- **Ana bilgisayar ağı ve port çakışmaları**: Worker port rezervasyonları yalnızca tek bir Worker sürecini takip eder; bu nedenle ana bilgisayar ağını paylaşan Worker'lar servis, Ray ve motor tarafından ayrılan portlarda çakışabilir.
+
+GPUStack sunucusunu ve bağımsız bir Worker'ı aynı makinede çalıştırmak istiyorsanız, sunucuyu `--enable-worker` olmadan çalıştırın ve tek bir bağımsız Worker başlatın. Bir ana bilgisayardaki belirli GPU'ları izole etmek veya hedeflemek için tek bir Worker çalıştırın ve modelleri dağıtırken manuel GPU seçimini kullanın.
+
+!!! note
+
+    Yalnızca test amaçlıdır: Aynı Docker ana bilgisayarında geçici olarak birden fazla Worker çalıştırmanız gerekiyorsa, otomatik sahipsiz iş yükü temizliğini atlamak için her Worker'da büyük bir `GPUSTACK_WORKER_ORPHAN_WORKLOAD_CLEANUP_GRACE_PERIOD` değeri (örneğin `GPUSTACK_WORKER_ORPHAN_WORKLOAD_CLEANUP_GRACE_PERIOD=99999`) ayarlayabilirsiniz. Yine de ayrı veri dizinleri, Worker/servis/Ray portları ve yansıtılmış konteyner adları (`GPUSTACK_RUNTIME_DEPLOY_MIRRORED_NAME`) atamanız ve GPU'ların çakışmasını önlemeniz gerekir. Bu kurulum üretim ortamında desteklenmez.
+
 ---
 
 ## Modelleri Yönetme { #managing-models }

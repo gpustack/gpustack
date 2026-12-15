@@ -113,6 +113,22 @@ sudo docker run -d --name gpustack \
     gpustack/gpustack
 ```
 
+### 同じホスト上で複数の GPUStack Worker を実行できますか？ { #can-i-run-multiple-gpustack-workers-on-the-same-host }
+
+いいえ。GPUStack は 1 ホストにつき 1 つの Worker のみをサポートします（Docker デプロイでは Docker daemon ごとに 1 つ、Kubernetes ではノードごとに 1 つであり、Helm chart ではホスト名ベースの `podAntiAffinity` が強制されます）。
+
+同じホスト上で複数の Worker を実行すること（`--enable-worker` を指定して起動した Server と同じホストでスタンドアロン Worker を実行することを含む）はサポートされておらず、次の競合を引き起こします。
+
+- **孤立ワークロードのクリーンアップ**: 各 Worker は自身の Docker daemon（または Kubernetes ノード）上で可視なすべての GPUStack ランタイムワークロードを管理し、自身に割り当てられていないワークロードを削除するため、別の Worker が実行中のモデルコンテナーを削除してしまいます。
+- **リソースの二重計上**: 各 Worker がホストの GPU、CPU、メモリ、ディスクを検出して報告するため、スケジューラーが共有物理ハードウェアを過剰割り当てしてしまいます。
+- **ホストネットワークおよびポートの競合**: Worker のポート予約は単一の Worker プロセス内でのみ追跡されるため、ホストネットワークを共有する Worker 間でサービスポート、Ray ポート、およびエンジンが割り当てるポートが競合する可能性があります。
+
+同じマシン上で GPUStack Server とスタンドアロン Worker を実行したい場合は、`--enable-worker` なしで Server を起動し、スタンドアロン Worker を 1 つだけ起動してください。ホスト上の特定の GPU を分離または指定したい場合は、単一の Worker を実行し、モデルデプロイ時に手動で GPU を選択してください。
+
+!!! note
+
+    テスト目的のみ：同じ Docker ホスト上で一時的に複数の Worker を実行する必要がある場合は、各 Worker で十分に大きな `GPUSTACK_WORKER_ORPHAN_WORKLOAD_CLEANUP_GRACE_PERIOD`（例：`GPUSTACK_WORKER_ORPHAN_WORKLOAD_CLEANUP_GRACE_PERIOD=99999`）を設定することで、自動の孤立ワークロードクリーンアップを回避できます。その場合でも、個別のデータディレクトリ、Worker/サービス/Ray ポート、ミラーデプロイ用コンテナー名（`GPUSTACK_RUNTIME_DEPLOY_MIRRORED_NAME`）を割り当て、GPU が重複しないようにする必要があります。この構成は本番環境ではサポートされていません。
+
 ---
 
 ## モデルの管理 { #managing-models }

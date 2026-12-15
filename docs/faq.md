@@ -109,6 +109,22 @@ sudo docker run -d --name gpustack \
     gpustack/gpustack
 ```
 
+### Can I run multiple GPUStack workers on the same host?
+
+No. GPUStack supports only one worker per host (per Docker daemon on Docker deployments, or per node on Kubernetes, where the Helm chart enforces `podAntiAffinity` by hostname).
+
+Running multiple workers on the same host — including running a standalone worker alongside a server started with `--enable-worker` — is not supported and causes conflicts:
+
+- **Orphan workload cleanup**: Each worker manages all GPUStack runtime workloads visible on its Docker daemon (or Kubernetes node) and removes workloads not assigned to itself, which deletes another worker's running model containers.
+- **Resource double-counting**: Each worker detects and reports the host's GPUs, CPU, memory, and disk, causing the scheduler to over-allocate shared physical hardware.
+- **Host network and port collisions**: Worker port reservations only track a single worker process, so workers sharing the host network can collide on service, Ray, and engine-allocated ports.
+
+If you want to run the GPUStack server and a standalone worker on the same machine, run the server without `--enable-worker` and start a single standalone worker. To isolate or target specific GPUs on a host, run a single worker and use manual GPU selection when deploying models.
+
+!!! note
+
+    For testing purposes only, if you need to run multiple workers on the same Docker host temporarily, you can set a large `GPUSTACK_WORKER_ORPHAN_WORKLOAD_CLEANUP_GRACE_PERIOD` (for example, `GPUSTACK_WORKER_ORPHAN_WORKLOAD_CLEANUP_GRACE_PERIOD=99999`) on each worker to bypass automatic orphan workload cleanup. You still need to assign separate data directories, worker/service/Ray ports, and mirrored container names (`GPUSTACK_RUNTIME_DEPLOY_MIRRORED_NAME`), and avoid overlapping GPUs. This setup is not supported for production use.
+
 ---
 
 ## Managing Models
