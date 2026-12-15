@@ -12,7 +12,7 @@ function ci() {
   make deps "$@"
   make lint "$@"
   make test "$@"
-  make build "$@"
+  SKIP_PREPARE_DEPENDENCIES=true make build "$@"
 }
 
 #

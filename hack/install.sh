@@ -17,8 +17,7 @@ function download_deps() {
   fi
   # uv sync --all-extras to install all dependencies
   uv sync --locked
-  if [[ "${DEPS_ONLY:-false}" == "false" ]]; then
-    uv pip install pre-commit==3.7.1
+  if [[ "${DEPS_ONLY:-false}" == "false" && "${CI:-false}" != "true" ]]; then
     uv run pre-commit install
   fi
 }
@@ -144,6 +143,11 @@ function package_chart() {
 
 # Update community backends
 function make_community_backends() {
+  if [[ "${COMMUNITY_BACKENDS_UPDATE:-true}" != "true" ]]; then
+    gpustack::log::info "skipping community backends update"
+    return
+  fi
+
   local tmp_dir
   tmp_dir=$(mktemp -d -t gpustack-community-backends.XXXXXX)
 
