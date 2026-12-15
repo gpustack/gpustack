@@ -5,6 +5,7 @@ import random
 import string
 import asyncio
 from collections import defaultdict
+from dataclasses import replace
 from datetime import datetime, timezone
 from importlib.resources import files
 from functools import partial
@@ -440,16 +441,29 @@ class ModelController:
         new_event: Event = incoming.object
         if old_event is None or new_event is None:
             return incoming
+        # The bus hands every subscriber the same ``Event`` instance (the
+        # API watch streams included), so the merge is returned as a copy;
+        # writing onto ``new_event`` would rewrite what another subscriber
+        # is about to serialize.
+        #
         # Bare is sticky, in either direction: consumers treat an
         # empty/None field set as "unknown changes, act anyway" (the
         # coordinator drops the wire field and the status change-gate
         # absorbs the diff), so a coalesced pass that had any bare member
         # must stay bare -- merging in the other side's field delta would
         # narrow it back to "only these fields" and drop the
-        # notification the bare event was carrying.
-        if not old_event.changed_fields or not new_event.changed_fields:
-            new_event.changed_fields = None
-            return incoming
+        # notification the bare event was carrying. ``changes_unknown`` is
+        # the same signal in its bus spelling: the bus sets it when a
+        # coalesced update lost a known history, and a fielded event can
+        # carry it while the diff it does have is complete for unrelated
+        # fields, so the flag is sticky here too rather than being
+        # outvoted by a later complete diff.
+        unknown = old_event.changes_unknown or new_event.changes_unknown
+        if unknown or not old_event.changed_fields or not new_event.changed_fields:
+            if not new_event.changed_fields:
+                # Already bare: nothing to narrow, keep the event as-is.
+                return incoming
+            return replace(incoming, object=replace(new_event, changed_fields=None))
 
         merged = dict(new_event.changed_fields)
         for field, (before, after) in old_event.changed_fields.items():
@@ -457,8 +471,7 @@ class ModelController:
                 merged[field] = (before, merged[field][1])
             else:
                 merged[field] = (before, after)
-        new_event.changed_fields = merged
-        return incoming
+        return replace(incoming, object=replace(new_event, changed_fields=merged))
 
     async def start(self):
         """
@@ -763,14 +776,16 @@ class ModelController:
         covers both the entry's existence and its cluster target."""
         if is_decision_model(model):
             return True
-        if not event.changed_fields:
+        if not event.changed_fields or event.changes_unknown:
             # A bare event (empty or None) is coalesced from a pass whose
             # field deltas were lost -- the coordinator drops the wire
             # field, and ``_merge_events`` collapses to bare when any
-            # member was bare. It may carry the categories removal that
-            # retired the entry's owner, so treat it as "may have moved":
-            # rebuilding is idempotent, while skipping leaves a stale
-            # entry nothing periodic rebuilds.
+            # member was bare. ``changes_unknown`` is the bus's record
+            # that a coalesced update carries such a loss even when its
+            # surviving diff names other fields. Either may carry the
+            # categories removal that retired the entry's owner, so treat
+            # it as "may have moved": rebuilding is idempotent, while
+            # skipping leaves a stale entry nothing periodic rebuilds.
             return True
         changed = event.changed_fields
         if "categories" not in changed:
@@ -8109,9 +8124,11 @@ async def notify_model_route_target(session: AsyncSession, model: Model, event: 
     # -- ``sync_model_status`` wrote ``ready_replicas`` in an earlier
     # pass. The downstream write is diff-gated (``sync_gateway`` compares
     # against the live CR), so an extra notification costs one
-    # comparison, not a CR rewrite.
-    should_notify = not event.changed_fields
-    if event.changed_fields:
+    # comparison, not a CR rewrite. ``changes_unknown`` is the same
+    # "the diff is incomplete" signal once the bus has coalesced the bare
+    # event with a later fielded one, so it notifies on the same terms.
+    should_notify = not event.changed_fields or event.changes_unknown
+    if not should_notify and event.changed_fields:
         # ``native_anthropic_api`` is read where the route's ai-proxy provider
         # entry is built, and that only runs off a route event -- so without it
         # here, flipping the selector would change nothing until the deployment
@@ -8153,27 +8170,26 @@ async def notify_model_route_target(session: AsyncSession, model: Model, event: 
         session, fields={"model_id": model.id, "deleted_at": None}
     )
     for target in targets:
-        if should_notify:
-            target_copy = ModelRouteTarget(**target.model_dump())
-            await event_bus.publish(
-                target_copy.__class__.__name__.lower(),
-                Event(
-                    type=EventType.UPDATED,
-                    data=target_copy,
-                    changed_fields={
-                        "model": (
-                            {},
-                            {
-                                "id": model.id,
-                                "name": model.name,
-                                "state": model.state,
-                                "ready_replicas": model.ready_replicas,
-                                "replicas": model.replicas,
-                            },
-                        )
-                    },
-                ),
-            )
+        target_copy = ModelRouteTarget(**target.model_dump())
+        await event_bus.publish(
+            target_copy.__class__.__name__.lower(),
+            Event(
+                type=EventType.UPDATED,
+                data=target_copy,
+                changed_fields={
+                    "model": (
+                        {},
+                        {
+                            "id": model.id,
+                            "name": model.name,
+                            "state": model.state,
+                            "ready_replicas": model.ready_replicas,
+                            "replicas": model.replicas,
+                        },
+                    )
+                },
+            ),
+        )
 
 
 async def sync_categories_and_meta(session: AsyncSession, model: Model, event: Event):
