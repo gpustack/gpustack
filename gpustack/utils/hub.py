@@ -538,16 +538,22 @@ def _read_safetensors_shards(
     read_index: Callable[[], Any],
     read_header: Callable[[str], Dict[str, Dict[str, Any]]],
     matches: Callable[[str], bool],
+    *,
+    require_index: bool = False,
 ) -> Dict[str, Dict[str, Any]]:
     names = sorted(name for name in names if name.endswith(".safetensors"))
+    if not names:
+        raise FileNotFoundError("No safetensors files found")
     if any(name != "consolidated.safetensors" for name in names):
         names = [name for name in names if name != "consolidated.safetensors"]
     index = read_index()
     weight_map = index.get("weight_map") if isinstance(index, dict) else None
+    valid_index = False
     if isinstance(weight_map, dict):
         shards = {s for s in weight_map.values() if isinstance(s, str)}
         # Only a valid index that lists root shards narrows the reads.
         if shards & set(names):
+            valid_index = True
             matched = {
                 shard
                 for tensor, shard in weight_map.items()
@@ -562,6 +568,10 @@ def _read_safetensors_shards(
                     f"Indexed safetensors shards not found: {sorted(missing)}"
                 )
             names = [name for name in names if name in matched]
+    if require_index and not valid_index:
+        return {}
+    if not names:
+        return {}
     tensors = {}
     with ThreadPoolExecutor(max_workers=16) as executor:
         for result in executor.map(read_header, names):
@@ -591,6 +601,7 @@ def read_local_safetensors_tensors(
     marker: Optional[str] = None,
     *,
     pattern: Optional[str] = None,
+    require_index: bool = False,
 ) -> Dict[str, Dict[str, Any]]:
     """
     Read the dtype and data_offsets of tensors in the safetensors files of a
@@ -621,7 +632,9 @@ def read_local_safetensors_tensors(
 
             return _parse_safetensors_header(read, name, matches)
 
-    return _read_safetensors_shards(names, read_index, read_header, matches)
+    return _read_safetensors_shards(
+        names, read_index, read_header, matches, require_index=require_index
+    )
 
 
 def _safetensors_tensors_lock(key: str) -> Lock:
@@ -635,20 +648,26 @@ def read_safetensors_tensors(
     token: Optional[str] = None,
     *,
     pattern: Optional[str] = None,
+    require_index: bool = False,
 ) -> Dict[str, Dict[str, Any]]:
     """
     Read the dtype and data_offsets of root weight tensors matching either a
     regular expression (`pattern`) or a dot-prefixed substring (`marker`). Only
     safetensors headers are read, concurrently, see sum_weight_file_sizes for
-    which files count, and only of the shards that model.safetensors.index.json
-    maps matching tensors to when it is valid. Remote results are cached by the
-    file listing, and concurrent reads of the same listing wait for one read.
-    Raises if a header is unreadable.
+    which files count, and only of the shards that a root safetensors index
+    maps matching tensors to when it is valid. When `require_index` is True,
+    repositories without a valid root index return an empty mapping without
+    scanning unindexed shards. Remote results are cached by the file listing,
+    and concurrent reads of the same listing wait for one read. Raises if no
+    safetensors files exist or a header is unreadable.
     """
     matcher_key, matches = _compile_tensor_matcher(marker=marker, pattern=pattern)
     if model.source == SourceEnum.LOCAL_PATH:
         return read_local_safetensors_tensors(
-            model.local_path or "", marker=marker, pattern=pattern
+            model.local_path or "",
+            marker=marker,
+            pattern=pattern,
+            require_index=require_index,
         )
     repo_id = model.huggingface_repo_id or model.model_scope_model_id
     files = [
@@ -657,7 +676,9 @@ def read_safetensors_tensors(
     ]
     names = [name for name, _ in files]
     cache_key = hashlib.sha256(
-        json.dumps([model.source, repo_id, matcher_key, sorted(files)]).encode()
+        json.dumps(
+            [model.source, repo_id, matcher_key, require_index, sorted(files)]
+        ).encode()
     ).hexdigest()
     with _safetensors_tensors_lock(cache_key):
         cached, is_succ = load_cache(SAFETENSORS_TENSORS_CACHE_DIR, cache_key)
@@ -706,7 +727,9 @@ def read_safetensors_tensors(
                         matches,
                     )
 
-            tensors = _read_safetensors_shards(names, read_index, read_header, matches)
+            tensors = _read_safetensors_shards(
+                names, read_index, read_header, matches, require_index=require_index
+            )
         finally:
             for session in sessions:
                 session.close()

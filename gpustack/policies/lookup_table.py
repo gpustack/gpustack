@@ -513,12 +513,12 @@ async def estimate_offloaded_lookup_bytes_from_weights(
     ).vram_bytes
 
 
-def _should_probe_lookup_tensors(
+def _needs_full_header_scan(
     model: Model,
     config: Any,
     config_kind: Optional[LookupTableKind],
 ) -> bool:
-    """Only scan safetensors headers when metadata, flags, or overrides warrant it."""
+    """Return True when unindexed shard headers should also be scanned."""
     if config_kind is not None:
         return True
     if _has_explicit_lookup_flags(model):
@@ -553,10 +553,10 @@ async def estimate_offloaded_lookup_tables(
         return LookupTableEstimate()
 
     config_kind, table_config = detect_lookup_table_source_from_config(config)
-    if not _should_probe_lookup_tensors(model, config, config_kind):
-        return LookupTableEstimate()
-
-    tensors, header_error = await _try_read_lookup_tensors(model, token, workers)
+    require_index = not _needs_full_header_scan(model, config, config_kind)
+    tensors, header_error = await _try_read_lookup_tensors(
+        model, token, workers, require_index=require_index
+    )
 
     if tensors:
         tensor_kind = infer_lookup_table_kind_from_tensors(tensors)
@@ -805,12 +805,16 @@ async def _try_read_lookup_tensors(
     model: Model,
     token: Optional[str],
     workers: Optional[List[Worker]],
+    *,
+    require_index: bool = False,
 ) -> Tuple[Optional[Dict[str, Dict[str, Any]]], Optional[Exception]]:
     pattern = get_lookup_table_tensor_pattern()
     try:
         # A timed-out read keeps running and caches its result for later passes.
         tensors = await asyncio.wait_for(
-            _read_lookup_tensors(model, pattern, token, workers),
+            _read_lookup_tensors(
+                model, pattern, token, workers, require_index=require_index
+            ),
             timeout=WEIGHT_HEADER_TIMEOUT,
         )
         return tensors, None
@@ -828,21 +832,27 @@ async def _read_lookup_tensors(
     pattern: str,
     token: Optional[str],
     workers: Optional[List[Worker]],
+    *,
+    require_index: bool = False,
 ) -> Optional[Dict[str, Dict[str, Any]]]:
     path = (model.local_path or "").strip()
     if model.source == SourceEnum.LOCAL_PATH and not path:
         raise ValueError("Local path must be specified for LOCAL_PATH source")
     if model.source != SourceEnum.LOCAL_PATH or os.path.exists(path) or not workers:
+        kwargs: Dict[str, Any] = {"pattern": pattern}
+        if require_index:
+            kwargs["require_index"] = True
         return await asyncio.to_thread(
-            read_safetensors_tensors, model, None, token, pattern=pattern
+            read_safetensors_tensors, model, None, token, **kwargs
         )
 
     async def read_on_worker(worker: Worker) -> Optional[Dict[str, Dict[str, Any]]]:
         try:
             async with WorkerFilesystemClient() as client:
-                return await client.read_safetensors_tensors(
-                    worker, path, pattern=pattern
-                )
+                kwargs: Dict[str, Any] = {"pattern": pattern}
+                if require_index:
+                    kwargs["require_index"] = True
+                return await client.read_safetensors_tensors(worker, path, **kwargs)
         except Exception as e:
             logger.debug(
                 "Failed to read safetensors headers on worker %s: %s", worker.id, e

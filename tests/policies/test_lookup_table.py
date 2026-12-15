@@ -3289,21 +3289,106 @@ async def test_auto_pcp_managed_lb_skips_invalid_projected_group_without_raising
 
 
 @pytest.mark.asyncio
-async def test_plain_model_skips_safetensors_header_probe():
-    """Models without lookup-table config metadata or flags never probe safetensors headers."""
+async def test_plain_model_uses_index_only_probe_without_scanning_shards(tmp_path):
+    """Plain models never scan unindexed shards or non-matching indexed shards."""
     plain_config = SimpleNamespace(
         architectures=["Qwen3MoeForCausalLM"],
         num_attention_heads=16,
         max_position_embeddings=32768,
     )
-    with patch.object(
-        lookup_table,
-        "read_safetensors_tensors",
-        side_effect=AssertionError("should not probe headers for plain models"),
-    ) as probe:
-        estimate = await estimate_offloaded_lookup_tables(model(), plain_config)
-    assert estimate == LookupTableEstimate()
-    probe.assert_not_called()
+
+    # 1. Unindexed plain model: corrupt shard would raise if opened.
+    unindexed = tmp_path / "unindexed"
+    unindexed.mkdir()
+    (unindexed / "model-00001.safetensors").write_bytes(b"corrupt")
+    m_unindexed = model(source=SourceEnum.LOCAL_PATH, local_path=str(unindexed))
+    m_unindexed.huggingface_repo_id = None
+    assert (
+        await estimate_offloaded_lookup_tables(m_unindexed, plain_config)
+        == LookupTableEstimate()
+    )
+
+    # 2. Indexed plain model: index has no lookup tensors, so shard is never opened.
+    indexed = tmp_path / "indexed"
+    indexed.mkdir()
+    (indexed / "model-00001.safetensors").write_bytes(b"corrupt")
+    (indexed / "model.safetensors.index.json").write_text(
+        json.dumps(
+            {"weight_map": {"model.layers.0.mlp.weight": "model-00001.safetensors"}}
+        )
+    )
+    m_indexed = model(source=SourceEnum.LOCAL_PATH, local_path=str(indexed))
+    m_indexed.huggingface_repo_id = None
+    assert (
+        await estimate_offloaded_lookup_tables(m_indexed, plain_config)
+        == LookupTableEstimate()
+    )
+
+
+@pytest.mark.asyncio
+async def test_ascend_model_without_layer_ids_detects_tables_from_index(tmp_path):
+    """Models lacking engram_layer_ids in config still detect tables via safetensors index."""
+    weight_bytes = 183 * GIB
+    scale_bytes = 5 * GIB
+    _write_fake_safetensors(
+        tmp_path / "quant_model_weights-engram-1.safetensors",
+        {
+            "model.layers.1.engram.embed.weight": {
+                "dtype": "I8",
+                "data_offsets": [0, weight_bytes],
+            },
+            "model.layers.1.engram.embed.scale": {
+                "dtype": "U8",
+                "data_offsets": [weight_bytes, weight_bytes + scale_bytes],
+            },
+        },
+    )
+    (tmp_path / "quant_model_weights-00001.safetensors").write_bytes(b"corrupt")
+    (tmp_path / "quant_model_weights.safetensors.index.json").write_text(
+        json.dumps(
+            {
+                "weight_map": {
+                    "model.layers.1.engram.embed.weight": "quant_model_weights-engram-1.safetensors",
+                    "model.layers.1.engram.embed.scale": "quant_model_weights-engram-1.safetensors",
+                    "model.layers.0.q_proj.weight": "quant_model_weights-00001.safetensors",
+                }
+            }
+        )
+    )
+    m = model(
+        source=SourceEnum.LOCAL_PATH,
+        local_path=str(tmp_path),
+        backend_parameters=["--quantization=ascend"],
+    )
+    m.huggingface_repo_id = None
+    estimate = await estimate_offloaded_lookup_tables(m, DEEPSEEK_ASCEND)
+    assert estimate == LookupTableEstimate(
+        vram_bytes=weight_bytes + scale_bytes,
+        ram_bytes=weight_bytes + scale_bytes,
+        kind="engram",
+        detected=True,
+        offload_mode="cpu",
+        source="safetensors",
+    )
+
+
+@pytest.mark.asyncio
+async def test_non_safetensors_weights_fall_back_to_config_formula(tmp_path):
+    """Checkpoints without .safetensors files (e.g. .bin) still fall back to config estimation."""
+    (tmp_path / "pytorch_model.bin").write_bytes(b"bin-weights")
+    m = model(source=SourceEnum.LOCAL_PATH, local_path=str(tmp_path))
+    m.huggingface_repo_id = None
+    estimate = await estimate_offloaded_lookup_tables(
+        m, lookup_config("Qwen4MoeForConditionalGeneration")
+    )
+    assert estimate == LookupTableEstimate(
+        vram_bytes=TABLE_BYTES,
+        ram_bytes=TABLE_BYTES,
+        kind="ple",
+        detected=True,
+        offload_mode="cpu",
+        source="config",
+    )
 
 
 @pytest.mark.asyncio
