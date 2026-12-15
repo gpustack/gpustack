@@ -5,6 +5,7 @@ import json
 from typing import Any, List, Optional, Union, Mapping
 
 from gpustack.api.exceptions import BadRequestException
+from gpustack.schemas.inference_backend import is_built_in_backend_custom_version
 from gpustack.schemas.models import (
     BackendEnum,
     CategoryEnum,
@@ -16,13 +17,15 @@ from gpustack.schemas.models import (
     RoleNameEnum,
     RoleSpec,
     SpeculativeAlgorithmEnum,
-    SpeculativeConfig,
+    find_role,
+    get_backend,
     get_backend_family,
     role_backend_field,
 )
 from gpustack.schemas.pd_modes import iter_placeholders
 from gpustack.utils.command import find_last_parameter, flatten_to_argv
 from gpustack.validation.pd.common import effective_model_spec, model_field
+from gpustack.validation.pd.effective import argument_groups
 from gpustack.validation.pd.environment import (
     environment_pairing_factors,
     modern_nixl_hma,
@@ -35,8 +38,6 @@ from gpustack.validation.pd.parameters import (
     compare_must_match,
     role_parameters,
 )
-from gpustack.schemas.inference_backend import is_built_in_backend_custom_version
-from gpustack.utils.hybrid_attention import has_qwen3_gdn_state, is_hybrid_attention
 
 
 def _validate_connector_json(parameters: List[str], role: str) -> None:
@@ -74,46 +75,54 @@ def _toggle_enabled(toggle, parameters: List[str]) -> bool:
     return enabled
 
 
-def _mtp_enabled(
-    role: RoleSpec,
-    inherited: Optional[SpeculativeConfig],
-    parameters: List[str],
-    *,
-    compare_methods: bool,
-) -> Optional[bool]:
-    flags = ("--speculative-config", "--speculative_config")
-    argv = flatten_to_argv(parameters)
-    keys = [arg.split("=", 1)[0] for arg in argv]
-    has_object = any(key in flags for key in keys)
-    dotted = [
-        key for key in keys if key.startswith(tuple(f"{flag}." for flag in flags))
-    ]
-    if dotted:
-        if has_object:
-            return None  # Do not infer how vLLM merges mixed whole and dotted JSON.
+def _mtp_enabled(model: ModelSpecBase, role: RoleSpec) -> Optional[bool]:
+    """Read a managed vLLM role's MTP setting, leaving ambiguous launches unknown."""
+    backend = get_backend(model, role)
+    if backend != BackendEnum.VLLM or role_backend_field(
+        role, "run_command", model.run_command
+    ):
+        return None
+    if is_built_in_backend_custom_version(
+        backend,
+        role_backend_field(role, "backend_version", model.backend_version),
+        role_backend_field(role, "image_name", model.image_name),
+    ):
+        return None
+
+    argv = flatten_to_argv(role_parameters(role, model.backend_parameters))
+    keys = {key for key, _ in argument_groups(argv, tokenized=True)}
+    if {key.partition(".")[0] for key in keys} & {
+        "--kv-transfer-config",
+        "--hf-overrides",
+        "--config",
+    }:
+        return None
+
+    config = role.speculative_config or model.speculative_config
+    structured = config.algorithm if config and config.enabled else None
+    flags = ["speculative-config", "speculative_config"]
+    has_object = "--speculative-config" in keys
+    if any(key.startswith("--speculative-config.") for key in keys):
+        # The worker emits the structured object before user CLI parameters.
+        # How vLLM merges it with dotted overrides depends on the runtime.
+        if has_object or structured is not None:
+            return None
         method = find_last_parameter(
-            argv, [f"{flag[2:]}.method" for flag in flags], tokenized=True
+            argv, [f"{flag}.method" for flag in flags], tokenized=True
         )
-        return _known_mtp_method(method, compare_methods)
-    if has_object:
-        raw = find_last_parameter(argv, [flag[2:] for flag in flags], tokenized=True)
+    elif has_object:
+        raw = find_last_parameter(argv, flags, tokenized=True)
         try:
-            config = json.loads(raw) if raw is not None else None
+            value = json.loads(raw) if raw is not None else None
         except ValueError:
             return None
-        return (
-            _known_mtp_method(config.get("method"), compare_methods)
-            if isinstance(config, dict)
-            else None
-        )
-
-    effective = role.speculative_config or inherited
-    if effective is None or not effective.enabled:
+        method = value.get("method") if isinstance(value, dict) else None
+    elif structured is not None:
+        method = structured
+    else:
+        # vLLM's worker emits no speculative arguments without an algorithm.
         return False
-    return _known_mtp_method(effective.algorithm, compare_methods)
 
-
-def _known_mtp_method(method: Any, compare_methods: bool) -> Optional[bool]:
     if method in (
         SpeculativeAlgorithmEnum.MTP,
         "deepseek_mtp",
@@ -121,7 +130,7 @@ def _known_mtp_method(method: Any, compare_methods: bool) -> Optional[bool]:
         "qwen3_5_mtp",
     ):
         return True
-    if compare_methods and method in (
+    if model.disaggregation.mode == PDModeEnum.VLLM_NIXL and method in (
         SpeculativeAlgorithmEnum.EAGLE3,
         SpeculativeAlgorithmEnum.NGRAM,
     ):
@@ -129,84 +138,22 @@ def _known_mtp_method(method: Any, compare_methods: bool) -> Optional[bool]:
     return None
 
 
-def one_sided_mtp_role(
-    model_in: ModelSpecBase, stored: Optional[Model] = None
-) -> Optional[RoleSpec]:
-    """Find the MTP role when both managed engine configurations are known."""
-
-    def field(name):
-        return model_field(model_in, stored, name)
-
-    disaggregation = field("disaggregation")
-    if not disaggregation or disaggregation.mode not in (
+def one_sided_mtp_role(model: ModelSpecBase) -> Optional[str]:
+    """Name the role using MTP only when both role settings are known."""
+    if not model.disaggregation or model.disaggregation.mode not in (
         PDModeEnum.VLLM_NIXL,
         PDModeEnum.VLLM_MOONCAKE,
     ):
         return None
-    replicas = model_in.replicas
-    if stored is not None and "replicas" not in model_in.model_fields_set:
-        replicas = stored.replicas
-    schedule = field("scaling_schedule")
-    if schedule and schedule.enabled:
-        if schedule.paused:
-            return None
-    elif replicas == 0:
-        return None
-
-    roles = field("roles") or []
-    prefill = next((r for r in roles if r.name == RoleNameEnum.PREFILL), None)
-    decode = next((r for r in roles if r.name == RoleNameEnum.DECODE), None)
+    prefill = find_role(model, RoleNameEnum.PREFILL)
+    decode = find_role(model, RoleNameEnum.DECODE)
     if prefill is None or decode is None:
         return None
-
-    mtp_states = []
-    for role in (prefill, decode):
-        backend = role.backend or field("backend") or BackendEnum.VLLM
-        if backend != BackendEnum.VLLM:
-            return None
-        image, command, version = (
-            role_backend_field(role, name, field(name))
-            for name in ("image_name", "run_command", "backend_version")
-        )
-        if command or is_built_in_backend_custom_version(backend, version, image):
-            return None
-        parameters = role_parameters(role, field("backend_parameters"))
-        if any(
-            token.split("=", 1)[0].split(".", 1)[0].replace("_", "-")
-            in {"--kv-transfer-config", "--hf-overrides", "--config"}
-            for token in flatten_to_argv(parameters)
-        ):
-            return None
-        mtp_states.append(
-            _mtp_enabled(
-                role,
-                field("speculative_config"),
-                parameters,
-                compare_methods=disaggregation.mode == PDModeEnum.VLLM_NIXL,
-            )
-        )
-    left, right = mtp_states
+    left = _mtp_enabled(model, prefill)
+    right = _mtp_enabled(model, decode)
     if left is None or right is None or left == right:
         return None
-    return prefill if left else decode
-
-
-def _check_mtp_pairing(model_in, stored, pretrained_config) -> None:
-    if not is_hybrid_attention(pretrained_config):
-        return
-    mode = model_field(model_in, stored, "disaggregation").mode
-    if mode == PDModeEnum.VLLM_MOONCAKE and not has_qwen3_gdn_state(pretrained_config):
-        return
-    role = one_sided_mtp_role(model_in, stored)
-    if role is None:
-        return
-    raise BadRequestException(
-        message=(
-            f"{mode.value} cannot pair {role.name} with MTP enabled and the other "
-            "role without MTP. Disable MTP on both roles or configure compatible "
-            "MTP on both roles."
-        )
-    )
+    return prefill.name if left else decode.name
 
 
 def _check_pairing_toggles(
@@ -379,8 +326,6 @@ def validate_role_pairing(  # noqa: C901
 
     if skip_compatibility:
         return
-
-    _check_mtp_pairing(model_in, stored, pretrained_config)
 
     verdict, prefill_len, decode_len = compare_max_model_len(
         prefill_params, decode_params

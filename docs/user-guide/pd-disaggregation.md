@@ -459,13 +459,13 @@ By default, GPUStack checks these settings when saving a deployment.
   compose the cache into — write the combined configuration yourself.
 - **Scheduled scaling and disaggregation cannot be combined.**
 
-With the managed vLLM recipes, configure compatible MTP on both roles or
-leave it disabled on both when using a hybrid recurrent/attention model with
-`vllm-nixl` or a Qwen3 Gated DeltaNet model with `vllm-mooncake`. A one-sided
-configuration can start successfully but fail on the first KV transfer. The
-server rejects an identified mismatch when it can resolve the model and effective
-role settings. Custom launch configurations must be validated against their
-runtime's connector requirements.
+Model evaluation warns when only Prefill or Decode enables multi-token prediction
+(MTP) on a hybrid recurrent/attention model with `vllm-nixl` or a Qwen3 Gated
+DeltaNet model with `vllm-mooncake`. The engines can start successfully and
+then fail on the first KV transfer if their cache layouts differ. Configure
+compatible MTP on both roles or disable it on both. You can still submit the
+deployment if your runtime supports the pairing. For custom launch settings,
+check your runtime's connector requirements.
 
 For `vllm-nixl`, compatibility checks include role-specific environment variables.
 `VLLM_KV_CACHE_LAYOUT` accepts equivalent aliases (`NHD`/`LBNHC` and

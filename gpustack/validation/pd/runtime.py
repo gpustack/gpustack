@@ -24,7 +24,6 @@ from gpustack.validation.pd.common import (
     pairing_metadata_model,
 )
 from gpustack.validation.pd.environment import environment_pairing_needs_config
-from gpustack.validation.pd.pairing import one_sided_mtp_role
 
 logger = logging.getLogger(__name__)
 
@@ -35,7 +34,7 @@ async def resolve_pairing_model_config(
     *,
     backend_families: Optional[Mapping[str, str]] = None,
 ) -> Optional[Any]:
-    """Resolve model-dependent PD factors only when the spec needs metadata.
+    """Resolve model-dependent NIXL factors only when the spec needs metadata.
 
     Args:
         model_in: The submitted deployment specification.
@@ -44,9 +43,7 @@ async def resolve_pairing_model_config(
     Returns:
         The source configuration, or None when it is unavailable or unnecessary.
     """
-    if one_sided_mtp_role(
-        model_in, stored
-    ) is None and not environment_pairing_needs_config(
+    if not environment_pairing_needs_config(
         model_in, stored=stored, backend_families=backend_families
     ):
         return
@@ -64,7 +61,7 @@ async def resolve_pairing_model_config(
         )
     except Exception:
         # An offline or worker-only source cannot justify a compatibility refusal.
-        logger.debug("Model configuration unavailable for PD pairing")
+        logger.debug("Model configuration unavailable for NIXL environment pairing")
         return
     return config
 

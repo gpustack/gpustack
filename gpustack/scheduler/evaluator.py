@@ -71,6 +71,7 @@ from gpustack.schemas.models import (
     get_backend,
     ModelInstance,
     ModelSpecBase,
+    PDModeEnum,
     BackendEnum,
     SourceEnum,
     find_role,
@@ -135,8 +136,11 @@ from gpustack.utils.template import (
 from gpustack.utils.envs import should_skip_model_evaluation
 from gpustack.utils.hybrid_attention import (
     HYBRID_MODEL_DOC_URL,
+    has_qwen3_gdn_state,
     is_hybrid_attention,
 )
+from gpustack.validation.pd.common import pairing_metadata_model
+from gpustack.validation.pd.pairing import one_sided_mtp_role
 from gpustack.utils.vllm_kv_cache import ascend_local_kv_cache_unsupported_reason
 from gpustack.utils.hub import (
     auth_check,
@@ -1432,8 +1436,7 @@ async def evaluate_hybrid_model_kv_cache(
     *,
     backend_families: Optional[Mapping[str, str]] = None,
 ) -> Tuple[bool, List[str]]:
-    """Report a hybrid-attention model whose extended KV cache cannot work
-    as configured.
+    """Report hybrid-attention compatibility risks for extended cache and PD.
 
     Hybrid models (recurrent Mamba / linear-attention layers beside full
     attention) need a connector built for them, and a shared one needs its
@@ -1460,17 +1463,20 @@ async def evaluate_hybrid_model_kv_cache(
             backend_family=get_backend_family(effective, backend_families),
         ):
             candidates.append((effective, service))
-    if not candidates:
+    mtp_role = None
+    if model.disaggregation and not should_skip_model_evaluation(model.env):
+        mtp_role = one_sided_mtp_role(model)
+    if not candidates and not mtp_role:
         return True, []
 
     try:
-        # A second read of a config the metadata step already fetched, and
-        # so a local cache hit: worth it over threading the config through
-        # every evaluation for the one deployment shape that needs it.
+        # Preserve the cache check's worker scope for worker-local sources.
+        # An MTP-only check follows the prefill role used by model evaluation.
+        metadata_model = model if candidates else pairing_metadata_model(model)
         pretrained_config = await get_pretrained_config_with_workers(
-            model,
+            metadata_model,
             workers=workers,
-            backend_family=get_backend_family(model, backend_families),
+            backend_family=get_backend_family(metadata_model, backend_families),
         )
     except Exception as e:
         logger.debug(
@@ -1482,6 +1488,7 @@ async def evaluate_hybrid_model_kv_cache(
     if not is_hybrid_attention(pretrained_config):
         return True, []
 
+    messages = []
     for effective, service in candidates:
         message = (
             evaluate_local_hybrid_kv_cache(effective, workers)
@@ -1489,8 +1496,19 @@ async def evaluate_hybrid_model_kv_cache(
             else await evaluate_shared_hybrid_kv_cache(session, service)
         )
         if message:
-            return False, [message]
-    return True, []
+            messages.append(message)
+            break
+    if mtp_role and (
+        model.disaggregation.mode == PDModeEnum.VLLM_NIXL
+        or has_qwen3_gdn_state(pretrained_config)
+    ):
+        messages.append(
+            f"{model.disaggregation.mode} has MTP enabled only on {mtp_role}. "
+            "For this hybrid model, the first KV transfer may fail if the roles "
+            "use different cache layouts. Configure compatible MTP on both roles "
+            "or disable it on both, unless your runtime supports this pairing."
+        )
+    return not messages, messages
 
 
 def hybrid_verdict_possible(
