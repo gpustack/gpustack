@@ -109,37 +109,44 @@ def _spawned_worker_probes():
     saved_python = os.environ.pop("PYTHONTRACEMALLOC", None)
     running = []
     try:
-        for debug, profiling in cases:
-            os.environ["GPUSTACK_DEBUG_ENABLE_TRACEMALLOC"] = str(profiling).lower()
-            receive, send = context.Pipe(duplex=False)
-            process = context.Process(target=_probe_spawned_worker, args=(send, debug))
-            process.start()
-            send.close()
-            running.append(((debug, profiling), process, receive))
-    finally:
-        if saved_enable is None:
-            os.environ.pop("GPUSTACK_DEBUG_ENABLE_TRACEMALLOC", None)
-        else:
-            os.environ["GPUSTACK_DEBUG_ENABLE_TRACEMALLOC"] = saved_enable
-        if saved_python is not None:
-            os.environ["PYTHONTRACEMALLOC"] = saved_python
+        try:
+            for debug, profiling in cases:
+                os.environ["GPUSTACK_DEBUG_ENABLE_TRACEMALLOC"] = str(profiling).lower()
+                receive, send = context.Pipe(duplex=False)
+                try:
+                    process = context.Process(
+                        target=_probe_spawned_worker, args=(send, debug)
+                    )
+                    process.start()
+                except BaseException:
+                    receive.close()
+                    send.close()
+                    raise
+                send.close()
+                running.append(((debug, profiling), process, receive))
+        finally:
+            if saved_enable is None:
+                os.environ.pop("GPUSTACK_DEBUG_ENABLE_TRACEMALLOC", None)
+            else:
+                os.environ["GPUSTACK_DEBUG_ENABLE_TRACEMALLOC"] = saved_enable
+            if saved_python is not None:
+                os.environ["PYTHONTRACEMALLOC"] = saved_python
 
-    results = {}
-    deadline = time.monotonic() + 45
-    try:
+        results = {}
+        deadline = time.monotonic() + 45
         for key, process, receive in running:
             remaining = max(0.0, deadline - time.monotonic())
             assert receive.poll(remaining), "Worker did not report its profiling state"
             result = receive.recv()
             process.join(timeout=10)
             results[key] = (process.exitcode, result)
+        return results
     finally:
         for _, process, receive in running:
             if process.is_alive():
                 process.terminate()
                 process.join(timeout=5)
             receive.close()
-    return results
 
 
 @pytest.mark.parametrize("debug", [False, True])

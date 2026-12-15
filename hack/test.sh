@@ -67,8 +67,13 @@ for f in sorted(shards[shard_index - 1]):
 PY
     )
 
+    if (( ${#shard_files[@]} == 0 )); then
+      gpustack::log::info "no test files in shard ${shard_index}/${shard_total}, skipping"
+      return 0
+    fi
+
     gpustack::log::info "running test shard ${shard_index}/${shard_total} (${#shard_files[@]} files)"
-    uv run pytest ${pytest_args[@]+"${pytest_args[@]}"} "$@" ${shard_files[@]+"${shard_files[@]}"}
+    uv run pytest ${pytest_args[@]+"${pytest_args[@]}"} "$@" "${shard_files[@]}"
   else
     uv run pytest ${pytest_args[@]+"${pytest_args[@]}"} "$@"
   fi
