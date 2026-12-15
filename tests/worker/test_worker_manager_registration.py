@@ -412,3 +412,180 @@ async def test_pending_idempotency_key_survives_worker_restart(
     assert seen[0] == seen[1] == (seen[0][0], expected_initial_name)
     assert seen[2][0] != seen[1][0]
     assert seen[2][1] == (configured_name or "worker-1")
+
+
+@pytest.mark.asyncio
+async def test_reregistration_with_existing_token_persists_pending_key_across_restart(
+    monkeypatch, config, tmp_path
+):
+    """Even when worker_token already exists on disk (e.g. the server deleted
+    the worker while local data_dir was preserved), a registration timeout
+    persists the pending idempotency key so a restart replays the same key."""
+    import httpx
+
+    cfg = config.model_copy(update={"data_dir": str(tmp_path), "worker_name": None})
+    worker_manager.set_worker_name(str(tmp_path), "worker-1")
+    worker_manager.set_legacy_uuid(str(tmp_path), "old-uuid")
+    worker_manager.write_worker_token(str(tmp_path), "old-token")
+    monkeypatch.setattr(worker_manager, "ensure_server_tls_trust", AsyncMock())
+
+    seen = []
+    attempts = {"n": 0}
+
+    async def create_async(payload, idempotency_key=None):
+        attempts["n"] += 1
+        seen.append((idempotency_key, payload.name))
+        if attempts["n"] == 1:
+            raise httpx.ReadTimeout("")
+        reg = _registration_public()
+        reg.worker_uuid = "new-uuid"
+        reg.token = "new-token"
+        return reg
+
+    def _make_manager():
+        mgr = worker_manager.WorkerManager.__new__(worker_manager.WorkerManager)
+        mgr._cfg = cfg
+        mgr._is_embedded = False
+        mgr._collector = Mock()
+        mgr._collector.timed_collect.return_value = SimpleNamespace(
+            model_dump=lambda: {
+                "hostname": "worker-host",
+                "ip": "127.0.0.1",
+                "ifname": "eth0",
+                "port": 10100,
+                "worker_uuid": "old-uuid",
+                "status": WorkerStatus.get_default_status().model_dump(),
+            }
+        )
+        mgr._clientset = object()
+        monkeypatch.setattr(mgr, "_prepare_clients", Mock())
+        reg_client = Mock(spec=worker_manager.WorkerRegistrationClient)
+        reg_client.create_async = AsyncMock(side_effect=create_async)
+        reg_client.aclose = AsyncMock()
+        monkeypatch.setattr(
+            worker_manager, "registration_client", Mock(return_value=reg_client)
+        )
+        return mgr
+
+    with pytest.raises(httpx.ReadTimeout):
+        await _make_manager().register_with_server()
+    assert (tmp_path / worker_manager._PENDING_REGISTRATION_FILENAME).exists()
+
+    await _make_manager().register_with_server()
+
+    assert len(seen) == 2
+    assert seen[0] == seen[1] == (seen[0][0], "worker-1")
+    assert not (tmp_path / worker_manager._PENDING_REGISTRATION_FILENAME).exists()
+
+
+@pytest.mark.asyncio
+async def test_pending_key_persistence_failure_aborts_before_sending_request(
+    monkeypatch, config, tmp_path
+):
+    """If persisting the pending idempotency key fails with OSError, the worker
+    aborts before sending POST /v2/workers and does not cache the unsaved key
+    in memory."""
+    cfg = config.model_copy(update={"data_dir": str(tmp_path), "worker_name": None})
+    mgr = worker_manager.WorkerManager.__new__(worker_manager.WorkerManager)
+    mgr._cfg = cfg
+    mgr._is_embedded = False
+    mgr._collector = Mock()
+    mgr._collector.timed_collect.return_value = SimpleNamespace(
+        model_dump=lambda: {
+            "hostname": "worker-host",
+            "ip": "127.0.0.1",
+            "ifname": "eth0",
+            "port": 10100,
+            "worker_uuid": "",
+            "status": WorkerStatus.get_default_status().model_dump(),
+        }
+    )
+    mgr._clientset = object()
+    monkeypatch.setattr(mgr, "_prepare_clients", Mock())
+    monkeypatch.setattr(worker_manager, "ensure_server_tls_trust", AsyncMock())
+
+    reg_client = Mock(spec=worker_manager.WorkerRegistrationClient)
+    reg_client.create_async = AsyncMock(return_value=_registration_public())
+    reg_client.aclose = AsyncMock()
+    monkeypatch.setattr(
+        worker_manager, "registration_client", Mock(return_value=reg_client)
+    )
+
+    real_replace = worker_manager.os.replace
+    fail_replace = {"fail": True}
+
+    def flaky_replace(src, dst):
+        if fail_replace["fail"]:
+            raise OSError("read-only filesystem")
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(worker_manager.os, "replace", flaky_replace)
+
+    with pytest.raises(OSError):
+        await mgr.register_with_server()
+
+    reg_client.create_async.assert_not_awaited()
+    assert getattr(mgr, "_registration_idempotency_key", None) is None
+    assert not (tmp_path / worker_manager._PENDING_REGISTRATION_FILENAME).exists()
+
+    # Once disk recovers, the next attempt persists and registers cleanly.
+    fail_replace["fail"] = False
+    await mgr.register_with_server()
+    reg_client.create_async.assert_awaited_once()
+    assert not (tmp_path / worker_manager._PENDING_REGISTRATION_FILENAME).exists()
+
+
+@pytest.mark.asyncio
+async def test_removing_explicit_worker_name_discards_stale_pending_registration(
+    monkeypatch, config, tmp_path
+):
+    """If an explicit --worker-name fails registration and the user removes
+    --worker-name before restarting, the worker discards the stale pending
+    state instead of continuing to send the old explicit name."""
+    monkeypatch.setattr(worker_manager, "ensure_server_tls_trust", AsyncMock())
+    seen = []
+
+    def _make_manager(configured_name, side_effect):
+        mgr = worker_manager.WorkerManager.__new__(worker_manager.WorkerManager)
+        mgr._cfg = config.model_copy(
+            update={"data_dir": str(tmp_path), "worker_name": configured_name}
+        )
+        mgr._is_embedded = False
+        mgr._collector = Mock()
+        mgr._collector.timed_collect.return_value = SimpleNamespace(
+            model_dump=lambda: {
+                "hostname": "worker-host",
+                "ip": "127.0.0.1",
+                "ifname": "eth0",
+                "port": 10100,
+                "worker_uuid": "",
+                "status": WorkerStatus.get_default_status().model_dump(),
+            }
+        )
+        mgr._clientset = object()
+        monkeypatch.setattr(mgr, "_prepare_clients", Mock())
+        reg_client = Mock(spec=worker_manager.WorkerRegistrationClient)
+        reg_client.create_async = AsyncMock(side_effect=side_effect)
+        reg_client.aclose = AsyncMock()
+        monkeypatch.setattr(
+            worker_manager, "registration_client", Mock(return_value=reg_client)
+        )
+        return mgr
+
+    async def fail_taken(payload, idempotency_key=None):
+        seen.append((idempotency_key, payload.name))
+        raise RuntimeError("409 Worker with name 'taken' already exists.")
+
+    async def succeed_auto(payload, idempotency_key=None):
+        seen.append((idempotency_key, payload.name))
+        return _registration_public()
+
+    with pytest.raises(RuntimeError):
+        await _make_manager("taken", fail_taken).register_with_server()
+
+    await _make_manager(None, succeed_auto).register_with_server()
+
+    assert len(seen) == 2
+    assert seen[0][1] == "taken"
+    assert seen[1][1] == ""
+    assert seen[1][0] != seen[0][0]

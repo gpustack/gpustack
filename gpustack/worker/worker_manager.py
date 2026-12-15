@@ -39,6 +39,7 @@ from gpustack.worker.tls import ensure_server_tls_trust
 
 logger = logging.getLogger(__name__)
 _PENDING_REGISTRATION_FILENAME = "registration_idempotency_key"
+_UNSET = object()
 
 
 class WorkerManager:
@@ -60,6 +61,7 @@ class WorkerManager:
         self.trace_proxy_enabled = False
         self._registration_idempotency_key: Optional[str] = None
         self._registration_initial_name: Optional[str] = None
+        self._registration_configured_name: Optional[str] = _UNSET
         worker_token = read_worker_token(self._cfg.data_dir)
         if worker_token:
             self._prepare_clients(worker_token)
@@ -99,80 +101,91 @@ class WorkerManager:
         except OSError as e:
             logger.warning(f"Failed to remove pending registration key file: {e}")
 
-    def _load_pending_registration(self) -> Optional[Tuple[str, str]]:
+    def _load_pending_registration(
+        self,
+    ) -> Optional[Tuple[str, str, Optional[str]]]:
         try:
             with open(self._pending_registration_path(), "r", encoding="utf-8") as f:
                 data = json.load(f)
         except FileNotFoundError:
             return None
-        except (OSError, ValueError) as e:
+        except ValueError as e:
             logger.warning(f"Ignoring unreadable pending registration key file: {e}")
             return None
-        if not isinstance(data, dict):
+        if not isinstance(data, dict) or "configured_name" not in data:
             return None
         key = data.get("key")
         name = data.get("name")
-        if isinstance(key, str) and key and isinstance(name, str):
-            return key, name
+        configured_name = data.get("configured_name")
+        if (
+            isinstance(key, str)
+            and key
+            and isinstance(name, str)
+            and (configured_name is None or isinstance(configured_name, str))
+        ):
+            return key, name, configured_name
         return None
 
-    def _save_pending_registration(self, key: str, name: str) -> None:
+    def _save_pending_registration(
+        self, key: str, name: str, configured_name: Optional[str]
+    ) -> None:
         path = self._pending_registration_path()
         tmp_path = f"{path}.{os.getpid()}.tmp"
         try:
             with open(tmp_path, "w", encoding="utf-8") as f:
-                json.dump({"key": key, "name": name}, f)
+                json.dump(
+                    {"key": key, "name": name, "configured_name": configured_name}, f
+                )
             os.replace(tmp_path, path)
-        except OSError as e:
-            logger.warning(f"Failed to persist pending registration key: {e}")
+        except OSError:
             try:
                 os.remove(tmp_path)
             except OSError:
                 pass
+            raise
 
     def _clear_pending_registration(self) -> None:
         self._registration_idempotency_key = None
         self._registration_initial_name = None
+        self._registration_configured_name = _UNSET
         self._remove_pending_registration_file()
 
     def _resolve_registration_attempt(self) -> Tuple[str, str]:
         """Return ``(idempotency_key, worker_name)`` for the current registration.
 
-        Before the first ``worker_token`` is written, the pending key and initial
-        name are persisted in ``data_dir`` so retries survive both local write
-        failures and worker restarts without changing the server-side digest.
-        Once ``worker_token`` exists, any leftover pending file is cleared and
-        re-registration uses the stored worker identity.
+        Every registration cycle persists its pending key, initial name, and
+        configured ``worker_name`` in ``data_dir`` before calling the server,
+        and clears the file once local persistence completes. Retries reuse the
+        persisted state across local write failures and worker restarts as long
+        as the configured ``worker_name`` has not changed.
         """
-        configured_name = getattr(self._cfg, "worker_name", None)
-        if read_worker_token(self._cfg.data_dir):
-            self._remove_pending_registration_file()
-            key = getattr(self, "_registration_idempotency_key", None)
-            if not key:
-                key = str(uuid.uuid4())
-                self._registration_idempotency_key = key
-            name = configured_name or get_worker_name(self._cfg.data_dir) or ""
-            return key, name
+        configured_name = getattr(self._cfg, "worker_name", None) or None
 
         key = getattr(self, "_registration_idempotency_key", None)
         initial_name = getattr(self, "_registration_initial_name", None)
-        if key and initial_name is not None:
-            if not configured_name or configured_name == initial_name:
-                return key, initial_name
+        initial_configured_name = getattr(self, "_registration_configured_name", _UNSET)
+        if (
+            key
+            and initial_name is not None
+            and initial_configured_name == configured_name
+        ):
+            return key, initial_name
 
         persisted = self._load_pending_registration()
         if persisted is not None:
-            persisted_key, persisted_name = persisted
-            if not configured_name or configured_name == persisted_name:
+            persisted_key, persisted_name, persisted_configured_name = persisted
+            if persisted_configured_name == configured_name:
                 self._registration_idempotency_key = persisted_key
                 self._registration_initial_name = persisted_name
+                self._registration_configured_name = persisted_configured_name
                 return persisted_key, persisted_name
 
         key = str(uuid.uuid4())
         initial_name = configured_name or get_worker_name(self._cfg.data_dir) or ""
+        self._save_pending_registration(key, initial_name, configured_name)
         self._registration_idempotency_key = key
         self._registration_initial_name = initial_name
-        self._save_pending_registration(key, initial_name)
+        self._registration_configured_name = configured_name
         return key, initial_name
 
     async def register_with_server(
