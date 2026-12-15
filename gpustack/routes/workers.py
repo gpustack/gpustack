@@ -1,5 +1,4 @@
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import asynccontextmanager
 import hashlib
 import json
 import secrets
@@ -116,7 +115,6 @@ _worker_hash_executor = ThreadPoolExecutor(
 
 REGISTRATION_IDEMPOTENCY_HEADER = "X-Idempotency-Key"
 _MAX_REGISTRATION_IDEMPOTENCY_KEY_LEN = 128
-_REGISTRATION_IDEMPOTENCY_TTL = datetime.timedelta(minutes=5)
 _registration_inflight: Dict[str, asyncio.Future] = {}
 
 
@@ -715,10 +713,6 @@ class _IdempotentRegistrationCommitted(Exception):
         self.response = response
 
 
-class _ClientDisconnected(Exception):
-    """Raised internally when a queued registration request disconnects."""
-
-
 async def retry_create_worker(
     session: AsyncSession,
     to_create: Worker,
@@ -727,8 +721,7 @@ async def retry_create_worker(
     related_names: Optional[Set[str]] = None,
     allow_rename: bool = True,
 ) -> Worker:
-    if to_create.labels is None:
-        to_create.labels = {}
+    to_create.labels = dict(to_create.labels or {})
 
     if not allow_rename:
         to_create.labels["worker-name"] = to_create.name
@@ -1017,21 +1010,15 @@ def _build_worker_registration_public(
     return WorkerRegistrationPublic.model_validate(worker_dump)
 
 
-def _is_idempotency_entry_active(worker: Worker, now: datetime.datetime) -> bool:
-    expires_at = worker.registration_idempotency_expires_at
-    if expires_at is None:
-        return False
-    if expires_at.tzinfo is None:
-        expires_at = expires_at.replace(tzinfo=datetime.timezone.utc)
-    return expires_at > now
-
-
 async def _find_idempotent_worker_registration(
     session: AsyncSession,
     cluster_id: int,
     idempotency_key: str,
-    user: Optional[Principal] = None,
 ) -> Optional[WorkerRegistrationPublic]:
+    # The idempotency key is already a SHA-256 digest of (cluster_id, caller
+    # principal, worker_in.name, client key), so matching it proves the same
+    # authorized principal initiated this registration (including worker
+    # credentials creating a new worker in their cluster).
     worker = await Worker.one_by_fields(
         session,
         {
@@ -1042,12 +1029,6 @@ async def _find_idempotent_worker_registration(
     )
     if worker is None or not worker.token:
         return None
-    if not _is_idempotency_entry_active(
-        worker, datetime.datetime.now(datetime.timezone.utc)
-    ):
-        return None
-    if user is not None:
-        check_existing_worker_ownership(user, worker)
     cluster = await Cluster.one_by_id(session, cluster_id)
     if cluster is None or cluster.deleted_at is not None:
         return None
@@ -1057,59 +1038,13 @@ async def _find_idempotent_worker_registration(
 async def _lookup_idempotent_registration(
     cluster_id: Optional[int],
     idempotency_key: Optional[str],
-    user: Optional[Principal] = None,
 ) -> Optional[WorkerRegistrationPublic]:
     if cluster_id is None or not idempotency_key:
         return None
     async with async_session() as session:
         return await _find_idempotent_worker_registration(
-            session, cluster_id, idempotency_key, user=user
+            session, cluster_id, idempotency_key
         )
-
-
-@asynccontextmanager
-async def _acquire_semaphore_until_disconnect(
-    semaphore: asyncio.Semaphore, request: Optional[Request]
-):
-    if request is None or not callable(getattr(request, "receive", None)):
-        async with semaphore:
-            yield
-        return
-
-    async def wait_for_disconnect() -> None:
-        while (await request.receive())["type"] != "http.disconnect":
-            pass
-
-    acquire_task = asyncio.create_task(semaphore.acquire())
-    disconnect_task = asyncio.create_task(wait_for_disconnect())
-    acquired = False
-    try:
-        done, _ = await asyncio.wait(
-            {acquire_task, disconnect_task},
-            return_when=asyncio.FIRST_COMPLETED,
-        )
-        if disconnect_task in done:
-            disconnect_task.result()
-            raise _ClientDisconnected()
-        acquire_task.result()
-        acquired = True
-    finally:
-        disconnect_task.cancel()
-        await asyncio.gather(disconnect_task, return_exceptions=True)
-        if not acquired:
-            acquire_task.cancel()
-            await asyncio.gather(acquire_task, return_exceptions=True)
-            if (
-                acquire_task.done()
-                and not acquire_task.cancelled()
-                and acquire_task.exception() is None
-            ):
-                semaphore.release()
-
-    try:
-        yield
-    finally:
-        semaphore.release()
 
 
 async def _find_existing_worker_for_registration(
@@ -1209,7 +1144,7 @@ async def _discover_registration_state(
 ]:
     if idempotency_key is not None:
         replayed = await _find_idempotent_worker_registration(
-            session, cluster_id, idempotency_key, user=user
+            session, cluster_id, idempotency_key
         )
         if replayed is not None:
             return replayed, None, None, False
@@ -1245,33 +1180,36 @@ async def _execute_create_worker(
     user: Principal,
     worker_in: WorkerCreate,
     cluster_id: int,
-    request: Optional[Request] = None,
     idempotency_key: Optional[str] = None,
 ) -> WorkerRegistrationPublic:
-    async with _acquire_semaphore_until_disconnect(create_worker_semaphore, request):
-        # End discovery before locking the Worker so MySQL repeatable reads
-        # include assignments committed before that lock was acquired.
-        async with async_session() as session:
-            (
-                replayed,
-                existing_worker,
-                related_names,
-                needs_api_key,
-            ) = await _discover_registration_state(
-                session, user, cluster_id, worker_in, idempotency_key=idempotency_key
-            )
-            if replayed is not None:
-                return replayed
-
-        hashed_suffix = secrets.token_hex(6)
-        access_key = generate_access_key()
-        secret_key = generate_secret_key()
-        new_token = f"{API_KEY_PREFIX}_{access_key}_{secret_key}"
-        hashed_secret_key = (
-            await _hash_secret_key(secret_key) if needs_api_key else None
-        )
-
+    async with create_worker_semaphore:
         try:
+            # End discovery before locking the Worker so MySQL repeatable reads
+            # include assignments committed before that lock was acquired.
+            async with async_session() as session:
+                (
+                    replayed,
+                    existing_worker,
+                    related_names,
+                    needs_api_key,
+                ) = await _discover_registration_state(
+                    session,
+                    user,
+                    cluster_id,
+                    worker_in,
+                    idempotency_key=idempotency_key,
+                )
+                if replayed is not None:
+                    return replayed
+
+            hashed_suffix = secrets.token_hex(6)
+            access_key = generate_access_key()
+            secret_key = generate_secret_key()
+            new_token = f"{API_KEY_PREFIX}_{access_key}_{secret_key}"
+            hashed_secret_key = (
+                await _hash_secret_key(secret_key) if needs_api_key else None
+            )
+
             return await _commit_worker_registration(
                 user=user,
                 worker_in=worker_in,
@@ -1290,7 +1228,7 @@ async def _execute_create_worker(
         except (AlreadyExistsException, InternalServerErrorException):
             if idempotency_key is not None:
                 replayed = await _lookup_idempotent_registration(
-                    cluster_id, idempotency_key, user=user
+                    cluster_id, idempotency_key
                 )
                 if replayed is not None:
                     return replayed
@@ -1348,10 +1286,6 @@ async def _commit_worker_registration(
             new_worker.worker_uuid = str(uuid.uuid4())
         if idempotency_key is not None:
             new_worker.registration_idempotency_key = idempotency_key
-            new_worker.registration_idempotency_expires_at = (
-                datetime.datetime.now(datetime.timezone.utc)
-                + _REGISTRATION_IDEMPOTENCY_TTL
-            )
 
         to_create_principal = (
             Principal(
@@ -1408,10 +1342,7 @@ async def create_worker(
         request, cluster_id, user, worker_in
     )
     if idempotency_key is None:
-        try:
-            return await _execute_create_worker(user, worker_in, cluster_id, request)
-        except _ClientDisconnected:
-            return Response(status_code=499)
+        return await _execute_create_worker(user, worker_in, cluster_id)
 
     while True:
         inflight = _registration_inflight.get(idempotency_key)
@@ -1437,13 +1368,10 @@ async def create_worker(
                 user,
                 worker_in,
                 cluster_id,
-                request,
                 idempotency_key=idempotency_key,
             )
             outcome = (result, None, False)
             return result.model_copy(deep=True)
-        except _ClientDisconnected:
-            return Response(status_code=499)
         except Exception as exc:
             outcome = (None, exc, False)
             raise

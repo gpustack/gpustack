@@ -800,6 +800,7 @@ class WorkerService:
         worker_cluster_id = worker.cluster_id
         if kwargs.get("soft"):
             worker.state = WorkerStateEnum.DELETING
+            worker.registration_idempotency_key = None
         result = await worker.delete(self.session, **kwargs)
         # Worker cache is high-frequency, non-security-critical, skip coordinator sync
         await delete_cache_by_key(self.get_by_id, worker_id, sync_coordinator=False)

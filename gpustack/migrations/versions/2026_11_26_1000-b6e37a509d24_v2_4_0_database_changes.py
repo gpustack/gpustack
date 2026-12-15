@@ -87,11 +87,9 @@ Bundles the pre-release schema changes for v2.4.0:
    to nullable lets empty strings persist on openGauss while
    ``NullToEmptyString`` maps ``NULL`` back to ``""`` on read.
 
-10. ``workers.registration_idempotency_key`` and
-    ``workers.registration_idempotency_expires_at``: nullable columns with a
-    unique index on ``registration_idempotency_key`` so worker registration
-    retries with ``X-Idempotency-Key`` recover cleanly across server replicas
-    and restarts.
+10. ``workers.registration_idempotency_key``: nullable column with a unique
+    index so worker registration retries with ``X-Idempotency-Key`` recover
+    cleanly across server replicas and restarts.
 
 Revision ID: b6e37a509d24
 Revises: f8c4a291bd65
@@ -796,15 +794,6 @@ def _upgrade_worker_registration_idempotency() -> None:
             'workers',
             sa.Column('registration_idempotency_key', sa.String(64), nullable=True),
         )
-    if not column_exists('workers', 'registration_idempotency_expires_at'):
-        op.add_column(
-            'workers',
-            sa.Column(
-                'registration_idempotency_expires_at',
-                gpustack.schemas.common.UTCDateTime(),
-                nullable=True,
-            ),
-        )
     index = 'ix_workers_registration_idempotency_key'
     if not index_exists('workers', index):
         op.create_index(
@@ -821,7 +810,5 @@ def _downgrade_worker_registration_idempotency() -> None:
     index = 'ix_workers_registration_idempotency_key'
     if index_exists('workers', index):
         op.drop_index(index, table_name='workers')
-    if column_exists('workers', 'registration_idempotency_expires_at'):
-        op.drop_column('workers', 'registration_idempotency_expires_at')
     if column_exists('workers', 'registration_idempotency_key'):
         op.drop_column('workers', 'registration_idempotency_key')

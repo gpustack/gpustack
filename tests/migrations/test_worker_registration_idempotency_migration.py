@@ -36,10 +36,7 @@ def test_worker_registration_idempotency_columns_match_model_ddl(
         call.args[1].name: call.args[1]
         for call in migration.op.add_column.call_args_list
     }
-    assert set(added) == {
-        "registration_idempotency_key",
-        "registration_idempotency_expires_at",
-    }
+    assert set(added) == {"registration_idempotency_key"}
     for name, column in added.items():
         assert column.nullable and column.server_default is None
         model_column = Worker.__table__.c[name]
@@ -82,10 +79,7 @@ def test_worker_registration_idempotency_migration_is_reversible_and_repeatable(
     migration._upgrade_worker_registration_idempotency()
     migration._upgrade_worker_registration_idempotency()
     if has_table:
-        assert columns == {
-            "registration_idempotency_key",
-            "registration_idempotency_expires_at",
-        }
+        assert columns == {"registration_idempotency_key"}
         assert indexes == {"ix_workers_registration_idempotency_key"}
     else:
         assert not columns and not indexes
@@ -93,7 +87,7 @@ def test_worker_registration_idempotency_migration_is_reversible_and_repeatable(
     migration._downgrade_worker_registration_idempotency()
     migration._downgrade_worker_registration_idempotency()
     assert not columns and not indexes
-    assert migration.op.add_column.call_count == (2 if has_table else 0)
-    assert migration.op.drop_column.call_count == (2 if has_table else 0)
-    assert migration.op.create_index.call_count == (1 if has_table else 0)
-    assert migration.op.drop_index.call_count == (1 if has_table else 0)
+    assert migration.op.add_column.call_count == int(has_table)
+    assert migration.op.drop_column.call_count == int(has_table)
+    assert migration.op.create_index.call_count == int(has_table)
+    assert migration.op.drop_index.call_count == int(has_table)

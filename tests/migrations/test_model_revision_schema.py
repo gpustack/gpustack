@@ -306,17 +306,11 @@ def test_v24_bundle_adds_only_missing_nullable_columns(monkeypatch, dialect):
     # usage tables also get their image counters there, NOT NULL with a
     # server default; they are tracked so the set arithmetic stays honest
     # but are covered by test_image_usage_columns_migration.
-    datetime_ddl = (
-        "TIMESTAMP WITHOUT TIME ZONE"
-        if dialect.name == "postgresql"
-        else "TIMESTAMP NULL"
-    )
     expected = {
         ("inference_backends", "backend_family"): "VARCHAR(255)",
         ("benchmarks", "env"): "JSON",
         ("workers", "gpu_device_configs"): "JSON",
         ("workers", "registration_idempotency_key"): "VARCHAR(64)",
-        ("workers", "registration_idempotency_expires_at"): datetime_ddl,
         ("models", "pd_revision_state"): "JSON",
         ("model_instances", "pd_revision_id"): "INTEGER",
         ("model_revisions", "plan"): "JSON",

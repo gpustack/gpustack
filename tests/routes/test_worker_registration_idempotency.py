@@ -1,6 +1,5 @@
 import asyncio
 from contextlib import asynccontextmanager
-import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -14,27 +13,27 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 
 from gpustack.api.auth import get_current_user
 from gpustack.api.exceptions import AlreadyExistsException, register_handlers
-from gpustack.api.middlewares import (
-    ModelUsageMiddleware,
-    RefreshTokenMiddleware,
-    RequestTimeMiddleware,
-)
 from gpustack.mixins import active_record
 from gpustack.routes import workers
 from gpustack.schemas.api_keys import ApiKey
 from gpustack.schemas.clusters import Cluster, ClusterProvider
+from gpustack.schemas.models import Model, ModelInstance
 from gpustack.schemas.principals import Principal, PrincipalType
 from gpustack.schemas.workers import Worker, WorkerCreate, WorkerStatus
 from gpustack.server import services
 
 
-def _principal(kind="cluster", principal_id=10, cluster_id=100):
+def _principal(kind="cluster", principal_id=10, cluster_id=100, worker_row_id=20):
     return SimpleNamespace(
         id=None if kind == "server" else principal_id,
         name="system/cluster/test",
         kind=PrincipalType.USER if kind == "admin" else PrincipalType.SYSTEM,
         is_admin=kind == "admin",
-        worker=None,
+        worker=(
+            SimpleNamespace(cluster_id=cluster_id, id=worker_row_id)
+            if kind == "worker"
+            else None
+        ),
         cluster=SimpleNamespace(id=cluster_id) if kind == "cluster" else None,
     )
 
@@ -56,7 +55,7 @@ def _payload(name="perf-worker-1", cluster_id=100, hostname="node-1", labels=Non
 @pytest_asyncio.fixture
 async def db_reg_env(monkeypatch):
     """Real SQLite-backed registration environment for testing cross-replica
-    durable idempotency, savepoints, and conflict semantics."""
+    durable idempotency, savepoints, soft-deletes, and conflict semantics."""
     engine = create_async_engine("sqlite+aiosqlite://")
     async with engine.begin() as conn:
         for table in (
@@ -64,6 +63,8 @@ async def db_reg_env(monkeypatch):
             ApiKey.__table__,
             Cluster.__table__,
             Worker.__table__,
+            Model.__table__,
+            ModelInstance.__table__,
         ):
             await conn.run_sync(table.create)
 
@@ -90,6 +91,7 @@ async def db_reg_env(monkeypatch):
     )
     monkeypatch.setattr(workers, "get_global_config", lambda: None)
     monkeypatch.setattr(services, "delete_cache_by_key", AsyncMock())
+    monkeypatch.setattr(services, "invalidate_worker_gpu_configs", AsyncMock())
     monkeypatch.setattr(active_record, "delete_cache_by_key", AsyncMock())
     monkeypatch.setattr(active_record.event_bus, "publish", AsyncMock())
     workers._registration_inflight.clear()
@@ -111,17 +113,20 @@ async def db_reg_env(monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("principal_kind", ["cluster", "worker"])
 @pytest.mark.parametrize(
     "worker_name,expected_name",
     [("perf-worker-1", "perf-worker-1"), ("", "node-1")],
     ids=["explicit-name", "auto-name"],
 )
 async def test_idempotency_key_replays_across_replicas_and_restarts(
-    db_reg_env, worker_name, expected_name
+    db_reg_env, principal_kind, worker_name, expected_name
 ):
     """A retry reaching a different server replica (or after a restart) with the
-    same X-Idempotency-Key recovers the committed worker without 409 or
-    creating a suffixed duplicate."""
+    same X-Idempotency-Key recovers the committed worker without 403, 409, or
+    creating a suffixed duplicate — including for worker credentials creating a
+    new worker in their cluster."""
+    db_reg_env.principal = _principal(kind=principal_kind, worker_row_id=999)
     headers = {workers.REGISTRATION_IDEMPOTENCY_HEADER: "cross-replica-key"}
     payload = _payload(name=worker_name, hostname="node-1")
 
@@ -154,61 +159,99 @@ async def test_idempotency_key_replays_across_replicas_and_restarts(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "worker_name,expected_name",
-    [("perf-worker-race", "perf-worker-race"), ("", "node-race")],
-    ids=["explicit-name", "auto-name"],
-)
-async def test_concurrent_replicas_racing_same_idempotency_key_return_single_worker(
-    db_reg_env, worker_name, expected_name
+async def test_read_committed_discovery_name_conflict_recovers_idempotent_worker(
+    db_reg_env, monkeypatch
 ):
-    """When two server replicas concurrently execute registration for the same
-    X-Idempotency-Key without sharing in-memory state, the loser catches the
-    unique constraint collision and replays the winner's committed worker."""
-    payload = WorkerCreate.model_validate(
-        _payload(name=worker_name, hostname="node-race")
-    )
+    """Under READ COMMITTED, if replica B misses the initial idempotency lookup,
+    replica A commits before replica B runs the name-conflict check, and replica
+    B raises AlreadyExists in discovery, replica B recovers and replays replica
+    A's committed worker instead of returning 409."""
+    payload = WorkerCreate.model_validate(_payload(name="perf-worker-rc"))
     req = SimpleNamespace(
-        headers={workers.REGISTRATION_IDEMPOTENCY_HEADER: "multi-replica-race"},
-        receive=None,
+        headers={workers.REGISTRATION_IDEMPOTENCY_HEADER: "rc-discovery-race"}
     )
     idempotency_key = workers._extract_registration_idempotency_key(
         req, 100, db_reg_env.principal, payload
     )
 
     first = await workers._execute_create_worker(
-        db_reg_env.principal, payload, 100, req, idempotency_key=idempotency_key
+        db_reg_env.principal, payload, 100, idempotency_key=idempotency_key
     )
 
-    # Drive _execute_create_worker while hiding the first row from discovery
-    # once so the commit path itself hits IntegrityError and recovers from DB.
+    # Simulate replica B missing the initial idempotency lookup in discovery,
+    # then hitting the real _check_worker_name_conflict_in_db (409).
     real_find = workers._find_idempotent_worker_registration
     calls = {"n": 0}
 
-    async def hide_once(session, cluster_id, key, user=None):
+    async def miss_first_then_find(session, cluster_id, key):
         calls["n"] += 1
         if calls["n"] == 1:
             return None
-        return await real_find(session, cluster_id, key, user=user)
+        return await real_find(session, cluster_id, key)
 
+    monkeypatch.setattr(
+        workers, "_find_idempotent_worker_registration", miss_first_then_find
+    )
+
+    replayed = await workers._execute_create_worker(
+        db_reg_env.principal, payload, 100, idempotency_key=idempotency_key
+    )
+
+    assert calls["n"] == 2
+    assert replayed.id == first.id
+    assert replayed.worker_uuid == first.worker_uuid
+    assert replayed.token == first.token
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "worker_name,expected_name",
+    [("perf-worker-race", "perf-worker-race"), ("", "node-race")],
+    ids=["explicit-name", "auto-name"],
+)
+async def test_concurrent_replicas_racing_commit_return_single_worker(
+    db_reg_env, monkeypatch, worker_name, expected_name
+):
+    """When two server replicas concurrently pass discovery and race at commit
+    for the same X-Idempotency-Key, the loser catches the unique constraint
+    collision and replays the winner's committed worker."""
+    payload = WorkerCreate.model_validate(
+        _payload(name=worker_name, hostname="node-race")
+    )
+    req = SimpleNamespace(
+        headers={workers.REGISTRATION_IDEMPOTENCY_HEADER: "multi-replica-race"}
+    )
+    idempotency_key = workers._extract_registration_idempotency_key(
+        req, 100, db_reg_env.principal, payload
+    )
+
+    first = await workers._execute_create_worker(
+        db_reg_env.principal, payload, 100, idempotency_key=idempotency_key
+    )
+
+    real_find = workers._find_idempotent_worker_registration
     real_conflict = workers._check_worker_name_conflict_in_db
+    calls = {"n": 0}
+
+    async def hide_once(session, cluster_id, key):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return None
+        return await real_find(session, cluster_id, key)
 
     async def skip_conflict_once(session, name, existing_id=None):
         if calls["n"] == 1:
             return None
         return await real_conflict(session, name, existing_id=existing_id)
 
-    orig_find = workers._find_idempotent_worker_registration
-    orig_conflict = workers._check_worker_name_conflict_in_db
-    workers._find_idempotent_worker_registration = hide_once
-    workers._check_worker_name_conflict_in_db = skip_conflict_once
-    try:
-        replayed = await workers._execute_create_worker(
-            db_reg_env.principal, payload, 100, req, idempotency_key=idempotency_key
-        )
-    finally:
-        workers._find_idempotent_worker_registration = orig_find
-        workers._check_worker_name_conflict_in_db = orig_conflict
+    monkeypatch.setattr(workers, "_find_idempotent_worker_registration", hide_once)
+    monkeypatch.setattr(
+        workers, "_check_worker_name_conflict_in_db", skip_conflict_once
+    )
+
+    replayed = await workers._execute_create_worker(
+        db_reg_env.principal, payload, 100, idempotency_key=idempotency_key
+    )
 
     assert first.name == expected_name
     assert replayed.id == first.id
@@ -244,8 +287,7 @@ async def test_idempotency_coalesces_inflight_and_recovers_after_post_commit_can
     monkeypatch.setattr(workers, "_commit_worker_registration", slow_after_commit)
     payload = WorkerCreate.model_validate(_payload(name="", hostname="node-cancel"))
     req = SimpleNamespace(
-        headers={workers.REGISTRATION_IDEMPOTENCY_HEADER: "post-commit-cancel"},
-        receive=None,
+        headers={workers.REGISTRATION_IDEMPOTENCY_HEADER: "post-commit-cancel"}
     )
 
     leader = asyncio.create_task(
@@ -275,7 +317,9 @@ async def test_idempotency_is_scoped_by_key_principal_and_name(
     db_reg_env, scope_change
 ):
     """Persisted registration idempotency entries are never replayed across a
-    different key, caller principal, or worker name."""
+    different key, caller principal, or worker name: changing only key or
+    principal with the same worker name produces 409 AlreadyExists, while
+    changing only worker name creates a distinct worker."""
     headers = {workers.REGISTRATION_IDEMPOTENCY_HEADER: "key-scoped"}
     async with AsyncClient(
         transport=ASGITransport(app=db_reg_env.app), base_url="http://test"
@@ -286,7 +330,7 @@ async def test_idempotency_is_scoped_by_key_principal_and_name(
         assert first.status_code == 200
 
         second_headers = dict(headers)
-        second_payload = _payload(name="perf-worker-2")
+        second_payload = _payload(name="perf-worker-1")
         if scope_change == "key":
             second_headers[workers.REGISTRATION_IDEMPOTENCY_HEADER] = "key-other"
         elif scope_change == "principal":
@@ -298,105 +342,59 @@ async def test_idempotency_is_scoped_by_key_principal_and_name(
             "/v2/workers", json=second_payload, headers=second_headers
         )
 
-    assert second.status_code == 200
-    assert second.json()["id"] != first.json()["id"]
+    if scope_change in ("key", "principal"):
+        assert second.status_code == 409, second.text
+    else:
+        assert second.status_code == 200, second.text
+        assert second.json()["id"] != first.json()["id"]
 
 
 @pytest.mark.asyncio
-async def test_deleted_worker_is_not_replayed_by_idempotency_key(db_reg_env):
-    """Deleting (or soft-deleting) a worker invalidates idempotency replay across
-    all replicas."""
+@pytest.mark.parametrize(
+    "soft_delete", [False, True], ids=["hard-delete", "soft-delete"]
+)
+async def test_deleted_worker_releases_idempotency_key_and_is_not_replayed(
+    db_reg_env, soft_delete
+):
+    """Both hard-deleting and soft-deleting a worker release the unique
+    registration_idempotency_key so a subsequent registration with the same key
+    creates a fresh worker without colliding on the unique index."""
     headers = {workers.REGISTRATION_IDEMPOTENCY_HEADER: "key-delete"}
+    # Soft-deleted rows still hold their unique worker name until the cloud
+    # controller finishes deleting them, so auto-naming isolates the
+    # registration_idempotency_key unique index from the name unique constraint.
+    payload = _payload(
+        name="" if soft_delete else "perf-worker-del",
+        hostname="node-del",
+    )
     async with AsyncClient(
         transport=ASGITransport(app=db_reg_env.app), base_url="http://test"
     ) as client:
-        first = await client.post(
-            "/v2/workers", json=_payload(name="perf-worker-del"), headers=headers
-        )
+        first = await client.post("/v2/workers", json=payload, headers=headers)
         assert first.status_code == 200
         first_id = first.json()["id"]
 
         async with AsyncSession(db_reg_env.engine, expire_on_commit=False) as session:
             row = await Worker.one_by_id(session, first_id)
-            await session.delete(row)
-            await session.commit()
+            await services.WorkerService(session).delete(row, soft=soft_delete)
 
-        second = await client.post(
-            "/v2/workers", json=_payload(name="perf-worker-del"), headers=headers
-        )
+        if soft_delete:
+            async with AsyncSession(db_reg_env.engine) as session:
+                deleted_row = await Worker.one_by_id(session, first_id)
+                assert deleted_row.deleted_at is not None
+                assert deleted_row.registration_idempotency_key is None
 
-    assert second.status_code == 200
+        second = await client.post("/v2/workers", json=payload, headers=headers)
+
+    assert second.status_code == 200, second.text
     assert second.json()["worker_uuid"] != first.json()["worker_uuid"]
-
-
-@pytest.mark.asyncio
-async def test_queued_disconnect_aborts_through_production_middlewares(monkeypatch):
-    """A client disconnecting while queued behind create_worker_semaphore aborts
-    before opening a database session even when wrapped by the production
-    BaseHTTPMiddleware stack."""
-    open_session = MagicMock()
-    monkeypatch.setattr(workers, "async_session", open_session)
-    semaphore = asyncio.Semaphore(0)
-    monkeypatch.setattr(workers, "create_worker_semaphore", semaphore)
-
-    app = FastAPI()
-    register_handlers(app)
-    app.add_middleware(RefreshTokenMiddleware)
-    app.add_middleware(ModelUsageMiddleware)
-    app.add_middleware(RequestTimeMiddleware)
-    app.state.jwt_manager = None
-    app.include_router(workers.router, prefix="/v2/workers")
-    app.dependency_overrides[get_current_user] = lambda: _principal()
-
-    body = json.dumps(_payload(name="queued-worker")).encode("utf-8")
-    body_sent = False
-    disconnect = asyncio.Event()
-    messages = []
-
-    async def receive():
-        nonlocal body_sent
-        if not body_sent:
-            body_sent = True
-            return {"type": "http.request", "body": body, "more_body": False}
-        await disconnect.wait()
-        return {"type": "http.disconnect"}
-
-    async def send(message):
-        messages.append(message)
-
-    scope = {
-        "type": "http",
-        "asgi": {"version": "3.0", "spec_version": "2.3"},
-        "http_version": "1.1",
-        "method": "POST",
-        "scheme": "http",
-        "path": "/v2/workers",
-        "query_string": b"",
-        "headers": [
-            (b"content-type", b"application/json"),
-            (b"content-length", str(len(body)).encode("ascii")),
-        ],
-    }
-
-    task = asyncio.create_task(app(scope, receive, send))
-    await asyncio.sleep(0.05)
-    disconnect.set()
-    await asyncio.wait_for(task, 2)
-
-    open_session.assert_not_called()
-    assert semaphore._value == 0
-    response_start = next(
-        (m for m in messages if m["type"] == "http.response.start"), None
-    )
-    assert response_start is not None
-    assert response_start["status"] == 499
 
 
 @pytest.mark.asyncio
 async def test_explicit_name_sets_worker_name_label_and_rejects_duplicates():
     """Explicitly named workers always receive the built-in worker-name label
-    and raise AlreadyExists on unique-name collisions rather than renaming to
-    '<name>-1'."""
+    (without mutating the caller's labels dict) and raise AlreadyExists on
+    unique-name collisions rather than renaming to '<name>-1'."""
     engine = create_async_engine("sqlite+aiosqlite://")
     async with engine.begin() as conn:
         for table in (
@@ -415,6 +413,7 @@ async def test_explicit_name_sets_worker_name_label_and_rejects_duplicates():
             session.add(cluster)
             await session.commit()
 
+        caller_labels = {"env": "prod"}
         async with AsyncSession(engine, expire_on_commit=False) as session:
             explicit = Worker(
                 name="perf-worker-295",
@@ -424,7 +423,7 @@ async def test_explicit_name_sets_worker_name_label_and_rejects_duplicates():
                 port=10150,
                 worker_uuid="uuid-existing",
                 cluster_id=1,
-                labels={},
+                labels=caller_labels,
                 status=WorkerStatus.get_default_status(),
             )
             created = await workers.retry_create_worker(
@@ -432,6 +431,8 @@ async def test_explicit_name_sets_worker_name_label_and_rejects_duplicates():
             )
             await session.commit()
             assert created.labels["worker-name"] == "perf-worker-295"
+            assert created.labels["env"] == "prod"
+            assert "worker-name" not in caller_labels
 
         async with AsyncSession(engine, expire_on_commit=False) as session:
             duplicate = Worker(
@@ -536,8 +537,7 @@ async def test_singleflight_cleans_up_inflight_entry_on_base_exception(
     monkeypatch.setattr(workers, "_execute_create_worker", fail_first_with_base_exc)
     payload = WorkerCreate.model_validate(_payload(name="base-exc-worker"))
     req = SimpleNamespace(
-        headers={workers.REGISTRATION_IDEMPOTENCY_HEADER: "key-base-exc"},
-        receive=None,
+        headers={workers.REGISTRATION_IDEMPOTENCY_HEADER: "key-base-exc"}
     )
 
     leader = asyncio.create_task(
