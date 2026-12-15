@@ -2163,10 +2163,11 @@ def test_managed_routing_uses_only_live_watch_cache(rank_instance, watching, pre
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('outcome', ['ready', 'deleted', 'moved'])
+@pytest.mark.parametrize('outcome', ['ready', 'deleted', 'moved', 'restarted'])
 async def test_worker_proxy_waits_for_its_own_instance_after_disconnect(
     rank_instance, outcome, monkeypatch
 ):
+    import threading
     from datetime import datetime, timezone
     from unittest.mock import MagicMock
 
@@ -2180,8 +2181,24 @@ async def test_worker_proxy_waits_for_its_own_instance_after_disconnect(
     manager = serve_manager.ServeManager.__new__(serve_manager.ServeManager)
     manager._worker_id_getter = lambda: 1
     manager._clientset_getter = lambda: SimpleNamespace(model_instances=instances)
-    manager._model_instance_by_instance_id = {7: rank_instance}
-    manager._handle_model_instance_event_async = AsyncMock()
+    manager._model_instance_start_lock = threading.Lock()
+
+    class LocalInstances(dict):
+        def __iter__(self):
+            assert manager._model_instance_start_lock.locked()
+            return super().__iter__()
+
+    manager._model_instance_by_instance_id = LocalInstances({7: rank_instance})
+
+    async def reconcile(event):
+        if event.id == 7 and instances.get_cached(7).restart_count == 4:
+            # The watch cache advances before the local launch observation.
+            await asyncio.sleep(0)
+            manager._model_instance_by_instance_id[7] = rank_instance.model_copy(
+                update={'restart_count': 4}
+            )
+
+    manager._handle_model_instance_event_async = AsyncMock(side_effect=reconcile)
     monkeypatch.setattr(serve_manager, '_MODEL_INSTANCE_WATCH_RETRY', 0)
     now = datetime.now(timezone.utc)
     item = ModelInstancePublic.model_validate(
@@ -2203,6 +2220,8 @@ async def test_worker_proxy_waits_for_its_own_instance_after_disconnect(
         await replay.wait()
         if outcome == 'deleted':
             yield json.dumps({'type': EventType.DELETED.value, 'data': {'id': 7}})
+        elif outcome == 'restarted':
+            yield created({**item, 'restart_count': 4})
         else:
             yield created({**item, 'worker_id': 2 if outcome == 'moved' else 1})
         await asyncio.Event().wait()
@@ -2237,6 +2256,7 @@ async def test_worker_proxy_waits_for_its_own_instance_after_disconnect(
         watcher = asyncio.create_task(manager.watch_model_instances_event())
         try:
             await asyncio.wait_for(reconnecting.wait(), timeout=2)
+            assert not manager._model_instance_start_lock.locked()
             pending = asyncio.create_task(
                 client.post('/v1/rerank', headers=headers, json={'query': 'test'})
             )
@@ -2251,7 +2271,7 @@ async def test_worker_proxy_waits_for_its_own_instance_after_disconnect(
         finally:
             watcher.cancel()
             await asyncio.gather(watcher, return_exceptions=True)
-    if outcome == 'ready':
+    if outcome in ('ready', 'restarted'):
         assert response.status_code == 200
         assert response.json() == {'query': 'test'}
         assert forwarded == ['41001']

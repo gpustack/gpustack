@@ -50,13 +50,24 @@ class ModelInstanceClient(GeneratedModelInstanceClient):
             # normal lookup distinguish a cache miss from a disconnected watch.
             pending.pop(instance_id, None)
 
-    async def _update_cache_from_event(self, event: Event) -> None:
-        await super()._update_cache_from_event(event)
-        # An ID-only deletion can be skipped by the watch callback.
+    def complete_replay(self, event: Event) -> None:
+        """Release requests once the Worker has handled the new snapshot row."""
         if event.id in self._pending_replay and (
             event.type == EventType.DELETED or self.get_cached(event.id) is not None
         ):
             self._pending_replay.pop(event.id).set()
+
+    async def _update_cache_from_event(self, event: Event) -> None:
+        if not self._enable_cache:
+            return
+        await super()._update_cache_from_event(event)
+        # On a cache miss the watcher skips the callback for ID-only deletes.
+        if (
+            event.type == EventType.DELETED
+            and isinstance(event.data, dict)
+            and event.data.keys() == {"id"}
+        ):
+            self.complete_replay(event)
 
     def get(
         self, id: int, use_cache: bool = True, *, check_configuration: bool = False

@@ -70,10 +70,25 @@ async def test_replay_cancellation_does_not_cancel_other_waiters(instance):
         await first
     assert not second.done()
     client._watch_started = True
-    await client._update_cache_from_event(Event(type=EventType.UPDATED, data=instance))
+    event = Event(type=EventType.UPDATED, data=instance)
+    await client._update_cache_from_event(event)
+    await asyncio.sleep(0)
+    assert not second.done()
+    client.complete_replay(event)
     await asyncio.wait_for(second, timeout=1)
     assert client.get_cached(7) == instance
     transport.get_httpx_client.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_disabled_cache_does_not_track_replay(instance):
+    client = ModelInstanceClient(MagicMock(), enable_cache=False)
+    client.expect_replay([7], timeout=5)
+    event = Event(type=EventType.CREATED, data=instance)
+    await client._update_cache_from_event(event)
+    client.complete_replay(event)
+    await asyncio.wait_for(client.wait_for_replay(7), timeout=1)
+    assert not client._cache
 
 
 @pytest.mark.asyncio

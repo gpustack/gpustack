@@ -2239,19 +2239,25 @@ class ServeManager(ContainerLogPersister):
 
         logger.debug("Watching model instances event.")
 
+        async def handle_event(event: Event) -> None:
+            await self._handle_model_instance_event_async(event)
+            # Managed routes require the local and watched launch to agree.
+            instances.complete_replay(event)
+
         while True:
             instances = self._clientset.model_instances
             try:
-                await instances.awatch(callback=self._handle_model_instance_event_async)
+                await instances.awatch(callback=handle_event)
             except asyncio.CancelledError:
                 break
             except Exception as e:
                 logger.error(f"Error watching model instances: {e}")
                 # Allow one retry plus a second for the target's snapshot.
                 # Keep only IDs, never ports from the disconnected watch.
+                with self._model_instance_start_lock:
+                    instance_ids = tuple(self._model_instance_by_instance_id)
                 instances.expect_replay(
-                    tuple(self._model_instance_by_instance_id),
-                    timeout=_MODEL_INSTANCE_WATCH_RETRY + 1,
+                    instance_ids, timeout=_MODEL_INSTANCE_WATCH_RETRY + 1
                 )
                 await asyncio.sleep(_MODEL_INSTANCE_WATCH_RETRY)
 
