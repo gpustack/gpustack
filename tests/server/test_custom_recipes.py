@@ -7,6 +7,7 @@ import yaml
 from gpustack.api.tenant import TenantContext
 from gpustack.schemas.custom_recipes import (
     CustomRecipe,
+    CustomRecipeImportRequest,
     CustomRecipeIn,
     RecipeVariantRef,
 )
@@ -796,6 +797,46 @@ async def test_custom_variants_are_scoped_and_require_a_current_revision(
         assert [v.name for v in own.recipe.variants] == ["shared"]
         with pytest.raises(NotFoundException):
             await routes.delete_custom_recipe(db, admin, own.id, own.revision)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ["import", "append"])
+@pytest.mark.parametrize("invalid", [{"variants": "private-value"}, ["private-value"]])
+async def test_invalid_stored_recipe_blocks_merge_without_partial_writes(
+    db, operation, invalid
+):
+    from gpustack.api.exceptions import ConflictException
+    from gpustack.routes import custom_recipes as routes
+
+    incoming = recipe_in(variant("extra"))
+    row = CustomRecipe(name=incoming.name, owner_principal_id=7, recipe=invalid)
+    db.add(row)
+    await db.commit()
+    revision = row.revision
+    with pytest.raises(ConflictException) as error:
+        if operation == "append":
+            await routes.add_custom_variant(db, tenant(7), incoming)
+        else:
+            document = {
+                "schema_version": 1,
+                "recipes": [
+                    recipe_in(variant("first"), name="org/Other").model_dump(
+                        mode="json"
+                    ),
+                    incoming.model_dump(mode="json"),
+                ],
+            }
+            await routes.import_custom_recipes(
+                db,
+                tenant(7),
+                CustomRecipeImportRequest(content=yaml.safe_dump(document)),
+            )
+
+    assert error.value.status_code == 409
+    assert "private-value" not in error.value.message
+    (stored,) = await service.custom_recipes_of(db, 7)
+    assert stored.revision == revision
+    assert stored.recipe == invalid
 
 
 @pytest.mark.asyncio
