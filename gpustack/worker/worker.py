@@ -15,7 +15,6 @@ import setproctitle
 import tenacity
 import uvicorn
 from urllib.parse import urlparse
-from starlette.middleware.base import BaseHTTPMiddleware
 
 from gpustack.api import exceptions
 from gpustack.config.config import (
@@ -54,7 +53,7 @@ from gpustack.observability.trace_proxy import (
 from gpustack.observability.tracing import inference_tracing
 from gpustack.utils.process import add_signal_handlers_in_loop
 from gpustack.utils.system_check import check_glibc_version
-from gpustack.utils.task import run_periodically_in_thread
+from gpustack.utils.task import run_asyncio, run_periodically_in_thread
 from gpustack.worker.benchmark_manager import BenchmarkManager
 from gpustack.worker.cache_provider_manager import CacheProviderManager
 from gpustack.worker.cache_service_manager import CacheServiceManager
@@ -289,7 +288,7 @@ class Worker:
         catalog.prepare_chat_templates(self._config.data_dir)
 
         try:
-            asyncio.run(self.start_async())
+            run_asyncio(self.start_async())
         except (KeyboardInterrupt, asyncio.CancelledError):
             pass
         except Exception as e:
@@ -529,7 +528,7 @@ class Worker:
         app.add_middleware(proxy.WorkerProxyTracingMiddleware)
         # Starlette executes the last-added middleware first. Resolve the
         # local workload before tracing so every exported span has its identity.
-        app.add_middleware(BaseHTTPMiddleware, dispatch=proxy.set_port_from_model_name)
+        app.add_middleware(proxy.WorkerProxyRoutingMiddleware)
         app.include_router(
             route_config.router,
             prefix=default_versioned_prefix,
