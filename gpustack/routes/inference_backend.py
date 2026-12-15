@@ -1295,15 +1295,22 @@ async def _seed_org_row(session, new_row: InferenceBackend) -> InferenceBackend:
     the ``(backend_name, owner_principal_id)`` unique index until the winner
     commits, then fails here with ``IntegrityError``. Re-read the winner's row
     and continue on it rather than surfacing a 500.
+
+    Not every ``IntegrityError`` is that race — a NOT NULL or FK violation on
+    the seed lands here too, and the winner lookup is what tells them apart.
+    The original error is kept and chained, so a real constraint bug is not
+    reported as a transient conflict.
     """
     lookup = {
         "backend_name": new_row.backend_name,
         "owner_principal_id": new_row.owner_principal_id,
     }
+    last_error: Optional[Exception] = None
     for _ in range(2):
         try:
             return await InferenceBackend.create(session, new_row, auto_commit=False)
-        except IntegrityError:
+        except IntegrityError as e:
+            last_error = e
             # The rollback expires every instance in the session, so the
             # winner is re-read fresh instead of reusing expired state.
             await session.rollback()
@@ -1312,12 +1319,18 @@ async def _seed_org_row(session, new_row: InferenceBackend) -> InferenceBackend:
                 return winner
             # The competing writer rolled back too. The seed object went back
             # to transient with the rollback, so the retry re-inserts it.
+    logger.warning(
+        "Failed to seed inference backend '%s' for org %s",
+        new_row.backend_name,
+        new_row.owner_principal_id,
+        exc_info=last_error,
+    )
     raise InternalServerErrorException(
         message=(
-            f"Concurrent creation of inference backend '{new_row.backend_name}' "
-            "for this org; please retry"
+            f"Failed to create inference backend '{new_row.backend_name}' "
+            "for this org"
         )
-    )
+    ) from last_error
 
 
 def _layer_payload_over_inherited(
@@ -1382,7 +1395,9 @@ async def update_inference_backend(  # noqa: C901
     versions = None
     if "version_configs" in backend_in.model_fields_set:
         versions = backend_in.version_configs
-    versions = await _prepare_backend_version_update(session, backend, versions)
+    versions = await _prepare_backend_version_update(
+        session, backend, versions, check_removals=not fresh_seeded
+    )
     if versions is not None and fresh_seeded:
         # First write on the freshly seeded Org row: the seed copied the
         # Platform versions wholesale, so nothing pre-exists here to remove.
@@ -1726,8 +1741,16 @@ async def _prepare_backend_version_update(
     session: AsyncSession,
     backend: InferenceBackend,
     versions: Optional[VersionConfigDict],
+    check_removals: bool = True,
 ) -> Optional[VersionConfigDict]:
-    if versions is not None:
+    """Validate and normalize a submitted version set for ``backend``.
+
+    ``check_removals`` is off for the first write on a freshly seeded Org row:
+    that write layers the payload over the inherited versions, so it cannot
+    remove anything, and checking would reject a payload that merely omits an
+    inherited version a model already pins.
+    """
+    if versions is not None and check_removals:
         await _validate_version_removal(session, backend, versions)
 
     if backend.backend_source == BackendSourceEnum.CUSTOM or (
@@ -1760,11 +1783,15 @@ async def _prepare_backend_version_update(
         # that marker afterwards. Trusting the submitted marker therefore let a
         # client mark a hand-added version as catalog-owned to dodge the
         # ``-custom`` suffix rule. Check the marker against the catalog first,
-        # so only a genuine catalog version is exempt.
-        catalog_versions = await _built_in_catalog_versions(
-            session, backend.backend_name
-        )
-        _reject_manual_built_in_frameworks(versions, catalog_versions)
+        # so only a genuine catalog version is exempt. Reading the catalog is
+        # the expensive step here, so skip it when no version claims a marker.
+        if any(
+            config.built_in_frameworks is not None for config in versions.root.values()
+        ):
+            catalog_versions = await _built_in_catalog_versions(
+                session, backend.backend_name
+            )
+            _reject_manual_built_in_frameworks(versions, catalog_versions)
         validate_custom_suffix(None, versions)
         _clear_built_in_frameworks(versions)
     return versions
