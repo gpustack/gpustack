@@ -1,6 +1,6 @@
 from datetime import timezone, datetime
 import json
-from typing import ClassVar, Generic, List, Optional, Tuple, Type, TypeVar
+from typing import Annotated, ClassVar, Generic, List, Optional, Tuple, Type, TypeVar
 
 from fastapi import Query
 from fastapi.encoders import jsonable_encoder
@@ -11,6 +11,11 @@ from sqlalchemy import JSON as SQLAlchemyJSON, TypeDecorator
 from gpustack.api.exceptions import InvalidException
 
 T = TypeVar("T", bound=BaseModel)
+
+# SQL INTEGER keys are signed 32-bit. Filters treating all nonpositive values
+# as "all" only bind positive IDs to the database.
+DatabaseIdOrAll = Annotated[int, Field(le=2**31 - 1)]
+DatabaseId = Annotated[DatabaseIdOrAll, Field(ge=-(2**31))]
 
 
 class PublicFields:

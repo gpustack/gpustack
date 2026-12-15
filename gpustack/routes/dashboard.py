@@ -4,7 +4,7 @@ from fastapi import APIRouter, Query
 from sqlmodel import desc, distinct, select, func, col, and_, or_
 from sqlmodel.ext.asyncio.session import AsyncSession
 
-from gpustack.schemas.common import ItemList
+from gpustack.schemas.common import DatabaseId, ItemList
 from gpustack.schemas.dashboard import (
     CurrentSystemLoad,
     HistorySystemLoad,
@@ -60,7 +60,7 @@ def _resolve_dashboard_scope(ctx: TenantContext) -> Optional[int]:
 async def dashboard(
     session: SessionDep,
     ctx: TenantContextDep,
-    cluster_id: Optional[int] = None,
+    cluster_id: Optional[DatabaseId] = None,
 ):
     # Cluster visibility grants infrastructure statistics. Model activity
     # requires dashboard permissions and is scoped to the caller's tenant.

@@ -43,7 +43,7 @@ from gpustack.schemas import (
     GPUInstanceTypesPublic,
 )
 from gpustack.schemas.clusters import ClusterProvider, is_gpu_service_cluster
-from gpustack.schemas.common import Pagination
+from gpustack.schemas.common import DatabaseId, Pagination
 from gpustack.schemas.gpu_instance_types import DERIVED_FROM_NODE_LABEL
 from gpustack.server.db import async_session
 from gpustack.server.deps import SessionDep, TenantContextDep
@@ -61,7 +61,7 @@ router = APIRouter()
 async def get_gpu_aggregated_instance_types(
     ctx: TenantContextDep,
     watch: bool = False,
-    cluster_id: Optional[int] = None,
+    cluster_id: Optional[DatabaseId] = None,
 ):
     # Mirror cluster-list visibility: surface every Kubernetes cluster
     # the caller can see — both the ones they own AND the ones granted
@@ -117,7 +117,7 @@ async def get_gpu_instance_types(
     params: GPUInstanceTypeListParams = Depends(),
     name: Optional[str] = None,
     search: Optional[str] = None,
-    cluster_id: Optional[int] = None,
+    cluster_id: Optional[DatabaseId] = None,
     # Annotated rather than ``= Query(None, ...)`` so the default really is None:
     # this handler is also called directly (tests), where a Query object left as
     # the default would read as "a purpose was requested".
@@ -276,7 +276,7 @@ async def create_gpu_instance_type(
     session: SessionDep,
     ctx: TenantContextDep,
     create: GPUInstanceTypeCreate,
-    cluster_id: int,
+    cluster_id: DatabaseId,
 ):
     cluster = ensure_writable(
         await Cluster.one_by_id(
@@ -314,7 +314,7 @@ async def update_gpu_instance_type(
     session: SessionDep,
     ctx: TenantContextDep,
     update: GPUInstanceTypeUpdate,
-    cluster_id: int,
+    cluster_id: DatabaseId,
 ):
     cluster = ensure_writable(
         await Cluster.one_by_id(
@@ -340,7 +340,7 @@ async def delete_gpu_instance_type(
     session: SessionDep,
     ctx: TenantContextDep,
     name: str,
-    cluster_id: int,
+    cluster_id: DatabaseId,
 ):
     cluster = ensure_writable(
         await Cluster.one_by_id(
@@ -368,7 +368,7 @@ async def deactivate_gpu_instance_type(
     session: SessionDep,
     ctx: TenantContextDep,
     name: str,
-    cluster_id: int,
+    cluster_id: DatabaseId,
 ):
     cluster = ensure_writable(
         await Cluster.one_by_id(
@@ -397,7 +397,7 @@ async def activate_gpu_instance_type(
     session: SessionDep,
     ctx: TenantContextDep,
     name: str,
-    cluster_id: int,
+    cluster_id: DatabaseId,
 ):
     cluster = ensure_writable(
         await Cluster.one_by_id(

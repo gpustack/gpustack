@@ -45,7 +45,7 @@ from gpustack.schemas.cache_services import (
     CacheServiceUpdate,
     CacheServicesPublic,
 )
-from gpustack.schemas.common import Pagination
+from gpustack.schemas.common import DatabaseId, Pagination
 from gpustack.config.config import get_global_config
 from gpustack.schemas.clusters import Cluster
 from gpustack.schemas.models import (
@@ -296,7 +296,7 @@ async def get_cache_services(
     ctx: TenantContextDep,
     params: ListParamsDep,
     id: Optional[int] = None,
-    cluster_id: Optional[int] = None,
+    cluster_id: Optional[DatabaseId] = None,
     worker_id: Optional[int] = None,
     state: Optional[CacheServiceStateEnum] = None,
     provider_name: Optional[str] = None,

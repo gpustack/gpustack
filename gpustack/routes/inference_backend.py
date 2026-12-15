@@ -1,9 +1,9 @@
 import logging
 import math
-from typing import Annotated, Any, List, Set, Tuple, Optional, Dict
+from typing import Any, List, Set, Tuple, Optional, Dict
 
 import yaml
-from fastapi import APIRouter, Body, Query
+from fastapi import APIRouter, Body
 from gpustack_runner.runner import ServiceVersionedRunner
 from pydantic import ValidationError
 from sqlmodel.ext.asyncio.session import AsyncSession
@@ -25,7 +25,7 @@ from gpustack.api.tenant import (
     validate_owner_principal,
 )
 from gpustack.schemas import Worker
-from gpustack.schemas.common import Pagination
+from gpustack.schemas.common import DatabaseIdOrAll, Pagination
 from gpustack.schemas.principals import PrincipalType
 from gpustack.schemas.inference_backend import (
     InferenceBackend,
@@ -475,7 +475,7 @@ async def get_runner_override_entries(
 async def list_backend_configs(  # noqa: C901
     session: SessionDep,
     ctx: TenantContextDep,
-    cluster_id: Annotated[Optional[int], Query(le=2**31 - 1)] = None,
+    cluster_id: Optional[DatabaseIdOrAll] = None,
 ):
     """
     Get list of available backend configurations with version information.

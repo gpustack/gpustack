@@ -14,7 +14,7 @@ from typing import Dict, List, Optional
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
-from gpustack.schemas.common import Pagination
+from gpustack.schemas.common import DatabaseId, Pagination
 from gpustack.schemas.model_usage import OperationEnum
 from gpustack.schemas.model_usage_details import (
     USAGE_DETAILS_STATUSES,
@@ -178,7 +178,7 @@ class UsageDetailsFilters(UsageDetailsScopeParams, RequestAttributeValidators):
     model_name: Optional[str] = None
     # The external provider, if the route fell through to one.
     provider_id: Optional[int] = None
-    cluster_id: Optional[int] = None
+    cluster_id: Optional[DatabaseId] = None
     # Exact match on the gateway's ``x-request-id`` — the id a user quotes
     # to ask about one request.
     request_id: Optional[str] = None

@@ -355,7 +355,15 @@ async def test_a_downgraded_row_stays_writable_under_its_source_given_name(
 
 @pytest.mark.parametrize(
     'cluster_id, expected_status',
-    [(None, 200), (0, 200), (-1, 200), (2**31 - 1, 200), (2**31, 422), (10**20, 422)],
+    [
+        (None, 200),
+        (0, 200),
+        (-1, 200),
+        (-(2**31) - 1, 200),
+        (2**31 - 1, 200),
+        (2**31, 422),
+        (10**20, 422),
+    ],
 )
 def test_list_backend_configs_validates_cluster_id(
     monkeypatch, cluster_id, expected_status

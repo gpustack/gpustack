@@ -2,7 +2,7 @@ import math
 from typing import List, Optional
 from fastapi import APIRouter, Query
 from gpustack.api.exceptions import NotFoundException
-from gpustack.schemas.common import PaginatedList, Pagination
+from gpustack.schemas.common import DatabaseId, PaginatedList, Pagination
 from gpustack.schemas.gpu_devices import GPUDevice
 from gpustack.server.catalog import (
     ModelSetPublic,
@@ -92,7 +92,7 @@ async def get_model_specs(
     session: SessionDep,
     id: int,
     params: ListParamsDep,
-    cluster_id: Optional[int] = Query(
+    cluster_id: Optional[DatabaseId] = Query(
         None, description="Filter specs compatible with the given cluster ID."
     ),
 ):
