@@ -1025,7 +1025,7 @@ def _worker_token_has_active_api_key(
     access_key = parts[1]
     now = datetime.datetime.now(datetime.timezone.utc)
     for key in principal.api_keys:
-        if key.access_key != access_key:
+        if key.deleted_at is not None or key.access_key != access_key:
             continue
         if key.expires_at is None:
             return True

@@ -1,5 +1,6 @@
 import asyncio
 from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -464,7 +465,24 @@ async def test_revoked_and_reissued_credentials_cannot_be_replayed_via_initial_k
         first_body = first.json()
         assert first_body["name"] == expected_name
 
-        # Revoke the worker's API key without re-registering yet.
+        # Soft-deleting the worker's API key also invalidates K1 replay.
+        async with AsyncSession(db_reg_env.engine, expire_on_commit=False) as session:
+            worker_row = await Worker.one_by_id(session, first_body["id"])
+            keys = await ApiKey.all_by_field(
+                session, "user_id", worker_row.system_principal_id
+            )
+            assert len(keys) == 1
+            keys[0].deleted_at = datetime.now(timezone.utc)
+            session.add(keys[0])
+            await session.commit()
+
+        workers._registration_inflight.clear()
+        soft_deleted_replay = await client.post(
+            "/v2/workers", json=initial_payload, headers=k1_headers
+        )
+        assert soft_deleted_replay.status_code == 403, soft_deleted_replay.text
+
+        # Hard-revoke the worker's API key without re-registering yet.
         async with AsyncSession(db_reg_env.engine, expire_on_commit=False) as session:
             worker_row = await Worker.one_by_id(session, first_body["id"])
             keys = await ApiKey.all_by_field(
