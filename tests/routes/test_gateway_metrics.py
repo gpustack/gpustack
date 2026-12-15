@@ -159,3 +159,52 @@ async def test_accumulate_gateway_metrics_is_atomic_on_normalization_error(monke
 
     assert mc.gateway_metrics_buffer == {}
     assert mc.gateway_details_buffer == []
+
+
+@pytest.mark.asyncio
+async def test_accumulate_gateway_metrics_clones_rollup_only_on_new_key(monkeypatch):
+    """Batch accumulation must keep caller, detail, and rollup entries isolated
+    while cloning a rollup copy only when a rollup key is first inserted."""
+    from gpustack.server import metrics_collector as mc
+
+    monkeypatch.setattr(mc, "gateway_metrics_buffer", {})
+    monkeypatch.setattr(mc, "gateway_details_buffer", [])
+
+    copy_count = 0
+    real_model_copy = mc.ModelUsageMetrics.model_copy
+
+    def _counting_copy(self, *args, **kwargs):
+        nonlocal copy_count
+        copy_count += 1
+        return real_model_copy(self, *args, **kwargs)
+
+    monkeypatch.setattr(mc.ModelUsageMetrics, "model_copy", _counting_copy)
+
+    items = [
+        mc.ModelUsageMetrics(
+            model="qwen3-4b",
+            model_id=1,
+            model_route_id=2,
+            input_token=10,
+            output_token=5,
+            completed_at=1_757_548_800_000,
+            attributes={"app": f"client-{i}"},
+        )
+        for i in range(5)
+    ]
+    await mc.accumulate_gateway_metrics(items)
+
+    # 5 detail copies + 1 rollup copy for the single shared aggregation key.
+    assert copy_count == 6
+    assert len(mc.gateway_details_buffer) == 5
+    assert len(mc.gateway_metrics_buffer) == 1
+    (rollup,) = mc.gateway_metrics_buffer.values()
+    assert rollup.request_count == 5
+    assert rollup.input_token == 50
+    assert rollup.output_token == 25
+    assert rollup.attributes is None
+    for i, detail in enumerate(mc.gateway_details_buffer):
+        assert detail is not items[i]
+        assert detail is not rollup
+        assert detail.request_count == 1
+        assert detail.attributes == {"app": f"client-{i}"}
