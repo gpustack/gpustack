@@ -6,7 +6,11 @@ from transformers.utils import strtobool
 
 from gpustack.policies.base import ModelInstanceScheduleCandidate
 from gpustack.policies.resource_view import ResourceView
-from gpustack.policies.lookup_table import estimate_offloaded_lookup_bytes
+from gpustack.policies.lookup_table import (
+    LookupTableEstimate,
+    estimate_offloaded_lookup_tables,
+    format_lookup_table_message,
+)
 from gpustack.policies.candidate_selectors.base_candidate_selector import (
     EVENT_ACTION_AUTO_MULTI_WORKER_MULTI_GPU,
     EVENT_ACTION_AUTO_SINGLE_GPU,
@@ -322,18 +326,23 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
         # Initialize model parameters.
         await self._init_model_parameters(workers)
 
+        lookup_estimate = LookupTableEstimate()
         if self._is_diffusion:
             self._vram_claim = await estimate_diffusion_model_vram(
                 self._model, self._config.huggingface_token, workers
             )
         else:
             self.cal_mem_fraction_static(workers)
-            self._offloaded_ram = estimate_offloaded_lookup_bytes(
-                self._model, self._pretrained_config
+            lookup_estimate = await estimate_offloaded_lookup_tables(
+                self._model,
+                self._pretrained_config,
+                self._config.huggingface_token,
+                workers,
             )
+            self._offloaded_ram = lookup_estimate.ram_bytes
             estimate_kwargs = (
-                {"offloaded_weights": self._offloaded_ram}
-                if self._offloaded_ram
+                {"offloaded_weights": lookup_estimate.vram_bytes}
+                if lookup_estimate.vram_bytes
                 else {}
             )
             self._vram_claim = await estimate_model_vram(
@@ -354,6 +363,8 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
             f"The model requires approximately {byte_to_gib(self._vram_claim)} GiB of VRAM"
             f"{f' and {byte_to_gib(self._ram_claim)} GiB of RAM' if self._ram_claim > 0 else ''}."
         )
+        if lookup_message := format_lookup_table_message(lookup_estimate, self._model):
+            default_msg_list.append(lookup_message)
         max_mem_fraction_static = (
             max(self._mem_fraction_static_by_gpu_type.values())
             if self._mem_fraction_static_by_gpu_type
