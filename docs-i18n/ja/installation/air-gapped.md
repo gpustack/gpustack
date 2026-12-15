@@ -140,6 +140,36 @@ sudo docker run --rm -it --entrypoint "" \
 
 `load-images` の詳細は、[CLI リファレンス](../cli-reference/load-images.md)をご覧ください。
 
+### Helm 向けのオプションの Higress イメージ { #optional-higress-images-for-helm }
+
+Promtail と Higress 内蔵の Plugin Server はデフォルトで無効です。同梱の Higress チャートでどちらかを有効にする場合は、そのイメージを個別にミラーリングしてください。GPUStack の `copy-images` と `save-images` コマンドにはこれらのイメージが含まれず、`global.hub` を設定するだけでは公開の Higress レジストリから取得されます。
+
+- `higress-registry.cn-hangzhou.cr.aliyuncs.com/higress/promtail:2.9.4` を
+  `myregistry.example.com/higress/promtail:2.9.4` へミラーリングします。
+- `higress-registry.cn-hangzhou.cr.aliyuncs.com/higress/plugin-server:2.2.8` を
+  `myregistry.example.com/higress/plugin-server:2.2.8` へミラーリングします。
+
+使用するコンポーネントの設定を Helm の values ファイルに追加します。以下の例では両方を有効にしています。
+
+```yaml
+global:
+  hub: myregistry.example.com
+higress-core:
+  global:
+    o11y:
+      enabled: true
+      promtail:
+        image:
+          repository: myregistry.example.com/higress/promtail
+          tag: "2.9.4"
+    enablePluginServer: true
+  pluginServer:
+    hub: myregistry.example.com
+    tag: "2.2.8"
+```
+
+Promtail の `repository` にはリポジトリの完全パスを指定し、タグは別に指定します。Plugin Server では、デフォルトのイメージ名を使用する場合、チャートは `pluginServer.hub` の後に `/higress/plugin-server` を付加します。レジストリに認証が必要な場合は、Promtail には `higress-core.gateway.imagePullSecrets`、Plugin Server には `higress-core.pluginServer.imagePullSecrets` に取得用 Secret を追加します。
+
 ## インストール { #installation }
 
 必要なイメージを内部コンテナーレジストリに用意したら、エアギャップ環境に GPUStack をインストールできます。
