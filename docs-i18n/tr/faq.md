@@ -115,19 +115,17 @@ sudo docker run -d --name gpustack \
 
 ### Aynı ana bilgisayarda birden fazla GPUStack Worker çalıştırabilir miyim? { #can-i-run-multiple-gpustack-workers-on-the-same-host }
 
-Hayır. GPUStack ana bilgisayar başına yalnızca bir Worker destekler (Docker dağıtımlarında Docker daemon başına bir, Kubernetes'te ise Helm chart'ın ana bilgisayar adına göre `podAntiAffinity` zorunlu kıldığı düğüm başına bir Worker).
+Hayır. GPUStack ana bilgisayar başına yalnızca bir Worker destekler (Docker daemon veya Kubernetes düğümü başına bir adet). Aynı ana bilgisayarda birden fazla Worker çalıştırmak — `--enable-worker` ile başlatılmış bir sunucunun yanında bağımsız bir Worker çalıştırmak dahil — desteklenmez ve çakışmalara yol açar:
 
-Aynı ana bilgisayarda birden fazla Worker çalıştırmak — `--enable-worker` ile başlatılmış bir sunucunun yanında bağımsız bir Worker çalıştırmak dahil — desteklenmez ve çakışmalara yol açar:
+- **Sahipsiz iş yükü temizliği**: Her Worker ana bilgisayarda kendisine atanmamış çalışma zamanı iş yüklerini temizler; bu da başka bir Worker'ın çalışan model konteynerlerini silebilir.
+- **Kaynakların çift sayılması**: Her Worker ana bilgisayarın GPU, CPU, bellek ve disk kaynaklarını raporlar; bu da zamanlayıcının paylaşılan donanımı aşırı tahsis etmesine neden olur.
+- **Port çakışmaları**: Port rezervasyonları yalnızca tek bir Worker sürecini takip eder; bu nedenle ana bilgisayar ağını paylaşan Worker'lar servis, Ray ve motor portlarında çakışabilir.
 
-- **Sahipsiz iş yükü temizliği**: Her Worker kendi Docker daemon'ında (veya Kubernetes düğümünde) görünen tüm GPUStack çalışma zamanı iş yüklerini yönetir ve kendisine atanmamış iş yüklerini kaldırır; bu da başka bir Worker'ın çalışan model konteynerlerini siler.
-- **Kaynakların çift sayılması**: Her Worker ana bilgisayarın GPU, CPU, bellek ve disk kaynaklarını algılayıp raporlar; bu da zamanlayıcının paylaşılan fiziksel donanımı aşırı tahsis etmesine neden olur.
-- **Ana bilgisayar ağı ve port çakışmaları**: Worker port rezervasyonları yalnızca tek bir Worker sürecini takip eder; bu nedenle ana bilgisayar ağını paylaşan Worker'lar servis, Ray ve motor tarafından ayrılan portlarda çakışabilir.
-
-GPUStack sunucusunu ve bağımsız bir Worker'ı aynı makinede çalıştırmak istiyorsanız, sunucuyu `--enable-worker` olmadan çalıştırın ve tek bir bağımsız Worker başlatın. Bir ana bilgisayardaki belirli GPU'ları izole etmek veya hedeflemek için tek bir Worker çalıştırın ve modelleri dağıtırken manuel GPU seçimini kullanın.
+Sunucuyu ve bağımsız bir Worker'ı aynı makinede çalıştırmak için sunucuyu `--enable-worker` olmadan başlatın ve tek bir bağımsız Worker çalıştırın. Bir ana bilgisayardaki belirli GPU'ları hedeflemek için tek bir Worker çalıştırın ve modelleri dağıtırken manuel GPU seçimini kullanın.
 
 !!! note
 
-    Yalnızca test amaçlıdır: Aynı Docker ana bilgisayarında geçici olarak birden fazla Worker çalıştırmanız gerekiyorsa, otomatik sahipsiz iş yükü temizliğini atlamak için her Worker'da büyük bir `GPUSTACK_WORKER_ORPHAN_WORKLOAD_CLEANUP_GRACE_PERIOD` değeri (örneğin `GPUSTACK_WORKER_ORPHAN_WORKLOAD_CLEANUP_GRACE_PERIOD=99999`) ayarlayabilirsiniz. Yine de ayrı veri dizinleri, Worker/servis/Ray portları ve yansıtılmış konteyner adları (`GPUSTACK_RUNTIME_DEPLOY_MIRRORED_NAME`) atamanız ve GPU'ların çakışmasını önlemeniz gerekir. Bu kurulum üretim ortamında desteklenmez.
+    Yalnızca test amaçlıdır: Otomatik sahipsiz iş yükü temizliğini geciktirmek için her Worker'da büyük bir `GPUSTACK_WORKER_ORPHAN_WORKLOAD_CLEANUP_GRACE_PERIOD` değeri (örneğin `99999`) ayarlayabilir ve ayrı veri dizinleri, portlar ile `GPUSTACK_RUNTIME_DEPLOY_MIRRORED_NAME` tanımlayabilirsiniz. Tanınan süreyi aşan iş yükleri yine silinir ve bu kurulum üretim ortamında desteklenmez.
 
 ---
 
