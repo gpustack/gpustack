@@ -154,3 +154,59 @@ def test_upgrade_can_resume_with_some_legacy_columns_gone(connection, migration)
     assert set(first) == {'id', 'dependencies', 'artifact'}
     assert first['artifact'] == artifact
     assert second['artifact'] == {'router_entrypoints': []}
+
+
+def test_upgrade_relaxes_override_optional_strings_for_opengauss(connection, migration):
+    _create(
+        connection,
+        sa.Column('backend', sa.String(), nullable=False),
+        sa.Column('backend_version', sa.String(), nullable=False),
+        sa.Column('original_backend_version', sa.String(), nullable=False),
+        sa.Column('backend_variant', sa.String(), nullable=False),
+        sa.Column('service', sa.String(), nullable=False),
+        sa.Column('service_version', sa.String(), nullable=False),
+        sa.Column('platform', sa.String(), nullable=False),
+        sa.Column('docker_image', sa.Text(), nullable=False),
+    )
+
+    migration.upgrade()
+    migration.upgrade()
+
+    inspector = sa.inspect(connection)
+    runner_cols = {col['name']: col for col in inspector.get_columns(TABLE)}
+    for col_name in ('backend_version', 'original_backend_version', 'backend_variant'):
+        assert runner_cols[col_name]['nullable'] is True
+
+    router_cols = {
+        col['name']: col for col in inspector.get_columns('router_override_entries')
+    }
+    assert router_cols['variant']['nullable'] is True
+
+    # Simulate openGauss A-compat storing empty strings as NULL.
+    reflected = sa.Table(TABLE, sa.MetaData(), autoload_with=connection)
+    connection.execute(
+        reflected.insert().values(
+            id=1,
+            backend='corex',
+            backend_version=None,
+            original_backend_version=None,
+            backend_variant=None,
+            service='vllm',
+            service_version='0.8.3',
+            platform='linux/amd64',
+            docker_image='gpustack/runner:corex4.2-vllm0.8.3',
+        )
+    )
+
+    migration.downgrade()
+    migration.downgrade()
+
+    inspector = sa.inspect(connection)
+    runner_cols = {col['name']: col for col in inspector.get_columns(TABLE)}
+    for col_name in ('backend_version', 'original_backend_version', 'backend_variant'):
+        assert runner_cols[col_name]['nullable'] is False
+
+    (row,) = _read(connection)
+    assert row['backend_version'] == ''
+    assert row['original_backend_version'] == ''
+    assert row['backend_variant'] == ''
