@@ -105,6 +105,7 @@ dev = [
     "twine>=5.1.1",
     "matplotlib>=3.10.7",
     "pillow>=13.0.0",
+    "pytest-xdist>=3.9.0",
 ]
 
 docs = [

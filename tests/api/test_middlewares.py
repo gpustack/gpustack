@@ -212,6 +212,28 @@ def test_native_vllm_pd_log_links_response_id(
     )
 
 
+@pytest.fixture(scope="module")
+def _native_middleware_apps(config):
+    cache = {}
+
+    def get_app(*, log_otlp_endpoint=None):
+        app = cache.get(log_otlp_endpoint)
+        if app is None:
+            app = create_app(
+                config.model_copy(
+                    update={
+                        "gateway_mode": GatewayModeEnum.disabled,
+                        "trace_otlp_endpoint": _TRACE_ENDPOINT,
+                        "log_otlp_endpoint": log_otlp_endpoint,
+                    }
+                )
+            )
+            cache[log_otlp_endpoint] = app
+        return app
+
+    return get_app
+
+
 @pytest.mark.parametrize(
     ("method", "path", "has_request_id"),
     [
@@ -223,15 +245,11 @@ def test_native_vllm_pd_log_links_response_id(
         ("POST", "/v1/not-an-inference-route", False),
     ],
 )
-def test_native_inference_request_id_on_entry(config, method, path, has_request_id):
-    app = create_app(
-        config.model_copy(
-            update={
-                "gateway_mode": GatewayModeEnum.disabled,
-                "trace_otlp_endpoint": _TRACE_ENDPOINT,
-            }
-        )
-    )
+def test_native_inference_request_id_on_entry(
+    _native_middleware_apps, monkeypatch, method, path, has_request_id
+):
+    app = _native_middleware_apps()
+    monkeypatch.setattr(app, "dependency_overrides", {})
 
     async def reject():
         raise HTTPException(status_code=401, detail="Authentication required")
@@ -253,21 +271,18 @@ def test_native_inference_request_id_on_entry(config, method, path, has_request_
 )
 @pytest.mark.parametrize("log_export", [False, True])
 def test_native_rejection_has_trace_and_access_log(
-    config, caplog, traceparent, log_export
+    _native_middleware_apps, monkeypatch, caplog, traceparent, log_export
 ):
-    app = create_app(
-        config.model_copy(
-            update={
-                "gateway_mode": GatewayModeEnum.disabled,
-                "trace_otlp_endpoint": _TRACE_ENDPOINT,
-                "log_otlp_endpoint": "http://collector/v1/logs" if log_export else None,
-            }
-        )
+    app = _native_middleware_apps(
+        log_otlp_endpoint="http://collector/v1/logs" if log_export else None,
     )
+    monkeypatch.setattr(app, "dependency_overrides", {})
     exporter = InMemorySpanExporter()
     provider = TracerProvider(shutdown_on_exit=False, sampler=ALWAYS_ON)
     provider.add_span_processor(SimpleSpanProcessor(exporter))
-    app.state.inference_tracer = provider.get_tracer(__name__)
+    monkeypatch.setattr(
+        app.state, "inference_tracer", provider.get_tracer(__name__), raising=False
+    )
 
     async def reject():
         raise HTTPException(status_code=401, detail="sensitive error message")
@@ -443,19 +458,17 @@ async def test_resolve_direct_consumer_org_non_member_dropped(monkeypatch):
     assert await middlewares._resolve_direct_consumer_org(_REQUEST, _USER, "7") is None
 
 
-def test_native_requests_do_not_share_a_caller_selected_trace_id(config):
-    app = create_app(
-        config.model_copy(
-            update={
-                "gateway_mode": GatewayModeEnum.disabled,
-                "trace_otlp_endpoint": _TRACE_ENDPOINT,
-            }
-        )
-    )
+def test_native_requests_do_not_share_a_caller_selected_trace_id(
+    _native_middleware_apps, monkeypatch
+):
+    app = _native_middleware_apps()
+    monkeypatch.setattr(app, "dependency_overrides", {})
     exporter = InMemorySpanExporter()
     provider = TracerProvider(sampler=ALWAYS_ON, shutdown_on_exit=False)
     provider.add_span_processor(SimpleSpanProcessor(exporter))
-    app.state.inference_tracer = provider.get_tracer("test")
+    monkeypatch.setattr(
+        app.state, "inference_tracer", provider.get_tracer("test"), raising=False
+    )
 
     async def reject():
         raise HTTPException(status_code=401, detail="Unauthorized")

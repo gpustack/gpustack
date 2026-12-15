@@ -3,15 +3,13 @@
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
-from fastapi import FastAPI
 from fastapi.testclient import TestClient
 import pytest
 
 from gpustack.api.auth import get_current_user
-from gpustack.api.exceptions import register_handlers
 from gpustack.api.tenant import TenantContext, get_tenant_context
 from gpustack.routes import models as route
-from gpustack.routes.routes import SYSTEM_ROUTES, management_router
+from gpustack.routes.routes import SYSTEM_ROUTES
 from gpustack.schemas.model_metrics import (
     ModelMetrics,
     ModelResourceMetrics,
@@ -22,7 +20,7 @@ from gpustack.server.db import get_session
 
 
 @pytest.fixture
-def monitoring_api(monkeypatch):
+def monitoring_api(management_app, monkeypatch):
     user = SimpleNamespace(
         id=7,
         name='reader',
@@ -79,12 +77,11 @@ def monitoring_api(monkeypatch):
     monkeypatch.setattr(
         route, 'collect_model_resource_metrics', hardware, raising=False
     )
-    app = FastAPI()
-    register_handlers(app)
+    app = management_app
+    monkeypatch.setattr(app, 'dependency_overrides', {})
     app.dependency_overrides[get_current_user] = lambda: user
     app.dependency_overrides[get_tenant_context] = lambda: context
     app.dependency_overrides[get_session] = lambda: None
-    app.include_router(management_router)
     return SimpleNamespace(
         app=app,
         ctx=context,

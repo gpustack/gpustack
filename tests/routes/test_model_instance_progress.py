@@ -569,8 +569,16 @@ def test_full_update_cannot_silently_discard_workload_report(field):
         )
 
 
+@pytest.fixture(scope="module")
+def _report_app():
+    app = FastAPI()
+    register_handlers(app)
+    app.include_router(routes.router, prefix="/model-instances")
+    return app
+
+
 @pytest.fixture
-def report_api(monkeypatch):
+def report_api(_report_app, monkeypatch):
     instance = new_model_instance(7, "instance", 1, worker_id=1, gpu_indexes=[0])
     instance.source = SourceEnum.LOCAL_PATH
     instance.created_at = instance.updated_at = datetime.now(timezone.utc)
@@ -625,9 +633,8 @@ def report_api(monkeypatch):
             )
         ),
     )
-    app = FastAPI()
-    register_handlers(app)
-    app.include_router(routes.router, prefix="/model-instances")
+    app = _report_app
+    monkeypatch.setattr(app, "dependency_overrides", {})
     session = MagicMock()
     app.dependency_overrides[get_session] = lambda: session
     session.get = AsyncMock(
