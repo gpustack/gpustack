@@ -34,7 +34,7 @@ def _target(id: int):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "changed_fields, should_notify",
+    "changed_fields, changes_unknown, should_notify",
     [
         # The coordinator drops ``changed_fields`` on the wire and
         # ``Event`` defaults it to an empty dict, and the status
@@ -42,14 +42,18 @@ def _target(id: int):
         # controller sees the event -- a bare event (None or empty) must
         # still wake the route or the destination stays pinned to the old
         # member set.
-        (None, True),
-        ({}, True),
-        ({"description": (None, "x")}, False),
-        ({"ready_replicas": (1, 2)}, True),
+        (None, False, True),
+        ({}, False, True),
+        # ``changes_unknown`` is what the bus leaves once it has coalesced
+        # such a bare event with a later fielded one: the surviving delta
+        # is complete for its own fields and says nothing about the rest.
+        ({"description": (None, "x")}, True, True),
+        ({"description": (None, "x")}, False, False),
+        ({"ready_replicas": (1, 2)}, False, True),
     ],
 )
 async def test_bare_model_event_still_notifies_route_targets(
-    changed_fields, should_notify
+    changed_fields, changes_unknown, should_notify
 ):
     model = new_model(MODEL_ID, "base", huggingface_repo_id="repo/base")
 
@@ -72,6 +76,7 @@ async def test_bare_model_event_still_notifies_route_targets(
                 type=EventType.UPDATED,
                 data=model,
                 changed_fields=changed_fields,
+                changes_unknown=changes_unknown,
             ),
         )
 
