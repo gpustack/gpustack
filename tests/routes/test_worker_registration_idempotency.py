@@ -10,6 +10,7 @@ import pytest
 import pytest_asyncio
 from sqlalchemy import event
 from sqlalchemy.ext.asyncio import create_async_engine
+from sqlalchemy.pool import AsyncAdaptedQueuePool
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from gpustack.api.auth import get_current_user
@@ -757,6 +758,168 @@ async def test_inactive_or_deleted_principal_rejects_idempotent_replay(
         replayed = await client.post("/v2/workers", json=payload, headers=headers)
 
     assert replayed.status_code == 403, replayed.text
+
+
+@pytest.mark.asyncio
+async def test_name_collision_recovery_does_not_open_nested_db_connection(
+    monkeypatch, tmp_path
+):
+    """Auto-named worker collision recovery uses the active session rather than
+    acquiring a second connection from the pool, so even a single-connection
+    pool (pool_size=1, max_overflow=0) recovers without deadlocking."""
+    engine = create_async_engine(
+        f"sqlite+aiosqlite:///{tmp_path / 'pool1.db'}",
+        poolclass=AsyncAdaptedQueuePool,
+        pool_size=1,
+        max_overflow=0,
+        pool_timeout=1,
+    )
+
+    @event.listens_for(engine.sync_engine, "connect")
+    def _set_sqlite_isolation_level(dbapi_connection, _connection_record):
+        dbapi_connection.isolation_level = None
+
+    @event.listens_for(engine.sync_engine, "begin")
+    def _emit_sqlite_begin(conn):
+        conn.exec_driver_sql("BEGIN")
+
+    try:
+        async with engine.begin() as conn:
+            for table in (
+                Principal.__table__,
+                ApiKey.__table__,
+                Cluster.__table__,
+                Worker.__table__,
+                Model.__table__,
+                ModelInstance.__table__,
+            ):
+                await conn.run_sync(table.create)
+
+        async with AsyncSession(engine, expire_on_commit=False) as session:
+            session.add(
+                Cluster(
+                    id=100,
+                    name="cluster-100",
+                    provider=ClusterProvider.Docker,
+                    owner_principal_id=1,
+                )
+            )
+            session.add(
+                Worker(
+                    name="node-pool",
+                    hostname="node-pool",
+                    ip="192.0.2.1",
+                    ifname="eth0",
+                    port=10150,
+                    worker_uuid="uuid-existing",
+                    cluster_id=100,
+                    labels={"worker-name": "node-pool"},
+                    status=WorkerStatus.get_default_status(),
+                )
+            )
+            await session.commit()
+
+        @asynccontextmanager
+        async def session_context():
+            async with AsyncSession(engine, expire_on_commit=False) as session:
+                yield session
+
+        monkeypatch.setattr(workers, "async_session", session_context)
+        monkeypatch.setattr(workers, "_build_worker_config_dict", lambda cluster: {})
+        monkeypatch.setattr(
+            workers,
+            "_hash_secret_key",
+            AsyncMock(side_effect=lambda secret: f"hashed-{secret}"),
+        )
+        monkeypatch.setattr(workers, "get_global_config", lambda: None)
+        monkeypatch.setattr(services, "delete_cache_by_key", AsyncMock())
+        monkeypatch.setattr(services, "invalidate_worker_gpu_configs", AsyncMock())
+        monkeypatch.setattr(active_record, "delete_cache_by_key", AsyncMock())
+        monkeypatch.setattr(active_record.event_bus, "publish", AsyncMock())
+
+        async with AsyncSession(engine, expire_on_commit=False) as session:
+            colliding = Worker(
+                name="node-pool",
+                hostname="node-pool",
+                ip="192.0.2.2",
+                ifname="eth0",
+                port=10151,
+                worker_uuid="uuid-new",
+                cluster_id=100,
+                registration_idempotency_key="a" * 64,
+                labels={},
+                status=WorkerStatus.get_default_status(),
+            )
+            created = await workers.retry_create_worker(
+                session, colliding, related_names=set(), allow_rename=True
+            )
+            await session.commit()
+            assert created.name == "node-pool-1"
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_existence_check_ownership_race_replays_idempotent_worker_and_preserves_403(
+    db_reg_env, monkeypatch
+):
+    """When a worker credential registers a new worker with
+    gpustack.existence-check and a concurrent replica misses the initial
+    idempotency lookup before discovering the committed worker by name, it
+    replays the committed worker instead of returning 403 — while a different
+    idempotency key still receives 403."""
+    db_reg_env.principal = _principal(kind="worker", principal_id=10, worker_row_id=999)
+    payload = WorkerCreate.model_validate(
+        _payload(
+            name="perf-worker-ec",
+            labels={"gpustack.existence-check": "true"},
+        )
+    )
+    req_k1 = SimpleNamespace(
+        headers={workers.REGISTRATION_IDEMPOTENCY_HEADER: "key-ec-1"}
+    )
+    k1 = workers._extract_registration_idempotency_key(
+        req_k1, 100, db_reg_env.principal, payload
+    )
+
+    first = await workers._execute_create_worker(
+        db_reg_env.principal, payload, 100, idempotency_key=k1
+    )
+
+    real_find = workers._find_idempotent_worker_registration
+    calls = {"n": 0}
+
+    async def miss_first_then_find(session, cluster_id, key):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return None
+        return await real_find(session, cluster_id, key)
+
+    monkeypatch.setattr(
+        workers, "_find_idempotent_worker_registration", miss_first_then_find
+    )
+
+    replayed = await workers._execute_create_worker(
+        db_reg_env.principal, payload, 100, idempotency_key=k1
+    )
+    assert calls["n"] == 2
+    assert replayed.id == first.id
+    assert replayed.worker_uuid == first.worker_uuid
+    assert replayed.token == first.token
+
+    # A different idempotency key must still be rejected with 403 Forbidden.
+    req_k2 = SimpleNamespace(
+        headers={workers.REGISTRATION_IDEMPOTENCY_HEADER: "key-ec-2"}
+    )
+    k2 = workers._extract_registration_idempotency_key(
+        req_k2, 100, db_reg_env.principal, payload
+    )
+    from gpustack.api.exceptions import ForbiddenException
+
+    with pytest.raises(ForbiddenException):
+        await workers._execute_create_worker(
+            db_reg_env.principal, payload, 100, idempotency_key=k2
+        )
 
 
 @pytest.mark.asyncio

@@ -1,3 +1,4 @@
+import json
 import os
 import logging
 import uuid
@@ -37,6 +38,7 @@ from gpustack.utils.version import is_worker_version_compatible
 from gpustack.worker.tls import ensure_server_tls_trust
 
 logger = logging.getLogger(__name__)
+_PENDING_REGISTRATION_FILENAME = "registration_idempotency_key"
 
 
 class WorkerManager:
@@ -57,6 +59,7 @@ class WorkerManager:
         self._collector = collector
         self.trace_proxy_enabled = False
         self._registration_idempotency_key: Optional[str] = None
+        self._registration_initial_name: Optional[str] = None
         worker_token = read_worker_token(self._cfg.data_dir)
         if worker_token:
             self._prepare_clients(worker_token)
@@ -85,12 +88,92 @@ class WorkerManager:
         except Exception as e:
             logger.error(f"Failed to update worker status: {e}")
 
-    def _get_registration_idempotency_key(self) -> str:
+    def _pending_registration_path(self) -> str:
+        return os.path.join(self._cfg.data_dir, _PENDING_REGISTRATION_FILENAME)
+
+    def _remove_pending_registration_file(self) -> None:
+        try:
+            os.remove(self._pending_registration_path())
+        except FileNotFoundError:
+            pass
+        except OSError as e:
+            logger.warning(f"Failed to remove pending registration key file: {e}")
+
+    def _load_pending_registration(self) -> Optional[Tuple[str, str]]:
+        try:
+            with open(self._pending_registration_path(), "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except FileNotFoundError:
+            return None
+        except (OSError, ValueError) as e:
+            logger.warning(f"Ignoring unreadable pending registration key file: {e}")
+            return None
+        if not isinstance(data, dict):
+            return None
+        key = data.get("key")
+        name = data.get("name")
+        if isinstance(key, str) and key and isinstance(name, str):
+            return key, name
+        return None
+
+    def _save_pending_registration(self, key: str, name: str) -> None:
+        path = self._pending_registration_path()
+        tmp_path = f"{path}.{os.getpid()}.tmp"
+        try:
+            with open(tmp_path, "w", encoding="utf-8") as f:
+                json.dump({"key": key, "name": name}, f)
+            os.replace(tmp_path, path)
+        except OSError as e:
+            logger.warning(f"Failed to persist pending registration key: {e}")
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+
+    def _clear_pending_registration(self) -> None:
+        self._registration_idempotency_key = None
+        self._registration_initial_name = None
+        self._remove_pending_registration_file()
+
+    def _resolve_registration_attempt(self) -> Tuple[str, str]:
+        """Return ``(idempotency_key, worker_name)`` for the current registration.
+
+        Before the first ``worker_token`` is written, the pending key and initial
+        name are persisted in ``data_dir`` so retries survive both local write
+        failures and worker restarts without changing the server-side digest.
+        Once ``worker_token`` exists, any leftover pending file is cleared and
+        re-registration uses the stored worker identity.
+        """
+        configured_name = getattr(self._cfg, "worker_name", None)
+        if read_worker_token(self._cfg.data_dir):
+            self._remove_pending_registration_file()
+            key = getattr(self, "_registration_idempotency_key", None)
+            if not key:
+                key = str(uuid.uuid4())
+                self._registration_idempotency_key = key
+            name = configured_name or get_worker_name(self._cfg.data_dir) or ""
+            return key, name
+
         key = getattr(self, "_registration_idempotency_key", None)
-        if not key:
-            key = str(uuid.uuid4())
-            self._registration_idempotency_key = key
-        return key
+        initial_name = getattr(self, "_registration_initial_name", None)
+        if key and initial_name is not None:
+            if not configured_name or configured_name == initial_name:
+                return key, initial_name
+
+        persisted = self._load_pending_registration()
+        if persisted is not None:
+            persisted_key, persisted_name = persisted
+            if not configured_name or configured_name == persisted_name:
+                self._registration_idempotency_key = persisted_key
+                self._registration_initial_name = persisted_name
+                return persisted_key, persisted_name
+
+        key = str(uuid.uuid4())
+        initial_name = configured_name or get_worker_name(self._cfg.data_dir) or ""
+        self._registration_idempotency_key = key
+        self._registration_initial_name = initial_name
+        self._save_pending_registration(key, initial_name)
+        return key, initial_name
 
     async def register_with_server(
         self,
@@ -103,16 +186,19 @@ class WorkerManager:
                 getattr(worker_registerred, "trace_proxy_enabled", False)
             )
             previous_token = read_worker_token(self._cfg.data_dir)
+            # Prepare clients in memory first, then persist worker_name and
+            # worker_uuid before writing worker_token so worker_token never
+            # exists on disk without worker_name (required by startup checks).
+            self._prepare_clients(token)
+            set_worker_name(self._cfg.data_dir, worker_registerred.name)
+            set_legacy_uuid(self._cfg.data_dir, worker_registerred.worker_uuid)
             write_worker_token(self._cfg.data_dir, token)
             if previous_token and previous_token != token:
                 logger.warning(
                     "Worker API key changed. Restart model instances using this Worker's "
                     "local OTLP trace proxy to refresh their trace credentials."
                 )
-            self._prepare_clients(token)
-            set_worker_name(self._cfg.data_dir, worker_registerred.name)
-            set_legacy_uuid(self._cfg.data_dir, worker_registerred.worker_uuid)
-            self._registration_idempotency_key = None
+            self._clear_pending_registration()
             return self._clientset, worker_registerred.worker_config
         except Exception as e:
             detail = str(e) or type(e).__name__
@@ -120,7 +206,7 @@ class WorkerManager:
             raise
 
     async def _register_worker(self) -> WorkerRegistrationPublic:
-        name = self._cfg.worker_name or get_worker_name(self._cfg.data_dir)
+        idempotency_key, name = self._resolve_registration_attempt()
         logger.info(
             f"Registering worker with name: {name or '<auto-generated-name>'}",
         )
@@ -157,7 +243,7 @@ class WorkerManager:
             )
             created = await self._registration_client.create_async(
                 to_register,
-                idempotency_key=self._get_registration_idempotency_key(),
+                idempotency_key=idempotency_key,
             )
             logger.info(
                 f"Worker {created.name} registered with worker_id {created.id}."

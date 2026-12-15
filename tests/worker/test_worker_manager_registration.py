@@ -259,3 +259,156 @@ async def test_register_retains_idempotency_key_when_local_token_write_fails(
     assert seen_keys[0] == seen_keys[1]
     assert seen_keys[2] != seen_keys[1]
     assert seen_names == ["", "", "worker-1"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fail_step", ["prepare_clients", "write_token"])
+async def test_interrupted_registration_never_breaks_migrate_worker_name(
+    monkeypatch, config, tmp_path, fail_step
+):
+    """If local post-registration persistence fails at _prepare_clients or
+    write_worker_token for an auto-named worker, worker_token is never left on
+    disk without worker_name, so migrate_worker_name() succeeds on restart and
+    the retry recovers cleanly."""
+    from gpustack.worker.worker import migrate_worker_name
+
+    cfg = config.model_copy(update={"data_dir": str(tmp_path), "worker_name": None})
+
+    def _new_manager(create_side_effect):
+        mgr = worker_manager.WorkerManager.__new__(worker_manager.WorkerManager)
+        mgr._cfg = cfg
+        mgr._is_embedded = False
+        mgr._collector = Mock()
+        mgr._collector.timed_collect.return_value = SimpleNamespace(
+            model_dump=lambda: {
+                "hostname": "worker-host",
+                "ip": "127.0.0.1",
+                "ifname": "eth0",
+                "port": 10100,
+                "worker_uuid": "",
+                "status": WorkerStatus.get_default_status().model_dump(),
+            }
+        )
+        reg_client = Mock(spec=worker_manager.WorkerRegistrationClient)
+        reg_client.create_async = AsyncMock(side_effect=create_side_effect)
+        reg_client.aclose = AsyncMock()
+        monkeypatch.setattr(
+            worker_manager, "registration_client", Mock(return_value=reg_client)
+        )
+        mgr._clientset = object()
+        return mgr
+
+    monkeypatch.setattr(worker_manager, "ensure_server_tls_trust", AsyncMock())
+    seen = []
+
+    async def create_async(payload, idempotency_key=None):
+        seen.append((idempotency_key, payload.name))
+        return _registration_public()
+
+    mgr1 = _new_manager(create_async)
+    if fail_step == "prepare_clients":
+        monkeypatch.setattr(
+            mgr1, "_prepare_clients", Mock(side_effect=RuntimeError("client init fail"))
+        )
+    else:
+        monkeypatch.setattr(mgr1, "_prepare_clients", Mock())
+        monkeypatch.setattr(
+            worker_manager,
+            "write_worker_token",
+            Mock(side_effect=OSError("disk full")),
+        )
+
+    with pytest.raises((RuntimeError, OSError)):
+        await mgr1.register_with_server()
+
+    # Restart must pass migrate_worker_name() without RuntimeError.
+    migrate_worker_name(cfg)
+
+    # New WorkerManager instance after restart recovers with identical key/name.
+    monkeypatch.undo()
+    monkeypatch.setattr(worker_manager, "ensure_server_tls_trust", AsyncMock())
+    mgr2 = _new_manager(create_async)
+    monkeypatch.setattr(mgr2, "_prepare_clients", Mock())
+
+    await mgr2.register_with_server()
+
+    assert len(seen) == 2
+    assert seen[0] == seen[1] == (seen[0][0], "")
+    assert worker_manager.read_worker_token(str(tmp_path)) == "worker-token"
+    assert not (tmp_path / worker_manager._PENDING_REGISTRATION_FILENAME).exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "configured_name,expected_initial_name",
+    [(None, ""), ("explicit-worker", "explicit-worker")],
+    ids=["auto-name", "explicit-name"],
+)
+async def test_pending_idempotency_key_survives_worker_restart(
+    monkeypatch, config, tmp_path, configured_name, expected_initial_name
+):
+    """A pending registration idempotency key is persisted to data_dir before
+    the request so a worker restart after a registration timeout reuses the
+    exact same key and name, then deletes the file once local persistence
+    completes."""
+    import httpx
+
+    cfg = config.model_copy(
+        update={"data_dir": str(tmp_path), "worker_name": configured_name}
+    )
+    monkeypatch.setattr(worker_manager, "ensure_server_tls_trust", AsyncMock())
+
+    seen = []
+    attempts = {"n": 0}
+
+    async def create_async(payload, idempotency_key=None):
+        attempts["n"] += 1
+        seen.append((idempotency_key, payload.name))
+        if attempts["n"] == 1:
+            raise httpx.ReadTimeout("")
+        reg = _registration_public()
+        if configured_name:
+            reg.name = configured_name
+        return reg
+
+    def _make_manager():
+        mgr = worker_manager.WorkerManager.__new__(worker_manager.WorkerManager)
+        mgr._cfg = cfg
+        mgr._is_embedded = False
+        mgr._collector = Mock()
+        mgr._collector.timed_collect.return_value = SimpleNamespace(
+            model_dump=lambda: {
+                "hostname": "worker-host",
+                "ip": "127.0.0.1",
+                "ifname": "eth0",
+                "port": 10100,
+                "worker_uuid": "",
+                "status": WorkerStatus.get_default_status().model_dump(),
+            }
+        )
+        mgr._clientset = object()
+        monkeypatch.setattr(mgr, "_prepare_clients", Mock())
+        reg_client = Mock(spec=worker_manager.WorkerRegistrationClient)
+        reg_client.create_async = AsyncMock(side_effect=create_async)
+        reg_client.aclose = AsyncMock()
+        monkeypatch.setattr(
+            worker_manager, "registration_client", Mock(return_value=reg_client)
+        )
+        return mgr
+
+    # Process 1 times out during initial registration and exits.
+    with pytest.raises(httpx.ReadTimeout):
+        await _make_manager().register_with_server()
+    assert (tmp_path / worker_manager._PENDING_REGISTRATION_FILENAME).exists()
+
+    # Process 2 starts fresh from the same data_dir and replays the same key.
+    await _make_manager().register_with_server()
+    assert not (tmp_path / worker_manager._PENDING_REGISTRATION_FILENAME).exists()
+
+    # Process 3 re-registers after full local persistence with a new key.
+    await _make_manager().register_with_server()
+
+    assert len(seen) == 3
+    assert seen[0] == seen[1] == (seen[0][0], expected_initial_name)
+    assert seen[2][0] != seen[1][0]
+    assert seen[2][1] == (configured_name or "worker-1")

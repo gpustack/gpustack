@@ -734,8 +734,16 @@ async def retry_create_worker(
             return await _insert_worker_in_savepoint(session, to_create)
         except IntegrityError:
             if to_create.registration_idempotency_key:
-                replayed = await _lookup_idempotent_registration(
-                    to_create.cluster_id, to_create.registration_idempotency_key
+                # Query on the current session so collision recovery never opens
+                # a nested connection from the pool while holding this one. On
+                # REPEATABLE READ engines where this snapshot cannot see another
+                # replica's commit, the unique index still blocks duplicates and
+                # _execute_create_worker replays on a fresh session after this
+                # transaction closes.
+                replayed = await _find_idempotent_worker_registration(
+                    session,
+                    to_create.cluster_id,
+                    to_create.registration_idempotency_key,
                 )
                 if replayed is not None:
                     raise _IdempotentRegistrationCommitted(replayed)
@@ -1167,7 +1175,16 @@ async def _discover_registration_state(
     existing_worker = await _find_existing_worker_for_registration(
         session, cluster_id, worker_in
     )
-    check_existing_worker_ownership(user, existing_worker)
+    try:
+        check_existing_worker_ownership(user, existing_worker)
+    except ForbiddenException:
+        if idempotency_key is not None:
+            replayed = await _find_idempotent_worker_registration(
+                session, cluster_id, idempotency_key
+            )
+            if replayed is not None:
+                return replayed, None, None, False
+        raise
     await _check_worker_name_conflict_in_db(
         session,
         worker_in.name,
