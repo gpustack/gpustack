@@ -2165,23 +2165,12 @@ def test_managed_routing_uses_only_live_watch_cache(rank_instance, watching, pre
     transport.get_httpx_client.assert_not_called()
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize('outcome', ['ready', 'deleted', 'moved', 'restarted'])
-async def test_worker_proxy_waits_for_its_own_instance_after_disconnect(
-    rank_instance, outcome, monkeypatch
-):
+def _replay_manager(rank_instance, instances, outcome, replay):
     import threading
-    from datetime import datetime, timezone
-    from unittest.mock import MagicMock
 
-    from gpustack.client.model_instance_client import ModelInstanceClient
-    from gpustack.schemas.models import ModelInstancePublic
-    from gpustack.server.bus import EventType
-    from gpustack.worker import serve_manager
+    from gpustack.worker.serve_manager import ServeManager
 
-    transport = MagicMock()
-    instances = ModelInstanceClient(transport)
-    manager = serve_manager.ServeManager.__new__(serve_manager.ServeManager)
+    manager = ServeManager.__new__(ServeManager)
     manager._worker_id_getter = lambda: 1
     manager._clientset_getter = lambda: SimpleNamespace(model_instances=instances)
     manager._model_instance_start_lock = threading.Lock()
@@ -2192,16 +2181,51 @@ async def test_worker_proxy_waits_for_its_own_instance_after_disconnect(
             return super().__iter__()
 
     manager._model_instance_by_instance_id = LocalInstances({7: rank_instance})
+    handle = manager._handle_model_instance_event_async
+    if outcome == 'dispatch_error':
+        manager._dispatch_model_instance_event = Mock(
+            side_effect=RuntimeError('failed')
+        )
+    if outcome == 'get_error':
+        manager._model_lifecycle_locks = {}
+        manager._resume_managed_stop = Mock(return_value=False)
+        instances.get = Mock(side_effect=RuntimeError('lookup failed'))
 
     async def reconcile(event):
         if event.id == 7 and instances.get_cached(7).restart_count == 4:
+            if not replay.is_set():
+                return await handle(event)
             # The watch cache advances before the local launch observation.
             await asyncio.sleep(0)
             manager._model_instance_by_instance_id[7] = rank_instance.model_copy(
                 update={'restart_count': 4}
             )
+        return True
 
     manager._handle_model_instance_event_async = AsyncMock(side_effect=reconcile)
+    return manager
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'outcome', ['ready', 'deleted', 'moved', 'restarted', 'dispatch_error', 'get_error']
+)
+async def test_worker_proxy_waits_for_its_own_instance_after_disconnect(
+    rank_instance, outcome, monkeypatch
+):
+    from datetime import datetime, timezone
+    from unittest.mock import MagicMock
+
+    from gpustack.client.model_instance_client import ModelInstanceClient
+    from gpustack.schemas.models import ModelInstancePublic
+    from gpustack.server.bus import EventType
+    from gpustack.worker import serve_manager
+
+    transport = MagicMock()
+    instances = ModelInstanceClient(transport)
+    replaying, replay = asyncio.Event(), asyncio.Event()
+    manager = _replay_manager(rank_instance, instances, outcome, replay)
+    instances.expect_replay = Mock(wraps=instances.expect_replay)
     monkeypatch.setattr(serve_manager, '_MODEL_INSTANCE_WATCH_RETRY', 0)
     now = datetime.now(timezone.utc)
     item = ModelInstancePublic.model_validate(
@@ -2211,19 +2235,21 @@ async def test_worker_proxy_waits_for_its_own_instance_after_disconnect(
     def created(data):
         return json.dumps({'type': EventType.CREATED.value, 'data': data})
 
-    reconnecting, reconnect = asyncio.Event(), asyncio.Event()
-    replaying, replay = asyncio.Event(), asyncio.Event()
+    reconnecting = asyncio.get_running_loop().create_future()
+    reconnect = asyncio.Event()
 
     async def initial():
         yield created(item)
 
     async def snapshot():
+        if outcome in ('dispatch_error', 'get_error'):
+            yield created({**item, 'restart_count': 4})
         yield created({**item, 'id': 8})
         replaying.set()
         await replay.wait()
         if outcome == 'deleted':
             yield json.dumps({'type': EventType.DELETED.value, 'data': {'id': 7}})
-        elif outcome == 'restarted':
+        elif outcome in ('restarted', 'dispatch_error', 'get_error'):
             yield created({**item, 'restart_count': 4})
         else:
             yield created({**item, 'worker_id': 2 if outcome == 'moved' else 1})
@@ -2234,7 +2260,7 @@ async def test_worker_proxy_waits_for_its_own_instance_after_disconnect(
         if not manager._handle_model_instance_event_async.await_count:
             yield SimpleNamespace(status_code=200, aiter_lines=initial)
         else:
-            reconnecting.set()
+            reconnecting.set_result(kwargs['timeout'].connect)
             await reconnect.wait()
             yield SimpleNamespace(status_code=200, aiter_lines=snapshot)
 
@@ -2258,7 +2284,9 @@ async def test_worker_proxy_waits_for_its_own_instance_after_disconnect(
     ) as client:
         watcher = asyncio.create_task(manager.watch_model_instances_event())
         try:
-            await asyncio.wait_for(reconnecting.wait(), timeout=2)
+            connect_timeout = await asyncio.wait_for(reconnecting, timeout=2)
+            # With the backoff set to zero, allow a full connect plus replay.
+            assert instances.expect_replay.call_args.kwargs['timeout'] > connect_timeout
             assert not manager._model_instance_start_lock.locked()
             pending = asyncio.create_task(
                 client.post('/v1/rerank', headers=headers, json={'query': 'test'})
@@ -2267,6 +2295,10 @@ async def test_worker_proxy_waits_for_its_own_instance_after_disconnect(
             assert not pending.done()
             reconnect.set()
             await asyncio.wait_for(replaying.wait(), timeout=2)
+            if outcome == 'dispatch_error':
+                manager._dispatch_model_instance_event.assert_called_once()
+            if outcome == 'get_error':
+                instances.get.assert_called_once_with(id=7, use_cache=False)
             assert not pending.done()
             assert not forwarded
             replay.set()
@@ -2274,7 +2306,7 @@ async def test_worker_proxy_waits_for_its_own_instance_after_disconnect(
         finally:
             watcher.cancel()
             await asyncio.gather(watcher, return_exceptions=True)
-    if outcome in ('ready', 'restarted'):
+    if outcome not in ('deleted', 'moved'):
         assert response.status_code == 200
         assert response.json() == {'query': 'test'}
         assert forwarded == ['41001']
