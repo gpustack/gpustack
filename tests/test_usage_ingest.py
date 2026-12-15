@@ -112,6 +112,57 @@ async def test_shutdown_reports_reports_it_could_not_write(config, monkeypatch, 
 
 
 @pytest.mark.asyncio
+async def test_shutdown_does_not_wait_forever_for_a_wedged_flush(
+    config, monkeypatch, caplog
+):
+    """A flush stuck on a dead peer must not stall s6's stop sequence until
+    the supervisor kills the process; shutdown gives up after a bound."""
+    monkeypatch.setattr("gpustack.usage_ingest.connect_db", AsyncMock())
+    monkeypatch.setattr("gpustack.usage_ingest.FLUSH_INTERVAL_SECONDS", 0.01)
+    monkeypatch.setattr("gpustack.usage_ingest._SHUTDOWN_FLUSH_TIMEOUT_SECONDS", 0.05)
+    writing = asyncio.Event()
+    calls = []
+
+    async def wedged_flush():
+        # Only the periodic flush wedges; the final one returns.
+        calls.append(1)
+        if len(calls) == 1:
+            writing.set()
+            await asyncio.Event().wait()
+
+    monkeypatch.setattr("gpustack.usage_ingest.flush_gateway_metrics", wedged_flush)
+    app = create_usage_ingest_app(config)
+
+    with caplog.at_level("ERROR", logger="gpustack.usage_ingest"):
+        async with app.router.lifespan_context(app):
+            await writing.wait()
+
+    assert "did not finish within" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_serve_exits_nonzero_when_the_server_never_started(config, monkeypatch):
+    """uvicorn only logs a failed lifespan and returns; a zero exit would tell
+    s6 not to restart while the gateway keeps routing reports here."""
+    import gpustack.usage_ingest as usage_ingest
+
+    class _Server:
+        started = False
+
+        def __init__(self, config):
+            pass
+
+        async def serve(self):
+            pass
+
+    monkeypatch.setattr(usage_ingest.uvicorn, "Server", _Server)
+
+    with pytest.raises(SystemExit) as exit_info:
+        await usage_ingest.serve_usage_ingest(config)
+    assert exit_info.value.code == 1
+
+
+@pytest.mark.asyncio
 async def test_usage_ingest_app_rejects_reports_without_the_gateway_token(ingest):
     async with ingest.client() as client:
         response = await client.post("/v2/usage/gateway-metrics", json=[_REPORT])

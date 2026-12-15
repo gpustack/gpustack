@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import sys
 from contextlib import asynccontextmanager
 from typing import AsyncIterator
 
@@ -20,6 +21,11 @@ from gpustack.server.metrics_collector import (
 )
 
 logger = logging.getLogger(__name__)
+
+# Upper bound on waiting for an in-flight flush at shutdown. A flush that
+# takes longer than this is wedged (a dead peer with no driver timeout, a
+# contended lock), and s6 would otherwise have to kill the process to stop it.
+_SHUTDOWN_FLUSH_TIMEOUT_SECONDS = 30
 
 
 async def _flush_until_stopped(stop: asyncio.Event) -> None:
@@ -66,7 +72,20 @@ def create_usage_ingest_app(cfg: Config) -> FastAPI:
             yield
         finally:
             stop.set()
-            await flusher
+            try:
+                await asyncio.wait_for(
+                    asyncio.shield(flusher), timeout=_SHUTDOWN_FLUSH_TIMEOUT_SECONDS
+                )
+            except asyncio.TimeoutError:
+                flusher.cancel()
+                await asyncio.gather(flusher, return_exceptions=True)
+                logger.error(
+                    "Gateway metrics flush did not finish within %s seconds of "
+                    "shutdown; abandoning it.",
+                    _SHUTDOWN_FLUSH_TIMEOUT_SECONDS,
+                )
+            except Exception:
+                logger.exception("Gateway metrics flush loop failed on shutdown")
             # Reports accepted before shutdown are already acknowledged to the
             # gateway, which will not send them again; write them out.
             try:
@@ -102,6 +121,12 @@ async def serve_usage_ingest(cfg: Config) -> None:
     The gateway reaches it from the same network namespace; nothing outside
     the host can, which is what keeps the gateway token the only credential
     it needs.
+
+    Raises:
+        SystemExit: The server never started (a failed lifespan, such as an
+            unreachable database). uvicorn only logs that and returns, and
+            a zero exit would tell s6 not to restart while the gateway keeps
+            routing reports here.
     """
     config = uvicorn.Config(
         create_usage_ingest_app(cfg),
@@ -110,4 +135,8 @@ async def serve_usage_ingest(cfg: Config) -> None:
         access_log=False,
         log_level="debug" if cfg.debug else "error",
     )
-    await uvicorn.Server(config).serve()
+    server = uvicorn.Server(config)
+    await server.serve()
+    if not server.started:
+        logger.error("Usage ingest service failed to start.")
+        sys.exit(1)
