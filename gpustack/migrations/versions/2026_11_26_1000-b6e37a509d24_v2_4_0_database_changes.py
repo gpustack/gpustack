@@ -772,13 +772,15 @@ def _drop_router_source_tables() -> None:
 
 
 def _upgrade_override_entry_nullable_strings() -> None:
-    inspector = sa.inspect(op.get_bind())
+    inspector = None
     for table, columns in (
         ('runner_override_entries', _RUNNER_NULLABLE_STRING_COLUMNS),
         ('router_override_entries', _ROUTER_NULLABLE_STRING_COLUMNS),
     ):
         if not table_exists(table):
             continue
+        if inspector is None:
+            inspector = sa.inspect(op.get_bind())
         col_meta = {col['name']: col for col in inspector.get_columns(table)}
         to_relax = [
             col
