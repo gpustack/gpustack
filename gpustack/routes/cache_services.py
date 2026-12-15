@@ -295,9 +295,9 @@ def _reject_placeholder_secrets(
 async def get_cache_services(
     ctx: TenantContextDep,
     params: ListParamsDep,
-    id: Optional[int] = None,
+    id: Optional[DatabaseId] = None,
     cluster_id: Optional[DatabaseId] = None,
-    worker_id: Optional[int] = None,
+    worker_id: Optional[DatabaseId] = None,
     state: Optional[CacheServiceStateEnum] = None,
     provider_name: Optional[str] = None,
     search: Optional[str] = None,

@@ -17,7 +17,7 @@ from typing import Dict, List, Optional
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from gpustack.schemas.common import Pagination
+from gpustack.schemas.common import DatabaseId, Pagination
 from gpustack.schemas.model_usage import OperationEnum
 from gpustack.schemas.usage import USAGE_EXPORT_FORMAT_XLSX
 from gpustack.schemas.usage_details import (
@@ -54,7 +54,7 @@ class UsageRequestsFilters(UsageRequestsParams, RequestAttributeValidators):
     """
 
     # One of the caller's own keys.
-    api_key_id: Optional[int] = None
+    api_key_id: Optional[DatabaseId] = None
     # The model as the list shows it: the name the caller addressed, which is
     # the route's for a routed call and the deployment's for a direct one.
     model_name: Optional[str] = None

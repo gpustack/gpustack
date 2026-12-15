@@ -710,11 +710,11 @@ async def usage(
     end_date: Optional[date] = Query(
         None, description="End date for the usage data (YYYY-MM-DD). Defaults to today."
     ),
-    model_ids: Optional[List[int]] = Query(
+    model_ids: Optional[List[DatabaseId]] = Query(
         None,
         description="Filter by model IDs. Defaults to all models.",
     ),
-    user_ids: Optional[List[int]] = Query(
+    user_ids: Optional[List[DatabaseId]] = Query(
         None, description="Filter by user IDs. Defaults to all users."
     ),
     provider_model_names: Optional[List[str]] = Query(
@@ -754,11 +754,11 @@ async def usage_stats(
     end_date: Optional[date] = Query(
         None, description="End date for the usage data (YYYY-MM-DD). Defaults to today."
     ),
-    model_ids: Optional[List[int]] = Query(
+    model_ids: Optional[List[DatabaseId]] = Query(
         None,
         description="Filter by model IDs. Defaults to all models.",
     ),
-    user_ids: Optional[List[int]] = Query(
+    user_ids: Optional[List[DatabaseId]] = Query(
         None, description="Filter by user IDs. Defaults to all users."
     ),
     provider_model_names: Optional[List[str]] = Query(

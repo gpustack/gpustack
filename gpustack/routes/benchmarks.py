@@ -48,6 +48,7 @@ from gpustack.schemas.models import (
     servable_instances,
 )
 from gpustack.schemas.clusters import Cluster
+from gpustack.schemas.common import DatabaseId
 from gpustack.schemas.model_routes import (
     ModelRoute,
     ModelRouteTarget,
@@ -204,7 +205,7 @@ async def get_benchmarks(
     target_mode: Optional[BenchmarkTargetModeEnum] = Query(
         None, description="Filter by target mode (model_instance / route)."
     ),
-    worker_id: Optional[int] = Query(
+    worker_id: Optional[DatabaseId] = Query(
         None,
         description=(
             "Filter by the worker that owns the run. Every worker's 3-second "

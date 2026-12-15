@@ -3,7 +3,7 @@ from types import SimpleNamespace
 
 import pytest
 from fastapi import FastAPI, Response
-from fastapi.dependencies.utils import get_flat_params
+from fastapi.openapi.utils import get_openapi
 from fastapi.routing import APIRoute
 from fastapi.testclient import TestClient
 
@@ -16,15 +16,37 @@ from gpustack.server.db import get_session
 
 DATES = {"start_date": "2026-01-01", "end_date": "2026-01-02"}
 
+# Logs check worker membership first. Motor compares the launch generation,
+# and request traces filter Tempo spans.
+NON_SQL_FILTERS = {
+    ("/v2/model-instances/{id}/logs", "worker_id"),
+    ("/v2/model-instances/{id}/logs/download", "worker_id"),
+    ("/v2/model-instances/{id}/router-launch-config", "pd_revision_id"),
+    ("/v2/models/{id}/request-traces", "instance_id"),
+}
 
-def _cluster_id_queries():
-    # Flatten query models as well as individual parameters.
-    for route in management_router.routes:
-        if not isinstance(route, APIRoute) or "cluster_id" in route.param_convertors:
-            continue
-        if any(p.alias == "cluster_id" for p in get_flat_params(route.dependant)):
-            for method in sorted(route.methods):
-                yield method, re.sub(r"\{[^}]+\}", "1", route.path)
+
+def _integer_id_query(param):
+    if param["in"] != "query" or not re.search(r"(^|_)ids?$", param["name"]):
+        return False
+    schema = param["schema"]
+    return any(
+        variant.get("items", variant).get("type") == "integer"
+        for variant in schema.get("anyOf", [schema])
+    )
+
+
+def _database_id_queries():
+    # OpenAPI includes parameters declared via Depends and query models.
+    schema = get_openapi(
+        title="Management", version="2", routes=management_router.routes
+    )
+    for path, operations in schema["paths"].items():
+        for method, operation in operations.items():
+            for param in operation.get("parameters", []):
+                name = param["name"]
+                if _integer_id_query(param) and (path, name) not in NON_SQL_FILTERS:
+                    yield method.upper(), re.sub(r"\{[^}]+\}", "1", path), name
 
 
 @pytest.fixture(scope="module")
@@ -51,17 +73,17 @@ def client():
         yield api
 
 
-@pytest.mark.parametrize("method,path", list(_cluster_id_queries()))
-def test_cluster_id_query_range(client, method, path):
-    params = DATES if path == "/v2/usage/details" else {}
+@pytest.mark.parametrize("method,path,name", list(_database_id_queries()))
+def test_database_id_query_range(client, method, path, name):
+    params = DATES if path in ("/v2/usage/details", "/v2/usage/requests") else {}
     body = None
     if path == "/v2/gpu-instance-types" and method in ("POST", "PUT"):
         body = {"name": "gpu", "spec": {}}
 
     def request(value):
-        return client.request(
-            method, path, params={**params, "cluster_id": value}, json=body
-        )
+        # A bad element must invalidate the entire repeated parameter.
+        values = [1, value] if name.endswith("_ids") else value
+        return client.request(method, path, params={**params, name: values}, json=body)
 
     assert request(2**31 - 1).status_code == 204
     assert request(2**31).status_code == 422
@@ -83,11 +105,22 @@ def test_cluster_id_query_contract(client, path, params, expected):
     assert client.get(path, params=params).status_code == expected
 
 
+@pytest.mark.parametrize(
+    "resource,name",
+    [
+        ("details", "cluster_id"),
+        ("details", "route_id"),
+        ("details", "api_key_id"),
+        ("details", "provider_id"),
+        ("details", "user_id"),
+        ("requests", "api_key_id"),
+    ],
+)
 @pytest.mark.parametrize("endpoint", ["export", "export/estimate"])
 @pytest.mark.parametrize(
-    "cluster_id,expected", [(2**31 - 1, 204), (2**31, 422), (-(2**31) - 1, 422)]
+    "value,expected", [(2**31 - 1, 204), (2**31, 422), (-(2**31) - 1, 422)]
 )
-def test_usage_export_cluster_id_range(client, endpoint, cluster_id, expected):
-    path = f"/v2/usage/details/{endpoint}"
-    response = client.post(path, json={**DATES, "cluster_id": cluster_id})
+def test_usage_export_id_range(client, resource, name, endpoint, value, expected):
+    path = f"/v2/usage/{resource}/{endpoint}"
+    response = client.post(path, json={**DATES, name: value})
     assert response.status_code == expected
