@@ -21,7 +21,9 @@ from gpustack.policies.lookup_table import (
     detect_lookup_table_kind_from_config,
     estimate_offloaded_lookup_bytes,
     estimate_offloaded_lookup_bytes_from_weights,
+    estimate_offloaded_lookup_from_config,
     estimate_offloaded_lookup_tables,
+    format_lookup_table_message,
     get_lookup_table_tensor_pattern,
     get_offloaded_lookup_table_kind,
 )
@@ -2967,6 +2969,7 @@ async def test_hyv4_flash_and_non_fp8_quantizers_measured_from_safetensors(tmp_p
         detected=True,
         offload_mode="cpu",
         source="safetensors",
+        dp_shared_memory=False,
     )
 
 
@@ -3104,3 +3107,155 @@ def test_model_registry_recognizes_qwen4_moe_and_hyv4_flash():
     assert is_multimodal_model(["HYV4FlashForCausalLM"]) is False
     assert detect_model_type(["HYV4FlashVLForConditionalGeneration"]).value == "llm"
     assert is_multimodal_model(["HYV4FlashVLForConditionalGeneration"]) is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ram_gib,accepted", [(12, False), (20, True)])
+async def test_hyv4_flash_dp_reserves_one_table_per_local_dp_replica(
+    config, tmp_path, ram_gib, accepted
+):
+    """Flash Engram prohibits dp_shared_memory and reserves one table copy per local DP replica."""
+    _write_fake_safetensors(
+        tmp_path / "model.safetensors",
+        {
+            "model.layers.2.engram_layer.multi_head_embedding.embedding.weight": {
+                "dtype": "F8_E4M3",
+                "data_offsets": [0, TABLE_BYTES],
+            }
+        },
+    )
+    hyv4_config = SimpleNamespace(
+        architectures=["HYV4FlashForCausalLM"],
+        engram_layer_ids=[2],
+        num_attention_heads=8,
+        max_position_embeddings=32768,
+    )
+    worker = linux_nvidia_12_A40_48gx2()
+    worker.status.memory.total = ram_gib * GIB
+    worker.system_reserved.ram = 0
+    m = model(
+        source=SourceEnum.LOCAL_PATH,
+        local_path=str(tmp_path),
+        backend_parameters=["--tp=1", "--dp=2"],
+    )
+    m.huggingface_repo_id = None
+    selector = VLLMResourceFitSelector(config, m, [], resource_view=ResourceView([]))
+    with (
+        patch(
+            "gpustack.policies.candidate_selectors.base_candidate_selector.get_pretrained_config_with_workers",
+            new=AsyncMock(return_value=hyv4_config),
+        ),
+        patch(
+            "gpustack.policies.utils.get_local_model_weight_size",
+            new=AsyncMock(return_value=20 * GIB),
+        ),
+    ):
+        candidates = await selector.select_candidates([worker])
+
+    assert bool(candidates) is accepted
+    if accepted:
+        assert candidates[0].computed_resource_claim.ram == 2 * TABLE_BYTES
+    else:
+        assert "16.5 GiB of RAM" in selector.get_messages()[0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "architecture", ["DeepseekV41ForCausalLM", "HYV4FlashForCausalLM"]
+)
+async def test_vllm_disk_offload_rejected_for_engram_models(architecture):
+    """vLLM disk_offload is only supported for PLE models, not Engram models."""
+    m = model(backend_parameters=['--engram-config={"disk_offload":true}'])
+    estimate = await estimate_offloaded_lookup_tables(m, lookup_config(architecture))
+    assert estimate.detected is True
+    assert estimate.vram_bytes == 0
+    assert estimate.ram_bytes == 0
+    assert estimate.reason == "disk_offload is only supported for PLE models"
+    msg = format_lookup_table_message(estimate, m)
+    assert msg is not None
+    assert "disk_offload is only supported for PLE models" in msg
+
+
+def test_root_level_ple_config_estimated_when_text_config_is_present():
+    """Config formula reads dimensions from the same config level where layers were detected."""
+    root_ple = {
+        "architectures": ["Qwen4MoeForConditionalGeneration"],
+        "text_config": {"dtype": "bfloat16"},
+        "ple_layer_ids": [2],
+        "ple_embed_dim": 256,
+        "ngram_vocab_size_base": 33 * 2**20,
+        "ngram_size": 3,
+        "heads_per_ngram": 8,
+        "quantization_config": {"quant_method": "fp8"},
+    }
+    assert estimate_offloaded_lookup_bytes(model(), root_ple) == TABLE_BYTES
+
+
+def test_scheduling_message_reflects_single_resource_overrides():
+    """Single-sided VRAM or RAM env overrides are reported accurately in scheduling notes."""
+    estimate = LookupTableEstimate(
+        vram_bytes=TABLE_BYTES,
+        ram_bytes=TABLE_BYTES,
+        kind="ple",
+        detected=True,
+        offload_mode="cpu",
+        source="config",
+    )
+    ram_override_msg = format_lookup_table_message(
+        estimate, model(env={"GPUSTACK_MODEL_RAM_CLAIM": "0"})
+    )
+    assert ram_override_msg is not None
+    assert "8.25 GiB of lookup tables excluded from VRAM" in ram_override_msg
+    assert "host RAM uses GPUSTACK_MODEL_RAM_CLAIM override" in ram_override_msg
+    assert "counted as host RAM" not in ram_override_msg
+
+    vram_override_msg = format_lookup_table_message(
+        estimate, model(env={"GPUSTACK_MODEL_VRAM_CLAIM": str(10 * GIB)})
+    )
+    assert vram_override_msg is not None
+    assert "VRAM uses GPUSTACK_MODEL_VRAM_CLAIM override" in vram_override_msg
+    assert "8.25 GiB of lookup tables counted as host RAM" in vram_override_msg
+
+
+@pytest.mark.asyncio
+async def test_empty_local_path_does_not_query_workers():
+    """A LOCAL_PATH model with an empty path fails before contacting workers."""
+    m = model(source=SourceEnum.LOCAL_PATH, local_path="   ")
+    m.huggingface_repo_id = None
+    with patch.object(
+        lookup_table.WorkerFilesystemClient,
+        "read_safetensors_tensors",
+        new=AsyncMock(),
+    ) as worker_read:
+        estimate = await estimate_offloaded_lookup_tables(
+            m, SimpleNamespace(), workers=[linux_nvidia_1_4090_24gx1()]
+        )
+    worker_read.assert_not_awaited()
+    assert estimate.vram_bytes == 0
+
+
+def test_config_only_failure_and_zero_size_tensors_report_accurate_reasons():
+    """Config-only estimation does not claim headers were unavailable, and zero-byte tensors report zero size."""
+    unsupported_cfg = lookup_config("Qwen4MoeForConditionalGeneration")
+    unsupported_cfg.quantization_config["quant_method"] = "compressed-tensors"
+    config_only = estimate_offloaded_lookup_from_config(model(), unsupported_cfg)
+    assert config_only.detected is True
+    assert config_only.reason == "configuration metadata is unsupported"
+
+    zero_tensors = {
+        "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight": {
+            "dtype": "F8_E4M3",
+            "data_offsets": [0, 0],
+        }
+    }
+    estimate = lookup_table._finalize_lookup_estimate(
+        model(),
+        unsupported_cfg,
+        kind="ple",
+        table_config=unsupported_cfg.text_config,
+        tensors=zero_tensors,
+        header_error=None,
+        headers_checked=True,
+        backend_family=BackendEnum.VLLM,
+    )
+    assert estimate.reason == "lookup table size evaluated to zero"

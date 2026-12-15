@@ -591,3 +591,9 @@ async def test_worker_safetensors_route_accepts_pattern_and_validates(tmp_path):
             path=str(tmp_path), marker=None, pattern="[bad"
         )
     assert bad_regex_exc.value.status_code == 400
+
+    with pytest.raises(HTTPException) as empty_path_exc:
+        await worker_read_safetensors_tensors(
+            path="   ", marker=".engram.", pattern=None
+        )
+    assert empty_path_exc.value.status_code == 400
