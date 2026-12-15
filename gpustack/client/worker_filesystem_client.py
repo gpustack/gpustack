@@ -133,7 +133,9 @@ class WorkerFilesystemClient:
         self,
         worker: Worker,
         path: str,
-        marker: str,
+        marker: Optional[str] = None,
+        *,
+        pattern: Optional[str] = None,
     ) -> Dict[str, Dict]:
         """
         Read the dtype and data_offsets of matching weight tensors on a worker.
@@ -142,17 +144,25 @@ class WorkerFilesystemClient:
             worker: The worker to query
             path: The model directory path
             marker: Substring of the dot-prefixed tensor names to match
+            pattern: Regular expression matching tensor names
 
         Returns:
             Tensor names mapped to their dtype and data_offsets
         """
+        params = {"path": path}
+        if pattern is not None:
+            params["pattern"] = pattern
+        elif marker is not None:
+            params["marker"] = marker
+        else:
+            raise ValueError("Either marker or pattern must be specified")
         _, body = await request_to_worker(
             worker=worker,
             method="GET",
             path="files/safetensors-tensors",
             proxy_client=self._http_client,
             no_proxy_client=self._http_client_no_proxy,
-            params={"path": path, "marker": marker},
+            params=params,
             timeout=aiohttp.ClientTimeout(total=_TIMEOUT, sock_connect=5),
         )
         return json.loads(body)

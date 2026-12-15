@@ -1,14 +1,21 @@
-"""Backend-aware accounting for offloaded PLE and Engram tables."""
+"""Backend-aware accounting for offloaded PLE and Engram lookup tables."""
 
 import asyncio
+from dataclasses import dataclass
 import json
 import logging
 import os
-from typing import Any, Dict, List, Literal, Optional
+import re
+from typing import Any, Dict, List, Literal, Optional, Tuple
 
 from packaging.version import InvalidVersion, Version
 
+from gpustack import envs
 from gpustack.client.worker_filesystem_client import WorkerFilesystemClient
+from gpustack.policies.utils import (
+    get_ram_claim_from_model_env,
+    get_vram_claim_from_model_env,
+)
 from gpustack.schemas.models import (
     BackendEnum,
     Model,
@@ -18,37 +25,109 @@ from gpustack.schemas.models import (
     require_backend_family,
 )
 from gpustack.schemas.workers import Worker
-from gpustack.policies.utils import (
-    get_ram_claim_from_model_env,
-    get_vram_claim_from_model_env,
-)
 from gpustack.utils.command import (
     find_last_parameter,
     flatten_to_argv,
 )
-from gpustack.utils.hub import read_safetensors_tensors
+from gpustack.utils.hub import (
+    MAX_SAFETENSORS_PATTERN_LENGTH,
+    read_safetensors_tensors,
+)
+from gpustack.utils.unit import byte_to_gib
 
 logger = logging.getLogger(__name__)
 LookupTableKind = Literal["ple", "engram"]
+OffloadMode = Literal["cpu", "disk"]
+EstimateSource = Literal["safetensors", "config"]
 
-_LOOKUP_ARCHITECTURES = {
-    "DeepseekV41ForCausalLM": "engram",
-    "Qwen4ExpForCausalLM": "ple",
-    "Qwen4ExpForConditionalGeneration": "ple",
-}
-# Checkpoint module names of the tables, matched with the parent separator.
-_LOOKUP_TENSOR_MARKERS = {
-    "engram": ".engram.embed.",
-    "ple": ".ple.ple_embedding.ngram_embedding.",
-}
+# Matches vLLM's `_ENGRAM_WEIGHT_RE` in vllm/model_executor/model_loader/weight_utils.py,
+# covering DeepSeek-V4.1 Engram, HYV4Flash Engram, and Qwen4 PLE tables.
+DEFAULT_LOOKUP_TABLE_TENSOR_PATTERN = (
+    r"(?:^|\.)(?:"
+    r"engram\.embed\.(?:weight|scale)|"
+    r"engram(?:_layer)?\.multi_head_embedding\.embedding\.weight(?:_scale_inv)?|"
+    r"ple\.ple_embedding\.ngram_embedding(?:\.shard_[0-9]+)?\.weight"
+    r")$"
+)
+_PLE_TENSOR_HINT_RE = re.compile(r"(?:^|\.)ple\.ple_embedding\.ngram_embedding(?:\.|$)")
 _FLOAT_TENSOR_BYTES = {"F16": 2, "BF16": 2, "F32": 4}
 WEIGHT_HEADER_TIMEOUT = 15
 
 
-class _MissingTableMetadata(ValueError):
-    """The configuration lacks the table dimensions or storage precision."""
+@dataclass(frozen=True)
+class LookupTableEstimate:
+    """Result of detecting and estimating offloaded lookup tables."""
 
+    vram_bytes: int = 0
+    ram_bytes: int = 0
     kind: Optional[LookupTableKind] = None
+    detected: bool = False
+    offload_mode: Optional[OffloadMode] = None
+    source: Optional[EstimateSource] = None
+    reason: Optional[str] = None
+
+
+def get_lookup_table_tensor_pattern() -> str:
+    """Return the active tensor-name regex, falling back to the default if invalid."""
+    configured = (envs.LOOKUP_TABLE_TENSOR_PATTERN or "").strip()
+    if not configured:
+        return DEFAULT_LOOKUP_TABLE_TENSOR_PATTERN
+    if len(configured) > MAX_SAFETENSORS_PATTERN_LENGTH:
+        logger.warning(
+            "GPUSTACK_LOOKUP_TABLE_TENSOR_PATTERN exceeds %d characters; "
+            "falling back to built-in pattern",
+            MAX_SAFETENSORS_PATTERN_LENGTH,
+        )
+        return DEFAULT_LOOKUP_TABLE_TENSOR_PATTERN
+    try:
+        re.compile(configured)
+    except re.error as exc:
+        logger.warning(
+            "Invalid GPUSTACK_LOOKUP_TABLE_TENSOR_PATTERN (%s); "
+            "falling back to built-in pattern",
+            exc,
+        )
+        return DEFAULT_LOOKUP_TABLE_TENSOR_PATTERN
+    return configured
+
+
+def detect_lookup_table_kind_from_config(config: Any) -> Optional[LookupTableKind]:
+    """Detect whether model configuration declares non-empty PLE or Engram layers."""
+    if config is None:
+        return None
+    text_config = _get(config, "text_config")
+    sources = (text_config, config) if text_config is not None else (config,)
+    for source in sources:
+        ple_layers = _get(source, "ple_layer_ids")
+        if isinstance(ple_layers, (list, tuple)) and len(ple_layers) > 0:
+            return "ple"
+        engram_layers = _get(source, "engram_layer_ids")
+        if isinstance(engram_layers, (list, tuple)) and len(engram_layers) > 0:
+            return "engram"
+    return None
+
+
+def infer_lookup_table_kind_from_tensors(
+    tensors: Dict[str, Any],
+) -> Optional[LookupTableKind]:
+    """Derive table kind from matched safetensors tensor names."""
+    if not tensors:
+        return None
+    for name in tensors:
+        if _PLE_TENSOR_HINT_RE.search(name) is not None:
+            return "ple"
+    return "engram"
+
+
+def _has_explicit_lookup_flags(model: Model) -> bool:
+    """Whether deployment flags explicitly reference Engram/PLE offload settings."""
+    argv = flatten_to_argv(model.backend_parameters)
+    return any(
+        arg == "--ple-offload-embedding"
+        or arg.split("=", 1)[0].replace("_", "-") in ("--engram-config",)
+        or arg.split("=", 1)[0].replace("_", "-").startswith("--engram-config.")
+        for arg in argv
+    )
 
 
 def _backend_version(model: Model) -> Optional[Version]:
@@ -72,59 +151,58 @@ def _backend_version(model: Model) -> Optional[Version]:
 
 
 def _uses_vllm_lookup_defaults(model: Model) -> bool:
-    """Apply CPU offload defaults to stable releases and custom backends.
+    """Apply CPU offload defaults to vLLM v0.30+ (including rc/dev) and custom backends.
 
     Custom images and unparseable versions are assumed to enable CPU offload.
-    Recognized versions use the default for stable releases from v0.30 onward.
+    Recognized versions use the default from v0.30 onward, including prerelease
+    and dev builds.
     """
     version = _backend_version(model)
     if model.image_name or version is None:
         return True
-    return bool(
-        not version.is_prerelease
-        and not version.is_devrelease
-        and version >= Version("0.30.0")
-    )
+    return bool(version.release[:2] >= (0, 30))
 
 
 def get_offloaded_lookup_table_kind(
     model: Model,
-    architectures: Optional[List[str]],
     config: Any = None,
     *,
     backend_family: Optional[str] = None,
 ) -> Optional[LookupTableKind]:
-    """Resolve supported backend offload settings for resource estimation."""
+    """Resolve supported backend offload settings from model configuration."""
     family = require_backend_family(get_backend(model), backend_family)
     if family not in (BackendEnum.VLLM, BackendEnum.SGLANG):
         return None
-    kind = next(
-        (
-            _LOOKUP_ARCHITECTURES[a]
-            for a in architectures or []
-            if a in _LOOKUP_ARCHITECTURES
-        ),
-        None,
-    )
+    kind = detect_lookup_table_kind_from_config(config)
     if kind is None:
         return None
     try:
-        enabled = (
-            _sglang_cpu_offload_enabled(model, kind, config)
-            if family == BackendEnum.SGLANG
-            else _vllm_cpu_offload_enabled(model)
+        offload_mode, _ = _resolve_offload_mode(
+            model, kind, config, backend_family=family
         )
     except (ValueError, TypeError):
         logger.warning(
             "Cannot interpret lookup table offload settings for %s", model.name
         )
         return None
-    return kind if enabled else None
+    return kind if offload_mode is not None else None
 
 
-def _sglang_cpu_offload_enabled(
+def _resolve_offload_mode(
+    model: Model,
+    kind: LookupTableKind,
+    config: Any,
+    *,
+    backend_family: str,
+) -> Tuple[Optional[OffloadMode], Optional[str]]:
+    if backend_family == BackendEnum.SGLANG:
+        return _resolve_sglang_offload_mode(model, kind, config)
+    return _resolve_vllm_offload_mode(model)
+
+
+def _resolve_sglang_offload_mode(
     model: Model, kind: LookupTableKind, config: Any
-) -> bool:
+) -> Tuple[Optional[OffloadMode], Optional[str]]:
     """Resolve SGLang offload settings for resource estimation.
 
     PLE follows the CUDA default of offloading when the runtime dtype is BF16,
@@ -144,14 +222,23 @@ def _sglang_cpu_offload_enabled(
                 enabled = True
             elif arg == "--no-ple-offload-embedding":
                 enabled = False
-        if enabled is not None:
-            return enabled
-        return _sglang_ple_dtype(model, config) == "bfloat16"
+        if enabled is True:
+            return "cpu", None
+        if enabled is False:
+            return None, "explicit --no-ple-offload-embedding"
+        if _sglang_ple_dtype(model, config) == "bfloat16":
+            return "cpu", None
+        return None, "SGLang PLE offload is disabled for non-bfloat16 runtime dtype"
+
     value = find_last_parameter(parameters, ["engram-config"])
-    config = json.loads(value) if value is not None else {}
-    if not isinstance(config, dict):
+    engram_cfg = json.loads(value) if value is not None else {}
+    if not isinstance(engram_cfg, dict):
         raise ValueError("Invalid Engram configuration")
-    return config.get("placement") == "cpu" and config.get("lookup") != "peer_read"
+    if engram_cfg.get("placement") != "cpu":
+        return None, "SGLang Engram requires --engram-config with placement=cpu"
+    if engram_cfg.get("lookup") == "peer_read":
+        return None, "SGLang Engram peer_read does not offload to local host RAM"
+    return "cpu", None
 
 
 def _sglang_ple_dtype(model: Model, config: Any) -> str:
@@ -185,8 +272,9 @@ def _engram_config(model: Model) -> Dict[str, Any]:
 
     Hyphenated and underscored aliases share last-value precedence. Any dotted
     Engram arguments form a separate object that replaces the entire JSON
-    object, regardless of argument order. Only cpu_offload is needed here and
-    must be a boolean. Malformed configuration raises ValueError or TypeError.
+    object, regardless of argument order. Only cpu_offload and disk_offload
+    are needed here and must be booleans. Malformed configuration raises
+    ValueError or TypeError.
     """
     parameters = model.backend_parameters
     # vLLM accepts both spellings; resolve aliases together to preserve ordering.
@@ -195,33 +283,41 @@ def _engram_config(model: Model) -> Dict[str, Any]:
     if not isinstance(config, dict):
         raise ValueError("Invalid Engram configuration")
     # vLLM appends the object built from all dotted fields after regular JSON
-    # arguments. Unrelated dotted fields therefore also discard cpu_offload.
+    # arguments. Unrelated dotted fields therefore also discard cpu_offload
+    # and disk_offload.
     # https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/utils/argparse_utils.py
     if any(
         arg.split("=", 1)[0].replace("_", "-").startswith("--engram-config.")
         for arg in flatten_to_argv(parameters)
     ):
         config = {}
-    dotted = find_last_parameter(
-        parameters, ["engram-config.cpu_offload", "engram_config.cpu_offload"]
-    )
-    if dotted is not None:
-        config["cpu_offload"] = json.loads(dotted.lower())
-    if "cpu_offload" in config and type(config["cpu_offload"]) is not bool:
-        raise ValueError("Invalid cpu_offload setting")
+    for field in ("cpu_offload", "disk_offload"):
+        dotted = find_last_parameter(
+            parameters, [f"engram-config.{field}", f"engram_config.{field}"]
+        )
+        if dotted is not None:
+            config[field] = json.loads(dotted.lower())
+        if field in config and type(config[field]) is not bool:
+            raise ValueError(f"Invalid {field} setting")
     return config
 
 
-def _vllm_cpu_offload_enabled(model: Model) -> bool:
-    """Resolve whether the estimator should account for CPU-offloaded tables.
+def _resolve_vllm_offload_mode(
+    model: Model,
+) -> Tuple[Optional[OffloadMode], Optional[str]]:
+    """Resolve whether vLLM offloads lookup tables to CPU RAM or disk.
 
+    disk_offload takes precedence over cpu_offload (matching vLLM EngramConfig).
     Explicit configuration takes precedence over applicable legacy environment
-    settings, then version defaults. Custom images and unparseable versions
-    assume CPU offload unless explicitly configured otherwise.
+    settings, then version defaults.
     """
     config = _engram_config(model)
+    if config.get("disk_offload") is True:
+        return "disk", None
     if "cpu_offload" in config:
-        return config["cpu_offload"]
+        if config["cpu_offload"]:
+            return "cpu", None
+        return None, "explicit cpu_offload=false"
     version = _backend_version(model)
     env = model.env or {}
     # v0.30 reads this environment variable; v0.31 and later use EngramConfig's
@@ -230,9 +326,11 @@ def _vllm_cpu_offload_enabled(model: Model) -> bool:
     if "VLLM_PLE_CPU_OFFLOAD" in env and (
         version is None or version.release[:2] < (0, 31)
     ):
-        return bool(int(env["VLLM_PLE_CPU_OFFLOAD"]))
+        if bool(int(env["VLLM_PLE_CPU_OFFLOAD"])):
+            return "cpu", None
+        return None, "VLLM_PLE_CPU_OFFLOAD=0"
     if _uses_vllm_lookup_defaults(model):
-        return True
+        return "cpu", None
     logger.debug(
         "Lookup offload defaults do not apply to %s (version=%s, image=%s); "
         "use explicit Engram configuration or resource claims",
@@ -240,13 +338,23 @@ def _vllm_cpu_offload_enabled(model: Model) -> bool:
         model.backend_version,
         model.image_name,
     )
-    return False
+    return (
+        None,
+        f"vLLM {model.backend_version} does not default to CPU offload",
+    )
+
+
+def _has_custom_table_loader_env(model: Model) -> bool:
+    return any(
+        name == "DSV41_ENGRAM_DTYPE" or name.startswith("VLLM_PLE_QUANT_")
+        for name in model.env or {}
+    )
 
 
 def estimate_offloaded_lookup_bytes(
     model: Model, config: Any, *, backend_family: Optional[str] = None
 ) -> int:
-    """Estimate table bytes from already-loaded architecture and precision metadata.
+    """Estimate table bytes from already-loaded configuration metadata.
 
     Unsupported formats or incomplete dimensions retain the full-weight VRAM
     estimate. No weight files or additional model metadata are requested.
@@ -256,28 +364,43 @@ def estimate_offloaded_lookup_bytes(
     Deployments whose overrides change these properties should set
     GPUSTACK_MODEL_VRAM_CLAIM and GPUSTACK_MODEL_RAM_CLAIM explicitly.
 
-    For vLLM, the estimate assumes the common CUDA/ROCm behavior in v0.32.0;
-    it does not model older platform-specific storage paths. For example,
-    v0.30 ROCm can keep PLE tables on the GPU, so this deduction may understate
-    VRAM needs and reserve table RAM unnecessarily. For such deployments, set
-    both GPUSTACK_MODEL_VRAM_CLAIM and GPUSTACK_MODEL_RAM_CLAIM. The RAM override
-    is the total per-worker requirement, including any local KV cache; use zero
-    only when no host RAM reservation is needed.
-
     Args:
         model: Deployment settings, including offload and resource overrides.
         config: Loaded model configuration as a dictionary or attribute object.
 
     Returns:
-        Bytes for one full, unreplicated set of lookup tables.
+        Bytes for one full, unreplicated set of lookup tables deducted from VRAM.
         Zero when offload cannot be established, metadata is unsupported, or
         explicit RAM and VRAM claims make estimation unnecessary.
     """
-    try:
-        return _estimate_from_config(model, config, backend_family=backend_family)
-    except (ValueError, TypeError, KeyError):
-        _warn_unestimated(model)
-        return 0
+    return estimate_offloaded_lookup_from_config(
+        model, config, backend_family=backend_family
+    ).vram_bytes
+
+
+def estimate_offloaded_lookup_from_config(
+    model: Model, config: Any, *, backend_family: Optional[str] = None
+) -> LookupTableEstimate:
+    """Estimate offloaded lookup tables purely from loaded configuration metadata."""
+    family = require_backend_family(get_backend(model), backend_family)
+    if (
+        get_vram_claim_from_model_env(model) is not None
+        and get_ram_claim_from_model_env(model) is not None
+    ):
+        return LookupTableEstimate()
+    if family not in (BackendEnum.VLLM, BackendEnum.SGLANG):
+        return LookupTableEstimate()
+    kind = detect_lookup_table_kind_from_config(config)
+    if kind is None:
+        return LookupTableEstimate()
+    return _finalize_lookup_estimate(
+        model,
+        config,
+        kind=kind,
+        tensors=None,
+        header_error=None,
+        backend_family=family,
+    )
 
 
 def _warn_unestimated(model: Model) -> None:
@@ -290,48 +413,70 @@ def _warn_unestimated(model: Model) -> None:
     )
 
 
-def _estimate_from_config(
-    model: Model, config: Any, *, backend_family: Optional[str] = None
+def _estimate_from_config_for_kind(
+    model: Model,
+    config: Any,
+    kind: LookupTableKind,
+    *,
+    backend_family: str,
 ) -> int:
-    """Estimate table bytes from the configuration, raising on unsupported formats.
-
-    Raises:
-        _MissingTableMetadata: The table dimensions or precision are absent;
-            its kind is the table kind.
-    """
-    family = require_backend_family(get_backend(model), backend_family)
-    if (
-        get_vram_claim_from_model_env(model) is not None
-        and get_ram_claim_from_model_env(model) is not None
-    ):
-        return 0
-    kind = get_offloaded_lookup_table_kind(
-        model, _get(config, "architectures"), config, backend_family=family
+    text_config = _get(config, "text_config") or config
+    quantization = _get(text_config, "quantization_config")
+    if quantization is None:
+        quantization = _get(config, "quantization_config") or {}
+    if not isinstance(quantization, dict):
+        raise ValueError("Unsupported quantization metadata")
+    _validate_custom_table_format(model, config, text_config, quantization)
+    _validate_runtime_quantization(model, quantization, backend_family=backend_family)
+    if kind == "engram":
+        if (
+            backend_family == BackendEnum.SGLANG
+            and quantization.get("engram_embed_quant", "fp8") != "fp8"
+        ):
+            raise ValueError("Unsupported SGLang Engram precision")
+        return _estimate_engram(text_config, quantization)
+    return _estimate_ple(
+        model, config, text_config, quantization, backend_family=backend_family
     )
-    if kind is None:
-        return 0
-    try:
+
+
+def _sum_safetensors_table_bytes(
+    model: Model,
+    config: Any,
+    tensors: Dict[str, Dict[str, Any]],
+    kind: LookupTableKind,
+    *,
+    backend_family: str,
+) -> int:
+    if backend_family == BackendEnum.SGLANG and kind == "engram":
         text_config = _get(config, "text_config") or config
         quantization = _get(text_config, "quantization_config")
         if quantization is None:
             quantization = _get(config, "quantization_config") or {}
-        if not isinstance(quantization, dict):
-            raise ValueError("Unsupported quantization metadata")
-        _validate_custom_table_format(model, config, text_config, quantization)
-        _validate_runtime_quantization(model, quantization, backend_family=family)
-        if kind == "engram":
-            if (
-                family == BackendEnum.SGLANG
-                and quantization.get("engram_embed_quant", "fp8") != "fp8"
-            ):
-                raise ValueError("Unsupported SGLang Engram precision")
-            return _estimate_engram(text_config, quantization)
-        return _estimate_ple(
-            model, config, text_config, quantization, backend_family=family
-        )
-    except _MissingTableMetadata as e:
-        e.kind = kind
-        raise
+        if (
+            isinstance(quantization, dict)
+            and quantization.get("engram_embed_quant", "fp8") != "fp8"
+        ):
+            raise ValueError("Unsupported SGLang Engram precision")
+
+    runtime_dtype = (
+        find_last_parameter(model.backend_parameters, ["dtype"]) or "auto"
+    ).lower()
+    total = 0
+    for tensor in tensors.values():
+        start, end = tensor["data_offsets"]
+        if not 0 <= start <= end:
+            raise ValueError("Invalid lookup table data offsets")
+        element = _FLOAT_TENSOR_BYTES.get(tensor["dtype"])
+        # The VRAM estimate deducts stored bytes and does not rescale to --dtype.
+        if (
+            element
+            and runtime_dtype != "auto"
+            and _dtype_bytes(runtime_dtype) != element
+        ):
+            raise ValueError("Runtime table precision differs from the checkpoint")
+        total += end - start
+    return total
 
 
 async def estimate_offloaded_lookup_bytes_from_weights(
@@ -342,73 +487,278 @@ async def estimate_offloaded_lookup_bytes_from_weights(
     *,
     backend_family: Optional[str] = None,
 ) -> int:
-    """Estimate table bytes, reading safetensors headers when the config cannot.
+    """Estimate VRAM bytes offloaded for lookup tables from headers or config."""
+    return (
+        await estimate_offloaded_lookup_tables(
+            model,
+            config,
+            token=token,
+            workers=workers,
+            backend_family=backend_family,
+        )
+    ).vram_bytes
 
-    Tables of checkpoints whose configuration lacks their dimensions or
-    precision, such as Ascend ModelSlim quantizations, are the stored tensor
-    sizes. The configuration goes first as it models load-time conversions
-    without reads. Local weights missing on the server are read on workers.
+
+async def estimate_offloaded_lookup_tables(
+    model: Model,
+    config: Any,
+    token: Optional[str] = None,
+    workers: Optional[List[Worker]] = None,
+    *,
+    backend_family: Optional[str] = None,
+) -> LookupTableEstimate:
+    """Detect and measure offloaded PLE/Engram lookup tables for a deployment.
+
+    Prefers measuring exact tensor sizes from safetensors headers so new
+    architectures, quantization formats, and incomplete config metadata are
+    handled without allowlists. Falls back to the configuration formula when
+    safetensors headers are unavailable.
     """
+    family = require_backend_family(get_backend(model), backend_family)
+    if (
+        get_vram_claim_from_model_env(model) is not None
+        and get_ram_claim_from_model_env(model) is not None
+    ):
+        return LookupTableEstimate()
+    if family not in (BackendEnum.VLLM, BackendEnum.SGLANG):
+        return LookupTableEstimate()
+
+    config_kind = detect_lookup_table_kind_from_config(config)
+    tensors, header_error = await _try_read_lookup_tensors(model, token, workers)
+
+    if tensors:
+        tensor_kind = infer_lookup_table_kind_from_tensors(tensors)
+        kind = (
+            config_kind
+            if config_kind == "ple" and tensor_kind == "engram"
+            else tensor_kind
+        )
+    elif config_kind is not None:
+        kind = config_kind
+    elif _has_explicit_lookup_flags(model):
+        if header_error is not None:
+            logger.warning(
+                "Cannot read lookup table sizes from the weights of %s: %r; "
+                "using the full weight size for VRAM. Set GPUSTACK_MODEL_VRAM_CLAIM "
+                "and GPUSTACK_MODEL_RAM_CLAIM to override the estimate.",
+                model.name,
+                header_error,
+            )
+            return LookupTableEstimate(
+                detected=True,
+                reason="safetensors headers unavailable",
+            )
+        if tensors is not None:
+            logger.warning(
+                "No lookup table tensors found in the weights of %s; "
+                "using the full weight size for VRAM. Set GPUSTACK_MODEL_VRAM_CLAIM "
+                "and GPUSTACK_MODEL_RAM_CLAIM to override the estimate.",
+                model.name,
+            )
+            return LookupTableEstimate(
+                detected=True,
+                reason="no matching lookup table tensors found in weights",
+            )
+        return LookupTableEstimate()
+    else:
+        return LookupTableEstimate()
+
+    assert kind is not None
+    return _finalize_lookup_estimate(
+        model,
+        config,
+        kind=kind,
+        tensors=tensors,
+        header_error=header_error,
+        backend_family=family,
+    )
+
+
+def _finalize_lookup_estimate(  # noqa: C901
+    model: Model,
+    config: Any,
+    *,
+    kind: LookupTableKind,
+    tensors: Optional[Dict[str, Dict[str, Any]]],
+    header_error: Optional[Exception],
+    backend_family: str,
+) -> LookupTableEstimate:
     try:
-        return _estimate_from_config(model, config, backend_family=backend_family)
-    except _MissingTableMetadata as e:
-        kind = e.kind
-    except (ValueError, TypeError, KeyError):
+        offload_mode, disabled_reason = _resolve_offload_mode(
+            model, kind, config, backend_family=backend_family
+        )
+    except (ValueError, TypeError):
+        logger.warning(
+            "Cannot interpret lookup table offload settings for %s", model.name
+        )
+        return LookupTableEstimate(
+            detected=True,
+            kind=kind,
+            reason="cannot interpret lookup table offload settings",
+        )
+
+    if offload_mode is None:
+        return LookupTableEstimate(
+            detected=True,
+            kind=kind,
+            reason=disabled_reason,
+        )
+
+    if _has_custom_table_loader_env(model):
         _warn_unestimated(model)
-        return 0
-    runtime_dtype = (
-        find_last_parameter(model.backend_parameters, ["dtype"]) or "auto"
-    ).lower()
+        return LookupTableEstimate(
+            detected=True,
+            kind=kind,
+            offload_mode=offload_mode,
+            reason="custom table loader environment variables are set",
+        )
+
+    if tensors:
+        try:
+            total = _sum_safetensors_table_bytes(
+                model, config, tensors, kind, backend_family=backend_family
+            )
+        except Exception as exc:
+            logger.warning(
+                "Cannot read lookup table sizes from the weights of %s: %r; "
+                "using the full weight size for VRAM. Set GPUSTACK_MODEL_VRAM_CLAIM "
+                "and GPUSTACK_MODEL_RAM_CLAIM to override the estimate.",
+                model.name,
+                exc,
+            )
+            return LookupTableEstimate(
+                detected=True,
+                kind=kind,
+                offload_mode=offload_mode,
+                reason=str(exc),
+            )
+        if total > 0:
+            return LookupTableEstimate(
+                vram_bytes=total,
+                ram_bytes=0 if offload_mode == "disk" else total,
+                kind=kind,
+                detected=True,
+                offload_mode=offload_mode,
+                source="safetensors",
+            )
+
+    try:
+        table_bytes = _estimate_from_config_for_kind(
+            model, config, kind, backend_family=backend_family
+        )
+    except (ValueError, TypeError, KeyError):
+        if header_error is not None:
+            logger.warning(
+                "Cannot read lookup table sizes from the weights of %s: %r; "
+                "using the full weight size for VRAM. Set GPUSTACK_MODEL_VRAM_CLAIM "
+                "and GPUSTACK_MODEL_RAM_CLAIM to override the estimate.",
+                model.name,
+                header_error,
+            )
+            reason = "safetensors headers unavailable"
+        elif tensors is not None:
+            logger.warning(
+                "No lookup table tensors found in the weights of %s; "
+                "using the full weight size for VRAM. Set GPUSTACK_MODEL_VRAM_CLAIM "
+                "and GPUSTACK_MODEL_RAM_CLAIM to override the estimate.",
+                model.name,
+            )
+            reason = "no matching lookup table tensors found in weights"
+        else:
+            _warn_unestimated(model)
+            reason = (
+                "safetensors headers unavailable and configuration metadata "
+                "is unsupported"
+            )
+        return LookupTableEstimate(
+            detected=True,
+            kind=kind,
+            offload_mode=offload_mode,
+            reason=reason,
+        )
+
+    if table_bytes <= 0:
+        return LookupTableEstimate(
+            detected=True,
+            kind=kind,
+            offload_mode=offload_mode,
+            reason="lookup table size evaluated to zero",
+        )
+
+    return LookupTableEstimate(
+        vram_bytes=table_bytes,
+        ram_bytes=0 if offload_mode == "disk" else table_bytes,
+        kind=kind,
+        detected=True,
+        offload_mode=offload_mode,
+        source="config",
+    )
+
+
+def format_lookup_table_message(estimate: LookupTableEstimate) -> Optional[str]:
+    """Format a user-facing scheduling note when lookup tables were detected."""
+    if not estimate.detected:
+        return None
+    if estimate.vram_bytes > 0:
+        vram_gib = byte_to_gib(estimate.vram_bytes)
+        if estimate.offload_mode == "disk" and estimate.ram_bytes == 0:
+            return (
+                f"{vram_gib} GiB of disk-offloaded lookup tables excluded from VRAM "
+                "with no host RAM reserved (override with "
+                "GPUSTACK_MODEL_VRAM_CLAIM / GPUSTACK_MODEL_RAM_CLAIM)."
+            )
+        return (
+            f"{vram_gib} GiB of lookup tables excluded from VRAM and counted "
+            "as host RAM (override with GPUSTACK_MODEL_VRAM_CLAIM / "
+            "GPUSTACK_MODEL_RAM_CLAIM)."
+        )
+    reason = estimate.reason or "unable to determine table size"
+    return (
+        f"Lookup tables were detected but not deducted from VRAM ({reason}). "
+        "Set GPUSTACK_MODEL_VRAM_CLAIM and GPUSTACK_MODEL_RAM_CLAIM to override."
+    )
+
+
+async def _try_read_lookup_tensors(
+    model: Model,
+    token: Optional[str],
+    workers: Optional[List[Worker]],
+) -> Tuple[Optional[Dict[str, Dict[str, Any]]], Optional[Exception]]:
+    pattern = get_lookup_table_tensor_pattern()
     try:
         # A timed-out read keeps running and caches its result for later passes.
         tensors = await asyncio.wait_for(
-            _read_lookup_tensors(model, _LOOKUP_TENSOR_MARKERS[kind], token, workers),
+            _read_lookup_tensors(model, pattern, token, workers),
             timeout=WEIGHT_HEADER_TIMEOUT,
         )
-        total = 0
-        for tensor in tensors.values():
-            start, end = tensor["data_offsets"]
-            if not 0 <= start <= end:
-                raise ValueError("Invalid lookup table data offsets")
-            element = _FLOAT_TENSOR_BYTES.get(tensor["dtype"])
-            # The VRAM estimate deducts stored bytes and does not rescale to --dtype.
-            if (
-                element
-                and runtime_dtype != "auto"
-                and _dtype_bytes(runtime_dtype) != element
-            ):
-                raise ValueError("Runtime table precision differs from the checkpoint")
-            total += end - start
-    except Exception as e:
-        logger.warning(
-            "Cannot read lookup table sizes from the weights of %s: %r; "
-            "using the full weight size for VRAM. Set GPUSTACK_MODEL_VRAM_CLAIM "
-            "and GPUSTACK_MODEL_RAM_CLAIM to override the estimate.",
+        return tensors, None
+    except Exception as exc:
+        logger.debug(
+            "Failed to read lookup table safetensors headers for %s: %r",
             model.name,
-            e,
+            exc,
         )
-        return 0
-    if not tensors:
-        logger.warning(
-            "No lookup table tensors found in the weights of %s; "
-            "using the full weight size for VRAM. Set GPUSTACK_MODEL_VRAM_CLAIM "
-            "and GPUSTACK_MODEL_RAM_CLAIM to override the estimate.",
-            model.name,
-        )
-    return total
+        return None, exc
 
 
 async def _read_lookup_tensors(
-    model: Model, marker: str, token: Optional[str], workers: Optional[List[Worker]]
-) -> Dict[str, Dict[str, Any]]:
+    model: Model,
+    pattern: str,
+    token: Optional[str],
+    workers: Optional[List[Worker]],
+) -> Optional[Dict[str, Dict[str, Any]]]:
     path = model.local_path or ""
     if model.source != SourceEnum.LOCAL_PATH or os.path.exists(path) or not workers:
-        return await asyncio.to_thread(read_safetensors_tensors, model, marker, token)
+        return await asyncio.to_thread(
+            read_safetensors_tensors, model, None, token, pattern=pattern
+        )
 
     async def read_on_worker(worker: Worker) -> Optional[Dict[str, Dict[str, Any]]]:
         try:
             async with WorkerFilesystemClient() as client:
-                return await client.read_safetensors_tensors(worker, path, marker)
+                return await client.read_safetensors_tensors(
+                    worker, path, pattern=pattern
+                )
         except Exception as e:
             logger.debug(
                 "Failed to read safetensors headers on worker %s: %s", worker.id, e
@@ -451,19 +801,10 @@ def _validate_runtime_quantization(
     if quant is not None and family == BackendEnum.VLLM:
         quant = quant.lower()
     if quant is not None and quant != quantization.get("quant_method"):
-        # Ascend ModelSlim checkpoints can omit the quantization metadata.
-        if quant == "ascend" and "quant_method" not in quantization:
-            raise _MissingTableMetadata("Missing Ascend quantization metadata")
         raise ValueError("Runtime quantization differs from checkpoint metadata")
 
 
 def _estimate_engram(config: Any, quantization: Dict) -> int:
-    # Ascend quantization metadata does not describe the table precision.
-    if quantization.get("quant_method") == "ascend" or any(
-        _get(config, key) is None
-        for key in ("engram_layer_ids", "engram_num_embeddings", "engram_head_dim")
-    ):
-        raise _MissingTableMetadata("Missing Engram table dimensions or precision")
     layers = _layer_ids(config, "engram_layer_ids")
     if not layers:
         return 0
@@ -499,10 +840,7 @@ def _validate_custom_table_format(
         for field in fields
     ):
         raise ValueError("Unsupported custom Engram table format")
-    if any(
-        name == "DSV41_ENGRAM_DTYPE" or name.startswith("VLLM_PLE_QUANT_")
-        for name in model.env or {}
-    ):
+    if _has_custom_table_loader_env(model):
         raise ValueError("Custom table loading requires an explicit resource claim")
 
 
@@ -538,12 +876,6 @@ def _estimate_ple(
     *,
     backend_family: Optional[str] = None,
 ) -> int:
-    dimensions = ("ple_layer_ids", "ngram_vocab_size_base", "ple_embed_dim")
-    if quantization.get("quant_method") == "ascend" or any(
-        _get(config, key) is None
-        for key in (*dimensions, "ngram_size", "heads_per_ngram")
-    ):
-        raise _MissingTableMetadata("Missing PLE table dimensions or precision")
     layers = _layer_ids(config, "ple_layer_ids")
     if not layers:
         return 0
