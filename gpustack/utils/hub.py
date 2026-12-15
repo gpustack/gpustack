@@ -569,6 +569,23 @@ def _read_safetensors_shards(
     return tensors
 
 
+def _find_safetensors_index(names: Iterable[str]) -> Optional[str]:
+    """Select the root safetensors index file when unambiguous.
+
+    Prefers ``model.safetensors.index.json`` and falls back to a single
+    ``*.safetensors.index.json`` file (such as Ascend ModelSlim's
+    ``quant_model_weights.safetensors.index.json``). Multiple non-standard
+    index files return None so all shards are scanned instead of missing one.
+    """
+    name_set = set(names)
+    if SAFETENSORS_INDEX in name_set:
+        return SAFETENSORS_INDEX
+    candidates = sorted(
+        name for name in name_set if name.endswith(".safetensors.index.json")
+    )
+    return candidates[0] if len(candidates) == 1 else None
+
+
 def read_local_safetensors_tensors(
     path: str,
     marker: Optional[str] = None,
@@ -586,10 +603,11 @@ def read_local_safetensors_tensors(
     ]
 
     def read_index() -> Any:
-        if SAFETENSORS_INDEX not in names:
+        index_name = _find_safetensors_index(names)
+        if index_name is None:
             return None
         try:
-            with open(os.path.join(path, SAFETENSORS_INDEX), "rb") as f:
+            with open(os.path.join(path, index_name), "rb") as f:
                 return json.load(f)
         except (OSError, ValueError):
             return None
@@ -647,9 +665,10 @@ def read_safetensors_tensors(
             return json.loads(cached)
 
         def read_index() -> Any:
-            if SAFETENSORS_INDEX not in names:
+            index_name = _find_safetensors_index(names)
+            if index_name is None:
                 return None
-            return read_repo_file_content(model, SAFETENSORS_INDEX, token)
+            return read_repo_file_content(model, index_name, token)
 
         sessions: List[requests.Session] = []
         try:

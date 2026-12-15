@@ -513,6 +513,21 @@ async def estimate_offloaded_lookup_bytes_from_weights(
     ).vram_bytes
 
 
+def _should_probe_lookup_tensors(
+    model: Model,
+    config: Any,
+    config_kind: Optional[LookupTableKind],
+) -> bool:
+    """Only scan safetensors headers when metadata, flags, or overrides warrant it."""
+    if config_kind is not None:
+        return True
+    if _has_explicit_lookup_flags(model):
+        return True
+    if (envs.LOOKUP_TABLE_TENSOR_PATTERN or "").strip():
+        return True
+    return config is None or config == {}
+
+
 async def estimate_offloaded_lookup_tables(
     model: Model,
     config: Any,
@@ -538,6 +553,9 @@ async def estimate_offloaded_lookup_tables(
         return LookupTableEstimate()
 
     config_kind, table_config = detect_lookup_table_source_from_config(config)
+    if not _should_probe_lookup_tensors(model, config, config_kind):
+        return LookupTableEstimate()
+
     tensors, header_error = await _try_read_lookup_tensors(model, token, workers)
 
     if tensors:
@@ -631,7 +649,20 @@ def _finalize_lookup_estimate(  # noqa: C901
             reason="custom table loader environment variables are set",
         )
 
-    if tensors:
+    if tensors is not None:
+        if not tensors:
+            logger.warning(
+                "No lookup table tensors found in the weights of %s; "
+                "using the full weight size for VRAM. Set GPUSTACK_MODEL_VRAM_CLAIM "
+                "and GPUSTACK_MODEL_RAM_CLAIM to override the estimate.",
+                model.name,
+            )
+            return LookupTableEstimate(
+                detected=True,
+                kind=kind,
+                offload_mode=offload_mode,
+                reason="no matching lookup table tensors found in weights",
+            )
         try:
             total = _sum_safetensors_table_bytes(
                 model, config, tensors, kind, backend_family=backend_family
@@ -684,14 +715,6 @@ def _finalize_lookup_estimate(  # noqa: C901
                 header_error,
             )
             reason = "safetensors headers unavailable"
-        elif tensors is not None:
-            logger.warning(
-                "No lookup table tensors found in the weights of %s; "
-                "using the full weight size for VRAM. Set GPUSTACK_MODEL_VRAM_CLAIM "
-                "and GPUSTACK_MODEL_RAM_CLAIM to override the estimate.",
-                model.name,
-            )
-            reason = "no matching lookup table tensors found in weights"
         elif headers_checked:
             _warn_unestimated(model)
             reason = (
