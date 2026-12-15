@@ -194,3 +194,63 @@ async def test_register_reuses_idempotency_key_across_timeout_retries_and_logs_t
     assert seen_keys[0] is not None
     assert seen_keys[0] == seen_keys[1]
     assert seen_keys[2] != seen_keys[1]
+
+
+@pytest.mark.asyncio
+async def test_register_retains_idempotency_key_when_local_token_write_fails(
+    monkeypatch, config, tmp_path
+):
+    """If local post-registration persistence (e.g. write_worker_token) fails
+    after the server already committed, the retry reuses the same idempotency
+    key so the server replays the committed worker."""
+    manager = worker_manager.WorkerManager.__new__(worker_manager.WorkerManager)
+    manager._cfg = config.model_copy(update={"data_dir": str(tmp_path)})
+    manager._is_embedded = False
+    manager._collector = Mock()
+    manager._collector.timed_collect.return_value = SimpleNamespace(
+        model_dump=lambda: {
+            "hostname": "worker-host",
+            "ip": "127.0.0.1",
+            "ifname": "eth0",
+            "port": 10100,
+            "worker_uuid": "",
+            "status": WorkerStatus.get_default_status().model_dump(),
+        }
+    )
+    monkeypatch.setattr(worker_manager, "ensure_server_tls_trust", AsyncMock())
+    monkeypatch.setattr(manager, "_prepare_clients", Mock())
+    manager._clientset = object()
+
+    seen_keys = []
+
+    async def create_async(_payload, idempotency_key=None):
+        seen_keys.append(idempotency_key)
+        return _registration_public()
+
+    registration_client = Mock(spec=worker_manager.WorkerRegistrationClient)
+    registration_client.create_async = AsyncMock(side_effect=create_async)
+    registration_client.aclose = AsyncMock()
+    monkeypatch.setattr(
+        worker_manager, "registration_client", Mock(return_value=registration_client)
+    )
+
+    write_calls = {"n": 0}
+    real_write = worker_manager.write_worker_token
+
+    def flaky_write(data_dir, token):
+        write_calls["n"] += 1
+        if write_calls["n"] == 1:
+            raise OSError("disk temporarily unavailable")
+        return real_write(data_dir, token)
+
+    monkeypatch.setattr(worker_manager, "write_worker_token", flaky_write)
+
+    with pytest.raises(OSError):
+        await manager.register_with_server()
+
+    await manager.register_with_server()
+    await manager.register_with_server()
+
+    assert len(seen_keys) == 3
+    assert seen_keys[0] == seen_keys[1]
+    assert seen_keys[2] != seen_keys[1]

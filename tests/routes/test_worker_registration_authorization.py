@@ -94,7 +94,6 @@ def registration(monkeypatch):
         workers, "_resolve_existing_worker_principal", mocks.get_principal
     )
     monkeypatch.setattr(workers, "_persist_worker_registration", mocks.persist)
-    workers._registration_idempotency_cache.clear()
     workers._registration_inflight.clear()
     app = FastAPI()
     register_handlers(app)

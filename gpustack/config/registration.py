@@ -59,13 +59,13 @@ def registration_client(
 ) -> WorkerRegistrationClient:
     # if token exists, skip registration
     if registration_token is None and wait_token_file:
-        timeout = 10
+        token_file_timeout = 10
         start_time = time.time()
         while True:
             registration_token = read_registration_token(data_dir)
             if registration_token is not None:
                 break
-            if time.time() - start_time > timeout:
+            if time.time() - start_time > token_file_timeout:
                 raise FileNotFoundError("Registration token file not found")
             time.sleep(0.5)
     if registration_token:

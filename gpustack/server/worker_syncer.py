@@ -33,6 +33,7 @@ class WorkerSyncer:
         self._worker_unreachable_timeout = worker_unreachable_timeout
         self._http_client_getter = http_client_getter
         self._http_client_no_proxy_getter = http_client_no_proxy_getter
+        self._recovery_probe_cursor = 0
 
         logger.debug(
             f"WorkerSyncer initialized with unreachable check mode: {envs.WORKER_UNREACHABLE_CHECK_MODE}"
@@ -76,14 +77,10 @@ class WorkerSyncer:
                 and not _is_in_unreachable_startup_grace(worker, now)
             ]
         elif self._should_probe_unreachable_recovery():
-            # When auto mode disables full-cluster probing above the threshold,
-            # continue probing workers already marked unreachable so they can
-            # recover once reachable without probing healthy workers.
-            to_probe = [
-                worker
-                for worker in all_workers
-                if not worker.state.is_provisioning and worker.unreachable
-            ]
+            # When auto mode pauses full sweeps above the threshold, probe a
+            # bounded batch of already-unreachable workers each cycle so they
+            # recover once reachable without unbounded fan-out during outages.
+            to_probe = self._select_recovery_probe_batch(all_workers)
         else:
             to_probe = []
 
@@ -157,6 +154,8 @@ class WorkerSyncer:
             if worker_names:
                 logger.info(f"Marked worker {', '.join(worker_names)} as {state}")
 
+    _AUTO_UNREACHABLE_THRESHOLD = 50
+
     def _should_check_unreachable(self, worker_count: int) -> bool:
         """
         Determine if unreachable check should be performed based on mode and worker count.
@@ -168,7 +167,7 @@ class WorkerSyncer:
             True if unreachable check should be performed, False otherwise
         """
         mode = envs.WORKER_UNREACHABLE_CHECK_MODE
-        auto_threshold = 50  # Auto-disable threshold for worker count
+        auto_threshold = self._AUTO_UNREACHABLE_THRESHOLD
 
         if mode == "disabled":
             return False
@@ -188,6 +187,21 @@ class WorkerSyncer:
     def _should_probe_unreachable_recovery(self) -> bool:
         """Probe already-unreachable workers when auto mode pauses full sweeps."""
         return envs.WORKER_UNREACHABLE_CHECK_MODE != "disabled"
+
+    def _select_recovery_probe_batch(self, workers: list[Worker]) -> list[Worker]:
+        """Select up to _AUTO_UNREACHABLE_THRESHOLD unreachable workers round-robin."""
+        candidates = sorted(
+            (w for w in workers if not w.state.is_provisioning and w.unreachable),
+            key=lambda w: w.id or 0,
+        )
+        limit = self._AUTO_UNREACHABLE_THRESHOLD
+        if len(candidates) <= limit:
+            self._recovery_probe_cursor = 0
+            return candidates
+        start = self._recovery_probe_cursor % len(candidates)
+        batch = [candidates[(start + i) % len(candidates)] for i in range(limit)]
+        self._recovery_probe_cursor = (start + limit) % len(candidates)
+        return batch
 
     async def _set_worker_unreachable(self, worker: Worker):
         worker.unreachable = not await is_worker_reachable(

@@ -168,3 +168,46 @@ async def test_startup_grace_defers_probing_brand_new_workers_without_heartbeat(
         await syncer._sync_workers_states()
 
     assert probe.await_count == int(expect_probed)
+
+
+@pytest.mark.asyncio
+async def test_auto_mode_recovery_probes_are_capped_and_rotate_round_robin(monkeypatch):
+    """During a large outage in auto mode, recovery probing is capped at 50
+    workers per cycle and rotates across all unreachable workers."""
+    monkeypatch.setattr(envs, "WORKER_UNREACHABLE_CHECK_MODE", "auto")
+    now = datetime.now(timezone.utc)
+    all_workers = []
+    for i in range(1, 121):
+        worker = _make_worker(
+            i,
+            state=WorkerStateEnum.UNREACHABLE,
+            unreachable=True,
+            heartbeat_time=now,
+        )
+        worker.compute_state()
+        all_workers.append(worker)
+
+    probed_per_cycle = []
+    current_cycle = []
+
+    async def probe(worker):
+        current_cycle.append(worker.id)
+        worker.unreachable = True
+
+    syncer = WorkerSyncer(lambda: MagicMock(), lambda: MagicMock())
+    with (
+        patch("gpustack.server.worker_syncer.async_session", _session_cm()),
+        patch.object(Worker, "all", AsyncMock(return_value=all_workers)),
+        patch.object(Worker, "all_by_ids", AsyncMock(return_value=[])),
+        patch.object(syncer, "_set_worker_unreachable", AsyncMock(side_effect=probe)),
+        patch.object(WorkerService, "batch_update", AsyncMock()),
+    ):
+        for _ in range(3):
+            current_cycle = []
+            await syncer._sync_workers_states()
+            probed_per_cycle.append(current_cycle)
+
+    assert [len(batch) for batch in probed_per_cycle] == [50, 50, 50]
+    assert probed_per_cycle[0] == list(range(1, 51))
+    assert probed_per_cycle[1] == list(range(51, 101))
+    assert probed_per_cycle[2] == list(range(101, 121)) + list(range(1, 31))

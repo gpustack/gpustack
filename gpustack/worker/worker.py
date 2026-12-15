@@ -335,12 +335,16 @@ class Worker:
         try:
             await asyncio.to_thread(self._start_trace_proxy_if_needed)
             self.log_worker_config()
-            # Start the worker HTTP server early so /healthz responds before
-            # slower backend/registry initialization finishes.
-            self._create_async_task(self._serve_apis())
-            inference_backend_manager = await asyncio.to_thread(
-                InferenceBackendManager, self._clientset
+            # Instantiate on the main thread and attach before starting the API
+            # server so early requests never observe an unset attribute, then
+            # run the synchronous backend fetch off the event loop so /healthz
+            # responds immediately.
+            inference_backend_manager = InferenceBackendManager(
+                self._clientset, initialize=False
             )
+            self._serve_manager._inference_backend_manager = inference_backend_manager
+            self._create_async_task(self._serve_apis())
+            await asyncio.to_thread(inference_backend_manager._initialize_cache)
             if self._exporter_enabled:
                 # Start the runtime metrics cacher.
                 _runtime_metrics_aggregator = RuntimeMetricsAggregator(

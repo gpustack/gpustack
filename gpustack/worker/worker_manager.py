@@ -98,7 +98,6 @@ class WorkerManager:
         # always re-register the worker and retrive the token and config
         try:
             worker_registerred = await self._register_worker()
-            self._registration_idempotency_key = None
             token = worker_registerred.token
             self.trace_proxy_enabled = bool(
                 getattr(worker_registerred, "trace_proxy_enabled", False)
@@ -111,6 +110,7 @@ class WorkerManager:
                     "local OTLP trace proxy to refresh their trace credentials."
                 )
             self._prepare_clients(token)
+            self._registration_idempotency_key = None
             return self._clientset, worker_registerred.worker_config
         except Exception as e:
             detail = str(e) or type(e).__name__
