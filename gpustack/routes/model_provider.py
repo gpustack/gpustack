@@ -227,26 +227,26 @@ def validate_provider(provider: Union[ModelProviderCreate, ModelProviderUpdate])
     if len(provider.models or []) == 0:
         raise InvalidException(message="At least one model is required for a provider")
 
-    # Both values are rendered into a gateway registry, so a URL the gateway
-    # cannot render is refused here rather than written and later skipped.
-    custom_url = (
-        provider.config.openaiCustomUrl
-        if isinstance(provider.config, OpenAIConfig)
-        else None
-    )
+    # provider_registry() renders its registry from config.get_base_url() and
+    # provider_proxy() from proxy_url, so a value either would decline is
+    # refused here rather than written and then skipped on every pass. Parsing
+    # the base URL covers every provider type, not only the OpenAI custom URL.
     try:
-        if custom_url:
-            parsed_url = network.parse_provider_url(custom_url, "openaiCustomUrl")
+        base_url = provider.config.get_base_url()
+        if base_url is not None:
+            network.parse_provider_url(base_url, "provider URL")
         if provider.proxy_url:
             network.parse_provider_url(
                 provider.proxy_url, "proxy_url", network.PROXY_URL_SCHEMES
             )
     except ValueError as e:
         raise InvalidException(message=f"{e}")
-    if custom_url and parsed_url.path.rstrip("/") == "":
-        raise InvalidException(
-            message=f"openaiCustomUrl {custom_url} is invalid, it must include a path, e.g. http://my-openai.com/v1"
-        )
+    if isinstance(provider.config, OpenAIConfig) and provider.config.openaiCustomUrl:
+        parsed_url = urlparse(provider.config.openaiCustomUrl)
+        if parsed_url.path.rstrip("/") == "":
+            raise InvalidException(
+                message="openaiCustomUrl must include a path, e.g. http://my-openai.com/v1"
+            )
 
 
 def parse_api_tokens(

@@ -1308,24 +1308,34 @@ def provider_proxy_name(id: int) -> str:
     return f"{provider_registry_name(id)}-proxy"
 
 
+# How each proxy scheme the write path accepts is rendered for Higress, whose
+# ParseProxyType knows http/https/socks4/socks5 only: socks5h is httpx's
+# spelling of "let the proxy resolve the name", which the gateway dials as
+# SOCKS5. The second element is the scheme's default port, so a portless
+# socks5 proxy is not dialed on the http(s) fallback.
+PROXY_BRIDGE_RENDERING = {
+    "http": ("HTTP", 80),
+    "https": ("HTTPS", 443),
+    "socks5": ("SOCKS5", 1080),
+    "socks5h": ("SOCKS5", 1080),
+}
+
+
 def provider_registry(provider: ModelProvider) -> Optional[McpBridgeRegistry]:
-    provider_url = provider.config.get_base_url()
-    if provider_url is None:
-        return None
     try:
+        # get_base_url() re-parses an operator-supplied endpoint itself
+        # (openaiCustomUrl, claudeCustomUrl), so a malformed legacy value
+        # raises here rather than in parse_provider_url.
+        provider_url = provider.config.get_base_url()
+        if provider_url is None:
+            return None
         result = parse_provider_url(provider_url, "provider URL")
     except ValueError as e:
         # An unrenderable endpoint yields no registry. None is the controller's
         # existing "remove it" signal, so one provider cannot abort the pass
         # that renders every other provider's registry.
-        configured = {
-            name: value
-            for name, value in provider.config.model_dump().items()
-            if value and name.lower().endswith("url")
-        }
         logger.warning(
             f"Skipping provider {provider.name} ({provider.id}): {e}. "
-            f"Configured URL fields: {configured}. "
             "Update the provider to restore its gateway registry."
         )
         return None
@@ -1335,9 +1345,13 @@ def provider_registry(provider: ModelProvider) -> Optional[McpBridgeRegistry]:
         "static" if result.hostname and is_ipaddress(result.hostname) else "dns"
     )
     if registry_type == "static":
-        domain = result.netloc
-        if result.port is None:
-            domain = f"{domain}:{port}"
+        host = result.hostname
+        if ":" in host:
+            # A bare IPv6 literal needs its brackets back to form an authority.
+            host = f"[{host}]"
+        # Build the authority from the parsed parts: netloc would keep a legacy
+        # row's userinfo and render "host::80" for a trailing-colon URL.
+        domain = f"{host}:{result.port or port}"
     else:
         domain = result.hostname
         if result.port is not None:
@@ -1345,8 +1359,9 @@ def provider_registry(provider: ModelProvider) -> Optional[McpBridgeRegistry]:
     registry_name = provider_registry_name(provider.id)
     # Take the proxy name from the same decision provider_proxy makes, not
     # from proxy_url: naming a proxy this pass refuses to render would leave
-    # the registry pointing at an entry nobody creates.
-    proxy = provider_proxy(provider)
+    # the registry pointing at an entry nobody creates. Its own warning is
+    # suppressed because callers that need the proxy render it themselves.
+    proxy = provider_proxy(provider, log_warning=False)
     proxyName = proxy.name if proxy is not None else None
     return McpBridgeRegistry(
         domain=domain,
@@ -1358,30 +1373,35 @@ def provider_registry(provider: ModelProvider) -> Optional[McpBridgeRegistry]:
     )
 
 
-def provider_proxy(provider: ModelProvider) -> Optional[McpBridgeProxy]:
-    if provider.proxy_url is None:
+def provider_proxy(
+    provider: ModelProvider, log_warning: bool = True
+) -> Optional[McpBridgeProxy]:
+    if not provider.proxy_url:
+        # Empty is how the write path stores "no proxy" (validate_provider only
+        # parses a truthy value), so it must not warn on every pass.
         return None
     try:
         proxy_url = parse_provider_url(
             provider.proxy_url, "proxy_url", PROXY_URL_SCHEMES
         )
     except ValueError as e:
-        logger.warning(
-            f"Skipping proxy for provider {provider.name} ({provider.id}): {e}. "
-            "Update the provider's proxy URL to restore it."
-        )
+        if log_warning:
+            logger.warning(
+                f"Skipping proxy for provider {provider.name} ({provider.id}): {e}. "
+                "Update the provider's proxy URL to restore it."
+            )
         return None
-    scheme = proxy_url.scheme
-    port = proxy_url.port
-    if port is None:
-        port = 443 if scheme == "https" else 80
+    # parse_provider_url() only accepts PROXY_URL_SCHEMES, which this maps.
+    proxy_type, port = PROXY_BRIDGE_RENDERING[proxy_url.scheme]
+    if proxy_url.port is not None:
+        port = proxy_url.port
     # timeout in seconds
     connection_timeout = provider.proxy_timeout or 5
     return McpBridgeProxy(
         name=provider_proxy_name(provider.id),
         serverAddress=proxy_url.hostname,
         serverPort=port,
-        type=scheme.upper(),
+        type=proxy_type,
         # convert to milliseconds
         connectTimeout=connection_timeout * 1000,
     )

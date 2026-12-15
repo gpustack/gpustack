@@ -126,8 +126,12 @@ def parse_provider_url(
     Such a URL becomes an MCP bridge registry or proxy entry, and rendering
     that entry reads the scheme, the host and the port. A value that parses
     but has no host (``192.168.50.14/v1`` reads as a path) renders a registry
-    Higress rejects, and a port outside 0-65535 raises from ``urlparse().port``
+    Higress rejects, and a port outside 1-65535 raises from ``urlparse().port``
     while the whole provider catalogue is being rendered.
+
+    The messages name the field and the reason but never echo the value: they
+    are returned in HTTP responses and logged on every reconcile pass, and
+    these URLs can carry credentials in their userinfo or query.
 
     Args:
         value: The URL to parse.
@@ -139,22 +143,34 @@ def parse_provider_url(
 
     Raises:
         ValueError: The value is not an absolute URL of an allowed scheme with
-            a usable port.
+            a usable port and no embedded credentials.
     """
-    parsed = urlparse(value)
+    try:
+        parsed = urlparse(value)
+    except ValueError:
+        # urlparse() raises on its own for a malformed IPv6 literal, before any
+        # field name could be attached.
+        raise ValueError(f"{field} is not a parseable URL")
+    if parsed.username is not None or parsed.password is not None:
+        # Neither McpBridgeRegistry nor McpBridgeProxy can carry credentials
+        # safely: a static registry writes netloc straight into the domain, and
+        # a custom OpenAI URL's userinfo reaches the upstream Host header.
+        raise ValueError(f"{field} must not embed credentials")
     if parsed.scheme not in allowed_schemes or not parsed.hostname:
         schemes = ", ".join(allowed_schemes)
         raise ValueError(
             f"{field} must be an absolute URL using one of {schemes}, "
-            f"e.g. http://192.168.50.14:8080; got {value!r}"
+            "e.g. http://192.168.50.14:8080"
         )
     try:
-        parsed.port
+        port = parsed.port
     except ValueError:
-        raise ValueError(
-            f"{field} has an invalid port, which must be within 0-65535; "
-            f"got {value!r}"
-        )
+        # .port raises when the digits fall outside 0-65535.
+        port = 0
+    if port == 0:
+        # Port 0 is not a destination: McpBridgeRegistry keeps it, while
+        # get_service_name_with_port() treats it as unset and dials 80.
+        raise ValueError(f"{field} has an invalid port, which must be within 1-65535")
     return parsed
 
 
