@@ -101,6 +101,7 @@ class VLLMResourceFitSelector(ScheduleCandidatesSelector):
         self._vram_claim = 0
         self._ram_claim = 0
         self._offloaded_ram = 0
+        self._lookup_table_dp_shared = True
         self._largest_single_gpu_vram = 0
         self._largest_single_gpu_vram_utilization = 0
         self._largest_multi_gpu_vram = 0
@@ -338,9 +339,12 @@ class VLLMResourceFitSelector(ScheduleCandidatesSelector):
         self._vram_claim = await estimate_model_vram(
             self._model, self._config.huggingface_token, workers, **estimate_kwargs
         )
-        # Keep the base table size separate from candidate PCP copies. Local DP
-        # shares one table budget per PCP replica, without extra headroom.
+        # Keep the base table size separate from candidate PCP/DP copies.
+        # Architectures supporting dp_shared_memory share one table budget per
+        # PCP replica; architectures without it (e.g. Flash Engram) keep one
+        # copy per local DP replica.
         self._offloaded_ram = lookup_estimate.ram_bytes
+        self._lookup_table_dp_shared = lookup_estimate.dp_shared_memory
         self._ram_claim = get_model_ram_claim(self._model, self._offloaded_ram)
         logger.info(
             f"Calculated resource claim for model {self._model.readable_source}, "
@@ -351,7 +355,7 @@ class VLLMResourceFitSelector(ScheduleCandidatesSelector):
             f"The model requires approximately {byte_to_gib(self._vram_claim)} GiB of VRAM"
             f"{f' and {byte_to_gib(self._ram_claim)} GiB of RAM' if self._ram_claim > 0 else ''}."
         )
-        if lookup_message := format_lookup_table_message(lookup_estimate):
+        if lookup_message := format_lookup_table_message(lookup_estimate, self._model):
             default_msg_list.append(lookup_message)
         if self._gpu_memory_utilization != 0:
             default_msg_list.append(
@@ -502,15 +506,20 @@ class VLLMResourceFitSelector(ScheduleCandidatesSelector):
         )
 
     def _lookup_table_copies(self, gpu_per_node: List[int]) -> List[int]:
-        """Assume one shared DP table budget per local PCP replica.
+        """Count independent lookup-table copies needed on each worker.
 
-        This scheduling convention avoids engine-specific DP sharing rules.
-        PCP replicas retain independent TP-sharded tables; when PCP spans nodes,
-        count only the replicas that can reside on each worker.
+        Models that support dp_shared_memory share one DP table budget per local
+        PCP replica. Models that prohibit dp_shared_memory (e.g. Flash Engram)
+        allocate one independent table copy per local DP (and PCP) replica.
         """
         user = parse_user_parallelism(self._model.backend_parameters, last_wins=True)
         pcp = user.pcp or 1
-        if pcp == 1:
+        dp = user.dp or 1
+        pp = user.pp or 1
+        dp_shared = getattr(self, "_lookup_table_dp_shared", True)
+        if dp_shared and pcp == 1:
+            return [1] * len(gpu_per_node)
+        if not dp_shared and pcp == 1 and dp == 1:
             return [1] * len(gpu_per_node)
         tp = user.tp or 1
         if len(gpu_per_node) > 1 and model_executor_backend(self._model) == "mp":
@@ -528,11 +537,24 @@ class VLLMResourceFitSelector(ScheduleCandidatesSelector):
                 if not self._selected_gpu_workers:
                     raise
                 # Manual placements leave execution topology validation to the
-                # backend. Keep explicit TP (or 1) for the approximate PCP budget.
+                # backend. Keep explicit TP (or 1) for the approximate table budget.
         elif user.tp is None and user.pp is None and user.dp is None:
             # Match single-node defaults and the Ray worker's TP fallback.
             tp = gpu_per_node[0] if len(set(gpu_per_node)) == 1 else 1
-        return [min(pcp, max(1, ceil(count / tp))) for count in gpu_per_node]
+        if dp_shared:
+            return [min(pcp, max(1, ceil(count / tp))) for count in gpu_per_node]
+        dp_cap = min(dp, user.dpl) if user.dpl else dp
+        max_copies = dp_cap * pcp
+        return [
+            min(
+                max_copies,
+                max(
+                    1,
+                    ceil(count / (tp * pp if pp > 1 and count >= tp * pp else tp)),
+                ),
+            )
+            for count in gpu_per_node
+        ]
 
     def _auto_topology_valid(self, gpu_per_node: List[int]) -> bool:
         """Validate automatic allocations against their launch topology rules."""

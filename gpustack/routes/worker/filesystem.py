@@ -274,6 +274,8 @@ async def read_safetensors_tensors(
     - Uses os.path.realpath to resolve symlinks and prevent directory traversal
     - Only reads the headers of safetensors files listed in the directory
     """
+    if not path or not path.strip():
+        raise HTTPException(status_code=400, detail="Path cannot be empty")
     if marker is None and pattern is None:
         raise HTTPException(
             status_code=400, detail="Either marker or pattern must be specified"

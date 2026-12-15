@@ -353,7 +353,7 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
             f"The model requires approximately {byte_to_gib(self._vram_claim)} GiB of VRAM"
             f"{f' and {byte_to_gib(self._ram_claim)} GiB of RAM' if self._ram_claim > 0 else ''}."
         )
-        if lookup_message := format_lookup_table_message(lookup_estimate):
+        if lookup_message := format_lookup_table_message(lookup_estimate, self._model):
             default_msg_list.append(lookup_message)
         max_mem_fraction_static = (
             max(self._mem_fraction_static_by_gpu_type.values())
