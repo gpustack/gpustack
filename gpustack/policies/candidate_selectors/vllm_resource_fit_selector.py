@@ -50,8 +50,6 @@ from gpustack.utils.command import (
 from gpustack.utils.unit import byte_to_gib
 from gpustack.validation.pd.roles import validate_managed_pd_topology
 from gpustack.utils.vllm_topology import (
-    MultinodeUserParallelism,
-    ValidatedTopology,
     parse_user_parallelism,
     validate_multinode_topology,
     vllm_lb_mode,
@@ -103,7 +101,6 @@ class VLLMResourceFitSelector(ScheduleCandidatesSelector):
         self._vram_claim = 0
         self._ram_claim = 0
         self._offloaded_ram = 0
-        self._lookup_table_dp_shared = True
         self._largest_single_gpu_vram = 0
         self._largest_single_gpu_vram_utilization = 0
         self._largest_multi_gpu_vram = 0
@@ -341,12 +338,9 @@ class VLLMResourceFitSelector(ScheduleCandidatesSelector):
         self._vram_claim = await estimate_model_vram(
             self._model, self._config.huggingface_token, workers, **estimate_kwargs
         )
-        # Keep the base table size separate from candidate PCP/DP copies.
-        # Architectures supporting dp_shared_memory share one table budget per
-        # PCP replica; architectures without it (e.g. Flash Engram) keep one
-        # copy per local DP replica.
+        # Keep the base table size separate from candidate PCP copies. Local DP
+        # shares one table budget per PCP replica, without extra headroom.
         self._offloaded_ram = lookup_estimate.ram_bytes
-        self._lookup_table_dp_shared = lookup_estimate.dp_shared_memory
         self._ram_claim = get_model_ram_claim(self._model, self._offloaded_ram)
         logger.info(
             f"Calculated resource claim for model {self._model.readable_source}, "
@@ -507,90 +501,47 @@ class VLLMResourceFitSelector(ScheduleCandidatesSelector):
             self._model, vram_claim, offloaded_ram=self._offloaded_ram * copies
         )
 
-    def _is_managed_lb(self) -> bool:
-        return (
-            not manual_dp_enabled(self._model.env)
-            and vllm_lb_mode(self._model.backend_parameters) != "internal"
-        )
-
-    def _resolve_lookup_topology(
-        self, gpu_per_node: List[int], user: MultinodeUserParallelism
-    ) -> Optional[ValidatedTopology]:
-        try:
-            if self._is_managed_lb():
-                return managed_lb_parallelism(
-                    self._model.backend_parameters, gpu_per_node
-                )
-            if len(gpu_per_node) > 1 and model_executor_backend(self._model) != "mp":
-                return None
-            return validate_multinode_topology(gpu_per_node, user)
-        except ValueError:
-            return None
-
     def _lookup_table_copies(self, gpu_per_node: List[int]) -> List[int]:
-        """Count independent lookup-table copies needed on each worker.
+        """Assume one shared DP table budget per local PCP replica.
 
-        Models that support dp_shared_memory share one DP table budget per local
-        PCP replica. Models that prohibit dp_shared_memory (e.g. Flash Engram)
-        allocate one independent table copy per local DP (and PCP) replica,
-        reusing the derived topology's ``dpl_per_node`` whenever available.
+        This scheduling convention avoids engine-specific DP sharing rules.
+        PCP replicas retain independent TP-sharded tables; when PCP spans nodes,
+        count only the replicas that can reside on each worker.
         """
         user = parse_user_parallelism(self._model.backend_parameters, last_wins=True)
         pcp = user.pcp or 1
-        dp_shared = getattr(self, "_lookup_table_dp_shared", True)
-        if dp_shared and pcp == 1:
+        if pcp == 1:
             return [1] * len(gpu_per_node)
-
-        topology = self._resolve_lookup_topology(gpu_per_node, user)
-        if topology is not None:
-            if dp_shared:
-                return [
-                    min(pcp, max(1, ceil(count / topology.tp)))
-                    for count in gpu_per_node
-                ]
-            return [
-                dpl
-                * (
-                    pcp
-                    if topology.nnodes_within_dp == 1
-                    else min(pcp, max(1, ceil(count / topology.tp)))
-                )
-                for count, dpl in zip(gpu_per_node, topology.dpl_per_node)
-            ]
-
         tp = user.tp or 1
-        if user.tp is None and user.pp is None and user.dp is None:
+        if len(gpu_per_node) > 1 and model_executor_backend(self._model) == "mp":
+            try:
+                if (
+                    not manual_dp_enabled(self._model.env)
+                    and vllm_lb_mode(self._model.backend_parameters) != "internal"
+                ):
+                    tp = managed_lb_parallelism(
+                        self._model.backend_parameters, gpu_per_node
+                    ).tp
+                else:
+                    tp = validate_multinode_topology(gpu_per_node, user).tp
+            except ValueError:
+                if not self._selected_gpu_workers:
+                    raise
+                # Manual placements leave execution topology validation to the
+                # backend. Keep explicit TP (or 1) for the approximate PCP budget.
+        elif user.tp is None and user.pp is None and user.dp is None:
             # Match single-node defaults and the Ray worker's TP fallback.
             tp = gpu_per_node[0] if len(set(gpu_per_node)) == 1 else 1
-        if dp_shared:
-            return [min(pcp, max(1, ceil(count / tp))) for count in gpu_per_node]
-        dp = user.dp or 1
-        pp = user.pp or 1
-        dp_cap = min(dp, user.dpl) if user.dpl else dp
-        max_copies = dp_cap * pcp
-        return [
-            min(
-                max_copies,
-                max(
-                    1,
-                    ceil(count / (tp * pp if pp > 1 and count >= tp * pp else tp)),
-                ),
-            )
-            for count in gpu_per_node
-        ]
+        return [min(pcp, max(1, ceil(count / tp))) for count in gpu_per_node]
 
     def _auto_topology_valid(self, gpu_per_node: List[int]) -> bool:
         """Validate automatic allocations against their launch topology rules."""
-        if self._is_managed_lb():
-            try:
-                managed_lb_parallelism(self._model.backend_parameters, gpu_per_node)
-            except ValueError as e:
-                logger.debug(
-                    "Skipping automatic managed-LB GPU allocation %s: %s",
-                    gpu_per_node,
-                    e,
-                )
-                return False
+        if (
+            not manual_dp_enabled(self._model.env)
+            and vllm_lb_mode(self._model.backend_parameters) != "internal"
+        ):
+            # Managed LB may split a rank across nodes differently from legacy MP.
+            # Its complete allocation is validated when building the candidate.
             return True
         if model_executor_backend(self._model) != "mp":
             return True

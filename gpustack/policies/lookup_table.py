@@ -50,9 +50,6 @@ DEFAULT_LOOKUP_TABLE_TENSOR_PATTERN = (
     r")$"
 )
 _PLE_TENSOR_HINT_RE = re.compile(r"(?:^|\.)ple\.ple_embedding\.ngram_embedding(?:\.|$)")
-_FLASH_ENGRAM_TENSOR_HINT_RE = re.compile(
-    r"(?:^|\.)engram(?:_layer)?\.multi_head_embedding\."
-)
 _FLOAT_TENSOR_BYTES = {"F16": 2, "BF16": 2, "F32": 4}
 WEIGHT_HEADER_TIMEOUT = 15
 
@@ -68,7 +65,6 @@ class LookupTableEstimate:
     offload_mode: Optional[OffloadMode] = None
     source: Optional[EstimateSource] = None
     reason: Optional[str] = None
-    dp_shared_memory: bool = True
 
 
 def get_lookup_table_tensor_pattern() -> str:
@@ -117,15 +113,6 @@ def detect_lookup_table_kind_from_config(config: Any) -> Optional[LookupTableKin
     """Detect whether model configuration declares non-empty PLE or Engram layers."""
     kind, _ = detect_lookup_table_source_from_config(config)
     return kind
-
-
-def _supports_dp_shared_memory(tensors: Optional[Dict[str, Any]]) -> bool:
-    """Whether CPU-offloaded tables can be assumed shared across local DP ranks."""
-    if tensors and any(
-        _FLASH_ENGRAM_TENSOR_HINT_RE.search(name) is not None for name in tensors
-    ):
-        return False
-    return True
 
 
 def infer_lookup_table_kind_from_tensors(
@@ -218,7 +205,7 @@ def _resolve_offload_mode(
 ) -> Tuple[Optional[OffloadMode], Optional[str]]:
     if backend_family == BackendEnum.SGLANG:
         return _resolve_sglang_offload_mode(model, kind, config)
-    return _resolve_vllm_offload_mode(model, kind)
+    return _resolve_vllm_offload_mode(model)
 
 
 def _resolve_sglang_offload_mode(
@@ -325,24 +312,15 @@ def _engram_config(model: Model) -> Dict[str, Any]:
 
 def _resolve_vllm_offload_mode(
     model: Model,
-    kind: LookupTableKind = "ple",
 ) -> Tuple[Optional[OffloadMode], Optional[str]]:
     """Resolve whether vLLM offloads lookup tables to CPU RAM or disk.
 
-    disk_offload takes precedence over cpu_offload (matching vLLM EngramConfig),
-    but is only supported for PLE models. Explicit configuration takes
-    precedence over applicable legacy environment settings, then version
-    defaults.
+    disk_offload takes precedence over cpu_offload (matching vLLM EngramConfig).
+    Explicit configuration takes precedence over applicable legacy environment
+    settings, then version defaults.
     """
     config = _engram_config(model)
     if config.get("disk_offload") is True:
-        if kind != "ple":
-            logger.warning(
-                "disk_offload is only supported for PLE models; keeping full "
-                "weights in VRAM for %s",
-                model.name,
-            )
-            return None, "disk_offload is only supported for PLE models"
         return "disk", None
     if "cpu_offload" in config:
         if config["cpu_offload"]:
@@ -623,7 +601,6 @@ def _finalize_lookup_estimate(  # noqa: C901
     headers_checked: bool,
     backend_family: str,
 ) -> LookupTableEstimate:
-    dp_shared = _supports_dp_shared_memory(tensors)
     try:
         offload_mode, disabled_reason = _resolve_offload_mode(
             model, kind, config, backend_family=backend_family
@@ -636,7 +613,6 @@ def _finalize_lookup_estimate(  # noqa: C901
             detected=True,
             kind=kind,
             reason="cannot interpret lookup table offload settings",
-            dp_shared_memory=dp_shared,
         )
 
     if offload_mode is None:
@@ -644,7 +620,6 @@ def _finalize_lookup_estimate(  # noqa: C901
             detected=True,
             kind=kind,
             reason=disabled_reason,
-            dp_shared_memory=dp_shared,
         )
 
     if _has_custom_table_loader_env(model):
@@ -654,7 +629,6 @@ def _finalize_lookup_estimate(  # noqa: C901
             kind=kind,
             offload_mode=offload_mode,
             reason="custom table loader environment variables are set",
-            dp_shared_memory=dp_shared,
         )
 
     if tensors:
@@ -675,7 +649,6 @@ def _finalize_lookup_estimate(  # noqa: C901
                 kind=kind,
                 offload_mode=offload_mode,
                 reason=str(exc),
-                dp_shared_memory=dp_shared,
             )
         if total > 0:
             return LookupTableEstimate(
@@ -685,14 +658,12 @@ def _finalize_lookup_estimate(  # noqa: C901
                 detected=True,
                 offload_mode=offload_mode,
                 source="safetensors",
-                dp_shared_memory=dp_shared,
             )
         return LookupTableEstimate(
             detected=True,
             kind=kind,
             offload_mode=offload_mode,
             reason="lookup table size evaluated to zero",
-            dp_shared_memory=dp_shared,
         )
 
     try:
@@ -735,7 +706,6 @@ def _finalize_lookup_estimate(  # noqa: C901
             kind=kind,
             offload_mode=offload_mode,
             reason=reason,
-            dp_shared_memory=dp_shared,
         )
 
     if table_bytes <= 0:
@@ -744,7 +714,6 @@ def _finalize_lookup_estimate(  # noqa: C901
             kind=kind,
             offload_mode=offload_mode,
             reason="lookup table size evaluated to zero",
-            dp_shared_memory=dp_shared,
         )
 
     return LookupTableEstimate(
@@ -754,7 +723,6 @@ def _finalize_lookup_estimate(  # noqa: C901
         detected=True,
         offload_mode=offload_mode,
         source="config",
-        dp_shared_memory=dp_shared,
     )
 
 
@@ -781,10 +749,9 @@ def format_lookup_table_message(
                     "GPUSTACK_MODEL_RAM_CLAIM)."
                 )
             ram_gib = byte_to_gib(estimate.ram_bytes)
-            scope = "" if estimate.dp_shared_memory else " per local DP replica"
             return (
                 f"VRAM uses GPUSTACK_MODEL_VRAM_CLAIM override; {ram_gib} GiB of "
-                f"lookup tables counted as host RAM{scope} (override RAM with "
+                "lookup tables counted as host RAM (override RAM with "
                 "GPUSTACK_MODEL_RAM_CLAIM)."
             )
         if ram_overridden:
@@ -799,10 +766,9 @@ def format_lookup_table_message(
                 "with no host RAM reserved (override with "
                 "GPUSTACK_MODEL_VRAM_CLAIM / GPUSTACK_MODEL_RAM_CLAIM)."
             )
-        scope = "" if estimate.dp_shared_memory else " per local DP replica"
         return (
             f"{vram_gib} GiB of lookup tables excluded from VRAM and counted "
-            f"as host RAM{scope} (override with GPUSTACK_MODEL_VRAM_CLAIM / "
+            "as host RAM (override with GPUSTACK_MODEL_VRAM_CLAIM / "
             "GPUSTACK_MODEL_RAM_CLAIM)."
         )
     reason = estimate.reason or "unable to determine table size"

@@ -2969,7 +2969,6 @@ async def test_hyv4_flash_and_non_fp8_quantizers_measured_from_safetensors(tmp_p
         detected=True,
         offload_mode="cpu",
         source="safetensors",
-        dp_shared_memory=False,
     )
 
 
@@ -3109,73 +3108,6 @@ def test_model_registry_recognizes_qwen4_moe_and_hyv4_flash():
     assert is_multimodal_model(["HYV4FlashVLForConditionalGeneration"]) is True
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("ram_gib,accepted", [(12, False), (20, True)])
-async def test_hyv4_flash_dp_reserves_one_table_per_local_dp_replica(
-    config, tmp_path, ram_gib, accepted
-):
-    """Flash Engram prohibits dp_shared_memory and reserves one table copy per local DP replica."""
-    _write_fake_safetensors(
-        tmp_path / "model.safetensors",
-        {
-            "model.layers.2.engram_layer.multi_head_embedding.embedding.weight": {
-                "dtype": "F8_E4M3",
-                "data_offsets": [0, TABLE_BYTES],
-            }
-        },
-    )
-    hyv4_config = SimpleNamespace(
-        architectures=["HYV4FlashForCausalLM"],
-        engram_layer_ids=[2],
-        num_attention_heads=8,
-        max_position_embeddings=32768,
-    )
-    worker = linux_nvidia_12_A40_48gx2()
-    worker.status.memory.total = ram_gib * GIB
-    worker.system_reserved.ram = 0
-    m = model(
-        source=SourceEnum.LOCAL_PATH,
-        local_path=str(tmp_path),
-        backend_parameters=["--tp=1", "--dp=2"],
-    )
-    m.huggingface_repo_id = None
-    selector = VLLMResourceFitSelector(config, m, [], resource_view=ResourceView([]))
-    with (
-        patch(
-            "gpustack.policies.candidate_selectors.base_candidate_selector.get_pretrained_config_with_workers",
-            new=AsyncMock(return_value=hyv4_config),
-        ),
-        patch(
-            "gpustack.policies.utils.get_local_model_weight_size",
-            new=AsyncMock(return_value=20 * GIB),
-        ),
-    ):
-        candidates = await selector.select_candidates([worker])
-
-    assert bool(candidates) is accepted
-    if accepted:
-        assert candidates[0].computed_resource_claim.ram == 2 * TABLE_BYTES
-    else:
-        assert "16.5 GiB of RAM" in selector.get_messages()[0]
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "architecture", ["DeepseekV41ForCausalLM", "HYV4FlashForCausalLM"]
-)
-async def test_vllm_disk_offload_rejected_for_engram_models(architecture):
-    """vLLM disk_offload is only supported for PLE models, not Engram models."""
-    m = model(backend_parameters=['--engram-config={"disk_offload":true}'])
-    estimate = await estimate_offloaded_lookup_tables(m, lookup_config(architecture))
-    assert estimate.detected is True
-    assert estimate.vram_bytes == 0
-    assert estimate.ram_bytes == 0
-    assert estimate.reason == "disk_offload is only supported for PLE models"
-    msg = format_lookup_table_message(estimate, m)
-    assert msg is not None
-    assert "disk_offload is only supported for PLE models" in msg
-
-
 def test_root_level_ple_config_estimated_when_text_config_is_present():
     """Config formula reads dimensions from the same config level where layers were detected."""
     root_ple = {
@@ -3261,141 +3193,41 @@ def test_config_only_failure_and_zero_size_tensors_report_accurate_reasons():
     assert estimate.reason == "lookup table size evaluated to zero"
 
 
-def _make_worker_with_gpus(worker_id: int, name: str, gpu_count: int, ram_gib: int):
-    worker = deepcopy(linux_nvidia_1_4090_24gx1())
-    worker.id = worker_id
-    worker.name = name
-    gpu = worker.status.gpu_devices[0]
-    worker.status.gpu_devices = [deepcopy(gpu) for _ in range(gpu_count)]
-    for idx, device in enumerate(worker.status.gpu_devices):
-        device.index = idx
-    worker.status.memory.total = ram_gib * GIB
-    worker.system_reserved.ram = 0
-    return worker
-
-
 @pytest.mark.asyncio
-async def test_hyv4_flash_auto_managed_lb_skips_invalid_worker_group(config, tmp_path):
-    """Invalid managed-LB worker groups are skipped during auto search instead of raising."""
-    _write_fake_safetensors(
-        tmp_path / "model.safetensors",
-        {
-            "model.layers.2.engram_layer.multi_head_embedding.embedding.weight": {
-                "dtype": "F8_E4M3",
-                "data_offsets": [0, TABLE_BYTES],
-            }
-        },
-    )
-    hyv4_config = SimpleNamespace(
-        architectures=["HYV4FlashForCausalLM"],
-        engram_layer_ids=[2],
-        num_attention_heads=8,
-        max_position_embeddings=32768,
-    )
-    workers = [
-        _make_worker_with_gpus(1, "w4-a", 4, 32),
-        _make_worker_with_gpus(2, "w4-b", 4, 32),
-        _make_worker_with_gpus(3, "w2-a", 2, 32),
-        _make_worker_with_gpus(4, "w2-b", 2, 32),
-        _make_worker_with_gpus(5, "w2-c", 2, 32),
-        _make_worker_with_gpus(6, "w2-d", 2, 32),
-    ]
-    m = model(
-        source=SourceEnum.LOCAL_PATH,
-        local_path=str(tmp_path),
-        distributed_inference_across_workers=True,
-        backend_parameters=[
-            "--tp=1",
-            "--dp=8",
-            "--dpl=2",
-            "--data-parallel-hybrid-lb",
-        ],
-    )
-    m.huggingface_repo_id = None
-    selector = VLLMResourceFitSelector(config, m, [], resource_view=ResourceView([]))
-    with (
-        patch(
-            "gpustack.policies.candidate_selectors.base_candidate_selector.get_pretrained_config_with_workers",
-            new=AsyncMock(return_value=hyv4_config),
-        ),
-        patch(
-            "gpustack.policies.utils.get_local_model_weight_size",
-            new=AsyncMock(return_value=20 * GIB),
-        ),
-    ):
-        candidates = await selector.select_candidates(workers)
-
-    assert len(candidates) == 1
-    candidate = candidates[0]
-    members = [candidate, *(candidate.subordinate_workers or [])]
-    assert [len(member.gpu_indexes) for member in members] == [2, 2, 2, 2]
-    assert all(
-        member.computed_resource_claim.ram == 2 * TABLE_BYTES for member in members
-    )
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "worker_ram_gib,expected_overcommit",
-    [
-        ([12, 12], True),
-        ([20, 12], False),
-    ],
-)
-async def test_hyv4_flash_derived_dp_reserves_ram_from_dpl_per_node(
-    config, tmp_path, worker_ram_gib, expected_overcommit
+async def test_auto_external_lb_without_explicit_world_size_finds_four_node_candidate(
+    config,
 ):
-    """Derived heterogeneous DP topologies reserve per-node tables using dpl_per_node."""
-    _write_fake_safetensors(
-        tmp_path / "model.safetensors",
-        {
-            "model.layers.2.engram_layer.multi_head_embedding.embedding.weight": {
-                "dtype": "F8_E4M3",
-                "data_offsets": [0, TABLE_BYTES],
-            }
-        },
-    )
-    hyv4_config = SimpleNamespace(
-        architectures=["HYV4FlashForCausalLM"],
-        engram_layer_ids=[2],
-        num_attention_heads=8,
+    """External-LB auto search without explicit TP/DP still evaluates full multi-node fits."""
+    workers = []
+    for idx in range(1, 5):
+        worker = deepcopy(linux_nvidia_1_4090_24gx1())
+        worker.id = idx
+        worker.name = f"w4-{idx}"
+        gpu = worker.status.gpu_devices[0]
+        worker.status.gpu_devices = [deepcopy(gpu) for _ in range(4)]
+        for g_idx, device in enumerate(worker.status.gpu_devices):
+            device.index = g_idx
+        workers.append(worker)
+
+    plain_moe_config = SimpleNamespace(
+        architectures=["Qwen3MoeForCausalLM"],
+        num_attention_heads=16,
         max_position_embeddings=32768,
     )
-    workers = [
-        _make_worker_with_gpus(1, "w-4gpu", 4, worker_ram_gib[0]),
-        _make_worker_with_gpus(2, "w-2gpu", 2, worker_ram_gib[1]),
-    ]
     m = model(
-        source=SourceEnum.LOCAL_PATH,
-        local_path=str(tmp_path),
         distributed_inference_across_workers=True,
-        backend_parameters=["--data-parallel-external-lb"],
-        gpu_selector=GPUSelector(
-            gpu_ids=[
-                *(f"w-4gpu:cuda:{i}" for i in range(4)),
-                *(f"w-2gpu:cuda:{i}" for i in range(2)),
-            ]
-        ),
+        backend_parameters=["--data-parallel-external-lb", "--dpl=4"],
     )
-    m.huggingface_repo_id = None
     selector = VLLMResourceFitSelector(config, m, [], resource_view=ResourceView([]))
     with (
         patch(
             "gpustack.policies.candidate_selectors.base_candidate_selector.get_pretrained_config_with_workers",
-            new=AsyncMock(return_value=hyv4_config),
+            new=AsyncMock(return_value=plain_moe_config),
         ),
-        patch(
-            "gpustack.policies.utils.get_local_model_weight_size",
-            new=AsyncMock(return_value=20 * GIB),
-        ),
+        patch("gpustack.policies.utils.get_model_weight_size", return_value=260 * GIB),
     ):
         candidates = await selector.select_candidates(workers)
 
     assert len(candidates) == 1
-    candidate = candidates[0]
-    assert candidate.overcommit is expected_overcommit
-    members = [candidate, *(candidate.subordinate_workers or [])]
-    assert [member.computed_resource_claim.ram for member in members] == [
-        2 * TABLE_BYTES,
-        TABLE_BYTES,
-    ]
+    members = [candidates[0], *(candidates[0].subordinate_workers or [])]
+    assert [len(member.gpu_indexes) for member in members] == [4, 4, 4, 4]
