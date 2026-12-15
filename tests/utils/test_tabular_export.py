@@ -215,15 +215,18 @@ def test_stage_timer_separates_waiting_for_cpu_from_using_it():
     timer = ExportStageTimer()
     with timer.stage("waiting"):
         time.sleep(0.2)
-    assert timer.breakdown()["cpu"] < 0.1
+    waiting = timer.breakdown()
+    assert waiting["waiting"] >= 0.15
+    assert waiting["cpu"] < 0.1
 
     timer = ExportStageTimer()
     with timer.stage("working"):
-        deadline = time.monotonic() + 0.2
-        while time.monotonic() < deadline:
+        cpu_deadline = time.thread_time() + 0.1
+        while time.thread_time() < cpu_deadline:
             pass
     working = timer.breakdown()
-    assert working["cpu"] >= 0.5 * working["working"]
+    assert working["cpu"] >= 0.1
+    assert working["working"] >= 0.09
 
 
 @pytest.mark.asyncio
