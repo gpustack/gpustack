@@ -27,7 +27,7 @@ from .inference_backend import (
     deployed_backend_versions,
 )
 from .source import SourceContent, SourceMixin, SourceTypeEnum
-from .common import PaginatedList, pydantic_column_type
+from .common import NullToEmptyString, PaginatedList, pydantic_column_type
 
 logger = logging.getLogger(__name__)
 
@@ -93,9 +93,15 @@ class RunnerOverrideEntryBase(SQLModel):
     """The fields shared by stored and worker-facing runner overrides."""
 
     backend: str = SQLField(index=True)
-    backend_version: str = SQLField(default="")
-    original_backend_version: str = SQLField(default="")
-    backend_variant: str = SQLField(default="")
+    backend_version: str = SQLField(
+        default="", sa_column=Column(NullToEmptyString(), nullable=True)
+    )
+    original_backend_version: str = SQLField(
+        default="", sa_column=Column(NullToEmptyString(), nullable=True)
+    )
+    backend_variant: str = SQLField(
+        default="", sa_column=Column(NullToEmptyString(), nullable=True)
+    )
     service: str = SQLField(index=True)
     service_version: str = SQLField(default="")
     platform: str = SQLField(default="")
@@ -260,6 +266,11 @@ _REQUIRED_ENTRY_FIELDS: Tuple[str, ...] = (
     "platform",
     "docker_image",
 )
+_OPTIONAL_STRING_FIELDS: Tuple[str, ...] = (
+    "backend_version",
+    "original_backend_version",
+    "backend_variant",
+)
 
 
 def _parse_runner_json(
@@ -289,6 +300,9 @@ def _parse_runner_json(
             raise ValueError(f"entry #{index} must be a JSON object")
         unknown_fields.update(str(key) for key in item if key not in known_fields)
         known = {key: value for key, value in item.items() if key in known_fields}
+        for field in _OPTIONAL_STRING_FIELDS:
+            if known.get(field) is None:
+                known[field] = ""
         missing = [key for key in _REQUIRED_ENTRY_FIELDS if not item.get(key)]
         if missing:
             raise ValueError(
