@@ -2,6 +2,7 @@ from types import SimpleNamespace
 from copy import deepcopy
 from itertools import combinations
 import json
+import time
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
@@ -13,15 +14,27 @@ from gpustack.policies.candidate_selectors.vllm_resource_fit_selector import (
 from gpustack.policies.candidate_selectors.sglang_resource_fit_selector import (
     SGLangResourceFitSelector,
 )
+from gpustack import envs
+from gpustack.policies import lookup_table
 from gpustack.policies.lookup_table import (
+    LookupTableEstimate,
+    detect_lookup_table_kind_from_config,
     estimate_offloaded_lookup_bytes,
+    estimate_offloaded_lookup_bytes_from_weights,
+    estimate_offloaded_lookup_from_config,
+    estimate_offloaded_lookup_tables,
+    format_lookup_table_message,
+    get_lookup_table_tensor_pattern,
     get_offloaded_lookup_table_kind,
 )
+from gpustack.scheduler.model_registry import detect_model_type, is_multimodal_model
 from gpustack.policies.resource_view import ResourceView
 from gpustack.policies.utils import (
     estimate_model_vram,
     get_computed_ram_claim,
+    get_local_model_weight_size,
     get_model_ram_claim,
+    should_skip_gpu_count_check,
 )
 from gpustack.schemas.models import (
     BackendEnum,
@@ -45,21 +58,29 @@ TABLE_RAM = TABLE_BYTES
 
 
 def lookup_config(architecture="DeepseekV41ForCausalLM"):
-    return SimpleNamespace(
-        architectures=[architecture],
-        text_config=SimpleNamespace(
-            num_attention_heads=8,
-            max_position_embeddings=32768,
-            dtype="bfloat16",
-            engram_layer_ids=[1],
-            engram_num_embeddings=[2**28],
-            engram_head_dim=32,
+    is_ple = "qwen" in architecture.lower() or "ple" in architecture.lower()
+    text_fields = dict(
+        num_attention_heads=8,
+        max_position_embeddings=32768,
+        dtype="bfloat16",
+    )
+    if is_ple:
+        text_fields.update(
             ple_layer_ids=[2],
             ple_embed_dim=256,
             ngram_vocab_size_base=33 * 2**20,
             ngram_size=3,
             heads_per_ngram=8,
-        ),
+        )
+    else:
+        text_fields.update(
+            engram_layer_ids=[1],
+            engram_num_embeddings=[2**28],
+            engram_head_dim=32,
+        )
+    return SimpleNamespace(
+        architectures=[architecture],
+        text_config=SimpleNamespace(**text_fields),
         quantization_config={
             "quant_method": "fp8",
             "scale_fmt": "ue8m0",
@@ -69,14 +90,15 @@ def lookup_config(architecture="DeepseekV41ForCausalLM"):
 
 
 def model(**kwargs):
-    return Model(
+    defaults = dict(
         name="lookup",
         source=SourceEnum.HUGGING_FACE,
         huggingface_repo_id="test/lookup",
         backend=BackendEnum.VLLM,
         categories=["llm"],
-        **kwargs,
     )
+    defaults.update(kwargs)
+    return Model(**defaults)
 
 
 @pytest.mark.parametrize(
@@ -131,7 +153,7 @@ def test_offload_configuration_precedence(
         backend_version=version,
         image_name=image,
     )
-    assert get_offloaded_lookup_table_kind(m, [architecture]) == (
+    assert get_offloaded_lookup_table_kind(m, lookup_config(architecture)) == (
         kind if enabled else None
     )
 
@@ -307,9 +329,14 @@ def test_offload_defaults_follow_backend_versions(
 
 def test_offload_is_limited_to_supported_models_and_backends():
     m = model(env={"VLLM_PLE_CPU_OFFLOAD": "1"})
-    assert get_offloaded_lookup_table_kind(m, ["Qwen3ForCausalLM"]) is None
+    assert (
+        get_offloaded_lookup_table_kind(
+            m, SimpleNamespace(architectures=["Qwen3ForCausalLM"])
+        )
+        is None
+    )
     m.backend = BackendEnum.SGLANG
-    assert get_offloaded_lookup_table_kind(m, ARCHITECTURES) is None
+    assert get_offloaded_lookup_table_kind(m, lookup_config()) is None
 
 
 @pytest.mark.parametrize(
@@ -351,6 +378,38 @@ async def test_backend_version_estimates_qwen_ple_resources(version, image):
     assert get_model_ram_claim(m, offloaded) == 51200000000
     # Estimation preserves the runtime version selection, including Auto.
     assert m.backend_version == version
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "family, parameters, expected_ram",
+    [
+        (BackendEnum.VLLM, ["--quantization=FP8"], 2 * TABLE_BYTES),
+        (BackendEnum.SGLANG, [], TABLE_BYTES),
+        (None, [], 0),
+    ],
+)
+@pytest.mark.parametrize("version", [None, "0.20.0", "26.0.0", "nightly"])
+async def test_community_lookup_ram_and_vram_estimates(
+    family, parameters, expected_ram, version
+):
+    metadata = lookup_config("Qwen4ExpForCausalLM")
+    metadata.quantization_config["ignored_layers"] = [
+        "model.layers.1.ple.ple_embedding.ngram_embedding"
+    ]
+    m = model(backend_parameters=parameters)
+    m.backend = "community-ple"
+    m.backend_version = version
+
+    offloaded = estimate_offloaded_lookup_bytes(
+        m, metadata, backend_family=family or m.backend
+    )
+    with patch("gpustack.policies.utils.get_model_weight_size", return_value=30 * GIB):
+        vram = await estimate_model_vram(m, offloaded_weights=offloaded)
+
+    assert get_model_ram_claim(m, offloaded) == expected_ram
+    assert vram == int((30 * GIB - expected_ram) * 1.2) + 2 * GIB
+    assert m.backend == "community-ple"
 
 
 @pytest.mark.parametrize("nested", [False, True])
@@ -744,6 +803,22 @@ async def test_vram_formula_only_uses_resident_weights(offloaded, expected):
 
 
 @pytest.mark.asyncio
+async def test_missing_worker_weight_sizes_follow_the_estimator_fallback(tmp_path):
+    missing = str(tmp_path / "worker-only-model")
+    workers = [linux_nvidia_1_4090_24gx1(), linux_nvidia_3_4090_24gx1()]
+    local_model = model().model_copy(
+        update={"source": SourceEnum.LOCAL_PATH, "local_path": missing}
+    )
+    with patch("gpustack.policies.utils.WorkerFilesystemClient") as filesystem:
+        client = filesystem.return_value.__aenter__.return_value
+        client.get_model_weight_size = AsyncMock(return_value=None)
+
+        with pytest.raises(FileNotFoundError, match="weight size"):
+            await get_local_model_weight_size(missing, workers)
+        assert await estimate_model_vram(local_model, workers=workers) == 2 * GIB
+
+
+@pytest.mark.asyncio
 async def test_declared_vram_has_priority():
     with patch("gpustack.policies.utils.get_model_weight_size") as read:
         assert (
@@ -761,10 +836,10 @@ def test_declaring_both_resources_skips_config_estimation():
         env={"GPUSTACK_MODEL_VRAM_CLAIM": "123", "GPUSTACK_MODEL_RAM_CLAIM": "456"}
     )
     with patch(
-        "gpustack.policies.lookup_table.get_offloaded_lookup_table_kind"
-    ) as resolve:
+        "gpustack.policies.lookup_table.detect_lookup_table_kind_from_config"
+    ) as detect:
         assert estimate_offloaded_lookup_bytes(m, None) == 0
-        resolve.assert_not_called()
+        detect.assert_not_called()
 
 
 @pytest.mark.parametrize(
@@ -943,6 +1018,32 @@ async def test_multinode_reserves_ram_on_every_worker(config, manual, ram):
     for worker in workers:
         assert resources.allocated(worker.id).ram == TABLE_RAM
         assert resources.allocatable(worker).ram == max(0, ram * GIB - TABLE_RAM)
+
+
+@pytest.mark.parametrize(
+    "family, manual_select, env, expected",
+    [
+        (BackendEnum.VLLM, True, {"GPUSTACK_MANUAL_DP": "1"}, True),
+        (BackendEnum.VLLM, True, {"GPUSTACK_MANUAL_DP": "false"}, False),
+        (BackendEnum.VLLM, False, {"GPUSTACK_MANUAL_DP": "1"}, False),
+        (BackendEnum.SGLANG, True, {"GPUSTACK_MANUAL_DP": "1"}, False),
+        (None, True, {"GPUSTACK_MANUAL_DP": "1"}, False),
+        (None, True, {"GPUSTACK_SKIP_GPU_COUNT_CHECK": " Yes "}, True),
+        (None, False, {"GPUSTACK_SKIP_GPU_COUNT_CHECK": "on"}, False),
+    ],
+)
+def test_manual_gpu_count_bypass_uses_bound_family(
+    family, manual_select, env, expected
+):
+    m = model(
+        gpu_selector=GPUSelector(gpu_ids=["worker:cuda:0"]) if manual_select else None,
+        env=env,
+    )
+    m.backend = "community-engine"
+
+    assert (
+        should_skip_gpu_count_check(m, backend_family=family or m.backend) is expected
+    )
 
 
 @pytest.mark.asyncio
@@ -1950,9 +2051,9 @@ async def test_lookup_ram_keeps_pcp_copies_and_assumes_dp_sharing(
     "version,image,default_offload",
     [
         ("0.29.0", None, False),
-        ("0.33.0rc1", None, False),
-        ("0.34.0.dev1", None, False),
-        ("1.0.0rc1", None, False),
+        ("0.33.0rc1", None, True),
+        ("0.34.0.dev1", None, True),
+        ("1.0.0rc1", None, True),
         ("invalid", None, True),
         ("0.33.0-custom", None, True),
         ("0.33.0-cu128", None, True),
@@ -2376,12 +2477,20 @@ def test_sglang_model_overrides_preserve_checkpoint_lookup_deduction(
     assert estimate_offloaded_lookup_bytes(m, lookup_config(architecture)) == expected
 
 
-def test_sglang_engram_precision_must_match_runtime_storage():
+@pytest.mark.parametrize("backend", [BackendEnum.SGLANG, "community-sglang"])
+def test_sglang_engram_precision_must_match_runtime_storage(backend):
     m = model(backend_parameters=['--engram-config={"placement":"cpu"}'])
-    m.backend = BackendEnum.SGLANG
+    m.backend = backend
     metadata = lookup_config()
+    assert (
+        estimate_offloaded_lookup_bytes(m, metadata, backend_family=BackendEnum.SGLANG)
+        == TABLE_BYTES
+    )
     metadata.quantization_config["engram_embed_quant"] = "mxfp4"
-    assert estimate_offloaded_lookup_bytes(m, metadata) == 0
+    assert (
+        estimate_offloaded_lookup_bytes(m, metadata, backend_family=BackendEnum.SGLANG)
+        == 0
+    )
 
 
 @pytest.mark.parametrize(
@@ -2534,3 +2643,776 @@ async def test_sglang_lookup_resource_overrides_are_independent(config, ram, vra
     assert selector._vram_claim == (
         int((20 * GIB - TABLE_BYTES) * 1.2 + 2 * GIB) if vram is None else vram
     )
+
+
+DEEPSEEK_ASCEND = {
+    "architectures": ["DeepseekV41ForCausalLM"],
+    "quantization_config": {"quant_method": "ascend"},
+}
+QWEN_ASCEND = {
+    "architectures": ["Qwen4ExpForCausalLM"],
+    "dtype": "bfloat16",
+    **{key: 8 for key in ("ngram_vocab_size_base", "ple_embed_dim", "ngram_size")},
+    "ple_layer_ids": [1],
+    "heads_per_ngram": 1,
+}
+# Weight size of the W4A8 checkpoint in the issue.
+ASCEND_WEIGHTS = int(492.34 * GIB)
+ENGRAM = {
+    "model.layers.1.engram.embed.weight": {"dtype": "I8", "data_offsets": [0, 183]},
+    "model.layers.1.engram.embed.scale": {"dtype": "U8", "data_offsets": [9, 14]},
+}
+PLE_TABLE = "model.layers.0.ple.ple_embedding.ngram_embedding.weight"
+PLE = {PLE_TABLE: {"dtype": "BF16", "data_offsets": [0, 95]}}
+VLLM_DEEPSEEK = ["--quantization=ascend", '--engram-config={"cpu_offload":true}']
+QWEN_ARGS = ["--quantization=ascend"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "backend, checkpoint, args, tensors, table_gib",
+    [
+        (BackendEnum.VLLM, DEEPSEEK_ASCEND, VLLM_DEEPSEEK, ENGRAM, 188),
+        (BackendEnum.VLLM, QWEN_ASCEND, QWEN_ARGS, PLE, 95),
+        (BackendEnum.VLLM, QWEN_ASCEND, [*QWEN_ARGS, "--dtype=bfloat16"], PLE, 95),
+        (BackendEnum.VLLM, QWEN_ASCEND, [*QWEN_ARGS, "--dtype=BFloat16"], PLE, 95),
+        (BackendEnum.VLLM, QWEN_ASCEND, [*QWEN_ARGS, "--dtype=Auto"], PLE, 95),
+        (BackendEnum.SGLANG, QWEN_ASCEND, QWEN_ARGS, PLE, 95),
+    ],
+    ids=[
+        "vllm_deepseek_w4a8",
+        "vllm_qwen",
+        "vllm_qwen_bfloat16",
+        "vllm_qwen_bfloat16_mixed_case",
+        "vllm_qwen_auto_mixed_case",
+        "sglang_qwen",
+    ],
+)
+async def test_ascend_lookup_tables_move_from_vram_to_ram(
+    config, backend, checkpoint, args, tensors, table_gib, caplog
+):
+    """Selectors size Ascend tables missing from the config from weight headers."""
+    m = model(backend_version="0.30.0", backend_parameters=args)
+    m.backend = backend
+    selector_class = (
+        SGLangResourceFitSelector
+        if backend == BackendEnum.SGLANG
+        else VLLMResourceFitSelector
+    )
+    selector = selector_class(config, m, [], resource_view=ResourceView([]))
+    tensors = {
+        name: {**t, "data_offsets": [o * GIB for o in t["data_offsets"]]}
+        for name, t in tensors.items()
+    }
+    with (
+        patch(
+            "gpustack.policies.candidate_selectors.base_candidate_selector.get_pretrained_config_with_workers",
+            new=AsyncMock(return_value=safe_pretrained_config_from_dict(checkpoint)),
+        ),
+        patch(
+            "gpustack.policies.utils.get_model_weight_size",
+            return_value=ASCEND_WEIGHTS,
+        ),
+        patch.object(
+            lookup_table, "read_safetensors_tensors", return_value=tensors
+        ) as read,
+    ):
+        await selector.select_candidates([linux_nvidia_1_4090_24gx1()])
+    read.assert_called_once()
+    table = table_gib * GIB
+    assert selector._vram_claim == int((ASCEND_WEIGHTS - table) * 1.2 + 2 * GIB)
+    assert selector._ram_claim == table
+    assert "Cannot estimate offloaded lookup tables" not in caplog.text
+
+
+SGLANG_MXFP4 = {"quant_method": "ascend", "engram_embed_quant": "mxfp4"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "checkpoint, args, env, backend, tensors",
+    [
+        (
+            QWEN_ASCEND,
+            QWEN_ARGS,
+            {"VLLM_PLE_QUANT_DIR": "/tables"},
+            BackendEnum.VLLM,
+            PLE,
+        ),
+        (
+            {**DEEPSEEK_ASCEND, "quantization_config": SGLANG_MXFP4},
+            ["--quantization=ascend", '--engram-config={"placement":"cpu"}'],
+            {},
+            BackendEnum.SGLANG,
+            ENGRAM,
+        ),
+    ],
+    ids=["custom_table_loader_env", "sglang_precision"],
+)
+async def test_rejected_lookup_formats_preserve_full_weight_size(
+    caplog, checkpoint, args, env, backend, tensors
+):
+    """Unsupported runtime loader settings keep the full weight size even with headers."""
+    m = model(backend_version="0.30.0", backend_parameters=args, env=env)
+    m.backend = backend
+    with patch.object(lookup_table, "read_safetensors_tensors", return_value=tensors):
+        assert await estimate_offloaded_lookup_bytes_from_weights(m, checkpoint) == 0
+    assert "using the full weight size for VRAM" in caplog.text
+
+
+def slow_read(*_, **__):
+    time.sleep(0.2)
+    return {}
+
+
+BAD_OFFSETS = {
+    "model.layers.1.engram.embed.weight": {"dtype": "I8", "data_offsets": [9, 1]}
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "checkpoint, args, read, logged",
+    [
+        (DEEPSEEK_ASCEND, VLLM_DEEPSEEK, FileNotFoundError("no"), "FileNotFoundError"),
+        (DEEPSEEK_ASCEND, VLLM_DEEPSEEK, RuntimeError("hub"), "RuntimeError"),
+        (DEEPSEEK_ASCEND, VLLM_DEEPSEEK, slow_read, "TimeoutError"),
+        (
+            DEEPSEEK_ASCEND,
+            VLLM_DEEPSEEK,
+            lambda *_, **__: BAD_OFFSETS,
+            "Invalid lookup table data offsets",
+        ),
+        (
+            QWEN_ASCEND,
+            [*QWEN_ARGS, "--dtype=float32"],
+            lambda *_, **__: PLE,
+            "Runtime table precision differs",
+        ),
+        (
+            DEEPSEEK_ASCEND,
+            VLLM_DEEPSEEK,
+            lambda *_, **__: {},
+            "No lookup table tensors",
+        ),
+    ],
+    ids=["io", "hub", "timeout", "offsets", "runtime_dtype", "no_tables"],
+)
+async def test_unreadable_weight_headers_keep_full_weight_size(
+    caplog, checkpoint, args, read, logged
+):
+    """Failed, timed-out or unusable header reads keep the full weight size."""
+    m = model(backend_version="0.30.0", backend_parameters=args)
+    with (
+        patch.object(lookup_table, "WEIGHT_HEADER_TIMEOUT", 0.01),
+        patch.object(lookup_table, "read_safetensors_tensors", side_effect=read),
+    ):
+        assert await estimate_offloaded_lookup_bytes_from_weights(m, checkpoint) == 0
+    assert logged in caplog.text
+    assert "GPUSTACK_MODEL_RAM_CLAIM" in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("worker_reads", [[ENGRAM], [OSError("404"), ENGRAM], []])
+async def test_local_weights_on_workers_read_headers_there(tmp_path, worker_reads):
+    """Local weights missing on the server are read on the first worker with them."""
+    m = model(backend_version="0.30.0", backend_parameters=VLLM_DEEPSEEK)
+    m.source = SourceEnum.LOCAL_PATH
+    m.local_path = str(tmp_path / "missing")
+    workers = [SimpleNamespace(id=i) for i in range(len(worker_reads))]
+    with (
+        patch.object(
+            lookup_table.WorkerFilesystemClient,
+            "read_safetensors_tensors",
+            new=AsyncMock(side_effect=worker_reads),
+        ) as read,
+        patch.object(lookup_table, "read_safetensors_tensors") as read_server,
+    ):
+        size = await estimate_offloaded_lookup_bytes_from_weights(
+            m, DEEPSEEK_ASCEND, workers=workers
+        )
+    assert size == (188 if worker_reads else 0)
+    assert read.await_count == len(worker_reads)
+    assert read_server.called is not bool(worker_reads)
+
+
+def _write_fake_safetensors(path: Path, tensors: dict) -> None:
+    import struct
+
+    header_bytes = json.dumps(tensors).encode("utf-8")
+    path.write_bytes(struct.pack("<Q", len(header_bytes)) + header_bytes)
+
+
+@pytest.mark.asyncio
+async def test_qwen4_moe_ple_deduction_via_safetensors_and_config_fallback(
+    config, tmp_path
+):
+    """Qwen4MoeForConditionalGeneration deducts 19.07 GiB PLE table without an allowlist."""
+    ple_total = 10_000_000 * 2048  # 19.07 GiB (F8_E4M3)
+    weight_size = int(56.03 * GIB)
+    qwen4_config = SimpleNamespace(
+        architectures=["Qwen4MoeForConditionalGeneration"],
+        text_config=SimpleNamespace(
+            num_attention_heads=16,
+            max_position_embeddings=32768,
+            dtype="bfloat16",
+            ple_layer_ids=[2],
+            ngram_vocab_size_base=10_000_000,
+            ple_embed_dim=2048,
+            ngram_size=3,
+            heads_per_ngram=8,
+        ),
+        quantization_config={
+            "quant_method": "fp8",
+            "modules_to_convert": [
+                "model.language_model.layers.1.ple.ple_embedding.ngram_embedding"
+            ],
+        },
+    )
+
+    assert detect_lookup_table_kind_from_config(qwen4_config) == "ple"
+    assert estimate_offloaded_lookup_bytes(model(), qwen4_config) == ple_total
+
+    shard_size = ple_total // 2
+    _write_fake_safetensors(
+        tmp_path / "model-00001-of-00002.safetensors",
+        {
+            "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight": {
+                "dtype": "F8_E4M3",
+                "data_offsets": [0, shard_size],
+            }
+        },
+    )
+    _write_fake_safetensors(
+        tmp_path / "model-00002-of-00002.safetensors",
+        {
+            "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_1.weight": {
+                "dtype": "F8_E4M3",
+                "data_offsets": [0, shard_size],
+            }
+        },
+    )
+    (tmp_path / "model.safetensors.index.json").write_text(
+        json.dumps(
+            {
+                "weight_map": {
+                    "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight": "model-00001-of-00002.safetensors",
+                    "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_1.weight": "model-00002-of-00002.safetensors",
+                }
+            }
+        )
+    )
+
+    worker = linux_nvidia_12_A40_48gx2()
+    m = model(source=SourceEnum.LOCAL_PATH, local_path=str(tmp_path))
+    m.huggingface_repo_id = None
+    selector = VLLMResourceFitSelector(config, m, [], resource_view=ResourceView([]))
+    with (
+        patch(
+            "gpustack.policies.candidate_selectors.base_candidate_selector.get_pretrained_config_with_workers",
+            new=AsyncMock(return_value=qwen4_config),
+        ),
+        patch(
+            "gpustack.policies.utils.get_local_model_weight_size",
+            new=AsyncMock(return_value=weight_size),
+        ),
+    ):
+        await selector.select_candidates([worker])
+
+    assert selector._vram_claim == int((weight_size - ple_total) * 1.2) + 2 * GIB
+    assert round(selector._vram_claim / GIB, 2) == 46.35
+    assert selector._ram_claim == ple_total
+    assert round(selector._ram_claim / GIB, 2) == 19.07
+
+
+@pytest.mark.asyncio
+async def test_hyv4_flash_and_non_fp8_quantizers_measured_from_safetensors(tmp_path):
+    """HYV4Flash and non-FP8 quantizers (e.g. modelopt/compressed-tensors) deduct via headers."""
+    weight_bytes = 12 * GIB
+    scale_bytes = GIB // 2
+    _write_fake_safetensors(
+        tmp_path / "model-00001-of-00001.safetensors",
+        {
+            "model.layers.2.engram_layer.multi_head_embedding.embedding.weight": {
+                "dtype": "F8_E4M3",
+                "data_offsets": [0, weight_bytes],
+            },
+            "model.layers.2.engram_layer.multi_head_embedding.embedding.weight_scale_inv": {
+                "dtype": "F32",
+                "data_offsets": [weight_bytes, weight_bytes + scale_bytes],
+            },
+        },
+    )
+    (tmp_path / "model.safetensors.index.json").write_text(
+        json.dumps(
+            {
+                "weight_map": {
+                    "model.layers.2.engram_layer.multi_head_embedding.embedding.weight": "model-00001-of-00001.safetensors",
+                    "model.layers.2.engram_layer.multi_head_embedding.embedding.weight_scale_inv": "model-00001-of-00001.safetensors",
+                }
+            }
+        )
+    )
+    hyv4_config = SimpleNamespace(
+        architectures=["HYV4FlashForCausalLM"],
+        engram_layer_ids=[2],
+        quantization_config={"quant_method": "modelopt"},
+    )
+    m = model(source=SourceEnum.LOCAL_PATH, local_path=str(tmp_path))
+    m.huggingface_repo_id = None
+
+    estimate = await estimate_offloaded_lookup_tables(m, hyv4_config)
+    assert estimate == LookupTableEstimate(
+        vram_bytes=weight_bytes + scale_bytes,
+        ram_bytes=weight_bytes + scale_bytes,
+        kind="engram",
+        detected=True,
+        offload_mode="cpu",
+        source="safetensors",
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "parameters",
+    [
+        ['--engram-config={"disk_offload":true}'],
+        ['--engram-config={"cpu_offload":false,"disk_offload":true}'],
+        ["--engram-config.disk_offload=true"],
+        ["--engram_config.disk_offload=true"],
+    ],
+)
+async def test_vllm_disk_offload_deducts_vram_without_reserving_ram(config, parameters):
+    """vLLM disk_offload excludes lookup tables from VRAM and reserves zero host RAM."""
+    worker = linux_nvidia_1_4090_24gx1()
+    worker.status.memory.total = 2 * GIB
+    worker.system_reserved.ram = 0
+    m = model(backend_parameters=parameters)
+    selector = VLLMResourceFitSelector(config, m, [], resource_view=ResourceView([]))
+    with (
+        patch(
+            "gpustack.policies.candidate_selectors.base_candidate_selector.get_pretrained_config_with_workers",
+            new=AsyncMock(
+                return_value=lookup_config("Qwen4MoeForConditionalGeneration")
+            ),
+        ),
+        patch("gpustack.policies.utils.get_model_weight_size", return_value=20 * GIB),
+    ):
+        candidates = await selector.select_candidates([worker])
+
+    assert selector._vram_claim == int((20 * GIB - TABLE_BYTES) * 1.2 + 2 * GIB)
+    assert selector._ram_claim == 0
+    assert len(candidates) == 1
+    assert not candidates[0].computed_resource_claim.ram
+
+
+@pytest.mark.asyncio
+async def test_scheduling_message_reports_deduction_and_non_deduction_reasons(config):
+    """Scheduling messages report deducted lookup tables or the reason tables were kept in VRAM."""
+    worker = linux_nvidia_1_4090_24gx1()
+    worker.status.memory.total = 4 * GIB
+    worker.system_reserved.ram = 0
+
+    # 1. CPU offloaded.
+    selector = VLLMResourceFitSelector(
+        config, model(), [], resource_view=ResourceView([])
+    )
+    with (
+        patch(
+            "gpustack.policies.candidate_selectors.base_candidate_selector.get_pretrained_config_with_workers",
+            new=AsyncMock(
+                return_value=lookup_config("Qwen4MoeForConditionalGeneration")
+            ),
+        ),
+        patch("gpustack.policies.utils.get_model_weight_size", return_value=20 * GIB),
+    ):
+        assert await selector.select_candidates([worker]) == []
+    msg = selector.get_messages()[0]
+    assert "8.25 GiB of lookup tables excluded from VRAM and counted as host RAM" in msg
+    assert "GPUSTACK_MODEL_VRAM_CLAIM" in msg
+
+    # 2. Explicitly disabled via cpu_offload=false.
+    selector_disabled = VLLMResourceFitSelector(
+        config,
+        model(backend_parameters=['--engram-config={"cpu_offload":false}']),
+        [],
+        resource_view=ResourceView([]),
+    )
+    with (
+        patch(
+            "gpustack.policies.candidate_selectors.base_candidate_selector.get_pretrained_config_with_workers",
+            new=AsyncMock(
+                return_value=lookup_config("Qwen4MoeForConditionalGeneration")
+            ),
+        ),
+        patch("gpustack.policies.utils.get_model_weight_size", return_value=24 * GIB),
+    ):
+        assert await selector_disabled.select_candidates([worker]) == []
+    msg_disabled = selector_disabled.get_messages()[0]
+    assert "explicit cpu_offload=false" in msg_disabled
+    assert "GPUSTACK_MODEL_VRAM_CLAIM" in msg_disabled
+
+    # 3. Headers unavailable + unsupported config metadata.
+    unsupported_cfg = lookup_config("Qwen4MoeForConditionalGeneration")
+    unsupported_cfg.quantization_config["quant_method"] = "compressed-tensors"
+    selector_unsupported = VLLMResourceFitSelector(
+        config, model(), [], resource_view=ResourceView([])
+    )
+    with (
+        patch(
+            "gpustack.policies.candidate_selectors.base_candidate_selector.get_pretrained_config_with_workers",
+            new=AsyncMock(return_value=unsupported_cfg),
+        ),
+        patch("gpustack.policies.utils.get_model_weight_size", return_value=24 * GIB),
+    ):
+        assert await selector_unsupported.select_candidates([worker]) == []
+    msg_unsupported = selector_unsupported.get_messages()[0]
+    assert "safetensors headers unavailable" in msg_unsupported
+    assert "GPUSTACK_MODEL_VRAM_CLAIM" in msg_unsupported
+
+
+@pytest.mark.asyncio
+async def test_custom_lookup_tensor_pattern_env_and_invalid_fallback(
+    tmp_path, monkeypatch
+):
+    """GPUSTACK_LOOKUP_TABLE_TENSOR_PATTERN matches custom tensor names and falls back on invalid regex."""
+    _write_fake_safetensors(
+        tmp_path / "model.safetensors",
+        {
+            "model.layers.3.future_memory.table.weight": {
+                "dtype": "F8_E4M3",
+                "data_offsets": [0, 4096],
+            }
+        },
+    )
+    monkeypatch.setattr(
+        envs, "LOOKUP_TABLE_TENSOR_PATTERN", r"future_memory\.table\.weight$"
+    )
+    m = model(source=SourceEnum.LOCAL_PATH, local_path=str(tmp_path))
+    m.huggingface_repo_id = None
+    estimate = await estimate_offloaded_lookup_tables(m, SimpleNamespace())
+    assert estimate.vram_bytes == 4096
+    assert estimate.ram_bytes == 4096
+    assert estimate.source == "safetensors"
+
+    monkeypatch.setattr(envs, "LOOKUP_TABLE_TENSOR_PATTERN", "[invalid")
+    assert "engram" in get_lookup_table_tensor_pattern()
+
+
+def test_model_registry_recognizes_qwen4_moe_and_hyv4_flash():
+    assert detect_model_type(["Qwen4MoeForConditionalGeneration"]).value == "llm"
+    assert is_multimodal_model(["Qwen4MoeForConditionalGeneration"]) is True
+    assert detect_model_type(["HYV4FlashForCausalLM"]).value == "llm"
+    assert is_multimodal_model(["HYV4FlashForCausalLM"]) is False
+    assert detect_model_type(["HYV4FlashVLForConditionalGeneration"]).value == "llm"
+    assert is_multimodal_model(["HYV4FlashVLForConditionalGeneration"]) is True
+
+
+def test_root_level_ple_config_estimated_when_text_config_is_present():
+    """Config formula reads dimensions from the same config level where layers were detected."""
+    root_ple = {
+        "architectures": ["Qwen4MoeForConditionalGeneration"],
+        "text_config": {"dtype": "bfloat16"},
+        "ple_layer_ids": [2],
+        "ple_embed_dim": 256,
+        "ngram_vocab_size_base": 33 * 2**20,
+        "ngram_size": 3,
+        "heads_per_ngram": 8,
+        "quantization_config": {"quant_method": "fp8"},
+    }
+    assert estimate_offloaded_lookup_bytes(model(), root_ple) == TABLE_BYTES
+
+
+def test_scheduling_message_reflects_single_resource_overrides():
+    """Single-sided VRAM or RAM env overrides are reported accurately in scheduling notes."""
+    estimate = LookupTableEstimate(
+        vram_bytes=TABLE_BYTES,
+        ram_bytes=TABLE_BYTES,
+        kind="ple",
+        detected=True,
+        offload_mode="cpu",
+        source="config",
+    )
+    ram_override_msg = format_lookup_table_message(
+        estimate, model(env={"GPUSTACK_MODEL_RAM_CLAIM": "0"})
+    )
+    assert ram_override_msg is not None
+    assert "8.25 GiB of lookup tables excluded from VRAM" in ram_override_msg
+    assert "host RAM uses GPUSTACK_MODEL_RAM_CLAIM override" in ram_override_msg
+    assert "counted as host RAM" not in ram_override_msg
+
+    vram_override_msg = format_lookup_table_message(
+        estimate, model(env={"GPUSTACK_MODEL_VRAM_CLAIM": str(10 * GIB)})
+    )
+    assert vram_override_msg is not None
+    assert "VRAM uses GPUSTACK_MODEL_VRAM_CLAIM override" in vram_override_msg
+    assert "8.25 GiB of lookup tables counted as host RAM" in vram_override_msg
+
+
+@pytest.mark.asyncio
+async def test_empty_local_path_does_not_query_workers():
+    """A LOCAL_PATH model with an empty path fails before contacting workers."""
+    m = model(source=SourceEnum.LOCAL_PATH, local_path="   ")
+    m.huggingface_repo_id = None
+    with patch.object(
+        lookup_table.WorkerFilesystemClient,
+        "read_safetensors_tensors",
+        new=AsyncMock(),
+    ) as worker_read:
+        estimate = await estimate_offloaded_lookup_tables(
+            m, SimpleNamespace(), workers=[linux_nvidia_1_4090_24gx1()]
+        )
+    worker_read.assert_not_awaited()
+    assert estimate.vram_bytes == 0
+
+
+def test_config_only_failure_and_zero_size_tensors_report_accurate_reasons():
+    """Config-only estimation does not claim headers were unavailable, and zero-byte tensors report zero size."""
+    unsupported_cfg = lookup_config("Qwen4MoeForConditionalGeneration")
+    unsupported_cfg.quantization_config["quant_method"] = "compressed-tensors"
+    config_only = estimate_offloaded_lookup_from_config(model(), unsupported_cfg)
+    assert config_only.detected is True
+    assert config_only.reason == "configuration metadata is unsupported"
+
+    zero_tensors = {
+        "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight": {
+            "dtype": "F8_E4M3",
+            "data_offsets": [0, 0],
+        }
+    }
+    estimate = lookup_table._finalize_lookup_estimate(
+        model(),
+        unsupported_cfg,
+        kind="ple",
+        table_config=unsupported_cfg.text_config,
+        tensors=zero_tensors,
+        header_error=None,
+        headers_checked=True,
+        backend_family=BackendEnum.VLLM,
+    )
+    assert estimate.reason == "lookup table size evaluated to zero"
+
+
+@pytest.mark.asyncio
+async def test_auto_external_lb_without_explicit_world_size_finds_four_node_candidate(
+    config,
+):
+    """External-LB auto search without explicit TP/DP still evaluates full multi-node fits."""
+    workers = []
+    for idx in range(1, 5):
+        worker = deepcopy(linux_nvidia_1_4090_24gx1())
+        worker.id = idx
+        worker.name = f"w4-{idx}"
+        gpu = worker.status.gpu_devices[0]
+        worker.status.gpu_devices = [deepcopy(gpu) for _ in range(4)]
+        for g_idx, device in enumerate(worker.status.gpu_devices):
+            device.index = g_idx
+        workers.append(worker)
+
+    plain_moe_config = SimpleNamespace(
+        architectures=["Qwen3MoeForCausalLM"],
+        num_attention_heads=16,
+        max_position_embeddings=32768,
+    )
+    m = model(
+        distributed_inference_across_workers=True,
+        backend_parameters=["--data-parallel-external-lb", "--dpl=4"],
+    )
+    selector = VLLMResourceFitSelector(config, m, [], resource_view=ResourceView([]))
+    with (
+        patch(
+            "gpustack.policies.candidate_selectors.base_candidate_selector.get_pretrained_config_with_workers",
+            new=AsyncMock(return_value=plain_moe_config),
+        ),
+        patch("gpustack.policies.utils.get_model_weight_size", return_value=260 * GIB),
+    ):
+        candidates = await selector.select_candidates(workers)
+
+    assert len(candidates) == 1
+    members = [candidates[0], *(candidates[0].subordinate_workers or [])]
+    assert [len(member.gpu_indexes) for member in members] == [4, 4, 4, 4]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "lb_flag",
+    [
+        "--data-parallel-hybrid-lb",
+        "--data-parallel-external-lb",
+    ],
+)
+async def test_auto_pcp_managed_lb_skips_invalid_projected_group_without_raising(
+    config, lb_flag
+):
+    """Invalid projected managed-LB groups with PCP fall through to valid worker groups."""
+    workers = []
+    for idx, gpu_count in enumerate([8, 8, 4, 4, 4, 4], start=1):
+        worker = deepcopy(linux_nvidia_1_4090_24gx1())
+        worker.id = idx
+        worker.name = f"w{gpu_count}-{idx}"
+        worker.status.memory.total = 80 * GIB
+        worker.system_reserved.ram = 0
+        gpu = worker.status.gpu_devices[0]
+        worker.status.gpu_devices = [deepcopy(gpu) for _ in range(gpu_count)]
+        for g_idx, device in enumerate(worker.status.gpu_devices):
+            device.index = g_idx
+        workers.append(worker)
+
+    m = model(
+        env={"VLLM_PLE_CPU_OFFLOAD": "1"},
+        distributed_inference_across_workers=True,
+        backend_parameters=[
+            "--tp=1",
+            "--pcp=2",
+            "--dp=8",
+            "--dpl=2",
+            lb_flag,
+            "--distributed-executor-backend=mp",
+        ],
+    )
+    selector = VLLMResourceFitSelector(config, m, [], resource_view=ResourceView([]))
+    with (
+        patch(
+            "gpustack.policies.candidate_selectors.base_candidate_selector.get_pretrained_config_with_workers",
+            new=AsyncMock(return_value=lookup_config()),
+        ),
+        patch("gpustack.policies.utils.get_model_weight_size", return_value=80 * GIB),
+    ):
+        candidates = await selector.select_candidates(workers)
+
+    assert len(candidates) == 1
+    members = [candidates[0], *(candidates[0].subordinate_workers or [])]
+    assert [len(member.gpu_indexes) for member in members] == [4, 4, 4, 4]
+    assert [member.computed_resource_claim.ram for member in members] == [
+        2 * TABLE_RAM
+    ] * 4
+
+
+@pytest.mark.asyncio
+async def test_plain_model_uses_index_only_probe_without_scanning_shards(tmp_path):
+    """Plain models never parse unindexed shards or non-matching indexed shards."""
+    from gpustack.utils import hub
+
+    plain_config = SimpleNamespace(
+        architectures=["Qwen3MoeForCausalLM"],
+        num_attention_heads=16,
+        max_position_embeddings=32768,
+    )
+
+    # 1. Unindexed plain model: shard headers must not be parsed.
+    unindexed = tmp_path / "unindexed"
+    unindexed.mkdir()
+    _write_fake_safetensors(
+        unindexed / "model-00001.safetensors",
+        {"model.layers.0.mlp.weight": {"dtype": "BF16", "data_offsets": [0, 8]}},
+    )
+    m_unindexed = model(source=SourceEnum.LOCAL_PATH, local_path=str(unindexed))
+    m_unindexed.huggingface_repo_id = None
+    with patch.object(hub, "_parse_safetensors_header") as parse_header:
+        assert (
+            await estimate_offloaded_lookup_tables(m_unindexed, plain_config)
+            == LookupTableEstimate()
+        )
+        parse_header.assert_not_called()
+
+    # 2. Indexed plain model: index has no lookup tensors, so shard headers are never parsed.
+    indexed = tmp_path / "indexed"
+    indexed.mkdir()
+    _write_fake_safetensors(
+        indexed / "model-00001.safetensors",
+        {"model.layers.0.mlp.weight": {"dtype": "BF16", "data_offsets": [0, 8]}},
+    )
+    (indexed / "model.safetensors.index.json").write_text(
+        json.dumps(
+            {"weight_map": {"model.layers.0.mlp.weight": "model-00001.safetensors"}}
+        )
+    )
+    m_indexed = model(source=SourceEnum.LOCAL_PATH, local_path=str(indexed))
+    m_indexed.huggingface_repo_id = None
+    with patch.object(hub, "_parse_safetensors_header") as parse_header:
+        assert (
+            await estimate_offloaded_lookup_tables(m_indexed, plain_config)
+            == LookupTableEstimate()
+        )
+        parse_header.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_ascend_model_without_layer_ids_detects_tables_from_index(tmp_path):
+    """Models lacking engram_layer_ids in config still detect tables via safetensors index."""
+    weight_bytes = 183 * GIB
+    scale_bytes = 5 * GIB
+    _write_fake_safetensors(
+        tmp_path / "quant_model_weights-engram-1.safetensors",
+        {
+            "model.layers.1.engram.embed.weight": {
+                "dtype": "I8",
+                "data_offsets": [0, weight_bytes],
+            },
+            "model.layers.1.engram.embed.scale": {
+                "dtype": "U8",
+                "data_offsets": [weight_bytes, weight_bytes + scale_bytes],
+            },
+        },
+    )
+    (tmp_path / "quant_model_weights-00001.safetensors").write_bytes(b"corrupt")
+    (tmp_path / "quant_model_weights.safetensors.index.json").write_text(
+        json.dumps(
+            {
+                "weight_map": {
+                    "model.layers.1.engram.embed.weight": "quant_model_weights-engram-1.safetensors",
+                    "model.layers.1.engram.embed.scale": "quant_model_weights-engram-1.safetensors",
+                    "model.layers.0.q_proj.weight": "quant_model_weights-00001.safetensors",
+                }
+            }
+        )
+    )
+    m = model(
+        source=SourceEnum.LOCAL_PATH,
+        local_path=str(tmp_path),
+        backend_parameters=["--quantization=ascend"],
+    )
+    m.huggingface_repo_id = None
+    estimate = await estimate_offloaded_lookup_tables(m, DEEPSEEK_ASCEND)
+    assert estimate == LookupTableEstimate(
+        vram_bytes=weight_bytes + scale_bytes,
+        ram_bytes=weight_bytes + scale_bytes,
+        kind="engram",
+        detected=True,
+        offload_mode="cpu",
+        source="safetensors",
+    )
+
+
+@pytest.mark.asyncio
+async def test_non_safetensors_weights_fall_back_to_config_formula(tmp_path):
+    """Checkpoints without .safetensors files (e.g. .bin) still fall back to config estimation."""
+    (tmp_path / "pytorch_model.bin").write_bytes(b"bin-weights")
+    m = model(source=SourceEnum.LOCAL_PATH, local_path=str(tmp_path))
+    m.huggingface_repo_id = None
+    estimate = await estimate_offloaded_lookup_tables(
+        m, lookup_config("Qwen4MoeForConditionalGeneration")
+    )
+    assert estimate == LookupTableEstimate(
+        vram_bytes=TABLE_BYTES,
+        ram_bytes=TABLE_BYTES,
+        kind="ple",
+        detected=True,
+        offload_mode="cpu",
+        source="config",
+    )
+
+
+@pytest.mark.asyncio
+async def test_empty_header_match_does_not_fall_back_to_config_formula(caplog):
+    """A successful header scan with zero matching tensors keeps full VRAM instead of estimating from config."""
+    m = model()
+    with patch.object(lookup_table, "read_safetensors_tensors", return_value={}):
+        estimate = await estimate_offloaded_lookup_tables(
+            m, lookup_config("Qwen4MoeForConditionalGeneration")
+        )
+    assert estimate.vram_bytes == 0
+    assert estimate.ram_bytes == 0
+    assert estimate.detected is True
+    assert estimate.reason == "no matching lookup table tensors found in weights"
+    assert "No lookup table tensors found in the weights" in caplog.text

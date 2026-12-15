@@ -2,12 +2,10 @@ import logging
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urlencode, urlparse
 
-import aiohttp
 from sqlalchemy.orm import selectinload
-from fastapi import APIRouter, Request, status
+from fastapi import APIRouter, Request
 from fastapi.responses import RedirectResponse, StreamingResponse
 
-from gpustack import envs
 from gpustack.policies.worker_filters.label_matching_filter import label_matching
 from gpustack.api.streaming import tenant_streaming
 from gpustack.api.exceptions import (
@@ -64,14 +62,19 @@ from gpustack.server.cache_provider_catalog import (
 )
 from gpustack.server.cache_service_resources import load_resource_view
 from gpustack.server.services import CacheServiceInstanceService, CacheServiceService
+from gpustack.server.bus import EventType, is_id_only
 from gpustack.server.db import async_session
 from gpustack.schemas.principals import OrgRole
-from gpustack.server.cache_service_metrics import (
+from gpustack.monitoring.prometheus import parse_window as parse_metrics_window
+from gpustack.monitoring.cache import (
     collect_cache_service_metrics,
-    parse_window as parse_metrics_window,
 )
 from gpustack.server.deps import ListParamsDep, SessionDep, TenantContextDep
-from gpustack.server.worker_request import stream_to_worker
+from gpustack.server.worker_request import (
+    build_log_stream_timeout,
+    format_log_stream_exception,
+    stream_to_worker,
+)
 from gpustack.utils.grafana import resolve_grafana_base_url
 from gpustack.utils.unit import byte_to_gib
 from gpustack.worker.logs import LogOptionsDep
@@ -322,6 +325,16 @@ async def get_cache_services(
         if not _system_caller(ctx):
 
             async def redact_event(event):
+                # A config diff carries both credential-bearing snapshots.
+                event.changed_fields = {
+                    key: value
+                    for key, value in (event.changed_fields or {}).items()
+                    if key in CacheServicePublic.model_fields
+                    and not CacheServicePublic.model_fields[key].exclude
+                    and key != "config"
+                }
+                if event.type == EventType.DELETED and is_id_only(event.data):
+                    return
                 # One read per event, which a cache service's own change rate
                 # makes cheap; the stream has no session of its own to reuse.
                 #
@@ -332,19 +345,23 @@ async def get_cache_services(
                 # everything the configuration carries — a reader sees
                 # placeholders where it cannot be told which values are
                 # secrets, and the next event redacts properly.
+                row = event.data
+                # If both redaction paths fail, the formatter sends an ID-only
+                # DELETED event and drops ID-only CREATED and UPDATED events.
+                event.data = {"id": event.id}
                 try:
                     async with async_session() as session:
                         provider = await get_cache_provider(
-                            session, _provider_name_of(event.data)
+                            session, _provider_name_of(row)
                         )
-                    event.data = _redacted_for_user(event.data, provider)
+                    event.data = _redacted_for_user(row, provider)
                 except Exception as e:
                     logger.warning(
                         f"Could not read the cache provider catalog while "
                         f"redacting a streamed cache service; masking every "
-                        f"configured value for this event: {e}"
+                        f"configured value for this event: {type(e).__name__}"
                     )
-                    event.data = _redacted_blindly(event.data)
+                    event.data = _redacted_blindly(row)
 
             event_transform = redact_event
         return StreamingResponse(
@@ -460,7 +477,6 @@ async def _proxy_instance_logs(
 ):
     """Proxy the instance's container logs from its worker. The worker
     resolves the workload name from the (service, instance) id pair."""
-    timeout = aiohttp.ClientTimeout(total=envs.PROXY_TIMEOUT, sock_connect=5)
     params = {
         "tail": log_options.tail,
         "follow": log_options.follow,
@@ -475,17 +491,14 @@ async def _proxy_instance_logs(
                 message="offset cannot be combined with tail or follow"
             )
         params.update(offset=log_options.offset, limit=log_options.limit)
-    if not log_options.follow:
-        # A bounded-memory download can outlast a total request deadline.
-        timeout = aiohttp.ClientTimeout(total=None, sock_connect=5, sock_read=120)
-
-    def on_exception(e: Exception, t: aiohttp.ClientTimeout) -> tuple[str, int]:
-        msg = (
-            f"Unable to read logs: {type(e).__name__}"
-            if not isinstance(e, TimeoutError)
-            else "Log stream timed out. Please reopen the log page."
-        )
-        return f"{msg}\n", status.HTTP_500_INTERNAL_SERVER_ERROR
+    timeout = build_log_stream_timeout(
+        follow=log_options.follow,
+        timeout_seconds=(
+            request.app.state.server_config.log_stream_timeout_seconds
+            if log_options.follow
+            else None
+        ),
+    )
 
     return StreamingResponseWithStatusCode(
         stream_to_worker(
@@ -496,7 +509,7 @@ async def _proxy_instance_logs(
             no_proxy_client=request.app.state.http_client_no_proxy,
             params=params,
             timeout=timeout,
-            on_exception=on_exception,
+            on_exception=format_log_stream_exception,
             raw=True,
         ),
         media_type="application/octet-stream",

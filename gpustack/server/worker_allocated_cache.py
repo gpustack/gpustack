@@ -137,6 +137,7 @@ async def get_worker_allocated(worker_id: int) -> Allocated:
     return Allocated(
         ram=model_allocated.ram + cache_ram.get(worker_id, 0),
         vram=dict(model_allocated.vram),
+        cpu_millicores=model_allocated.cpu_millicores,
     )
 
 
@@ -160,6 +161,7 @@ async def get_workers_allocated(worker_ids: Iterable[int]) -> Dict[int, Allocate
         allocated[worker_id] = Allocated(
             ram=model_allocated.ram + cache_ram.get(worker_id, 0),
             vram=dict(model_allocated.vram),
+            cpu_millicores=model_allocated.cpu_millicores,
         )
     return allocated
 
@@ -183,3 +185,18 @@ async def invalidate_workers_allocated(instances: Iterable[ModelInstance]) -> No
                     worker_ids.add(sw.worker_id)
     for wid in worker_ids:
         await delete_cache_by_key(_key=_cache_key_for(wid))
+
+
+def worker_gpu_configs_cache_key(worker_id: int) -> str:
+    return f"WorkerGPUConfigs.worker.{worker_id}"
+
+
+async def invalidate_worker_gpu_configs(
+    worker_ids: Iterable[int], *, sync_coordinator: bool = True
+) -> None:
+    """Drop cached per-worker GPU control configs locally and across servers."""
+    for worker_id in sorted(set(worker_ids)):
+        await delete_cache_by_key(
+            _key=worker_gpu_configs_cache_key(worker_id),
+            sync_coordinator=sync_coordinator,
+        )

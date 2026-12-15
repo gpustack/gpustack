@@ -2,7 +2,14 @@ from datetime import datetime, timezone
 from enum import Enum
 from typing import ClassVar, Dict, Optional, Any, TYPE_CHECKING
 from typing_extensions import Annotated, deprecated
-from pydantic import ConfigDict, BaseModel, PositiveInt, field_validator
+from pydantic import (
+    ConfigDict,
+    BaseModel,
+    PositiveInt,
+    field_validator,
+    model_validator,
+    Field as PydanticField,
+)
 from urllib.parse import urlparse
 from sqlmodel import (
     Field,
@@ -26,7 +33,7 @@ from gpustack.schemas.common import (
 from typing import List
 from sqlalchemy.orm import declarative_base
 
-from gpustack.utils.network import is_offline
+from gpustack.utils.network import is_heartbeat_offline
 from .clusters import ClusterProvider, Cluster, WorkerPool
 
 if TYPE_CHECKING:
@@ -175,6 +182,26 @@ class GPUDeviceStatus(GPUDeviceInfo):
     """
 
 
+class GPUMaintenance(BaseModel):
+    enabled: bool = False
+    message: Optional[str] = None
+
+
+class GPUDeviceConfig(BaseModel):
+    uuid: Optional[str] = None
+    type: Optional[str] = None
+    index: Optional[int] = None
+    labels: Dict[str, str] = Field(default_factory=dict)
+    maintenance: Optional[GPUMaintenance] = None
+
+
+class GPUDeviceStatusPublic(GPUDeviceStatus):
+    model_config = ConfigDict(from_attributes=True)
+
+    labels: Dict[str, str] = Field(default_factory=dict)
+    maintenance: Optional[GPUMaintenance] = Field(default=None)
+
+
 GPUDevicesStatus = List[GPUDeviceStatus]
 
 
@@ -279,6 +306,18 @@ class SystemInfo(BaseModel):
 class Maintenance(BaseModel):
     enabled: bool = False
     message: Optional[str] = None
+    worker_proxy_heartbeat_lost: Optional[bool] = PydanticField(
+        default=None,
+        json_schema_extra={"readOnly": True},
+        description=(
+            "Server-observed heartbeat loss for a worker inference proxy when "
+            "active reachability checks are disabled."
+        ),
+    )
+
+
+PD_CONFIGURED_KV_CONDUCTOR = "configured_kv_conductor"
+PD_SGLANG_TOKENIZER_ONLY = "sglang_tokenizer_only"
 
 
 class WorkerStatus(SystemInfo):
@@ -286,9 +325,17 @@ class WorkerStatus(SystemInfo):
     rpc_servers: Deprecated
     """
 
+    pd_execution_versions: List[int] = Field(default_factory=list)
+    """Stored PD plan schemas this Worker can execute."""
+
+    pd_execution_features: List[str] = Field(default_factory=list)
+    """Optional features supported by the Worker's stored PD plan runtime."""
+
     gpu_devices: Optional[GPUDevicesStatus] = Field(
         sa_column=Column(JSON), default=None
     )
+    supports_router_cpu_recovery: bool = False
+    """Whether the Worker can confirm a Router has stopped before reassignment."""
     rpc_servers: Optional[Dict[int, RPCServer]] = Field(
         sa_column=Column(JSON), default=None
     )
@@ -301,7 +348,13 @@ class WorkerStatus(SystemInfo):
     hand-filled label always wins over a discovered fact.
     """
 
-    kv_transfer_ifname: Optional[str] = None
+    kv_transfer_ifname: Optional[str] = Field(
+        default=None,
+        description=(
+            "KV transfer interface reported from the Worker's local startup "
+            "configuration. Null when unset."
+        ),
+    )
     """
     What this worker was TOLD its KV-transfer NIC is -- `--kv-transfer-ifname`, verbatim,
     and `None` when the operator set nothing.
@@ -314,8 +367,8 @@ class WorkerStatus(SystemInfo):
     here with a non-null `ifname` there means derived; non-null means the
     operator is still typing it in.
 
-    A worker-local setting, and deliberately not promoted to a cluster-wide
-    one: see `Config.kv_transfer_ifname` for why a NIC name must not be broadcast.
+    The startup value stays separate from the server's Worker override and
+    cluster default.
     """
 
     model_config = ConfigDict(from_attributes=True)
@@ -332,6 +385,10 @@ class WorkerStatus(SystemInfo):
             uptime=UptimeInfo(uptime=0, boot_time=""),
             gpu_devices=[],
         )
+
+
+class WorkerPublicStatus(WorkerStatus):
+    gpu_devices: Optional[List[GPUDeviceStatusPublic]] = Field(default=None)
 
 
 class WorkerStatusStored(BaseModel):
@@ -383,11 +440,7 @@ class WorkerLabelsUpdate(BaseModel):
     labels: Dict[str, str]
 
 
-class WorkerUpdate(SQLModel):
-    """
-    WorkerUpdate: updatable fields for Worker
-    """
-
+class _WorkerEditableFields(SQLModel):
     name: str = Field(index=True, unique=True)
     labels: Dict[str, str] = Field(sa_column=Column(JSON), default={})
     maintenance: Optional[Maintenance] = Field(
@@ -396,7 +449,17 @@ class WorkerUpdate(SQLModel):
     )
 
 
-class WorkerCreate(WorkerStatusStored, WorkerUpdate):
+class WorkerUpdate(_WorkerEditableFields):
+    kv_transfer_ifname: Optional[str] = Field(
+        default=None,
+        description=(
+            "KV transfer interface override for this Worker. Omit to preserve "
+            "the current override or supply null to clear it."
+        ),
+    )
+
+
+class WorkerCreate(WorkerStatusStored, _WorkerEditableFields):
     cluster_id: Optional[int] = Field(
         sa_column=Column(Integer, ForeignKey("clusters.id"), nullable=False),
         default=None,
@@ -416,6 +479,25 @@ class WorkerCreate(WorkerStatusStored, WorkerUpdate):
 
 
 class WorkerBase(WorkerCreate):
+    kv_transfer_ifname: Optional[str] = Field(
+        default=None,
+        sa_column=Column(Text, nullable=True),
+        description=(
+            "Administrator-set KV transfer interface override for this Worker. "
+            "A null value inherits the startup setting, cluster default, or "
+            "automatic selection."
+        ),
+    )
+    # Administrator-managed per-GPU control-plane configuration (labels and
+    # maintenance), stored separately from worker-reported status so frequent
+    # status flushes never overwrite operator changes.
+    gpu_device_configs: Optional[Dict[str, GPUDeviceConfig]] = Field(
+        default=None,
+        sa_column=Column(
+            pydantic_column_type(Dict[str, GPUDeviceConfig]), nullable=True
+        ),
+    )
+
     state: WorkerStateEnum = WorkerStateEnum.NOT_READY
     heartbeat_time: Optional[datetime] = Field(
         sa_column=Column(UTCDateTime), default=None
@@ -447,8 +529,8 @@ class WorkerBase(WorkerCreate):
         if self.state == WorkerStateEnum.NOT_READY and self.state_message is not None:
             return
 
-        is_not_ready_flag, last_heartbeat_str = is_offline(
-            self.heartbeat_time,
+        is_not_ready_flag, last_heartbeat_str = is_heartbeat_offline(
+            self,
             envs.WORKER_HEARTBEAT_GRACE_PERIOD,
             datetime.now(timezone.utc),
         )
@@ -625,15 +707,40 @@ class WorkerPublic(
     updated_at: datetime
     me: Optional[bool] = None  # Indicates if the worker is the current worker
     provision_progress: Optional[str] = None  # Indicates the provisioning progress
+    cluster_kv_transfer_ifname: Optional[str] = Field(
+        default=None,
+        description=(
+            "Cluster KV transfer interface default. Populated when an "
+            "authenticated Worker reads its own record with GET "
+            "/v2/workers/{id}. Null when unset or in other responses."
+        ),
+    )
 
+    status: Optional[WorkerPublicStatus] = None
+    gpu_device_configs: Optional[Dict[str, GPUDeviceConfig]] = Field(
+        default=None, exclude=True
+    )
     worker_uuid: Optional[str] = Field(default=None, exclude=True)
     machine_id: Optional[str] = Field(default=None, exclude=True)
+
+    @model_validator(mode="after")
+    def _merge_gpu_device_configs(self) -> "WorkerPublic":
+        if (
+            self.gpu_device_configs is not None
+            and self.status is not None
+            and self.status.gpu_devices
+        ):
+            from gpustack.utils.gpu_config import apply_gpu_configs_to_status_model
+
+            apply_gpu_configs_to_status_model(self.status, self.gpu_device_configs)
+        return self
 
 
 class WorkerRegistrationPublic(WorkerPublic):
     token: str
     worker_uuid: str
     worker_config: Optional["PredefinedConfigNoDefaults"] = None
+    trace_proxy_enabled: bool = False
 
 
 WorkersPublic = PaginatedList[WorkerPublic]

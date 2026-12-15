@@ -24,13 +24,21 @@ docker run -d --name gpustack-worker \
   ... \
   gpustack/gpustack:vx.y.z \
   --server-url http://your_gpustack_server_url \
-  --token your_worker_token \
+  --token your_cluster_registration_token \
   --advertise-address your_worker_ip
 ```
 
 !!! tip
 
     You can obtain an up-to-date `docker run` command for the target version from the GPUStack UI: on the `Clusters` page, open the cluster's `Add Worker` step and copy the generated `Run command`.
+
+### Enable Tracing on Existing Docker Workers
+
+With built-in Tempo enabled on the Server, upgraded Docker Workers automatically forward traces through the authenticated Server API without exposing port `4317`. Built-in Tempo requires mutual TLS between the Server and Tempo.
+
+To switch to an external receiver, first recreate the Server container with `GPUSTACK_TRACE_OTLP_ENDPOINT=<server-reachable-host>:<port>` and leave `GPUSTACK_TRACE_INGEST_URL` unset. Then recreate each Worker container with `-e GPUSTACK_TRACE_OTLP_ENDPOINT=<worker-reachable-host>:<port>`, keeping its existing Worker name and data volume to preserve its identity.
+
+Restart existing model instances after upgrading so they receive instance-scoped trace credentials.
 
 ## Kubernetes Cluster
 
@@ -42,6 +50,8 @@ Workers in a Kubernetes cluster are deployed as DaemonSets, managed by the GPUSt
 4. Run the command in an environment where `kubectl` is installed and `kubeconfig` is configured for the target cluster. This re-applies the updated manifests, and the Operator rolls the worker DaemonSets to the new version.
 
 Once the worker pods reach `Ready`, the cluster is running the new version.
+
+For a Worker-only Helm release, reapply the generated registration configuration or set `tracing.endpoint` to the receiver address that the Workers and inference containers can reach. Configure log export separately through `logging.endpoint`. See [Configure Helm](../user-guide/observability.md#configure-helm).
 
 ## Cloud Provider Cluster
 

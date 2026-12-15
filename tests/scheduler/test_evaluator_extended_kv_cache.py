@@ -10,8 +10,12 @@ import types
 
 import pytest
 
-from gpustack.scheduler.evaluator import evaluate_local_extended_kv_cache
-from gpustack.schemas.models import ExtendedKVCacheConfig, KVCacheModeEnum
+from gpustack.scheduler.evaluator import (
+    evaluate_environment,
+    evaluate_local_extended_kv_cache,
+)
+from gpustack.schemas.model_evaluations import ModelSpec
+from gpustack.schemas.models import BackendEnum, ExtendedKVCacheConfig, KVCacheModeEnum
 
 
 def _worker(*gpus, name="worker-1"):
@@ -33,6 +37,7 @@ def _worker(*gpus, name="worker-1"):
 
 def _model(extended_kv_cache, backend_version=None, gpu_ids=None):
     return types.SimpleNamespace(
+        backend=BackendEnum.VLLM,
         extended_kv_cache=extended_kv_cache,
         backend_version=backend_version,
         gpu_selector=(
@@ -195,3 +200,57 @@ def test_pd_advisory_engine_range_keeps_accelerator_incompatibility():
     )
     assert "310P" in message
     assert "0.21.0" not in message
+
+
+@pytest.mark.asyncio
+async def test_local_cache_evaluation_uses_the_independent_role_configuration():
+    model = ModelSpec(
+        source="huggingface",
+        huggingface_repo_id="Qwen/Qwen2.5-7B-Instruct",
+        backend=BackendEnum.SGLANG,
+        roles=[
+            {
+                "name": "prefill",
+                "backend": "community-vllm",
+                "backend_version": "0.24.0",
+                "extended_kv_cache": _local(),
+            },
+            {"name": "decode"},
+        ],
+    )
+    backend_families = {"community-vllm": BackendEnum.VLLM}
+
+    compatible, messages = await evaluate_environment(
+        model, [_worker(("ascend", "Ascend310P3"))], backend_families=backend_families
+    )
+
+    assert not compatible
+    assert "310P" in messages[0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "version", [None, "nightly", "0.20.0", "0.23.0-custom", "26.0.0"]
+)
+@pytest.mark.parametrize(
+    "arch,supported", [("Ascend910B3", True), ("Ascend310P3", False)]
+)
+async def test_local_cache_evaluation_uses_independent_hardware_not_version_key(
+    version, arch, supported
+):
+    model = ModelSpec(
+        source="huggingface",
+        huggingface_repo_id="Qwen/Qwen2.5-7B-Instruct",
+        backend="community-vllm",
+        backend_version=version,
+        extended_kv_cache=_local(),
+    )
+    backend_families = {"community-vllm": BackendEnum.VLLM}
+
+    compatible, messages = await evaluate_environment(
+        model, [_worker(("ascend", arch))], backend_families=backend_families
+    )
+
+    assert compatible is supported
+    if not supported:
+        assert "310P" in messages[0]

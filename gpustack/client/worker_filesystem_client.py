@@ -1,6 +1,6 @@
 import json
 import logging
-from typing import Dict
+from typing import Dict, Optional
 
 import aiohttp
 from gpustack.schemas.filesystem import FileExistsResponse
@@ -47,18 +47,21 @@ class WorkerFilesystemClient:
         self,
         worker: Worker,
         path: str,
-    ) -> Dict:
+        *,
+        missing_ok: bool = False,
+    ) -> Optional[Dict]:
         """
         Read and parse a config file on a worker.
 
         Args:
             worker: The worker to query
             path: The file path to read
+            missing_ok: Return None for a confirmed missing file (HTTP 404).
 
         Returns:
             Parsed config as dict
         """
-        _, body = await request_to_worker(
+        response, body = await request_to_worker(
             worker=worker,
             method="GET",
             path="files/model-config",
@@ -66,7 +69,12 @@ class WorkerFilesystemClient:
             no_proxy_client=self._http_client_no_proxy,
             params={"path": path},
             timeout=aiohttp.ClientTimeout(total=_TIMEOUT, sock_connect=5),
+            raise_on_error=not missing_ok,
         )
+        if missing_ok:
+            if response.status == 404:
+                return None
+            response.raise_for_status()
         return json.loads(body)
 
     async def path_exists(
@@ -120,6 +128,48 @@ class WorkerFilesystemClient:
             timeout=aiohttp.ClientTimeout(total=_TIMEOUT, sock_connect=5),
         )
         return json.loads(body).get("size", 0)
+
+    async def read_safetensors_tensors(
+        self,
+        worker: Worker,
+        path: str,
+        marker: Optional[str] = None,
+        *,
+        pattern: Optional[str] = None,
+        require_index: bool = False,
+    ) -> Dict[str, Dict]:
+        """
+        Read the dtype and data_offsets of matching weight tensors on a worker.
+
+        Args:
+            worker: The worker to query
+            path: The model directory path
+            marker: Substring of the dot-prefixed tensor names to match
+            pattern: Regular expression matching tensor names
+            require_index: Only scan shards selected by a valid root safetensors index
+
+        Returns:
+            Tensor names mapped to their dtype and data_offsets
+        """
+        params = {"path": path}
+        if pattern is not None:
+            params["pattern"] = pattern
+        elif marker is not None:
+            params["marker"] = marker
+        else:
+            raise ValueError("Either marker or pattern must be specified")
+        if require_index:
+            params["require_index"] = "true"
+        _, body = await request_to_worker(
+            worker=worker,
+            method="GET",
+            path="files/safetensors-tensors",
+            proxy_client=self._http_client,
+            no_proxy_client=self._http_client_no_proxy,
+            params=params,
+            timeout=aiohttp.ClientTimeout(total=_TIMEOUT, sock_connect=5),
+        )
+        return json.loads(body)
 
     async def parse_gguf(
         self,

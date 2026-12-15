@@ -2,6 +2,9 @@ from unittest.mock import MagicMock
 
 from gpustack.gateway import transformer_plugin
 from gpustack.gateway.client.networking_istio_io_v1alpha3_api import (
+    DEFAULT_MAX_INTERNAL_REDIRECTS,
+    LB_REJECTION_HEADER,
+    LB_REJECTION_REASONS,
     get_4xx_5xx_fallback_value,
     get_ingress_fallback_envoyfilter,
 )
@@ -9,7 +12,6 @@ from gpustack.gateway.utils import (
     gpustack_fallback_path_header,
     gpustack_original_path_header,
 )
-
 
 FALLBACK_PATH_VALUE_EXPR = f"%REQ({gpustack_original_path_header.upper()})%"
 
@@ -35,6 +37,9 @@ def test_get_4xx_5xx_fallback_value_default():
     assert policy["use_original_request_uri"] is True
     assert policy["use_original_request_body"] is True
     assert policy["keep_original_response_code"] is False
+    # Connection failures (UC/UF) and timeouts (UT) are Envoy-synthesised
+    # 503/504 too and must still re-select; the plugin's own rejection is
+    # singled out by header in the predicate, not by this switch.
     assert policy["only_redirect_upstream_code"] is False
     assert policy["max_internal_redirects"] == 10
 
@@ -50,15 +55,59 @@ def test_get_4xx_5xx_fallback_value_default():
     assert policy["request_headers_to_add"] == [expected_header]
     assert policy["response_headers_to_add"] == [expected_header]
 
-    # Trigger condition: fall back on any 4xx / 5xx response.
+    # Trigger condition: any 4xx / 5xx response, AND not the LB plugin's own
+    # rejection. The reasons are enumerated with exact matches: a presence
+    # regex needs an empty google_re2 message that the TypedStruct path
+    # drops, and the gateway NACKs it.
     matcher = value["typed_per_filter_config"]["envoy.filters.http.custom_response"][
         "value"
     ]["custom_response_matcher"]["matcher_list"]["matchers"][0]
+    status_or, not_lb = matcher["predicate"]["and_matcher"]["predicate"]
     classes = sorted(
         p["single_predicate"]["value_match"]["exact"]
-        for p in matcher["predicate"]["or_matcher"]["predicate"]
+        for p in status_or["or_matcher"]["predicate"]
     )
     assert classes == ["4xx", "5xx"]
+    assert set(not_lb) == {"not_matcher"}
+    rejection_values = sorted(
+        p["single_predicate"]["value_match"]["exact"]
+        for p in not_lb["not_matcher"]["or_matcher"]["predicate"]
+    )
+    assert rejection_values == sorted(LB_REJECTION_REASONS)
+    # A video follow-up whose pinned instance is gone is final too: model
+    # routes of the video category carry such pins, and re-entering would
+    # only miss the pin again.
+    assert "pin_miss" in rejection_values
+    for p in not_lb["not_matcher"]["or_matcher"]["predicate"]:
+        typed = p["single_predicate"]["input"]["typed_config"]
+        assert typed == {
+            "@type": "type.googleapis.com/envoy.type.matcher.v3.HttpResponseHeaderMatchInput",
+            "header_name": LB_REJECTION_HEADER,
+        }
+        assert typed["header_name"] == "x-gpustack-lb-reject"
+
+
+def test_get_4xx_5xx_fallback_value_max_internal_redirects():
+    # The budget is the deployment default unless the route says otherwise,
+    # and it threads through the EnvoyFilter builder unchanged.
+    default_policy = _redirect_policy(
+        get_4xx_5xx_fallback_value("ai-route-route-41.internal")
+    )
+    assert default_policy["max_internal_redirects"] == DEFAULT_MAX_INTERNAL_REDIRECTS
+
+    value = get_4xx_5xx_fallback_value(
+        "ai-route-route-41.internal", max_internal_redirects=3
+    )
+    assert _redirect_policy(value)["max_internal_redirects"] == 3
+
+    filter = get_ingress_fallback_envoyfilter(
+        ingress_name="ai-route-route-41.internal",
+        namespace="higress-system",
+        max_internal_redirects=3,
+    )
+    policy = _redirect_policy(filter.spec.configPatches[0].patch.value)
+    assert policy["max_internal_redirects"] == 3
+    assert policy["only_redirect_upstream_code"] is False
 
 
 def test_get_4xx_5xx_fallback_value_with_extra_req_headers():

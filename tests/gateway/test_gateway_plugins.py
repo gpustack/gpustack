@@ -1,5 +1,6 @@
 import pytest
 import logging
+import re
 from pathlib import Path
 from urllib.parse import urlparse
 from urllib.request import url2pathname
@@ -26,9 +27,20 @@ from gpustack.gateway import (
     ai_statistics_override,
     ai_statistics_plugin,
     ext_auth_plugin,
+    generic_proxy_router_plugin,
+    generic_proxy_router_spec_diff,
+    generic_proxy_router_override,
+    model_pre_route_plugin,
+    token_estimation_config,
     transformer_plugin,
 )
 from gpustack.gateway.ext_auth import ext_auth_override
+from gpustack.gateway.utils import (
+    async_video_regexes,
+    fallback_ingress_name,
+    model_route_ingress_name,
+    model_route_ingress_prefix,
+)
 
 
 def _manifest_suffix(name: str) -> str:
@@ -635,6 +647,214 @@ class TestExtAuthPluginOverrides:
             self._ext_auth(
                 {"gpustack-ext-auth": {"config": {"local_auth": {"enable": False}}}}
             )
+
+
+class TestSetHeaderPreRouteVideo:
+    """The pre-route plugin writes X-GPUStack-Model-Instance only on paths
+    its suffix or prefix list matches; a Worker in WORKER/TUNNEL proxy mode
+    needs that header to pick the local inference port. Mirror the plugin's
+    match (``HasSuffix`` over ``enableOnPathSuffix``, ``HasPrefix`` over
+    ``enableOnPathPrefix``) so every video request reaches the engine."""
+
+    def _spec(self):
+        return model_pre_route_plugin(cfg=make_cfg("http://127.0.0.1:30080"))[1]
+
+    def _enabled(self, path):
+        config = self._spec().defaultConfig
+        return path.endswith(tuple(config["enableOnPathSuffix"])) or path.startswith(
+            tuple(config["enableOnPathPrefix"])
+        )
+
+    @pytest.mark.parametrize(
+        "path",
+        [
+            "/v1/videos",
+            "/model/proxy/2/v1/videos",
+            "/v1/videos/gpustack_2-7_video_abc",
+            "/v1/videos/video_abc",
+            "/v1/videos/video_abc/content",
+        ],
+    )
+    def test_every_video_request_carries_the_instance_header(self, path):
+        assert self._enabled(path)
+
+    def test_the_follow_ups_are_a_prefix_not_a_suffix(self):
+        # "/v1/videos" as a suffix stops at the endpoint; the job id follows it.
+        assert not "/v1/videos/video_abc".endswith("/v1/videos")
+        assert "/v1/videos/" in self._spec().defaultConfig["enableOnPathPrefix"]
+
+
+class TestGenericProxyRouterVideo:
+    """Self-routing asynchronous video job IDs. The router wraps a create's
+    response ``id`` with the route and the serving instance and resolves a
+    follow-up's id back into a model, a native path and an instance pin; the
+    Server cannot do either for traffic that rides the model ingress, since
+    the follow-ups carry no model name."""
+
+    def _spec(self):
+        cfg = make_cfg("http://127.0.0.1:30080")
+        return generic_proxy_router_plugin(cfg=cfg)[1]
+
+    def test_renders_the_video_regexes_with_their_route_name_prefix(self):
+        # The plugin rejects one key without the other; both come from here.
+        spec = self._spec()
+        assert spec.defaultConfig["videoRegexes"] == async_video_regexes
+        assert spec.defaultConfig["videoIdRewriteOnRouteNamePrefix"] == [
+            model_route_ingress_prefix
+        ]
+
+    def test_route_name_prefix_is_the_model_route_ingress_prefix(self):
+        # Envoy names a route after its ingress; the digits after the prefix
+        # are the route id the wrapped id carries and the plugin looks up in
+        # aliasNameMapping.
+        assert model_route_ingress_prefix == "ai-route-route-"
+        assert re.fullmatch(
+            re.escape(model_route_ingress_prefix) + r"[0-9]+(\.fallback)?\.internal",
+            model_route_ingress_name(12),
+        )
+        assert re.fullmatch(
+            re.escape(model_route_ingress_prefix) + r"[0-9]+(\.fallback)?\.internal",
+            fallback_ingress_name(model_route_ingress_name(12)),
+        )
+
+    def test_video_paths_are_body_driven_too(self):
+        # The create has no regex: it is an ordinary model request whose
+        # body names the route, which is what ``enableOnPathSuffix`` gates.
+        suffixes = self._spec().defaultConfig["enableOnPathSuffix"]
+        assert "/v1/videos" in suffixes
+        assert "/v1/videos/sync" in suffixes
+
+    def test_init_diff_refreshes_the_video_keys_from_the_factory(self):
+        # Not on the preserve list: a stale or hand-edited value on the live
+        # CR is replaced on the next start, unlike aliasNameMapping.
+        live = self._spec()
+        live.defaultConfig = {
+            **live.defaultConfig,
+            "videoRegexes": [{"regex": "stale", "path": "stale"}],
+            "videoIdRewriteOnRouteNamePrefix": ["stale-"],
+        }
+        result = generic_proxy_router_spec_diff(live, self._spec())
+        assert result.defaultConfig["videoRegexes"] == async_video_regexes
+        assert result.defaultConfig["videoIdRewriteOnRouteNamePrefix"] == [
+            model_route_ingress_prefix
+        ]
+
+
+class TestGenericProxyRouterOverride:
+    """``gateway_plugin.gpustack-generic-proxy-router.config``: the one block
+    an operator may set on the router's deployment-level defaultConfig, the
+    token measurement behind the LB plugin's contextTokens / hasImage group
+    conditions."""
+
+    ROUTER = "gpustack-generic-proxy-router"
+
+    def _default_config(self, config):
+        cfg = make_cfg("http://127.0.0.1:30080", {self.ROUTER: {"config": config}})
+        return generic_proxy_router_plugin(cfg=cfg)[1].defaultConfig
+
+    def test_no_config_renders_no_block(self):
+        # Absent leaves the plugin's defaults, which is measurement ON: a
+        # route's contextTokens / hasImage group works with nothing set here.
+        # The block is only for tuning or turning it off.
+        assert "tokenEstimation" not in self._default_config({})
+
+    def test_an_empty_block_is_the_plugin_default_spelt_out(self):
+        # Renders as {}, which the plugin reads the same as absent: on with
+        # its defaults. Kept distinct from "not configured" so a reconcile
+        # never flips an operator's explicit block.
+        block = self._default_config({"tokenEstimation": {}})["tokenEstimation"]
+        assert block == {}
+
+    @pytest.mark.parametrize(
+        "config, rendered",
+        [
+            ({"tokenEstimation": None}, None),
+            ({"tokenEstimation": {"encoding": None}}, {"encoding": None}),
+        ],
+    )
+    def test_the_off_switch_reaches_the_plugin_as_a_null(self, config, rendered):
+        # Both spellings are the plugin's off switch. A null must survive the
+        # render: dropped, it would read as "unset", which is measurement on.
+        assert self._default_config(config)["tokenEstimation"] == rendered
+
+    def test_encoding_set_leaves_no_null_behind(self):
+        # Unset keys stay out of the block; only an explicit null is one.
+        block = self._default_config({"tokenEstimation": {"ratio": 1.2}})[
+            "tokenEstimation"
+        ]
+        assert block == {"ratio": 1.2}
+
+    def test_the_block_rides_into_default_config_under_the_plugin_key(self):
+        # Operator YAML writes the plugin's own camelCase names; the snake_case
+        # aliases are accepted too. None keys stay out so the plugin default
+        # governs rather than an explicit null.
+        default_config = self._default_config(
+            {
+                "tokenEstimation": {
+                    "bufferPathDriven": True,
+                    "ratio": 1.1,
+                    "maxBodyBytes": 2097152,
+                }
+            }
+        )
+        assert default_config["tokenEstimation"] == {
+            "bufferPathDriven": True,
+            "ratio": 1.1,
+            "maxBodyBytes": 2097152,
+        }
+
+    @pytest.mark.parametrize(
+        "bad",
+        [
+            {"enableOnPathSuffix": ["/v1/x"]},
+            {"tokenEstimation": {"ratio": 0}},
+            {"tokenEstimation": {"ratio": -1}},
+            # YAML's ``.inf`` parses as a float; a non-finite ratio must not
+            # reach the CR.
+            {"tokenEstimation": {"ratio": float("inf")}},
+            {"tokenEstimation": {"encoding": "cl100k_base"}},
+            {"tokenEstimation": {"maxBodyBytes": 0}},
+            {"tokenEstimation": {"bufferPathDriven": "yes"}},
+            {"tokenEstimation": {"unknownKnob": 1}},
+        ],
+    )
+    def test_unknown_or_invalid_fields_fail_loudly(self, bad):
+        # Mirrors the plugin's own parse errors; a typo'd knob must not be
+        # ignored into "measurement off".
+        with pytest.raises(ValueError):
+            self._default_config(bad)
+
+    def test_invalid_fields_error_carries_no_rejected_values(self):
+        # Startup logs the exception with its chain, and the pydantic error
+        # embeds the rejected input: only the field locations survive into
+        # the raised error, and the pydantic error is not its cause.
+        with pytest.raises(ValueError) as excinfo:
+            generic_proxy_router_override(
+                make_cfg(
+                    "http://127.0.0.1:30080",
+                    {
+                        self.ROUTER: {
+                            "config": {"tokenEstimation": {"encoding": "cl100k_base"}}
+                        }
+                    },
+                )
+            )
+        assert excinfo.value.__cause__ is None
+        assert "cl100k_base" not in str(excinfo.value)
+        assert "tokenEstimation.encoding" in str(excinfo.value)
+
+    def test_a_none_cfg_and_a_cfg_without_the_entry_agree(self):
+        # Both are "unset": nothing rendered, and the plugin's default (on)
+        # governs -- not an explicit null, which would turn it off.
+        assert token_estimation_config(None) == {}
+        assert token_estimation_config(make_cfg("http://127.0.0.1:30080")) == {}
+        assert generic_proxy_router_override(None).token_estimation is None
+        assert token_estimation_config(
+            make_cfg(
+                "http://127.0.0.1:30080",
+                {self.ROUTER: {"config": {"tokenEstimation": None}}},
+            )
+        ) == {"tokenEstimation": None}
 
 
 class TestDeprecatedGatewayEnvs:

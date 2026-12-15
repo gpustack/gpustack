@@ -30,7 +30,8 @@ GPUStack サーバーは状態を SQL データベースに保存します。サ
 
 !!! note
 
-    openGauss は PostgreSQL、OceanBase は MySQL と互換性があるため、URL スキームにはそれぞれ `postgresql://` と `mysql://` を使用します。
+    - openGauss は PostgreSQL、OceanBase は MySQL と互換性があるため、URL スキームにはそれぞれ `postgresql://` と `mysql://` を使用します。
+    - openGauss を使用する場合、デフォルトの `sha256` 専用パスワード形式（`password_encryption_type = 2`）はサポートされていないため、データベースロールを作成または更新する前に `password_encryption_type = 1`（推奨）または `0` を設定してください。
 
 設定例は、[外部データベースの使用](installation.md#using-an-external-database)をご覧ください。
 

@@ -6,12 +6,48 @@ Subscribers use this cache to store the previous state and detect what fields ch
 """
 
 import logging
-from typing import Any, Dict, Generic, Optional, Tuple, TypeVar
+from typing import Any, Dict, Generic, NamedTuple, Optional, Tuple, TypeVar
 from cachetools import LRUCache
+
+from gpustack.server.coordinator.base import event_field
 
 logger = logging.getLogger(__name__)
 
 T = TypeVar("T")
+
+
+class ListDelta(NamedTuple):
+    """Membership changes keyed by row ID. The wire representation is a pair of lists."""
+
+    removed: list
+    added: list
+
+    @classmethod
+    def between(cls, old_list: list, new_list: list) -> Optional["ListDelta"]:
+        """Return a ``(removed, added)`` delta between two relationship lists.
+
+        Elements are keyed by ``.id`` (attribute) or ``["id"]`` (dict). If any
+        element is keyless, fall back to whole-list equality and emit an empty
+        delta to signal a change without trying to attribute add/remove.
+
+        Returns None when the lists are equivalent (no change).
+        """
+
+        old_keys = [event_field(row, "id") for row in old_list]
+        new_keys = [event_field(row, "id") for row in new_list]
+
+        if any(k is None for k in old_keys) or any(k is None for k in new_keys):
+            # Keyless elements — can't reliably attribute add/remove.
+            return None if old_list == new_list else cls([], [])
+
+        old_set = set(old_keys)
+        new_set = set(new_keys)
+        if old_set == new_set:
+            return None
+
+        removed = [o for o, k in zip(old_list, old_keys) if k not in new_set]
+        added = [n for n, k in zip(new_list, new_keys) if k not in old_set]
+        return cls(removed, added)
 
 
 class ChangeDetector(Generic[T]):
@@ -91,7 +127,7 @@ class ChangeDetector(Generic[T]):
                 if isinstance(old_val, list) or isinstance(new_val, list):
                     old_list = old_val if isinstance(old_val, list) else []
                     new_list = new_val if isinstance(new_val, list) else []
-                    diff = self._list_diff(old_list, new_list)
+                    diff = ListDelta.between(old_list, new_list)
                     if diff is not None:
                         changed_fields[field_name] = diff
                     continue
@@ -105,42 +141,6 @@ class ChangeDetector(Generic[T]):
                 continue
 
         return changed_fields
-
-    @staticmethod
-    def _list_diff(old_list: list, new_list: list) -> Optional[Tuple[list, list]]:
-        """Return a ``(removed, added)`` delta between two relationship lists.
-
-        Elements are keyed by ``.id`` (attribute) or ``["id"]`` (dict). If any
-        element is keyless, fall back to whole-list equality and emit an empty
-        delta to signal a change without trying to attribute add/remove.
-
-        Returns None when the lists are equivalent (no change).
-        """
-
-        def key_of(item: Any) -> Any:
-            if item is None:
-                return None
-            if hasattr(item, "id"):
-                return getattr(item, "id")
-            if isinstance(item, dict):
-                return item.get("id")
-            return None
-
-        old_keys = [key_of(o) for o in old_list]
-        new_keys = [key_of(n) for n in new_list]
-
-        if any(k is None for k in old_keys) or any(k is None for k in new_keys):
-            # Keyless elements — can't reliably attribute add/remove.
-            return None if old_list == new_list else ([], [])
-
-        old_set = set(old_keys)
-        new_set = set(new_keys)
-        if old_set == new_set:
-            return None
-
-        removed = [o for o, k in zip(old_list, old_keys) if k not in new_set]
-        added = [n for n, k in zip(new_list, new_keys) if k not in old_set]
-        return (removed, added)
 
 
 class EventCacheManager:

@@ -10,6 +10,7 @@ holds no weights.
 import json
 from types import SimpleNamespace
 from unittest.mock import Mock
+from urllib.parse import parse_qsl, urlsplit
 
 import pytest
 
@@ -403,6 +404,84 @@ def test_request_model_name_comes_from_the_target(
 
     assert args[args.index("--model") + 1] == expected_model_name
     assert benchmark.model_name == "renamed-model"
+
+
+@pytest.mark.parametrize(
+    "target_mode,backend,expect_skip_validation",
+    [
+        (BenchmarkTargetModeEnum.INSTANCE, "MindIE-Motor", True),
+        (BenchmarkTargetModeEnum.INSTANCE, "mindie-motor", True),
+        (BenchmarkTargetModeEnum.INSTANCE, "vLLM", False),
+        (BenchmarkTargetModeEnum.INSTANCE, "SGLang", False),
+        (BenchmarkTargetModeEnum.INSTANCE, None, False),
+        (BenchmarkTargetModeEnum.ROUTE, "MindIE-Motor", False),
+    ],
+)
+def test_instance_mode_skips_health_validation_for_mindie_motor(
+    config, monkeypatch, target_mode, backend, expect_skip_validation
+):
+    monkeypatch.setattr(runner_module, "setup_logging", Mock())
+    monkeypatch.setattr(runner_module, "setup_runtime_logging", Mock())
+    monkeypatch.setattr(runner_module, "read_worker_token", lambda _: "token")
+    benchmark = (
+        TestRouteModeAimsAtTheDeployment()
+        ._runner(mode=target_mode, route_name="org1/qwen")
+        ._benchmark
+    )
+    benchmark.model_instance_name = "router"
+    benchmark.worker_id = 12
+    endpoint_data = _snapshot("router", worker_id=13, path=None).model_dump()
+    endpoint_data["role"] = "router"
+    endpoint_data["backend"] = backend
+    placement_data = _snapshot("decode", worker_id=12, path="/cache/qwen3").model_dump()
+    benchmark.snapshot = BenchmarkSnapshot(
+        instances={
+            "router": ModelInstanceSnapshot.model_validate(endpoint_data),
+            "decode": ModelInstanceSnapshot.model_validate(placement_data),
+        },
+        route_name="org1/qwen",
+        gateway_url="https://cluster-gateway.example",
+    )
+
+    runner = BenchmarkRunner(
+        clientset=SimpleNamespace(base_url="http://10.0.0.9:9091"),
+        benchmark=benchmark,
+        cfg=config,
+    )
+    args = runner._build_command_args()
+    backend_kwargs = json.loads(args[args.index("--backend-kwargs") + 1])
+
+    if expect_skip_validation:
+        assert backend_kwargs["validate_backend"] is False
+    else:
+        assert "validate_backend" not in backend_kwargs
+    if target_mode == BenchmarkTargetModeEnum.ROUTE:
+        assert backend_kwargs["api_routes"] == {"/health": "healthz"}
+
+
+@pytest.mark.parametrize('run_id', ['execution-a', 'execution &x=#?+/%', None])
+def test_progress_url_carries_only_the_execution_identity(config, monkeypatch, run_id):
+    monkeypatch.setattr(runner_module, 'setup_logging', Mock())
+    monkeypatch.setattr(runner_module, 'setup_runtime_logging', Mock())
+    monkeypatch.setattr(runner_module, 'read_worker_token', lambda _: 'token')
+    endpoint = _snapshot('decode', worker_id=12, path='/cache/qwen3')
+    runner = BenchmarkRunner(
+        clientset=SimpleNamespace(base_url='http://server/gpustack/'),
+        benchmark=_benchmark(
+            worker_id=12,
+            members=[endpoint],
+            model_instance_name='decode',
+            run_id=run_id,
+        ),
+        cfg=config,
+    )
+
+    progress = urlsplit(runner._api_url)
+    assert progress.path == '/gpustack/v2/benchmarks/1/state'
+    assert progress.fragment == ''
+    assert parse_qsl(progress.query) == (
+        [('run_id', run_id)] if run_id is not None else []
+    )
 
 
 # ── warmup / cooldown: which axis gets trimmed ───────────────────────────────

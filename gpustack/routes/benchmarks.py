@@ -1,25 +1,30 @@
 from sqlmodel import col
+import asyncio
+import logging
 import math
 import re
 import yaml
+from collections import defaultdict
 from datetime import datetime, timedelta, timezone
-from typing import Dict, List, Optional, Sequence
+from typing import Annotated, Dict, List, Optional, Sequence
 from urllib.parse import urlparse
-import aiohttp
-from fastapi import APIRouter, Depends, Query, Request, status
+from uuid import uuid4
+from fastapi import APIRouter, Depends, Query, Request
 from fastapi.responses import (
     PlainTextResponse,
     RedirectResponse,
     StreamingResponse,
 )
 from sqlmodel import func, or_
-from gpustack import envs
 from gpustack.api.streaming import tenant_streaming
 from gpustack.api.exceptions import (
     AlreadyExistsException,
     InternalServerErrorException,
+    InvalidException,
     NotFoundException,
     BadRequestException,
+    ConflictException,
+    HTTPException,
 )
 from gpustack.api.responses import StreamingResponseWithStatusCode
 from gpustack.api.tenant import (
@@ -38,7 +43,7 @@ from gpustack.schemas.models import (
     RoleNameEnum,
     is_audio_model,
     is_embedding_model,
-    is_image_model,
+    is_image_or_video_model,
     is_reranker_model,
     servable_instances,
 )
@@ -49,7 +54,11 @@ from gpustack.schemas.model_routes import (
     TargetStateEnum,
     effective_route_name,
 )
-from gpustack.schemas.principals import Principal, platform_principal_id
+from gpustack.schemas.principals import (
+    Principal,
+    PrincipalType,
+    platform_principal_id,
+)
 from gpustack.schemas.workers import Worker
 from gpustack.config.config import get_global_config
 from gpustack.routes.clusters import get_server_url
@@ -57,13 +66,19 @@ from gpustack.server.db import async_session
 from gpustack.server.deps import SessionDep, TenantContextDep
 from gpustack.schemas.benchmark import (
     BenchmarkTargetModeEnum,
-    DATASET_RANDOM,
+    DATASET_IMAGE_TEXT,
     DATASET_SEED_MAX,
     DATASET_SEED_MIN,
     DATASET_SHAREGPT,
+    MAX_BENCHMARK_RESULT_POINTS,
     SLO_THRESHOLDS,
+    SYNTHETIC_DATASETS,
     Benchmark,
+    BenchmarkConfig,
+    BenchmarkConfigBase,
     BenchmarkCreate,
+    BenchmarkImport,
+    BenchmarkTargetReference,
     BenchmarkFullPublic,
     BenchmarkListParams,
     BenchmarkLoadTypeEnum,
@@ -83,7 +98,13 @@ from gpustack.schemas.benchmark import (
 from gpustack.server.services import (
     WorkerService,
 )
-from gpustack.server.worker_request import stream_to_worker, request_to_worker
+from gpustack.server.worker_request import (
+    build_log_stream_timeout,
+    format_log_stream_exception,
+    request_to_worker,
+    stream_to_worker,
+)
+from gpustack.utils.envs import is_reserved_benchmark_env_key, sanitize_env
 from gpustack.utils.gpu import summary_gpu_snapshots
 from gpustack.utils.grafana import (
     build_model_dashboard_url,
@@ -94,21 +115,53 @@ from gpustack.utils.snapshot import (
     create_worker_snapshot,
 )
 from gpustack.worker.logs import LogOptionsDep
+from gpustack.schemas.benchmark_monitoring import (
+    BenchmarkModelMetrics,
+    BenchmarkMonitoringContext,
+    BenchmarkResourceMetrics,
+    BenchmarkObservationStorage,
+    BenchmarkArchiveQueryCapabilities,
+)
+from gpustack.monitoring.archive import (
+    archive_status,
+    ACTIVE_BENCHMARK_STATES,
+    archive_content_changed,
+    delete_archive,
+    enroll_archive,
+    update_archive_snapshot,
+    read_archive_context,
+    read_archive_metrics,
+    read_archive_phase_observations,
+    read_archive_resources,
+    retry_archive,
+)
+from gpustack.monitoring.benchmark_access import (
+    assert_benchmark_monitoring_visible,
+    require_benchmark_monitoring_user,
+)
+from gpustack.server.benchmark_run_identity import assert_benchmark_run
+from gpustack.schemas.model_metrics import MetricRole, MetricSection, MetricView
+from gpustack.monitoring.benchmarks import (
+    capture_benchmark_run,
+    collect_benchmark_model_metrics,
+    collect_benchmark_resource_metrics,
+    load_benchmark_history,
+    verify_benchmark_run,
+)
+from sqlalchemy.exc import IntegrityError, StatementError
 from sqlalchemy.orm import defer
+
+logger = logging.getLogger(__name__)
 
 MAX_EXPORT_RECORDS = 20
 MIN_STAGE_REQUEST_RATE = 0.001
-# Upper bound on the per-point grid a single benchmark may upload. The ramp's own
-# budget is max_points and a manual stage list is user-sized, so this sits far
-# above any real curve — it exists so a malformed upload is rejected at the
-# boundary instead of turning into an unbounded write.
-MAX_BENCHMARK_RESULT_POINTS = 500
 BENCHMARK_EXPORT_FIELD_ORDER = [
     "name",
     "model_name",
     "model_instance_name",
     "profile",
     "dataset_name",
+    "dataset_image",
     "request_rate",
     "total_requests",
     "dataset_input_tokens",
@@ -355,6 +408,296 @@ async def get_benchmark(
     return benchmark
 
 
+async def _monitoring_benchmark(session, ctx, id):
+    require_benchmark_monitoring_user(ctx)
+    benchmark = await Benchmark.one_by_id(session, id)
+    assert_benchmark_monitoring_visible(ctx, benchmark)
+    return benchmark
+
+
+ContentVersion = Annotated[Optional[str], Query(max_length=64)]
+
+
+def _prefer_archive(benchmark, content_version):
+    return content_version is not None or benchmark.state not in ACTIVE_BENCHMARK_STATES
+
+
+def _assert_live(benchmark, run_id, content_version):
+    if run_id is not None:
+        assert_benchmark_run(benchmark, run_id)
+    if content_version is not None:
+        raise archive_content_changed()
+
+
+async def _live_archive_status(session, ctx, benchmark, run_id):
+    if benchmark.run_id is None:
+        return None
+    return await archive_status(session, ctx, benchmark, run_id=run_id)
+
+
+def _live_observation(response, state):
+    if state is not None:
+        response.observation_storage = BenchmarkObservationStorage(
+            source='live',
+            run_id=state['run_id'],
+            archive_state=state['state'],
+            captured_until=state.get('captured_until'),
+            last_error=state.get('last_error'),
+            compressed_bytes=state.get('compressed_bytes'),
+            sealed=state.get('sealed', False),
+            capture_complete=state.get('capture_complete', False),
+            data_coverage=state.get('data_coverage', 'partial'),
+            expires_at=state.get('expires_at'),
+            retryable=state.get('retryable', False),
+        )
+        response.query_capabilities = BenchmarkArchiveQueryCapabilities(
+            custom_range_trends=True,
+            custom_range_summary=True,
+            arbitrary_subset_summary=True,
+        )
+    return response
+
+
+@router.get('/{id}/monitoring', response_model=BenchmarkMonitoringContext)
+async def get_benchmark_monitoring(
+    request: Request,
+    session: SessionDep,
+    ctx: TenantContextDep,
+    id: int,
+    run_id: Optional[str] = None,
+    content_version: ContentVersion = None,
+):
+    """Actual phase windows and independently authorized run associations."""
+    benchmark = await _monitoring_benchmark(session, ctx, id)
+    if _prefer_archive(benchmark, content_version):
+        archived = await read_archive_context(
+            session, ctx, benchmark, run_id=run_id, content_version=content_version
+        )
+        if archived is not None:
+            return archived
+    _assert_live(benchmark, run_id, content_version)
+    history = await load_benchmark_history(
+        session,
+        ctx,
+        id,
+        benchmark=benchmark,
+        client=getattr(request.app.state, 'http_client_no_proxy', None),
+    )
+    if not history.context.available and not _prefer_archive(
+        benchmark, content_version
+    ):
+        archived = await read_archive_context(session, ctx, benchmark, run_id=run_id)
+        if archived is not None:
+            return archived
+    state = await _live_archive_status(session, ctx, benchmark, run_id)
+    return _live_observation(history.context, state)
+
+
+@router.get('/{id}/metrics', response_model=BenchmarkModelMetrics)
+async def get_benchmark_model_metrics(
+    request: Request,
+    session: SessionDep,
+    ctx: TenantContextDep,
+    id: int,
+    phase_id: Optional[str] = None,
+    start: Optional[float] = None,
+    end: Optional[float] = None,
+    instance_ids: Optional[str] = None,
+    role: MetricRole = 'all',
+    view: MetricView = 'aggregate',
+    statistic: Annotated[
+        str,
+        Query(pattern=r'^(avg|p50|p95|p99)(,(avg|p50|p95|p99)){0,3}$'),
+    ] = 'avg,p50,p95,p99',
+    section: MetricSection = 'all',
+    run_id: Optional[str] = None,
+    content_version: ContentVersion = None,
+):
+    """Normalized engine observations for the recorded benchmark population."""
+    benchmark = await _monitoring_benchmark(session, ctx, id)
+    if _prefer_archive(benchmark, content_version):
+        archived = await read_archive_metrics(
+            session,
+            ctx,
+            benchmark,
+            phase_id=phase_id,
+            start=start,
+            end=end,
+            instance_ids=instance_ids,
+            role=role,
+            view=view,
+            statistic=statistic,
+            section=section,
+            run_id=run_id,
+            content_version=content_version,
+        )
+        if archived is not None:
+            return archived
+    _assert_live(benchmark, run_id, content_version)
+    client = getattr(request.app.state, 'http_client_no_proxy', None)
+    history = await load_benchmark_history(
+        session, ctx, id, benchmark=benchmark, client=client
+    )
+    response = await collect_benchmark_model_metrics(
+        history,
+        phase_id=phase_id,
+        start=start,
+        end=end,
+        instance_ids=instance_ids,
+        role=role,
+        view=view,
+        statistic=statistic,
+        section=section,
+        client=client,
+    )
+    state = await _live_archive_status(session, ctx, benchmark, run_id)
+    return _live_observation(response, state)
+
+
+@router.get('/{id}/resource-metrics', response_model=BenchmarkResourceMetrics)
+async def get_benchmark_resource_metrics(
+    request: Request,
+    session: SessionDep,
+    ctx: TenantContextDep,
+    id: int,
+    phase_id: Optional[str] = None,
+    start: Optional[float] = None,
+    end: Optional[float] = None,
+    run_id: Optional[str] = None,
+    content_version: ContentVersion = None,
+):
+    """Every visible captured GPU and Worker over the measured interval."""
+    benchmark = await _monitoring_benchmark(session, ctx, id)
+    if _prefer_archive(benchmark, content_version):
+        archived = await read_archive_resources(
+            session,
+            ctx,
+            benchmark,
+            phase_id=phase_id,
+            start=start,
+            end=end,
+            run_id=run_id,
+            content_version=content_version,
+        )
+        if archived is not None:
+            return archived
+    _assert_live(benchmark, run_id, content_version)
+    client = getattr(request.app.state, 'http_client_no_proxy', None)
+    history = await load_benchmark_history(
+        session, ctx, id, benchmark=benchmark, client=client
+    )
+    response = await collect_benchmark_resource_metrics(
+        history,
+        phase_id=phase_id,
+        start=start,
+        end=end,
+        client=client,
+    )
+    state = await _live_archive_status(session, ctx, benchmark, run_id)
+    return _live_observation(response, state)
+
+
+def _phase_ids(value):
+    if value is None:
+        return None
+    phases = list(dict.fromkeys(value.split(',')))
+    if not phases or len(phases) > 50 or any(not p or len(p) > 100 for p in phases):
+        raise BadRequestException(message='Provide between 1 and 50 phase IDs')
+    return phases
+
+
+def _without_series(response):
+    for metric in response.metrics.values():
+        metric.series = []
+    return response
+
+
+@router.get('/{id}/phase-observations')
+async def get_benchmark_phase_observations(
+    request: Request,
+    session: SessionDep,
+    ctx: TenantContextDep,
+    id: int,
+    phase_ids: Annotated[Optional[str], Query(max_length=5050)] = None,
+    run_id: Optional[str] = None,
+    content_version: ContentVersion = None,
+):
+    """Batch exact measured-phase summaries without transferring full curves."""
+    benchmark = await _monitoring_benchmark(session, ctx, id)
+    selected = _phase_ids(phase_ids)
+    if _prefer_archive(benchmark, content_version):
+        archived = await read_archive_phase_observations(
+            session,
+            ctx,
+            benchmark,
+            phase_ids=selected,
+            run_id=run_id,
+            content_version=content_version,
+        )
+        if archived is not None:
+            return archived
+    _assert_live(benchmark, run_id, content_version)
+    client = getattr(request.app.state, 'http_client_no_proxy', None)
+    history = await load_benchmark_history(
+        session, ctx, id, benchmark=benchmark, client=client
+    )
+    phases = {phase.id: phase for phase in history.context.stages}
+    selected = selected if selected is not None else list(phases)
+    if len(selected) > 50:
+        raise BadRequestException(
+            message='Request at most 50 measured phases per batch'
+        )
+    if any(phase not in phases for phase in selected):
+        raise NotFoundException(message='Benchmark phase not found')
+    state = await _live_archive_status(session, ctx, benchmark, run_id)
+    semaphore = asyncio.Semaphore(3)
+
+    async def observe(phase_id):
+        async with semaphore:
+            runtime = await collect_benchmark_model_metrics(
+                history, phase_id=phase_id, view='instances', client=client
+            )
+            resources = await collect_benchmark_resource_metrics(
+                history, phase_id=phase_id, client=client
+            )
+            return phase_id, {
+                'runtime': _live_observation(_without_series(runtime), state),
+                'resources': _live_observation(_without_series(resources), state),
+            }
+
+    return {
+        'run_id': benchmark.run_id,
+        'content_version': None,
+        'phases': dict(await asyncio.gather(*(observe(p) for p in selected))),
+    }
+
+
+@router.get('/{id}/monitoring-archive')
+async def get_benchmark_monitoring_archive(
+    session: SessionDep,
+    ctx: TenantContextDep,
+    id: int,
+    run_id: Optional[str] = None,
+):
+    benchmark = await _monitoring_benchmark(session, ctx, id)
+    return await archive_status(session, ctx, benchmark, run_id=run_id)
+
+
+@router.post('/{id}/monitoring-archive/retry')
+async def retry_benchmark_monitoring_archive(
+    session: SessionDep,
+    ctx: TenantContextDep,
+    id: int,
+    body: Optional[Dict[str, str]] = None,
+    run_id: Optional[str] = None,
+):
+    benchmark = await _monitoring_benchmark(session, ctx, id)
+    submitted = (body or {}).get('run_id', run_id)
+    if run_id is not None and submitted != run_id:
+        raise BadRequestException(message='Conflicting Benchmark execution IDs')
+    return await retry_archive(session, ctx, benchmark, run_id=submitted)
+
+
 # How far either side of a run the dashboard window is opened. A run's row is
 # created before its container is (the image pull alone took ~100s on a first
 # run), and the last write lands as the run reports its final state, so the
@@ -501,6 +844,37 @@ def apply_progress_invariant(
         state_update.progress = benchmark.progress
 
 
+_ENV_KEY_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+
+
+def _validate_env(env: Optional[Dict[str, str]]) -> Optional[Dict[str, str]]:
+    """Validate benchmark environment variables and normalize empty dicts to None."""
+    if not env:
+        return None
+    for key, value in env.items():
+        if not _ENV_KEY_RE.fullmatch(key):
+            raise InvalidException(
+                message=(
+                    f"Invalid environment variable key {key!r}: "
+                    "must match ^[A-Za-z_][A-Za-z0-9_]*$"
+                )
+            )
+        if is_reserved_benchmark_env_key(key):
+            raise InvalidException(
+                message=(
+                    f"Environment variable key {key!r} is reserved "
+                    "and cannot be configured on benchmarks"
+                )
+            )
+        if "\x00" in value:
+            raise InvalidException(
+                message=(
+                    f"Environment variable {key!r} value must not contain NUL bytes"
+                )
+            )
+    return env
+
+
 def _validate_load_config(benchmark_in: BenchmarkCreate) -> None:
     """Reject load configurations the runner cannot act on.
 
@@ -645,9 +1019,8 @@ def _validate_non_negative_knobs(benchmark_in: BenchmarkCreate) -> None:
 
     Kept apart from :func:`_validate_positive_knobs` because zero is meaningful
     here and must stay accepted: no warmup, no cooldown, tolerate no errors at
-    all. All three are forwarded to guidellm on any load shape (see
-    ``BenchmarkRunner._build_command_args``), so a negative one only surfaces as
-    a container that dies mid-run.
+    all. Validate before launching the Runner so invalid values can be reported
+    at task creation.
     """
     for field in ("warmup", "cooldown", "max_errors"):
         value = getattr(benchmark_in, field, None)
@@ -663,11 +1036,10 @@ def _validate_dataset_seed(benchmark_in: BenchmarkCreate) -> None:
     stages, and a negative one is rejected outright. Both surface as a container
     that dies mid-run, which is why they are refused here instead.
 
-    Only meaningful for the synthetic Random dataset — that is the only one whose
-    prompts are generated from the seed.
+    Synthetic workloads generate prompts from the seed.
     """
     seed = benchmark_in.dataset_seed
-    if seed is None or benchmark_in.dataset_name != DATASET_RANDOM:
+    if seed is None or benchmark_in.dataset_name not in SYNTHETIC_DATASETS:
         return
     if not DATASET_SEED_MIN <= seed <= DATASET_SEED_MAX:
         raise BadRequestException(
@@ -1011,6 +1383,55 @@ async def _resolve_benchmark_gateway_url(
     return gateway_url
 
 
+def _validate_benchmark_dataset(benchmark: BenchmarkCreate, model: Model) -> None:
+    dataset = benchmark.dataset_name
+    if dataset is None:
+        raise BadRequestException(message="Field dataset_name must be specified")
+    if dataset not in (*SYNTHETIC_DATASETS, DATASET_SHAREGPT):
+        names = ", ".join(sorted((*SYNTHETIC_DATASETS, DATASET_SHAREGPT)))
+        raise BadRequestException(
+            message=f"Dataset '{dataset}' is not supported. Supported datasets: {names}."
+        )
+    if dataset in SYNTHETIC_DATASETS and (
+        benchmark.dataset_input_tokens is None
+        or benchmark.dataset_output_tokens is None
+    ):
+        raise BadRequestException(
+            message=(
+                "Fields dataset_input_tokens and dataset_output_tokens must be "
+                f"specified for '{dataset}' dataset"
+            )
+        )
+    if dataset != DATASET_IMAGE_TEXT:
+        if benchmark.dataset_image is not None:
+            raise BadRequestException(
+                message=f"Field dataset_image applies to '{DATASET_IMAGE_TEXT}' only"
+            )
+        return
+    if benchmark.dataset_image is None:
+        raise BadRequestException(
+            message=f"Field dataset_image must be specified for '{DATASET_IMAGE_TEXT}'"
+        )
+    if benchmark.turns is not None and benchmark.turns > 1:
+        raise BadRequestException(message="Synthetic image requests use a single turn")
+
+    # A weighted route can serve several models. Its image support is checked
+    # at the configured entry point by the runner's preflight.
+    if benchmark.target_mode == BenchmarkTargetModeEnum.INSTANCE:
+        # Older and custom deployments may omit modalities. Let the Runner's
+        # image preflight exercise the real endpoint before measured traffic.
+        declared = (getattr(model, "meta", None) or {}).get("input_modalities")
+        modalities = (
+            {item.lower() for item in declared if isinstance(item, str)}
+            if isinstance(declared, (list, tuple))
+            else set()
+        )
+        if modalities and "image" not in modalities:
+            raise BadRequestException(
+                message="The benchmark target does not declare image input support"
+            )
+
+
 async def validate_and_mutate_benchmark_in(  # noqa: C901
     session: SessionDep,
     benchmark_in: BenchmarkCreate,
@@ -1019,6 +1440,7 @@ async def validate_and_mutate_benchmark_in(  # noqa: C901
 ) -> Benchmark:
 
     mutated = Benchmark(**benchmark_in.model_dump())
+    mutated.env = _validate_env(benchmark_in.env)
     model = await _resolve_target_model(session, benchmark_in)
     assert_resource_visible(ctx, model, not_found_message="Model not found")
     instance = await _resolve_target_endpoint(
@@ -1049,32 +1471,9 @@ async def validate_and_mutate_benchmark_in(  # noqa: C901
     # value is a request rather than the answer.
     mutated.model_instance_name = instance.name
 
-    if benchmark_in.dataset_name is None:
-        raise BadRequestException(message="Field dataset_name must be specified")
-
-    if benchmark_in.dataset_name not in [
-        DATASET_RANDOM,
-        DATASET_SHAREGPT,
-    ]:
-        raise BadRequestException(
-            message=f"Dataset '{benchmark_in.dataset_name}' is not supported. Supported datasets are '{DATASET_RANDOM}' and '{DATASET_SHAREGPT}'."
-        )
-
-    if benchmark_in.dataset_name == DATASET_RANDOM and (
-        benchmark_in.dataset_input_tokens is None
-        or benchmark_in.dataset_output_tokens is None
-    ):
-        raise BadRequestException(
-            message="Fields dataset_input_tokens and dataset_output_tokens must be specified for 'Random' dataset"
-        )
-
-    # dataset_seed is the seed the run actually uses, so make it concrete here
-    # (only the Random dataset generates from it): a client that states just the
-    # intent (dataset_seed_random, no value) gets one generated, while a pinned
-    # seed is always honored. Without this the run falls back to the benchmark
-    # runner's fixed default and replays the previous run's prompts — and the
-    # prefix cache they left behind.
-    if mutated.dataset_name == DATASET_RANDOM:
+    _validate_benchmark_dataset(benchmark_in, model)
+    mutated.dataset_image = benchmark_in.dataset_image
+    if mutated.dataset_name in SYNTHETIC_DATASETS:
         if mutated.dataset_seed is None:
             mutated.dataset_seed = generate_dataset_seed()
             mutated.dataset_seed_random = True
@@ -1083,7 +1482,7 @@ async def validate_and_mutate_benchmark_in(  # noqa: C901
             mutated.dataset_seed_random = False
 
     if (
-        is_image_model(model)
+        is_image_or_video_model(model)
         or is_audio_model(model)
         or is_embedding_model(model)
         or is_reranker_model(model)
@@ -1118,6 +1517,7 @@ async def validate_and_mutate_benchmark_in(  # noqa: C901
     # row is visible to the owning Org via cluster_resource_visibility.
     mutated.cluster_id = instance.cluster_id
     mutated.owner_principal_id = instance.owner_principal_id
+    mutated.run_id = str(uuid4())
     return mutated
 
 
@@ -1131,21 +1531,99 @@ async def create_benchmark(
     benchmark_in: BenchmarkCreate,
     request: Request,
 ):
-    existing = await Benchmark.one_by_field(session, "name", benchmark_in.name)
-    if existing:
-        raise AlreadyExistsException(
-            message=f"Benchmark with name '{benchmark_in.name}' already exists."
+    return (await _create_benchmarks(session, ctx, [benchmark_in], request))[0]
+
+
+@router.post("/import-config", response_model=List[BenchmarkPublic])
+async def import_benchmark_configs(
+    session: SessionDep,
+    ctx: TenantContextDep,
+    configs: BenchmarkImport | List[BenchmarkImport],
+    request: Request,
+):
+    """Create a batch atomically with an explicit destination for each config."""
+    items = configs if isinstance(configs, list) else [configs]
+    if not 1 <= len(items) <= MAX_EXPORT_RECORDS:
+        raise BadRequestException(
+            message=f"Import between 1 and {MAX_EXPORT_RECORDS} configurations."
+        )
+    return await _create_benchmarks(
+        session, ctx, [item.to_create() for item in items], request
+    )
+
+
+def _is_benchmark_name_conflict(exc: IntegrityError) -> bool:
+    # SQLAlchemy chains the original asyncpg error with its constraint metadata.
+    original = exc.orig
+    cause = getattr(original, "__cause__", None) or original
+    if getattr(cause, "sqlstate", None) == "23505":
+        return getattr(cause, "constraint_name", None) == "ix_benchmarks_name"
+
+    # asyncmy reports the key at the end of the duplicate-entry message,
+    # optionally qualified by the table name.
+    args = getattr(original, "args", ())
+    return (
+        len(args) == 2
+        and args[0] == 1062
+        and re.search(r"['`](?:benchmarks\.)?ix_benchmarks_name['`]$", str(args[1]))
+        is not None
+    )
+
+
+async def _create_benchmarks(
+    session: SessionDep,
+    ctx: TenantContext,
+    inputs: Sequence[BenchmarkCreate],
+    request: Request,
+) -> List[Benchmark]:
+    pending = []
+    seen_names = set()
+    for benchmark_in in inputs:
+        name = benchmark_in.name
+        normalized_name = name.casefold()
+        if normalized_name in seen_names:
+            raise AlreadyExistsException(
+                message=f"Duplicate benchmark name '{name}' in this batch."
+            )
+        seen_names.add(normalized_name)
+        if await Benchmark.one_by_field(session, "name", name):
+            raise AlreadyExistsException(
+                message=f"Benchmark with name '{name}' already exists."
+            )
+        pending.append(
+            await validate_and_mutate_benchmark_in(session, benchmark_in, ctx, request)
         )
 
-    mutated = await validate_and_mutate_benchmark_in(
-        session, benchmark_in, ctx, request
-    )
+    created = []
     try:
-        benchmark = await Benchmark.create(session, mutated)
-    except Exception as e:
-        raise InternalServerErrorException(message=f"Failed to create benchmark: {e}")
+        for mutated in pending:
+            benchmark = await Benchmark.create(session, mutated, auto_commit=False)
+            enroll_archive(session, benchmark)
+            created.append(benchmark)
+        await session.commit()
+        for benchmark in created:
+            await session.refresh(benchmark)
+    except HTTPException:
+        await session.rollback()
+        raise
+    except Exception as exc:
+        if isinstance(exc, StatementError):
+            # Bound parameters can contain credentials from the benchmark environment.
+            exc.hide_parameters = True
+        if isinstance(exc, IntegrityError) and _is_benchmark_name_conflict(exc):
+            await session.rollback()
+            raise AlreadyExistsException(
+                message="One of the submitted benchmark names already exists."
+            ) from None
+        logger.exception(
+            "Failed to create benchmarks (%d of %d staged)", len(created), len(pending)
+        )
+        await session.rollback()
+        raise InternalServerErrorException(
+            message='Failed to create benchmark'
+        ) from None
 
-    return benchmark
+    return created
 
 
 @router.put(
@@ -1177,9 +1655,18 @@ async def update_benchmark_state(
     ctx: TenantContextDep,
     id: int,
     state_update: BenchmarkStateUpdate,
+    run_id: Optional[str] = None,
 ):
-    benchmark = await Benchmark.one_by_id(session, id)
+    benchmark = await Benchmark.one_by_id(session, id, for_update=True)
     assert_resource_visible(ctx, benchmark, not_found_message="Benchmark not found")
+    submitted = state_update.run_id if state_update.run_id is not None else run_id
+    if run_id is not None and state_update.run_id not in (None, run_id):
+        raise BadRequestException(message='Conflicting Benchmark execution IDs')
+    user_stop = (
+        state_update.state == BenchmarkStateEnum.STOPPED
+        and getattr(ctx.user, 'kind', None) != PrincipalType.SYSTEM
+    )
+    assert_benchmark_run(benchmark, submitted, allow_unscoped=user_stop)
 
     if (
         state_update.state is not None
@@ -1195,39 +1682,61 @@ async def update_benchmark_state(
             message="Only benchmarks in QUEUED, PENDING, or RUNNING state can be stopped."
         )
 
+    if (
+        state_update.state in ACTIVE_BENCHMARK_STATES
+        and benchmark.state not in ACTIVE_BENCHMARK_STATES
+    ):
+        raise ConflictException(
+            message='Create a new Benchmark to run another experiment',
+            details={'code': 'benchmark_already_executed'},
+        )
+
     apply_progress_invariant(state_update, benchmark)
 
     try:
-        await benchmark.update(session, state_update)
-    except Exception as e:
+        source = state_update.model_dump(exclude_unset=True, exclude={'run_id'})
+        if state_update.state is not None:
+            snapshot = await verify_benchmark_run(
+                benchmark,
+                session,
+                confirm=state_update.state == BenchmarkStateEnum.RUNNING,
+            )
+            if snapshot is not None:
+                source['snapshot'] = snapshot
+        await benchmark.update(session, source, auto_commit=False)
+        if state_update.state is not None:
+            await update_archive_snapshot(session, benchmark)
+        await session.commit()
+    except HTTPException:
+        await session.rollback()
+        raise
+    except Exception:
+        await session.rollback()
         raise InternalServerErrorException(
-            message=f"Failed to update benchmark state: {e}"
-        )
+            message='Failed to update benchmark state'
+        ) from None
 
     return benchmark
 
 
 async def _snapshot_members(
-    session: SessionDep, mi: ModelInstance, model: Model
+    session: SessionDep, mi: ModelInstance, model: Model, route: bool = False
 ) -> List[ModelInstance]:
-    """The members a run's snapshot has to account for.
+    """Capture the accelerator allocation of the selected deployment.
 
-    For a group that is every running member, not the one the load is sent to.
-    The endpoint of a group is its router, which holds no accelerator at all —
-    snapshotting it alone reports a run on zero cards, and every per-card
-    figure derived from it (`gpu_summary`, tokens per GPU) is then either empty
-    or wrong. What the reader wants to compare is what the deployment cost,
-    which is the whole group.
+    A route run records every running member of the selected model. A direct
+    group run records its running group, including the accelerator-bearing
+    members behind the router. A direct standalone run records its endpoint.
     """
     group_id = getattr(mi, "group_id", None)
-    if not group_id:
+    if not group_id and not route:
         return [mi]
 
     members = await ModelInstance.all_by_field(session, "model_id", model.id)
     same_group = [
         m
         for m in members
-        if getattr(m, "group_id", None) == group_id
+        if (route or getattr(m, "group_id", None) == group_id)
         and m.state == ModelInstanceStateEnum.RUNNING
     ]
     # The endpoint is always in, even if it stopped running between resolution
@@ -1271,8 +1780,10 @@ async def get_benchmark_snapshot(
     instance_snapshots = {}
 
     cache_service_names: Dict[int, Optional[str]] = {}
+    members = await _snapshot_members(session, mi, model, route=bool(route_name))
+    workers = {}
 
-    for member in await _snapshot_members(session, mi, model):
+    for member in members:
         instance_snapshot = create_model_instance_snapshot(member, model)
         instance_snapshot.cache_service_name = await _attached_cache_service_name(
             session, instance_snapshot.extended_kv_cache, cache_service_names
@@ -1282,6 +1793,8 @@ async def get_benchmark_snapshot(
         if member.worker_id is None:
             continue
         w: Worker = await WorkerService(session).get_by_id(member.worker_id)
+        if w is not None:
+            workers[member.worker_id] = w
         w_snapshot, gpus_snapshots = create_worker_snapshot(
             w, member.gpu_type, member.gpu_indexes
         )
@@ -1296,6 +1809,8 @@ async def get_benchmark_snapshot(
         ):
             for sub in member.distributed_servers.subordinate_workers:
                 sw: Worker = await WorkerService(session).get_by_id(sub.worker_id)
+                if sw is not None:
+                    workers[sub.worker_id] = sw
                 w_snapshot, gpus_snapshots = create_worker_snapshot(
                     sw, sub.gpu_type, sub.gpu_indexes
                 )
@@ -1304,7 +1819,7 @@ async def get_benchmark_snapshot(
                 if gpus_snapshots is not None:
                     gpu_snapshots.update(gpus_snapshots)
 
-    return BenchmarkSnapshot(
+    snapshot = BenchmarkSnapshot(
         instances=instance_snapshots,
         workers=worker_snapshots,
         gpus=gpu_snapshots,
@@ -1320,6 +1835,15 @@ async def get_benchmark_snapshot(
         # send part of the load somewhere else entirely.
         route_name=route_name,
     )
+    if model.id is not None and model.cluster_id is not None:
+        snapshot = await capture_benchmark_run(
+            snapshot,
+            model,
+            members,
+            session,
+            workers=workers,
+        )
+    return snapshot
 
 
 @router.post(
@@ -1327,10 +1851,15 @@ async def get_benchmark_snapshot(
     response_model=BenchmarkPublic,
 )
 async def update_benchmark_metrics(
-    session: SessionDep, ctx: TenantContextDep, id: int, metrics: BenchmarkMetrics
+    session: SessionDep,
+    ctx: TenantContextDep,
+    id: int,
+    metrics: BenchmarkMetrics,
+    run_id: Optional[str] = None,
 ):
-    benchmark = await Benchmark.one_by_id(session, id)
+    benchmark = await Benchmark.one_by_id(session, id, for_update=True)
     assert_resource_visible(ctx, benchmark, not_found_message="Benchmark not found")
+    assert_benchmark_run(benchmark, run_id)
     try:
         await benchmark.update(session, metrics)
     except Exception as e:
@@ -1350,6 +1879,7 @@ async def update_benchmark_results(
     ctx: TenantContextDep,
     id: int,
     results: List[BenchmarkResultCreate],
+    run_id: Optional[str] = None,
 ):
     """
     Replace the benchmark's per-point results (one row per (input_tokens, rate)
@@ -1361,8 +1891,9 @@ async def update_benchmark_results(
     comes from the path here, and `id` / timestamps / `deleted_at` stay the
     server's to assign.
     """
-    benchmark = await Benchmark.one_by_id(session, id)
+    benchmark = await Benchmark.one_by_id(session, id, for_update=True)
     assert_resource_visible(ctx, benchmark, not_found_message="Benchmark not found")
+    assert_benchmark_run(benchmark, run_id)
     if len(results) > MAX_BENCHMARK_RESULT_POINTS:
         raise BadRequestException(
             message=(
@@ -1371,6 +1902,9 @@ async def update_benchmark_results(
             )
         )
     try:
+        snapshot = await verify_benchmark_run(benchmark, session)
+        if snapshot is not None:
+            await benchmark.update(session, {'snapshot': snapshot}, auto_commit=False)
         existing = await BenchmarkResult.all_by_field(session, "benchmark_id", id)
         for row in existing:
             await row.delete(session, auto_commit=False)
@@ -1380,12 +1914,13 @@ async def update_benchmark_results(
                 source={**data.model_dump(), "benchmark_id": id},
                 auto_commit=False,
             )
+        await update_archive_snapshot(session, benchmark, results=results)
         await session.commit()
-    except Exception as e:
+    except Exception:
         await session.rollback()
         raise InternalServerErrorException(
-            message=f"Failed to update benchmark results: {e}"
-        )
+            message='Failed to update benchmark results'
+        ) from None
 
     return benchmark
 
@@ -1443,13 +1978,18 @@ def _result_to_public(row: BenchmarkResult, include_raw: bool) -> BenchmarkResul
     "/{id}",
 )
 async def delete_benchmark(session: SessionDep, ctx: TenantContextDep, id: int):
-    benchmark = await Benchmark.one_by_id(session, id)
+    benchmark = await Benchmark.one_by_id(session, id, for_update=True)
     assert_resource_visible(ctx, benchmark, not_found_message="Benchmark not found")
 
     try:
-        await benchmark.delete(session)
-    except Exception as e:
-        raise InternalServerErrorException(message=f"Failed to delete benchmark: {e}")
+        await delete_archive(session, benchmark)
+        await benchmark.delete(session, auto_commit=False)
+        await session.commit()
+    except Exception:
+        await session.rollback()
+        raise InternalServerErrorException(
+            message='Failed to delete benchmark'
+        ) from None
 
 
 @router.get("/{id}/logs")
@@ -1476,18 +2016,15 @@ async def get_benchmark_logs(  # noqa: C901
         ]:
             log_options.follow = False
 
-    timeout = aiohttp.ClientTimeout(total=envs.PROXY_TIMEOUT, sock_connect=5)
-
+    timeout = build_log_stream_timeout(
+        follow=log_options.follow,
+        timeout_seconds=(
+            request.app.state.server_config.log_stream_timeout_seconds
+            if log_options.follow
+            else None
+        ),
+    )
     if log_options.follow:
-
-        def on_exception(e: Exception, t: aiohttp.ClientTimeout) -> tuple[str, int]:
-            msg = (
-                str(e)
-                if not isinstance(e, TimeoutError)
-                else f"Log stream timed out ({t.total} seconds). Please reopen the log page."
-            )
-            return f"\x1b[999;1H{msg}\n", status.HTTP_500_INTERNAL_SERVER_ERROR
-
         return StreamingResponseWithStatusCode(
             stream_to_worker(
                 worker=worker,
@@ -1501,7 +2038,7 @@ async def get_benchmark_logs(  # noqa: C901
                     "benchmark_name": benchmark.name,
                 },
                 timeout=timeout,
-                on_exception=on_exception,
+                on_exception=format_log_stream_exception,
                 raw=True,
             ),
             media_type="application/octet-stream",
@@ -1525,12 +2062,9 @@ async def get_benchmark_logs(  # noqa: C901
         )
 
 
-@router.post("/export")
-async def export_benchmarks(
-    session: SessionDep,
-    ctx: TenantContextDep,
-    ids: list[int],
-):
+async def _benchmarks_for_export(
+    session: SessionDep, ctx: TenantContext, ids: List[int], *, include_raw: bool
+) -> Sequence[Benchmark]:
     if not ids:
         raise BadRequestException(message="No benchmark ids provided.")
 
@@ -1539,8 +2073,56 @@ async def export_benchmarks(
             message=f"Export up to {MAX_EXPORT_RECORDS} records at most."
         )
 
+    extra_conditions = [
+        col(Benchmark.id).in_(ids),
+        *tenant_list_conditions(ctx, Benchmark),
+    ]
+    return await Benchmark.all_by_fields(
+        session,
+        fields={},
+        extra_conditions=extra_conditions,
+        options=None if include_raw else [defer(Benchmark.raw_metrics)],
+    )
+
+
+@router.post(
+    "/export-config",
+    response_model=List[BenchmarkConfig],
+    response_model_exclude_none=True,
+)
+async def export_benchmark_configs(
+    session: SessionDep, ctx: TenantContextDep, ids: List[int]
+) -> List[BenchmarkConfig]:
+    """Export reusable workload settings and display-only source names as JSON."""
+    benchmarks = await _benchmarks_for_export(session, ctx, ids, include_raw=False)
+    configs = []
+    for benchmark in benchmarks:
+        fields = {
+            name: getattr(benchmark, name) for name in BenchmarkConfigBase.model_fields
+        }
+        if fields["target_mode"] is None:
+            fields["target_mode"] = BenchmarkTargetModeEnum.INSTANCE
+        if benchmark.env is not None:
+            fields["env"] = sanitize_env(benchmark.env) or None
+        source = BenchmarkTargetReference(
+            model_name=benchmark.model_name,
+            model_instance_name=benchmark.model_instance_name,
+            route_name=benchmark.snapshot.route_name if benchmark.snapshot else None,
+        )
+        configs.append(BenchmarkConfig(**fields, source=source))
+    return configs
+
+
+@router.post("/export")
+async def export_benchmarks(
+    session: SessionDep,
+    ctx: TenantContextDep,
+    ids: list[int],
+):
+    benchmarks = await _benchmarks_for_export(session, ctx, ids, include_raw=True)
     exclude_fields = [
         "id",
+        "run_id",
         "cluster_id",
         "owner_principal_id",
         "model_id",
@@ -1553,16 +2135,48 @@ async def export_benchmarks(
         "state",
         "deleted_at",
     ]
-    extra_conditions = [
-        col(Benchmark.id).in_(ids),
-        *tenant_list_conditions(ctx, Benchmark),
-    ]
-    benchmarks: Sequence[Benchmark] = await Benchmark.all_by_fields(
-        session, fields={}, extra_conditions=extra_conditions
-    )
+    image_ids = [b.id for b in benchmarks if b.dataset_name == DATASET_IMAGE_TEXT]
+    image_stages: Dict[int, list[dict]] = defaultdict(list)
+    if image_ids:
+        stages = await BenchmarkResult.all_by_fields(
+            session,
+            fields={},
+            extra_conditions=[col(BenchmarkResult.benchmark_id).in_(image_ids)],
+        )
+        for stage in sorted(
+            stages, key=lambda row: (row.input_tokens or 0, row.sequence)
+        ):
+            exported = stage.model_dump(
+                mode="json",
+                exclude={
+                    "id",
+                    "benchmark_id",
+                    "created_at",
+                    "updated_at",
+                    "deleted_at",
+                    "raw_metrics",
+                },
+                exclude_none=True,
+            )
+            raw_metrics = stage.raw_metrics or {}
+            exported.update(
+                {
+                    key: raw_metrics[key]
+                    for key in ("image_workload", "request_modalities")
+                    if key in raw_metrics
+                }
+            )
+            image_stages[stage.benchmark_id].append(exported)
+
     exported_benchmarks = []
     for b in benchmarks:
         eb = b.model_dump(mode="json", exclude=set(exclude_fields))
+        if isinstance(eb.get('snapshot'), dict):
+            eb['snapshot'].pop('monitoring', None)
+        if isinstance(eb.get('env'), dict):
+            eb['env'] = sanitize_env(eb['env']) or None
+        if b.dataset_name == DATASET_IMAGE_TEXT:
+            eb["stage_results"] = image_stages[b.id]
         exported_benchmarks.append(order_benchmark_export_fields(eb))
 
     export_data = {"benchmarks": exported_benchmarks}

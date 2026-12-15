@@ -1,4 +1,6 @@
+import hashlib
 import typing
+from datetime import datetime, timezone
 
 import pytest
 from pydantic import TypeAdapter, ValidationError
@@ -7,10 +9,13 @@ from gpustack.gateway.ai_proxy_types import AIProxyDefaultConfig
 from gpustack.schemas.model_provider import (
     ANTHROPIC_API_VERSION,
     ClaudeConfig,
+    ModelProvider,
     ModelProviderCreate,
     ModelProviderTypeEnum,
+    ModelProviderUpdate,
     OpenAIConfig,
     ProviderConfigType,
+    ProviderModel,
     QwenConfig,
 )
 
@@ -102,6 +107,58 @@ class TestGaladriel:
         assert _config_of("galadriel").model_dump(exclude_unset=True) == {
             "type": ModelProviderTypeEnum.GALADRIEL
         }
+
+
+class TestNonRootOpenAICompatibleProviderPaths:
+    """Providers whose OpenAI-compatible paths do not sit directly at ``/v1``.
+
+    ``get_model_url`` and ``get_chat_url`` drive server-side ``get-models`` and
+    ``test-model`` directly against the provider's hosted origin, so any
+    provider that mounts its OpenAI surface under a prefix (or at root without
+    ``/v1``) must declare those paths rather than inheriting ``BaseProviderConfig``.
+    """
+
+    @pytest.mark.parametrize(
+        ("provider_type", "expected_base", "expected_model_uri", "expected_chat_uri"),
+        [
+            (
+                "gemini",
+                "https://generativelanguage.googleapis.com",
+                "/v1beta/openai/models",
+                "/v1beta/openai/chat/completions",
+            ),
+            (
+                "github",
+                "https://models.inference.ai.azure.com",
+                None,
+                "/chat/completions",
+            ),
+            (
+                "groq",
+                "https://api.groq.com",
+                "/openai/v1/models",
+                "/openai/v1/chat/completions",
+            ),
+            (
+                "openrouter",
+                "https://openrouter.ai",
+                "/api/v1/models",
+                "/api/v1/chat/completions",
+            ),
+        ],
+    )
+    def test_provider_urls(
+        self,
+        provider_type,
+        expected_base,
+        expected_model_uri,
+        expected_chat_uri,
+    ):
+        config = _config_of(provider_type)
+
+        assert config.get_base_url() == expected_base
+        assert config.get_model_url() == (expected_base, expected_model_uri)
+        assert config.get_chat_url() == (expected_base, expected_chat_uri)
 
 
 def _claude(**kwargs) -> ClaudeConfig:
@@ -518,3 +575,55 @@ class TestClaudeVersion:
         )
 
         assert spec.claudeVersion == ANTHROPIC_API_VERSION
+
+
+class TestTokenlessProvider:
+    """A provider without any API token is legitimate: a self-hosted service
+    may not require auth, and ping omits the Authorization header for it. So
+    an empty ``api_tokens`` must survive every model the row passes through --
+    in particular the public view used by list / get, where rejecting it takes
+    the whole listing down for as long as that row exists."""
+
+    def _row(self, api_tokens):
+        now = datetime.now(timezone.utc)
+        return ModelProvider(
+            id=1,
+            owner_principal_id=1,
+            name="p",
+            created_at=now,
+            updated_at=now,
+            config=OpenAIConfig(
+                type=ModelProviderTypeEnum.OPENAI,
+                openaiCustomUrl="http://10.0.0.1:8101/v1",
+            ),
+            models=[ProviderModel(name="bge-m3", category="embedding")],
+            api_tokens=api_tokens,
+        )
+
+    def test_public_view_of_a_tokenless_row(self):
+        public = ModelProvider._convert_to_public_class(self._row([]))
+
+        assert public.api_tokens == []
+
+    def test_public_view_of_a_token_bearing_row(self):
+        public = ModelProvider._convert_to_public_class(self._row(["secret"]))
+
+        assert [token.hash for token in public.api_tokens] == [
+            hashlib.sha256(b"secret").hexdigest()
+        ]
+        assert all(token.input is None for token in public.api_tokens)
+
+    @pytest.mark.parametrize(
+        "payload,expected",
+        [
+            pytest.param({}, None, id="omitted-keeps-stored"),
+            pytest.param({"api_tokens": None}, None, id="null-keeps-stored"),
+            pytest.param({"api_tokens": []}, [], id="empty-clears"),
+        ],
+    )
+    def test_request_side_token_semantics(self, payload, expected):
+        update = ModelProviderUpdate.model_validate(
+            {"name": "p", "config": {"type": "openai"}, **payload}
+        )
+
+        assert update.api_tokens == expected

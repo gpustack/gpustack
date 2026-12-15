@@ -8,6 +8,8 @@ is reported only until it carries the settings a hybrid model needs.
 """
 
 import types
+from unittest.mock import AsyncMock
+
 import pytest
 
 from gpustack.scheduler import evaluator
@@ -22,6 +24,7 @@ from gpustack.schemas.models import (
     BackendEnum,
     ExtendedKVCacheConfig,
     KVCacheModeEnum,
+    RoleSpec,
     SourceEnum,
 )
 
@@ -31,6 +34,32 @@ HYBRID_CONFIG = types.SimpleNamespace(
 PLAIN_CONFIG = types.SimpleNamespace(architectures=["LlamaForCausalLM"])
 
 OWNER = 42
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("role_only", [False, True])
+async def test_hybrid_verdict_checks_the_effective_vllm_family(monkeypatch, role_only):
+    _patch_config(monkeypatch)
+    model = _model(_local(), backend="community-vllm")
+    if role_only:
+        model.backend = BackendEnum.SGLANG
+        model.extended_kv_cache = None
+        model.roles = [
+            RoleSpec(
+                name="prefill",
+                backend="community-vllm",
+                extended_kv_cache=_local(),
+            ),
+            RoleSpec(name="decode"),
+        ]
+    backend_families = {"community-vllm": BackendEnum.VLLM}
+
+    compatible, messages = await evaluator.evaluate_hybrid_model_kv_cache(
+        None, model, [_worker("nvidia")], None, backend_families=backend_families
+    )
+
+    assert not compatible
+    assert "cannot run with the local extended KV cache" in messages[0]
 
 
 def _model(ext, backend=BackendEnum.VLLM, gpu_ids=None, owner_principal_id=OWNER):
@@ -95,7 +124,9 @@ def _provider(name="LMCache"):
 
 
 def _patch_config(monkeypatch, config=HYBRID_CONFIG, raises=None):
-    async def fetch(model, workers=None, trust_remote_code=False):
+    async def fetch(
+        model, workers=None, trust_remote_code=False, *, backend_family=None
+    ):
         if raises is not None:
             raise raises
         return config
@@ -301,6 +332,71 @@ async def test_shared_mode_accepts_a_configured_service(monkeypatch):
     )
 
     assert (compatible, messages) == (True, [])
+
+
+@pytest.mark.asyncio
+async def test_role_cache_service_configuration_invalidates_the_evaluation(monkeypatch):
+    _patch_config(monkeypatch)
+    _patch_provider(monkeypatch)
+    service = _service()
+    _patch_query(monkeypatch, service)
+    monkeypatch.setattr(evaluator, "cache_instances_in", AsyncMock(return_value=[]))
+    monkeypatch.setattr(evaluator, "set_default_spec", AsyncMock(return_value=False))
+    monkeypatch.setattr(
+        evaluator, "evaluate_model_input", AsyncMock(return_value=(True, []))
+    )
+    monkeypatch.setattr(
+        evaluator, "evaluate_model_metadata", AsyncMock(return_value=(True, []))
+    )
+    monkeypatch.setattr(evaluator, "evaluate_cache", {})
+    worker = _worker("nvidia")
+    worker.id = 1
+    worker.cluster_id = 1
+    worker.status.gpu_devices[0].compute_capability = "8.0"
+    worker.model_dump = lambda **_: {"id": worker.id}
+    claim = evaluator.ResourceClaim(ram=1, vram=1)
+    monkeypatch.setattr(
+        evaluator,
+        "evaluate_group",
+        AsyncMock(return_value=evaluator.GroupEvaluation(total=claim)),
+    )
+    model = _model(None, backend=BackendEnum.SGLANG)
+    model.roles = [
+        RoleSpec(
+            name="prefill",
+            backend="community-vllm",
+            extended_kv_cache=_shared(service.id),
+        ),
+        RoleSpec(name="decode"),
+    ]
+    backend_families = {"community-vllm": BackendEnum.VLLM}
+
+    result = await evaluator.evaluate_model_with_cache(
+        None,
+        None,
+        model,
+        [worker],
+        [],
+        families_by_owner={model.owner_principal_id: backend_families},
+    )
+    assert not result.compatible
+    assert service.name in result.compatibility_messages[0]
+
+    service.config = CacheServiceConfig(
+        fields={"chunk_size": 544},
+        parameters={"server": ["--separate-object-groups"]},
+    )
+    result = await evaluator.evaluate_model_with_cache(
+        None,
+        None,
+        model,
+        [worker],
+        [],
+        families_by_owner={model.owner_principal_id: backend_families},
+    )
+    assert result.compatible
+    assert result.resource_claim == claim
+    assert len(evaluator.evaluate_cache) == 2
 
 
 @pytest.mark.asyncio

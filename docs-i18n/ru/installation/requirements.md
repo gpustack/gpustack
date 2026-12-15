@@ -30,7 +30,8 @@ GPUStack поддерживает большинство современных 
 
 !!! note
 
-    openGauss совместим с PostgreSQL, а OceanBase совместим с MySQL, поэтому они используют схемы URL-адресов `postgresql://` и `mysql://` соответственно.
+    - openGauss совместим с PostgreSQL, а OceanBase совместим с MySQL, поэтому они используют схемы URL-адресов `postgresql://` и `mysql://` соответственно.
+    - При использовании openGauss установите `password_encryption_type = 1` (рекомендуется) или `0` перед созданием или обновлением роли базы данных, так как формат паролей `sha256` по умолчанию (`password_encryption_type = 2`) не поддерживается.
 
 Примеры конфигурации см. в разделе [Использование внешней базы данных](installation.md#using-an-external-database).
 

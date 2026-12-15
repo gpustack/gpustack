@@ -26,7 +26,8 @@ Alternatively, you can use an external database by setting the `--database-url` 
 
 !!! note
 
-    openGauss is PostgreSQL-compatible and OceanBase is MySQL-compatible, so they use the `postgresql://` and `mysql://` URL schemes respectively.
+    - openGauss is PostgreSQL-compatible and OceanBase is MySQL-compatible, so they use the `postgresql://` and `mysql://` URL schemes respectively.
+    - For openGauss, set `password_encryption_type = 1` (recommended) or `0` before creating or updating the database role, as openGauss's default `sha256`-only password format (`password_encryption_type = 2`) is not supported.
 
 See [Using an External Database](installation.md#using-an-external-database) for configuration examples.
 

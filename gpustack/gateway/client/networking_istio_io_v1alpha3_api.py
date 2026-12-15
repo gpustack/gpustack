@@ -1,15 +1,25 @@
+from copy import deepcopy
 from enum import Enum
+from pathlib import Path
+from urllib.parse import urlsplit
 from kubernetes_asyncio import client
 from kubernetes_asyncio.client import V1ObjectMeta
-from typing import List, Optional, Dict, Any
+from typing import List, Optional, Dict, Any, Tuple
 from pydantic import BaseModel, Field
 
+from gpustack.utils.network import is_ipaddress
 
 # --- McpBridge Data Structures (Pydantic) ---
 
 GROUP = "networking.istio.io"
 VERSION = "v1alpha3"
 PLURAL = "envoyfilters"
+HIGRESS_DEFAULT_CONFIG = Path("/etc/gpustack/data/defaultConfig")
+HIGRESS_CONFIGMAP = "configmaps/higress-config.yaml"
+
+_HCM = "envoy.filters.network.http_connection_manager"
+_ROUTER = "envoy.filters.http.router"
+_CLUSTER = "gpustack-otlp-traces"
 
 
 class ApplyToStringEnum(str, Enum):
@@ -220,10 +230,33 @@ class NetworkingIstioIoV1Alpha3Api:
         )
 
 
+# The redirect budget a route gets when it carries no LB policy section.
+# A backstop only: the LB plugin ends an exhausted request itself (its
+# budgets ride the matchRule), and this bounds the loop when upstreams keep
+# answering with redirectable statuses.
+DEFAULT_MAX_INTERNAL_REDIRECTS = 10
+
+# Response header the LB plugin sets on its OWN rejection: "this request is
+# final, do not re-enter". The value is the verdict; gpustack-lb's reject.go
+# and this tuple must agree -- the redirect predicate below enumerates the
+# values rather than matching "header present", because the TypedStruct path
+# this config travels drops the empty google_re2 message a presence regex
+# needs (the gateway NACKs it: "engine_type is required").
+# All three of the plugin's verdicts: "pin_miss" answers a video follow-up
+# whose pinned instance is gone, and a model route of the video category
+# does carry such pins -- its self-routing id resolves through the route's
+# alias and its ingress name matches videoIdRewriteOnRouteNamePrefix.
+# Re-entering would only miss the pin again.
+LB_REJECTION_HEADER = "x-gpustack-lb-reject"
+LB_REJECTION_REASONS = ("no_candidate", "max_inflight", "pin_miss")
+
+
 def get_4xx_5xx_fallback_value(
     ingress_name: str,
     fallback_header: str = "x-higress-fallback-from",
     extra_req_headers: Optional[Dict[str, str]] = None,
+    include_response_headers: bool = True,
+    max_internal_redirects: Optional[int] = None,
 ) -> Dict[str, Any]:
     response_headers = [
         {
@@ -243,13 +276,37 @@ def get_4xx_5xx_fallback_value(
 
     redirect_policy = {
         "keep_original_response_code": False,
-        "max_internal_redirects": 10,
+        # A backstop against loops, not the mechanism: a dead end
+        # terminates on the plugin's first rejection and the number of
+        # passes is bounded by the plugin's re-selection budgets. The LB
+        # reconciler sizes it per route as 2 + the two budgets: the hop
+        # into the fallback tier and the terminal pass, plus one per
+        # re-selection.
+        "max_internal_redirects": (
+            DEFAULT_MAX_INTERNAL_REDIRECTS
+            if max_internal_redirects is None
+            else max_internal_redirects
+        ),
+        # Deliberately false. Only_redirect_upstream_code sounds like the
+        # right switch for "leave the LB plugin's own rejection alone", but a
+        # candidate whose endpoint is down (UC/UF) or times out (UT) yields an
+        # Envoy-synthesised 503/504 as well -- and those MUST still re-select.
+        # Measured with it true: a route pinned to a dead port with a healthy
+        # fallback returned Envoy's bare 503 to the client, no redirect at
+        # all. The plugin's rejection is singled out by header instead, in
+        # the predicate below.
         "only_redirect_upstream_code": False,
         "request_headers_to_add": request_headers,
-        "response_headers_to_add": response_headers,
         "use_original_request_body": True,
         "use_original_request_uri": True,
     }
+    # The marker on the RESPONSE side leaks the internal-redirect state to
+    # the client (it lands on the final response whenever a redirect fired).
+    # Consumers (the fallback ingress matcher, gpustack-lb's re-selection)
+    # only ever read the REQUEST-side header, so callers driving the LB
+    # re-selection path pass include_response_headers=False.
+    if include_response_headers:
+        redirect_policy["response_headers_to_add"] = response_headers
 
     action = {
         "name": "action",
@@ -273,14 +330,48 @@ def get_4xx_5xx_fallback_value(
             }
         }
 
+    # The LB plugin's own rejection carries LB_REJECTION_HEADER with one of
+    # LB_REJECTION_REASONS; every other 4xx/5xx -- upstream errors, connection
+    # failures, timeouts -- re-enters the route so re-selection can find a
+    # healthy peer.
+    def predicate_lb_rejection(reason: str) -> Dict[str, Any]:
+        return {
+            "single_predicate": {
+                "input": {
+                    "name": f"lb_{reason}",
+                    "typed_config": {
+                        "@type": "type.googleapis.com/envoy.type.matcher.v3.HttpResponseHeaderMatchInput",
+                        "header_name": LB_REJECTION_HEADER,
+                    },
+                },
+                "value_match": {"exact": reason},
+            }
+        }
+
     # matcher
     matcher = {
         "on_match": {"action": action},
         "predicate": {
-            "or_matcher": {
+            "and_matcher": {
                 "predicate": [
-                    predicate_response_code("4xx"),
-                    predicate_response_code("5xx"),
+                    {
+                        "or_matcher": {
+                            "predicate": [
+                                predicate_response_code("4xx"),
+                                predicate_response_code("5xx"),
+                            ]
+                        }
+                    },
+                    {
+                        "not_matcher": {
+                            "or_matcher": {
+                                "predicate": [
+                                    predicate_lb_rejection(reason)
+                                    for reason in LB_REJECTION_REASONS
+                                ]
+                            }
+                        }
+                    },
                 ]
             }
         },
@@ -307,6 +398,8 @@ def get_ingress_fallback_envoyfilter(
     fallback_header: str = "x-higress-fallback-from",
     labels: Optional[Dict[str, str]] = None,
     extra_req_headers: Optional[Dict[str, str]] = None,
+    include_response_headers: bool = True,
+    max_internal_redirects: Optional[int] = None,
 ) -> EnvoyFilter:
     object_match = EnvoyConfigObjectMatch(
         context=MatchContextEnum.GATEWAY,
@@ -332,7 +425,11 @@ def get_ingress_fallback_envoyfilter(
                     patch=Patch(
                         operation=OperationStringEnum.MERGE,
                         value=get_4xx_5xx_fallback_value(
-                            ingress_name, fallback_header, extra_req_headers
+                            ingress_name,
+                            fallback_header,
+                            extra_req_headers,
+                            include_response_headers=include_response_headers,
+                            max_internal_redirects=max_internal_redirects,
                         ),
                     ),
                 )
@@ -340,3 +437,229 @@ def get_ingress_fallback_envoyfilter(
         ),
     )
     return envoyfilter
+
+
+def configure_higress_access_log_context(
+    mesh: dict,
+    defaults: dict,
+    *,
+    trace_enabled: bool,
+    log_enabled: bool,
+) -> bool:
+    """Switch the bundled access-log format while preserving user formats."""
+    default_format = defaults["accessLogFormat"]
+    trace_format = default_format.replace(
+        '"trace_id":"%REQ(X-B3-TRACEID)%"',
+        '"traceparent":"%REQ(TRACEPARENT):55%"',
+    )
+    original = (defaults["accessLogEncoding"], default_format.strip())
+    json_default = ("JSON", default_format.strip())
+    traced = ("JSON", trace_format.strip())
+    if not isinstance(mesh, dict) or not isinstance(mesh.get("accessLogFormat"), str):
+        return False
+    current = (mesh.get("accessLogEncoding"), mesh["accessLogFormat"].strip())
+    if current not in (original, json_default, traced):
+        return False
+    encoding = "JSON" if trace_enabled or log_enabled else original[0]
+    access_format = trace_format if trace_enabled else default_format
+    if current == (encoding, access_format.strip()):
+        return False
+    mesh.update(accessLogEncoding=encoding, accessLogFormat=access_format)
+    return True
+
+
+def get_ingress_tracing_envoyfilter(
+    name: str,
+    namespace: str,
+    endpoint: Optional[str],
+    *,
+    tls_dir: Optional[str] = None,
+) -> EnvoyFilter:
+    request_id_header = {
+        "header": {"key": "x-gpustack-request-id", "value": "%REQ(X-REQUEST-ID)%"},
+        "append_action": "ADD_IF_ABSENT",
+    }
+    hcm = {
+        "@type": (
+            "type.googleapis.com/envoy.extensions.filters.network."
+            "http_connection_manager.v3.HttpConnectionManager"
+        ),
+        # Local replies can leave the filter chain before the gateway plugin runs.
+        "local_reply_config": {
+            "mappers": [
+                {
+                    "filter": {"not_health_check_filter": {}},
+                    "headers_to_add": [deepcopy(request_id_header)],
+                }
+            ]
+        },
+    }
+    patches = []
+    if endpoint:
+        cluster, tracing = _ingress_trace_config(endpoint)
+        if tls_dir:
+            host = urlsplit(f"//{endpoint}").hostname
+            context = {
+                "tls_certificates": [
+                    {
+                        "certificate_chain": {"filename": f"{tls_dir}/client.crt"},
+                        "private_key": {"filename": f"{tls_dir}/client.key"},
+                    }
+                ],
+                "validation_context": {
+                    "trusted_ca": {"filename": f"{tls_dir}/ca.crt"},
+                    "match_typed_subject_alt_names": [
+                        {
+                            "san_type": ("IP_ADDRESS" if is_ipaddress(host) else "DNS"),
+                            "matcher": {"exact": host},
+                        }
+                    ],
+                },
+            }
+            cluster["transport_socket"] = {
+                "name": "envoy.transport_sockets.tls",
+                "typed_config": {
+                    "@type": (
+                        "type.googleapis.com/envoy.extensions.transport_sockets.tls.v3."
+                        "UpstreamTlsContext"
+                    ),
+                    **({"sni": host} if not is_ipaddress(host) else {}),
+                    "common_tls_context": context,
+                },
+            }
+        patches.append(
+            {
+                "applyTo": "CLUSTER",
+                "match": {"context": "GATEWAY"},
+                "patch": {"operation": "ADD", "value": cluster},
+            }
+        )
+        hcm["tracing"] = tracing
+        # Treat this public listener as an edge even for private client IPs.
+        # HCM removes internal-only headers before the tracer extracts context.
+        hcm["internal_address_config"] = {"cidr_ranges": []}
+
+    patches.append(
+        _merge_http_filter(
+            "NETWORK_FILTER", {"name": _HCM}, {"name": _HCM, "typed_config": hcm}
+        )
+    )
+    if endpoint:
+        patches.append(
+            _merge_http_filter(
+                "HTTP_FILTER",
+                {"name": _HCM, "subFilter": {"name": _ROUTER}},
+                {
+                    "name": _ROUTER,
+                    "typed_config": {
+                        "@type": (
+                            "type.googleapis.com/envoy.extensions.filters.http."
+                            "router.v3.Router"
+                        ),
+                        "start_child_span": True,
+                    },
+                },
+            )
+        )
+    patches.append(
+        {
+            "applyTo": "ROUTE_CONFIGURATION",
+            "match": {"context": "GATEWAY"},
+            "patch": {
+                "operation": "MERGE",
+                "value": {
+                    "response_headers_to_add": [request_id_header],
+                    **(
+                        {
+                            "internal_only_headers": [
+                                "traceparent",
+                                "tracestate",
+                            ]
+                        }
+                        if endpoint
+                        else {}
+                    ),
+                },
+            },
+        }
+    )
+    return EnvoyFilter.model_validate(
+        {
+            "metadata": {"name": name, "namespace": namespace, "resourceVersion": "1"},
+            "spec": {"configPatches": patches},
+        }
+    )
+
+
+def _ingress_trace_config(endpoint: str) -> Tuple[dict, dict]:
+    address = urlsplit(f"//{endpoint}")
+    host = address.hostname
+    if is_ipaddress(host):
+        discovery = {"type": "STATIC"}
+    else:
+        discovery = {"type": "STRICT_DNS", "dns_lookup_family": "V4_PREFERRED"}
+
+    cluster = {
+        "name": _CLUSTER,
+        **discovery,
+        "connect_timeout": "1s",
+        "load_assignment": {
+            "cluster_name": _CLUSTER,
+            "endpoints": [
+                {
+                    "lb_endpoints": [
+                        {
+                            "endpoint": {
+                                "address": {
+                                    "socket_address": {
+                                        "address": host,
+                                        "port_value": address.port,
+                                    }
+                                }
+                            }
+                        }
+                    ]
+                }
+            ],
+        },
+        "typed_extension_protocol_options": {
+            "envoy.extensions.upstreams.http.v3.HttpProtocolOptions": {
+                "@type": (
+                    "type.googleapis.com/envoy.extensions.upstreams.http.v3."
+                    "HttpProtocolOptions"
+                ),
+                "explicit_http_config": {"http2_protocol_options": {}},
+            }
+        },
+    }
+    tracing = {
+        "random_sampling": {"value": 100},
+        # Envoy's default http.url tag includes the original path and query.
+        "max_path_tag_length": 0,
+        "custom_tags": [
+            {"tag": "gpustack.request_id", "request_header": {"name": "x-request-id"}}
+        ],
+        "provider": {
+            "name": "envoy.tracers.opentelemetry",
+            "typed_config": {
+                "@type": "type.googleapis.com/envoy.config.trace.v3.OpenTelemetryConfig",
+                "service_name": "gpustack.higress",
+                "grpc_service": {
+                    "envoy_grpc": {"cluster_name": _CLUSTER},
+                    "timeout": "3s",
+                },
+            },
+        },
+    }
+    return cluster, tracing
+
+
+def _merge_http_filter(apply_to: str, match: dict, value: dict) -> dict:
+    return {
+        "applyTo": apply_to,
+        "match": {
+            "context": "GATEWAY",
+            "listener": {"filterChain": {"filter": match}},
+        },
+        "patch": {"operation": "MERGE", "value": value},
+    }

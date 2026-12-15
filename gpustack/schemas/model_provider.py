@@ -434,11 +434,16 @@ class GaladrielConfig(BaseProviderConfig):
 
 
 class GeminiConfig(BaseProviderConfig):
+    # Server-side model discovery and test-model speak OpenAI over Bearer auth
+    # against Gemini's OpenAI compatibility endpoints, while ai-proxy translates
+    # gateway traffic to /{apiVersion}/models/{model}:generateContent natively.
     type: Literal[ModelProviderTypeEnum.GEMINI]
     geminiSafetySetting: Optional[Mapping[str, str]] = None
     apiVersion: Optional[str] = None
     geminiThinkingBudget: Optional[float] = None
     _public_endpoint: str = "generativelanguage.googleapis.com"
+    _model_uri = "/v1beta/openai/models"
+    _chat_uri = "/v1beta/openai/chat/completions"
     _default_override = {"apiVersion": "v1beta"}
 
 
@@ -453,6 +458,7 @@ class GenericConfig(BaseProviderConfig):
 class GithubConfig(BaseProviderConfig):
     type: Literal[ModelProviderTypeEnum.GITHUB]
     _public_endpoint: str = "models.inference.ai.azure.com"
+    _chat_uri = "/chat/completions"
 
 
 class GrokConfig(BaseProviderConfig):
@@ -463,6 +469,8 @@ class GrokConfig(BaseProviderConfig):
 class GroqConfig(BaseProviderConfig):
     type: Literal[ModelProviderTypeEnum.GROQ]
     _public_endpoint: str = "api.groq.com"
+    _model_uri = "/openai/v1/models"
+    _chat_uri = "/openai/v1/chat/completions"
 
 
 class HunyuanConfig(BaseProviderConfig):
@@ -584,6 +592,8 @@ class OpenAIConfig(BaseProviderConfig):
 class OpenrouterConfig(BaseProviderConfig):
     type: Literal[ModelProviderTypeEnum.OPENROUTER]
     _public_endpoint: str = "openrouter.ai"
+    _model_uri = "/api/v1/models"
+    _chat_uri = "/api/v1/chat/completions"
 
 
 class QwenConfig(BaseProviderConfig):
@@ -648,10 +658,12 @@ class StepfunConfig(BaseProviderConfig):
 
 class TypesafeConfig(BaseProviderConfig):
     """A Jev decision service consumed by the ``gpustack-lb-decision-service``
-    gateway plugin — NOT an inference upstream. Its endpoint/token feed the
-    plugin's ``providers`` catalogue and its ``provider-{id}`` McpBridge
-    registry is registered by the same ModelProvider machinery as any other
-    provider; it is excluded from the ai-proxy providers catalogue.
+    gateway plugin, and usable as an inference route target too. Its
+    endpoint/token feed the plugin's ``providers`` catalogue; its
+    ``provider-{id}`` McpBridge registry is registered by the same
+    ModelProvider machinery as any other provider, and the ai-proxy
+    providers catalogue carries it as a ``systemone`` passthrough entry so a
+    route may target it directly.
 
     One provider covers both flavors: ``endpoint`` is a custom base url for
     a self-hosted / third-party service, and omitted means the TypeSafe
@@ -835,15 +847,17 @@ class ModelProviderBase(SQLModel):
 
 
 class ModelProviderUpdate(ModelProviderBase):
-    api_tokens: List[MaskedAPIToken] = PydanticField(
-        default=[],
+    # Request-side token semantics: ``None`` (or omitted) keeps the stored
+    # tokens untouched, ``[]`` clears them -- a self-hosted service may not
+    # require auth at all -- and a non-empty list replaces them.
+    api_tokens: Optional[List[MaskedAPIToken]] = PydanticField(
+        default=None,
     )
 
     @field_validator("api_tokens")
     def check_api_tokens(cls, v):
-        if v is not None:
-            if not isinstance(v, list) or len(v) == 0:
-                raise ValueError("api_tokens must be a non-empty list")
+        if v is not None and not isinstance(v, list):
+            raise ValueError("api_tokens must be a list")
         return v
 
 
@@ -898,7 +912,15 @@ class ModelProvider(ModelProviderBase, BaseModelMixin, table=True):
         return ModelProviderPublic.model_validate(dict_data)
 
 
-class ModelProviderPublic(ModelProviderUpdate, PublicFields):
+class ModelProviderPublic(ModelProviderBase, PublicFields):
+    # Masked view of the stored tokens: one ``{hash}`` entry per token, or an
+    # empty list for a tokenless provider. Built by the server only -- this
+    # is a response model, so it must accept every row the table can hold
+    # rather than impose the request-side constraints.
+    api_tokens: List[MaskedAPIToken] = PydanticField(
+        default=[],
+    )
+
     # The owning Org. Server-set on create from the caller's tenant
     # context (the DB column is NOT NULL — providers have no "Global"
     # notion, unlike instance templates / inference backends). Kept

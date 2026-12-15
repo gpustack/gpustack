@@ -8,6 +8,7 @@ from gpustack.policies.worker_filters.backend_framework_filter import (
 )
 from gpustack.schemas.models import Model, BackendEnum
 from gpustack.schemas.inference_backend import InferenceBackend, VersionConfig
+from gpustack.schemas.router_source import RouterOverrideEntry
 from gpustack.schemas.runner_source import RunnerOverrideEntry
 from gpustack.schemas.source import SourceTypeEnum
 from tests.fixtures.workers.fixtures import (
@@ -63,6 +64,94 @@ def create_inference_backend(
 
     backend.version_configs = VersionConfigDict(root=version_configs)
     return backend
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("version", [None, "3.3.0"])
+async def test_built_in_motor_router_requires_arm64_not_a_cann_runner(version):
+    model = create_model(backend="MindIE-Motor", backend_version=version)
+    arm = linux_ascend_1_910b_64gx8()
+    arm.status.kernel.architecture = "aarch64"
+    x86 = arm.model_copy(deep=True)
+    x86.status.kernel.architecture = "x86_64"
+    x86.name = "ascend-on-x86"
+    with (
+        patch(
+            "gpustack.policies.worker_filters.backend_framework_filter.async_session"
+        ) as session_factory,
+        patch.object(InferenceBackend, "all", AsyncMock(return_value=[])),
+        patch.object(RunnerOverrideEntry, "all", AsyncMock(return_value=[])),
+        patch.object(RouterOverrideEntry, "all", AsyncMock(return_value=[])),
+        patch("gpustack.schemas.role_images.embedded_role_images", return_value=None),
+        patch(
+            "gpustack.policies.worker_filters.backend_framework_filter.merged_service_runners",
+            return_value=[],
+        ),
+    ):
+        session_factory.return_value.__aenter__.return_value = AsyncMock()
+        workers, messages = await BackendFrameworkFilter(model).filter([arm, x86])
+
+    assert workers == [arm]
+    assert any("linux/arm64" in message for message in messages)
+
+
+@pytest.mark.asyncio
+async def test_built_in_motor_router_uses_embedded_catalog_platforms():
+    model = create_model(backend="MindIE-Motor", backend_version="3.3.0")
+    arm = linux_ascend_1_910b_64gx8()
+    arm.status.kernel.architecture = "aarch64"
+    x86 = arm.model_copy(deep=True)
+    x86.status.kernel.architecture = "x86_64"
+    x86.name = "ascend-on-x86"
+    other = arm.model_copy(deep=True)
+    other.status.kernel.architecture = "ppc64le"
+    other.name = "ascend-on-ppc64le"
+    with (
+        patch(
+            "gpustack.policies.worker_filters.backend_framework_filter.async_session"
+        ) as session_factory,
+        patch.object(InferenceBackend, "all", AsyncMock(return_value=[])),
+        patch.object(RunnerOverrideEntry, "all", AsyncMock(return_value=[])),
+        patch.object(RouterOverrideEntry, "all", AsyncMock(return_value=[])),
+        patch(
+            "gpustack.policies.worker_filters.backend_framework_filter.merged_service_runners",
+            return_value=[],
+        ),
+    ):
+        session_factory.return_value.__aenter__.return_value = AsyncMock()
+        workers, messages = await BackendFrameworkFilter(model).filter(
+            [arm, x86, other]
+        )
+
+    assert workers == [arm, x86]
+    assert any(
+        "linux/amd64" in message and "linux/arm64" in message for message in messages
+    )
+
+
+@pytest.mark.asyncio
+async def test_built_in_motor_router_unknown_version_does_not_fall_through_to_cann():
+    model = create_model(backend="MindIE-Motor", backend_version="9.9.9")
+    arm = linux_ascend_1_910b_64gx8()
+    arm.status.kernel.architecture = "aarch64"
+    with (
+        patch(
+            "gpustack.policies.worker_filters.backend_framework_filter.async_session"
+        ) as session_factory,
+        patch.object(InferenceBackend, "all", AsyncMock(return_value=[])),
+        patch.object(RunnerOverrideEntry, "all", AsyncMock(return_value=[])),
+        patch.object(RouterOverrideEntry, "all", AsyncMock(return_value=[])),
+        patch(
+            "gpustack.policies.worker_filters.backend_framework_filter.merged_service_runners",
+            return_value=[{"version": "9.9.9", "backend": "cann"}],
+        ) as mock_runners,
+    ):
+        session_factory.return_value.__aenter__.return_value = AsyncMock()
+        workers, messages = await BackendFrameworkFilter(model).filter([arm])
+
+    assert workers == []
+    assert messages == ["No role-image platform found for MindIE-Motor version 9.9.9."]
+    mock_runners.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -1230,3 +1319,43 @@ async def test_a_custom_image_bypasses_the_runner_catalog():
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("owner, supported", [(42, True), (7, False)])
+@pytest.mark.parametrize("family", [BackendEnum.VLLM, BackendEnum.SGLANG])
+async def test_community_family_keeps_framework_matching_scoped_to_backend_identity(
+    owner, supported, family
+):
+    model = create_model(
+        backend="vendor-engine", backend_version="nightly", owner_principal_id=owner
+    )
+    workers = [linux_nvidia_4_4080_16gx4()]
+    vendor_backend = create_inference_backend(
+        backend_name=model.backend,
+        owner_principal_id=42,
+        version_configs={
+            "nightly": VersionConfig(
+                image_name="vendor/engine:nightly", built_in_frameworks=["cuda"]
+            ),
+        },
+    )
+    with (
+        patch.object(InferenceBackend, "all", AsyncMock(return_value=[vendor_backend])),
+        patch.object(RunnerOverrideEntry, "all", AsyncMock(return_value=[])),
+        patch(
+            'gpustack.policies.worker_filters.backend_framework_filter.async_session'
+        ),
+        patch(
+            'gpustack.policies.worker_filters.backend_framework_filter.merged_service_runners',
+            return_value=[],
+        ) as runners,
+    ):
+        filtered, _ = await BackendFrameworkFilter(model).filter(workers)
+    assert filtered == (workers if supported else [])
+    if supported:
+        runners.assert_not_called()
+    else:
+        assert all(
+            call.kwargs["service"] == "vendor-engine" for call in runners.call_args_list
+        )

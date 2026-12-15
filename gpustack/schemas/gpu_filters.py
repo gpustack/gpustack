@@ -27,9 +27,12 @@ class GPUFilters(BaseModel):
     vendor: Optional[Union[str, List[str]]] = Field(default_factory=list)
     """List of GPU vendors, e.g., ['nvidia', 'amd'] or 'nvidia'."""
     compute_capability: Optional[str] = None
-    """Compute capability filter expressed using pip-style version specifiers. E.g., '>=7.0,<8.0'."""
+    """Compute capability filter using pip-style version specifiers,
+    e.g., '>=7.0,<8.0'."""
     vendor_variant: Optional[Union[str, List[str]]] = Field(default_factory=list)
-    """List of GPU vendor variants. For example, ['910b', '310p'] or '910b' for Ascend NPUs."""
+    """Vendor-specific variants: Ascend CANN variants (e.g., '910b') or Hygon
+    architecture identifiers from compute_capability (e.g., 'gfx936'). Model
+    catalog matching compares these identifiers case-insensitively."""
 
     @field_validator("vendor", "vendor_variant", mode="before")
     def normalize_str_or_list_fields(cls, v):

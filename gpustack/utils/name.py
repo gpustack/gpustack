@@ -1,11 +1,22 @@
 import hashlib
 import random
+import re
 import string
 from typing import Optional
 
 # Reserve four characters for the common -f<index> workload suffix.
 INSTANCE_NAME_MAX_LENGTH = 59
 WORKLOAD_NAME_MAX_LENGTH = 63
+
+
+def router_recovery_workload_name(instance_id: int, generation: int) -> str:
+    """Return the unique workload name for a Router recovery handoff."""
+    return f"router-{instance_id}-{generation}-rr"
+
+
+def is_router_recovery_workload_name(name: str) -> bool:
+    """Recognize the namespace reserved for Server-owned Router workloads."""
+    return re.fullmatch(r"router-[0-9]+-[0-9]+-rr", name) is not None
 
 
 def bounded_instance_name(model_name: str, role_name: Optional[str] = None) -> str:

@@ -84,9 +84,6 @@ TCP_CONNECTOR_LIMIT = int(os.getenv("GPUSTACK_TCP_CONNECTOR_LIMIT", 1000))
 INSECURE_TLS_ENV = "GPUSTACK_INSECURE_TLS"
 INSECURE_TLS = os.getenv(INSECURE_TLS_ENV, "false").lower() in ["true", "1"]
 
-# JWT Expiration
-JWT_TOKEN_EXPIRE_MINUTES = int(os.getenv("GPUSTACK_JWT_TOKEN_EXPIRE_MINUTES", 120))
-
 # Anything that ends up *inside* a WasmPlugin CR is configured under
 # ``gateway_plugin`` in config.yaml instead of here, so the two mechanisms keep
 # distinct effective-time semantics: a value there takes effect on the next
@@ -158,6 +155,19 @@ def deprecated_ai_statistics_content_types() -> List[str]:
 # recomputation costs one read and no CR write.
 GATEWAY_AUTH_RECONCILE_INTERVAL_SECONDS = int(
     os.getenv("GPUSTACK_GATEWAY_AUTH_RECONCILE_INTERVAL_SECONDS", 30)
+)
+
+# How often ModelRouteController re-derives every live route's gateway
+# artifacts and retires orphaned ones. The steady state is event-driven and
+# the bus does not replay, so this is the worst-case time a route whose
+# triggering event was lost (controller restart, subscription gap, a
+# coordinator that drops changed_fields) keeps a stale destination set.
+# Each pass only reads -- the writes underneath are diff-gated -- but a
+# full sweep costs K8s GETs per route, so the default is conservative and
+# the knob exists for large fleets; set it to 0 to disable the periodic
+# pass entirely.
+GATEWAY_ROUTE_RESYNC_INTERVAL_SECONDS = int(
+    os.getenv("GPUSTACK_GATEWAY_ROUTE_RESYNC_INTERVAL_SECONDS", 300)
 )
 
 # Whether a custom API key -- one whose secret the user supplied rather than
@@ -272,6 +282,14 @@ SERVE_LOG_MAX_BYTES = int(os.getenv("GPUSTACK_SERVE_LOG_MAX_BYTES", 64 * 1024 * 
 # budget rotates in shards of this same size, at most 64 of them; 0 keeps only
 # the first line.
 SERVE_LOG_HEAD_BYTES = int(os.getenv("GPUSTACK_SERVE_LOG_HEAD_BYTES", 8 * 1024 * 1024))
+
+# Keep component-specific validation at preparation so invalid optional settings
+# do not prevent importing the application configuration.
+BUILTIN_TEMPO_RETENTION_DEFAULT = "168h"
+BUILTIN_TEMPO_RETENTION = (
+    os.getenv("GPUSTACK_BUILTIN_TEMPO_RETENTION") or BUILTIN_TEMPO_RETENTION_DEFAULT
+)
+LOG_REDACT_PATTERNS = os.getenv("GPUSTACK_LOG_REDACT_PATTERNS") or "[]"
 
 # Opt-in (default off): drop a runner image's bundled cuda-compat and use the host
 # driver so consumer GPUs can run images built for a newer CUDA minor (same major).
@@ -737,3 +755,8 @@ BOOTSTRAP_WITH_EMBEDDED_SOURCES: Optional[bool] = (
     if _bootstrap_with_embedded_sources is None
     else _bootstrap_with_embedded_sources.lower() == "true"
 )
+
+# Optional regular expression matching safetensors tensor names that belong to
+# offloaded PLE / Engram lookup tables. When empty, GPUStack uses the built-in
+# vLLM lookup-table tensor pattern.
+LOOKUP_TABLE_TENSOR_PATTERN = os.getenv("GPUSTACK_LOOKUP_TABLE_TENSOR_PATTERN", "")

@@ -1,7 +1,7 @@
 from abc import ABC, abstractmethod
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import logging
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 from gpustack.schemas.models import (
     ComputedResourceClaim,
     ModelInstance,
@@ -30,6 +30,18 @@ class ModelInstanceScheduleCandidate:
 
     # for multi-worker distributed scheduling
     subordinate_workers: Optional[List[ModelInstanceSubordinateWorker]] = None
+
+    # Internal model VRAM claim and pretrained config from the resource-fit
+    # selector. Used by evaluation/defaulting to derive remaining per-GPU KV
+    # cache budget without re-fetching metadata or model weight sizes.
+    estimated_vram_claim: Optional[int] = field(default=None, compare=False, repr=False)
+    pretrained_config: Optional[Any] = field(default=None, compare=False, repr=False)
+    # Pool-matching GPU indexes observed per worker when scheduling without
+    # explicit gpu_indexes (gpu_type_selector). Used by locked admission to
+    # verify the requested card count still exists in the same pool.
+    eligible_gpu_indexes_by_worker: Optional[Dict[int, List[int]]] = field(
+        default=None, compare=False, repr=False
+    )
 
     def to_log_string(self) -> str:
         log_entries = [
@@ -76,12 +88,12 @@ class AllocationResource:
 
 @dataclass
 class Allocatable(AllocationResource):
-    pass
+    cpu_millicores: Optional[int] = None
 
 
 @dataclass
 class Allocated(AllocationResource):
-    pass
+    cpu_millicores: int = 0
 
 
 @dataclass

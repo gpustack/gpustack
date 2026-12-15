@@ -27,7 +27,7 @@ from gpustack.schemas.models import (
     RoleSpec,
     SourceEnum,
 )
-from gpustack.server import pd_membership
+from gpustack.server.pd import membership as pd_membership
 from gpustack.server.controllers import (
     _next_drain_due,
     _reap_drained,

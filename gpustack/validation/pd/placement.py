@@ -2,7 +2,7 @@
 
 import logging
 from collections import Counter
-from typing import List, Optional, Set, Tuple, Union
+from typing import List, Optional, Set, Tuple, Union, Mapping
 
 from sqlmodel.ext.asyncio.session import AsyncSession
 
@@ -14,7 +14,9 @@ from gpustack.schemas.models import (
     ModelCreate,
     ModelSpecBase,
     ModelUpdate,
+    get_backend_family,
     role_effective_model,
+    find_role,
 )
 from gpustack.schemas.workers import Worker
 from gpustack.validation.pd.common import effective_model_spec
@@ -26,6 +28,7 @@ async def validate_gather_layer(
     session: AsyncSession,
     model_in: Union[ModelCreate, ModelUpdate, ModelSpecBase],
     *,
+    backend_families: Optional[Mapping[str, str]] = None,
     cluster_id: Optional[int] = None,
     stored: Optional[Model] = None,
 ) -> None:
@@ -62,7 +65,9 @@ async def validate_gather_layer(
     )
 
     if layer == NODE_LAYER:
-        await _refuse_a_floor_no_member_can_meet(session, model_in, cluster_id)
+        await _refuse_a_floor_no_member_can_meet(
+            session, model_in, cluster_id, backend_families=backend_families
+        )
         return
 
     effective_cluster_id = cluster_id or getattr(model_in, "cluster_id", None)
@@ -91,6 +96,8 @@ async def _refuse_a_floor_no_member_can_meet(
     session: AsyncSession,
     model_in: Union[ModelCreate, ModelUpdate, ModelSpecBase],
     cluster_id: Optional[int],
+    *,
+    backend_families: Optional[Mapping[str, str]] = None,
 ) -> None:
     """Refuse «all members on one machine» when a member cannot fit on one.
 
@@ -118,7 +125,9 @@ async def _refuse_a_floor_no_member_can_meet(
         # that has to span simply misses it and says so afterwards.
         return
 
-    spanning, widest = await roles_that_must_span(session, model_in, cluster_id)
+    spanning, widest = await roles_that_must_span(
+        session, model_in, cluster_id, backend_families=backend_families
+    )
     if spanning:
         requirements = ", ".join(
             f"{name!r} needs {width} GPUs" for name, width in spanning
@@ -138,6 +147,8 @@ async def roles_that_must_span(
     session: AsyncSession,
     model_in: Union[ModelCreate, ModelUpdate, ModelSpecBase],
     cluster_id: Optional[int] = None,
+    *,
+    backend_families: Optional[Mapping[str, str]] = None,
 ) -> Tuple[List[Tuple[str, int]], int]:
     """Which roles cannot fit one machine, and how wide the widest machine is.
 
@@ -161,7 +172,10 @@ async def roles_that_must_span(
     # Widths first: a deployment that never stated one cannot span anything,
     # and asking the cluster about it would be a query for nothing.
     widths = [
-        (spec.name, _role_gpu_width(model_in, spec.name))
+        (
+            spec.name,
+            _role_gpu_width(model_in, spec.name, backend_families=backend_families),
+        )
         for spec in getattr(model_in, "roles", None) or []
     ]
     widths = [(name, width) for name, width in widths if width]
@@ -203,7 +217,9 @@ def _worker_gpu_capacity(worker: Worker, wanted: Optional[Set[str]]) -> int:
     )
 
 
-def _role_gpu_width(model_in, role_name: str) -> Optional[int]:
+def _role_gpu_width(
+    model_in, role_name: str, *, backend_families: Optional[Mapping[str, str]] = None
+) -> Optional[int]:
     """How many GPUs one member of this role wants, or None if not stated.
 
     Asked of the selectors rather than re-derived: they already turn a mixed
@@ -215,11 +231,9 @@ def _role_gpu_width(model_in, role_name: str) -> Optional[int]:
         SGLangResourceFitSelector,
         VLLMResourceFitSelector,
     )
-    from gpustack.schemas.models import get_backend
 
     try:
         projected = role_effective_model(model_in, role_name)
-        backend = get_backend(projected)
     except Exception:
         logger.debug(
             "Could not project model configuration for role '%s'",
@@ -227,6 +241,9 @@ def _role_gpu_width(model_in, role_name: str) -> Optional[int]:
             exc_info=True,
         )
         return None
+    backend = get_backend_family(
+        model_in, backend_families, find_role(model_in, role_name)
+    )
     selectors = {
         BackendEnum.VLLM: VLLMResourceFitSelector,
         BackendEnum.SGLANG: SGLangResourceFitSelector,

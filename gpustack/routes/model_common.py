@@ -1,6 +1,6 @@
 from enum import Enum
 from typing import Any, List, Optional, Union
-from sqlalchemy import and_, bindparam, cast, or_
+from sqlalchemy import String, and_, bindparam, cast, literal, or_
 from sqlmodel import func
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.dialects.mysql import JSON
@@ -150,7 +150,14 @@ def state_stream_filter(
 
 def build_pg_category_condition(target_class: category_classes, category: str):
     if category == "":
-        return cast(target_class.categories, JSONB).op('@>')(cast('[]', JSONB))
+        json_categories = cast(target_class.categories, JSONB)
+        # Equality to a JSONB-cast plain string tests only an empty array and
+        # avoids JSONB bind processing that would encode ``[]`` as a string.
+        return or_(
+            target_class.categories.is_(None),
+            func.jsonb_typeof(json_categories) == 'null',
+            json_categories == cast(literal('[]', String), JSONB),
+        )
     return cast(target_class.categories, JSONB).op('?')(
         bindparam(f"category_{category}", category)
     )
@@ -159,7 +166,12 @@ def build_pg_category_condition(target_class: category_classes, category: str):
 # Add MySQL category condition construction function
 def build_mysql_category_condition(target_class: category_classes, category: str):
     if category == "":
-        return func.json_length(target_class.categories) == 0
+        return or_(
+            target_class.categories.is_(None),
+            func.json_length(target_class.categories) == 0,
+            # JSON_TYPE distinguishes stored JSON null from SQL NULL.
+            func.json_type(target_class.categories) == 'NULL',
+        )
     return func.json_contains(
         target_class.categories, func.cast(func.json_quote(category), JSON), '$'
     )

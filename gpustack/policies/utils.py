@@ -1,7 +1,8 @@
 import asyncio
+from contextvars import ContextVar
 import logging
 import os
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from sqlmodel.ext.asyncio.session import AsyncSession
 from gpustack.client.worker_filesystem_client import WorkerFilesystemClient
@@ -15,10 +16,12 @@ from gpustack.schemas.models import (
     ModelInstance,
     Model,
     CategoryEnum,
+    is_image_or_video_model,
     SourceEnum,
     is_llm_model,
     get_backend,
     BackendEnum,
+    require_backend_family,
 )
 from gpustack.schemas.workers import Worker, GPUDevicesStatus, GPUDeviceStatus
 from pydantic import BaseModel
@@ -244,16 +247,19 @@ def get_vram_claim_from_model_env(model: Model) -> Optional[int]:
     return None
 
 
-def should_skip_gpu_count_check(model: Model) -> bool:
+def should_skip_gpu_count_check(
+    model: Model, *, backend_family: Optional[str] = None
+) -> bool:
     """
     Whether manual DP or GPUSTACK_SKIP_GPU_COUNT_CHECK bypasses the world-size check.
     Only honored when GPUs are manually selected; auto-scheduling is unaffected.
     """
+    family = require_backend_family(get_backend(model), backend_family)
     if not (model.gpu_selector and model.gpu_selector.gpu_ids):
         return False
     if not model.env:
         return False
-    if get_backend(model) == BackendEnum.VLLM and manual_dp_enabled(model.env):
+    if family == BackendEnum.VLLM and manual_dp_enabled(model.env):
         return True
     value = model.env.get("GPUSTACK_SKIP_GPU_COUNT_CHECK")
     if value is None:
@@ -358,6 +364,11 @@ async def estimate_lora_weights_bytes(
     return total
 
 
+_CACHED_ESTIMATE_VRAM: ContextVar[Optional[Tuple[Any, int]]] = ContextVar(
+    "_CACHED_ESTIMATE_VRAM", default=None
+)
+
+
 async def estimate_model_vram(
     model: Model,
     token: Optional[str] = None,
@@ -370,7 +381,7 @@ async def estimate_model_vram(
     This is the minimum requirement to help us decide how many GPUs are needed for the model.
     If users explicitly set parameters like tp & pp, this estimation is not needed.
 
-    Formula for Diffusion (Image) models:
+    Formula for diffusion image and video generation models:
 
         VRAM = WEIGHT_SIZE
 
@@ -392,11 +403,19 @@ async def estimate_model_vram(
         # Use as a potential workaround if the empirical vram estimation is far beyond the expected value.
         return env_vram_claim
 
+    cached_vram = _CACHED_ESTIMATE_VRAM.get()
+    if (
+        cached_vram is not None
+        and cached_vram[0] == getattr(model, "model_source_key", None)
+        and cached_vram[1] > 0
+    ):
+        return cached_vram[1]
+
     weight_size = 0
     timeout_in_seconds = 15
 
     try:
-        if model.categories and CategoryEnum.IMAGE in model.categories:
+        if is_image_or_video_model(model):
             weight_size = await asyncio.wait_for(
                 estimate_diffusion_model_vram(model, token, workers, session),
                 timeout=timeout_in_seconds,
@@ -687,6 +706,10 @@ async def get_local_model_weight_size(
         result = await completed_task
         if result is not None:
             return result
+
+    raise FileNotFoundError(
+        f"No worker returned a model weight size for '{local_path}'."
+    )
 
 
 def group_worker_gpu_by_memory(

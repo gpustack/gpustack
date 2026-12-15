@@ -1,0 +1,129 @@
+{
+  "schema_version": 1,
+  "images": [
+    {
+      "programs": [
+        {
+          "name": "vLLM Router",
+          "version": "0.1.18",
+          "entrypoint": [
+            "/usr/local/bin/vllm-router"
+          ],
+          "health_path": "/health",
+          "cli_flags": [
+            "--decode",
+            "--enable-igw",
+            "--epd-config",
+            "--pd-kv-events",
+            "--prefill"
+          ]
+        }
+      ],
+      "image": "gpustack/mirrored-vllm-router:v0.1.18-x86_64",
+      "platform": "linux/amd64",
+      "manifest_digest": "sha256:725021f8fa5d1db75996d81288f8da39600c0eb56bb8a1c6894ebea02d26e67e",
+      "release": "0.1.18"
+    },
+    {
+      "programs": [
+        {
+          "name": "vLLM Router",
+          "version": "0.1.17",
+          "entrypoint": [
+            "/usr/local/bin/vllm-router"
+          ],
+          "health_path": "/health",
+          "cli_flags": [
+            "--decode",
+            "--enable-igw",
+            "--epd-config",
+            "--pd-kv-events",
+            "--prefill"
+          ]
+        }
+      ],
+      "image": "gpustack/mirrored-vllm-router:v0.1.17",
+      "platform": "linux/arm64",
+      "manifest_digest": "sha256:9bb911e0dcd2d86352537bc79873b0845411c73c37118063a636e73c8b6e149b",
+      "index_digest": "sha256:1128e09f5dc92b201753bc2f306488942d608ec747410f6c207354f0bf377c42",
+      "release": "0.1.17"
+    },
+    {
+      "programs": [
+        {
+          "name": "vLLM Router",
+          "version": "0.1.17",
+          "entrypoint": [
+            "/usr/local/bin/vllm-router"
+          ],
+          "health_path": "/health",
+          "cli_flags": [
+            "--decode",
+            "--enable-igw",
+            "--epd-config",
+            "--pd-kv-events",
+            "--prefill"
+          ]
+        }
+      ],
+      "image": "gpustack/mirrored-vllm-router:v0.1.17",
+      "platform": "linux/amd64",
+      "manifest_digest": "sha256:cee5be1e3befa8784aa38ad1dfdfce5c121a9d067026d441988e25415404ba2e",
+      "index_digest": "sha256:1128e09f5dc92b201753bc2f306488942d608ec747410f6c207354f0bf377c42",
+      "release": "0.1.17"
+    },
+    {
+      "motor": {
+        "engine": "vllm-ascend",
+        "engine_version": "0.32.0rc1",
+        "chip": "a2",
+        "os": "ubuntu22.04",
+        "python": "3.12"
+      },
+      "compatibility": [
+        {
+          "engine": "vllm-ascend",
+          "engine_versions": [
+            "0.30.0"
+          ],
+          "chip": "a2"
+        }
+      ],
+      "programs": [
+        {
+          "name": "MindIE-Motor",
+          "version": "3.3.0",
+          "entrypoint": [
+            "python3",
+            "-m",
+            "motor.coordinator.main"
+          ],
+          "cli_flags": [],
+          "capabilities": [
+            "conductor_query",
+            "metrics",
+            "models_endpoint"
+          ]
+        },
+        {
+          "name": "KV Conductor",
+          "version": "0.1.0",
+          "entrypoint": [
+            "python3",
+            "-m",
+            "motor.kv_conductor"
+          ],
+          "health_path": "/health",
+          "capabilities": [
+            "kv_index"
+          ]
+        }
+      ],
+      "image": "gpustack/mirrored-mindie-motor:3.3.0b1-vllm_ascend0.32.0rc1-a2-ubuntu22.04-py3.12",
+      "platform": "linux/arm64",
+      "manifest_digest": "sha256:31c3153799f2324d58c2260f3e851a3bca95b0d360be518556d72c659d015f66",
+      "index_digest": "sha256:943edb125ff606fb7247d5ba9465740d5d5c1325aae4f6a15f66afdec1074bba",
+      "release": "3.3.0b1"
+    }
+  ]
+}

@@ -38,6 +38,8 @@ dependencies = [
     "tzdata>=2024.1",
     "modelscope>=1.28",
     "uvicorn>=0.32.0",
+    "uvloop>=0.21.0; sys_platform != 'win32' and sys_platform != 'cygwin' and platform_python_implementation != 'PyPy'",
+    "httptools>=0.6.4",
     "transformers>=5.19.0,<6.0.0",
     "fastapi-cdn-host>=0.8.0",
     "wmi>=1.5.1; platform_system == 'Windows'",
@@ -63,9 +65,9 @@ dependencies = [
     "kubernetes-asyncio>=33.1.0,<34.0.0",
     "msgpack>=1.1.2",
     "cachetools>=6.0.0",
-    "gpustack-runner==0.1.32.post5",
-    "gpustack-runtime==0.2.7.post2",
-    "gpustack-higress-plugins==0.5.1.post2",
+    "gpustack-runner==0.1.34.post1",
+    "gpustack-runtime==0.2.11.post1",
+    "gpustack-higress-plugins==0.5.9",
     "websockets==16.0",
     "py-radix>=1.1.0",
     # Usage export, xlsx path only (CSV needs nothing beyond the stdlib).
@@ -81,6 +83,11 @@ dependencies = [
     # ModelScope declares setuptools as a runtime dependency.
     "setuptools>=84.1.0",
     "urllib3>=2.8.0",
+    "opentelemetry-api>=1.45.2",
+    "opentelemetry-proto>=1.45.2",
+    "protobuf",
+    "opentelemetry-sdk>=1.45.2",
+    "opentelemetry-exporter-otlp-proto-grpc>=1.45.2",
 ]
 
 [dependency-groups]
@@ -100,6 +107,7 @@ dev = [
     "twine>=5.1.1",
     "matplotlib>=3.10.7",
     "pillow>=13.0.0",
+    "pytest-xdist>=3.9.0",
 ]
 
 docs = [

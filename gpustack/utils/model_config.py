@@ -57,6 +57,7 @@ _TEXT_CONFIG_PATHS = (
     ("llm_config",),
     ("text_config",),
     ("thinker_config", "text_config"),
+    ("language_config",),
 )
 _NESTED_CONFIG_KEYS = tuple(
     sorted({key for path in _TEXT_CONFIG_PATHS for key in path} | {"vision_config"})

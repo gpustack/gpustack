@@ -14,6 +14,7 @@ from gpustack.schemas.inference_backend import (
     VersionConfig,
     VersionConfigDict,
     is_built_in_backend,
+    is_built_in_pd_router,
 )
 from gpustack.schemas.models import BackendSourceEnum
 from gpustack.schemas.source import (
@@ -50,6 +51,7 @@ class InferenceBackendSource(SourceMixin, BaseModelMixin, table=True):
 # What ``_upsert_community_backend`` writes into an ``inference_backends`` row.
 _MATERIALIZED_KEYS = (
     "backend_name",
+    "backend_family",
     "version_configs",
     "default_version",
     "default_backend_param",
@@ -77,7 +79,7 @@ def _normalized_version_configs(raw_version_configs: dict) -> VersionConfigDict:
     carries is predefined, so its framework info moves into
     ``built_in_frameworks`` and ``custom_framework`` is cleared.
 
-    Shared with ``_reject_unmodelable_card`` so the strict pre-check refuses
+    Shared with ``_validated_backend_data`` so the strict pre-check refuses
     exactly the cards the reconcile skips. Copies rather than mutating — that
     check runs on the dict about to be re-serialized as stored content.
     """
@@ -109,17 +111,42 @@ class UnmodelableCard(ValueError):
     """
 
 
-def _reject_unmodelable_card(config: dict, name: str) -> None:
-    """Whether the materialization can model this card, as one error type."""
+def _validated_backend_data(config: dict, name: str) -> dict:
+    """Validate and normalize the fields that materialization can write."""
     backend_data = {key: config[key] for key in _MATERIALIZED_KEYS if key in config}
     try:
         if backend_data.get("version_configs"):
             backend_data["version_configs"] = _normalized_version_configs(
                 backend_data["version_configs"]
             )
-        InferenceBackendBase.model_validate(backend_data)
+        validated = InferenceBackendBase.model_validate(backend_data)
     except (ValidationError, TypeError) as e:
         raise UnmodelableCard(f"backend '{name}' is unreadable: {e}")
+    backend_data["backend_family"] = validated.backend_family
+    return backend_data
+
+
+def _validate_source_version(name: str, version: str, config: dict) -> Set[str]:
+    if not isinstance(config, dict):
+        raise ValueError(f"backend '{name}' version '{version}' must be a mapping")
+    if not config.get('image_name'):
+        raise ValueError(f"backend '{name}' version '{version}' is missing image_name")
+    return {str(key) for key in config if key not in VersionConfig.model_fields}
+
+
+def _accept_community_backend_name(name: str, *, strict: bool) -> bool:
+    if is_built_in_backend(name):
+        raise ValueError(
+            f"backend '{name}' is a built-in engine and cannot be defined by "
+            "a community backend document"
+        )
+    if not is_built_in_pd_router(name):
+        return True
+    if strict:
+        raise ValueError(f"backend '{name}' is a built-in Router")
+    # Older source documents may include the promoted sgl-router card.
+    # Keep processing their other cards without reclaiming that name.
+    return False
 
 
 def _parse_backend_yaml(raw: Optional[str], strict: bool = False) -> List[dict]:
@@ -143,6 +170,7 @@ def _parse_backend_yaml(raw: Optional[str], strict: bool = False) -> List[dict]:
     if not isinstance(data, list):
         raise ValueError("content must be a YAML list of backend configs")
     unknown_fields: Set[str] = set()
+    backends = []
     for index, config in enumerate(data):
         if not isinstance(config, dict):
             raise ValueError(f"entry #{index} must be a mapping")
@@ -151,24 +179,16 @@ def _parse_backend_yaml(raw: Optional[str], strict: bool = False) -> List[dict]:
         name = config.get("backend_name")
         if not name:
             raise ValueError(f"entry #{index} is missing backend_name")
-        if is_built_in_backend(name):
-            raise ValueError(
-                f"backend '{name}' is a built-in engine and cannot be defined by "
-                "a community backend document"
-            )
+        if not _accept_community_backend_name(name, strict=strict):
+            continue
         version_configs = config.get("version_configs")
         if not version_configs or not isinstance(version_configs, dict):
             raise ValueError(f"backend '{name}' has no version_configs")
         for version, ver_config in version_configs.items():
-            if not isinstance(ver_config, dict) or not ver_config.get("image_name"):
-                raise ValueError(
-                    f"backend '{name}' version '{version}' is missing image_name"
-                )
-            unknown_fields.update(
-                str(key) for key in ver_config if key not in VersionConfig.model_fields
-            )
+            unknown_fields.update(_validate_source_version(name, version, ver_config))
         if strict:
-            _reject_unmodelable_card(config, name)
+            _validated_backend_data(config, name)
+        backends.append(config)
     if unknown_fields:
         listed = ", ".join(sorted(unknown_fields))
         if strict:
@@ -177,7 +197,7 @@ def _parse_backend_yaml(raw: Optional[str], strict: bool = False) -> List[dict]:
             f"Ignoring community backend field(s) this version does not know: "
             f"{listed}. The document was published for a newer GPUStack."
         )
-    return data
+    return backends
 
 
 def normalize_backend_yaml(raw: Optional[str], strict: bool = False) -> str:
@@ -217,18 +237,11 @@ async def _upsert_community_backend(
 
     # Before any session work: a table model skips validation, so an unmodelable
     # value would be written and only raise on the next read.
-    _reject_unmodelable_card(config, backend_name)
-
-    backend_data = {k: config[k] for k in _MATERIALIZED_KEYS if k in config}
+    backend_data = _validated_backend_data(config, backend_name)
     backend_data["backend_source"] = BackendSourceEnum.COMMUNITY
     backend_data["enabled"] = False
     backend_data["source_name"] = source_name
     backend_data["source_type"] = source_type
-
-    if backend_data.get("version_configs"):
-        backend_data["version_configs"] = _normalized_version_configs(
-            backend_data["version_configs"]
-        )
 
     existing = await InferenceBackend.one_by_fields(
         session, {"backend_name": backend_name, "owner_principal_id": None}

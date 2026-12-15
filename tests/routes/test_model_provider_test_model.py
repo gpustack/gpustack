@@ -75,6 +75,45 @@ def _ok() -> httpx.Response:
     return httpx.Response(200, json={"choices": []})
 
 
+class TestModelOutputTokenParameter:
+    @pytest.mark.parametrize(
+        ("model_name", "expected"),
+        [
+            ("gpt-5", {"max_completion_tokens": 16}),
+            ("gpt-6.2-sol", {"max_completion_tokens": 16}),
+            ("gpt-6.1-terra", {"max_completion_tokens": 16}),
+            ("gpt-6-luna", {"max_completion_tokens": 16}),
+            ("openai/gpt-6.2-sol", {"max_completion_tokens": 16}),
+            ("GPT-6-LUNA", {"max_completion_tokens": 16}),
+            ("openai/gpt-7-mini", {"max_completion_tokens": 16}),
+            ("gpt-10", {"max_completion_tokens": 16}),
+            ("o1-mini", {"max_completion_tokens": 16}),
+            ("o3", {"max_completion_tokens": 16}),
+            ("o4", {"max_completion_tokens": 16}),
+            ("o5", {"max_completion_tokens": 16}),
+            ("gpt-4o", {"max_tokens": 16}),
+            ("gpt-4.1", {"max_tokens": 16}),
+            ("gpt-3.5-turbo", {"max_tokens": 16}),
+            ("gpt-oss-120b", {"max_tokens": 16}),
+        ],
+    )
+    def test_model_family_selects_output_token_parameter(self, model_name, expected):
+        assert route_module._get_model_output_token_dict(model_name) == expected
+
+    @pytest.mark.asyncio
+    async def test_gpt_6_request_sends_max_completion_tokens(self, monkeypatch):
+        asked = _stub_upstream(monkeypatch, lambda _request: _ok())
+
+        result = await _test_model(
+            OpenAIConfig(type=ModelProviderTypeEnum.OPENAI),
+            model_name="gpt-6.2-sol",
+        )
+
+        assert result.accessible is True
+        assert asked[0]["json"]["max_completion_tokens"] == 16
+        assert "max_tokens" not in asked[0]["json"]
+
+
 class TestThinkingRestrictedRetry:
     @pytest.mark.asyncio
     async def test_a_thinking_restricted_rejection_is_retried_with_it_true(
@@ -146,3 +185,32 @@ class TestThinkingRestrictedRetry:
 
         assert result.accessible is True
         assert asked[0]["json"].get("enable_thinking") is None
+
+
+class TestProviderChatCompletionPaths:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("provider_type", "expected_path"),
+        [
+            (ModelProviderTypeEnum.GEMINI, "/v1beta/openai/chat/completions"),
+            (ModelProviderTypeEnum.GITHUB, "/chat/completions"),
+            (ModelProviderTypeEnum.GROQ, "/openai/v1/chat/completions"),
+            (ModelProviderTypeEnum.OPENROUTER, "/api/v1/chat/completions"),
+        ],
+    )
+    async def test_test_model_dials_provider_chat_uri(
+        self, monkeypatch, provider_type, expected_path
+    ):
+        from pydantic import TypeAdapter
+        from gpustack.schemas.model_provider import ProviderConfigType
+
+        asked = _stub_upstream(monkeypatch, lambda _request: _ok())
+        config = TypeAdapter(ProviderConfigType).validate_python(
+            {"type": provider_type.value}
+        )
+
+        result = await _test_model(config, model_name="test-model")
+
+        assert result.accessible is True
+        assert [call["path"] for call in asked] == [expected_path]
+        assert asked[0]["json"]["model"] == "test-model"

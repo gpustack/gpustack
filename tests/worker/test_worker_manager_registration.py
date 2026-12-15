@@ -105,3 +105,35 @@ async def test_version_mismatch_warns_and_continues_registration(
     register.assert_awaited_once()
     assert client is manager._clientset
     assert config == registered.worker_config
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("previous_token", [None, "worker-token", "replaced-token"])
+async def test_register_warns_once_when_worker_api_key_changes(
+    monkeypatch, caplog, tmp_path, previous_token
+):
+    manager = worker_manager.WorkerManager.__new__(worker_manager.WorkerManager)
+    manager._cfg = SimpleNamespace(data_dir=str(tmp_path))
+    registration = _registration_public()
+    monkeypatch.setattr(
+        manager, "_register_worker", AsyncMock(return_value=registration)
+    )
+    prepare = Mock()
+    monkeypatch.setattr(manager, "_prepare_clients", prepare)
+    if previous_token:
+        worker_manager.write_worker_token(str(tmp_path), previous_token)
+
+    await manager.register_with_server()
+    await manager.register_with_server()
+
+    assert worker_manager.read_worker_token(str(tmp_path)) == registration.token
+    prepare.assert_called_with(registration.token)
+    expected_warning = (
+        previous_token is not None and previous_token != registration.token
+    )
+    assert caplog.text.count("Worker API key changed") == int(expected_warning)
+    if expected_warning:
+        assert "Restart model instances" in caplog.text
+        assert "local OTLP trace proxy" in caplog.text
+        assert previous_token not in caplog.text
+    assert registration.token not in caplog.text

@@ -123,6 +123,7 @@ extra_javascript:
   - assets/katex/katex.min.js
   - assets/katex/contrib/auto-render.min.js
   - javascripts/katex.js
+  - javascripts/search-input.js
   - https://unpkg.com/tablesort@5.3.0/dist/tablesort.min.js
   - javascripts/tablesort.js
 extra_css:
@@ -185,6 +186,7 @@ nav:
               - Overview: user-guide/playground/index.md
               - Chat: user-guide/playground/chat.md
               - Image: user-guide/playground/image.md
+              - Video: user-guide/playground/video.md
               - Audio: user-guide/playground/audio.md
               - Embedding: user-guide/playground/embedding.md
               - Rerank: user-guide/playground/rerank.md

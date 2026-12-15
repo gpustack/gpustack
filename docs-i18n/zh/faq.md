@@ -105,6 +105,20 @@ sudo docker run -d --name gpustack \
     gpustack/gpustack
 ```
 
+### 可以在同一台宿主机上运行多个 GPUStack Worker 吗？ { #can-i-run-multiple-gpustack-workers-on-the-same-host }
+
+不可以。GPUStack 每台宿主机仅支持运行一个 Worker（每个 Docker daemon 或 Kubernetes 节点一个）。在同一台宿主机上运行多个 Worker（包括在启用 `--enable-worker` 的 Server 同机再启动独立 Worker）不受支持，并会导致冲突：
+
+- **孤儿工作负载清理**：每个 Worker 会清理宿主机上未分配给自身的 runtime 工作负载，可能会删除另一个 Worker 上正在运行的模型容器。
+- **资源重复统计**：每个 Worker 都会上报宿主机的 GPU、CPU、内存和磁盘，导致调度器对共享硬件超额分配。
+- **端口冲突**：端口预留仅在单个 Worker 进程内生效，共享宿主机网络的 Worker 会在服务端口、Ray 端口及推理引擎端口上发生冲突。
+
+如需在同一台机器上运行 Server 和独立 Worker，请在不启用 `--enable-worker` 的情况下启动 Server，再运行单个独立 Worker。如需指定宿主机上的特定 GPU，请运行单个 Worker，并在部署模型时手动选择 GPU。
+
+!!! note
+
+    仅限测试用途：可在每个 Worker 上设置较大的 `GPUSTACK_WORKER_ORPHAN_WORKLOAD_CLEANUP_GRACE_PERIOD`（例如 `99999`）以延迟自动孤儿清理，同时分别指定独立的数据目录、端口和 `GPUSTACK_RUNTIME_DEPLOY_MIRRORED_NAME`。超过该宽限期的工作负载仍会被删除，且该配置不适用于生产环境。
+
 ---
 
 ## 模型管理 { #managing-models }
@@ -158,7 +172,7 @@ GPU Memory (GB) = Model weight size (GB) * 1.2 + 2
 
 **注意**：如果模型运行后报错，且日志显示 `CUDA: out of memory`，则说明分配的显存不足。需要进一步调整 `--gpu-memory-utilization`、增加资源，或部署更小的模型。
 
-模型的上下文长度也会影响显存需求。可通过 `--max-model-len` 参数设置更短的上下文。在 GPUStack 中，未设置此参数时，默认值为 8192；如果在后端参数中指定，则使用实际设置值。
+模型的上下文长度也会影响显存需求。可通过 `--max-model-len` 参数（SGLang 为 `--context-length`）设置更短的上下文。在 UI 部署评估阶段，GPUStack 会根据可用显存自动推荐最高不超过 `131072` 的默认上下文长度（显存紧张时回退到 `8192`）并预填到后端参数中；如果通过 CLI/API 部署且未指定此参数，后端将使用模型的原生最大上下文长度。
 
 可根据需要调小上下文，例如 `--max-model-len=2048`。但每次推理请求的最大 tokens 数不能超过 `--max-model-len` 的值，因此上下文设置过小可能导致推理截断。
 

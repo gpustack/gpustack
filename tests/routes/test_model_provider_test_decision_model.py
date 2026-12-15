@@ -11,6 +11,8 @@ from typing import Callable, Dict, List
 import httpx
 import pytest
 
+from unittest.mock import ANY, AsyncMock
+
 from gpustack.api.exceptions import InvalidException
 from gpustack.routes import model_provider as route_module
 from gpustack.schemas.model_provider import (
@@ -276,29 +278,30 @@ class TestFailoverTokenValidation:
         assert "llm model is required" in exc_info.value.message
 
 
-class TestTypeTransitionGuard:
+class TestTypeTransition:
+    """A decision service is a legitimate inference target, so a provider
+    moves onto and off the decision types while targets reference it. The
+    move changes the decision image spelling the referencing routes publish,
+    so those routes are refreshed once the write lands."""
+
     @pytest.mark.asyncio
-    async def test_type_flip_to_decision_rejected_while_targets_exist(
+    async def test_type_flip_to_decision_keeps_targets_and_refreshes_routes(
         self, monkeypatch
     ):
-        # An ordinary provider already serving inference targets cannot be
-        # flipped to gpustack-lb-typesafe: the targets survive (their
-        # validation only runs on target writes) while the provider leaves
-        # the ai-proxy catalogue -- routes pointing at nothing.
+        from datetime import datetime, timezone
+
         from types import SimpleNamespace
 
-        from gpustack.api.exceptions import InvalidException
         from gpustack.schemas.model_provider import (
             ModelProvider,
             ModelProviderTypeEnum,
             ModelProviderUpdate,
             OpenAIConfig,
             ProviderModel,
+            TypesafeConfig,
         )
         import gpustack.routes.model_provider as route_module
         import gpustack.schemas.model_routes as mrt
-
-        from datetime import datetime, timezone
 
         now = datetime.now(timezone.utc)
         provider = ModelProvider(
@@ -319,9 +322,86 @@ class TestTypeTransitionGuard:
             assert (field, value) == ("provider_id", 5)
             return [SimpleNamespace(id=1)]
 
+        # ``update`` is what applies the new config in production; mirror it
+        # so the post-write decision-ness check sees the flipped provider.
+        async def do_update(self, source=None, **kw):
+            self.config = TypesafeConfig.model_validate(source["config"])
+
+        refresh = AsyncMock()
         monkeypatch.setattr(ModelProvider, "one_by_id", classmethod(one_by_id))
         monkeypatch.setattr(
             mrt.ModelRouteTarget, "all_by_field", classmethod(all_by_field)
+        )
+        monkeypatch.setattr(ModelProvider, "update", do_update)
+        monkeypatch.setattr(
+            route_module, "provider_target_route_ids", AsyncMock(return_value=[1, 3])
+        )
+        monkeypatch.setattr(
+            route_module,
+            "assert_routes_accept_decision_contract",
+            AsyncMock(),
+        )
+        monkeypatch.setattr(
+            route_module, "refresh_routes_decision_image_input", refresh
+        )
+        monkeypatch.setattr(
+            route_module, "assert_resource_visible", lambda *a, **k: None
+        )
+        update = ModelProviderUpdate.model_validate(
+            {
+                "name": "openai",
+                "config": {"type": ModelProviderTypeEnum.GPUSTACK_LB_TYPESAFE.value},
+                "models": [{"name": "gpt-x"}],
+            }
+        )
+        updated = await route_module.update_model_provider(
+            session=object(), ctx=SimpleNamespace(), id=5, input=update
+        )
+        assert updated is not None
+        # The referencing routes are refreshed, not the targets removed.
+        refresh.assert_awaited_once_with(ANY, [1, 3])
+
+    @pytest.mark.asyncio
+    async def test_move_onto_decision_is_refused_for_an_incompatible_route(
+        self, monkeypatch
+    ):
+        from types import SimpleNamespace
+
+        from gpustack.api.exceptions import InvalidException
+        from gpustack.schemas.model_provider import (
+            ModelProvider,
+            ModelProviderTypeEnum,
+            ModelProviderUpdate,
+            OpenAIConfig,
+            ProviderModel,
+        )
+        import gpustack.routes.model_provider as route_module
+
+        provider = ModelProvider(
+            id=5,
+            name="openai",
+            config=OpenAIConfig(type=ModelProviderTypeEnum.OPENAI),
+            models=[ProviderModel(name="gpt-x")],
+            owner_principal_id=1,
+        )
+        provider.api_tokens = []
+
+        async def one_by_id(cls, session, id, **kw):
+            return provider
+
+        async def do_update(self, source=None, **kw):
+            raise AssertionError("the write must not run")
+
+        async def refusing(session, route_ids):
+            raise InvalidException(message="cannot change to a decision-service type")
+
+        monkeypatch.setattr(ModelProvider, "one_by_id", classmethod(one_by_id))
+        monkeypatch.setattr(ModelProvider, "update", do_update)
+        monkeypatch.setattr(
+            route_module, "assert_routes_accept_decision_contract", refusing
+        )
+        monkeypatch.setattr(
+            route_module, "provider_target_route_ids", AsyncMock(return_value=[1])
         )
         monkeypatch.setattr(
             route_module, "assert_resource_visible", lambda *a, **k: None
@@ -335,39 +415,303 @@ class TestTypeTransitionGuard:
         )
         with pytest.raises(InvalidException) as exc_info:
             await route_module.update_model_provider(
-                session=object(), ctx=SimpleNamespace(), id=5, input=update
+                session=SimpleNamespace(), ctx=SimpleNamespace(), id=5, input=update
             )
-        assert "cannot change to a decision-service type" in exc_info.value.message
+        assert "cannot change" in exc_info.value.message
 
-        # the same provider with no targets flips freely
-        async def no_targets(cls, session, field, value):
+    @pytest.mark.asyncio
+    async def test_the_response_survives_a_failed_route_refresh(self, monkeypatch):
+        from types import SimpleNamespace
+
+        from gpustack.schemas.model_provider import (
+            ModelProvider,
+            ModelProviderTypeEnum,
+            ModelProviderUpdate,
+            OpenAIConfig,
+            ProviderModel,
+            TypesafeConfig,
+        )
+        import gpustack.routes.model_provider as route_module
+
+        # The provider write commits, then the route refresh fails and its
+        # rollback expires the session's instances: the response must still
+        # be the provider as written, so it is serialized before the refresh.
+        from datetime import datetime, timezone
+
+        now = datetime.now(timezone.utc)
+        provider = ModelProvider(
+            id=5,
+            name="openai",
+            config=OpenAIConfig(type=ModelProviderTypeEnum.OPENAI),
+            models=[ProviderModel(name="gpt-x")],
+            created_at=now,
+            updated_at=now,
+            owner_principal_id=1,
+        )
+        provider.api_tokens = ["secret-token"]
+
+        async def one_by_id(cls, session, id, **kw):
+            return provider
+
+        async def do_update(self, source=None, **kw):
+            self.config = TypesafeConfig.model_validate(source["config"])
+
+        async def failing_refresh(session, route_ids):
+            raise RuntimeError("db went away")
+
+        session = SimpleNamespace(rollback=AsyncMock())
+        monkeypatch.setattr(ModelProvider, "one_by_id", classmethod(one_by_id))
+        monkeypatch.setattr(ModelProvider, "update", do_update)
+        monkeypatch.setattr(
+            route_module,
+            "assert_routes_accept_decision_contract",
+            AsyncMock(),
+        )
+        monkeypatch.setattr(
+            route_module, "provider_target_route_ids", AsyncMock(return_value=[1])
+        )
+        monkeypatch.setattr(
+            route_module, "refresh_routes_decision_image_input", failing_refresh
+        )
+        monkeypatch.setattr(
+            route_module, "assert_resource_visible", lambda *a, **k: None
+        )
+        update = ModelProviderUpdate.model_validate(
+            {
+                "name": "openai",
+                "config": {"type": ModelProviderTypeEnum.GPUSTACK_LB_TYPESAFE.value},
+                "models": [{"name": "gpt-x"}],
+            }
+        )
+        updated = await route_module.update_model_provider(
+            session=session, ctx=SimpleNamespace(), id=5, input=update
+        )
+        assert updated is not None
+        session.rollback.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_removing_models_refreshes_routes_without_a_type_change(
+        self, monkeypatch
+    ):
+        from datetime import datetime, timezone
+
+        from types import SimpleNamespace
+
+        from gpustack.schemas.model_provider import (
+            ModelProvider,
+            ModelProviderTypeEnum,
+            ModelProviderUpdate,
+            ProviderModel,
+            TypesafeConfig,
+        )
+        import gpustack.routes.model_provider as route_module
+        import gpustack.schemas.model_routes as mrt
+
+        now = datetime.now(timezone.utc)
+        provider = ModelProvider(
+            id=5,
+            name="jev",
+            config=TypesafeConfig.model_validate(
+                {"type": ModelProviderTypeEnum.GPUSTACK_LB_TYPESAFE.value}
+            ),
+            models=[ProviderModel(name="jev-latest"), ProviderModel(name="jev-old")],
+            created_at=now,
+            updated_at=now,
+            owner_principal_id=1,
+        )
+        provider.api_tokens = ["k"]
+
+        reads = []
+
+        async def one_by_id(cls, session, id, **kw):
+            reads.append(kw.get("refresh"))
+            return provider
+
+        async def do_update(self, source=None, **kw):
+            self.models = [ProviderModel(**m) for m in source["models"]]
+
+        async def no_targets(cls, session, fields=None, extra_conditions=None, **kw):
+            return []
+
+        refresh = AsyncMock()
+        monkeypatch.setattr(ModelProvider, "one_by_id", classmethod(one_by_id))
+        monkeypatch.setattr(ModelProvider, "update", do_update)
+        monkeypatch.setattr(
+            mrt.ModelRouteTarget, "all_by_fields", classmethod(no_targets)
+        )
+        monkeypatch.setattr(
+            route_module, "provider_target_route_ids", AsyncMock(return_value=[3])
+        )
+        monkeypatch.setattr(
+            route_module, "refresh_routes_decision_image_input", refresh
+        )
+        monkeypatch.setattr(
+            route_module, "assert_resource_visible", lambda *a, **k: None
+        )
+        # Dropping jev-old deletes its targets: the routes are collected
+        # before that, so a route losing its last target is still refreshed.
+        update = ModelProviderUpdate.model_validate(
+            {
+                "name": "jev",
+                "config": {"type": ModelProviderTypeEnum.GPUSTACK_LB_TYPESAFE.value},
+                "models": [{"name": "jev-latest"}],
+            }
+        )
+        await route_module.update_model_provider(
+            session=SimpleNamespace(commit=AsyncMock()),
+            ctx=SimpleNamespace(),
+            id=5,
+            input=update,
+        )
+        refresh.assert_awaited_once_with(ANY, [3])
+        # The post-write read reloads the row: ``update`` leaves the ORM
+        # config as the raw input dict, which reads as non-decision.
+        assert reads == [None, True]
+
+    @pytest.mark.asyncio
+    async def test_move_onto_decision_checks_only_surviving_targets(self, monkeypatch):
+        """Removing advertised models deletes their targets; a route whose
+        only target on the provider is going away is not mixed once the
+        write lands, so the pre-check sees the surviving set only (the
+        refresh still gets every route touched)."""
+        from datetime import datetime, timezone
+
+        from types import SimpleNamespace
+
+        from gpustack.schemas.model_provider import (
+            ModelProvider,
+            ModelProviderTypeEnum,
+            ModelProviderUpdate,
+            OpenAIConfig,
+            ProviderModel,
+            TypesafeConfig,
+        )
+        import gpustack.routes.model_provider as route_module
+
+        now = datetime.now(timezone.utc)
+        provider = ModelProvider(
+            id=5,
+            name="openai",
+            config=OpenAIConfig(type=ModelProviderTypeEnum.OPENAI),
+            models=[ProviderModel(name="gpt-x"), ProviderModel(name="gpt-y")],
+            created_at=now,
+            updated_at=now,
+            owner_principal_id=1,
+        )
+        provider.api_tokens = ["k"]
+        lookups = []
+
+        async def one_by_id(cls, session, id, **kw):
+            return provider
+
+        async def do_update(self, source=None, **kw):
+            self.config = TypesafeConfig.model_validate(source["config"])
+            self.models = [ProviderModel(**m) for m in source["models"]]
+
+        async def route_ids(session, provider_id, dropping_model_names=None):
+            lookups.append(dropping_model_names)
+            return [1, 3] if dropping_model_names is None else [3]
+
+        monkeypatch.setattr(ModelProvider, "one_by_id", classmethod(one_by_id))
+        monkeypatch.setattr(ModelProvider, "update", do_update)
+        monkeypatch.setattr(route_module, "provider_target_route_ids", route_ids)
+        import gpustack.schemas.model_routes as mrt
+
+        async def no_doomed_targets(
+            cls, session, fields=None, extra_conditions=None, **kw
+        ):
             return []
 
         monkeypatch.setattr(
-            mrt.ModelRouteTarget, "all_by_field", classmethod(no_targets)
+            mrt.ModelRouteTarget, "all_by_fields", classmethod(no_doomed_targets)
         )
-        from types import SimpleNamespace  # noqa: F401 (used by helper)
+        check = AsyncMock()
+        refresh = AsyncMock()
+        monkeypatch.setattr(
+            route_module, "assert_routes_accept_decision_contract", check
+        )
+        monkeypatch.setattr(
+            route_module, "refresh_routes_decision_image_input", refresh
+        )
+        monkeypatch.setattr(
+            route_module, "assert_resource_visible", lambda *a, **k: None
+        )
+        update = ModelProviderUpdate.model_validate(
+            {
+                "name": "openai",
+                "config": {"type": ModelProviderTypeEnum.GPUSTACK_LB_TYPESAFE.value},
+                "models": [{"name": "gpt-x"}],
+            }
+        )
+        session = SimpleNamespace(commit=AsyncMock())
+        await route_module.update_model_provider(
+            session=session, ctx=SimpleNamespace(), id=5, input=update
+        )
 
-        updated = await _update_without_side_effects(monkeypatch, provider, update)
+        # gpt-y goes: the check sees the routes with a surviving target,
+        # the refresh every route that had one.
+        check.assert_awaited_once_with(session, [3])
+        assert lookups == [None, ["gpt-y"]]
+        refresh.assert_awaited_once_with(session, [1, 3])
+        # The provider row is read unlocked: the cascade below deletes the
+        # target rows while it would be held, the reverse of the target
+        # write path's lock order.
+        assert provider.config.type == ModelProviderTypeEnum.GPUSTACK_LB_TYPESAFE
+
+    @pytest.mark.asyncio
+    async def test_a_same_family_update_refreshes_nothing(self, monkeypatch):
+        from datetime import datetime, timezone
+
+        from types import SimpleNamespace
+
+        from gpustack.schemas.model_provider import (
+            ModelProvider,
+            ModelProviderTypeEnum,
+            ModelProviderUpdate,
+            OpenAIConfig,
+            ProviderModel,
+        )
+        import gpustack.routes.model_provider as route_module
+
+        now = datetime.now(timezone.utc)
+        provider = ModelProvider(
+            id=5,
+            name="openai",
+            config=OpenAIConfig(type=ModelProviderTypeEnum.OPENAI),
+            models=[ProviderModel(name="gpt-x")],
+            created_at=now,
+            updated_at=now,
+            owner_principal_id=1,
+        )
+        provider.api_tokens = ["secret-token"]
+
+        async def one_by_id(cls, session, id, **kw):
+            return provider
+
+        async def do_update(self, source=None, **kw):
+            return provider
+
+        refresh = AsyncMock()
+        monkeypatch.setattr(ModelProvider, "one_by_id", classmethod(one_by_id))
+        monkeypatch.setattr(ModelProvider, "update", do_update)
+        monkeypatch.setattr(
+            route_module, "refresh_routes_decision_image_input", refresh
+        )
+        monkeypatch.setattr(
+            route_module, "assert_resource_visible", lambda *a, **k: None
+        )
+        update = ModelProviderUpdate.model_validate(
+            {
+                "name": "openai",
+                "config": {"type": ModelProviderTypeEnum.OPENAI.value},
+                "models": [{"name": "gpt-x"}],
+            }
+        )
+        updated = await route_module.update_model_provider(
+            session=object(), ctx=SimpleNamespace(), id=5, input=update
+        )
         assert updated is not None
-
-
-async def _update_without_side_effects(monkeypatch, provider, update):
-    from types import SimpleNamespace
-
-    import gpustack.routes.model_provider as route_module
-    from gpustack.schemas.model_provider import ModelProvider
-
-    async def do_update(self, source=None, **kw):
-        return provider
-
-    monkeypatch.setattr(ModelProvider, "update", do_update)
-    return await route_module.update_model_provider(
-        session=object(),
-        ctx=SimpleNamespace(),
-        id=provider.id,
-        input=update,
-    )
+        refresh.assert_not_awaited()
 
 
 @pytest.mark.asyncio

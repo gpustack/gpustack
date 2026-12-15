@@ -109,6 +109,20 @@ sudo docker run -d --name gpustack \
     gpustack/gpustack
 ```
 
+### Can I run multiple GPUStack workers on the same host?
+
+No. GPUStack supports only one worker per host (one per Docker daemon or Kubernetes node). Running multiple workers on the same host—including running a standalone worker alongside a server started with `--enable-worker`—is not supported and causes conflicts:
+
+- **Orphan workload cleanup**: Each worker cleans up runtime workloads on the host that are not assigned to itself, which can delete another worker's running model containers.
+- **Resource double-counting**: Each worker reports the host's GPUs, CPU, memory, and disk, causing the scheduler to over-allocate shared hardware.
+- **Port collisions**: Port reservations only track a single worker process, so workers sharing the host network can collide on service, Ray, and engine ports.
+
+To run the server and a standalone worker on the same machine, start the server without `--enable-worker` and run a single standalone worker. To target specific GPUs on a host, run one worker and use manual GPU selection when deploying models.
+
+!!! note
+
+    For testing purposes only, you can set a large `GPUSTACK_WORKER_ORPHAN_WORKLOAD_CLEANUP_GRACE_PERIOD` (for example, `99999`) on each worker to delay automatic orphan cleanup, along with separate data directories, ports, and `GPUSTACK_RUNTIME_DEPLOY_MIRRORED_NAME`. Workloads older than the grace period are still removed, and this setup is not supported for production use.
+
 ---
 
 ## Managing Models
@@ -164,7 +178,7 @@ If the allocatable GPU memory is less than 90%, but you are sure the model can r
 
 **Note**: If the model encounters an error after running and the logs show `CUDA: out of memory`, it means the allocated GPU memory is insufficient. You will need to further adjust `--gpu-memory-utilization`, add more resources, or deploy a smaller model.
 
-The context size for the model also affects the required GPU memory. You can adjust the `--max-model-len` parameter to set a smaller context. In GPUStack, if this parameter is not set, its default value is 8192. If it is specified in the backend parameters, the actual setting will take effect.
+The context size for the model also affects the required GPU memory. You can adjust the `--max-model-len` parameter (or `--context-length` for SGLang) to set a smaller context. During deployment evaluation in the UI, GPUStack recommends a resource-aware default up to `131072` (falling back to `8192` on tight GPUs) and pre-populates it in backend parameters. If this parameter is omitted when deploying via CLI/API, the backend uses the model's native maximum context length.
 
 You can adjust it to a smaller context as needed, for example, `--max-model-len=2048`. However, keep in mind that the max tokens for each inference request cannot exceed the value of `--max-model-len`. Therefore, setting a very small context may cause inference truncation.
 

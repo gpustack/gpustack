@@ -25,13 +25,13 @@ def ascend_local_kv_cache_unsupported_reason(
 ) -> Optional[str]:
     """Why local extended KV cache cannot run on this Ascend target.
 
-    ``None`` when it can, which includes an unresolved backend version: "Auto"
-    resolves to the newest runner the worker can pull, and the resolved
-    version is written back onto the model before the arguments are built.
+    ``None`` when hardware and any known engine version allow attempting the
+    connector. An unknown version does not establish connector availability;
+    the selected image must support the requested configuration.
 
     Args:
         arch_family: SoC name of the target device, e.g. "Ascend910B3".
-        backend_version: The deployment's vLLM Ascend version, if pinned.
+        backend_version: The comparable vLLM Ascend version, or None if unknown.
 
     Returns:
         A user-facing reason, or None when the target is supported.
@@ -41,10 +41,12 @@ def ascend_local_kv_cache_unsupported_reason(
         # build, and upstream validates the connector on A2/A3 only.
         return "Extended KV cache is not supported on Ascend 310P devices."
 
-    if (
-        backend_version
-        and compare_versions(backend_version, ASCEND_LOCAL_KV_CACHE_MIN_VERSION) < 0
-    ):
+    supported = (
+        not backend_version
+        or compare_versions(backend_version, ASCEND_LOCAL_KV_CACHE_MIN_VERSION) >= 0
+    )
+
+    if not supported:
         return (
             f"Extended KV cache on Ascend requires vLLM Ascend "
             f"{ASCEND_LOCAL_KV_CACHE_MIN_VERSION} or later, "

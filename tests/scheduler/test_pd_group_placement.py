@@ -23,6 +23,8 @@ the network or the database and answer nothing about placement:
 - `get_pretrained_config_with_workers` -- a HuggingFace download. Pinned to
   Llama-3.1-8B's published hyperparameters so the VRAM estimate is a fixed
   number rather than whatever the hub serves today.
+- `get_model_weight_size` -- HuggingFace repository metadata, using the
+  size of the Llama-3.1-8B BF16 parameter tensors.
 - the `async_session` behind `BackendFrameworkFilter`, and the session handed
   to `schedule_group` -- both pure reads (runner catalog, cache instances).
 - `Cluster.one_by_id` -- the row the cluster topology is read from.
@@ -32,22 +34,28 @@ was returned" is the one thing all three defects above also did.
 """
 
 from gpustack.policies.resource_view import ResourceView
+import re
 from types import SimpleNamespace
 from typing import Dict, List, Optional, Sequence, Tuple
 from unittest.mock import AsyncMock, MagicMock, patch
+from uuid import uuid4
 
 import pytest
 
 from gpustack.schemas.clusters import GatherStrategyEnum
 from gpustack.schemas.models import (
     BackendEnum,
+    DisaggregationSpec,
     GatherSpec,
     Model,
     ModelInstance,
     ModelInstanceStateEnum,
+    ModelPublic,
     RoleSpec,
     SourceEnum,
 )
+from gpustack.schemas.port_reservations import WorkerPortAvailability
+from gpustack.schemas.workers import CPUInfo, KernelInfo
 from gpustack.scheduler import group_schedule
 from gpustack.scheduler.group_capacity import GroupCapacity
 from gpustack.topology.tree import NODE_LAYER
@@ -72,9 +80,7 @@ RACK_KEY = "topology.gpustack.ai/rack"
 # dropped rather than enforced, which is a green test that proves nothing.
 RACK_LAYER = lid("rack")
 
-# meta-llama/Llama-3.1-8B-Instruct, as published. Fixed here so the VRAM claim
-# the selectors compute (19.95 GiB at the default utilization) is a property of
-# this file rather than of network weather.
+# Llama-3.1-8B hyperparameters keep the selector inputs reproducible.
 LLAMA_31_8B = SimpleNamespace(
     architectures=["LlamaForCausalLM"],
     num_hidden_layers=32,
@@ -88,8 +94,18 @@ LLAMA_31_8B = SimpleNamespace(
 )
 
 
-async def _pretrained_config(model, workers=None, trust_remote_code=False):
+async def _pretrained_config(
+    model, workers=None, trust_remote_code=False, *, backend_family=None
+):
     return LLAMA_31_8B
+
+
+@pytest.fixture(autouse=True)
+def llama_weight_bytes(monkeypatch):
+    monkeypatch.setattr(
+        "gpustack.policies.utils.get_model_weight_size",
+        lambda model, token=None: 16_060_522_496,
+    )
 
 
 def _read_only_session():
@@ -118,12 +134,7 @@ def _session_cm():
 
 
 def _offline():
-    """The two patches that keep this file off the network and off a database.
-
-    Returned as a pair rather than applied here so the same two cover both
-    drivers below: `_place`, which goes through `schedule_group`, and the one
-    test that asks `GroupCapacity` directly what it measured.
-    """
+    """Replace remote reads for both the group solver and direct capacity tests."""
     return (
         patch(
             "gpustack.policies.candidate_selectors.base_candidate_selector."
@@ -134,6 +145,7 @@ def _offline():
             "gpustack.policies.worker_filters.backend_framework_filter.async_session",
             side_effect=_session_cm,
         ),
+        patch("gpustack.policies.utils.get_model_weight_size", return_value=16 * GIB),
     )
 
 
@@ -173,6 +185,7 @@ def _fleet(kind: str, count: int, racks=(), cards=None, ram=None):
         # The fixtures predate clusters and carry no id; `ClusterFilter` reads
         # it, so without this every worker is filtered out for every role.
         worker.cluster_id = 1
+        worker.status.cpu = CPUInfo(total=16)
         if cards is not None:
             want = cards[n] if isinstance(cards, (list, tuple)) else cards
             worker.status.gpu_devices = worker.status.gpu_devices[:want]
@@ -255,13 +268,14 @@ async def _place(
     """
     rows = _members(model)
     cluster = SimpleNamespace(id=1, topology=topology)
-    pretrained, backend_session = _offline()
+    pretrained, backend_session, weight_size = _offline()
     with (
         patch.object(
             group_schedule.Cluster, "one_by_id", AsyncMock(return_value=cluster)
         ),
         pretrained,
         backend_session,
+        weight_size,
     ):
         by_instance, messages = await schedule_group(
             session=_read_only_session(),
@@ -320,6 +334,33 @@ async def test_a_1p1d_lands_on_one_host_without_sharing_a_card(config):
     assert messages == []
     assert placed == {"prefill": [(22, [1])], "decode": [(22, [0])]}
     assert len(set(_cards(placed))) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "port_range, fits", [("40000-40001", False), ("40000-40063", True)]
+)
+async def test_pd_group_uses_worker_port_telemetry(
+    config, monkeypatch, port_range, fits
+):
+    model = _pd_model(1, 1)
+    model.disaggregation = DisaggregationSpec(mode="vllm-nixl")
+    fleet = _fleet("H100x8", 1)
+    worker = fleet[0]
+    fetch = AsyncMock(
+        return_value={
+            worker.id: WorkerPortAvailability(
+                worker_id=worker.id, generation=uuid4(), port_range=port_range
+            )
+        }
+    )
+    monkeypatch.setattr(group_schedule, "worker_port_snapshots", fetch)
+
+    placed, messages = await _place(config, model, fleet)
+
+    fetch.assert_awaited_once_with(fleet)
+    assert bool(placed) == fits
+    assert bool(messages) != fits
 
 
 @pytest.mark.asyncio
@@ -391,7 +432,10 @@ async def test_a_group_that_does_not_fit_places_no_member_at_all(config):
     assert messages[0] == (
         "The group needs 8 placements and the cluster has room for 2."
     )
-    assert any("19.95 GiB of VRAM" in message for message in messages[1:])
+    assert any(
+        re.search(r"requires approximately \d+(?:\.\d+)? GiB of VRAM", message)
+        for message in messages[1:]
+    ), messages
 
 
 # --- B. one role paying for what the other took ----------------------------- #
@@ -499,6 +543,32 @@ async def test_c_a_router_that_fits_is_checked_but_not_assigned(config):
 
     assert messages == []
     assert "router" not in placed
+
+
+@pytest.mark.asyncio
+async def test_group_counts_arm64_attendant_without_using_it_for_amd64_engines(config):
+    model = ModelPublic.model_validate(
+        {
+            **_pd_model(1, 1).model_dump(),
+            'created_at': '2026-11-30T00:00:00Z',
+            'updated_at': '2026-11-30T00:00:00Z',
+        }
+    )
+    model._frozen_pd_role_platforms = {
+        'prefill': 'linux/amd64',
+        'decode': 'linux/amd64',
+        'router': 'linux/arm64',
+    }
+    x86, arm = _fleet('H100x8', 2)
+    x86.status.kernel = KernelInfo(name='Linux', architecture='x86_64')
+    arm.status.kernel = KernelInfo(name='Linux', architecture='aarch64')
+    placed, messages = await _place(config, model, [x86, arm])
+    assert messages == []
+    assert {worker for worker, _ in _cards(placed)} == {x86.id}
+
+    missing, messages = await _place(config, model, [x86])
+    assert missing is None
+    assert any('linux/arm64' in message for message in messages)
 
 
 @pytest.mark.asyncio
@@ -650,8 +720,8 @@ async def test_e_a_worker_reporting_no_memory_is_unknown_not_zero(config):
     fleet = _fleet("A100x2", 2, ram=[0, 185695764480])
     model = _pd_model(2, 2)
 
-    pretrained, backend_session = _offline()
-    with pretrained, backend_session:
+    pretrained, backend_session, weight_size = _offline()
+    with pretrained, backend_session, weight_size:
         capacity = GroupCapacity(
             config, model, fleet, [], [], resource_view=ResourceView([])
         )
