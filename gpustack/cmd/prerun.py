@@ -110,9 +110,6 @@ def ports_for_services(cfg: Config) -> Dict[int, str]:
     if cfg.gateway_mode == GatewayModeEnum.embedded:
         gateway_services.set_ports(cfg, ports)
 
-    if cfg.usage_ingest_enabled():
-        usage_ingest_services.set_ports(cfg, ports)
-
     if use_builtin_grafana(cfg):
         observability_services.set_ports(cfg, ports)
 
@@ -133,6 +130,12 @@ def ports_for_services(cfg: Config) -> Dict[int, str]:
     # when gateway is disabled, api port is not required
     if not gateway_disabled:
         ports[cfg.api_port] = gpustack_service_name
+
+    # After the direct assignments above, which do not check for conflicts,
+    # so an ingest port equal to the API port is rejected here instead of
+    # leaving the ingest service to fail on every bind.
+    if cfg.usage_ingest_enabled():
+        usage_ingest_services.set_ports(cfg, ports)
 
     if cfg.use_builtin_tempo():
         trace_storage_services.set_ports(cfg, ports)

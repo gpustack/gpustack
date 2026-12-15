@@ -434,6 +434,70 @@ async def test_create_or_update_locks_rollup_row_before_incrementing(monkeypatch
     assert existing.request_count == 2
 
 
+def _lock_session(dialect: str) -> MagicMock:
+    session = MagicMock()
+    session.get_bind.return_value.dialect.name = dialect
+    session.execute = AsyncMock()
+    # A real Result is sync after the awaited execute(); an AsyncMock child
+    # would be a coroutine.
+    session.execute.return_value = MagicMock()
+    session.execute.return_value.scalar.return_value = 1
+    return session
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("dialect", "lock_statement", "lock"),
+    [
+        ("postgresql", "pg_advisory_xact_lock", None),
+        ("mysql", "GET_LOCK", "mysql"),
+        ("sqlite", None, None),
+    ],
+)
+async def test_rollup_write_lock_follows_the_dialect(dialect, lock_statement, lock):
+    """The lock that serializes rollup upserts across processes is a named
+    database lock where the dialect has one and nothing where it has not."""
+    from gpustack.server.metrics_collector import (
+        acquire_rollup_write_lock,
+        release_rollup_write_lock,
+    )
+
+    session = _lock_session(dialect)
+
+    taken = await acquire_rollup_write_lock(session)
+
+    assert taken == lock
+    executed = [str(call.args[0]) for call in session.execute.await_args_list]
+    if lock_statement is None:
+        assert executed == []
+    else:
+        assert len(executed) == 1 and lock_statement in executed[0]
+
+    await release_rollup_write_lock(session, taken)
+    if lock == "mysql":
+        # GET_LOCK outlives the transaction, so it is released explicitly.
+        assert "RELEASE_LOCK" in str(session.execute.await_args_list[-1].args[0])
+    else:
+        assert len(session.execute.await_args_list) == (
+            0 if lock_statement is None else 1
+        )
+
+
+@pytest.mark.asyncio
+async def test_rollup_write_lock_failure_does_not_block_the_flush(caplog):
+    """A database without the named-lock function must keep metering with
+    the row lock alone rather than fail every flush."""
+    from gpustack.server.metrics_collector import acquire_rollup_write_lock
+
+    session = _lock_session("mysql")
+    session.execute.side_effect = RuntimeError("Unknown function GET_LOCK")
+
+    with caplog.at_level("WARNING", logger="gpustack.server.metrics_collector"):
+        assert await acquire_rollup_write_lock(session) is None
+
+    assert "flushing without it" in caplog.text
+
+
 def test_accumulate_different_keys():
     m1 = ModelUsageMetrics(model="qwen3-0.6b", model_id=1, user_id=2, input_token=100)
     m2 = ModelUsageMetrics(model="qwen3-0.6b", model_id=1, user_id=3, input_token=50)

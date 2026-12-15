@@ -10,13 +10,40 @@ from gpustack.api import exceptions
 from gpustack.config.config import Config
 from gpustack.routes.gateway_metrics import router as gateway_metrics_router
 from gpustack.routes.probes import router as probes_router
-from gpustack.server.init_db import init_db
+from gpustack.server.init_db import connect_db
 from gpustack.server.metrics_collector import (
+    FLUSH_INTERVAL_SECONDS,
     flush_gateway_metrics,
-    flush_gateway_metrics_to_db,
+    gateway_details_buffer,
+    gateway_metrics_buffer,
+    gateway_buffers_lock,
 )
 
 logger = logging.getLogger(__name__)
+
+
+async def _flush_until_stopped(stop: asyncio.Event) -> None:
+    """Flush on the shared interval until ``stop`` is set.
+
+    Unlike cancelling a sleeping task, waiting on an event lets a flush that
+    is already writing to the database finish: ``flush_gateway_metrics``
+    drains the buffers before the write, so cancelling it mid-write would
+    lose the batch it drained.
+    """
+    while True:
+        try:
+            await asyncio.wait_for(stop.wait(), timeout=FLUSH_INTERVAL_SECONDS)
+            return
+        except asyncio.TimeoutError:
+            pass
+        try:
+            await flush_gateway_metrics()
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            # Nothing is lost here: a failed flush already put its batch
+            # back, and the next tick retries. Log and keep serving reports.
+            logger.exception("Error in gateway metrics flush loop")
 
 
 def create_usage_ingest_app(cfg: Config) -> FastAPI:
@@ -30,19 +57,30 @@ def create_usage_ingest_app(cfg: Config) -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-        await init_db(cfg.get_database_url())
-        flusher = asyncio.create_task(flush_gateway_metrics_to_db())
+        # The server migrated the schema; this process only connects. Running
+        # init_db here would drop and recreate shared views under a live API.
+        await connect_db(cfg.get_database_url())
+        stop = asyncio.Event()
+        flusher = asyncio.create_task(_flush_until_stopped(stop))
         try:
             yield
         finally:
-            flusher.cancel()
-            await asyncio.gather(flusher, return_exceptions=True)
+            stop.set()
+            await flusher
             # Reports accepted before shutdown are already acknowledged to the
             # gateway, which will not send them again; write them out.
             try:
                 await flush_gateway_metrics()
             except Exception:
                 logger.exception("Error flushing gateway metrics on shutdown")
+            async with gateway_buffers_lock:
+                unflushed = len(gateway_metrics_buffer), len(gateway_details_buffer)
+            if unflushed != (0, 0):
+                logger.error(
+                    "Exiting with %d rollup and %d detail usage reports that "
+                    "could not be written to the database.",
+                    *unflushed,
+                )
 
     app = FastAPI(
         title="GPUStack Usage Ingest",
@@ -70,6 +108,6 @@ async def serve_usage_ingest(cfg: Config) -> None:
         host="127.0.0.1",
         port=cfg.usage_ingest_port,
         access_log=False,
-        log_level="error",
+        log_level="debug" if cfg.debug else "error",
     )
     await uvicorn.Server(config).serve()

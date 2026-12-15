@@ -12,8 +12,9 @@ exec 2>&1
 
 # The service parses the same command line as the server, so the gateway
 # token and the database URL are derived exactly as the server derives them.
-# entrypoint.sh persists that command line one argument per line.
-ARGS_FILE="${GPUSTACK_RUN_DIR}/args"
+# entrypoint.sh persists that command line, one argument per line, at this
+# fixed path regardless of GPUSTACK_RUN_DIR.
+ARGS_FILE="/run/gpustack/args"
 set --
 if [ -s "$ARGS_FILE" ]; then
     while IFS= read -r line || [ -n "$line" ]; do

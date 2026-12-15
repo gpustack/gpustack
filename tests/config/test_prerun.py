@@ -1099,3 +1099,18 @@ def test_usage_ingest_port_conflicts_fail_prerun_like_any_other_service(tmp_path
 
     with pytest.raises(Exception, match="Port conflict"):
         prerun.ports_for_services(cfg)
+
+
+def test_usage_ingest_port_conflicting_with_api_port_is_rejected(tmp_path):
+    """The API port is assigned without a conflict check; the ingest port is
+    registered after it so that path still catches an overlap."""
+    cfg = Config(
+        data_dir=str(tmp_path / "data"),
+        gateway_mode="embedded",
+        disable_builtin_observability=True,
+        api_port=30081,
+        usage_ingest_port=30081,
+    )
+
+    with pytest.raises(Exception, match="30081 is already used by gpustack"):
+        prerun.ports_for_services(cfg)
