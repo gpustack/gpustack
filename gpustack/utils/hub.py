@@ -1,23 +1,28 @@
+import hashlib
 import json
 import logging
 import gzip
 import os
+import re
 import tempfile
-from typing import Dict, Iterable, List, Optional, Any, Tuple
+from concurrent.futures import ThreadPoolExecutor
+from typing import Callable, Dict, Iterable, List, Optional, Any, Tuple
 from pathlib import Path
 import fnmatch
-from threading import Lock
+from threading import Lock, local
 from functools import cache
 from huggingface_hub import HfFileSystem
 from huggingface_hub.utils import validate_repo_id
 
 from modelscope.hub.api import HubApi
+from modelscope.hub.file_download import get_file_download_url
 from modelscope.hub.snapshot_download import (
     snapshot_download as modelscope_snapshot_download,
 )
 from transformers import PretrainedConfig
 from huggingface_hub import HfApi
 from huggingface_hub.utils import GatedRepoError, HfHubHTTPError
+import requests
 from requests.exceptions import HTTPError
 
 from gpustack.config.config import get_global_config
@@ -36,6 +41,13 @@ from gpustack.utils.diffusion import normalize_diffusers_model_index
 logger = logging.getLogger(__name__)
 
 LIST_REPO_CACHE_DIR = "repo-skeleton"
+SAFETENSORS_TENSORS_CACHE_DIR = "safetensors-tensors"
+SAFETENSORS_INDEX = "model.safetensors.index.json"
+# The first range covers most headers, as huggingface_hub does.
+SAFETENSORS_HEADER_PREFETCH = 100 * 1024
+MAX_SAFETENSORS_PATTERN_LENGTH = 1024
+_safetensors_tensors_locks: Dict[str, Lock] = {}
+_safetensors_tensors_locks_lock = Lock()
 
 
 # Configuration inspection only downloads JSON metadata, including versioned configs.
@@ -436,6 +448,297 @@ def sum_weight_file_sizes(files: Iterable[Tuple[str, int]]) -> int:
         for name, size in sizes.items()
         if not (has_safetensors and name.endswith(".bin"))
     )
+
+
+def _compile_tensor_matcher(
+    marker: Optional[str] = None, pattern: Optional[str] = None
+) -> Tuple[Tuple[str, str], Callable[[str], bool]]:
+    """Build a tensor-name predicate and cache discriminator from marker or regex."""
+    if pattern is not None:
+        if not pattern or len(pattern) > MAX_SAFETENSORS_PATTERN_LENGTH:
+            raise ValueError("Invalid safetensors tensor pattern length")
+        try:
+            compiled = re.compile(pattern)
+        except re.error as exc:
+            raise ValueError(f"Invalid safetensors tensor pattern: {exc}") from exc
+        return ("pattern", pattern), lambda tensor: compiled.search(tensor) is not None
+    if marker is not None:
+        if not marker:
+            raise ValueError("Empty safetensors tensor marker")
+        return ("marker", marker), lambda tensor: marker in f".{tensor}"
+    raise ValueError("Either marker or pattern must be specified")
+
+
+def _match_safetensors_tensors(
+    header: Dict[str, Any], name: str, matches: Callable[[str], bool]
+) -> Dict[str, Dict[str, Any]]:
+    tensors = {}
+    for tensor, info in header.items():
+        if tensor == "__metadata__":
+            continue
+        if not isinstance(info, dict) or not isinstance(info.get("dtype"), str):
+            raise ValueError(f"Invalid tensor {tensor} in {name}")
+        offsets = info.get("data_offsets")
+        if (
+            not isinstance(offsets, (list, tuple))
+            or len(offsets) != 2
+            or not all(type(offset) is int for offset in offsets)
+        ):
+            raise ValueError(f"Invalid tensor {tensor} in {name}")
+        if matches(tensor):
+            tensors[tensor] = {"dtype": info["dtype"], "data_offsets": list(offsets)}
+    return tensors
+
+
+def _parse_safetensors_header(
+    read: Callable[[int, int], bytes], name: str, matches: Callable[[str], bool]
+) -> Dict[str, Dict[str, Any]]:
+    """
+    Parse a safetensors header from read(start, end), which may return fewer
+    bytes at the end of the file.
+    """
+    # A little-endian u64 header length precedes the JSON header.
+    # https://github.com/huggingface/safetensors#format
+    data = read(0, SAFETENSORS_HEADER_PREFETCH)
+    if len(data) < 8:
+        raise ValueError(f"Short read of {name}")
+    length = int.from_bytes(data[:8], "little")
+    if not 0 < length <= 100 * 1024**2:
+        raise ValueError(f"Invalid safetensors header in {name}")
+    if len(data) < 8 + length:
+        data += read(len(data), 8 + length)
+    if len(data) < 8 + length:
+        raise ValueError(f"Short read of {name}")
+    header = json.loads(data[8 : 8 + length])
+    if not isinstance(header, dict):
+        raise ValueError(f"Invalid safetensors header in {name}")
+    return _match_safetensors_tensors(header, name, matches)
+
+
+def _read_model_scope_range(
+    session: requests.Session, url: str, name: str, start: int, end: int
+) -> bytes:
+    with session.get(
+        url, headers={"Range": f"bytes={start}-{end - 1}"}, timeout=15, stream=True
+    ) as response:
+        response.raise_for_status()
+        # A full response would download the whole weight file.
+        if response.status_code != 206:
+            raise ValueError(f"Range requests are not supported for {name}")
+        data = b""
+        for chunk in response.iter_content(chunk_size=64 * 1024):
+            data += chunk
+            if len(data) >= end - start:
+                break
+        return data[: end - start]
+
+
+def _read_safetensors_shards(
+    names: Iterable[str],
+    read_index: Callable[[], Any],
+    read_header: Callable[[str], Dict[str, Dict[str, Any]]],
+    matches: Callable[[str], bool],
+    *,
+    require_index: bool = False,
+) -> Dict[str, Dict[str, Any]]:
+    names = sorted(name for name in names if name.endswith(".safetensors"))
+    if not names:
+        raise FileNotFoundError("No safetensors files found")
+    if any(name != "consolidated.safetensors" for name in names):
+        names = [name for name in names if name != "consolidated.safetensors"]
+    index = read_index()
+    weight_map = index.get("weight_map") if isinstance(index, dict) else None
+    valid_index = False
+    if isinstance(weight_map, dict):
+        shards = {s for s in weight_map.values() if isinstance(s, str)}
+        # Only a valid index that lists root shards narrows the reads.
+        if shards & set(names):
+            valid_index = True
+            matched = {
+                shard
+                for tensor, shard in weight_map.items()
+                if isinstance(tensor, str)
+                and isinstance(shard, str)
+                and matches(tensor)
+            }
+            # A partial set of table shards would understate the tables.
+            missing = matched - set(names)
+            if missing:
+                raise FileNotFoundError(
+                    f"Indexed safetensors shards not found: {sorted(missing)}"
+                )
+            names = [name for name in names if name in matched]
+    if require_index and not valid_index:
+        return {}
+    if not names:
+        return {}
+    tensors = {}
+    with ThreadPoolExecutor(max_workers=16) as executor:
+        for result in executor.map(read_header, names):
+            tensors.update(result)
+    return tensors
+
+
+def _find_safetensors_index(names: Iterable[str]) -> Optional[str]:
+    """Select the root safetensors index file when unambiguous.
+
+    Prefers ``model.safetensors.index.json`` and falls back to a single
+    ``*.safetensors.index.json`` file (such as Ascend ModelSlim's
+    ``quant_model_weights.safetensors.index.json``). Multiple non-standard
+    index files return None so all shards are scanned instead of missing one.
+    """
+    name_set = set(names)
+    if SAFETENSORS_INDEX in name_set:
+        return SAFETENSORS_INDEX
+    candidates = sorted(
+        name for name in name_set if name.endswith(".safetensors.index.json")
+    )
+    return candidates[0] if len(candidates) == 1 else None
+
+
+def read_local_safetensors_tensors(
+    path: str,
+    marker: Optional[str] = None,
+    *,
+    pattern: Optional[str] = None,
+    require_index: bool = False,
+) -> Dict[str, Dict[str, Any]]:
+    """
+    Read the dtype and data_offsets of tensors in the safetensors files of a
+    local directory, see read_safetensors_tensors.
+    """
+    _, matches = _compile_tensor_matcher(marker=marker, pattern=pattern)
+    # isfile follows symlinks, as in Hugging Face cache snapshots.
+    names = [
+        name for name in os.listdir(path) if os.path.isfile(os.path.join(path, name))
+    ]
+
+    def read_index() -> Any:
+        index_name = _find_safetensors_index(names)
+        if index_name is None:
+            return None
+        try:
+            with open(os.path.join(path, index_name), "rb") as f:
+                return json.load(f)
+        except (OSError, ValueError):
+            return None
+
+    def read_header(name: str) -> Dict[str, Dict[str, Any]]:
+        with open(os.path.join(path, name), "rb") as f:
+
+            def read(start: int, end: int) -> bytes:
+                f.seek(start)
+                return f.read(end - start)
+
+            return _parse_safetensors_header(read, name, matches)
+
+    return _read_safetensors_shards(
+        names, read_index, read_header, matches, require_index=require_index
+    )
+
+
+def _safetensors_tensors_lock(key: str) -> Lock:
+    with _safetensors_tensors_locks_lock:
+        return _safetensors_tensors_locks.setdefault(key, Lock())
+
+
+def read_safetensors_tensors(
+    model: Model,
+    marker: Optional[str] = None,
+    token: Optional[str] = None,
+    *,
+    pattern: Optional[str] = None,
+    require_index: bool = False,
+) -> Dict[str, Dict[str, Any]]:
+    """
+    Read the dtype and data_offsets of root weight tensors matching either a
+    regular expression (`pattern`) or a dot-prefixed substring (`marker`). Only
+    safetensors headers are read, concurrently, see sum_weight_file_sizes for
+    which files count, and only of the shards that a root safetensors index
+    maps matching tensors to when it is valid. When `require_index` is True,
+    repositories without a valid root index return an empty mapping without
+    scanning unindexed shards. Remote results are cached by the file listing,
+    and concurrent reads of the same listing wait for one read. Raises if no
+    safetensors files exist or a header is unreadable.
+    """
+    matcher_key, matches = _compile_tensor_matcher(marker=marker, pattern=pattern)
+    if model.source == SourceEnum.LOCAL_PATH:
+        return read_local_safetensors_tensors(
+            model.local_path or "",
+            marker=marker,
+            pattern=pattern,
+            require_index=require_index,
+        )
+    repo_id = model.huggingface_repo_id or model.model_scope_model_id
+    files = [
+        (file.get("name", ""), file.get("size", 0))
+        for file in list_repo(repo_id, model.source, token, root_dir_only=True)
+    ]
+    names = [name for name, _ in files]
+    cache_key = hashlib.sha256(
+        json.dumps(
+            [model.source, repo_id, matcher_key, require_index, sorted(files)]
+        ).encode()
+    ).hexdigest()
+    with _safetensors_tensors_lock(cache_key):
+        cached, is_succ = load_cache(SAFETENSORS_TENSORS_CACHE_DIR, cache_key)
+        if is_succ:
+            return json.loads(cached)
+
+        def read_index() -> Any:
+            index_name = _find_safetensors_index(names)
+            if index_name is None:
+                return None
+            if require_index:
+                return read_repo_file_content(
+                    model, index_name, token, raise_on_error=True
+                )
+            return read_repo_file_content(model, index_name, token)
+
+        sessions: List[requests.Session] = []
+        try:
+            if model.source == SourceEnum.HUGGING_FACE:
+                api = HfApi(token=token)
+
+                def read_header(name: str) -> Dict[str, Dict[str, Any]]:
+                    metadata = api.parse_safetensors_file_metadata(repo_id, name)
+                    header = {
+                        tensor: {"dtype": info.dtype, "data_offsets": info.data_offsets}
+                        for tensor, info in metadata.tensors.items()
+                    }
+                    return _match_safetensors_tensors(header, name, matches)
+
+            else:
+                cookies = HubApi().get_cookies() or {}
+                # requests.Session is not thread-safe, so each reader thread has one.
+                thread_local = local()
+
+                def get_session() -> requests.Session:
+                    if not hasattr(thread_local, "session"):
+                        thread_local.session = requests.Session()
+                        thread_local.session.cookies.update(cookies)
+                        sessions.append(thread_local.session)
+                    return thread_local.session
+
+                def read_header(name: str) -> Dict[str, Dict[str, Any]]:
+                    url = get_file_download_url(repo_id, name, "master")
+                    session = get_session()
+                    return _parse_safetensors_header(
+                        lambda start, end: _read_model_scope_range(
+                            session, url, name, start, end
+                        ),
+                        name,
+                        matches,
+                    )
+
+            tensors = _read_safetensors_shards(
+                names, read_index, read_header, matches, require_index=require_index
+            )
+        finally:
+            for session in sessions:
+                session.close()
+        save_cache(SAFETENSORS_TENSORS_CACHE_DIR, cache_key, json.dumps(tensors))
+    return tensors
 
 
 def get_model_weight_size(model: Model, token: Optional[str] = None) -> int:

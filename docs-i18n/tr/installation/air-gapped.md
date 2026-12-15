@@ -140,6 +140,36 @@ Bu komut, tüm imaj paketlerini belirtilen dizinden yerel Docker arka plan progr
 
 `load-images` hakkında daha fazla ayrıntı için [CLI Referansı](../cli-reference/load-images.md)'ye bakın.
 
+### Helm İçin İsteğe Bağlı Higress İmajları { #optional-higress-images-for-helm }
+
+Promtail ve Higress'in yerleşik Plugin Server'ı varsayılan olarak devre dışıdır. Paket halindeki Higress chart'ında bu bileşenlerden birini etkinleştirirseniz imajını ayrıca yansıtın. GPUStack'ın `copy-images` ve `save-images` komutları bu imajları kapsamaz; yalnızca `global.hub` bunları public Higress kayıt defterinden çekilmeye bırakır.
+
+- `higress-registry.cn-hangzhou.cr.aliyuncs.com/higress/promtail:2.9.4` imajını
+  `myregistry.example.com/higress/promtail:2.9.4` adresine yansıtın.
+- `higress-registry.cn-hangzhou.cr.aliyuncs.com/higress/plugin-server:2.2.8` imajını
+  `myregistry.example.com/higress/plugin-server:2.2.8` adresine yansıtın.
+
+Kullandığınız bileşenlerin ayarlarını Helm values dosyanıza ekleyin. Bu örnekte ikisi de etkinleştirilmiştir:
+
+```yaml
+global:
+  hub: myregistry.example.com
+higress-core:
+  global:
+    o11y:
+      enabled: true
+      promtail:
+        image:
+          repository: myregistry.example.com/higress/promtail
+          tag: "2.9.4"
+    enablePluginServer: true
+  pluginServer:
+    hub: myregistry.example.com
+    tag: "2.2.8"
+```
+
+Promtail için `repository` değerini tam depo yolu olarak ayarlayın ve etiketi ayrıca belirtin. Plugin Server için chart, varsayılan imaj adı kullanıldığında `pluginServer.hub` değerine `/higress/plugin-server` ekler. Kayıt defteriniz kimlik doğrulaması gerektiriyorsa çekme Sırrını Promtail için `higress-core.gateway.imagePullSecrets` değerine, Plugin Server için `higress-core.pluginServer.imagePullSecrets` değerine ekleyin.
+
 ## Kurulum { #installation }
 
 Gerekli imajlarla dahili konteyner kayıt defterini hazırladıktan sonra ağdan yalıtılmış ortamda GPUStack kurulumunu yapabilirsiniz.

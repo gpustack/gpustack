@@ -1,3 +1,4 @@
+from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 from uuid import uuid4
@@ -249,3 +250,136 @@ async def test_socket_scan_does_not_hold_the_allocation_lock(app, monkeypatch):
     async with _client(app) as client:
         response = await client.get("/port-reservations/7")
     assert response.status_code == 200
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["/port-reservations", "/port-reservations/7"])
+async def test_availability_includes_terminating_k8s_pod_host_ports(
+    app, monkeypatch, path
+):
+    registry = app.state.serve_manager._port_reservations
+    terminating_pod = SimpleNamespace(
+        name="deleted-model-abc",
+        labels={},
+        _k_pod=SimpleNamespace(
+            metadata=SimpleNamespace(
+                name="deleted-model-abc",
+                deletion_timestamp=datetime(2026, 1, 1, tzinfo=timezone.utc),
+            ),
+            status=SimpleNamespace(phase="Pending"),
+            spec=SimpleNamespace(
+                host_network=True,
+                containers=[
+                    SimpleNamespace(
+                        ports=[SimpleNamespace(host_port=40001, container_port=40001)]
+                    )
+                ],
+                init_containers=[],
+            ),
+        ),
+    )
+
+    def list_unlocked():
+        acquired = registry.lock.acquire(blocking=False)
+        assert acquired, "Kubernetes workload reads must leave the lock available"
+        registry.lock.release()
+        return [terminating_pod]
+
+    monkeypatch.setattr(
+        "gpustack.worker.port_reservations.KubernetesDeployer.is_supported",
+        staticmethod(lambda: True),
+    )
+    monkeypatch.setattr(
+        "gpustack.worker.port_reservations._list_kubernetes_workloads",
+        list_unlocked,
+    )
+
+    async with _client(app) as client:
+        response = await client.get(path)
+    assert response.status_code == 200
+    body = response.json()
+    assert 40001 in body["unavailable_ports"]
+    assert body["pending_cleanup"]
+
+
+@pytest.mark.asyncio
+async def test_scheduling_availability_excludes_tracked_instance_own_k8s_pod(
+    app, monkeypatch
+):
+    manager = app.state.serve_manager
+    instance = manager._clientset.model_instances.get.return_value
+    manager._model_instance_by_instance_id[7] = instance
+    own_pod = SimpleNamespace(
+        name=instance.name,
+        labels={},
+        _k_pod=SimpleNamespace(
+            metadata=SimpleNamespace(name=instance.name, deletion_timestamp=None),
+            status=SimpleNamespace(phase="Running"),
+            spec=SimpleNamespace(
+                host_network=True,
+                containers=[
+                    SimpleNamespace(
+                        ports=[SimpleNamespace(host_port=40000, container_port=40000)]
+                    )
+                ],
+                init_containers=[],
+            ),
+        ),
+    )
+    other_pod = SimpleNamespace(
+        name="deleted-model-xyz",
+        labels={},
+        _k_pod=SimpleNamespace(
+            metadata=SimpleNamespace(
+                name="deleted-model-xyz",
+                deletion_timestamp=datetime(2026, 1, 1, tzinfo=timezone.utc),
+            ),
+            status=SimpleNamespace(phase="Pending"),
+            spec=SimpleNamespace(
+                host_network=True,
+                containers=[
+                    SimpleNamespace(
+                        ports=[SimpleNamespace(host_port=40001, container_port=40001)]
+                    )
+                ],
+                init_containers=[],
+            ),
+        ),
+    )
+    monkeypatch.setattr(
+        "gpustack.worker.port_reservations.KubernetesDeployer.is_supported",
+        staticmethod(lambda: True),
+    )
+    monkeypatch.setattr(
+        "gpustack.worker.port_reservations._list_kubernetes_workloads",
+        lambda: [own_pod, other_pod],
+    )
+
+    async with _client(app) as client:
+        response = await client.get("/port-reservations?exclude_instance_id=7")
+    assert response.status_code == 200
+    assert response.json()["unavailable_ports"] == [40001]
+    assert response.json()["pending_cleanup"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["/port-reservations", "/port-reservations/7"])
+async def test_availability_fails_closed_when_k8s_workloads_unreadable(
+    app, monkeypatch, path
+):
+    monkeypatch.setattr(
+        "gpustack.worker.port_reservations.KubernetesDeployer.is_supported",
+        staticmethod(lambda: True),
+    )
+    monkeypatch.setattr(
+        "gpustack.worker.port_reservations._list_kubernetes_workloads",
+        MagicMock(side_effect=RuntimeError("Kubernetes API unavailable")),
+    )
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app, raise_app_exceptions=False),
+        base_url="http://worker",
+        headers={"Authorization": "Bearer worker-token"},
+    ) as client:
+        response = await client.get(path)
+    assert response.status_code == 500

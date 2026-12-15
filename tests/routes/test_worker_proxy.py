@@ -175,19 +175,25 @@ def _build_worker_app(port: int, instance_id: Optional[int] = None) -> FastAPI:
     app.dependency_overrides[worker_proxy_auth] = lambda: None
     app.state.worker_ip_getter = lambda: "127.0.0.1"
 
-    @app.middleware("http")
-    async def route_to_instance(request: Request, call_next):
-        # Stands in for set_port_from_model_name, which resolves the port from
+    class _RouteToInstanceMiddleware:
+        # Stands in for WorkerProxyRoutingMiddleware, which resolves the port from
         # the gateway's routing header and rewrites the path onto /proxy.
-        request.scope["path"] = f"/proxy{request.url.path}"
-        request.state.x_target_port = str(port)
-        request.state.model_instance_endpoint = getattr(
-            app.state, "routed_target", None
-        )
-        if instance_id is not None:
-            request.state.x_target_instance_id = instance_id
-        return await call_next(request)
+        def __init__(self, inner):
+            self._inner = inner
 
+        async def __call__(self, scope, receive, send):
+            if scope["type"] == "http":
+                scope["path"] = f"/proxy{scope['path']}"
+                state = scope.setdefault("state", {})
+                state["x_target_port"] = str(port)
+                state["model_instance_endpoint"] = getattr(
+                    app.state, "routed_target", None
+                )
+                if instance_id is not None:
+                    state["x_target_instance_id"] = instance_id
+            await self._inner(scope, receive, send)
+
+    app.add_middleware(_RouteToInstanceMiddleware)
     return app
 
 
@@ -410,10 +416,7 @@ async def test_cancellation_while_awaiting_first_chunk_closes_response(
 
     async with _fake_inference_server(handler) as port:
         async with _worker_client(port) as (client, _):
-            # Starlette's BaseHTTPMiddleware (the test fixture's router) wraps
-            # the cancellation as RuntimeError; either way the close must have
-            # happened before the error left the handler.
-            with pytest.raises((asyncio.CancelledError, RuntimeError)):
+            with pytest.raises(asyncio.CancelledError):
                 await client.post("/v1/chat/completions", json={"stream": True})
             assert closed, (
                 "upstream response must be closed when cancelled before "
@@ -1072,7 +1075,7 @@ async def test_rank_middleware_uses_selected_port(rank_instance):
 
     app = FastAPI()
     register_handlers(app)
-    app.middleware('http')(worker_proxy.set_port_from_model_name)
+    app.add_middleware(worker_proxy.WorkerProxyRoutingMiddleware)
     calls = []
 
     def get_port(instance_id, **kwargs):
@@ -1823,7 +1826,7 @@ async def test_component_middleware_carries_validated_target_through_existing_au
     register_handlers(app)
     app.state.token = 'worker-token'
     app.state.config = SimpleNamespace(token='registration-token')
-    app.middleware('http')(worker_proxy.set_port_from_model_name)
+    app.add_middleware(worker_proxy.WorkerProxyRoutingMiddleware)
     getter = MagicMock(side_effect=manager.get_instance_endpoint_by_model_instance_id)
     app.state.get_instance_endpoint_by_model_instance_id = getter
     forwards = []
@@ -1920,7 +1923,7 @@ async def test_component_middleware_does_not_forward_unavailable_default_smg(
     instance.distributed_servers.workloads[1].component.ready = False
     app = FastAPI()
     register_handlers(app)
-    app.middleware('http')(worker_proxy.set_port_from_model_name)
+    app.add_middleware(worker_proxy.WorkerProxyRoutingMiddleware)
     app.state.get_instance_endpoint_by_model_instance_id = (
         manager.get_instance_endpoint_by_model_instance_id
     )
@@ -2084,7 +2087,7 @@ async def test_removed_engine_rank_route_does_not_forward_during_smg_recovery(
         app.state.get_instance_endpoint_by_model_instance_id = (
             manager.get_instance_endpoint_by_model_instance_id
         )
-        app.middleware('http')(worker_proxy.set_port_from_model_name)
+        app.add_middleware(worker_proxy.WorkerProxyRoutingMiddleware)
         async with ClientSession() as upstream:
             app.state.http_client = app.state.http_client_no_proxy = upstream
             async with AsyncClient(
@@ -2168,7 +2171,7 @@ async def test_rank_middleware_reports_unsynchronized_watch_as_503():
     from gpustack.api.exceptions import ServiceUnavailableException
 
     app = FastAPI()
-    app.middleware('http')(worker_proxy.set_port_from_model_name)
+    app.add_middleware(worker_proxy.WorkerProxyRoutingMiddleware)
     app.state.get_instance_endpoint_by_model_instance_id = MagicMock(
         side_effect=ServiceUnavailableException(message='Routing cache unavailable')
     )
@@ -2394,3 +2397,69 @@ async def test_video_delete_still_requires_worker_proxy_authentication():
         result = await client.delete('/v1/videos/native-video')
     assert result.status_code == 403
     upstream.request.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_worker_proxy_routing_middleware_passthrough_without_header():
+    observed_send = None
+
+    async def inner(scope, receive, send):
+        nonlocal observed_send
+        observed_send = send
+
+    async def send(message):
+        pass
+
+    app = worker_proxy.WorkerProxyRoutingMiddleware(inner)
+    scope = {"type": "http", "method": "GET", "path": "/healthz", "headers": []}
+    await app(scope, AsyncMock(), send)
+
+    assert observed_send is send
+    assert scope["path"] == "/healthz"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("header_value", "endpoint", "expected_status", "expected_port"),
+    [
+        (
+            "model-1-7.static",
+            ModelInstanceEndpoint(model_id=1, instance_id=7, worker_id=1, port=40007),
+            200,
+            "40007",
+        ),
+        ("model-1-99.static", None, 404, None),
+        ("not-a-valid-target", None, 404, None),
+    ],
+)
+async def test_worker_proxy_routing_middleware_resolves_target(
+    header_value, endpoint, expected_status, expected_port
+):
+    app = FastAPI()
+    app.add_middleware(worker_proxy.WorkerProxyRoutingMiddleware)
+    app.state.get_instance_endpoint_by_model_instance_id = Mock(return_value=endpoint)
+
+    @app.post("/proxy/v1/chat/completions")
+    async def target(request: Request):
+        return {
+            "port": request.state.x_target_port,
+            "instance_id": request.state.x_target_instance_id,
+            "endpoint_port": request.state.model_instance_endpoint.port,
+        }
+
+    async with AsyncClient(
+        transport=ASGITransport(app=app), base_url="http://worker"
+    ) as client:
+        response = await client.post(
+            "/v1/chat/completions", headers={router_header_key: header_value}
+        )
+
+    assert response.status_code == expected_status
+    if expected_status == 200:
+        assert response.json() == {
+            "port": expected_port,
+            "instance_id": 7,
+            "endpoint_port": 40007,
+        }
+    else:
+        assert response.json()["code"] == 404

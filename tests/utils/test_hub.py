@@ -1,8 +1,12 @@
+import io
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
+import requests
 from transformers import PretrainedConfig
+from urllib3.response import HTTPResponse
 from gpustack.utils import hub, model_config
 from gpustack.utils.hub import (
     FileEntry,
@@ -12,6 +16,7 @@ from gpustack.utils.hub import (
     match_hugging_face_files,
     match_model_scope_file_paths,
     read_repo_file_content,
+    read_safetensors_tensors,
 )
 from gpustack.worker.downloaders import select_model_scope_file_info
 from gpustack.schemas.models import (
@@ -352,3 +357,405 @@ def test_match_file_paths_in_subdir_and_mmproj_at_root():
         extra_file_path="*mmproj*.gguf",
     )
     assert ms_matched == expected
+
+
+TABLE = {"dtype": "I8", "data_offsets": [0, 8]}
+SHARDS = {
+    "model-1.safetensors": {"model.layers.1.engram.embed.weight": TABLE},
+    "model-2.safetensors": {"__metadata__": {}, "model.layers.2.mlp.weight": TABLE},
+    "consolidated.safetensors": {"model.layers.3.engram.embed.weight": TABLE},
+}
+INDEX = {
+    "weight_map": {
+        "model.layers.1.engram.embed.weight": "model-1.safetensors",
+        "model.layers.2.mlp.weight": "model-2.safetensors",
+    }
+}
+ENGRAM = {"model.layers.1.engram.embed.weight": TABLE}
+
+
+def safetensors_bytes(header, length=None):
+    raw = json.dumps(header).encode()
+    return (len(raw) if length is None else length).to_bytes(8, "little") + raw
+
+
+def range_session(reads, files, status=206):
+    class RangeSession(requests.Session):
+        def get(self, url, headers=None, **_):
+            start, end = map(int, headers["Range"].removeprefix("bytes=").split("-"))
+            reads.append(url)
+            response = requests.Response()
+            response.status_code = status
+            data = files[url.split("FilePath=")[1]]
+            response.raw = HTTPResponse(
+                io.BytesIO(data[start : end + 1]), preload_content=False
+            )
+            return response
+
+    return RangeSession
+
+
+def write_shards(path, shards):
+    for name, data in shards.items():
+        (path / name).write_bytes(data)
+
+
+@pytest.mark.parametrize("indexed", [False, True], ids=["shards", "index"])
+@pytest.mark.parametrize(
+    "source",
+    [SourceEnum.HUGGING_FACE, SourceEnum.MODEL_SCOPE, SourceEnum.LOCAL_PATH],
+)
+def test_read_safetensors_tensors(config, monkeypatch, tmp_path, source, indexed):
+    """Root shard headers, pruned by the index, are read and cached by listing."""
+    reads = []
+    files = {name: safetensors_bytes(header) for name, header in SHARDS.items()}
+    if indexed:
+        files["model.safetensors.index.json"] = json.dumps(INDEX).encode()
+
+    def parse_metadata(repo_id, name):
+        reads.append(name)
+        return SimpleNamespace(
+            tensors={
+                tensor: SimpleNamespace(**info)
+                for tensor, info in SHARDS[name].items()
+                if tensor != "__metadata__"
+            }
+        )
+
+    monkeypatch.setattr(
+        hub,
+        "HfApi",
+        lambda token: SimpleNamespace(parse_safetensors_file_metadata=parse_metadata),
+    )
+    monkeypatch.setattr(hub, "HubApi", lambda: SimpleNamespace(get_cookies=dict))
+    monkeypatch.setattr(hub.requests, "Session", range_session(reads, files))
+    monkeypatch.setattr(
+        hub, "list_repo", lambda *_, **__: [{"name": n, "size": 1} for n in files]
+    )
+    monkeypatch.setattr(hub, "read_repo_file_content", lambda *_: INDEX)
+    repo_id = f"org/{source}-{indexed}"
+    if source == SourceEnum.LOCAL_PATH:
+        write_shards(tmp_path, files)
+        model = Model(source=source, local_path=str(tmp_path))
+    elif source == SourceEnum.MODEL_SCOPE:
+        model = Model(source=source, model_scope_model_id=repo_id)
+    else:
+        model = Model(source=source, huggingface_repo_id=repo_id)
+    assert read_safetensors_tensors(model, ".engram.embed.") == ENGRAM
+    # Local reads are not recorded; remote ones skip consolidated.safetensors.
+    shard_reads = 0 if source == SourceEnum.LOCAL_PATH else 1 if indexed else 2
+    assert len(reads) == shard_reads
+    assert not any("consolidated" in read for read in reads)
+    assert read_safetensors_tensors(model, ".engram.embed.") == ENGRAM
+    assert len(reads) == shard_reads
+
+
+@pytest.mark.parametrize(
+    "data, error",
+    [
+        (safetensors_bytes(SHARDS["consolidated.safetensors"]), None),
+        (safetensors_bytes({}, 0), "Invalid safetensors header"),
+        (safetensors_bytes({}, 100 * 1024**2 + 1), "Invalid safetensors header"),
+        (safetensors_bytes({}, 1000), "Short read"),
+        (safetensors_bytes({"t": {"dtype": "I8"}}), "Invalid tensor"),
+        (safetensors_bytes({"t": [0, 8]}), "Invalid tensor"),
+    ],
+    ids=["consolidated_only", "empty", "too_large", "short", "no_offsets", "entry"],
+)
+def test_read_safetensors_local_headers(tmp_path, data, error):
+    """A lone consolidated file is read and malformed headers raise ValueError."""
+    write_shards(tmp_path, {"consolidated.safetensors": data})
+    model = Model(source=SourceEnum.LOCAL_PATH, local_path=str(tmp_path))
+    if error is None:
+        expected = {"model.layers.3.engram.embed.weight": TABLE}
+        assert read_safetensors_tensors(model, ".engram.embed.") == expected
+        return
+    with pytest.raises(ValueError, match=error):
+        read_safetensors_tensors(model, ".engram.embed.")
+
+
+def test_read_safetensors_local_skips_directories(tmp_path):
+    """Only files in the model directory are read as shards."""
+    write_shards(tmp_path, {"model-1.safetensors": safetensors_bytes(ENGRAM)})
+    (tmp_path / "nested.safetensors").mkdir()
+    model = Model(source=SourceEnum.LOCAL_PATH, local_path=str(tmp_path))
+    assert read_safetensors_tensors(model, ".engram.embed.") == ENGRAM
+
+
+def test_read_safetensors_missing_indexed_shard(tmp_path):
+    """Table shards listed in the index but absent fail instead of undercounting."""
+    files = {
+        "model-2.safetensors": safetensors_bytes(SHARDS["model-2.safetensors"]),
+        "model.safetensors.index.json": json.dumps(INDEX).encode(),
+    }
+    write_shards(tmp_path, files)
+    model = Model(source=SourceEnum.LOCAL_PATH, local_path=str(tmp_path))
+    with pytest.raises(FileNotFoundError, match="model-1.safetensors"):
+        read_safetensors_tensors(model, ".engram.embed.")
+
+
+@pytest.mark.parametrize(
+    "status, data, error",
+    [
+        (200, safetensors_bytes(ENGRAM), "Range requests are not supported"),
+        (206, safetensors_bytes(ENGRAM, 1000), "Short read"),
+    ],
+    ids=["full_response", "short_read"],
+)
+def test_read_safetensors_model_scope_ranges(config, monkeypatch, status, data, error):
+    """ModelScope header reads need partial responses that cover the header."""
+    files = {"model-1.safetensors": data}
+    monkeypatch.setattr(hub, "HubApi", lambda: SimpleNamespace(get_cookies=dict))
+    monkeypatch.setattr(hub.requests, "Session", range_session([], files, status))
+    monkeypatch.setattr(
+        hub, "list_repo", lambda *_, **__: [{"name": n, "size": 1} for n in files]
+    )
+    model = Model(source=SourceEnum.MODEL_SCOPE, model_scope_model_id=f"org/{status}")
+    with pytest.raises(ValueError, match=error):
+        read_safetensors_tensors(model, ".engram.embed.")
+
+
+def test_read_safetensors_local_regex_pattern_matches_vllm_tables(tmp_path):
+    """Regex matching selects Engram, HYV4Flash, and sharded PLE tensors via index pruning."""
+    from gpustack.policies.lookup_table import DEFAULT_LOOKUP_TABLE_TENSOR_PATTERN
+
+    qwen_tensor = (
+        "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight"
+    )
+    hyv4_weight = "model.layers.2.engram_layer.multi_head_embedding.embedding.weight"
+    hyv4_scale = (
+        "model.layers.2.engram_layer.multi_head_embedding.embedding.weight_scale_inv"
+    )
+    engram_weight = "model.layers.1.engram.embed.weight"
+    other = "model.layers.0.self_attn.q_proj.weight"
+
+    write_shards(
+        tmp_path,
+        {
+            "model-1.safetensors": safetensors_bytes(
+                {
+                    qwen_tensor: {"dtype": "F8_E4M3", "data_offsets": [0, 100]},
+                    hyv4_weight: {"dtype": "F8_E4M3", "data_offsets": [100, 250]},
+                    hyv4_scale: {"dtype": "F32", "data_offsets": [250, 270]},
+                    engram_weight: {"dtype": "F8_E4M3", "data_offsets": [270, 300]},
+                }
+            ),
+            "model-2.safetensors": safetensors_bytes(
+                {other: {"dtype": "BF16", "data_offsets": [0, 64]}}
+            ),
+            "model.safetensors.index.json": json.dumps(
+                {
+                    "weight_map": {
+                        qwen_tensor: "model-1.safetensors",
+                        hyv4_weight: "model-1.safetensors",
+                        hyv4_scale: "model-1.safetensors",
+                        engram_weight: "model-1.safetensors",
+                        other: "model-2.safetensors",
+                    }
+                }
+            ).encode(),
+        },
+    )
+    model = Model(source=SourceEnum.LOCAL_PATH, local_path=str(tmp_path))
+    matched = read_safetensors_tensors(
+        model, pattern=DEFAULT_LOOKUP_TABLE_TENSOR_PATTERN
+    )
+    assert set(matched) == {qwen_tensor, hyv4_weight, hyv4_scale, engram_weight}
+
+    with pytest.raises(ValueError, match="Invalid safetensors tensor pattern"):
+        read_safetensors_tensors(model, pattern="[unclosed")
+
+
+@pytest.mark.asyncio
+async def test_worker_safetensors_route_accepts_pattern_and_validates(tmp_path):
+    """Worker safetensors route supports regex patterns and rejects missing/invalid matchers."""
+    from fastapi import HTTPException
+    from gpustack.routes.worker.filesystem import (
+        read_safetensors_tensors as worker_read_safetensors_tensors,
+    )
+
+    write_shards(tmp_path, {"model-1.safetensors": safetensors_bytes(ENGRAM)})
+    result = await worker_read_safetensors_tensors(
+        path=str(tmp_path), marker=None, pattern=r"engram\.embed\.weight$"
+    )
+    assert result == ENGRAM
+    assert (
+        await worker_read_safetensors_tensors(
+            path=str(tmp_path),
+            marker=None,
+            pattern=r"engram\.embed\.weight$",
+            require_index=True,
+        )
+        == {}
+    )
+
+    with pytest.raises(HTTPException) as missing_exc:
+        await worker_read_safetensors_tensors(
+            path=str(tmp_path), marker=None, pattern=None
+        )
+    assert missing_exc.value.status_code == 400
+
+    with pytest.raises(HTTPException) as bad_regex_exc:
+        await worker_read_safetensors_tensors(
+            path=str(tmp_path), marker=None, pattern="[bad"
+        )
+    assert bad_regex_exc.value.status_code == 400
+
+    with pytest.raises(HTTPException) as empty_path_exc:
+        await worker_read_safetensors_tensors(
+            path="   ", marker=".engram.", pattern=None
+        )
+    assert empty_path_exc.value.status_code == 400
+
+
+def test_read_safetensors_uses_single_nonstandard_index_and_prefers_default(tmp_path):
+    """A single *.safetensors.index.json narrows shard reads; model.safetensors.index.json wins."""
+    # 1. Single Ascend-style quant_model_weights.safetensors.index.json prunes shard-2 (corrupt).
+    dir_quant = tmp_path / "quant"
+    dir_quant.mkdir()
+    write_shards(
+        dir_quant,
+        {
+            "quant_model_weights-engram-1.safetensors": safetensors_bytes(ENGRAM),
+            "quant_model_weights-00001.safetensors": b"not-a-safetensors-file",
+            "quant_model_weights.safetensors.index.json": json.dumps(
+                {
+                    "weight_map": {
+                        "model.layers.1.engram.embed.weight": "quant_model_weights-engram-1.safetensors",
+                        "model.layers.0.q_proj.weight": "quant_model_weights-00001.safetensors",
+                    }
+                }
+            ).encode(),
+        },
+    )
+    m_quant = Model(source=SourceEnum.LOCAL_PATH, local_path=str(dir_quant))
+    assert read_safetensors_tensors(m_quant, ".engram.embed.") == ENGRAM
+
+    # 2. Standard model.safetensors.index.json takes precedence when another index exists.
+    dir_both = tmp_path / "both"
+    dir_both.mkdir()
+    write_shards(
+        dir_both,
+        {
+            "model-1.safetensors": safetensors_bytes(ENGRAM),
+            "model-2.safetensors": b"not-a-safetensors-file",
+            "model.safetensors.index.json": json.dumps(
+                {
+                    "weight_map": {
+                        "model.layers.1.engram.embed.weight": "model-1.safetensors",
+                        "model.layers.0.q_proj.weight": "model-2.safetensors",
+                    }
+                }
+            ).encode(),
+            "quant_model_weights.safetensors.index.json": json.dumps(
+                {
+                    "weight_map": {
+                        "model.layers.1.engram.embed.weight": "model-2.safetensors"
+                    }
+                }
+            ).encode(),
+        },
+    )
+    m_both = Model(source=SourceEnum.LOCAL_PATH, local_path=str(dir_both))
+    assert read_safetensors_tensors(m_both, ".engram.embed.") == ENGRAM
+
+    # 3. Multiple non-standard index files fall back to scanning all shards.
+    dir_multi = tmp_path / "multi"
+    dir_multi.mkdir()
+    write_shards(
+        dir_multi,
+        {
+            "shard-1.safetensors": safetensors_bytes(ENGRAM),
+            "shard-2.safetensors": safetensors_bytes(
+                {
+                    "model.layers.0.q_proj.weight": {
+                        "dtype": "BF16",
+                        "data_offsets": [0, 8],
+                    }
+                }
+            ),
+            "a.safetensors.index.json": json.dumps(
+                {"weight_map": {"model.layers.0.q_proj.weight": "shard-2.safetensors"}}
+            ).encode(),
+            "b.safetensors.index.json": json.dumps(
+                {
+                    "weight_map": {
+                        "model.layers.1.engram.embed.weight": "shard-1.safetensors"
+                    }
+                }
+            ).encode(),
+        },
+    )
+    m_multi = Model(source=SourceEnum.LOCAL_PATH, local_path=str(dir_multi))
+    assert read_safetensors_tensors(m_multi, ".engram.embed.") == ENGRAM
+
+
+def test_read_safetensors_no_safetensors_files_raises_and_require_index_skips_unindexed(
+    tmp_path,
+):
+    """Directories without .safetensors fail with FileNotFoundError; require_index skips unindexed shards."""
+    bin_only = tmp_path / "bin_only"
+    bin_only.mkdir()
+    (bin_only / "pytorch_model.bin").write_bytes(b"weights")
+    m_bin = Model(source=SourceEnum.LOCAL_PATH, local_path=str(bin_only))
+    with pytest.raises(FileNotFoundError, match="No safetensors files found"):
+        read_safetensors_tensors(m_bin, ".engram.embed.")
+
+    unindexed = tmp_path / "unindexed"
+    unindexed.mkdir()
+    (unindexed / "model-1.safetensors").write_bytes(b"corrupt")
+    m_unindexed = Model(source=SourceEnum.LOCAL_PATH, local_path=str(unindexed))
+    assert (
+        read_safetensors_tensors(m_unindexed, ".engram.embed.", require_index=True)
+        == {}
+    )
+
+
+def test_read_safetensors_require_index_transient_error_not_cached(config, monkeypatch):
+    """A transient index read error with require_index=True raises and does not poison cache."""
+    files = {
+        "model-1.safetensors": safetensors_bytes(SHARDS["model-1.safetensors"]),
+        "model.safetensors.index.json": json.dumps(INDEX).encode(),
+    }
+    index_calls = 0
+
+    def flaky_read_index(model, file_path, token=None, *, raise_on_error=False):
+        nonlocal index_calls
+        index_calls += 1
+        assert raise_on_error is True
+        if index_calls == 1:
+            raise TimeoutError("transient index timeout")
+        return INDEX
+
+    def parse_metadata(repo_id, name):
+        return SimpleNamespace(
+            tensors={
+                tensor: SimpleNamespace(**info)
+                for tensor, info in SHARDS[name].items()
+                if tensor != "__metadata__"
+            }
+        )
+
+    monkeypatch.setattr(
+        hub,
+        "HfApi",
+        lambda token: SimpleNamespace(parse_safetensors_file_metadata=parse_metadata),
+    )
+    monkeypatch.setattr(
+        hub, "list_repo", lambda *_, **__: [{"name": n, "size": 1} for n in files]
+    )
+    monkeypatch.setattr(hub, "read_repo_file_content", flaky_read_index)
+    m = Model(
+        source=SourceEnum.HUGGING_FACE,
+        huggingface_repo_id="org/transient-require-index",
+    )
+
+    with pytest.raises(TimeoutError, match="transient index timeout"):
+        read_safetensors_tensors(m, ".engram.embed.", require_index=True)
+    assert index_calls == 1
+
+    # Retry succeeds and populates the cache; a third call hits cache.
+    assert read_safetensors_tensors(m, ".engram.embed.", require_index=True) == ENGRAM
+    assert index_calls == 2
+    assert read_safetensors_tensors(m, ".engram.embed.", require_index=True) == ENGRAM
+    assert index_calls == 2

@@ -194,7 +194,9 @@ logging:
     - '\b1[3-9][0-9]{9}\b'
 ```
 
-重新创建 Docker 容器或升级 Helm release 以应用规则，并在日志后端按 `request_id` 检查已上报的记录。规则适用于 GPUStack 管理的 Alloy 新上报的日志。通过 `docker logs`、`kubectl logs` 或运行时日志文件仍可访问原始记录。此前已上报的记录和 Trace 不受这些规则影响。无效规则可能导致 Alloy 停止上报日志，GPUStack 仍可处理请求。
+重新创建 Docker 容器或升级 Helm release 以应用规则，并在日志后端按 `request_id` 检查已上报的记录。规则适用于 GPUStack 管理的 Alloy 新上报的日志。通过 `docker logs`、`kubectl logs` 或运行时日志文件仍可访问原始记录。此前已上报的记录和 Trace 不受这些规则影响。
+
+对于 Docker 日志上报，格式错误的 `GPUSTACK_LOG_REDACT_PATTERNS` 会使预运行步骤在 GPUStack 服务启动前退出，因此容器无法完成启动。该值必须是有效的 JSON 数组，且其中每一项都必须是非空字符串。容器日志会报告 `Failed to pre-check the configuration: GPUSTACK_LOG_REDACT_PATTERNS must be a JSON array of strings`，或通过 `GPUSTACK_LOG_REDACT_PATTERNS[<index>] must be a non-empty RE2 expression` 指出有问题的条目。修正 JSON 或所指出的条目，然后重新创建容器。此预运行检查不会编译非空的 RE2 表达式；Alloy 无法编译的表达式仍可能导致日志停止上报，而 GPUStack 继续处理请求。
 
 ### 查询请求 { #look-up-a-request }
 

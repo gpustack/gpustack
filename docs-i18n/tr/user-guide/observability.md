@@ -194,7 +194,9 @@ logging:
     - '\b1[3-9][0-9]{9}\b'
 ```
 
-Kuralları uygulamak için Docker konteynerlerini yeniden oluşturun veya Helm sürümünü yükseltin. Günlük sisteminizde aktarılan kayıtları `request_id` ile kontrol edin. Kurallar GPUStack tarafından yönetilen Alloy'un yeni aktardığı kayıtlara uygulanır. Özgün kayıtlara `docker logs`, `kubectl logs` veya çalışma zamanının günlük dosyalarından erişebilirsiniz. Daha önce aktarılmış kayıtlar ve izler bu kuralların kapsamı dışındadır. Geçersiz kurallar Alloy'un günlük aktarımını durdurabilir. Bu durumda GPUStack isteklere hizmet vermeyi sürdürür.
+Kuralları uygulamak için Docker konteynerlerini yeniden oluşturun veya Helm sürümünü yükseltin. Günlük sisteminizde aktarılan kayıtları `request_id` ile kontrol edin. Kurallar GPUStack tarafından yönetilen Alloy'un yeni aktardığı kayıtlara uygulanır. Özgün kayıtlara `docker logs`, `kubectl logs` veya çalışma zamanının günlük dosyalarından erişebilirsiniz. Daha önce aktarılmış kayıtlar ve izler bu kuralların kapsamı dışındadır.
+
+Docker günlük aktarımında hatalı biçimlendirilmiş `GPUSTACK_LOG_REDACT_PATTERNS`, GPUStack hizmetleri başlamadan önce ön çalıştırma adımının çıkmasına neden olur; bu nedenle konteyner başlatmayı tamamlayamaz. Değer, her girdisi boş olmayan bir dize olan geçerli bir JSON dizisi olmalıdır. Konteyner günlüğü `Failed to pre-check the configuration: GPUSTACK_LOG_REDACT_PATTERNS must be a JSON array of strings` hatasını bildirir veya sorunlu girdiyi `GPUSTACK_LOG_REDACT_PATTERNS[<index>] must be a non-empty RE2 expression` olarak tanımlar. JSON'u veya belirtilen girdiyi düzeltin ve ardından konteyneri yeniden oluşturun. Bu ön çalıştırma denetimi boş olmayan RE2 ifadelerini derlemez; Alloy'un derleyemediği bir ifade, GPUStack isteklere hizmet vermeye devam ederken günlük aktarımını yine de durdurabilir.
 
 ### Bir İsteği Bulma { #look-up-a-request }
 
