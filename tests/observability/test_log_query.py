@@ -149,6 +149,11 @@ def test_config_reads_env_and_cli_overrides(monkeypatch, tmp_path):
         ({"AUTHORIZATION": "env-token"}, ("https://old", "env-token", "/yaml.pem")),
         ({"AUTHORIZATION": "", "CA_FILE": ""}, ("https://old", None, None)),
         ({"URL": ""}, (None, None, None)),
+        ({"URL": "", "AUTHORIZATION": "", "CA_FILE": ""}, (None, None, None)),
+        (
+            {"URL": " ", "AUTHORIZATION": "env-token", "CA_FILE": "/env.pem"},
+            (None, None, None),
+        ),
         (
             {"URL": "https://new", "AUTHORIZATION": "env-token", "CA_FILE": ""},
             ("https://new", "env-token", None),
@@ -169,6 +174,130 @@ def test_loki_settings_override_yaml_as_a_group(monkeypatch, tmp_path, env, expe
     parser = argparse.ArgumentParser()
     setup_start_cmd(parser.add_subparsers())
     set_server_options(parser.parse_args(["start"]), options)
+    cfg = Config(data_dir=str(tmp_path), **options)
+    url, token, ca = expected
+    assert cfg.log_query_url == url
+    assert cfg.log_query_authorization == (SecretStr(token) if token else None)
+    assert cfg.log_query_ca_file == ca
+
+
+@pytest.mark.parametrize(
+    "yaml_fields,env_fields,cli_fields,expected",
+    [
+        (
+            {
+                "url": "https://old",
+                "authorization": "yaml-token",
+                "ca_file": "/yaml.pem",
+            },
+            {"url": "https://new"},
+            {"url": "https://old:443/cli"},
+            ("https://old:443/cli", "yaml-token", "/yaml.pem"),
+        ),
+        (
+            {
+                "url": "https://old",
+                "authorization": "yaml-token",
+                "ca_file": "/yaml.pem",
+            },
+            {"url": "https://new"},
+            {"url": "https://new", "authorization": "cli-token", "ca_file": "/cli.pem"},
+            ("https://new", "cli-token", "/cli.pem"),
+        ),
+        (
+            {
+                "url": "https://old",
+                "authorization": "yaml-token",
+                "ca_file": "/yaml.pem",
+            },
+            {"url": "https://new"},
+            {"authorization": "", "ca_file": ""},
+            ("https://new", None, None),
+        ),
+        (
+            {
+                "url": "https://old",
+                "authorization": "yaml-token",
+                "ca_file": "/yaml.pem",
+            },
+            {"url": "https://new"},
+            {"url": ""},
+            (None, None, None),
+        ),
+        (
+            {
+                "url": "https://old",
+                "authorization": "yaml-token",
+                "ca_file": "/yaml.pem",
+            },
+            {"url": "https://new"},
+            {"authorization": "cli-token"},
+            "log_query_ca_file",
+        ),
+        (
+            {"url": "https://old", "authorization": "yaml-token"},
+            {"url": "https://new", "authorization": "env-token"},
+            {"url": "https://old"},
+            "log_query_authorization",
+        ),
+        (
+            {"url": "https://old", "authorization": "yaml-token"},
+            {"url": "https://new", "authorization": "env-token"},
+            {"url": "https://other"},
+            "log_query_authorization",
+        ),
+        (
+            {"url": "https://old", "authorization": "yaml-token"},
+            {"authorization": "env-token"},
+            {"url": "https://new"},
+            "log_query_authorization",
+        ),
+        (
+            {
+                "url": "https://old",
+                "authorization": "yaml-token",
+                "ca_file": "/yaml.pem",
+            },
+            {"url": " ", "authorization": "env-token", "ca_file": "/env.pem"},
+            {"url": "https://new"},
+            ("https://new", None, None),
+        ),
+        (
+            {"url": "", "authorization": "yaml-token", "ca_file": "/yaml.pem"},
+            {"url": "https://new"},
+            {},
+            ("https://new", None, None),
+        ),
+    ],
+)
+def test_loki_resolves_three_layer_credential_origins(
+    monkeypatch, tmp_path, yaml_fields, env_fields, cli_fields, expected
+):
+    for field in ("url", "authorization", "ca_file"):
+        key = f"GPUSTACK_LOG_QUERY_{field.upper()}"
+        monkeypatch.delenv(key, raising=False)
+        if field in env_fields:
+            monkeypatch.setenv(key.lower(), env_fields[field])
+    options = {f"log_query_{key}": value for key, value in yaml_fields.items()}
+    argv = ["start"]
+    for key in ("url", "ca_file"):
+        if key in cli_fields:
+            argv.extend([f"--log-query-{key.replace('_', '-')}", cli_fields[key]])
+    parser = argparse.ArgumentParser()
+    setup_start_cmd(parser.add_subparsers())
+    args = parser.parse_args(argv)
+    if "authorization" in cli_fields:
+        args.log_query_authorization = cli_fields["authorization"]
+
+    if isinstance(expected, str):
+        with pytest.raises(ValueError) as exc:
+            set_server_options(args, options)
+        assert (
+            str(exc.value) == f"Set or clear {expected} when changing the Loki origin"
+        )
+        return
+
+    set_server_options(args, options)
     cfg = Config(data_dir=str(tmp_path), **options)
     url, token, ca = expected
     assert cfg.log_query_url == url

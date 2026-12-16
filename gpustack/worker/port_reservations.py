@@ -184,6 +184,7 @@ def _collect_kubernetes_runtime_ports(
     own_model_restart_count: Optional[int] = None,
     retiring_workloads: Optional[Mapping[str, Set[str]]] = None,
     retiring_containers: Optional[Set[str]] = None,
+    live_retiring_workloads: Optional[Set[str]] = None,
 ) -> Tuple[Dict[Tuple[str, str], Set[int]], bool]:
     """Read host ports claimed by non-terminal Kubernetes Pods on this node.
 
@@ -211,10 +212,16 @@ def _collect_kubernetes_runtime_ports(
                 "is missing Pod metadata"
             )
         if retiring_workloads and _is_retiring_workload(status, retiring_workloads):
+            pod_status = getattr(pod, "status", None)
+            if (
+                live_retiring_workloads is not None
+                and getattr(pod_status, "phase", None) == "Running"
+            ):
+                live_retiring_workloads.add(status.name)
             if retiring_containers is not None:
                 for container in (
-                    getattr(pod.status, "container_statuses", None) or []
-                ) + (getattr(pod.status, "init_container_statuses", None) or []):
+                    getattr(pod_status, "container_statuses", None) or []
+                ) + (getattr(pod_status, "init_container_statuses", None) or []):
                     if container.container_id:
                         retiring_containers.add(container.container_id.split("://")[-1])
             continue
@@ -640,6 +647,7 @@ class WorkerPortReservations:
             own_model_restart_count=own_model_restart_count,
             retiring_workloads=retiring_workloads,
             retiring_containers=retiring_containers,
+            live_retiring_workloads=live_retiring_workloads,
         )
         ports: Set[int] = set()
         for owned in claimed.values():

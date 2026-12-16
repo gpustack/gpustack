@@ -1040,21 +1040,33 @@ def _set_log_query_options(args: argparse.Namespace, config_data: dict) -> None:
         for key in fields
     }
     cli = {key: getattr(args, key, None) for key in fields}
-    for source in (env, cli):
-        url = source["log_query_url"]
-        old_url = config_data.get("log_query_url")
-        if url is not None and not url.strip():
-            config_data.update(dict.fromkeys(fields))
+    resolved = {}
+    credential_urls = {}
+    for source in (config_data, env, cli):
+        url = source.get("log_query_url")
+        if isinstance(url, str) and not url.strip():
+            resolved.update(dict.fromkeys(fields))
+            credential_urls.clear()
             continue
-        if url and old_url and _log_query_origin(url) != _log_query_origin(old_url):
-            for key in security:
-                if config_data.get(key) and source[key] is None:
-                    raise ValueError(
-                        f"Set or clear {key} when changing the Loki origin"
-                    )
-        config_data.update(
-            {key: value or None for key, value in source.items() if value is not None}
-        )
+        if url is not None:
+            resolved["log_query_url"] = url
+        for key in security:
+            value = source.get(key)
+            if value is not None:
+                resolved[key] = None if value == "" else value
+                credential_urls[key] = resolved.get("log_query_url")
+
+    url = resolved.get("log_query_url")
+    for key, bound_url in credential_urls.items():
+        if (
+            url
+            and bound_url
+            and resolved[key]
+            and url != bound_url
+            and _log_query_origin(url) != _log_query_origin(bound_url)
+        ):
+            raise ValueError(f"Set or clear {key} when changing the Loki origin")
+    config_data.update(resolved)
 
 
 def set_server_options(args, config_data: dict):

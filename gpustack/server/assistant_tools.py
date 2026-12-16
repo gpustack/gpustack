@@ -4,6 +4,7 @@ Keep planning in assistant_deployment, assistant_config and assistant_optimizati
 """
 
 import asyncio
+import logging
 import re
 from collections import Counter, defaultdict
 from functools import partial
@@ -91,6 +92,8 @@ from gpustack.utils.redaction import (
     redact_parameters,
     redact_text,
 )
+
+logger = logging.getLogger(__name__)
 
 _CATALOG_CATEGORIES = {
     "llm",
@@ -1066,8 +1069,11 @@ class AssistantTools:
     async def _mention_rows(self, api, path, **params) -> list[dict]:
         try:
             return (await self._read(api, path, params=params))["items"]
-        except Exception:
+        except Exception as error:
             # Each source is optional, including when an internal route fails.
+            logger.warning(
+                "Assistant mention source %s failed: %s", path, type(error).__name__
+            )
             return []
 
     async def _hydrate_mentions(self, api, chat, context) -> list[dict]:
