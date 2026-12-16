@@ -9,11 +9,8 @@ from gpustack.api.exceptions import (
     ConflictException,
     NotFoundException,
 )
-from gpustack.api.tenant import (
-    TenantContext,
-    assert_cluster_visible,
-    cluster_scoped_system,
-)
+from gpustack.api.tenant import TenantContext, cluster_scoped_system
+from gpustack.routes.models import assert_cluster_belongs_to_org
 from gpustack.schemas.clusters import Cluster
 from gpustack.schemas.common import PaginatedList, Pagination
 from gpustack.schemas.custom_recipes import RecipeExportRequest
@@ -72,8 +69,14 @@ async def _target_org(
     if cluster_id is None:
         return owner
     cluster = await Cluster.one_by_id(session, cluster_id)
-    assert_cluster_visible(ctx, cluster, not_found_message="Cluster not found")
-    return cluster.owner_principal_id if owner is None else owner
+    if cluster is None:
+        raise NotFoundException(message="Cluster not found")
+    if owner is None:
+        owner = cluster.owner_principal_id
+    await assert_cluster_belongs_to_org(
+        ctx, session, cluster_id, owner, cluster=cluster
+    )
+    return owner
 
 
 async def _cluster_scope(
