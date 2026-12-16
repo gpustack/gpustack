@@ -21,6 +21,7 @@ from gpustack.policies.utils import (
     group_workers_by_gpu_type,
     estimate_model_vram,
     get_ram_claim_from_model_env,
+    sort_selected_workers_by_gpu_type_and_resource,
 )
 from gpustack.schemas.models import (
     ModelInstance,
@@ -356,11 +357,124 @@ class CustomBackendResourceFitSelector(ScheduleCandidatesSelector):
 
         return False
 
+    def _find_manual_candidates_with_fraction(
+        self, workers: List[Worker]
+    ) -> List[ModelInstanceScheduleCandidate]:
+        """Evaluate manual GPU selection directly against final fraction+weight claims."""
+        if (
+            self._model.gpu_selector
+            and self._model.gpu_selector.gpu_ids
+            and self._gpu_count == len(self._model.gpu_selector.gpu_ids)
+            and len(self._selected_gpu_indexes_by_gpu_type_and_worker.keys()) > 1
+        ):
+            self._event_collector.add(
+                EventLevelEnum.ERROR,
+                EVENT_ACTION_MANUAL_MULTI,
+                str(
+                    ListMessageBuilder(
+                        "Deployment with heterogeneous GPU types is not supported, "
+                        "please select GPUs of the same type or update GPUs per replica."
+                    )
+                ),
+            )
+            return []
+
+        selected_workers_by_gpu_type = sort_selected_workers_by_gpu_type_and_resource(
+            workers,
+            self._selected_gpu_indexes_by_gpu_type_and_worker,
+            self.get_worker_allocatable_resource,
+        )
+        non_overcommit: List[ModelInstanceScheduleCandidate] = []
+        overcommit: List[tuple] = []
+        fraction = self._whole_card_fraction or 0.0
+
+        for gpu_type, workers_of_type in selected_workers_by_gpu_type.items():
+            for worker in workers_of_type:
+                devices = list(worker.status.gpu_devices or [])
+                slot_count = self._gpu_count if self._gpu_count > 0 else len(devices)
+                if len(devices) < slot_count or slot_count <= 0:
+                    continue
+                allocatable = self._resource_view.allocatable(worker, gpu_type)
+                vram_per_gpu = self._vram_claim // slot_count
+                device_entries = []
+                for dev in devices:
+                    total = getattr(getattr(dev, "memory", None), "total", None) or 0
+                    claim = max(int(total * fraction), vram_per_gpu)
+                    avail = allocatable.vram.get(dev.index, 0)
+                    device_entries.append((dev, claim, avail, max(0, claim - avail)))
+
+                if slot_count == 1:
+                    combos = [[entry] for entry in device_entries]
+                else:
+                    # Prefer devices with zero deficit and largest headroom.
+                    ordered = sorted(
+                        device_entries,
+                        key=lambda e: (e[3], -(e[2] - e[1])),
+                    )
+                    combos = [ordered[:slot_count]]
+
+                for combo in combos:
+                    combo_sorted = sorted(combo, key=lambda e: e[0].index)
+                    vram_claims = {e[0].index: e[1] for e in combo_sorted}
+                    deficit = sum(e[3] for e in combo_sorted)
+                    ram_ok = allocatable.ram >= self._ram_claim
+                    self._reserved_vram = max(
+                        self._reserved_vram, sum(vram_claims.values())
+                    )
+                    candidate = ModelInstanceScheduleCandidate(
+                        worker=worker,
+                        gpu_type=gpu_type,
+                        gpu_indexes=[e[0].index for e in combo_sorted],
+                        computed_resource_claim=ComputedResourceClaim(
+                            ram=self._ram_claim,
+                            vram=vram_claims,
+                            vram_utilization=fraction,
+                        ),
+                        overcommit=(deficit > 0 or not ram_ok),
+                    )
+                    if not candidate.overcommit:
+                        non_overcommit.append(candidate)
+                    else:
+                        overcommit.append((deficit, candidate))
+
+        if non_overcommit:
+            return non_overcommit
+        if self._model.replicas > 1:
+            self._event_collector.add(
+                EventLevelEnum.INFO,
+                EVENT_ACTION_MANUAL_MULTI,
+                str(
+                    ListMessageBuilder(
+                        f"Found {len(overcommit)} candidate, manual scheduling for "
+                        "multi-replica model instances does not allow overcommit."
+                    )
+                ),
+            )
+            return []
+        if overcommit:
+            overcommit.sort(key=lambda item: item[0])
+            best = overcommit[0][1]
+            best.overcommit = True
+            self._event_collector.add(
+                EventLevelEnum.INFO,
+                EVENT_ACTION_MANUAL_MULTI,
+                str(
+                    ListMessageBuilder(
+                        f"Selected GPUs {best.gpu_indexes} on worker {best.worker.name} "
+                        "do not have enough allocatable VRAM/RAM."
+                    )
+                ),
+            )
+            return [best]
+        return []
+
     def find_manual_gpu_selection_candidates(
         self, workers: List[Worker]
     ) -> List[ModelInstanceScheduleCandidate]:
         # Single worker scenarios
         if self._selected_gpu_workers and len(self._selected_gpu_workers) == 1:
+            if self._whole_card_fraction is not None:
+                return self._find_manual_candidates_with_fraction(workers)
             request = RequestEstimateUsage(
                 ram=self._ram_claim,
                 vram=self._vram_claim,

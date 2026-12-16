@@ -2,6 +2,7 @@ import json
 import logging
 import os
 from pathlib import Path
+from types import SimpleNamespace
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Tuple
 
@@ -23,6 +24,10 @@ from gpustack.observability.tracing import (
     allows_managed_engine_tracing,
     set_engine_trace_instance,
     set_engine_trace_service_name,
+)
+from gpustack.policies.omni_profiles import (
+    resolve_omni_platform,
+    should_skip_auto_omni_tp,
 )
 from gpustack.schemas.models import (
     BackendEnum,
@@ -1596,17 +1601,23 @@ class VLLMServer(InferenceServer):
                 [*(entrypoint or []), *arguments, *(parallelism_parameters or [])]
             )
         arguments.extend(self._build_omni_arguments(ctx))
-        arguments.extend(
-            get_auto_parallelism_arguments(
-                parallelism_parameters,
-                self._model_instance,
-                ctx.is_distributed,
-                ctx.deployment_metadata,
-                legacy_launch=get_model_instance_workloads(self._model_instance)
-                is None,
-                executor_backend=ctx.executor_backend,
+        if not (
+            ctx.is_omni
+            and self._should_skip_auto_omni_tp(
+                [*arguments, *(parallelism_parameters or [])]
             )
-        )
+        ):
+            arguments.extend(
+                get_auto_parallelism_arguments(
+                    parallelism_parameters,
+                    self._model_instance,
+                    ctx.is_distributed,
+                    ctx.deployment_metadata,
+                    legacy_launch=get_model_instance_workloads(self._model_instance)
+                    is None,
+                    executor_backend=ctx.executor_backend,
+                )
+            )
         arguments.extend(self._get_speculative_arguments())
         arguments.extend(
             get_access_log_arguments(
@@ -1770,6 +1781,56 @@ class VLLMServer(InferenceServer):
         if find_bool_parameter(self._model.backend_parameters, ["omni"]):
             return []
         return ["--omni"]
+
+    def _should_skip_auto_omni_tp(
+        self, declared_arguments: Optional[List[str]]
+    ) -> bool:
+        """Return True when auto ``--tensor-parallel-size`` injection must be skipped.
+
+        vLLM-Omni deployments with explicit stage device configs (multi-stage
+        pipelines or single-stage deploy configs that pin ``devices``, such as
+        ``vibevoice``) fail startup validation if GPUStack injects a flat
+        ``--tensor-parallel-size`` whose degree differs from the stage's
+        configured devices.
+        """
+        pretrained_cfg = None
+        model_index = None
+        model_path = getattr(self, "_model_path", None)
+        if model_path and os.path.isdir(model_path):
+            cfg_file = os.path.join(model_path, "config.json")
+            if os.path.isfile(cfg_file):
+                try:
+                    with open(cfg_file, "r", encoding="utf-8") as f:
+                        raw_cfg = json.load(f)
+                    if isinstance(raw_cfg, dict):
+                        pretrained_cfg = SimpleNamespace(**raw_cfg)
+                except Exception as e:
+                    logger.debug("Failed to read omni config %s: %s", cfg_file, e)
+            idx_file = os.path.join(model_path, "model_index.json")
+            if os.path.isfile(idx_file):
+                try:
+                    with open(idx_file, "r", encoding="utf-8") as f:
+                        raw_idx = json.load(f)
+                    if isinstance(raw_idx, dict):
+                        model_index = raw_idx
+                except Exception as e:
+                    logger.debug("Failed to read omni model index %s: %s", idx_file, e)
+
+        platform = "cuda"
+        try:
+            devices = self._get_selected_gpu_devices()
+            if devices:
+                platform = resolve_omni_platform(devices[0])
+        except Exception as e:
+            logger.debug("Failed to resolve omni platform from GPU devices: %s", e)
+
+        return should_skip_auto_omni_tp(
+            self._model,
+            declared_arguments or [],
+            pretrained_config=pretrained_cfg,
+            model_index=model_index,
+            platform=platform,
+        )
 
     def _build_ray_distributed_arguments(self, ctx: _VLLMArgsContext) -> List[str]:
         """
