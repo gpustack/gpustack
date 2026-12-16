@@ -7,12 +7,28 @@ from gpustack.schemas.model_routes import (
     ModelRouteTarget,
     TargetStateEnum,
 )
-from gpustack.schemas.models import Model
+from gpustack.schemas.models import Model, RoleNameEnum, get_backend
 from gpustack.server.services import ModelRouteService
 from gpustack.utils.model_meta import (
     apply_route_context_length,
     extract_context_length,
 )
+
+
+_NON_SERVING_ROLES = frozenset((RoleNameEnum.ROUTER, RoleNameEnum.KV_CONDUCTOR))
+
+
+def _serving_backend(model: Model) -> Optional[str]:
+    """Return the effective backend of a model's serving roles, or None if
+    serving roles use multiple distinct backends."""
+    roles = getattr(model, "roles", None) or []
+    serving_roles = [r for r in roles if r.name not in _NON_SERVING_ROLES]
+    if not serving_roles:
+        return model.backend
+    backends = {get_backend(model, role).strip().lower() for role in serving_roles}
+    if len(backends) == 1:
+        return next(iter(backends))
+    return None
 
 
 async def derive_route_context_length(
@@ -69,7 +85,7 @@ async def derive_route_context_length(
             continue
         seen_model_ids.add(target.model_id)
         model = live_models[target.model_id]
-        ctx_len = extract_context_length(model.meta, model.backend)
+        ctx_len = extract_context_length(model.meta, _serving_backend(model))
         if ctx_len is not None:
             context_lengths.append(ctx_len)
 
