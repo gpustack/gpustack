@@ -4149,7 +4149,7 @@ def test_external_cross_worker_rank_commands_and_device_slices(worker_index, ven
     for rank, task in enumerate(config['tasks']):
         argv = task['argv'][6:]
 
-        def value(key):
+        def value(key, argv=argv):
             return argv[argv.index(key) + 1]
 
         assert value('--nnodes') == '4'
