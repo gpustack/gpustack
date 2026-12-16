@@ -116,9 +116,17 @@ def test_token_usage_plugin_targets_ingest_service_only_when_enabled(
 
 def test_token_usage_plugin_targets_a_named_remote_ingest_service(monkeypatch):
     """Outside the embedded gateway the ingest service is a deployment the
-    operator names; the plugin's static registry then points at that address."""
+    operator names with ``host:port``. A static registry only accepts an
+    ``ip:port`` domain -- Higress refuses a hostname and every report then
+    fails to dispatch -- so the service is a dns registry: the host in
+    ``domain`` and the real port as the registry's, and the plugin's,
+    port."""
     api_registry = McpBridgeRegistry(
-        type="static", name="gpustack", port=80, protocol="http", domain="10.0.0.1"
+        type="dns",
+        name="gpustack",
+        port=30080,
+        protocol="http",
+        domain="gpustack.ns.svc",
     )
     monkeypatch.setattr(
         "gpustack.gateway.get_gpustack_higress_registry", lambda cfg: api_registry
@@ -137,9 +145,15 @@ def test_token_usage_plugin_targets_a_named_remote_ingest_service(monkeypatch):
     _, spec = token_usage_plugin(cfg)
 
     assert spec.defaultConfig["endpoint"]["service_name"] == (
-        f"{USAGE_INGEST_REGISTRY_NAME}.static"
+        f"{USAGE_INGEST_REGISTRY_NAME}.dns"
     )
-    assert get_usage_ingest_registry(cfg).domain == "gpustack-usage-ingest.ns.svc:30081"
+    assert spec.defaultConfig["endpoint"]["service_port"] == 30081
+    registry = get_usage_ingest_registry(cfg)
+    assert (registry.type, registry.domain, registry.port) == (
+        "dns",
+        "gpustack-usage-ingest.ns.svc",
+        30081,
+    )
 
 
 def _bridge_api(existing: McpBridge):

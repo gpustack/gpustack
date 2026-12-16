@@ -165,19 +165,30 @@ USAGE_INGEST_REGISTRY_NAME = "gpustack-usage"
 
 
 def get_usage_ingest_registry(cfg: Config) -> McpBridgeRegistry:
-    """The usage-ingest service as a static Higress service.
+    """The usage-ingest service as an Higress registry.
 
-    Shaped like the embedded ``gpustack`` registry -- the real port is in
-    ``domain`` -- so the token-usage plugin only switches the service name.
-    The address is the loopback sibling for the embedded gateway, or
-    ``usage_ingest_address`` where the ingest service is deployed separately.
+    Same typing rule as :func:`get_gpustack_higress_registry`: a ``static``
+    registry only works with an ``ip:port`` domain -- Higress rejects a
+    hostname there and every report fails to dispatch -- so the embedded
+    gateway's loopback sibling is static, and a separately deployed ingest
+    service is a ``dns`` registry whose real port is the registry's port.
     """
+    endpoint = cfg.usage_ingest_endpoint()
+    if cfg.gateway_mode == GatewayModeEnum.embedded:
+        return McpBridgeRegistry(
+            type="static",
+            name=USAGE_INGEST_REGISTRY_NAME,
+            port=mcp_registry_port,
+            protocol="http",
+            domain=endpoint,
+        )
+    host, _, port = endpoint.rpartition(":")
     return McpBridgeRegistry(
-        type="static",
+        type="dns",
         name=USAGE_INGEST_REGISTRY_NAME,
-        port=mcp_registry_port,
+        port=int(port) if port.isdigit() else cfg.usage_ingest_port,
         protocol="http",
-        domain=cfg.usage_ingest_endpoint(),
+        domain=host or endpoint,
     )
 
 
@@ -805,11 +816,12 @@ def generic_proxy_router_plugin(cfg: Config) -> Tuple[str, WasmPluginSpec]:
 def token_usage_plugin(cfg: Config) -> Tuple[str, WasmPluginSpec]:
     registry = get_gpustack_higress_registry(cfg=cfg)
     if cfg.usage_ingest_enabled():
-        # Reports go to the usage-ingest process, off the server's event loop.
-        service_name, service_port = (
-            f"{USAGE_INGEST_REGISTRY_NAME}.static",
-            mcp_registry_port,
-        )
+        # Reports go to the usage-ingest process, off the server's event
+        # loop; the registry carries both the suffix the service name takes
+        # (static or dns) and the port the plugin must send to.
+        ingest_registry = get_usage_ingest_registry(cfg)
+        service_name = ingest_registry.get_service_name()
+        service_port = ingest_registry.port
     else:
         service_name, service_port = registry.get_service_name(), registry.port
     resource_name = "gpustack-token-usage"
