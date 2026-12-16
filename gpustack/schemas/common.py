@@ -135,6 +135,11 @@ class NullToEmptyString(sa.TypeDecorator):
     returns ``None`` on select. Pairing this type with ``nullable=True`` lets
     empty strings persist on openGauss while keeping ORM attributes, Pydantic
     models, and API payloads as plain ``str`` (``""``) across all dialects.
+
+    Note: columns using this type should not rely on SQL ``= ''`` or ``!= ''``
+    predicates on openGauss A-compatibility (where ``""`` is stored as ``NULL``
+    and equality comparisons evaluate to unknown). Filter in Python or handle
+    ``IS NULL`` explicitly when querying at the SQL layer.
     """
 
     impl = AutoString

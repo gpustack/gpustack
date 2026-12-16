@@ -81,12 +81,10 @@ Bundles the pre-release schema changes for v2.4.0:
    ``ModelRoute.meta["lb"]`` and need no column. Same storage shape as
    ``fallback_status_codes``.
 
-9. Nullable optional string columns on ``runner_override_entries``
-   (``backend_version``, ``original_backend_version``, ``backend_variant``)
-   and ``router_override_entries`` (``variant``): openGauss with default
-   ``sql_compatibility = A`` stores empty strings as ``NULL``, causing
-   reconcile inserts to violate ``NOT NULL`` constraints. Relaxing these
-   columns to nullable lets empty strings persist on openGauss while
+9. Nullable ``variant`` column on ``router_override_entries``: openGauss with
+   default ``sql_compatibility = A`` stores empty strings as ``NULL``, causing
+   reconcile inserts to violate ``NOT NULL`` constraints. Relaxing ``variant``
+   to nullable lets empty strings persist on openGauss while
    ``NullToEmptyString`` maps ``NULL`` back to ``""`` on read.
 
 Revision ID: b6e37a509d24
@@ -103,12 +101,7 @@ from sqlalchemy.dialects import mysql
 import sqlmodel
 
 import gpustack
-from gpustack.migrations.utils import (
-    column_exists,
-    index_exists,
-    is_opengauss,
-    table_exists,
-)
+from gpustack.migrations.utils import column_exists, index_exists, table_exists
 
 revision: str = 'b6e37a509d24'
 down_revision: Union[str, None] = 'f8c4a291bd65'
@@ -147,11 +140,6 @@ _RUNNER_LEGACY_COLUMNS = (
     ('image_index_digest', 'index_digest', sa.String(71)),
     ('dependency_probe', 'dependency_probe', _JSON),
     ('bundles', 'router_entrypoints', _JSON),
-)
-_RUNNER_NULLABLE_STRING_COLUMNS = (
-    'backend_version',
-    'original_backend_version',
-    'backend_variant',
 )
 _ROUTER_NULLABLE_STRING_COLUMNS = ('variant',)
 
@@ -339,12 +327,11 @@ def upgrade() -> None:
     _consolidate_runner_artifacts()
     _consolidate_motor_state()
     _create_router_source_tables()
-    _upgrade_override_entry_nullable_strings()
+    _upgrade_router_override_nullable_strings()
 
 
 def downgrade() -> None:
     _drop_router_source_tables()
-    _downgrade_override_entry_nullable_strings()
     _downgrade_versioned_deployment_columns()
 
     _downgrade_lb_target_groups()
@@ -771,65 +758,23 @@ def _drop_router_source_tables() -> None:
         op.drop_table('router_override_entries')
 
 
-def _upgrade_override_entry_nullable_strings() -> None:
-    inspector = None
-    for table, columns in (
-        ('runner_override_entries', _RUNNER_NULLABLE_STRING_COLUMNS),
-        ('router_override_entries', _ROUTER_NULLABLE_STRING_COLUMNS),
-    ):
-        if not table_exists(table):
-            continue
-        if inspector is None:
-            inspector = sa.inspect(op.get_bind())
-        col_meta = {col['name']: col for col in inspector.get_columns(table)}
-        to_relax = [
-            col
-            for col in columns
-            if col in col_meta and not col_meta[col].get('nullable', True)
-        ]
-        if not to_relax:
-            continue
-        with op.batch_alter_table(table, schema=None) as batch_op:
-            for col in to_relax:
-                batch_op.alter_column(
-                    col,
-                    existing_type=sqlmodel.sql.sqltypes.AutoString(),
-                    nullable=True,
-                )
-
-
-def _downgrade_override_entry_nullable_strings() -> None:
-    table = 'runner_override_entries'
+def _upgrade_router_override_nullable_strings() -> None:
+    table = 'router_override_entries'
     if not table_exists(table):
         return
-    conn = op.get_bind()
-    if is_opengauss(conn):
-        # openGauss in default A-compatibility stores '' as NULL, so NULL rows
-        # cannot be backfilled to '' to satisfy a NOT NULL constraint.
-        return
-    inspector = sa.inspect(conn)
+    inspector = sa.inspect(op.get_bind())
     col_meta = {col['name']: col for col in inspector.get_columns(table)}
-    to_tighten = [
+    to_relax = [
         col
-        for col in _RUNNER_NULLABLE_STRING_COLUMNS
-        if col in col_meta and col_meta[col].get('nullable', False)
+        for col in _ROUTER_NULLABLE_STRING_COLUMNS
+        if col in col_meta and not col_meta[col].get('nullable', True)
     ]
-    if not to_tighten:
+    if not to_relax:
         return
-    override_table = sa.table(
-        table,
-        *(sa.column(col, sqlmodel.sql.sqltypes.AutoString()) for col in to_tighten),
-    )
-    for col in to_tighten:
-        op.execute(
-            override_table.update()
-            .where(override_table.c[col].is_(None))
-            .values({col: ''})
-        )
     with op.batch_alter_table(table, schema=None) as batch_op:
-        for col in to_tighten:
+        for col in to_relax:
             batch_op.alter_column(
                 col,
                 existing_type=sqlmodel.sql.sqltypes.AutoString(),
-                nullable=False,
+                nullable=True,
             )
