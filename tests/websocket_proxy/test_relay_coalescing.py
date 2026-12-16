@@ -90,3 +90,33 @@ async def test_without_coalescing_every_read_is_forwarded():
     await relay(_Source(schedule), sink, "test")
 
     assert [d for _, d in sink.writes] == [b"a", b"b", b"c"]
+
+
+class _Full(IOConnection):
+    """Always has a full read buffered, until ``reads`` reads were made."""
+
+    def __init__(self, reads):
+        self.left = reads
+
+    async def read(self, n: int = -1, timeout=None) -> bytes:
+        if not self.left:
+            return b""
+        self.left -= 1
+        return b"x" * n
+
+    async def write(self, data: bytes) -> None:
+        raise NotImplementedError
+
+    async def close(self) -> None:
+        pass
+
+
+@pytest.mark.asyncio
+async def test_full_reads_are_not_paused():
+    sink = _Sink()
+    started = time.monotonic()
+    await relay(_Full(20), sink, "test", coalesce_seconds=0.05)
+
+    assert len(sink.writes) == 20
+    # Twenty pauses would take a second; full reads skip them.
+    assert time.monotonic() - started < 0.5
