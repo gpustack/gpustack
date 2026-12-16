@@ -92,7 +92,7 @@ jobs:
 
       - name: Prepare test dependencies
         run: |
-          DEPS_ONLY=true COMMUNITY_BACKENDS_UPDATE=false bash hack/install.sh
+          DEPS_ONLY=true bash hack/install.sh
 
       - name: Run unit tests (shard ${{ matrix.shard }}/4)
         env:
