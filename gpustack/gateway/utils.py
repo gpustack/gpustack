@@ -860,7 +860,10 @@ async def ensure_mcp_bridge(
     # Merge against the latest snapshot. Lock one attempt so another writer
     # can make progress during retry backoff.
     key = (asyncio.get_running_loop(), namespace, mcp_bridge_name)
-    lock = _mcp_bridge_locks.setdefault(key, asyncio.Lock())
+    lock = _mcp_bridge_locks.get(key)
+    if lock is None:
+        lock = asyncio.Lock()
+        _mcp_bridge_locks[key] = lock
     async with lock, asyncio.timeout(_MCP_BRIDGE_ATTEMPT_TIMEOUT):
         existing_bridge = None
         try:
