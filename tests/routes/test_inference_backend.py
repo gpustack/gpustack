@@ -1498,3 +1498,185 @@ async def test_a_catalog_version_put_twice_stays_accepted(monkeypatch, from_yaml
     await put({"0.34.0": {"image_name": "vllm:0.34"}})
 
     assert update.await_count == 2
+
+
+def _worker_with_gpu_types(*gpu_types: str, has_status: bool = True):
+    from types import SimpleNamespace
+
+    if not has_status:
+        return SimpleNamespace(status=None)
+    return SimpleNamespace(
+        status=SimpleNamespace(
+            gpu_devices=[
+                SimpleNamespace(type=gpu_type, vendor=None, arch_family=None)
+                for gpu_type in gpu_types
+            ]
+        )
+    )
+
+
+@pytest.mark.asyncio
+async def test_list_backend_configs_filters_custom_backend_versions_by_cluster_gpu_types(
+    monkeypatch,
+):
+    custom_backend = InferenceBackend(
+        id=101,
+        backend_name="my-custom-vllm",
+        is_built_in=False,
+        enabled=True,
+        backend_source=BackendSourceEnum.CUSTOM,
+        default_version="v1-cann",
+        version_configs=VersionConfigDict(
+            root={
+                "v1-cuda": VersionConfig(
+                    image_name="custom/vllm:cuda", custom_framework="cuda"
+                ),
+                "v1-rocm": VersionConfig(
+                    image_name="custom/vllm:rocm", custom_framework="rocm"
+                ),
+                "v1-cann": VersionConfig(
+                    image_name="custom/vllm:cann", custom_framework="cann"
+                ),
+                "v1-cpu": VersionConfig(
+                    image_name="custom/vllm:cpu", custom_framework="cpu"
+                ),
+                "v1-generic": VersionConfig(image_name="custom/vllm:generic"),
+            }
+        ),
+    )
+    monkeypatch.setattr(
+        ib_route,
+        "_fetch_visible_backend_rows",
+        AsyncMock(return_value=[custom_backend]),
+    )
+    monkeypatch.setattr(
+        Worker,
+        "all_by_fields",
+        AsyncMock(return_value=[_worker_with_gpu_types("cuda")]),
+    )
+    monkeypatch.setattr(RunnerOverrideEntry, "all", AsyncMock(return_value=[]))
+
+    response = await ib_route.list_backend_configs(MagicMock(), None)
+    item = next(
+        entry for entry in response.items if entry.backend_name == "my-custom-vllm"
+    )
+    assert [v.version for v in item.versions] == ["v1-cuda", "v1-cpu", "v1-generic"]
+    assert item.default_version == "v1-cuda"
+
+
+@pytest.mark.asyncio
+async def test_list_backend_configs_filters_custom_versions_on_builtin_backend(
+    monkeypatch,
+):
+    vllm = InferenceBackend(
+        id=1,
+        backend_name="vLLM",
+        is_built_in=True,
+        enabled=True,
+        backend_source=BackendSourceEnum.BUILT_IN,
+        default_version="0.11.0-rocm-custom",
+        version_configs=VersionConfigDict(
+            root={
+                "0.11.0-cuda-custom": VersionConfig(
+                    image_name="custom/vllm:0.11.0-cuda", custom_framework="cuda"
+                ),
+                "0.11.0-rocm-custom": VersionConfig(
+                    image_name="custom/vllm:0.11.0-rocm", custom_framework="rocm"
+                ),
+                "0.11.0-cann-custom": VersionConfig(
+                    image_name="custom/vllm:0.11.0-cann", custom_framework="cann"
+                ),
+            }
+        ),
+    )
+    monkeypatch.setattr(
+        ib_route, "_fetch_visible_backend_rows", AsyncMock(return_value=[vllm])
+    )
+    monkeypatch.setattr(
+        Worker,
+        "all_by_fields",
+        AsyncMock(return_value=[_worker_with_gpu_types("cuda")]),
+    )
+    monkeypatch.setattr(RunnerOverrideEntry, "all", AsyncMock(return_value=[]))
+    monkeypatch.setattr(
+        ib_route,
+        "merge_list_runners",
+        lambda *_args, **_kwargs: (
+            {},
+            VersionConfigDict(
+                root={"0.11.0": VersionConfig(built_in_frameworks=["cuda"])}
+            ),
+            "0.11.0",
+        ),
+    )
+
+    response = await ib_route.list_backend_configs(MagicMock(), None)
+    item = next(entry for entry in response.items if entry.backend_name == "vLLM")
+    assert [v.version for v in item.versions] == ["0.11.0-cuda-custom", "0.11.0"]
+    assert item.default_version == "0.11.0"
+
+
+@pytest.mark.asyncio
+async def test_list_backend_configs_mixed_cluster_and_cpu_only_filtering(monkeypatch):
+    community = InferenceBackend(
+        id=102,
+        backend_name="community-multi",
+        is_built_in=False,
+        enabled=True,
+        backend_source=BackendSourceEnum.COMMUNITY,
+        version_configs=VersionConfigDict(
+            root={
+                "v-cuda": VersionConfig(image_name="img:cuda", custom_framework="cuda"),
+                "v-rocm": VersionConfig(image_name="img:rocm", custom_framework="rocm"),
+                "v-cann": VersionConfig(
+                    image_name="img:cann", built_in_frameworks=["cann"]
+                ),
+                "v-cpu": VersionConfig(image_name="img:cpu", custom_framework="cpu"),
+            }
+        ),
+    )
+    monkeypatch.setattr(
+        ib_route, "_fetch_visible_backend_rows", AsyncMock(return_value=[community])
+    )
+    monkeypatch.setattr(RunnerOverrideEntry, "all", AsyncMock(return_value=[]))
+
+    # Mixed CUDA + ROCm cluster keeps cuda, rocm, and cpu; hides cann.
+    monkeypatch.setattr(
+        Worker,
+        "all_by_fields",
+        AsyncMock(
+            return_value=[
+                _worker_with_gpu_types("cuda"),
+                _worker_with_gpu_types("rocm"),
+            ]
+        ),
+    )
+    mixed = await ib_route.list_backend_configs(MagicMock(), None)
+    assert [v.version for v in mixed.items[0].versions] == [
+        "v-cuda",
+        "v-rocm",
+        "v-cpu",
+    ]
+
+    # CPU-only cluster keeps only cpu.
+    monkeypatch.setattr(
+        Worker,
+        "all_by_fields",
+        AsyncMock(return_value=[_worker_with_gpu_types()]),
+    )
+    cpu_only = await ib_route.list_backend_configs(MagicMock(), None)
+    assert [v.version for v in cpu_only.items[0].versions] == ["v-cpu"]
+
+    # Workers without reported status do not hide configured versions.
+    monkeypatch.setattr(
+        Worker,
+        "all_by_fields",
+        AsyncMock(return_value=[_worker_with_gpu_types(has_status=False)]),
+    )
+    unreported = await ib_route.list_backend_configs(MagicMock(), None)
+    assert [v.version for v in unreported.items[0].versions] == [
+        "v-cuda",
+        "v-rocm",
+        "v-cann",
+        "v-cpu",
+    ]
