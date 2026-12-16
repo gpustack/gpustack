@@ -835,7 +835,7 @@ async def test_rank_middleware_uses_selected_port(rank_instance):
 
     app = FastAPI()
     register_handlers(app)
-    app.middleware('http')(worker_proxy.set_port_from_model_name)
+    app.add_middleware(worker_proxy.WorkerProxyRoutingMiddleware)
     calls = []
 
     def get_port(instance_id, **kwargs):
@@ -1586,7 +1586,7 @@ async def test_component_middleware_carries_validated_target_through_existing_au
     register_handlers(app)
     app.state.token = 'worker-token'
     app.state.config = SimpleNamespace(token='registration-token')
-    app.middleware('http')(worker_proxy.set_port_from_model_name)
+    app.add_middleware(worker_proxy.WorkerProxyRoutingMiddleware)
     getter = MagicMock(side_effect=manager.get_instance_endpoint_by_model_instance_id)
     app.state.get_instance_endpoint_by_model_instance_id = getter
     forwards = []
@@ -1683,7 +1683,7 @@ async def test_component_middleware_does_not_forward_unavailable_default_smg(
     instance.distributed_servers.workloads[1].component.ready = False
     app = FastAPI()
     register_handlers(app)
-    app.middleware('http')(worker_proxy.set_port_from_model_name)
+    app.add_middleware(worker_proxy.WorkerProxyRoutingMiddleware)
     app.state.get_instance_endpoint_by_model_instance_id = (
         manager.get_instance_endpoint_by_model_instance_id
     )
@@ -1847,7 +1847,7 @@ async def test_removed_engine_rank_route_does_not_forward_during_smg_recovery(
         app.state.get_instance_endpoint_by_model_instance_id = (
             manager.get_instance_endpoint_by_model_instance_id
         )
-        app.middleware('http')(worker_proxy.set_port_from_model_name)
+        app.add_middleware(worker_proxy.WorkerProxyRoutingMiddleware)
         async with ClientSession() as upstream:
             app.state.http_client = app.state.http_client_no_proxy = upstream
             async with AsyncClient(
@@ -1931,7 +1931,7 @@ async def test_rank_middleware_reports_unsynchronized_watch_as_503():
     from gpustack.api.exceptions import ServiceUnavailableException
 
     app = FastAPI()
-    app.middleware('http')(worker_proxy.set_port_from_model_name)
+    app.add_middleware(worker_proxy.WorkerProxyRoutingMiddleware)
     app.state.get_instance_endpoint_by_model_instance_id = MagicMock(
         side_effect=ServiceUnavailableException(message='Routing cache unavailable')
     )
@@ -2100,3 +2100,76 @@ def test_hybrid_getter_checks_watch_worker_and_local_fences(hybrid_instance, cha
         )
         is None
     )
+
+
+@pytest.mark.asyncio
+async def test_worker_proxy_routing_middleware_passthrough_without_header():
+    from unittest.mock import AsyncMock
+
+    observed_send = None
+
+    async def inner(scope, receive, send):
+        nonlocal observed_send
+        observed_send = send
+
+    async def send(message):
+        pass
+
+    app = worker_proxy.WorkerProxyRoutingMiddleware(inner)
+    scope = {"type": "http", "method": "GET", "path": "/healthz", "headers": []}
+    await app(scope, AsyncMock(), send)
+
+    assert observed_send is send
+    assert scope["path"] == "/healthz"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("header_value", "endpoint", "expected_status", "expected_port"),
+    [
+        (
+            "model-1-7.static",
+            {"model_id": 1, "instance_id": 7, "worker_id": 1, "port": 40007},
+            200,
+            "40007",
+        ),
+        ("model-1-99.static", None, 404, None),
+        ("not-a-valid-target", None, 404, None),
+    ],
+)
+async def test_worker_proxy_routing_middleware_resolves_target(
+    header_value, endpoint, expected_status, expected_port
+):
+    from unittest.mock import Mock
+    from gpustack.gateway.utils import router_header_key
+    from gpustack.worker.serve_manager import ModelInstanceEndpoint
+
+    resolved = ModelInstanceEndpoint(**endpoint) if endpoint is not None else None
+    app = FastAPI()
+    app.add_middleware(worker_proxy.WorkerProxyRoutingMiddleware)
+    app.state.get_instance_endpoint_by_model_instance_id = Mock(return_value=resolved)
+
+    @app.post("/proxy/v1/chat/completions")
+    async def target(request: Request):
+        return {
+            "port": request.state.x_target_port,
+            "instance_id": request.state.x_target_instance_id,
+            "endpoint_port": request.state.model_instance_endpoint.port,
+        }
+
+    async with AsyncClient(
+        transport=ASGITransport(app=app), base_url="http://worker"
+    ) as client:
+        response = await client.post(
+            "/v1/chat/completions", headers={router_header_key: header_value}
+        )
+
+    assert response.status_code == expected_status
+    if expected_status == 200:
+        assert response.json() == {
+            "port": expected_port,
+            "instance_id": 7,
+            "endpoint_port": 40007,
+        }
+    else:
+        assert response.json()["code"] == 404
