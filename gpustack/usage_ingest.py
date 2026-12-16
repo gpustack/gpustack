@@ -87,9 +87,18 @@ def create_usage_ingest_app(cfg: Config) -> FastAPI:
             except Exception:
                 logger.exception("Gateway metrics flush loop failed on shutdown")
             # Reports accepted before shutdown are already acknowledged to the
-            # gateway, which will not send them again; write them out.
+            # gateway, which will not send them again; write them out, within
+            # the same bound as the loop above for the same reason.
             try:
-                await flush_gateway_metrics()
+                await asyncio.wait_for(
+                    flush_gateway_metrics(), timeout=_SHUTDOWN_FLUSH_TIMEOUT_SECONDS
+                )
+            except asyncio.TimeoutError:
+                logger.error(
+                    "Final gateway metrics flush did not finish within %s "
+                    "seconds of shutdown; abandoning it.",
+                    _SHUTDOWN_FLUSH_TIMEOUT_SECONDS,
+                )
             except Exception:
                 logger.exception("Error flushing gateway metrics on shutdown")
             async with gateway_buffers_lock:

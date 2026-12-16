@@ -124,11 +124,10 @@ async def test_shutdown_does_not_wait_forever_for_a_wedged_flush(
     calls = []
 
     async def wedged_flush():
-        # Only the periodic flush wedges; the final one returns.
+        # Every flush wedges, the final one included: neither may hang shutdown.
         calls.append(1)
-        if len(calls) == 1:
-            writing.set()
-            await asyncio.Event().wait()
+        writing.set()
+        await asyncio.Event().wait()
 
     monkeypatch.setattr("gpustack.usage_ingest.flush_gateway_metrics", wedged_flush)
     app = create_usage_ingest_app(config)
@@ -137,7 +136,8 @@ async def test_shutdown_does_not_wait_forever_for_a_wedged_flush(
         async with app.router.lifespan_context(app):
             await writing.wait()
 
-    assert "did not finish within" in caplog.text
+    assert "Gateway metrics flush did not finish within" in caplog.text
+    assert "Final gateway metrics flush did not finish within" in caplog.text
 
 
 @pytest.mark.asyncio

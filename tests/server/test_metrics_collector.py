@@ -442,10 +442,11 @@ def _lock_session(dialect: str) -> MagicMock:
     # would be a coroutine.
     session.execute.return_value = MagicMock()
     session.execute.return_value.scalar.return_value = 1
+    session.rollback = AsyncMock()
     return session
 
 
-def _mysql_engine(acquired: int = 1) -> MagicMock:
+def _engine(dialect: str, acquired: int = 1) -> SimpleNamespace:
     connection = MagicMock()
     connection.execute = AsyncMock()
     connection.execute.return_value = MagicMock()
@@ -453,52 +454,65 @@ def _mysql_engine(acquired: int = 1) -> MagicMock:
     connection.close = AsyncMock()
     connection.invalidate = AsyncMock()
     engine = MagicMock()
+    engine.dialect.name = dialect
     engine.connect = AsyncMock(return_value=connection)
     return SimpleNamespace(engine=engine, connection=connection)
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("dialect", "lock_statement"),
-    [("postgresql", "pg_advisory_xact_lock"), ("mysql", "GET_LOCK"), ("sqlite", None)],
+    ("dialect", "engine_needed"),
+    [("mysql", True), ("postgresql", False), ("sqlite", False)],
 )
-async def test_rollup_write_lock_follows_the_dialect(
-    dialect, lock_statement, monkeypatch
+async def test_mysql_rollup_lock_needs_a_dedicated_connection(
+    dialect, engine_needed, monkeypatch
 ):
-    """The lock that serializes rollup upserts across processes is a named
-    database lock where the dialect has one and nothing where it has not."""
+    """MySQL's named lock belongs to a connection, so it is taken on one the
+    caller keeps; other dialects never open a second connection."""
     from gpustack.server import metrics_collector as mc
 
-    mysql = _mysql_engine()
-    monkeypatch.setattr(mc.db, "engine", mysql.engine)
-    session = _lock_session(dialect)
+    fake = _engine("mysql")
+    monkeypatch.setattr(mc.db, "engine", fake.engine if engine_needed else None)
+    if not engine_needed:
+        monkeypatch.setattr(mc.db, "engine", _engine(dialect).engine)
 
-    lock_connection = await mc._acquire_rollup_lock(session)
-    await mc._release_rollup_lock(lock_connection)
+    assert await mc.acquire_mysql_rollup_lock(False) is None
+    fake.engine.connect.assert_not_awaited()
 
-    session_sql = [str(call.args[0]) for call in session.execute.await_args_list]
-    if dialect == "postgresql":
-        # Transaction-scoped: nothing to release, the session ran the lock.
-        assert lock_connection is None
-        assert len(session_sql) == 1 and lock_statement in session_sql[0]
-    elif dialect == "mysql":
-        # Connection-scoped: taken and released on one dedicated connection,
-        # never on the session's pooled one.
-        assert lock_connection is mysql.connection
-        assert session_sql == []
+    lock_connection = await mc.acquire_mysql_rollup_lock(True)
+    await mc.release_rollup_lock(lock_connection)
+
+    if dialect == "mysql":
+        # Taken and released on that one connection, then retired.
+        assert lock_connection is fake.connection
         lock_sql = [
-            str(call.args[0]) for call in mysql.connection.execute.await_args_list
+            str(call.args[0]) for call in fake.connection.execute.await_args_list
         ]
         assert [s.split("(")[0].strip() for s in lock_sql] == [
             "SELECT GET_LOCK",
             "SELECT RELEASE_LOCK",
         ]
-        mysql.connection.invalidate.assert_awaited_once()
-        mysql.connection.close.assert_awaited_once()
+        fake.connection.invalidate.assert_awaited_once()
+        fake.connection.close.assert_awaited_once()
     else:
         assert lock_connection is None
-        assert session_sql == []
-        mysql.engine.connect.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_session_rollup_lock_follows_the_dialect():
+    """The transaction-scoped advisory lock runs on the flush session for
+    PostgreSQL and openGauss, and nowhere else."""
+    from gpustack.server import metrics_collector as mc
+
+    postgres = _lock_session("postgresql")
+    await mc.acquire_session_rollup_lock(postgres)
+    sql = [str(call.args[0]) for call in postgres.execute.await_args_list]
+    assert len(sql) == 1 and "pg_advisory_xact_lock" in sql[0]
+
+    for dialect in ("mysql", "sqlite"):
+        session = _lock_session(dialect)
+        await mc.acquire_session_rollup_lock(session)
+        session.execute.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -509,29 +523,41 @@ async def test_contended_rollup_lock_fails_the_flush_instead_of_skipping_it(
     closes, so a timeout must surface to the caller, which re-buffers."""
     from gpustack.server import metrics_collector as mc
 
-    mysql = _mysql_engine(acquired=0)
-    monkeypatch.setattr(mc.db, "engine", mysql.engine)
+    fake = _engine("mysql", acquired=0)
+    monkeypatch.setattr(mc.db, "engine", fake.engine)
 
     with pytest.raises(mc.RollupLockContendedError, match="timed out"):
-        await mc._acquire_rollup_lock(_lock_session("mysql"))
-    mysql.connection.close.assert_awaited_once()
+        await mc.acquire_mysql_rollup_lock(True)
+    fake.connection.close.assert_awaited_once()
 
 
 @pytest.mark.asyncio
-async def test_rollup_lock_missing_function_degrades_to_a_warning(caplog, monkeypatch):
+@pytest.mark.parametrize("dialect", ["mysql", "postgresql"])
+async def test_rollup_lock_missing_function_degrades_to_a_warning(
+    dialect, caplog, monkeypatch
+):
     """A database without the named-lock function must keep metering with the
     row lock alone rather than fail every flush."""
     from gpustack.server import metrics_collector as mc
 
-    mysql = _mysql_engine()
-    mysql.connection.execute.side_effect = RuntimeError("Unknown function GET_LOCK")
-    monkeypatch.setattr(mc.db, "engine", mysql.engine)
-
     with caplog.at_level("WARNING", logger="gpustack.server.metrics_collector"):
-        assert await mc._acquire_rollup_lock(_lock_session("mysql")) is None
+        if dialect == "mysql":
+            fake = _engine("mysql")
+            fake.connection.execute.side_effect = RuntimeError(
+                "Unknown function GET_LOCK"
+            )
+            monkeypatch.setattr(mc.db, "engine", fake.engine)
+            assert await mc.acquire_mysql_rollup_lock(True) is None
+            fake.connection.close.assert_awaited_once()
+        else:
+            session = _lock_session("postgresql")
+            session.execute.side_effect = RuntimeError("unrecognized function")
+            await mc.acquire_session_rollup_lock(session)
+            # The rejected statement aborted the transaction; the flush that
+            # follows cannot run inside it.
+            session.rollback.assert_awaited_once()
 
     assert "flushing without it" in caplog.text
-    mysql.connection.close.assert_awaited_once()
 
 
 def test_accumulate_different_keys():
@@ -980,7 +1006,7 @@ def test_store_usage_metrics_loads_lora_base_model_by_id(monkeypatch):
 
     monkeypatch.setattr(
         "gpustack.server.metrics_collector.async_session",
-        lambda: _FakeSession(),
+        lambda bind=None: _FakeSession(),
     )
 
     model_query = AsyncMock(return_value=[])

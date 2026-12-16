@@ -1114,3 +1114,27 @@ def test_usage_ingest_port_conflicting_with_api_port_is_rejected(tmp_path):
 
     with pytest.raises(Exception, match="30081 is already used by gpustack"):
         prerun.ports_for_services(cfg)
+
+
+@pytest.mark.parametrize(
+    ("services", "expected"),
+    [
+        (["usage-ingest", "postgres"], True),
+        (["usage-ingest"], False),
+        (["postgres"], False),
+    ],
+)
+def test_usage_ingest_stops_before_bundled_postgres_only_when_both_run(
+    tmp_path, services, expected
+):
+    """s6 stops a service before its dependencies, so depending on PostgreSQL
+    keeps the database up for the last flush. With an external database the
+    dependency must be absent, or s6 would start the bundled one."""
+    s6_base = tmp_path / "s6-rc.d"
+    marker = s6_base / "usage-ingest" / "dependencies.d" / "postgres"
+    marker.parent.mkdir(parents=True)
+    marker.touch()
+
+    prerun.prepare_s6_overlay(services, [], s6_base)
+
+    assert marker.exists() is expected
