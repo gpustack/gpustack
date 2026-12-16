@@ -138,6 +138,11 @@ transition. Useful for explaining why a number looks the way it does.
 Filters: **date range**, **resource type** (GPU Instance / Storage), **event type**, and a fuzzy
 **resource name** search.
 
+`GET /v2/usage/resource-events` starts at `page=1` and defaults to `perPage=50`.
+The API returns HTTP 422 if `page` is below 1 or `perPage` is outside 1–10,000.
+If your client previously requested more than 10,000 events at once, set `perPage=10000`
+and increment `page` up to `pagination.totalPage`.
+
 ## Timezone
 
 All dates and times on the Usage page — trend buckets, **Last Active**, and resource-event
