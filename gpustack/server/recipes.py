@@ -20,7 +20,7 @@ import hashlib
 import logging
 import os
 import re
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from dataclasses import dataclass, field
 from datetime import date
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
@@ -135,6 +135,8 @@ _SPEC_OWN_FIELDS = {
     "backend_version",
     "backend_parameters",
     "env",
+    "roles",
+    "disaggregation",
     "owner_principal_id",
     "cluster_id",
     "ready_replicas",
@@ -192,6 +194,7 @@ class RecipeIndex:
             if index._id_taken(rid, model_set.name):
                 continue
             recipe = catalog_recipe(model_set, source_type, source_name)
+            all_specs = len(recipe.variants) == len(model_set.specs)
             # A set of ModelScope ids among Hugging Face ones deploys the
             # upstream recipes from ModelScope too.
             from_modelscope = not modelscope and only_modelscope([model_set])
@@ -203,8 +206,7 @@ class RecipeIndex:
                     candidate = on_modelscope(candidate)
                 if candidate is not None:
                     join_upstream(recipe, candidate)
-            index._add_recipe(rid, recipe)
-            index.model_sets[model_set.name] = rid
+            index._add_catalog_recipe(rid, recipe, all_specs)
 
         for recipe in sorted(
             (r for r in upstream if r.name not in joined),
@@ -217,6 +219,15 @@ class RecipeIndex:
             index._add_recipe(rid, recipe)
             index.upstream_only.append(rid)
         return index
+
+    def _add_catalog_recipe(self, rid: str, recipe: Recipe, all_specs: bool) -> None:
+        if not recipe.variants:
+            return
+        self._add_recipe(rid, recipe)
+        # A card has one deployment entry point. Keep the complete spec list
+        # accessible when only some configurations can be offered as recipes.
+        if all_specs:
+            self.model_sets[recipe.name] = rid
 
     def _id_taken(self, rid: str, name: str) -> bool:
         existing = self.recipes.get(rid)
@@ -436,9 +447,14 @@ def _slug(*parts: Optional[str]) -> str:
 
 def catalog_variant(
     spec: ModelSpec, verification: RecipeVerificationEnum, origin: RecipeOrigin
-) -> RecipeVariant:
+) -> Optional[RecipeVariant]:
     """A catalog spec as a variant: its hardware is its GPU filters, and a
     version it names is the one version it accepts."""
+    # Catalog roles can replace launch settings and specify placement.
+    # Recipe roles add arguments to a shared backend and cannot preserve
+    # those semantics. Let the catalog deploy the original spec intact.
+    if spec.roles or spec.disaggregation:
+        return None
     # Stored catalog specs are normalized with every field written out, so
     # what the spec sets is what differs from the defaults.
     deployment = spec.model_dump(exclude_defaults=True, exclude=_SPEC_OWN_FIELDS)
@@ -482,6 +498,8 @@ def catalog_recipe(
         if not spec.model_source_key:
             continue
         variant = catalog_variant(spec, verification, origin)
+        if variant is None:
+            continue
         taken = {v.name for v in variants}
         base, n = variant.name, 2
         while variant.name in taken:
@@ -987,15 +1005,18 @@ def _stores_modelslim(recipe: Recipe) -> bool:
     return any(k and k.startswith(f"{MODELSLIM}:") for k in keys)
 
 
+def _stored_quantization(
+    variant: RecipeVariant, keys: Dict[str, Optional[str]]
+) -> Optional[str]:
+    # A catalog spec can inherit the checkpoint format from a joined recipe.
+    return variant.quantization_key or keys.get(model_key(variant.repo_id))
+
+
 def variants_for_repo(recipe: Recipe, repo_id: str) -> List[str]:
     """The variants offered for a checkpoint the recipe lists: those written
     for it, then the recipe's others of its quantization, as it is the same
     model stored the same way and the model source is never replaced."""
     keys = {model_key(m.repo_id): m.quantization_key for m in recipe.models}
-
-    # A catalog spec's is its checkpoint's, read when an upstream recipe joins.
-    def stored(v: RecipeVariant) -> Optional[str]:
-        return v.quantization_key or keys.get(model_key(v.repo_id))
 
     repo = model_key(repo_id)
     aliases = {repo}
@@ -1003,13 +1024,20 @@ def variants_for_repo(recipe: Recipe, repo_id: str) -> List[str]:
         if repo in pair:
             aliases.update(pair)
     own = [v for v in recipe.variants if model_key(v.repo_id) in aliases]
-    key = keys.get(repo) or next((stored(v) for v in own if stored(v)), None)
-    alike = [v for v in recipe.variants if key and v not in own and stored(v) == key]
+    key = keys.get(repo) or next(
+        (k for v in own if (k := _stored_quantization(v, keys))), None
+    )
+    alike = [
+        v
+        for v in recipe.variants
+        if key and v not in own and _stored_quantization(v, keys) == key
+    ]
     return [v.name for v in own + alike]
 
 
 def variants_for_quantization(recipe: Recipe, key: str) -> List[str]:
-    return [v.name for v in recipe.variants if v.quantization_key == key]
+    keys = {model_key(m.repo_id): m.quantization_key for m in recipe.models}
+    return [v.name for v in recipe.variants if _stored_quantization(v, keys) == key]
 
 
 async def identify(
@@ -1128,18 +1156,24 @@ def declared_vendors(variant: RecipeVariant) -> List[str]:
     return []
 
 
-def shape_matches(hardware: RecipeHardware, workers: List[Worker]) -> bool:
+def shape_matches(
+    hardware: RecipeHardware,
+    workers: List[Worker],
+    requirements: Optional[List[Tuple[int, int]]] = None,
+) -> bool:
     """Whether as many workers as the variant spans each carry the card, and
     as many of them as it was written for. Counted over the workers' cards, not
     their free ones: the fit describes the hardware, and what is in use now
     changes by the minute."""
-    fitting = sum(
-        1
+    counts = [
+        sum(gpu_matches(hardware, gpu) for gpu in worker_gpus(worker))
         for worker in workers
-        if sum(1 for gpu in worker_gpus(worker) if gpu_matches(hardware, gpu))
-        >= hardware.gpu_count
+    ]
+    requirements = requirements or [(hardware.gpu_count, hardware.worker_count)]
+    return all(
+        sum(count >= cards for count in counts) >= required
+        for cards, required in requirements
     )
-    return fitting >= hardware.worker_count
 
 
 def spanned_workers(variant: RecipeVariant) -> int:
@@ -1153,6 +1187,33 @@ def spanned_workers(variant: RecipeVariant) -> int:
             or 1
         )
     return 1
+
+
+def _worker_requirements(variant: RecipeVariant) -> List[Tuple[int, int]]:
+    """Minimum cards per worker and the number of workers needing at least that many."""
+    hardware = variant.hardware
+    if not variant.disaggregation:
+        return [(hardware.gpu_count, hardware.worker_count)] if hardware else []
+
+    counts = Counter()
+    for role in variant.disaggregation.members:
+        counts[role.gpu_count] += role.worker_count * role.replicas
+    # An explicit group layout can put both roles on the same worker.
+    # Use per-role counts only when the hardware summarizes distinct workers.
+    if hardware and (
+        hardware.worker_count != sum(counts.values())
+        or hardware.gpu_count != max(counts, default=0)
+    ):
+        return [(hardware.gpu_count, hardware.worker_count)]
+
+    # A worker needed for eight GPUs also counts towards the two-GPU
+    # threshold. Cumulative demand prevents counting that worker twice.
+    required = 0
+    thresholds = []
+    for cards in sorted(counts, reverse=True):
+        required += counts[cards]
+        thresholds.append((cards, required))
+    return thresholds
 
 
 def preference(
@@ -1325,15 +1386,10 @@ def candidate_gpus(
     ]
 
 
-def vendor_worker_vram(variant: RecipeVariant, workers: List[Worker]) -> List[int]:
-    """Each worker's GPU memory, in bytes, on the cards of a variant's vendors
-    one replica takes there, largest first: the variant's card count of them,
-    its largest, where it declares one. Workers with fewer of the cards than
-    that, or none, are left out: a launch sized for eight cards cannot run on
-    one."""
+def _worker_memory(variant: RecipeVariant, workers: List[Worker]) -> List[List[int]]:
+    """Memory per card on each worker of an eligible vendor, largest first."""
     vendors = declared_vendors(variant)
-    per_worker = variant.hardware.gpu_count if variant.hardware else None
-    totals: List[int] = []
+    available = []
     for worker in workers:
         memory = sorted(
             (
@@ -1343,22 +1399,29 @@ def vendor_worker_vram(variant: RecipeVariant, workers: List[Worker]) -> List[in
             ),
             reverse=True,
         )
-        if per_worker:
-            if len(memory) < per_worker:
-                continue
-            memory = memory[:per_worker]
-        if sum(memory):
-            totals.append(sum(memory))
-    return sorted(totals, reverse=True)
+        if memory and memory[0]:
+            available.append(memory)
+    return available
 
 
 def largest_worker_vram_gb(variant: RecipeVariant, workers: List[Worker]) -> int:
     """The GPU memory, in GB, of the cluster's best-equipped workers on the
     cards of a variant's vendors, as many as one replica spans: what it can
     take at most."""
-    return sum(vendor_worker_vram(variant, workers)[: spanned_workers(variant)]) // (
-        1024**3
-    )
+    memory = _worker_memory(variant, workers)
+    requirements = _worker_requirements(variant)
+    if not requirements:
+        return max(map(sum, memory), default=0) // (1024**3)
+    # For roles taking two and eight cards, count the first two cards on
+    # both workers and the next six on one. The best workers for each range
+    # give an upper bound. Actual placement belongs to the scheduler.
+    total = 0
+    previous = 0
+    for cards, required in reversed(requirements):
+        sizes = [sum(row[previous:cards]) for row in memory if len(row) >= cards]
+        total += sum(sorted(sizes, reverse=True)[:required])
+        previous = cards
+    return total // (1024**3)
 
 
 def declared_hardware_met(variant: RecipeVariant, workers: List[Worker]) -> bool:
@@ -1367,7 +1430,7 @@ def declared_hardware_met(variant: RecipeVariant, workers: List[Worker]) -> bool
     its own, so one card's vendor and another's compute capability do not add
     up to a match). A variant declaring neither is met by any cluster."""
     if variant.hardware:
-        return shape_matches(variant.hardware, workers)
+        return shape_matches(variant.hardware, workers, _worker_requirements(variant))
     if variant.gpu_filters:
         # Only the filters are read; a spec without a model need not validate.
         spec = ModelSpec.model_construct(gpu_filters=variant.gpu_filters)
@@ -1412,31 +1475,30 @@ def static_fit(
             missing_vendors=vendors,
         )
     spans = spanned_workers(variant)
-    # A variant written for a card count runs on as many of its vendor's
-    # cards on each worker it spans, whichever model they are.
-    if variant.hardware or spans > 1:
-        equipped = len(vendor_worker_vram(variant, workers))
-        if equipped < spans:
-            per_worker = variant.hardware.gpu_count if variant.hardware else None
-            cards = f"{' or '.join(vendors) or 'any'} accelerators"
-            if per_worker:
-                cards = f"{per_worker} {cards}"
+    memory = _worker_memory(variant, workers)
+    for per_worker, required_workers in _worker_requirements(variant):
+        equipped = sum(len(row) >= per_worker for row in memory)
+        if equipped < required_workers:
+            cards = f"{per_worker} {' or '.join(vendors) or 'any'} accelerators"
             return _StaticFit(
                 RecipeFitEnum.INCOMPATIBLE,
                 messages=[
-                    f"Needs {cards} on each of {spans} workers; the cluster "
+                    f"Needs {cards} on each of {required_workers} workers; the cluster "
                     f"has {equipped} such workers."
                 ],
-                required_workers=spans,
+                required_workers=required_workers,
                 available_workers=equipped,
                 gpus_per_worker=per_worker,
             )
-    # Upstream's size of a variant is taken at its word: no workers with less
-    # memory run it, whatever else fits. Prefill and decode each load the
-    # model.
-    available = largest_worker_vram_gb(variant, workers)
-    members = len(variant.disaggregation.members) if variant.disaggregation else 1
+    # Each prefill and decode replica loads the model once, even when that
+    # replica spans several workers. The router loads no weights.
+    members = (
+        sum(role.replicas for role in variant.disaggregation.members)
+        if variant.disaggregation
+        else 1
+    )
     required = (variant.vram_gb or 0) * members
+    available = largest_worker_vram_gb(variant, workers) if required else 0
     if required and required > available:
         largest = (
             "the largest worker has"
@@ -1710,11 +1772,10 @@ async def evaluate_recipe(
             continue
         missing = modelscope_gaps(recipe, launched_parameters(recipe, variant))
         if missing:
-            statics[variant.name] = _StaticFit(
-                RecipeFitEnum.INCOMPATIBLE,
-                messages=[f"ModelScope has no copy of {', '.join(missing)}."],
-                missing_modelscope=missing,
-            )
+            static = statics[variant.name]
+            static.fit = RecipeFitEnum.INCOMPATIBLE
+            static.messages.append(f"ModelScope has no copy of {', '.join(missing)}.")
+            static.missing_modelscope = missing
 
     response = RecipeEvaluateResponse()
     for name in _unique(v.backend for v in variants):

@@ -443,6 +443,54 @@ def test_a_catalog_model_is_identified_by_its_upstream_checkpoints_fingerprint()
     assert index.by_fingerprint[FINGERPRINT] == [rid]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("quantization, offered", [(None, True), ("fp8", False)])
+async def test_fingerprint_matches_use_the_catalog_checkpoints_quantization(
+    monkeypatch, quantization, offered
+):
+    index = service.RecipeIndex.build(
+        [RECIPE], [(model_set(), SourceTypeEnum.BUILTIN, "")]
+    )
+    config = dict(CONFIG)
+    if quantization:
+        config["quantization_config"] = {"quant_method": quantization}
+    monkeypatch.setattr(service, "load_recipe_index", AsyncMock(return_value=index))
+    monkeypatch.setattr(service, "read_model_file", AsyncMock(return_value=config))
+    source = ModelSource(source="local_path", local_path="/models/copy")
+    (match,) = (await service.identify(None, source, [])).matches
+    assert match.matched_by == RecipeMatchedByEnum.FINGERPRINT
+    assert ("catalog-standard-bf16-vllm" in match.variants) is offered
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mixed", [False, True])
+async def test_role_based_catalog_cards_keep_their_spec_deployment(monkeypatch, mixed):
+    spec = model_set().specs[0]
+    pd = ModelSpec(
+        source="huggingface",
+        huggingface_repo_id="org/New-8B",
+        backend="vLLM",
+        mode="throughput",
+        roles=[{"name": name} for name in ("prefill", "decode", "router")],
+        disaggregation={"mode": "vllm-nixl"},
+    )
+    grouped = model_set(specs=[pd, spec] if mixed else [pd])
+    ordinary = model_set("Other", specs=[dict(source="local_path", local_path="/x")])
+    index = service.RecipeIndex.build(
+        [RECIPE], [(m, SourceTypeEnum.BUILTIN, "") for m in (grouped, ordinary)]
+    )
+    monkeypatch.setattr(service, "load_recipe_index", AsyncMock(return_value=index))
+    cards = await service.catalog_with_recipes(
+        None,
+        [ModelSetPublic(id=1, name=grouped.name), ModelSetPublic(id=2, name="Other")],
+    )
+    assert {card.id: card.recipe_id for card in cards} == {1: None, 2: "other"}
+    names = [v.name for v in index.recipes["new-8b"].variants]
+    assert names == [v.name for v in RECIPE.variants] + (
+        ["catalog-standard-bf16-vllm"] if mixed else []
+    )
+
+
 @pytest.mark.parametrize("name", ["New-8B", "new-8b"])
 def test_a_custom_recipe_named_as_a_catalog_model_joins_its_card(name):
     mine = Recipe(
@@ -657,7 +705,16 @@ def test_a_variant_already_on_modelscope_renders_unchanged():
 
 
 @pytest.mark.asyncio
-async def test_a_variant_downloading_what_modelscope_lacks_does_not_fit_from_it():
+@pytest.mark.parametrize(
+    "worker, missing_vendors, version",
+    [
+        (linux_nvidia_26_H200_141gx8, [], "0.5.9"),
+        (linux_ascend_1_910b_64gx8, ["nvidia"], None),
+    ],
+)
+async def test_modelscope_gaps_preserve_static_diagnostics_and_version(
+    worker, missing_vendors, version
+):
     recipe = Recipe(
         **{
             **ON_MODELSCOPE.model_dump(),
@@ -679,7 +736,7 @@ async def test_a_variant_downloading_what_modelscope_lacks_does_not_fit_from_it(
         None,
         recipe,
         ModelSource(source=SourceEnum.MODEL_SCOPE, model_scope_model_id="OrgCN/X"),
-        [linux_nvidia_26_H200_141gx8()],
+        [worker()],
         CUDA_VERSIONS,
         backend="SGLang",
         quick=True,
@@ -688,6 +745,9 @@ async def test_a_variant_downloading_what_modelscope_lacks_does_not_fit_from_it(
     (fit,) = response.variants
     assert fit.fit == RecipeFitEnum.INCOMPATIBLE
     assert fit.missing_modelscope == ["org/Gone"]
+    assert fit.backend_version == version
+    assert fit.missing_vendors == missing_vendors
+    assert len(fit.messages) == 1 + bool(missing_vendors)
 
 
 def _downloading_gone(where):
@@ -1370,6 +1430,70 @@ def test_a_disaggregated_variant_for_any_hardware_spans_its_roles_workers(
 ):
     pd = disaggregated_variant(prefill_workers, hardware=None)
     assert service.spanned_workers(pd) == spanned
+
+
+@pytest.mark.parametrize(
+    "counts, shortage",
+    [
+        ([1, 1, 1, 1], (8, 2, 0)),
+        ([8, 2, 2, 2], (8, 2, 1)),
+        ([8, 8, 2, 1], (2, 4, 3)),
+        ([2, 8, 2, 8], None),
+    ],
+)
+@pytest.mark.parametrize("named_hardware", [False, True])
+def test_pd_checks_each_roles_worker_and_replica_counts(
+    counts, shortage, named_hardware
+):
+    pd = disaggregated_variant(prefill_workers=2)
+    if named_hardware:
+        pd.hardware.worker_count = 4
+    else:
+        pd.hardware = None
+    decode = pd.disaggregation.members[1]
+    decode.gpu_count = 2
+    decode.replicas = 2
+    pd.disaggregation.roles.append(RecipeRole(name="router", replicas=2))
+    workers = []
+    for count in counts:
+        worker = linux_nvidia_26_H200_141gx8()
+        worker.status.gpu_devices = worker.status.gpu_devices[:count]
+        workers.append(worker)
+
+    result = service.static_fit(pd, workers, CUDA_VERSIONS)
+    if shortage:
+        assert result.fit == RecipeFitEnum.INCOMPATIBLE
+        assert (
+            result.gpus_per_worker,
+            result.required_workers,
+            result.available_workers,
+        ) == shortage
+    else:
+        assert result.fit == RecipeFitEnum.MATCHED
+
+
+def test_pd_roles_can_share_an_explicit_single_worker_layout():
+    pd = disaggregated_variant()
+    pd.hardware.worker_count = 1
+    for role in pd.disaggregation.members:
+        role.gpu_count = 4
+    result = service.static_fit(pd, [linux_nvidia_26_H200_141gx8()], CUDA_VERSIONS)
+    assert result.fit == RecipeFitEnum.MATCHED
+
+
+def test_pd_vram_counts_each_replica_and_its_own_cards():
+    pd = disaggregated_variant(hardware=None, vram_gb=600)
+    decode = pd.disaggregation.members[1]
+    decode.gpu_count = 2
+    decode.replicas = 2
+    workers = [linux_nvidia_26_H200_141gx8() for _ in range(3)]
+    for worker in workers:
+        for gpu in worker.status.gpu_devices:
+            gpu.memory.total = 100 * 1024**3
+    result = service.static_fit(pd, workers, CUDA_VERSIONS)
+    assert result.fit == RecipeFitEnum.INCOMPATIBLE
+    assert result.required_vram_gb == 1800
+    assert result.available_vram_gb == 1200
 
 
 def catalog_spec_variant(**spec):
