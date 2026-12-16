@@ -28,6 +28,7 @@ from gpustack.api.auth import (
     OIDC_STATE_COOKIE_NAME,
     SSO_LOGIN_COOKIE_NAME,
     authenticate_user,
+    authorize_login,
 )
 from gpustack.server.deps import CurrentUserDep, SessionDep
 from gpustack.server.passwords import change_password, is_password_change_required
@@ -640,6 +641,7 @@ async def saml_callback(request: Request, session: SessionDep):
         is_active=not config.external_auth_default_inactive,
     )
 
+    await authorize_login(request, session, user)
     await _sync_saml_groups_if_enabled(session, user, attributes, config)
 
     jwt_manager: JWTManager = request.app.state.jwt_manager
@@ -917,6 +919,7 @@ async def oidc_callback(request: Request, session: SessionDep):
         is_active=not config.external_auth_default_inactive,
     )
 
+    await authorize_login(request, session, user)
     await _sync_oidc_groups_if_enabled(session, user, user_data, config)
 
     jwt_manager: JWTManager = request.app.state.jwt_manager
@@ -1178,11 +1181,7 @@ async def cas_callback(request: Request, session: SessionDep):
     if config.cas_avatar_attribute:
         avatar_url = _first(user_data.get(config.cas_avatar_attribute))
 
-    # The JWT is keyed by ``username``; CAS has no group-sync step
-    # that would need the principal row, so the helper's return value
-    # is discarded once the resolve-or-provision side effects have
-    # run.
-    await _resolve_or_provision_external_user(
+    user = await _resolve_or_provision_external_user(
         session,
         username,
         AuthProviderEnum.CAS,
@@ -1191,6 +1190,7 @@ async def cas_callback(request: Request, session: SessionDep):
         is_active=not config.external_auth_default_inactive,
     )
 
+    await authorize_login(request, session, user)
     jwt_manager: JWTManager = request.app.state.jwt_manager
     access_token = jwt_manager.create_jwt_token(username=username)
     response = RedirectResponse(url="/")
@@ -1227,6 +1227,7 @@ async def login(
     password: Annotated[str, Form()] = "",
 ):
     user = await authenticate_user(session, username, password)
+    await authorize_login(request, session, user)
     jwt_manager: JWTManager = request.app.state.jwt_manager
     access_token = jwt_manager.create_jwt_token(
         username=user.name,

@@ -2355,6 +2355,117 @@ def _auth_hook_session(monkeypatch):
     return session
 
 
+@pytest.mark.parametrize(
+    "outcome, status", [("allow", 200), ("deny", 403), ("crash", 500), ("invalid", 401)]
+)
+def test_local_login_checks_policy_before_issuing_session(monkeypatch, outcome, status):
+    from gpustack.server.db import get_session
+
+    user = SimpleNamespace(name="alice", is_active=True)
+    session = object()
+    calls = []
+
+    class Policy(Plugin):
+        @classmethod
+        async def on_authenticated(cls, ctx, request, session, error):
+            calls.append((request.state.user, session, error))
+            if outcome == "deny":
+                raise ForbiddenException()
+            if outcome == "crash":
+                raise RuntimeError("policy unavailable")
+
+    app = FastAPI()
+    register_handlers(app)
+    app.include_router(auth_route.router, prefix="/auth")
+    app.dependency_overrides[get_session] = lambda: session
+    app.state.plugin_contexts = {
+        "policy": PluginContext(name="policy", app=app, cfg=None, plugin_cls=Policy)
+    }
+    issue = MagicMock(return_value="test-session")
+    app.state.jwt_manager = SimpleNamespace(
+        create_jwt_token=issue, expires_in_seconds=60
+    )
+    authenticate = AsyncMock(return_value=user)
+    if outcome == "invalid":
+        authenticate.side_effect = UnauthorizedException()
+    monkeypatch.setattr(auth_route, "authenticate_user", authenticate)
+
+    with TestClient(app) as client:
+        response = client.post("/auth/login", data={"username": user.name})
+
+    assert response.status_code == status
+    authenticate.assert_awaited_once()
+    assert calls == ([] if outcome == "invalid" else [(user, session, None)])
+    assert issue.call_count == int(status == 200)
+    assert (SESSION_COOKIE_NAME in response.cookies) == (status == 200)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("provider", ["saml", "oidc", "cas"])
+async def test_sso_policy_denial_precedes_group_sync_and_session(monkeypatch, provider):
+    user = SimpleNamespace(name="alice", is_active=True)
+    session = object()
+    seen = []
+
+    class Policy(Plugin):
+        @classmethod
+        async def on_authenticated(cls, ctx, request, session, error):
+            seen.append((request.state.user, session, error))
+            raise ForbiddenException()
+
+    if provider == "saml":
+        request = _saml_callback_request("dummy-b64")
+        _patch_saml_auth(monkeypatch, nameid=user.name)
+    else:
+        request = MagicMock()
+        monkeypatch.setattr(auth_route, "use_proxy_env_for_url", lambda url: False)
+        client = MagicMock()
+        monkeypatch.setattr(auth_route.httpx, "AsyncClient", client)
+        config = request.app.state.server_config
+        config.external_auth_type = AuthProviderEnum(provider.upper())
+    if provider == "oidc":
+        config.external_auth_name = None
+        config.external_auth_full_name = None
+        config.external_auth_avatar_url = None
+        request.cookies = {auth_route.OIDC_STATE_COOKIE_NAME: "state"}
+        request.query_params = {"state": "state", "code": "code"}
+        client.return_value.__aenter__.return_value.request = AsyncMock(
+            return_value=SimpleNamespace(status_code=200, text="{}")
+        )
+        monkeypatch.setattr(
+            auth_route, "get_oidc_user_data", AsyncMock(return_value={"sub": user.name})
+        )
+    elif provider == "cas":
+        request.query_params = {"ticket": "ticket"}
+        config.cas_username_attribute = None
+        monkeypatch.setattr(
+            auth_route,
+            "validate_cas_ticket",
+            AsyncMock(return_value={"username": user.name}),
+        )
+
+    request.app.state.plugin_contexts = {
+        "policy": PluginContext(
+            name="policy", app=request.app, cfg=None, plugin_cls=Policy
+        )
+    }
+    monkeypatch.setattr(
+        auth_route, "_resolve_or_provision_external_user", AsyncMock(return_value=user)
+    )
+    sync = AsyncMock()
+    monkeypatch.setattr(auth_route, "_sync_saml_groups_if_enabled", sync)
+    monkeypatch.setattr(auth_route, "_sync_oidc_groups_if_enabled", sync)
+
+    callback = getattr(auth_route, f"{provider}_callback")
+    response = await callback(request=request, session=session)
+
+    assert seen == [(user, session, None)]
+    sync.assert_not_awaited()
+    request.app.state.jwt_manager.create_jwt_token.assert_not_called()
+    assert response.headers["location"] == auth_route.AUTH_FAILED_LOGIN_URL
+    assert "set-cookie" not in response.headers
+
+
 @pytest.mark.asyncio
 async def test_on_authenticated_observes_successful_api_key_auth(monkeypatch):
     session = _auth_hook_session(monkeypatch)

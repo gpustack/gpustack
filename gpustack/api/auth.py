@@ -420,6 +420,14 @@ def is_policy_rejection(exc: BaseException) -> bool:
     return getattr(exc, _POLICY_REJECTION_FLAG, False) is True
 
 
+async def authorize_login(request: Request, session: AsyncSession, user: User) -> None:
+    """Let plugins check the resolved login before group sync and JWT issuance."""
+    if not getattr(request.app.state, "plugin_contexts", None):
+        return
+    request.state.user = user
+    await _run_authenticated_hooks(request, session, None)
+
+
 async def _run_authenticated_hooks(
     request: Request, session: AsyncSession, error: Optional[HTTPException]
 ) -> None:
