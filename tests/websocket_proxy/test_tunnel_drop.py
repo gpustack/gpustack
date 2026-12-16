@@ -18,7 +18,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from gpustack.websocket_proxy import message_server
+from gpustack.websocket_proxy import message_client, message_server
 from gpustack.websocket_proxy.connection import TunnelConnection
 from gpustack.websocket_proxy.connection_manager import (
     ClientConnectionManager,
@@ -294,3 +294,36 @@ class TestWorkerSessions:
 
         assert await asyncio.wait_for(reader, timeout=1) == b""
         assert manager.connections() == {}
+
+
+class _OpenSocket:
+    """A connected WebSocket that never delivers a message."""
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        await asyncio.Event().wait()
+
+
+@pytest.mark.asyncio
+async def test_cancelling_the_client_closes_its_sessions(monkeypatch):
+    """A cancelled client still ends its sessions and pending dials."""
+    closed = asyncio.Event()
+
+    async def fake_connect(*_args, **_kwargs):
+        return _OpenSocket()
+
+    async def close_all(_self):
+        closed.set()
+
+    monkeypatch.setattr(message_client, "connect", fake_connect)
+    monkeypatch.setattr(ClientConnectionManager, "close_all", close_all)
+    client = message_client.MessageClient("http://127.0.0.1:1", uuid.uuid4())
+
+    task = asyncio.create_task(client.run())
+    await _until(lambda: client._websocket is not None)
+    task.cancel()
+    await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), 1)
+
+    assert closed.is_set()
