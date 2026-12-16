@@ -203,7 +203,8 @@ async def relay(
     With ``coalesce_seconds``, each write is followed by that pause before the
     next read, which then takes up to 64 KiB: what arrived during the pause
     is forwarded as one write. A read that finds nothing still returns as soon
-    as data arrives, so the first chunk after a quiet spell is never delayed.
+    as data arrives, so the first chunk after a quiet spell is never delayed,
+    and a full read skips the pause, since more is likely already buffered.
     """
     read_size = 65536 if coalesce_seconds > 0 else 8192
     try:
@@ -214,7 +215,7 @@ async def relay(
                 break
             logger.trace(f"{name}: forwarding {len(data)} bytes")
             await writer.write(data)
-            if coalesce_seconds > 0:
+            if coalesce_seconds > 0 and len(data) < read_size:
                 await asyncio.sleep(coalesce_seconds)
     except Exception as e:
         logger.error(f"{name}: error {e}")
