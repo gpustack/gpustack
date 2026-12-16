@@ -22,10 +22,11 @@ from gpustack.server.metrics_collector import (
 
 logger = logging.getLogger(__name__)
 
-# Upper bound on waiting for an in-flight flush at shutdown. A flush that
-# takes longer than this is wedged (a dead peer with no driver timeout, a
-# contended lock), and s6 would otherwise have to kill the process to stop it.
-_SHUTDOWN_FLUSH_TIMEOUT_SECONDS = 30
+# One budget for the whole drain at shutdown, shared by the wait for an
+# in-flight periodic flush and the final flush after it. It has to fit
+# inside s6's S6_SERVICES_GRACETIME (3s in the container image), or the
+# supervisor kills the process mid-flush and the drain buys nothing.
+_SHUTDOWN_BUDGET_SECONDS = 2.5
 
 
 async def _flush_until_stopped(stop: asyncio.Event) -> None:
@@ -72,35 +73,38 @@ def create_usage_ingest_app(cfg: Config) -> FastAPI:
             yield
         finally:
             stop.set()
+            loop = asyncio.get_running_loop()
+            deadline = loop.time() + _SHUTDOWN_BUDGET_SECONDS
             try:
                 await asyncio.wait_for(
-                    asyncio.shield(flusher), timeout=_SHUTDOWN_FLUSH_TIMEOUT_SECONDS
+                    asyncio.shield(flusher),
+                    timeout=max(deadline - loop.time(), 0),
                 )
             except asyncio.TimeoutError:
                 flusher.cancel()
                 await asyncio.gather(flusher, return_exceptions=True)
                 logger.error(
-                    "Gateway metrics flush did not finish within %s seconds of "
-                    "shutdown; abandoning it.",
-                    _SHUTDOWN_FLUSH_TIMEOUT_SECONDS,
+                    "Gateway metrics flush did not finish within the shutdown "
+                    "budget; abandoning it."
                 )
             except Exception:
                 logger.exception("Gateway metrics flush loop failed on shutdown")
             # Reports accepted before shutdown are already acknowledged to the
-            # gateway, which will not send them again; write them out, within
-            # the same bound as the loop above for the same reason.
-            try:
-                await asyncio.wait_for(
-                    flush_gateway_metrics(), timeout=_SHUTDOWN_FLUSH_TIMEOUT_SECONDS
-                )
-            except asyncio.TimeoutError:
-                logger.error(
-                    "Final gateway metrics flush did not finish within %s "
-                    "seconds of shutdown; abandoning it.",
-                    _SHUTDOWN_FLUSH_TIMEOUT_SECONDS,
-                )
-            except Exception:
-                logger.exception("Error flushing gateway metrics on shutdown")
+            # gateway, which will not send them again; write them out with
+            # whatever is left of the same budget.
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                logger.error("No shutdown budget left for the final flush.")
+            else:
+                try:
+                    await asyncio.wait_for(flush_gateway_metrics(), timeout=remaining)
+                except asyncio.TimeoutError:
+                    logger.error(
+                        "Final gateway metrics flush did not finish within the "
+                        "shutdown budget; abandoning it."
+                    )
+                except Exception:
+                    logger.exception("Error flushing gateway metrics on shutdown")
             async with gateway_buffers_lock:
                 unflushed = len(gateway_metrics_buffer), len(gateway_details_buffer)
             if unflushed != (0, 0):
@@ -125,11 +129,12 @@ def create_usage_ingest_app(cfg: Config) -> FastAPI:
 
 
 async def serve_usage_ingest(cfg: Config) -> None:
-    """Serve the usage-report endpoint on the loopback interface.
+    """Serve the usage-report endpoint.
 
-    The gateway reaches it from the same network namespace; nothing outside
-    the host can, which is what keeps the gateway token the only credential
-    it needs.
+    Binds the configured interface: loopback for the container's sibling
+    process, where nothing outside the host can reach it and the gateway
+    token is the only credential needed; a Kubernetes deployment binds
+    behind its Service instead.
 
     Raises:
         SystemExit: The server never started (a failed lifespan, such as an
@@ -139,7 +144,7 @@ async def serve_usage_ingest(cfg: Config) -> None:
     """
     config = uvicorn.Config(
         create_usage_ingest_app(cfg),
-        host="127.0.0.1",
+        host=cfg.usage_ingest_host,
         port=cfg.usage_ingest_port,
         access_log=False,
         log_level="debug" if cfg.debug else "error",

@@ -165,19 +165,19 @@ USAGE_INGEST_REGISTRY_NAME = "gpustack-usage"
 
 
 def get_usage_ingest_registry(cfg: Config) -> McpBridgeRegistry:
-    """The loopback usage-ingest service as a static Higress service.
+    """The usage-ingest service as a static Higress service.
 
     Shaped like the embedded ``gpustack`` registry -- the real port is in
     ``domain`` -- so the token-usage plugin only switches the service name.
-    Only meaningful when ``cfg.usage_ingest_enabled()``; the other gateway
-    modes have no ingest process on loopback.
+    The address is the loopback sibling for the embedded gateway, or
+    ``usage_ingest_address`` where the ingest service is deployed separately.
     """
     return McpBridgeRegistry(
         type="static",
         name=USAGE_INGEST_REGISTRY_NAME,
         port=mcp_registry_port,
         protocol="http",
-        domain=f"127.0.0.1:{cfg.usage_ingest_port}",
+        domain=cfg.usage_ingest_endpoint(),
     )
 
 

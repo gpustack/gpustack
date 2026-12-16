@@ -620,11 +620,24 @@ async def flush_gateway_metrics():
 
     try:
         await store_usage_metrics(pending_rollups, pending_details)
-    except Exception as e:
-        logger.error(f"Error flushing gateway metrics to DB: {e}")
+    except BaseException as e:
+        # The buffers were drained above, so whatever happens next has to put
+        # the batch back or it is lost -- including a cancellation at shutdown,
+        # which does not go through ``except Exception``.
+        if isinstance(e, Exception):
+            logger.error(f"Error flushing gateway metrics to DB: {e}")
+        else:
+            logger.warning(
+                "Gateway metrics flush was interrupted; re-buffering %d rollup "
+                "and %d detail reports.",
+                len(pending_rollups),
+                len(pending_details),
+            )
         # Re-buffering raw details restores both buffers via the same
         # aggregation logic as the original ingest path.
         await accumulate_gateway_metrics(pending_details)
+        if not isinstance(e, Exception):
+            raise
 
 
 async def flush_gateway_metrics_to_db():
@@ -644,11 +657,34 @@ async def flush_gateway_metrics_to_db():
 # Named lock that serializes rollup writes across processes for the duration
 # of one flush transaction.
 _ROLLUP_LOCK_NAME = "gpustack.model_usage_rollup"
-_MYSQL_LOCK_WAIT_SECONDS = 10
+# Kept under the ingest service's shutdown budget so a contended lock at
+# shutdown fails the flush (and re-buffers) before the supervisor's deadline.
+_MYSQL_LOCK_WAIT_SECONDS = 2
 
 
 class RollupLockContendedError(Exception):
     """The rollup lock exists but could not be taken in time."""
+
+
+def _is_missing_function_error(exc: BaseException) -> bool:
+    """Whether the database said it has no such function: SQLSTATE 42883 on
+    PostgreSQL and openGauss, error 1305 on MySQL and OceanBase."""
+    seen = []
+    candidate = exc
+    while candidate is not None and candidate not in seen:
+        seen.append(candidate)
+        if getattr(candidate, "sqlstate", None) == "42883":
+            return True
+        if getattr(candidate, "errno", None) == 1305:
+            return True
+        args = getattr(candidate, "args", None)
+        if args and getattr(args[0], "errno", None) == 1305:
+            return True
+        candidate = getattr(candidate, "orig", None) or getattr(
+            candidate, "__cause__", None
+        )
+    message = str(exc)
+    return "does not exist" in message and "function" in message.lower()
 
 
 async def acquire_mysql_rollup_lock(
@@ -669,18 +705,22 @@ async def acquire_mysql_rollup_lock(
         database has no such function (logged, flush proceeds unlocked).
 
     Raises:
-        RollupLockContendedError: The lock was contended for too long. The
-            flush must fail and retry rather than write without it.
+        RollupLockContendedError: The lock was contended for too long.
+        Exception: Any other database error. Contention, timeouts and lost
+            connections must fail the flush so it is retried, never be
+            downgraded to an unlocked write.
     """
     if not needs_rollups or db.engine is None or db.engine.dialect.name != "mysql":
         return None
     lock_connection = await db.engine.connect()
+    acquired = False
     try:
         result = await lock_connection.execute(
             text("SELECT GET_LOCK(:name, :wait)"),
             {"name": _ROLLUP_LOCK_NAME, "wait": _MYSQL_LOCK_WAIT_SECONDS},
         )
-        if result.scalar() != 1:
+        acquired = result.scalar() == 1
+        if not acquired:
             raise RollupLockContendedError(
                 "timed out waiting for the rollup write lock"
             )
@@ -690,18 +730,21 @@ async def acquire_mysql_rollup_lock(
         # the named lock survives the commit.
         await lock_connection.commit()
         return lock_connection
-    except RollupLockContendedError:
+    except BaseException as e:
+        # A connection that holds the named lock must never go back to the
+        # pool, and a cancellation must not leak it: the lock ends with it.
+        if acquired:
+            await lock_connection.invalidate()
         await lock_connection.close()
+        if isinstance(e, Exception) and _is_missing_function_error(e):
+            logger.warning(
+                "Could not take the rollup write lock on mysql (%s: %s); "
+                "flushing without it.",
+                type(e).__name__,
+                e,
+            )
+            return None
         raise
-    except Exception as e:
-        await lock_connection.close()
-        logger.warning(
-            "Could not take the rollup write lock on mysql (%s: %s); flushing "
-            "without it.",
-            type(e).__name__,
-            e,
-        )
-        return None
 
 
 async def acquire_session_rollup_lock(session: AsyncSession) -> None:
@@ -711,7 +754,11 @@ async def acquire_session_rollup_lock(session: AsyncSession) -> None:
     transaction ends. The other databases have no transaction-scoped named
     lock and are unprotected here; MySQL's is taken separately on its own
     connection by :func:`acquire_mysql_rollup_lock`.
+
+    Only a database without the function falls back to an unlocked flush. A
+    lock timeout or a lost connection propagates, so the flush is retried.
     """
+    dialect = None
     try:
         dialect = session.get_bind().dialect.name
         if dialect != "postgresql":
@@ -721,12 +768,15 @@ async def acquire_session_rollup_lock(session: AsyncSession) -> None:
             {"name": _ROLLUP_LOCK_NAME},
         )
     except Exception as e:
-        # A database without the function must keep metering rather than
-        # fail every flush. The rejected statement aborted the transaction,
-        # so it is rolled back before the flush continues without the lock.
+        if not _is_missing_function_error(e):
+            raise
+        # The rejected statement aborted the transaction, so it is rolled
+        # back before the flush continues without the lock.
         await session.rollback()
         logger.warning(
-            "Could not take the rollup write lock (%s: %s); flushing without it.",
+            "Could not take the rollup write lock on %s (%s: %s); flushing "
+            "without it.",
+            dialect,
             type(e).__name__,
             e,
         )
@@ -737,16 +787,22 @@ async def release_rollup_lock(lock_connection: Optional[AsyncConnection]) -> Non
     if lock_connection is None:
         return
     try:
-        await lock_connection.execute(
+        result = await lock_connection.execute(
             text("SELECT RELEASE_LOCK(:name)"), {"name": _ROLLUP_LOCK_NAME}
         )
+        if result.scalar() == 1:
+            # Released cleanly: end the statement's transaction and give the
+            # connection back to the pool rather than paying for a new one
+            # every flush.
+            await lock_connection.commit()
+            await lock_connection.close()
+            return
     except Exception:
         logger.debug("Failed to release the rollup write lock", exc_info=True)
-    finally:
-        # Closing releases the named lock even if the statement above failed,
-        # and never returns a lock-owning connection to the pool.
-        await lock_connection.invalidate()
-        await lock_connection.close()
+    # The lock is still held or unknown: closing releases it, and the
+    # connection never returns to the pool holding it.
+    await lock_connection.invalidate()
+    await lock_connection.close()
 
 
 def _flush_session(rollup_lock: Optional[AsyncConnection]):

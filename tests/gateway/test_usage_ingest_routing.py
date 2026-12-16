@@ -36,16 +36,23 @@ def _role_cfg(gateway_mode, disable_usage_ingest, role=Config.ServerRole.SERVER)
     return SimpleNamespace(
         gateway_mode=gateway_mode,
         disable_usage_ingest=disable_usage_ingest,
+        usage_ingest_address=None,
+        usage_ingest_port=30081,
         server_role=lambda: role,
     )
 
 
-def test_usage_ingest_enabled_only_beside_embedded_gateway(tmp_path):
+def test_usage_ingest_enabled_for_embedded_loopback_or_a_named_remote(tmp_path):
     assert _cfg(tmp_path).usage_ingest_enabled() is True
     assert _cfg(tmp_path, disable_usage_ingest=True).usage_ingest_enabled() is False
     assert (
         Config.usage_ingest_enabled(_role_cfg(GatewayModeEnum.external, False)) is False
     )
+    remote = _role_cfg(GatewayModeEnum.incluster, False)
+    remote.usage_ingest_address = "gpustack-usage-ingest.ns.svc:30081"
+    assert Config.usage_ingest_enabled(remote) is True
+    assert Config.usage_ingest_endpoint(remote) == "gpustack-usage-ingest.ns.svc:30081"
+    assert Config.usage_ingest_endpoint(_cfg(tmp_path)) == "127.0.0.1:30081"
     assert (
         Config.usage_ingest_enabled(_role_cfg(GatewayModeEnum.disabled, False)) is False
     )
@@ -78,11 +85,18 @@ def test_token_usage_plugin_targets_ingest_service_only_when_enabled(
     cfg.gateway_mode = gateway_mode
     cfg.disable_usage_ingest = disable_usage_ingest
     cfg.usage_ingest_port = 30081
+    cfg.usage_ingest_address = None
     cfg.gateway_plugin = {}
-    # The real predicate, bound to a stand-in that only carries its inputs.
-    cfg.usage_ingest_enabled = Config.usage_ingest_enabled.__get__(
-        _role_cfg(gateway_mode, disable_usage_ingest)
-    )
+    # The real predicate and endpoint, bound to a stand-in that only carries
+    # their inputs.
+    for name in ("usage_ingest_enabled", "usage_ingest_endpoint"):
+        setattr(
+            cfg,
+            name,
+            getattr(Config, name).__get__(
+                _role_cfg(gateway_mode, disable_usage_ingest)
+            ),
+        )
 
     _, spec = token_usage_plugin(cfg)
 
@@ -98,6 +112,34 @@ def test_token_usage_plugin_targets_ingest_service_only_when_enabled(
     else:
         assert endpoint["service_name"] == api_registry.get_service_name()
         assert endpoint["service_port"] == api_registry.port
+
+
+def test_token_usage_plugin_targets_a_named_remote_ingest_service(monkeypatch):
+    """Outside the embedded gateway the ingest service is a deployment the
+    operator names; the plugin's static registry then points at that address."""
+    api_registry = McpBridgeRegistry(
+        type="static", name="gpustack", port=80, protocol="http", domain="10.0.0.1"
+    )
+    monkeypatch.setattr(
+        "gpustack.gateway.get_gpustack_higress_registry", lambda cfg: api_registry
+    )
+    remote = _role_cfg(GatewayModeEnum.incluster, False)
+    remote.usage_ingest_address = "gpustack-usage-ingest.ns.svc:30081"
+    cfg = MagicMock()
+    cfg.gateway_mode = remote.gateway_mode
+    cfg.disable_usage_ingest = False
+    cfg.usage_ingest_address = remote.usage_ingest_address
+    cfg.usage_ingest_port = 30081
+    cfg.gateway_plugin = {}
+    for name in ("usage_ingest_enabled", "usage_ingest_endpoint"):
+        setattr(cfg, name, getattr(Config, name).__get__(remote))
+
+    _, spec = token_usage_plugin(cfg)
+
+    assert spec.defaultConfig["endpoint"]["service_name"] == (
+        f"{USAGE_INGEST_REGISTRY_NAME}.static"
+    )
+    assert get_usage_ingest_registry(cfg).domain == "gpustack-usage-ingest.ns.svc:30081"
 
 
 def _bridge_api(existing: McpBridge):

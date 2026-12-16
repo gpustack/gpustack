@@ -122,7 +122,7 @@ async def test_shutdown_does_not_wait_forever_for_a_wedged_flush(
     the supervisor kills the process; shutdown gives up after a bound."""
     monkeypatch.setattr("gpustack.usage_ingest.connect_db", AsyncMock())
     monkeypatch.setattr("gpustack.usage_ingest.FLUSH_INTERVAL_SECONDS", 0.01)
-    monkeypatch.setattr("gpustack.usage_ingest._SHUTDOWN_FLUSH_TIMEOUT_SECONDS", 0.05)
+    monkeypatch.setattr("gpustack.usage_ingest._SHUTDOWN_BUDGET_SECONDS", 0.2)
     writing = asyncio.Event()
     calls = []
 
@@ -139,8 +139,10 @@ async def test_shutdown_does_not_wait_forever_for_a_wedged_flush(
         async with app.router.lifespan_context(app):
             await writing.wait()
 
-    assert "Gateway metrics flush did not finish within" in caplog.text
-    assert "Final gateway metrics flush did not finish within" in caplog.text
+    assert "did not finish within the shutdown budget" in caplog.text
+    # The wedged flush ate the whole budget, so there is nothing left for the
+    # final one; that is reported rather than waited on.
+    assert "No shutdown budget left for the final flush" in caplog.text
 
 
 @pytest.mark.asyncio
