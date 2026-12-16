@@ -237,6 +237,44 @@ class TestWorkerSessions:
         assert manager._ended_early == set()
 
     @pytest.mark.asyncio
+    async def test_a_session_dialing_when_the_socket_closes_is_not_served(
+        self, monkeypatch
+    ):
+        release, writer = self._slow_dial(monkeypatch)
+        websocket = _websocket()
+        manager = ClientConnectionManager(websocket)
+        session_id = uuid.uuid4()
+
+        await manager.dispatch(
+            ConnectRequestMessage(session_id=session_id, target_url="tcp://127.0.0.1:1")
+        )
+        await manager.close_all()
+        release.set()
+        await _until(lambda: writer.close.called)
+
+        assert manager.connections() == {}
+        websocket.send_bytes.assert_not_awaited()
+        assert manager._ended_early == set()
+
+    @pytest.mark.asyncio
+    async def test_a_failed_connect_response_releases_both_ends(self, monkeypatch):
+        release, writer = self._slow_dial(monkeypatch)
+        websocket = _websocket()
+        websocket.send_bytes.side_effect = RuntimeError("socket closed")
+        manager = ClientConnectionManager(websocket)
+
+        await manager.dispatch(
+            ConnectRequestMessage(
+                session_id=uuid.uuid4(), target_url="tcp://127.0.0.1:1"
+            )
+        )
+        release.set()
+        await _until(lambda: writer.close.called)
+        await _until(lambda: not manager._tasks)
+
+        assert manager.connections() == {}
+
+    @pytest.mark.asyncio
     async def test_a_disconnect_for_a_finished_session_is_not_remembered(self):
         manager = ClientConnectionManager(_websocket())
 

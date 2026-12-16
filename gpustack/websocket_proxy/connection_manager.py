@@ -232,14 +232,24 @@ class ClientConnectionManager:
     def _spawn(self, coro) -> None:
         task = asyncio.create_task(coro)
         self._tasks.add(task)
-        task.add_done_callback(self._tasks.discard)
+        task.add_done_callback(self._task_done)
+
+    def _task_done(self, task: asyncio.Task) -> None:
+        self._tasks.discard(task)
+        if not task.cancelled() and task.exception() is not None:
+            logger.error(
+                f"[ClientConnectionManager] Session task failed: {task.exception()}"
+            )
 
     async def close_all(self) -> None:
         """Close every session once the WebSocket under them is gone.
 
         Each one closes its local target, so a backend still generating for a
-        request nobody can receive any more stops instead of running on.
+        request nobody can receive any more stops instead of running on. A
+        session still being dialed is marked ended, so its dial closes the
+        target as soon as it completes instead of serving it.
         """
+        self._ended_early.update(self._connecting)
         for session_id in list(self._connections):
             connection = self._connections.pop(session_id, None)
             if connection is not None:
@@ -250,6 +260,7 @@ class ClientConnectionManager:
         logger.trace(
             f"[ClientConnectionManager] Handling CONNECT_REQUEST for {msg.target_url} (session_id={msg.session_id})"
         )
+        target_connection = None
         try:
             parsed = urllib.parse.urlparse(msg.target_url)
             if parsed.scheme == "unix":
@@ -299,10 +310,23 @@ class ClientConnectionManager:
             self._connecting.discard(msg.session_id)
             self._ended_early.discard(msg.session_id)
             logger.error(f"[ClientConnectionManager] Failed to connect: {e}")
+            # The failure can come after the target was dialed (the WebSocket
+            # closed before CONNECT_RESPONSE went out): release both ends.
+            connection = self.pop_connection(msg.session_id)
+            if connection is not None:
+                await connection.close()
+            if target_connection is not None:
+                await target_connection.close()
             response = ConnectResponseMessage(
                 session_id=msg.session_id, success=False, error=str(e)
             )
-            await self._send_to_websocket(pack_message(response))
+            try:
+                await self._send_to_websocket(pack_message(response))
+            except Exception as send_error:
+                logger.debug(
+                    f"[ClientConnectionManager] Could not report the failure: "
+                    f"{send_error}"
+                )
 
 
 class RemoteConnectionManager:
