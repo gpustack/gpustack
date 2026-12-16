@@ -515,3 +515,28 @@ and HMA restrictions.
   Set `--policy` on the Router role to change it. The default is `cache_aware`.
   Use `--prefill-policy` and `--decode-policy` for modes that support separate
   stage policies, including static `vllm-mooncake` and the SGLang modes.
+
+### HTTP 403 on render requests
+
+With `cache_aware`, vLLM Router may ask both Prefill and Decode engines to
+render a prompt before routing a `/v1/chat/completions` request. If a vLLM
+engine runs without `--enable-scale-out`, its access log may show HTTP 403
+for the Router's `POST /v1/chat/completions/render`. Look for
+`Scale-out endpoints are disabled` in that engine's startup log to confirm
+that the scale-out endpoints are disabled.
+
+The Router classifies this 403 as `preparation_rejected` and skips the
+`/tokenize` fallback. Without prompt tokens for prefix scoring, the Router
+may choose the least loaded worker for the affected stage. The original
+chat request can still succeed.
+
+When both stages use `cache_aware`, the Router's Prometheus counter
+`vllm_router_kv_routing_inputs_total{transport="pd_decode",result="preparation_rejected"}`
+counts only Decode preparation rejections. It does not identify HTTP status
+codes or count Prefill rejections or failed chats.
+
+- If you do not need cache-aware routing and the Router uses a global policy,
+  set `--policy round_robin` on the Router role.
+- To keep cache-aware routing, consider `--enable-scale-out` on the affected
+  vLLM engines. Check access controls first because this flag also enables
+  other endpoints.

@@ -53,20 +53,9 @@ no prompts, the run fails before sending benchmark requests.
 2. Find the benchmark you want to view.
 3. Click the benchmark name to view the results and configurations snapshot.
 
-**HTTP 403 on `/v1/chat/completions/render` during a PD benchmark**
-
-Check the result of the original `/v1/chat/completions` request separately.
-With `vllm-nixl` and the `cache_aware` policy, vLLM Router 0.1.17 can ask
-both Prefill and Decode engines to render the prompt for routing. The chat
-request can succeed even if an engine rejects this step. In vLLM 0.33.0,
-look for `Scale-out endpoints are disabled` in the engine startup logs to
-confirm that cause. Other 403 responses can have different causes.
-
-Check the effective Router policy and the engine logs. On the Router's
-Prometheus port, an increase in
-`vllm_router_kv_routing_inputs_total{transport="pd_decode",result="preparation_rejected"}`
-indicates a Decode preparation rejection. This counter does not identify the
-HTTP status or count failed chats.
+If a Prefill or Decode engine logs HTTP 403 for `/v1/chat/completions/render`
+during a PD benchmark, check the original `/v1/chat/completions` result
+separately. See [HTTP 403 on render requests](pd-disaggregation.md#http-403-on-render-requests).
 
 ## Saved monitoring
 

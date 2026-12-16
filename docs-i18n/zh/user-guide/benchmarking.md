@@ -41,11 +41,7 @@ GPUStack 可以对运行中的模型实例执行基准测试。基准测试由 W
 2. 找到要查看的基准测试。
 3. 单击基准测试名称，查看结果和配置快照。
 
-**PD 基准测试期间 `/v1/chat/completions/render` 返回 HTTP 403**
-
-先单独检查原始 `/v1/chat/completions` 请求的结果。在 `vllm-nixl` 模式下使用 `cache_aware` 策略时，vLLM Router 0.1.17 可能会请求 Prefill 和 Decode 两端的引擎渲染提示词，用于选择路由。即使引擎拒绝渲染，聊天请求仍可能成功。使用 vLLM 0.33.0 时，可通过引擎启动日志中的 `Scale-out endpoints are disabled` 确认相关端点已禁用。其他 403 响应可能另有原因。
-
-检查 Router 实际生效的策略和引擎日志。在 Router 的 Prometheus 端口上，`vllm_router_kv_routing_inputs_total{transport="pd_decode",result="preparation_rejected"}` 增加表示 Decode 端的准备请求遭到拒绝。该计数器无法区分 HTTP 状态码，也不能用来统计失败的聊天请求。
+如果 PD 基准测试期间 Prefill 或 Decode 引擎的日志显示 `/v1/chat/completions/render` 返回 HTTP 403，请单独检查原始 `/v1/chat/completions` 请求的结果。详见[渲染请求返回 HTTP 403](pd-disaggregation.md#http-403-on-render-requests)。
 
 ## 已保存的监控 { #saved-monitoring }
 
