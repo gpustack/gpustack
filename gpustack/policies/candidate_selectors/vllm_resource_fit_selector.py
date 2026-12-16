@@ -35,11 +35,18 @@ from gpustack.policies.utils import (
     sort_workers_by_gpu_count,
 )
 from gpustack.schemas.models import (
+    BackendEnum,
     ModelInstance,
     CategoryEnum,
     ComputedResourceClaim,
     Model,
+    ModelInstanceLaunchIdentity,
     ModelInstanceSubordinateWorker,
+    find_role,
+    get_backend,
+    get_backend_family,
+    member_worker_ids,
+    role_effective_model,
 )
 from gpustack.schemas.workers import GPUDevicesStatus, Worker
 from gpustack.config import Config
@@ -56,6 +63,7 @@ from gpustack.utils.vllm_topology import (
     managed_lb_parallelism,
     manual_dp_enabled,
     model_executor_backend,
+    vllm_executor_backend,
 )
 
 logger = logging.getLogger(__name__)
@@ -64,6 +72,7 @@ logger = logging.getLogger(__name__)
 _MAX_GPU_SUBSET_SEARCH_STATES = 4096
 _EVENT_ACTION_GPU_SUBSET_SEARCH_LIMIT = "gpu_subset_search_limit"
 _EVENT_ACTION_RAM_NOT_ENOUGH = "ram_not_enough"
+_EVENT_ACTION_RAY_BUSY = "ray_ports_in_use"
 
 
 def parse_model_size_by_name(model_name: str) -> int:
@@ -289,6 +298,8 @@ class VLLMResourceFitSelector(ScheduleCandidatesSelector):
 
         if search_limit := event_messages.get(_EVENT_ACTION_GPU_SUBSET_SEARCH_LIMIT):
             messages += "\n" + search_limit
+        if ray_busy := event_messages.get(_EVENT_ACTION_RAY_BUSY):
+            messages += "\n" + ray_busy
 
         self._messages.append(messages)
 
@@ -972,6 +983,93 @@ class VLLMResourceFitSelector(ScheduleCandidatesSelector):
 
         return []
 
+    def _instance_uses_ray(self, instance: ModelInstance) -> bool:
+        """Resolve the executor of a stored or planned distributed instance."""
+        model = getattr(instance, "model", None)
+        role = getattr(instance, "role", None)
+        families = self._families_by_owner.get(
+            getattr(model, "owner_principal_id", None)
+        )
+        snapshot = getattr(instance, "model_config_snapshot", None)
+        if snapshot is not None:
+            # Saved deployment settings can change without restarting the workers.
+            launch = ModelInstanceLaunchIdentity.from_instance(instance)
+            if launch is not None and snapshot.launch_identity == launch:
+                backend = instance.backend
+                if not backend and model is not None:
+                    backend = get_backend(model, find_role(model, role))
+                recorded = getattr(
+                    instance.distributed_servers, "recovery_backend", None
+                )
+                family = recorded or (families or {}).get(backend, backend)
+                return (
+                    family == BackendEnum.VLLM
+                    and vllm_executor_backend(
+                        snapshot.backend_parameters,
+                        backend,
+                        instance.backend_version,
+                        snapshot.image_name,
+                    )
+                    == "ray"
+                )
+
+        if model is None:
+            return False
+        family = getattr(instance, "backend_family", None) or get_backend_family(
+            model, families, find_role(model, role)
+        )
+        return (
+            family == BackendEnum.VLLM
+            and model_executor_backend(role_effective_model(model, role)) == "ray"
+        )
+
+    def _available_distributed_workers(self, workers: List[Worker]) -> List[Worker]:
+        """Ray binds fixed ports on the leader and every follower."""
+        if (
+            not self._model_instances
+            or len(workers) < 2
+            or model_executor_backend(self._model) != "ray"
+            or (
+                not manual_dp_enabled(self._model.env)
+                and vllm_lb_mode(self._model.backend_parameters) != "internal"
+            )
+        ):
+            return workers
+
+        available = {worker.id for worker in workers}
+        for instance in self._model_instances:
+            servers = getattr(instance, "distributed_servers", None)
+            if not (servers and servers.subordinate_workers):
+                continue
+            if getattr(servers, "workloads", None) is not None:
+                continue
+            bound = available.intersection(member_worker_ids(instance))
+            if bound and self._instance_uses_ray(instance):
+                available.difference_update(bound)
+
+        eligible = [worker for worker in workers if worker.id in available]
+        if len(eligible) < len(workers):
+            self._event_collector.add(
+                EventLevelEnum.INFO,
+                _EVENT_ACTION_RAY_BUSY,
+                "- Each worker can participate in only one distributed vLLM Ray instance.",
+            )
+        return eligible
+
+    def _manual_select_multi_worker_multi_gpu_candidates(
+        self,
+        workers: List[Worker],
+        gpu_memory_utilization: float,
+        request: RequestEstimateUsage,
+        gpu_type: Optional[str] = None,
+    ) -> List[ModelInstanceScheduleCandidate]:
+        return super()._manual_select_multi_worker_multi_gpu_candidates(
+            self._available_distributed_workers(workers),
+            gpu_memory_utilization,
+            request,
+            gpu_type,
+        )
+
     def find_multi_worker_multi_gpu_candidates(
         self, workers: List[Worker]
     ) -> List[ModelInstanceScheduleCandidate]:
@@ -999,7 +1097,8 @@ class VLLMResourceFitSelector(ScheduleCandidatesSelector):
         5. If gpu_count is set via parallelism, the total GPU count should be equal to gpu_count.
         """
 
-        if not workers or len(workers) < 2:
+        workers = self._available_distributed_workers(workers or [])
+        if len(workers) < 2:
             return []
 
         sort_workers_by_gpu_count(workers)
