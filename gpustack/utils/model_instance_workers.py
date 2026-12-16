@@ -48,6 +48,7 @@ from gpustack.schemas.config import ModelInstanceProxyModeEnum
 from gpustack.schemas.workers import Worker, WorkerStateEnum
 
 WORKLOAD_RESTART_COUNT_LABEL = "gpustack.ai/restart-count"
+INFERENCE_HEALTH_CHECK_FAILED_MESSAGE = "Inference health check failed."
 
 
 def maintenance_inference_path_unavailable(

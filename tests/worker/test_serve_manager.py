@@ -3989,9 +3989,101 @@ def test_running_probe_uses_health_endpoint_for_unsupported_categories(
     assert get.call_count == 2
     update.assert_called_once_with(
         mi.id,
+        readiness_observation=mi,
         state=ModelInstanceStateEnum.ERROR,
         state_message="Inference health check failed.",
     )
+
+
+@pytest.mark.parametrize("category", [CategoryEnum.LLM, CategoryEnum.TEXT_TO_SPEECH])
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"restart_count": 2},
+        {"state": ModelInstanceStateEnum.STARTING},
+        {"worker_id": 2},
+        {"name": "replacement"},
+        None,
+        "provisioning",
+    ],
+)
+def test_running_probe_discards_failure_after_local_assignment_changes(
+    category, change
+):
+    manager, _ = _build_serve_manager()
+    model = new_model(
+        1, "plain", huggingface_repo_id="example/model", categories=[category]
+    )
+    model.env = {
+        "GPUSTACK_MODEL_INFERENCE_HEALTH_CHECK_ENABLED": "true",
+        "GPUSTACK_MODEL_INFERENCE_HEALTH_CHECK_FAILURE_THRESHOLD": "1",
+    }
+    mi = _member(1, None)
+    mi.worker_ip, mi.port = "10.0.0.1", 8000
+    mi.restart_count = 1
+    manager._model_instance_by_instance_id[mi.id] = mi
+    manager._model_cache_by_instance[mi.id] = model
+    manager._inference_backend_manager.get_backend_by_name.return_value = None
+
+    def fail_probe(*args, **kwargs):
+        with manager._model_instance_start_lock:
+            if change is None:
+                manager._model_instance_by_instance_id.pop(mi.id)
+            elif change == "provisioning":
+                process = MagicMock()
+                process.is_alive.return_value = True
+                manager._provisioning_processes[mi.id] = process
+            else:
+                manager._model_instance_by_instance_id[mi.id] = mi.model_copy(
+                    update=change
+                )
+        return SimpleNamespace(status_code=503)
+
+    method = "get" if category == CategoryEnum.TEXT_TO_SPEECH else "post"
+    with (
+        patch(
+            f"gpustack.worker.serve_manager.requests.{method}", side_effect=fail_probe
+        ) as probe,
+        patch.object(manager, "_report_model_instance") as report,
+    ):
+        manager.sync_model_instances_inference_health()
+
+    probe.assert_called_once()
+    report.assert_not_called()
+    assert mi.id not in manager._inference_health_check_failures
+
+
+@pytest.mark.parametrize("server_restart_count", [1, 2])
+def test_running_probe_reports_error_only_to_observed_server_round(
+    server_restart_count,
+):
+    manager, clients = _build_serve_manager()
+    model = new_model(1, "plain", huggingface_repo_id="example/model")
+    model.env = {
+        "GPUSTACK_MODEL_INFERENCE_HEALTH_CHECK_ENABLED": "true",
+        "GPUSTACK_MODEL_INFERENCE_HEALTH_CHECK_FAILURE_THRESHOLD": "1",
+    }
+    mi = _member(1, None)
+    mi.source, mi.local_path = SourceEnum.LOCAL_PATH, "/model"
+    mi.restart_count = 1
+    manager._model_instance_by_instance_id[mi.id] = mi
+    manager._model_cache_by_instance[mi.id] = model
+    clients.model_instances.get.return_value = mi.model_copy(
+        update={"restart_count": server_restart_count}
+    )
+
+    with patch.object(manager, "_probe_running_instance", return_value=False):
+        manager.sync_model_instances_inference_health()
+
+    if server_restart_count == mi.restart_count:
+        clients.model_instances.update.assert_called_once()
+        update = clients.model_instances.update.call_args.kwargs["model_update"]
+        assert update.restart_count == mi.restart_count
+        assert update.state == ModelInstanceStateEnum.ERROR
+    else:
+        clients.model_instances.get.assert_called_with(id=mi.id, use_cache=False)
+        clients.model_instances.update.assert_not_called()
+        assert manager._refresh_after_readiness_conflict.is_set()
 
 
 @pytest.mark.parametrize(
@@ -4074,6 +4166,43 @@ def test_a_genuinely_custom_backend_is_still_skipped(backend):
     with patch("gpustack.worker.serve_manager.requests.post") as post:
         assert is_inference_ready(mi, model, backend_family=backend) is True
     post.assert_not_called()
+
+
+@pytest.mark.parametrize("health_check_path", ["/ready", None])
+def test_running_probe_uses_health_endpoint_for_implicit_custom_gguf(health_check_path):
+    from gpustack.worker.serve_manager import is_inference_ready
+
+    manager, _ = _build_serve_manager()
+    model = new_model(
+        1,
+        "gguf",
+        huggingface_repo_id="example/model",
+        huggingface_filename="model.gguf",
+    )
+    assert model.backend is None
+    manager._inference_backend_manager.get_backend_by_name.return_value = (
+        InferenceBackend(
+            backend_name=BackendEnum.CUSTOM, health_check_path=health_check_path
+        )
+    )
+    mi = _member(1, None)
+    mi.worker_ip, mi.port = "10.0.0.1", 8000
+
+    with (
+        patch("gpustack.worker.serve_manager.requests.get") as get,
+        patch("gpustack.worker.serve_manager.requests.post") as post,
+    ):
+        get.return_value.status_code = 200
+        assert manager._probe_running_instance(mi, model, timeout=23) is True
+        assert is_inference_ready(mi, model) is True
+
+    post.assert_not_called()
+    if health_check_path is None:
+        get.assert_not_called()
+    else:
+        get.assert_called_once_with(
+            f"http://10.0.0.1:8000{health_check_path}", timeout=23
+        )
 
 
 @pytest.mark.parametrize("family", [BackendEnum.VLLM, BackendEnum.SGLANG])
