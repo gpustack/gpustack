@@ -194,7 +194,9 @@ logging:
     - '\b1[3-9][0-9]{9}\b'
 ```
 
-重新创建 Docker 容器或升级 Helm release 以应用规则，并在日志后端按 `request_id` 检查已上报的记录。规则适用于 GPUStack 管理的 Alloy 新上报的日志。通过 `docker logs`、`kubectl logs` 或运行时日志文件仍可访问原始记录。此前已上报的记录和 Trace 不受这些规则影响。无效规则可能导致 Alloy 停止上报日志，GPUStack 仍可处理请求。
+重新创建 Docker 容器或升级 Helm release 以应用规则，并在日志后端按 `request_id` 检查已上报的记录。规则适用于 GPUStack 管理的 Alloy 新上报的日志。通过 `docker logs`、`kubectl logs` 或运行时日志文件仍可访问原始记录。此前已上报的记录和 Trace 不受这些规则影响。
+
+对于 Docker 日志上报，格式错误的 `GPUSTACK_LOG_REDACT_PATTERNS` 会使预运行步骤在 GPUStack 服务启动前退出，因此容器无法完成启动。该值必须是有效的 JSON 数组，且其中每一项都必须是非空字符串。容器日志会报告 `Failed to pre-check the configuration: GPUSTACK_LOG_REDACT_PATTERNS must be a JSON array of strings`，或通过 `GPUSTACK_LOG_REDACT_PATTERNS[<index>] must be a non-empty RE2 expression` 指出有问题的条目。修正 JSON 或所指出的条目，然后重新创建容器。此预运行检查不会编译非空的 RE2 表达式；Alloy 无法编译的表达式仍可能导致日志停止上报，而 GPUStack 继续处理请求。
 
 ### 查询请求 { #look-up-a-request }
 
@@ -231,6 +233,23 @@ logging:
 !!! tip "查找 PD 引擎日志"
 
     对于 SGLang Mooncake，使用 `request_id` 查找两个引擎的日志，并使用 `pd_attempt_id` 区分派发尝试。对于 vLLM NIXL，先按 `request_id` 查找入口日志，再用其中的 `pd_coordinator_id` 查询两端引擎日志。如果入口日志缺少此字段，可按请求时间和实例缩小 Prefill 日志的范围，确认匹配记录后复制其 `pd_coordinator_id`。
+
+### 系统健康与导出日志查询 { #system-health-and-exported-log-queries }
+
+平台管理员可以通过 GPUStack REST API、内置[智能助手](assistant.md)或 [MCP 服务器](../integrations/mcp-server.md)直接检查控制面健康状态并查询导出的 Loki 日志：
+
+- **控制面健康状态**（`GET /v2/system/health`、`inspect_system_health` 工具）：返回数据库探测延迟、Event Bus 订阅者队列饱和度、异常 Worker 与模型实例，以及日志导出、日志查询、链路追踪和追踪查询的配置状态。无需配置日志查询后端即可使用。
+- **导出系统日志**（`GET /v2/system/logs`、`query_system_logs` 工具）：通过有界的结构化过滤条件查询 Loki 中已导出的日志（`service`：`all`、`gpustack.server`、`gpustack.worker`、`higress` 或 `gpustack.engine`；最低日志级别 `severity`（`ERROR`、`WARNING` 或 `INFO`）；`request_id`；`trace_id`；`worker_id`；`model_id`；`model_instance_id`；`keyword`；时间窗口最长 24 小时，默认 `15m`；`limit` 最多 100 条）。返回诊断文本中识别到的凭据会被自动脱敏。
+
+若要启用 `/v2/system/logs` 与 `query_system_logs`，请在 GPUStack Server 上配置 Loki 基础 URL：
+
+- `--log-query-url` / `GPUSTACK_LOG_QUERY_URL`：Loki HTTP(S) 基础 URL（例如 `https://loki.example.com:3100`）。
+- `GPUSTACK_LOG_QUERY_AUTHORIZATION`：可选，用于需要认证的 HTTPS Loki 端点的 `Authorization` 请求头值。
+- `--log-query-ca-file` / `GPUSTACK_LOG_QUERY_CA_FILE`：可选，用于 HTTPS Loki 端点的自定义 CA 证书包路径。
+
+`GPUSTACK_LOG_QUERY_AUTHORIZATION` 与 `--log-query-ca-file` / `GPUSTACK_LOG_QUERY_CA_FILE` 均要求 `GPUSTACK_LOG_QUERY_URL` 使用 `https://`。
+
+命令行参数优先于环境变量，环境变量优先于 YAML。若覆盖配置时改变了 Loki 的协议、主机或端口，请在同一配置来源中重新设置或显式清空继承的授权头和 CA 文件路径，否则服务器会拒绝启动。切换到需要认证的端点时，请用环境变量同时设置 URL 和凭据。
 
 ## 从旧版 Compose 配置迁移 { #migration-from-older-compose-setups }
 

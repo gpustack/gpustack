@@ -7,8 +7,9 @@ from jinja2 import Environment, FileSystemLoader
 from .filters import to_dash_plural, to_snake_case, to_plural, to_underscore_plural
 
 
-def main():
-    cfg = Config(
+def build_default_config(output_dir: str = "gpustack/client") -> "Config":
+    return Config(
+        output_dir=output_dir,
         class_names=[
             "Worker",
             "Model",
@@ -24,6 +25,8 @@ def main():
         client_modules={"ModelInstance": "model_instance_client"},
     )
 
+
+def generate_to(cfg: "Config") -> None:
     env = Environment(loader=FileSystemLoader(cfg.template_dir), auto_reload=True)
     env.filters["to_snake_case"] = to_snake_case
     env.filters["to_plural"] = to_plural
@@ -36,6 +39,9 @@ def main():
     gen_clientset(env, cfg)
     write_init(cfg)
 
+
+def main():
+    generate_to(build_default_config())
     print("Code gen succeeded!")
 
 

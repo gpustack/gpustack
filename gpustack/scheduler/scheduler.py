@@ -4,7 +4,7 @@ import json
 import logging
 import os
 import queue
-from typing import Dict, List, Sequence, Tuple, Optional, Union, Mapping
+from typing import Dict, List, Sequence, Set, Tuple, Optional, Union, Mapping
 from weakref import WeakValueDictionary
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
@@ -56,7 +56,12 @@ from gpustack.policies.candidate_selectors.instance_type_whole_card_selector imp
 from gpustack.policies.candidate_selectors.custom_backend_resource_fit_selector import (
     CustomBackendResourceFitSelector,
 )
-from gpustack.policies.utils import ListMessageBuilder, should_skip_gpu_count_check
+from gpustack.policies.utils import (
+    ListMessageBuilder,
+    default_manual_gpu_count,
+    gpu_pool_width,
+    should_skip_gpu_count_check,
+)
 from gpustack.policies.worker_filters.backend_framework_filter import (
     BackendFrameworkFilter,
 )
@@ -161,7 +166,6 @@ from gpustack.utils.inference_backend import (
     load_model_backend_families,
     load_scoped_backend_families,
 )
-from gpustack.utils.math import largest_power_of_2_leq
 from gpustack.utils.model_source import get_draft_model_source
 from gpustack.utils.name import router_recovery_workload_name
 from gpustack.utils.vllm_topology import manual_dp_enabled, vllm_lb_mode
@@ -1284,20 +1288,8 @@ def _cards_per_member(model: Model, *, backend_family: Optional[str] = None) -> 
     InstanceType claim. That is also why the admission check keyed on it never
     fires.
     """
-    selector_map = {
-        BackendEnum.VLLM.value: VLLMResourceFitSelector,
-        BackendEnum.ASCEND_MINDIE.value: AscendMindIEResourceFitSelector,
-        BackendEnum.SGLANG.value: SGLangResourceFitSelector,
-    }
-    selector = (
-        selector_map.get(require_backend_family(get_backend(model), backend_family))
-        if model.backend
-        else None
-    )
-    if selector is None:
-        return 1
     try:
-        result = selector.get_world_size_from_backend_parameters(model)
+        world_size = _backend_world_size(model, backend_family)
     except Exception as e:
         logger.warning(
             "Could not read the world size of %s from its backend parameters; "
@@ -1306,7 +1298,6 @@ def _cards_per_member(model: Model, *, backend_family: Optional[str] = None) -> 
             e,
         )
         return 1
-    world_size, _ = result if result is not None else (None, None)
     return max(int(world_size or 1), 1)
 
 
@@ -1714,7 +1705,7 @@ def placement_worker_filters(
         *common,
         GPUSchedulabilityFilter(model, cpu_only=cpu_only),
         BackendFrameworkFilter(model),
-        LocalPathFilter(model),
+        LocalPathFilter(model, require_local_path=True),
         PDModeRuntimeFilter(model),
     ]
 
@@ -1733,6 +1724,7 @@ async def find_candidate(
     *,
     backend_families: Optional[Mapping[str, str]] = None,
     families_by_owner: Optional[ScopedBackendFamilies] = None,
+    retiring_by_worker: Optional[Mapping[int, Set[int]]] = None,
 ) -> Tuple[Optional[ModelInstanceScheduleCandidate], List[str]]:
     """
     Find a schedule candidate for the model instance.
@@ -1925,6 +1917,7 @@ async def find_candidate(
         model_instances,
         exclude_instance_id,
         backend_family=backend_family,
+        **({"retiring_by_worker": retiring_by_worker} if retiring_by_worker else {}),
     )
     messages.extend(port_messages)
     candidates = _prefer_cpu_retry_candidates(candidates, instance)
@@ -2503,54 +2496,50 @@ def set_model_categories(model: Model, model_type: CategoryEnum) -> bool:
     return True
 
 
+def _backend_world_size(model, backend_family):
+    family = require_backend_family(get_backend(model), backend_family)
+    selector = {
+        BackendEnum.VLLM: VLLMResourceFitSelector,
+        BackendEnum.ASCEND_MINDIE: AscendMindIEResourceFitSelector,
+        BackendEnum.SGLANG: SGLangResourceFitSelector,
+    }.get(family)
+    if selector and model.backend and model.backend_parameters:
+        result = selector.get_world_size_from_backend_parameters(model)
+        if result:
+            return result[0]
+    return None
+
+
+def model_gpus_per_replica(
+    model: Model, *, backend_family: Optional[str] = None
+) -> Optional[int]:
+    """Return the requested width, or None for capacity-based automatic sizing."""
+    family = require_backend_family(get_backend(model), backend_family)
+    selector = model.gpu_selector
+    if width := gpu_pool_width(model):
+        return width
+    if family == BackendEnum.VOX_BOX:
+        return 1
+    if not should_skip_gpu_count_check(model, backend_family=family):
+        width = _backend_world_size(model, family)
+        if width and width > 0:
+            return width
+    if selector and selector.gpu_ids:
+        return default_manual_gpu_count(model, backend_family=family)
+    return None
+
+
 def set_model_gpus_per_replica(
     model: Model, *, backend_family: Optional[str] = None
 ) -> bool:
-    """
-    Set the model's gpu_selector.gpus_per_replica based on its gpu_selector.gpu_ids and backend parameters.
-    Args:
-        model: Model to set.
-    Returns:
-        True if the model's gpu_selector.gpus_per_replica is updated, False otherwise.
-    """
-
-    family = require_backend_family(get_backend(model), backend_family)
-
-    def calculate_gpus_per_replica(model: Model) -> int:
-        if model.backend == BackendEnum.VOX_BOX.value:
-            return 1
-
-        replicas = model.replicas or 1
-        gpus_per_replica = len(model.gpu_selector.gpu_ids) // replicas
-
-        if should_skip_gpu_count_check(model, backend_family=family):
-            return gpus_per_replica
-
-        # User-specified world size from backend parameters takes precedence.
-        if model.backend_parameters is not None:
-            selector_map = {
-                BackendEnum.VLLM.value: VLLMResourceFitSelector,
-                BackendEnum.ASCEND_MINDIE.value: AscendMindIEResourceFitSelector,
-                BackendEnum.SGLANG.value: SGLangResourceFitSelector,
-            }
-            selector = selector_map.get(family) if model.backend else None
-            world_size = None
-            if selector:
-                result = selector.get_world_size_from_backend_parameters(model)
-                world_size, _ = result if result is not None else (None, None)
-            if world_size and world_size > 0:
-                return world_size
-
-        # The largest power of 2 less than or equal to (total GPUs / replicas), used as the initial per-replica GPU count.
-        return largest_power_of_2_leq(gpus_per_replica)
-
+    """Persist the inferred width only for a manually selected GPU pool."""
     if not model.gpu_selector or not model.gpu_selector.gpu_ids:
         return False
 
     if model.gpu_selector.gpus_per_replica and model.gpu_selector.gpus_per_replica > 0:
         return False
 
-    gpus_per_replica = calculate_gpus_per_replica(model)
+    gpus_per_replica = model_gpus_per_replica(model, backend_family=backend_family)
     model.gpu_selector.gpus_per_replica = gpus_per_replica
     try:
         flag_modified(model, "gpu_selector")

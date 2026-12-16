@@ -104,6 +104,7 @@ def backends(monkeypatch):
 
     monkeypatch.setattr(route, "async_session", open_session)
     monkeypatch.setattr(route.Worker, "all", AsyncMock(return_value=[]))
+    monkeypatch.setattr(route.Worker, "all_by_fields", AsyncMock(return_value=[]))
     monkeypatch.setattr(route.RunnerOverrideEntry, "all", AsyncMock(return_value=[]))
     monkeypatch.setattr(InferenceBackend, "all", AsyncMock(return_value=rows))
     monkeypatch.setattr(
@@ -384,3 +385,68 @@ async def test_backend_watch_scopes_replay_and_live_events(
 @pytest.mark.parametrize("scope", ["org-a", "cluster", "admin-org", "cluster-no-owner"])
 def test_backend_events_without_ownership_are_not_treated_as_global(scope):
     assert not route._is_backend_visible(_context(scope), SimpleNamespace(id=99))
+
+
+@pytest.mark.parametrize("cluster_id", [None, 0, -1, -(2**31) - 1])
+def test_backend_list_scopes_worker_reads_without_a_cluster(
+    backends, monkeypatch, cluster_id
+):
+    backends.app.dependency_overrides[get_tenant_context] = lambda: _context("org-a")
+    fetch = AsyncMock()
+    monkeypatch.setattr(route.Cluster, "one_by_id", fetch)
+    workers = AsyncMock(return_value=[])
+    monkeypatch.setattr(route.Worker, "all_by_fields", workers)
+    params = {} if cluster_id is None else {"cluster_id": cluster_id}
+    with TestClient(backends.app) as client:
+        response = client.get("/v2/inference-backends/list", params=params)
+
+    assert response.status_code == 200
+    fetch.assert_not_awaited()
+    assert workers.await_args.args[1] == {"deleted_at": None}
+    matches = _EvaluatorCompiler(route.Worker).process(
+        *workers.await_args.kwargs["extra_conditions"]
+    )
+    assert matches(route.Worker(owner_principal_id=10)) is True
+    assert matches(route.Worker(owner_principal_id=20)) is False
+
+
+@pytest.mark.parametrize(
+    "cluster_id,status",
+    [(1, 200), (2, 404), (3, 404), (2**31 - 1, 200), (2**31, 422), (10**20, 422)],
+)
+def test_backend_list_checks_cluster_visibility_before_reading_workers(
+    backends, monkeypatch, cluster_id, status
+):
+    backends.app.dependency_overrides[get_tenant_context] = lambda: _context("org-a")
+    max_cluster_id = 2**31 - 1
+    clusters = {
+        1: SimpleNamespace(id=1, owner_principal_id=10, deleted_at=None),
+        2: SimpleNamespace(id=2, owner_principal_id=20, deleted_at=None),
+        3: SimpleNamespace(
+            id=3, owner_principal_id=10, deleted_at=datetime.now(timezone.utc)
+        ),
+        max_cluster_id: SimpleNamespace(
+            id=max_cluster_id, owner_principal_id=10, deleted_at=None
+        ),
+    }
+    fetch = AsyncMock(side_effect=lambda session, id: clusters[id])
+    workers = AsyncMock(return_value=[])
+    monkeypatch.setattr(route.Cluster, "one_by_id", fetch)
+    monkeypatch.setattr(route.Worker, "all_by_fields", workers)
+
+    with TestClient(backends.app) as client:
+        response = client.get(
+            "/v2/inference-backends/list", params={"cluster_id": cluster_id}
+        )
+    assert response.status_code == status
+    if status == 200:
+        assert workers.await_args.args[1] == {
+            "deleted_at": None,
+            "cluster_id": cluster_id,
+        }
+    elif status == 404:
+        assert response.json()["message"] == "Cluster not found"
+        workers.assert_not_awaited()
+    else:
+        fetch.assert_not_awaited()
+        workers.assert_not_awaited()

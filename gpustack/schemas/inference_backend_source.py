@@ -407,10 +407,11 @@ async def reconcile_backend(
             if backend.version_configs and backend.version_configs.root:
                 for version, ver_config in backend.version_configs.root.items():
                     config_data = ver_config.model_dump()
-                    if config_data.get("built_in_frameworks"):
-                        config_data["custom_framework"] = config_data[
-                            "built_in_frameworks"
-                        ][0]
+                    if config_data.get("built_in_frameworks") is not None:
+                        frameworks = config_data["built_in_frameworks"]
+                        config_data["custom_framework"] = (
+                            frameworks[0] if frameworks else None
+                        )
                         config_data["built_in_frameworks"] = None
                     converted_versions[version] = VersionConfig(**config_data)
             flag_modified(backend, "version_configs")

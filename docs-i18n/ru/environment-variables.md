@@ -119,6 +119,9 @@ GPUStack поддерживает различные переменные сре
 | `GPUSTACK_TRACE_ADVERTISE_ENDPOINT` | Адрес внешнего приёмника OTLP/gRPC в формате `host:port`, который включается в новые команды регистрации воркеров. GPUStack игнорирует эту настройку, если включён приём трассировок через API сервера, в том числе при использовании встроенного Tempo. | — | Сервер |
 | `GPUSTACK_TRACE_QUERY_URL` | Базовый URL HTTP(S) Tempo для поиска трассировок из сведений о развёртывании. | — | Сервер |
 | `GPUSTACK_LOG_OTLP_ENDPOINT` | Полный URL приёма журналов OTLP/HTTP, например `http://<collector-host>:4318/v1/logs`. Указание адреса включает экспорт структурированных журналов. | — | Сервер & Воркер |
+| `GPUSTACK_LOG_QUERY_URL` | Базовый URL HTTP(S) Loki для запросов к экспортированным журналам платформы через `GET /v2/system/logs` и инструмент Ассистента/MCP `query_system_logs`. См. [Состояние системы и запросы к экспортированным журналам](user-guide/observability.md#system-health-and-exported-log-queries). | — | Сервер |
+| `GPUSTACK_LOG_QUERY_AUTHORIZATION` | Значение заголовка `Authorization` для HTTPS-запросов к журналам Loki. Требует, чтобы `GPUSTACK_LOG_QUERY_URL` использовал `https://`. | — | Сервер |
+| `GPUSTACK_LOG_QUERY_CA_FILE` | Путь к пользовательскому пакету сертификатов CA для проверки HTTPS-запросов к журналам Loki. Требует, чтобы `GPUSTACK_LOG_QUERY_URL` использовал `https://`. | — | Сервер |
 | `GPUSTACK_LOG_REDACT_PATTERNS` | Массив JSON непустых выражений RE2 для маскирования совпадений в экспортируемых журналах. См. [Маскирование экспортируемых журналов](user-guide/observability.md#redact-exported-logs). | `[]` | Сервер & Воркер |
 
 ### Настройка хранилища трассировок { #trace-storage-configuration }

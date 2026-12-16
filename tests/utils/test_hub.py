@@ -513,3 +513,249 @@ def test_read_safetensors_model_scope_ranges(config, monkeypatch, status, data, 
     model = Model(source=SourceEnum.MODEL_SCOPE, model_scope_model_id=f"org/{status}")
     with pytest.raises(ValueError, match=error):
         read_safetensors_tensors(model, ".engram.embed.")
+
+
+def test_read_safetensors_local_regex_pattern_matches_vllm_tables(tmp_path):
+    """Regex matching selects Engram, HYV4Flash, and sharded PLE tensors via index pruning."""
+    from gpustack.policies.lookup_table import DEFAULT_LOOKUP_TABLE_TENSOR_PATTERN
+
+    qwen_tensor = (
+        "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight"
+    )
+    hyv4_weight = "model.layers.2.engram_layer.multi_head_embedding.embedding.weight"
+    hyv4_scale = (
+        "model.layers.2.engram_layer.multi_head_embedding.embedding.weight_scale_inv"
+    )
+    engram_weight = "model.layers.1.engram.embed.weight"
+    other = "model.layers.0.self_attn.q_proj.weight"
+
+    write_shards(
+        tmp_path,
+        {
+            "model-1.safetensors": safetensors_bytes(
+                {
+                    qwen_tensor: {"dtype": "F8_E4M3", "data_offsets": [0, 100]},
+                    hyv4_weight: {"dtype": "F8_E4M3", "data_offsets": [100, 250]},
+                    hyv4_scale: {"dtype": "F32", "data_offsets": [250, 270]},
+                    engram_weight: {"dtype": "F8_E4M3", "data_offsets": [270, 300]},
+                }
+            ),
+            "model-2.safetensors": safetensors_bytes(
+                {other: {"dtype": "BF16", "data_offsets": [0, 64]}}
+            ),
+            "model.safetensors.index.json": json.dumps(
+                {
+                    "weight_map": {
+                        qwen_tensor: "model-1.safetensors",
+                        hyv4_weight: "model-1.safetensors",
+                        hyv4_scale: "model-1.safetensors",
+                        engram_weight: "model-1.safetensors",
+                        other: "model-2.safetensors",
+                    }
+                }
+            ).encode(),
+        },
+    )
+    model = Model(source=SourceEnum.LOCAL_PATH, local_path=str(tmp_path))
+    matched = read_safetensors_tensors(
+        model, pattern=DEFAULT_LOOKUP_TABLE_TENSOR_PATTERN
+    )
+    assert set(matched) == {qwen_tensor, hyv4_weight, hyv4_scale, engram_weight}
+
+    with pytest.raises(ValueError, match="Invalid safetensors tensor pattern"):
+        read_safetensors_tensors(model, pattern="[unclosed")
+
+
+@pytest.mark.asyncio
+async def test_worker_safetensors_route_accepts_pattern_and_validates(tmp_path):
+    """Worker safetensors route supports regex patterns and rejects missing/invalid matchers."""
+    from fastapi import HTTPException
+    from gpustack.routes.worker.filesystem import (
+        read_safetensors_tensors as worker_read_safetensors_tensors,
+    )
+
+    write_shards(tmp_path, {"model-1.safetensors": safetensors_bytes(ENGRAM)})
+    result = await worker_read_safetensors_tensors(
+        path=str(tmp_path), marker=None, pattern=r"engram\.embed\.weight$"
+    )
+    assert result == ENGRAM
+    assert (
+        await worker_read_safetensors_tensors(
+            path=str(tmp_path),
+            marker=None,
+            pattern=r"engram\.embed\.weight$",
+            require_index=True,
+        )
+        == {}
+    )
+
+    with pytest.raises(HTTPException) as missing_exc:
+        await worker_read_safetensors_tensors(
+            path=str(tmp_path), marker=None, pattern=None
+        )
+    assert missing_exc.value.status_code == 400
+
+    with pytest.raises(HTTPException) as bad_regex_exc:
+        await worker_read_safetensors_tensors(
+            path=str(tmp_path), marker=None, pattern="[bad"
+        )
+    assert bad_regex_exc.value.status_code == 400
+
+    with pytest.raises(HTTPException) as empty_path_exc:
+        await worker_read_safetensors_tensors(
+            path="   ", marker=".engram.", pattern=None
+        )
+    assert empty_path_exc.value.status_code == 400
+
+
+def test_read_safetensors_uses_single_nonstandard_index_and_prefers_default(tmp_path):
+    """A single *.safetensors.index.json narrows shard reads; model.safetensors.index.json wins."""
+    # 1. Single Ascend-style quant_model_weights.safetensors.index.json prunes shard-2 (corrupt).
+    dir_quant = tmp_path / "quant"
+    dir_quant.mkdir()
+    write_shards(
+        dir_quant,
+        {
+            "quant_model_weights-engram-1.safetensors": safetensors_bytes(ENGRAM),
+            "quant_model_weights-00001.safetensors": b"not-a-safetensors-file",
+            "quant_model_weights.safetensors.index.json": json.dumps(
+                {
+                    "weight_map": {
+                        "model.layers.1.engram.embed.weight": "quant_model_weights-engram-1.safetensors",
+                        "model.layers.0.q_proj.weight": "quant_model_weights-00001.safetensors",
+                    }
+                }
+            ).encode(),
+        },
+    )
+    m_quant = Model(source=SourceEnum.LOCAL_PATH, local_path=str(dir_quant))
+    assert read_safetensors_tensors(m_quant, ".engram.embed.") == ENGRAM
+
+    # 2. Standard model.safetensors.index.json takes precedence when another index exists.
+    dir_both = tmp_path / "both"
+    dir_both.mkdir()
+    write_shards(
+        dir_both,
+        {
+            "model-1.safetensors": safetensors_bytes(ENGRAM),
+            "model-2.safetensors": b"not-a-safetensors-file",
+            "model.safetensors.index.json": json.dumps(
+                {
+                    "weight_map": {
+                        "model.layers.1.engram.embed.weight": "model-1.safetensors",
+                        "model.layers.0.q_proj.weight": "model-2.safetensors",
+                    }
+                }
+            ).encode(),
+            "quant_model_weights.safetensors.index.json": json.dumps(
+                {
+                    "weight_map": {
+                        "model.layers.1.engram.embed.weight": "model-2.safetensors"
+                    }
+                }
+            ).encode(),
+        },
+    )
+    m_both = Model(source=SourceEnum.LOCAL_PATH, local_path=str(dir_both))
+    assert read_safetensors_tensors(m_both, ".engram.embed.") == ENGRAM
+
+    # 3. Multiple non-standard index files fall back to scanning all shards.
+    dir_multi = tmp_path / "multi"
+    dir_multi.mkdir()
+    write_shards(
+        dir_multi,
+        {
+            "shard-1.safetensors": safetensors_bytes(ENGRAM),
+            "shard-2.safetensors": safetensors_bytes(
+                {
+                    "model.layers.0.q_proj.weight": {
+                        "dtype": "BF16",
+                        "data_offsets": [0, 8],
+                    }
+                }
+            ),
+            "a.safetensors.index.json": json.dumps(
+                {"weight_map": {"model.layers.0.q_proj.weight": "shard-2.safetensors"}}
+            ).encode(),
+            "b.safetensors.index.json": json.dumps(
+                {
+                    "weight_map": {
+                        "model.layers.1.engram.embed.weight": "shard-1.safetensors"
+                    }
+                }
+            ).encode(),
+        },
+    )
+    m_multi = Model(source=SourceEnum.LOCAL_PATH, local_path=str(dir_multi))
+    assert read_safetensors_tensors(m_multi, ".engram.embed.") == ENGRAM
+
+
+def test_read_safetensors_no_safetensors_files_raises_and_require_index_skips_unindexed(
+    tmp_path,
+):
+    """Directories without .safetensors fail with FileNotFoundError; require_index skips unindexed shards."""
+    bin_only = tmp_path / "bin_only"
+    bin_only.mkdir()
+    (bin_only / "pytorch_model.bin").write_bytes(b"weights")
+    m_bin = Model(source=SourceEnum.LOCAL_PATH, local_path=str(bin_only))
+    with pytest.raises(FileNotFoundError, match="No safetensors files found"):
+        read_safetensors_tensors(m_bin, ".engram.embed.")
+
+    unindexed = tmp_path / "unindexed"
+    unindexed.mkdir()
+    (unindexed / "model-1.safetensors").write_bytes(b"corrupt")
+    m_unindexed = Model(source=SourceEnum.LOCAL_PATH, local_path=str(unindexed))
+    assert (
+        read_safetensors_tensors(m_unindexed, ".engram.embed.", require_index=True)
+        == {}
+    )
+
+
+def test_read_safetensors_require_index_transient_error_not_cached(config, monkeypatch):
+    """A transient index read error with require_index=True raises and does not poison cache."""
+    files = {
+        "model-1.safetensors": safetensors_bytes(SHARDS["model-1.safetensors"]),
+        "model.safetensors.index.json": json.dumps(INDEX).encode(),
+    }
+    index_calls = 0
+
+    def flaky_read_index(model, file_path, token=None, *, raise_on_error=False):
+        nonlocal index_calls
+        index_calls += 1
+        assert raise_on_error is True
+        if index_calls == 1:
+            raise TimeoutError("transient index timeout")
+        return INDEX
+
+    def parse_metadata(repo_id, name):
+        return SimpleNamespace(
+            tensors={
+                tensor: SimpleNamespace(**info)
+                for tensor, info in SHARDS[name].items()
+                if tensor != "__metadata__"
+            }
+        )
+
+    monkeypatch.setattr(
+        hub,
+        "HfApi",
+        lambda token: SimpleNamespace(parse_safetensors_file_metadata=parse_metadata),
+    )
+    monkeypatch.setattr(
+        hub, "list_repo", lambda *_, **__: [{"name": n, "size": 1} for n in files]
+    )
+    monkeypatch.setattr(hub, "read_repo_file_content", flaky_read_index)
+    m = Model(
+        source=SourceEnum.HUGGING_FACE,
+        huggingface_repo_id="org/transient-require-index",
+    )
+
+    with pytest.raises(TimeoutError, match="transient index timeout"):
+        read_safetensors_tensors(m, ".engram.embed.", require_index=True)
+    assert index_calls == 1
+
+    # Retry succeeds and populates the cache; a third call hits cache.
+    assert read_safetensors_tensors(m, ".engram.embed.", require_index=True) == ENGRAM
+    assert index_calls == 2
+    assert read_safetensors_tensors(m, ".engram.embed.", require_index=True) == ENGRAM
+    assert index_calls == 2

@@ -54,6 +54,7 @@ nav_translations:
   Single Sign-On (SSO) Authentication: Аутентификация с помощью единого входа (SSO)
   Observability: Наблюдаемость
   Benchmarking: Бенчмаркинг
+  Assistant: Ассистент
   Using Models: Использование моделей
   Using Large Language Models: Использование больших языковых моделей
   Using Vision Language Models: Использование визуально-языковых моделей
@@ -65,6 +66,8 @@ nav_translations:
   Tutorials: Практические руководства
   Integrations: Интеграции
   Inference APIs: API инференса
+  MCP Server: MCP-сервер
+  Agent Skills: Навыки агентов
   Integrate with Claude Code: Интеграция с Claude Code
   Integrate with Dify: Интеграция с Dify
   Integrate with RAGFlow: Интеграция с RAGFlow

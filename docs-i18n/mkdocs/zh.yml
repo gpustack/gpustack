@@ -60,6 +60,7 @@ nav_translations:
   Single Sign-On (SSO) Authentication: 单点登录（SSO）认证
   Observability: 可观测性
   Benchmarking: 性能测试
+  Assistant: 智能助手
   Using Models: 使用模型
   Using Large Language Models: 使用大语言模型
   Using Vision Language Models: 使用视觉语言模型
@@ -71,6 +72,8 @@ nav_translations:
   Tutorials: 教程
   Integrations: 集成
   Inference APIs: 推理 API
+  MCP Server: MCP 服务器
+  Agent Skills: Agent Skills
   Integrate with Claude Code: 与 Claude Code 集成
   Integrate with Dify: 与 Dify 集成
   Integrate with RAGFlow: 与 RAGFlow 集成

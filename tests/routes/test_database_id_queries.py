@@ -103,6 +103,7 @@ def test_database_id_query_range(client, method, path, name):
     [
         ("/v2/model-instances", ["id", "model_id", "worker_id", "cluster_id"]),
         ("/v2/cache-services", ["id", "worker_id", "cluster_id"]),
+        ("/v2/benchmarks", ["model_id", "worker_id"]),
     ],
 )
 def test_combined_filters_identify_the_invalid_id(client, path, filters):
@@ -121,9 +122,10 @@ def test_combined_filters_identify_the_invalid_id(client, path, filters):
         ("/v2/model-sets/1/specs", {"cluster_id": 0}, 204),
         ("/v2/gpu-instance-type-flavors", {}, 422),
         ("/v2/dashboard/overview", {"cluster_id": 0}, 422),
+        ("/v2/benchmarks", {"model_id": 0}, 422),
     ],
 )
-def test_cluster_id_query_contract(client, path, params, expected):
+def test_database_id_query_contract(client, path, params, expected):
     assert client.get(path, params=params).status_code == expected
 
 

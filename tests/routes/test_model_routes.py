@@ -1,4 +1,6 @@
 import asyncio
+import json
+import logging
 import time
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
@@ -1656,7 +1658,7 @@ async def test_add_targets_commits_recounted_route_counters(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_update_target_recounts_route_counters(monkeypatch):
+async def test_update_target_recounts_route_counters(monkeypatch, caplog):
     """Editing a target rewrites its state (a model switch goes
     UNAVAILABLE until the controller re-validates), so the route's
     counters must follow in the same commit: the after-commit event
@@ -1668,7 +1670,7 @@ async def test_update_target_recounts_route_counters(monkeypatch):
         name="r1",
         targets=1,
         ready_targets=1,
-        owner_principal_id=None,
+        owner_principal_id=9,
     )
     existing = ModelRouteTarget(
         id=2,
@@ -1701,16 +1703,29 @@ async def test_update_target_recounts_route_counters(monkeypatch):
     monkeypatch.setattr(model_routes, "_apply_target_plugin_sections", AsyncMock())
     monkeypatch.setattr(model_routes, "assert_resource_visible", lambda *a, **k: None)
 
+    caplog.set_level(logging.INFO, logger="gpustack.api.management_audit")
     await model_routes.update_model_route_target(
         id=2,
         session=MagicMock(commit=AsyncMock()),
-        ctx=MagicMock(),
+        ctx=_ctx(user_id=4, current_principal_id=9),
         input=ModelRouteTargetUpdateWithPlugins(model_id=5, weight=1),
     )
 
     # the provider->model switch went UNAVAILABLE in this very transaction
     assert existing.state == TargetStateEnum.UNAVAILABLE
     assert committed == {"targets": 1, "ready_targets": 0}
+    event = json.loads(
+        next(
+            record.getMessage()
+            for record in caplog.records
+            if record.name == "gpustack.api.management_audit"
+        )
+    )
+    assert event["action"] == "model_route_target.update"
+    assert event["result"] == "committed"
+    assert event["tenant_id"] == 9
+    assert event["resource_id"] == 2
+    assert event["config"] == {"route_id": 1, "model_id": 5, "weight": 1}
 
 
 @pytest.mark.asyncio

@@ -190,7 +190,9 @@ logging:
     - '\b1[3-9][0-9]{9}\b'
 ```
 
-ルールを適用するには、Docker コンテナーを再作成するか Helm リリースをアップグレードします。ログ基盤で `request_id` を使い、エクスポートされたレコードを確認してください。ルールは、GPUStack が管理する Alloy が新たにエクスポートするログに適用されます。元のレコードは `docker logs`、`kubectl logs`、またはランタイムのログファイルで参照できます。すでにエクスポートされたレコードやトレースはルールの対象外です。無効なルールによって Alloy のログエクスポートが止まる場合も、GPUStack はリクエストの処理を続けます。
+ルールを適用するには、Docker コンテナーを再作成するか Helm リリースをアップグレードします。ログ基盤で `request_id` を使い、エクスポートされたレコードを確認してください。ルールは、GPUStack が管理する Alloy が新たにエクスポートするログに適用されます。元のレコードは `docker logs`、`kubectl logs`、またはランタイムのログファイルで参照できます。すでにエクスポートされたレコードやトレースはルールの対象外です。
+
+Docker のログエクスポートでは、不正な形式の `GPUSTACK_LOG_REDACT_PATTERNS` があると、GPUStack のサービスが起動する前にプリラン処理が終了するため、コンテナーは起動を完了できません。値は有効な JSON 配列で、各要素は空でない文字列である必要があります。コンテナーログには `Failed to pre-check the configuration: GPUSTACK_LOG_REDACT_PATTERNS must be a JSON array of strings` と表示されるか、問題のある要素が `GPUSTACK_LOG_REDACT_PATTERNS[<index>] must be a non-empty RE2 expression` と示されます。JSON または示された要素を修正してから、コンテナーを再作成してください。このプリランチェックでは空でない RE2 式のコンパイルまでは行いません。そのため、Alloy がコンパイルできない式では、GPUStack がリクエストの処理を続けていてもログのエクスポートが停止する場合があります。
 
 ### リクエストの検索 { #look-up-a-request }
 
@@ -227,6 +229,23 @@ logging:
 !!! tip "PD のエンジンログを探す"
 
     SGLang Mooncake では、`request_id` で両方のエンジンログを検索し、`pd_attempt_id` でディスパッチ試行を区別します。vLLM NIXL では、`request_id` で入口のログを見つけ、その `pd_coordinator_id` で両方のエンジンログを検索します。入口のログにこのフィールドがない場合は、リクエスト時刻とインスタンスで Prefill のログを絞り込み、該当するレコードの `pd_coordinator_id` をコピーします。
+
+### システムヘルスとエクスポートログの検索 { #system-health-and-exported-log-queries }
+
+プラットフォーム管理者は、GPUStack の REST API、組み込みの[アシスタント](assistant.md)、または [MCP サーバー](../integrations/mcp-server.md)を通じて、コントロールプレーンの健全性確認およびエクスポート済み Loki ログの検索を直接実行できます。
+
+- **コントロールプレーンの健全性**（`GET /v2/system/health`、`inspect_system_health` ツール）：データベースプローブのレイテンシー、Event Bus サブスクライバーキューの飽和度、異常なワーカーとモデルインスタンス、およびログエクスポート・ログ検索・トレース・トレース検索の設定状態を返します。ログ検索バックエンドがなくても動作します。
+- **エクスポート済みシステムログ**（`GET /v2/system/logs`、`query_system_logs` ツール）：範囲制限付きの構造化フィルター（`service`：`all`、`gpustack.server`、`gpustack.worker`、`higress`、または `gpustack.engine`、最小重大度 `severity`（`ERROR`、`WARNING` または `INFO`）、`request_id`、`trace_id`、`worker_id`、`model_id`、`model_instance_id`、`keyword`、時間範囲は最大 24 時間・デフォルト `15m`、`limit` は最大 100）を使用して Loki からエクスポート済みログを検索します。返される診断テキスト内に認証情報が含まれる場合はマスクされます。
+
+`/v2/system/logs` と `query_system_logs` を有効にするには、GPUStack サーバーで Loki のベース URL を設定します。
+
+- `--log-query-url` / `GPUSTACK_LOG_QUERY_URL`：Loki の HTTP(S) ベース URL（例：`https://loki.example.com:3100`）。
+- `GPUSTACK_LOG_QUERY_AUTHORIZATION`：認証が必要な HTTPS Loki エンドポイント用の任意の `Authorization` ヘッダー値。
+- `--log-query-ca-file` / `GPUSTACK_LOG_QUERY_CA_FILE`：HTTPS Loki エンドポイント用の任意のカスタム CA バンドルのパス。
+
+`GPUSTACK_LOG_QUERY_AUTHORIZATION` および `--log-query-ca-file` / `GPUSTACK_LOG_QUERY_CA_FILE` は、いずれも `https://` の `GPUSTACK_LOG_QUERY_URL` を必要とします。
+
+CLI フラグは環境変数よりも優先され、環境変数は YAML よりも優先されます。上書きで Loki のスキーム、ホスト、ポートのいずれかが変わる場合は、引き継いだ認証ヘッダーと CA ファイルのパスを同じ設定元で再指定するか、明示的に空にしてください。そうしないとサーバーは起動しません。認証が必要な接続先に切り替える場合は、URL と認証情報を環境変数で一緒に指定してください。
 
 ## 以前の Compose 構成からの移行 { #migration-from-older-compose-setups }
 

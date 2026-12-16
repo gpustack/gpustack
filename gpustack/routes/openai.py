@@ -256,6 +256,7 @@ async def proxy_request_by_model(
         route_targets: List[RouteTargetResolution] = (
             await model_route_service.resolve_route_targets(model_name)
         )
+        _check_assistant_deployment(request, route_targets)
         if not route_targets:
             # resolve_route_targets filters on TargetStateEnum.ACTIVE, so an
             # empty result means either no such route or every target sitting
@@ -415,6 +416,20 @@ def _worker_response(
         headers=_worker_response_headers(resp.headers),
         content=body,
     )
+
+
+def _check_assistant_deployment(
+    request: Request, targets: List[RouteTargetResolution]
+) -> None:
+    deployment_id = getattr(request.state, "assistant_deployment_id", None)
+    if deployment_id is not None and any(
+        target.model_id != deployment_id or target.overridden_model_name is not None
+        for target in targets
+    ):
+        raise ServiceUnavailableException(
+            message="The assistant deployment route has changed",
+            is_openai_exception=True,
+        )
 
 
 async def _request_until_disconnect(
@@ -676,6 +691,8 @@ def filter_headers(headers, *, internal_inference: bool = False):
         "content-type",
         "transfer-encoding",
         "authorization",
+        "x-api-key",
+        "cookie",
     }
     if not internal_inference:
         # The Worker leg gets its trace context from the platform.

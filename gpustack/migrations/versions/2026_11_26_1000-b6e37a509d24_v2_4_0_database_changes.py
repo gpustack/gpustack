@@ -81,6 +81,12 @@ Bundles the pre-release schema changes for v2.4.0:
    ``ModelRoute.meta["lb"]`` and need no column. Same storage shape as
    ``fallback_status_codes``.
 
+9. Nullable ``variant`` column on ``router_override_entries``: openGauss with
+   default ``sql_compatibility = A`` stores empty strings as ``NULL``, causing
+   reconcile inserts to violate ``NOT NULL`` constraints. Relaxing ``variant``
+   to nullable lets empty strings persist on openGauss while
+   ``NullToEmptyString`` maps ``NULL`` back to ``""`` on read.
+
 Revision ID: b6e37a509d24
 Revises: f8c4a291bd65
 Create Date: 2026-11-26 10:00:00.000000
@@ -135,6 +141,7 @@ _RUNNER_LEGACY_COLUMNS = (
     ('dependency_probe', 'dependency_probe', _JSON),
     ('bundles', 'router_entrypoints', _JSON),
 )
+_ROUTER_NULLABLE_STRING_COLUMNS = ('variant',)
 
 # Rows are carried over in batches, so a large table does not have to be
 # read into memory at once.
@@ -320,6 +327,7 @@ def upgrade() -> None:
     _consolidate_runner_artifacts()
     _consolidate_motor_state()
     _create_router_source_tables()
+    _upgrade_router_override_nullable_strings()
 
 
 def downgrade() -> None:
@@ -685,7 +693,7 @@ def _create_router_override_entries() -> None:
             sa.Column(
                 'service_version', sqlmodel.sql.sqltypes.AutoString(), nullable=False
             ),
-            sa.Column('variant', sqlmodel.sql.sqltypes.AutoString(), nullable=False),
+            sa.Column('variant', sqlmodel.sql.sqltypes.AutoString(), nullable=True),
             sa.Column('platform', sqlmodel.sql.sqltypes.AutoString(), nullable=False),
             sa.Column('docker_image', sa.Text(), nullable=False),
             sa.Column('deprecated', sa.Boolean(), nullable=False),
@@ -748,3 +756,25 @@ def _drop_router_source_tables() -> None:
             ) as batch_op:
                 batch_op.drop_index(batch_op.f('ix_router_override_entries_service'))
         op.drop_table('router_override_entries')
+
+
+def _upgrade_router_override_nullable_strings() -> None:
+    table = 'router_override_entries'
+    if not table_exists(table):
+        return
+    inspector = sa.inspect(op.get_bind())
+    col_meta = {col['name']: col for col in inspector.get_columns(table)}
+    to_relax = [
+        col
+        for col in _ROUTER_NULLABLE_STRING_COLUMNS
+        if col in col_meta and not col_meta[col].get('nullable', True)
+    ]
+    if not to_relax:
+        return
+    with op.batch_alter_table(table, schema=None) as batch_op:
+        for col in to_relax:
+            batch_op.alter_column(
+                col,
+                existing_type=sqlmodel.sql.sqltypes.AutoString(),
+                nullable=True,
+            )

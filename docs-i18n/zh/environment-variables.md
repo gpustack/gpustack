@@ -122,6 +122,9 @@ TLS 协议版本配置会写入 `GPUSTACK_GATEWAY_MIRROR_INGRESS_NAME` 指定的
 | `GPUSTACK_TRACE_ADVERTISE_ENDPOINT` | 新生成的 Worker 注册命令中使用的外部 OTLP/gRPC 接收端地址，格式为 `host:port`。启用 Server 追踪写入 API 时（包括使用内置 Tempo 时），GPUStack 会忽略此设置。 | — | Server |
 | `GPUSTACK_TRACE_QUERY_URL` | 部署详情查询 Trace 使用的 Tempo HTTP(S) 基础 URL。 | — | Server |
 | `GPUSTACK_LOG_OTLP_ENDPOINT` | 完整的 OTLP/HTTP 日志写入 URL，例如 `http://<collector-host>:4318/v1/logs`。设置后启用结构化日志上报。 | — | Server & Worker |
+| `GPUSTACK_LOG_QUERY_URL` | 通过 `GET /v2/system/logs` 与 `query_system_logs` 助手/MCP 工具查询已导出平台日志所使用的 Loki HTTP(S) 基础 URL。参见[系统健康与导出日志查询](user-guide/observability.md#system-health-and-exported-log-queries)。 | — | Server |
+| `GPUSTACK_LOG_QUERY_AUTHORIZATION` | HTTPS Loki 日志查询使用的 `Authorization` 请求头值。要求 `GPUSTACK_LOG_QUERY_URL` 使用 `https://`。 | — | Server |
+| `GPUSTACK_LOG_QUERY_CA_FILE` | 验证 HTTPS Loki 日志查询所使用的自定义 CA 证书包路径。要求 `GPUSTACK_LOG_QUERY_URL` 使用 `https://`。 | — | Server |
 | `GPUSTACK_LOG_REDACT_PATTERNS` | 由非空 RE2 正则表达式组成的 JSON 数组，用于掩码上报日志中的匹配内容。参见[对上报日志脱敏](user-guide/observability.md#redact-exported-logs)。 | `[]` | Server & Worker |
 
 ### 追踪存储配置 { #trace-storage-configuration }

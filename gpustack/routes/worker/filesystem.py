@@ -254,8 +254,20 @@ async def get_model_weight_size(
 @router.get("/files/safetensors-tensors")
 async def read_safetensors_tensors(
     path: str = Query(..., description="Model directory path"),
-    marker: str = Query(
-        ..., min_length=1, description="Substring of dot-prefixed tensor names"
+    marker: Optional[str] = Query(
+        default=None,
+        min_length=1,
+        description="Substring of dot-prefixed tensor names",
+    ),
+    pattern: Optional[str] = Query(
+        default=None,
+        min_length=1,
+        max_length=1024,
+        description="Regular expression matching tensor names",
+    ),
+    require_index: bool = Query(
+        default=False,
+        description="Only read shards mapped by a valid root safetensors index",
     ),
 ):
     """
@@ -266,12 +278,22 @@ async def read_safetensors_tensors(
     - Uses os.path.realpath to resolve symlinks and prevent directory traversal
     - Only reads the headers of safetensors files listed in the directory
     """
+    if not path or not path.strip():
+        raise HTTPException(status_code=400, detail="Path cannot be empty")
+    if marker is None and pattern is None:
+        raise HTTPException(
+            status_code=400, detail="Either marker or pattern must be specified"
+        )
     validated_path = validate_path_security(path)
     if not os.path.isdir(validated_path):
         raise HTTPException(status_code=404, detail=f"Directory not found: {path}")
     try:
         return await asyncio.to_thread(
-            read_local_safetensors_tensors, validated_path, marker
+            read_local_safetensors_tensors,
+            validated_path,
+            marker=marker,
+            pattern=pattern,
+            require_index=require_index is True,
         )
     except FileNotFoundError as e:
         raise HTTPException(status_code=404, detail=str(e))

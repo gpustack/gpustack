@@ -1,7 +1,7 @@
 """Store Benchmark execution identities, monitoring bundles and their capacity policy.
 
 Revision ID: f8c4a291bd65
-Revises: e7b3c9a14f20
+Revises: 4c8a91e2f30b
 Create Date: 2026-11-19 01:00:00.000000
 """
 
@@ -14,7 +14,7 @@ from sqlalchemy.dialects.mysql import LONGBLOB
 from gpustack.migrations.utils import column_exists, table_exists
 
 revision: str = 'f8c4a291bd65'
-down_revision: Union[str, None] = 'e7b3c9a14f20'
+down_revision: Union[str, None] = '4c8a91e2f30b'
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 

@@ -14,7 +14,7 @@ import sqlalchemy as sa
 
 REVISION = 'e7b3c9a14f20'
 PARENT_REVISION = '921586f4a09b'
-CHILD_REVISION = 'f8c4a291bd65'
+CHILD_REVISION = '4c8a91e2f30b'
 
 
 def _migration_config(url=None):

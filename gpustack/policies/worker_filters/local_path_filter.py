@@ -1,3 +1,7 @@
+import asyncio
+from collections import defaultdict
+from contextlib import contextmanager
+from contextvars import ContextVar
 import logging
 from typing import List, Tuple
 
@@ -7,6 +11,19 @@ from gpustack.schemas.models import Model, SourceEnum
 from gpustack.schemas.workers import Worker
 
 logger = logging.getLogger(__name__)
+
+
+_path_checks = ContextVar("placement_path_checks", default=None)
+
+
+@contextmanager
+def reuse_path_checks():
+    """Reuse worker replies only while evaluating one placement snapshot."""
+    token = _path_checks.set({})
+    try:
+        yield
+    finally:
+        _path_checks.reset(token)
 
 
 class LocalPathFilter(WorkerFilter):
@@ -39,52 +56,90 @@ class LocalPathFilter(WorkerFilter):
         invalid_workers = []
         unchecked_workers = []
 
-        # Validate local path existence on each worker
+        checks = _path_checks.get()
+        limit = asyncio.Semaphore(8)
         async with WorkerFilesystemClient() as filesystem_client:
-            for worker in workers:
+
+            async def check(worker):
+                key = (getattr(worker, "id", None), worker.name, self._model.local_path)
+                if checks is not None and checks.get(key) is not None:
+                    return checks[key]
                 try:
-                    exists_response = await filesystem_client.path_exists(
-                        worker, self._model.local_path
-                    )
-                    if exists_response.exists:
-                        candidates.append(worker)
-                    else:
-                        invalid_workers.append(worker.name)
+                    async with limit:
+                        response = await filesystem_client.path_exists(
+                            worker, self._model.local_path
+                        )
                 except Exception as e:
                     logger.warning(
                         f"Failed to check path {self._model.local_path} "
                         f"on worker {worker.name}: {e}"
                     )
-                    unchecked_workers.append(worker.name)
+                    if checks is not None:
+                        checks[key] = None
+                    return None
+                if checks is not None:
+                    checks[key] = response.exists
+                return response.exists
 
-        messages = []
-        for worker_names, reason, action in (
-            (
-                invalid_workers,
-                "does not exist",
-                "Please ensure the model file is accessible on all workers.",
-            ),
-            (
-                unchecked_workers,
-                "could not be checked",
-                "Please check Worker connectivity and logs.",
-            ),
-        ):
-            if not worker_names:
-                continue
-            sorted_workers = sorted(worker_names)
-            if len(sorted_workers) > 3:
-                display_workers = sorted_workers[:3]
-                worker_list = (
-                    f"{', '.join(display_workers)}... "
-                    f"(+{len(sorted_workers) - 3} more)"
-                )
+            results = await asyncio.gather(*(check(worker) for worker in workers))
+
+        for worker, exists in zip(workers, results):
+            if exists is None:
+                unchecked_workers.append(worker.name)
+            elif exists:
+                candidates.append(worker)
             else:
-                worker_list = ', '.join(sorted_workers)
+                invalid_workers.append(worker.name)
 
-            messages.append(
-                f"The model file path '{self._model.local_path}' {reason} "
-                f"on the following workers: {worker_list}. {action}"
+        return candidates, _path_messages(
+            self._model.local_path, invalid_workers, unchecked_workers
+        )
+
+
+def cached_path_diagnostics(workers: List[Worker]) -> List[str]:
+    """Describe only failed checks on workers whose identities may be shared."""
+    worker_ids = {worker.id for worker in workers}
+    failures = defaultdict(lambda: ([], []))
+    for (worker_id, name, path), exists in (_path_checks.get() or {}).items():
+        if worker_id in worker_ids and exists is not True:
+            failures[path][exists is None].append(name)
+    return [
+        message
+        for path, (invalid, unchecked) in failures.items()
+        for message in _path_messages(path, invalid, unchecked)
+    ]
+
+
+def _path_messages(
+    path: str, invalid_workers: List[str], unchecked_workers: List[str]
+) -> List[str]:
+    messages = []
+    for worker_names, reason, action in (
+        (
+            invalid_workers,
+            "does not exist",
+            "Please ensure the model file is accessible on all workers.",
+        ),
+        (
+            unchecked_workers,
+            "could not be checked",
+            "Please check Worker connectivity and logs.",
+        ),
+    ):
+        if not worker_names:
+            continue
+        sorted_workers = sorted(worker_names)
+        if len(sorted_workers) > 3:
+            display_workers = sorted_workers[:3]
+            worker_list = (
+                f"{', '.join(display_workers)}... " f"(+{len(sorted_workers) - 3} more)"
             )
+        else:
+            worker_list = ', '.join(sorted_workers)
 
-        return candidates, messages
+        messages.append(
+            f"The model file path '{path}' {reason} "
+            f"on the following workers: {worker_list}. {action}"
+        )
+
+    return messages

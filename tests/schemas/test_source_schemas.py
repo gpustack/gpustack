@@ -1237,6 +1237,140 @@ def test_normalize_runner_json_leaves_the_source_stamp_out():
     assert "source_name" not in text and "source_type" not in text
 
 
+def test_parse_runner_json_coerces_null_optional_string_fields():
+    entry = dict(
+        _entry("1.0.0"),
+        backend_version=None,
+        original_backend_version=None,
+        backend_variant=None,
+    )
+    (parsed,) = runner_source._parse_runner_json(json.dumps([entry]), strict=True)
+    assert parsed.backend_version == ""
+    assert parsed.original_backend_version == ""
+    assert parsed.backend_variant == ""
+
+
+@pytest.mark.asyncio
+async def test_runner_and_router_overrides_round_trip_null_as_empty_string_for_opengauss():
+    """Simulate openGauss A-compat storing '' as NULL on optional string columns."""
+    from sqlalchemy import text as sa_text
+    from gpustack.schemas.router_source import (
+        RouterOverrideEntry,
+        reconcile_router_overrides,
+    )
+
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    try:
+        async with engine.begin() as connection:
+            await connection.run_sync(RunnerOverrideEntry.__table__.create)
+            await connection.run_sync(RouterOverrideEntry.__table__.create)
+            # Mirror openGauss sql_compatibility = A converting '' to NULL on insert.
+            await connection.execute(
+                sa_text(
+                    """
+                    CREATE TRIGGER runner_empty_to_null
+                    AFTER INSERT ON runner_override_entries
+                    BEGIN
+                        UPDATE runner_override_entries
+                        SET
+                            backend_version = NULLIF(backend_version, ''),
+                            original_backend_version = NULLIF(original_backend_version, ''),
+                            backend_variant = NULLIF(backend_variant, '')
+                        WHERE id = NEW.id;
+                    END
+                    """
+                )
+            )
+            await connection.execute(
+                sa_text(
+                    """
+                    CREATE TRIGGER router_empty_to_null
+                    AFTER INSERT ON router_override_entries
+                    BEGIN
+                        UPDATE router_override_entries
+                        SET variant = NULLIF(variant, '')
+                        WHERE id = NEW.id;
+                    END
+                    """
+                )
+            )
+
+        runner_payload = json.dumps(
+            [
+                dict(
+                    _entry("0.8.3"),
+                    backend="corex",
+                    backend_version="",
+                    original_backend_version="",
+                    backend_variant="",
+                )
+            ]
+        )
+        router_payload = json.dumps(
+            [
+                {
+                    "service": "vllm-router",
+                    "service_version": "0.1.0",
+                    "variant": "",
+                    "platform": "linux/amd64",
+                    "docker_image": "gpustack/mirrored-vllm-router:v0.1.0",
+                }
+            ]
+        )
+
+        async with AsyncSession(engine) as session:
+            await reconcile_runner_overrides(
+                session,
+                [SourceContent("official", SourceTypeEnum.OFFICIAL, runner_payload)],
+            )
+            await reconcile_router_overrides(
+                session,
+                [SourceContent("official", SourceTypeEnum.OFFICIAL, router_payload)],
+            )
+
+        # Verify raw DB actually holds NULL (just like openGauss A-compat).
+        async with engine.connect() as connection:
+            raw_runner = (
+                await connection.execute(
+                    sa_text(
+                        "SELECT backend_version, original_backend_version, backend_variant "
+                        "FROM runner_override_entries"
+                    )
+                )
+            ).one()
+            assert raw_runner == (None, None, None)
+            raw_router = (
+                await connection.execute(
+                    sa_text("SELECT variant FROM router_override_entries")
+                )
+            ).one()
+            assert raw_router == (None,)
+
+        # Verify ORM, pagination, Pydantic public schema, and Runner conversion all see "".
+        async with AsyncSession(engine) as session:
+            (runner_row,) = await RunnerOverrideEntry.all(session)
+            assert runner_row.backend_version == ""
+            assert runner_row.original_backend_version == ""
+            assert runner_row.backend_variant == ""
+
+            page = await RunnerOverrideEntry.paginated_by_query(session)
+            public = runner_source.RunnerOverrideEntriesPublic.model_validate(
+                page, from_attributes=True
+            )
+            assert public.items[0].backend_variant == ""
+            assert public.items[0].backend_version == ""
+            assert public.items[0].original_backend_version == ""
+
+            (merged,) = runner_source.merged_runners([runner_row], backend_variant="")
+            assert merged.backend_variant == ""
+            assert merged.backend_version == ""
+
+            (router_row,) = await RouterOverrideEntry.all(session)
+            assert router_row.variant == ""
+    finally:
+        await engine.dispose()
+
+
 def test_runner_source_does_not_hide_cpu_engines_or_mix_role_image():
     """Runner catalog is purely inference engines: ``backend='cpu'`` rows are
     preserved rather than hidden as routers, and ``role_image`` is not part of
@@ -1512,3 +1646,45 @@ def test_the_same_document_is_refused_on_the_way_in_through_the_api():
     assert normalize_backend_yaml(
         bare_framework, strict=True
     ) == normalize_backend_yaml(bare_framework)
+
+
+@pytest.mark.asyncio
+async def test_downgrade_converts_a_frameworkless_source_version():
+    """A source version that declares no framework normalizes to ``[]``, which
+    still marks it source-owned. Dropping the backend must convert it like any
+    other source version: leaving ``built_in_frameworks=[]`` in place would keep
+    the catalog marker on a now-custom row and fail the manual-marker rejection
+    on every later PUT."""
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    async with engine.begin() as conn:
+        await conn.run_sync(
+            SQLModel.metadata.create_all, tables=[InferenceBackend.__table__]
+        )
+
+    async with AsyncSession(engine) as session:
+        await InferenceBackend.create(
+            session,
+            InferenceBackend(
+                backend_name="foo",
+                owner_principal_id=None,
+                backend_source=BackendSourceEnum.COMMUNITY,
+                enabled=True,
+                version_configs=VersionConfigDict(
+                    root={
+                        "v1": VersionConfig(image_name="img:v1", built_in_frameworks=[])
+                    }
+                ),
+            ),
+        )
+
+        # The source stops publishing "foo"; the row carries user state (enabled).
+        await reconcile_backend(session, [])
+
+        row = await InferenceBackend.one_by_fields(
+            session, {"backend_name": "foo", "owner_principal_id": None}
+        )
+        assert row is not None
+        assert row.backend_source == BackendSourceEnum.CUSTOM
+        version = row.version_configs.root["v1"]
+        assert version.built_in_frameworks is None
+        assert version.custom_framework is None

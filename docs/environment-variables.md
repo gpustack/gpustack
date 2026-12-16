@@ -128,6 +128,9 @@ warning.
 | `GPUSTACK_TRACE_ADVERTISE_ENDPOINT` | External OTLP/gRPC receiver `host:port` advertised in new Worker registration commands. GPUStack ignores this setting when Server trace ingest is enabled, including with built-in Tempo. | — | Server |
 | `GPUSTACK_TRACE_QUERY_URL` | Tempo HTTP(S) base URL for querying traces in deployment details. | — | Server |
 | `GPUSTACK_LOG_OTLP_ENDPOINT` | Full OTLP/HTTP logs ingest URL, such as `http://<collector-host>:4318/v1/logs`. Setting it enables structured log export. | — | Server & Worker |
+| `GPUSTACK_LOG_QUERY_URL` | Loki HTTP(S) base URL for querying exported platform logs via `GET /v2/system/logs` and the `query_system_logs` Assistant/MCP tool. See [System Health and Exported Log Queries](user-guide/observability.md#system-health-and-exported-log-queries). | — | Server |
+| `GPUSTACK_LOG_QUERY_AUTHORIZATION` | `Authorization` header value for HTTPS Loki log queries. Requires `GPUSTACK_LOG_QUERY_URL` to use `https://`. | — | Server |
+| `GPUSTACK_LOG_QUERY_CA_FILE` | Path to a custom CA bundle for verifying HTTPS Loki log queries. Requires `GPUSTACK_LOG_QUERY_URL` to use `https://`. | — | Server |
 | `GPUSTACK_LOG_REDACT_PATTERNS` | A JSON array of non-empty RE2 patterns to mask matches in exported logs. See [Redact Exported Logs](user-guide/observability.md#redact-exported-logs). | `[]` | Server & Worker |
 
 ### Trace Storage Configuration

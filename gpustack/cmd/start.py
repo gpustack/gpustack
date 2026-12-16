@@ -6,14 +6,17 @@ import multiprocessing
 import os
 import sys
 from typing import Any, Dict
+from urllib.parse import urlsplit
 
 import yaml
+from pydantic_settings import EnvSettingsSource
 
 from gpustack.config.config import set_global_config
 from gpustack import envs
 from gpustack.extension import Plugin, iter_plugin_classes, resolve_version_info
 from gpustack.logging import setup_application_logging
 from gpustack.utils.envs import get_gpustack_env, get_gpustack_env_bool
+from gpustack.utils.task import run_asyncio
 from gpustack.worker.worker import Worker
 from gpustack.config import Config
 from gpustack.server.server import Server
@@ -385,6 +388,17 @@ def start_cmd_options(parser_server: argparse.ArgumentParser):
         "--trace-query-url",
         help="Tempo HTTP base URL for deployment request tracing.",
         default=get_gpustack_env("TRACE_QUERY_URL"),
+    )
+    server_group.add_argument(
+        "--log-query-url",
+        help=(
+            "Loki HTTP base URL for querying exported system logs. "
+            "Set GPUSTACK_LOG_QUERY_AUTHORIZATION for HTTPS authentication."
+        ),
+    )
+    server_group.add_argument(
+        "--log-query-ca-file",
+        help="Custom CA bundle for HTTPS Loki queries.",
     )
     server_group.add_argument(
         "--disable-builtin-observability",
@@ -920,7 +934,7 @@ def run_server(cfg: Config):
     )
 
     try:
-        asyncio.run(server.start())
+        run_asyncio(server.start())
     except (KeyboardInterrupt, asyncio.CancelledError):
         pass
     except Exception:
@@ -1006,7 +1020,57 @@ def set_common_options(args, config_data: dict):
         set_config_option(args, config_data, option)
 
 
+def _log_query_origin(url: str) -> tuple:
+    try:
+        parsed = urlsplit(url.strip())
+        default_port = 443 if parsed.scheme == "https" else 80
+        return parsed.scheme, parsed.hostname, parsed.port or default_port
+    except (AttributeError, ValueError):
+        raise ValueError("Invalid log_query_url") from None
+
+
+def _set_log_query_options(args: argparse.Namespace, config_data: dict) -> None:
+    # Keep each credential bound to the origin that supplied it. Explicit
+    # empty values override lower-priority settings, including BaseSettings.
+    security = ("log_query_authorization", "log_query_ca_file")
+    fields = ("log_query_url", *security)
+    settings = EnvSettingsSource(Config)
+    env = {
+        key: settings.get_field_value(Config.model_fields[key], key)[0]
+        for key in fields
+    }
+    cli = {key: getattr(args, key, None) for key in fields}
+    resolved = {}
+    credential_urls = {}
+    for source in (config_data, env, cli):
+        url = source.get("log_query_url")
+        if isinstance(url, str) and not url.strip():
+            resolved.update(dict.fromkeys(fields))
+            credential_urls.clear()
+            continue
+        if url is not None:
+            resolved["log_query_url"] = url
+        for key in security:
+            value = source.get(key)
+            if value is not None:
+                resolved[key] = None if value == "" else value
+                credential_urls[key] = resolved.get("log_query_url")
+
+    url = resolved.get("log_query_url")
+    for key, bound_url in credential_urls.items():
+        if (
+            url
+            and bound_url
+            and resolved[key]
+            and url != bound_url
+            and _log_query_origin(url) != _log_query_origin(bound_url)
+        ):
+            raise ValueError(f"Set or clear {key} when changing the Loki origin")
+    config_data.update(resolved)
+
+
 def set_server_options(args, config_data: dict):
+    _set_log_query_options(args, config_data)
     for option in Config.model_fields:
         if option.startswith('benchmark_archive_'):
             set_config_option(args, config_data, option)
