@@ -2156,7 +2156,32 @@ def test_an_imported_catalog_configuration_overrides_its_spec():
     assert only.backend_parameters == ["--changed"]
 
 
-def test_detail_and_render_use_the_same_cluster_owner(monkeypatch):
+@pytest.mark.asyncio
+@pytest.mark.parametrize("visible, status", [(False, 404), (True, 403)])
+async def test_foreign_cluster_cannot_supply_recipe_workers(
+    monkeypatch, visible, status
+):
+    from types import SimpleNamespace
+    from gpustack.api.exceptions import HTTPException
+    from gpustack.routes import recipes as routes
+    from tests.server.test_custom_recipes import tenant
+
+    ctx = tenant(org=1)
+    cluster = SimpleNamespace(id=25, owner_principal_id=2, deleted_at=None)
+    if visible:
+        ctx.accessible_cluster_ids.add(cluster.id)
+    monkeypatch.setattr(routes.Cluster, "one_by_id", AsyncMock(return_value=cluster))
+    workers = AsyncMock()
+    monkeypatch.setattr(service, "cluster_workers", workers)
+
+    with pytest.raises(HTTPException) as error:
+        await routes._cluster_scope(object(), ctx, cluster.id)
+    assert error.value.status_code == status
+    workers.assert_not_awaited()
+
+
+@pytest.mark.parametrize("org", [None, 2])
+def test_detail_and_render_use_the_same_cluster_owner(monkeypatch, org):
     from types import SimpleNamespace
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
@@ -2170,8 +2195,10 @@ def test_detail_and_render_use_the_same_cluster_owner(monkeypatch):
     register_handlers(app)
     app.include_router(routes.router, prefix="/recipes")
     app.dependency_overrides[get_session] = lambda: object()
-    app.dependency_overrides[get_tenant_context] = lambda: tenant(admin=True)
-    cluster = SimpleNamespace(id=25, owner_principal_id=2)
+    app.dependency_overrides[get_tenant_context] = lambda: tenant(
+        org, admin=org is None
+    )
+    cluster = SimpleNamespace(id=25, owner_principal_id=2, deleted_at=None)
     monkeypatch.setattr(routes.Cluster, "one_by_id", AsyncMock(return_value=cluster))
     monkeypatch.setattr(service, "cluster_workers", AsyncMock(return_value=[]))
     getter = AsyncMock(return_value=OTHER)
