@@ -9,12 +9,20 @@ import pytest
 from gpustack.scheduler import evaluator
 from gpustack.policies import utils as policy_utils
 from gpustack.schemas.model_sets import ModelSpec
-from gpustack.schemas.models import DisaggregationSpec, RoleSpec, SourceEnum
+from gpustack.schemas.models import (
+    DisaggregationSpec,
+    DistributedServers,
+    ModelConfigSnapshot,
+    ModelInstanceLaunchIdentity,
+    ModelInstanceSubordinateWorker,
+    RoleSpec,
+    SourceEnum,
+)
 from gpustack.schemas.port_reservations import WorkerPortAvailability
 from gpustack.schemas.workers import CPUInfo, WorkerStateEnum
 from tests.fixtures.workers.fixtures import linux_nvidia_22_H100_80gx8
 from tests.utils.mock import mock_async_session
-from tests.utils.model import new_model_instance
+from tests.utils.model import make_model, new_model_instance
 
 
 def mock_evaluation_inventory(monkeypatch, workers):
@@ -205,6 +213,24 @@ def _local_vllm_evaluation(
     return model, worker
 
 
+def _mock_local_workers(monkeypatch, workers):
+    from gpustack.scheduler import port_budget
+
+    snapshots = {
+        worker.id: WorkerPortAvailability(
+            worker_id=worker.id, generation=uuid4(), port_range='40000-40255'
+        )
+        for worker in workers
+    }
+    monkeypatch.setattr(
+        port_budget, 'worker_port_snapshots', AsyncMock(return_value=snapshots)
+    )
+    # Workers mount the fixture at the same path as the server.
+    path_exists = AsyncMock(return_value=SimpleNamespace(exists=True))
+    monkeypatch.setattr(evaluator.WorkerFilesystemClient, 'path_exists', path_exists)
+    return path_exists
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize('fits', [False, True])
 @pytest.mark.parametrize('tolerate_metadata_errors', [False, True])
@@ -222,28 +248,10 @@ def _local_vllm_evaluation(
 async def test_unsaved_spec_completes_real_resource_evaluation(
     config, monkeypatch, tmp_path, mode, pd, fits, tolerate_metadata_errors
 ):
-    from gpustack.scheduler import port_budget
-
     model, worker = _local_vllm_evaluation(
         monkeypatch, tmp_path, mode, pd, fits, tolerate_metadata_errors
     )
-    monkeypatch.setattr(
-        port_budget,
-        'worker_port_snapshots',
-        AsyncMock(
-            return_value={
-                worker.id: WorkerPortAvailability(
-                    worker_id=worker.id,
-                    generation=uuid4(),
-                    port_range='40000-40255',
-                )
-            }
-        ),
-    )
-
-    # The worker mounts the fixture at the same path as the server.
-    path_exists = AsyncMock(return_value=SimpleNamespace(exists=True))
-    monkeypatch.setattr(evaluator.WorkerFilesystemClient, 'path_exists', path_exists)
+    path_exists = _mock_local_workers(monkeypatch, [worker])
     preview = not tolerate_metadata_errors
     (result,) = await evaluator.evaluate_models(
         config, None, [model], cluster_id=1, include_placement=preview
@@ -281,6 +289,68 @@ async def test_unsaved_spec_completes_real_resource_evaluation(
             'decode',
             'router',
         }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["executor", "snapshot", "managed", "follower"])
+async def test_cached_evaluation_tracks_ray_workers(
+    config, monkeypatch, tmp_path, change
+):
+    model, worker = _local_vllm_evaluation(
+        monkeypatch,
+        tmp_path,
+        "internal",
+        pd=False,
+        fits=False,
+        tolerate_metadata_errors=False,
+    )
+    model.backend_parameters = ["--tp=2", "--distributed-executor-backend=ray"]
+    workers = [
+        worker,
+        worker.model_copy(update={"id": 99, "name": "second"}, deep=True),
+    ]
+    _mock_local_workers(monkeypatch, workers)
+    existing = new_model_instance(2, "existing", 1, worker_id=333)
+    existing.cluster_id = 1
+    existing.model = make_model(backend="vLLM")
+    existing.backend = "vLLM"
+    existing.distributed_servers = DistributedServers(
+        subordinate_workers=[ModelInstanceSubordinateWorker(worker_id=worker.id)]
+    )
+
+    async def evaluate():
+        return await evaluator.evaluate_model_with_cache(
+            config, None, model, workers, [existing], cluster_id=1
+        )
+
+    blocked = await evaluate()
+    assert not blocked.compatible and not blocked.error, blocked.error_message
+    assert any("Ray" in message for message in blocked.scheduling_messages)
+    assert await evaluate() is blocked
+
+    # The instance ID, backend family and resource claims stay unchanged.
+    mp = ["--distributed-executor-backend=mp"]
+    if change == "executor":
+        existing.model.backend_parameters = mp
+    elif change == "snapshot":
+        existing.pid = 123
+        existing.model_config_snapshot = ModelConfigSnapshot(
+            backend_parameters=mp,
+            launch_identity=ModelInstanceLaunchIdentity.from_instance(existing),
+        )
+    elif change == "managed":
+        existing.distributed_servers.workloads = []
+    else:
+        existing.distributed_servers.subordinate_workers[0].worker_id = 334
+
+    fit = await evaluate()
+    assert fit.compatible and not fit.error, fit.scheduling_messages
+    assert await evaluate() is fit
+    if change == "snapshot":
+        existing.model.backend_parameters = ["--distributed-executor-backend=ray"]
+        assert await evaluate() is fit
+        existing.restart_count = 1
+        assert await evaluate() is blocked
 
 
 @pytest.mark.asyncio

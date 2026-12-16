@@ -1603,7 +1603,9 @@ async def test_ray_placement_skips_bound_workers_and_keeps_alternatives(
 
     blocked = selector()
     assert await blocked.select_candidates(workers) == []
-    assert 'Ray' in ' '.join(blocked.get_messages())
+    message = '\n'.join(blocked.get_messages())
+    assert 'Ray' in message
+    assert '\n\n' not in message
 
     workers.append(linux_nvidia_0_4090_24gx1())
     [candidate] = await selector().select_candidates(workers)

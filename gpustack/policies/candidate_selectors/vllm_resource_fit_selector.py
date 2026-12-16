@@ -299,7 +299,7 @@ class VLLMResourceFitSelector(ScheduleCandidatesSelector):
         if search_limit := event_messages.get(_EVENT_ACTION_GPU_SUBSET_SEARCH_LIMIT):
             messages += "\n" + search_limit
         if ray_busy := event_messages.get(_EVENT_ACTION_RAY_BUSY):
-            messages += "\n" + ray_busy
+            messages = messages.rstrip("\n") + "\n" + ray_busy
 
         self._messages.append(messages)
 
@@ -983,46 +983,6 @@ class VLLMResourceFitSelector(ScheduleCandidatesSelector):
 
         return []
 
-    def _instance_uses_ray(self, instance: ModelInstance) -> bool:
-        """Resolve the executor of a stored or planned distributed instance."""
-        model = getattr(instance, "model", None)
-        role = getattr(instance, "role", None)
-        families = self._families_by_owner.get(
-            getattr(model, "owner_principal_id", None)
-        )
-        snapshot = getattr(instance, "model_config_snapshot", None)
-        if snapshot is not None:
-            # Saved deployment settings can change without restarting the workers.
-            launch = ModelInstanceLaunchIdentity.from_instance(instance)
-            if launch is not None and snapshot.launch_identity == launch:
-                backend = instance.backend
-                if not backend and model is not None:
-                    backend = get_backend(model, find_role(model, role))
-                recorded = getattr(
-                    instance.distributed_servers, "recovery_backend", None
-                )
-                family = recorded or (families or {}).get(backend, backend)
-                return (
-                    family == BackendEnum.VLLM
-                    and vllm_executor_backend(
-                        snapshot.backend_parameters,
-                        backend,
-                        instance.backend_version,
-                        snapshot.image_name,
-                    )
-                    == "ray"
-                )
-
-        if model is None:
-            return False
-        family = getattr(instance, "backend_family", None) or get_backend_family(
-            model, families, find_role(model, role)
-        )
-        return (
-            family == BackendEnum.VLLM
-            and model_executor_backend(role_effective_model(model, role)) == "ray"
-        )
-
     def _available_distributed_workers(self, workers: List[Worker]) -> List[Worker]:
         """Ray binds fixed ports on the leader and every follower."""
         if (
@@ -1036,25 +996,16 @@ class VLLMResourceFitSelector(ScheduleCandidatesSelector):
         ):
             return workers
 
-        available = {worker.id for worker in workers}
-        for instance in self._model_instances:
-            servers = getattr(instance, "distributed_servers", None)
-            if not (servers and servers.subordinate_workers):
-                continue
-            if getattr(servers, "workloads", None) is not None:
-                continue
-            bound = available.intersection(member_worker_ids(instance))
-            if bound and self._instance_uses_ray(instance):
-                available.difference_update(bound)
-
-        eligible = [worker for worker in workers if worker.id in available]
-        if len(eligible) < len(workers):
+        occupied = ray_occupied_worker_ids(
+            workers, self._model_instances, self._families_by_owner
+        )
+        if occupied:
             self._event_collector.add(
                 EventLevelEnum.INFO,
                 _EVENT_ACTION_RAY_BUSY,
                 "- Each worker can participate in only one distributed vLLM Ray instance.",
             )
-        return eligible
+        return [worker for worker in workers if worker.id not in occupied]
 
     def _manual_select_multi_worker_multi_gpu_candidates(
         self,
@@ -1268,6 +1219,65 @@ class VLLMResourceFitSelector(ScheduleCandidatesSelector):
                 f"vLLM multi-node: --data-parallel-size {dp} must be a multiple "
                 f"of --data-parallel-size-local {dpl}."
             )
+
+
+def ray_occupied_worker_ids(
+    workers: List[Worker],
+    model_instances: List[ModelInstance],
+    families_by_owner: ScopedBackendFamilies,
+) -> set[int]:
+    """Return the workers in this pool whose fixed Ray ports are reserved."""
+    pool = {worker.id for worker in workers}
+    occupied = set()
+    for instance in model_instances:
+        servers = getattr(instance, "distributed_servers", None)
+        if not (servers and servers.subordinate_workers):
+            continue
+        if getattr(servers, "workloads", None) is not None:
+            continue
+        bound = pool.intersection(member_worker_ids(instance))
+        if bound and _instance_uses_ray(instance, families_by_owner):
+            occupied.update(bound)
+    return occupied
+
+
+def _instance_uses_ray(
+    instance: ModelInstance, families_by_owner: ScopedBackendFamilies
+) -> bool:
+    """Resolve the executor of a stored or planned distributed instance."""
+    model = getattr(instance, "model", None)
+    role = getattr(instance, "role", None)
+    families = families_by_owner.get(getattr(model, "owner_principal_id", None))
+    snapshot = getattr(instance, "model_config_snapshot", None)
+    if snapshot is not None:
+        # Saved deployment settings can change without restarting the workers.
+        launch = ModelInstanceLaunchIdentity.from_instance(instance)
+        if launch is not None and snapshot.launch_identity == launch:
+            backend = instance.backend
+            if not backend and model is not None:
+                backend = get_backend(model, find_role(model, role))
+            recorded = getattr(instance.distributed_servers, "recovery_backend", None)
+            family = recorded or (families or {}).get(backend, backend)
+            return (
+                family == BackendEnum.VLLM
+                and vllm_executor_backend(
+                    snapshot.backend_parameters,
+                    backend,
+                    instance.backend_version,
+                    snapshot.image_name,
+                )
+                == "ray"
+            )
+
+    if model is None:
+        return False
+    family = getattr(instance, "backend_family", None) or get_backend_family(
+        model, families, find_role(model, role)
+    )
+    return (
+        family == BackendEnum.VLLM
+        and model_executor_backend(role_effective_model(model, role)) == "ray"
+    )
 
 
 def _create_candidate(
