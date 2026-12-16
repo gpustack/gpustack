@@ -3896,7 +3896,7 @@ def test_an_engine_role_that_stops_answering_is_marked_error():
 
 
 def test_a_role_less_instance_is_still_probed():
-    """The rule keys off the role, so a plain deployment is untouched."""
+    """A plain LLM deployment can answer the minimal inference request."""
     manager, _ = _build_serve_manager()
     model = new_model(
         1,
@@ -3921,6 +3921,114 @@ def test_a_role_less_instance_is_still_probed():
         manager.sync_model_instances_inference_health()
 
     assert probed == ["plain"]
+
+
+@pytest.mark.parametrize(
+    "category, backend, backend_path, model_path, expected_path",
+    [
+        (CategoryEnum.TEXT_TO_SPEECH, BackendEnum.VLLM, None, None, "/health"),
+        (CategoryEnum.TEXT_TO_SPEECH, BackendEnum.VOX_BOX, None, None, "/v1/models"),
+        (CategoryEnum.SPEECH_TO_TEXT, BackendEnum.VLLM, None, None, "/health"),
+        (
+            CategoryEnum.IMAGE,
+            BackendEnum.VLLM,
+            "/backend-health",
+            None,
+            "/backend-health",
+        ),
+        (CategoryEnum.VIDEO, BackendEnum.VLLM, "/backend-health", "/ready", "/ready"),
+        (CategoryEnum.UNKNOWN, BackendEnum.VLLM, None, None, "/health"),
+        (CategoryEnum.DECISION, BackendEnum.VLLM, None, None, "/health"),
+    ],
+)
+def test_running_probe_uses_health_endpoint_for_unsupported_categories(
+    category, backend, backend_path, model_path, expected_path
+):
+    manager, _ = _build_serve_manager()
+    model = new_model(
+        1,
+        "plain",
+        huggingface_repo_id="example/model",
+        backend=backend,
+        categories=[category],
+        owner_principal_id=42,
+    )
+    model.env = {
+        "GPUSTACK_MODEL_INFERENCE_HEALTH_CHECK_ENABLED": "true",
+        "GPUSTACK_MODEL_INFERENCE_HEALTH_CHECK_INTERVAL": "60",
+        "GPUSTACK_MODEL_INFERENCE_HEALTH_CHECK_TIMEOUT": "23",
+        "GPUSTACK_MODEL_INFERENCE_HEALTH_CHECK_FAILURE_THRESHOLD": "2",
+    }
+    if model_path is not None:
+        model.env["GPUSTACK_MODEL_HEALTH_CHECK_PATH"] = model_path
+    lookup = manager._inference_backend_manager.get_backend_by_name
+    lookup.return_value = InferenceBackend(
+        backend_name=backend, health_check_path=backend_path
+    )
+    mi = _member(1, None)
+    mi.worker_ip, mi.port = "10.0.0.1", 8000
+    manager._model_instance_by_instance_id[mi.id] = mi
+    manager._model_cache_by_instance[mi.id] = model
+
+    with (
+        patch("gpustack.worker.serve_manager.requests.get") as get,
+        patch("gpustack.worker.serve_manager.requests.post") as post,
+        patch("gpustack.worker.serve_manager.time.time", return_value=100) as clock,
+        patch.object(manager, "_update_model_instance") as update,
+    ):
+        get.return_value.status_code = 503
+        manager.sync_model_instances_inference_health()
+        get.assert_called_once_with(f"http://10.0.0.1:8000{expected_path}", timeout=23)
+        update.assert_not_called()
+
+        clock.return_value += 60
+        manager.sync_model_instances_inference_health()
+
+    post.assert_not_called()
+    lookup.assert_called_with(backend, 42)
+    assert get.call_count == 2
+    update.assert_called_once_with(
+        mi.id,
+        state=ModelInstanceStateEnum.ERROR,
+        state_message="Inference health check failed.",
+    )
+
+
+@pytest.mark.parametrize(
+    "backend, backend_path, model_path, expected_path",
+    [
+        (BackendEnum.CUSTOM, "/backend-health", None, "/backend-health"),
+        ("vendor-engine", "/backend-health", None, "/backend-health"),
+        ("vendor-engine", None, "/ready", "/ready"),
+        (BackendEnum.CUSTOM, None, None, None),
+        ("vendor-engine", None, None, None),
+    ],
+)
+def test_running_probe_uses_configured_custom_backend_health_endpoint(
+    backend, backend_path, model_path, expected_path
+):
+    manager, _ = _build_serve_manager()
+    model = new_model(1, "custom", huggingface_repo_id="example/model", backend=backend)
+    if model_path is not None:
+        model.env = {"GPUSTACK_MODEL_HEALTH_CHECK_PATH": model_path}
+    manager._inference_backend_manager.get_backend_by_name.return_value = (
+        InferenceBackend(backend_name=backend, health_check_path=backend_path)
+    )
+    mi = _member(1, None)
+    mi.worker_ip, mi.port = "10.0.0.1", 8000
+
+    with (
+        patch("gpustack.worker.serve_manager.requests.get") as get,
+        patch("gpustack.worker.serve_manager.requests.post") as post,
+    ):
+        get.return_value.status_code = 200
+        assert manager._probe_running_instance(mi, model, timeout=23) is True
+
+    post.assert_not_called()
+    if expected_path is None:
+        get.assert_not_called()
+    else:
+        get.assert_called_once_with(f"http://10.0.0.1:8000{expected_path}", timeout=23)
 
 
 def test_the_managed_router_is_not_skipped_as_a_custom_backend():
@@ -4035,23 +4143,32 @@ def test_the_probe_does_not_inherit_the_readiness_timeout():
 
 
 @pytest.mark.parametrize(
-    "backend, role, pd_mode, configured_timeout, expected_timeout",
+    "backend, role, pd_mode, category, configured_timeout, expected_timeout",
     [
-        (BackendEnum.SGLANG, "prefill", True, None, 25),
-        (BackendEnum.SGLANG, "decode", True, "12", 12),
-        (BackendEnum.SGLANG, "router", True, None, 15),
-        (BackendEnum.SGLANG, "prefill", False, None, 15),
-        (BackendEnum.SGLANG, None, False, None, 15),
-        (BackendEnum.VLLM, "prefill", True, None, 15),
+        (BackendEnum.SGLANG, "prefill", True, CategoryEnum.LLM, None, 25),
+        (BackendEnum.SGLANG, "decode", True, CategoryEnum.LLM, "12", 12),
+        (BackendEnum.SGLANG, "router", True, CategoryEnum.LLM, None, 15),
+        (BackendEnum.SGLANG, "prefill", False, CategoryEnum.LLM, None, 15),
+        (BackendEnum.SGLANG, None, False, CategoryEnum.LLM, None, 15),
+        (BackendEnum.SGLANG, None, False, CategoryEnum.TEXT_TO_SPEECH, None, 25),
+        (BackendEnum.SGLANG, None, False, CategoryEnum.IMAGE, None, 25),
+        (BackendEnum.SGLANG, None, False, CategoryEnum.IMAGE, "12", 12),
+        (BackendEnum.VLLM, "prefill", True, CategoryEnum.LLM, None, 15),
     ],
 )
-def test_running_probe_timeout_for_engine_roles(
-    backend, role, pd_mode, configured_timeout, expected_timeout
+def test_running_probe_timeout(
+    backend, role, pd_mode, category, configured_timeout, expected_timeout
 ):
     from gpustack.schemas.models import DisaggregationSpec, PDModeEnum
 
     manager, _ = _build_serve_manager()
-    model = new_model(1, "test", huggingface_repo_id="example/model", backend=backend)
+    model = new_model(
+        1,
+        "test",
+        huggingface_repo_id="example/model",
+        backend=backend,
+        categories=[category],
+    )
     if pd_mode:
         mode = (
             PDModeEnum.SGLANG_MOONCAKE
