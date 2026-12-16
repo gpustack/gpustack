@@ -554,6 +554,7 @@ async def test_failed_router_placement_retires_workload_before_reassignment():
         gpu_indexes=None,
         gpu_addresses=None,
         subordinate_workers=None,
+        auto_parallelism=None,
     )
     assert await scheduling.apply_candidate_to_instance(
         None,
