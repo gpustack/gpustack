@@ -21,7 +21,9 @@ def _is_include_management_router_call(node: ast.AST) -> bool:
         isinstance(node.func, ast.Attribute) and node.func.attr == "include_router"
     ):
         return False
-    return any(_is_management_router_arg(arg) for arg in node.args)
+    return any(_is_management_router_arg(arg) for arg in node.args) or any(
+        _is_management_router_arg(kw.value) for kw in node.keywords
+    )
 
 
 def _fixture_scope(func: ast.FunctionDef | ast.AsyncFunctionDef) -> str | None:
@@ -88,6 +90,13 @@ import pytest
 def api():
     app.include_router(management_router)
 """
+    bad_kw = """
+import pytest
+
+@pytest.fixture
+def api():
+    app.include_router(router=management_router)
+"""
     good = """
 import pytest
 
@@ -96,4 +105,5 @@ def shared_app():
     app.include_router(management_router)
 """
     assert len(find_unscoped_management_router_mounts(bad, "bad.py")) == 1
+    assert len(find_unscoped_management_router_mounts(bad_kw, "bad_kw.py")) == 1
     assert find_unscoped_management_router_mounts(good, "good.py") == []
