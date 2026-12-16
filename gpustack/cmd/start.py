@@ -255,16 +255,6 @@ def start_cmd_options(parser_server: argparse.ArgumentParser):
         default=get_gpustack_env("USAGE_INGEST_PORT"),
     )
     server_group.add_argument(
-        "--usage-ingest-host",
-        type=str,
-        help=(
-            "Interface the gateway usage-ingest service binds. Default is "
-            "loopback, where the embedded gateway reaches it; a separate "
-            "deployment binds 0.0.0.0 behind its service."
-        ),
-        default=get_gpustack_env("USAGE_INGEST_HOST"),
-    )
-    server_group.add_argument(
         "--usage-ingest-address",
         type=str,
         help=(
@@ -1124,7 +1114,6 @@ def set_server_options(args, config_data: dict):
         "database_port",
         "disable_metrics",
         "usage_ingest_port",
-        "usage_ingest_host",
         "usage_ingest_address",
         "disable_usage_ingest",
         "database_url",
