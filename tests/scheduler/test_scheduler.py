@@ -627,6 +627,22 @@ def test_set_gpu_count_mismatch_bypassed(flag):
         (BackendEnum.VLLM, 12, None, [], None),
         (None, 12, None, ["--gpu-memory-utilization=0.4"], 0.4),
         (None, 12, "vllm serve --gpu-memory-utilization 0.4", [], 0.4),
+        (None, 12, "vllm serve m \\\n  --gpu-memory-utilization 0.4", [], 0.4),
+        (
+            None,
+            2,
+            "vllm serve m --served-model-name=[canary --gpu-memory-utilization 0.95",
+            [],
+            None,
+        ),
+        (
+            None,
+            12,
+            """vllm serve m --lora-modules '{"name":"a b","path":"/m"}' """
+            "--gpu-memory-utilization 0.4",
+            [],
+            0.4,
+        ),
         (None, 12, "{{model_path}} --gpu_memory_utilization=0.4", [], 0.4),
         (None, 12, "{{model_path}} --gpu-memory-utilization {{MY_UTIL}}", [], 0.4),
         (
@@ -745,28 +761,27 @@ async def test_default_vllm_reports_conflicting_saved_gpu_width(config, monkeypa
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("error", [ValueError("unknown architecture"), None])
-async def test_default_vllm_keeps_placement_without_model_metadata(
+@pytest.mark.parametrize(
+    "error", [ValueError("unknown architecture"), TimeoutError(), OSError(), None]
+)
+async def test_default_vllm_keeps_placement_if_metadata_reread_fails(
     config, monkeypatch, error
 ):
     worker = linux_nvidia_1_4090_24gx1()
-    model = make_model(
-        backend_parameters=["--tokenizer-mode=mistral"],
-        env={"GPUSTACK_MODEL_VRAM_CLAIM": str(4 * 1024**3)},
-    )
-    missing = AsyncMock(side_effect=error, return_value=None)
-    monkeypatch.setattr(scheduler, "get_pretrained_config_with_workers", missing)
+    model = make_model(repo_id="Qwen/Qwen2-0.5B-Instruct", categories=[])
+    assert await evaluate_pretrained_config(model, [worker])
+    weights = MagicMock(return_value=1024**3)
+    monkeypatch.setattr("gpustack.policies.utils.get_model_weight_size", weights)
     monkeypatch.setattr(
         "gpustack.policies.candidate_selectors.base_candidate_selector."
         "get_pretrained_config_with_workers",
-        missing,
+        AsyncMock(side_effect=error, return_value=None),
     )
-    if error:
-        assert await evaluate_pretrained_config(model, [worker])
     selector = scheduler.build_candidate_selector(
         config, model, [], resource_view=ResourceView([])
     )
     [candidate] = await selector.select_candidates([worker])
+    weights.assert_called_once()
     gpu = worker.status.gpu_devices[0]
     assert candidate.computed_resource_claim.vram == {
         gpu.index: int(gpu.memory.total * 0.9)
@@ -776,7 +791,12 @@ async def test_default_vllm_keeps_placement_without_model_metadata(
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "backend,error",
-    [(BackendEnum.VLLM, ValueError("unknown architecture")), (None, TimeoutError())],
+    [
+        (BackendEnum.VLLM, ValueError("unknown architecture")),
+        (BackendEnum.VLLM, TimeoutError()),
+        (BackendEnum.VLLM, OSError()),
+        (None, RuntimeError("unexpected failure")),
+    ],
 )
 async def test_selector_preserves_required_metadata_errors(
     config, monkeypatch, backend, error

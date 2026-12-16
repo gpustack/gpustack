@@ -91,6 +91,8 @@ def declared_vllm_arguments(model: Model) -> List[str]:
         reserved = deployment_variables()
         variables.update({k: v for k, v in model.env.items() if k not in reserved})
         command = render(command, variables)
+    # The Worker uses shlex for the rendered command and flattens only the
+    # separate backend_parameters entries with JSON and continuation handling.
     try:
         tokens = shlex.split(command)
     except ValueError:

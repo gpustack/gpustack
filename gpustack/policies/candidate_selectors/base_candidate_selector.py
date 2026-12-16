@@ -382,8 +382,8 @@ class ScheduleCandidatesSelector(ABC):
         pass
 
     async def _load_pretrained_config(self, workers: List[Worker]):
-        # Architecture evaluation permits an omitted backend to proceed
-        # without metadata. Keep the same boundary on the selector's read.
+        # Implicit vLLM placement can use the engine reservation even when
+        # model metadata cannot be fetched or the architecture is unknown.
         optional = not self._model.backend and self._backend_family == BackendEnum.VLLM
         try:
             config = await get_pretrained_config_with_workers(
@@ -391,9 +391,13 @@ class ScheduleCandidatesSelector(ABC):
                 workers,
                 backend_family=self._backend_family,
             )
-        except ValueError:
+        except (ValueError, OSError) as exc:
             if not optional:
                 raise
+            logger.warning(
+                "Continuing implicit vLLM placement without model metadata (%s).",
+                type(exc).__name__,
+            )
             config = None
         return {} if optional and config is None else config
 
