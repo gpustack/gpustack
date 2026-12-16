@@ -39,6 +39,12 @@ Yerleşik ShareGPT veri kümesinde giriş token uzunluğu için isteğe bağlı 
 2. Görüntülemek istediğiniz kriteri bulun.
 3. Sonuçları ve yapılandırma anlık görüntüsünü görüntülemek için kıyaslama adına tıklayın.
 
+**PD karşılaştırması sırasında `/v1/chat/completions/render` isteğine HTTP 403 yanıtı verilmesi**
+
+Asıl `/v1/chat/completions` isteğinin sonucunu ayrıca kontrol edin. `vllm-nixl` modunda `cache_aware` ilkesi kullanıldığında vLLM Router 0.1.17, yönlendirme kararı için hem Prefill hem de Decode motorundan istemi işlemesini isteyebilir. Motor bu adımı reddetse bile sohbet isteği başarılı olabilir. vLLM 0.33.0 sürümünde motorun başlatma günlüğündeki `Scale-out endpoints are disabled` iletisi, ilgili uç noktaların devre dışı olduğunu doğrular. Diğer 403 yanıtlarının farklı nedenleri olabilir.
+
+Router üzerinde etkin olan ilkeyi ve motor günlüklerini kontrol edin. Router'ın Prometheus bağlantı noktasında `vllm_router_kv_routing_inputs_total{transport="pd_decode",result="preparation_rejected"}` sayacının artması, Decode tarafında bir hazırlık isteğinin reddedildiğini gösterir. Bu sayaç HTTP durum kodunu veya başarısız sohbet isteklerinin sayısını göstermez.
+
 ## Kaydedilen izleme verileri { #saved-monitoring }
 
 GPUStack, yeni kıyaslamaların izleme verilerini sunucu veritabanına kaydeder. Varsayılan olarak gömülü PostgreSQL kullanılır. `--database-url` ile başka bir veritabanı yapılandırılabilir. Dağıtım kaynakları kaldırıldıktan sonra da **Stages and Monitoring** görünümünde kıyaslamanın tamamına ve ölçüm aşamalarına ait mevcut grafikler açılabilir. Kaynak metrikleri eksikse arşiv kısmi olabilir. Arşivlenmiş donanım ayrıntılarını görüntüleme yetkisi olan kullanıcılar, kayıt durumunun yanında sıkıştırılmış boyutu görebilir. Kıyaslama sonuçları arşivden bağımsız olarak görüntülenebilir.

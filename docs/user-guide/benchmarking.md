@@ -53,6 +53,21 @@ no prompts, the run fails before sending benchmark requests.
 2. Find the benchmark you want to view.
 3. Click the benchmark name to view the results and configurations snapshot.
 
+**HTTP 403 on `/v1/chat/completions/render` during a PD benchmark**
+
+Check the result of the original `/v1/chat/completions` request separately.
+With `vllm-nixl` and the `cache_aware` policy, vLLM Router 0.1.17 can ask
+both Prefill and Decode engines to render the prompt for routing. The chat
+request can succeed even if an engine rejects this step. In vLLM 0.33.0,
+look for `Scale-out endpoints are disabled` in the engine startup logs to
+confirm that cause. Other 403 responses can have different causes.
+
+Check the effective Router policy and the engine logs. On the Router's
+Prometheus port, an increase in
+`vllm_router_kv_routing_inputs_total{transport="pd_decode",result="preparation_rejected"}`
+indicates a Decode preparation rejection. This counter does not identify the
+HTTP status or count failed chats.
+
 ## Saved monitoring
 
 GPUStack saves monitoring for new benchmarks in its server database. This is the embedded PostgreSQL database by default, or the database configured with `--database-url`. The **Stages and Monitoring** view can replay the available curves for the full benchmark and individual measured phases after deployment resources are gone. An archive can be partial if source metrics were incomplete. Viewers authorized to access the archived hardware details can see the compressed size alongside the save status. Benchmark results remain available without an archive.
