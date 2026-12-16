@@ -284,3 +284,14 @@ PD では、この設定でアクセラレータ種別の事前確認と、プ�
 - グループのすべてのメンバーは、同じ GPU タイプを使用する必要があります。カードの種類が混在するグループは、アトミックに受け入れられません。
 - ロールは Prefill、Decode、Router に限られます。
 - **ルーティングポリシー。** `vllm-nixl` と `vllm-ascend-mooncake` では、`--enable-igw` が有効な場合、Prefill と Decode は同じグローバルポリシーを使用します。既定値は `cache_aware` です。変更するには Router ロールで `--policy` を指定します。静的な `vllm-mooncake` や SGLang など、段階別ポリシーに対応するモードでは、`--prefill-policy` と `--decode-policy` で個別に設定できます。
+
+### レンダリングリクエストの HTTP 403 { #http-403-on-render-requests }
+
+`cache_aware` を使用すると、vLLM Router は `/v1/chat/completions` リクエストの転送先を決める前に、Prefill と Decode の両方のエンジンにプロンプトのレンダリングを依頼することがあります。vLLM エンジンを `--enable-scale-out` なしで起動すると、Router からの `POST /v1/chat/completions/render` に対する HTTP 403 がそのエンジンのアクセスログに記録されることがあります。エンジンの起動ログに `Scale-out endpoints are disabled` とあれば、スケールアウト用のエンドポイントが無効になっています。
+
+Router はこの 403 を `preparation_rejected` に分類し、`/tokenize` へのフォールバックを行いません。プレフィックスの一致度を評価するためのプロンプトトークンが得られないため、該当する段階では Router が最も負荷の低いワーカーを選択することがあります。元のチャットリクエストはその場合でも成功することがあります。
+
+両方の段階で `cache_aware` を使用する場合、Router の Prometheus カウンター `vllm_router_kv_routing_inputs_total{transport="pd_decode",result="preparation_rejected"}` は Decode 側の準備リクエストが拒否された回数だけを記録します。このカウンターでは HTTP ステータスコードを判別できず、Prefill 側の拒否やチャットの失敗もカウントされません。
+
+- キャッシュを考慮したルーティングが不要で、Router がグローバルポリシーを使用している場合は、Router ロールに `--policy round_robin` を設定します。
+- キャッシュを考慮したルーティングを維持するには、該当する vLLM エンジンで `--enable-scale-out` の使用を検討してください。このフラグは他のエンドポイントも有効にするため、事前にアクセス制御を確認してください。

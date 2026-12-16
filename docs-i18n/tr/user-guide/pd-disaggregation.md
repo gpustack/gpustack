@@ -289,3 +289,14 @@ Bu kontroller, her rolün moduna göre belirlenen etkin ortamı kullanır. Model
 - Bir grubun tüm üyeleri aynı GPU türünü kullanmalıdır; grup karıştırma kartı türleri atomik olarak kabul edilemez.
 - Roller önceden doldurma, kod çözme ve yönlendirmeyle sınırlıdır.
 - **Yönlendirme politikası.** `vllm-nixl` ve `vllm-ascend-mooncake` modlarında `--enable-igw` etkinken Prefill ve Decode aynı genel politikayı kullanır. Varsayılan değer `cache_aware` olur. Bunu değiştirmek için Router rolünde `--policy` ayarlayın. Statik `vllm-mooncake` ve SGLang gibi aşama bazında politika destekleyen modlarda `--prefill-policy` ve `--decode-policy` kullanın.
+
+### İstem oluşturma isteklerinde HTTP 403 { #http-403-on-render-requests }
+
+`cache_aware` kullanıldığında vLLM Router, `/v1/chat/completions` isteğini yönlendirmeden önce hem Prefill hem de Decode motorundan istemi şablona göre oluşturmasını isteyebilir. vLLM motoru `--enable-scale-out` olmadan çalıştırılıyorsa erişim günlüğünde Router'ın gönderdiği `POST /v1/chat/completions/render` isteği için HTTP 403 görülebilir. Motorun başlatma günlüğündeki `Scale-out endpoints are disabled` iletisi, yatay ölçeklendirme uç noktalarının devre dışı olduğunu doğrular.
+
+Router bu 403 yanıtını `preparation_rejected` olarak sınıflandırır ve yedek yöntem olan `/tokenize` çağrısını atlar. Ön ek eşleşmesini puanlamak için gereken istem tokenları olmadığında Router, ilgili aşamada yükü en düşük olan çalışanı seçebilir. Asıl sohbet isteği yine de başarılı olabilir.
+
+Her iki aşamada da `cache_aware` kullanıldığında Router'ın `vllm_router_kv_routing_inputs_total{transport="pd_decode",result="preparation_rejected"}` Prometheus sayacı yalnızca Decode aşamasında reddedilen hazırlık isteklerini sayar. Bu sayaç HTTP durum kodlarını ayırt etmez ve Prefill aşamasında reddedilen istekleri veya başarısız sohbet isteklerini saymaz.
+
+- Önbelleği dikkate alan yönlendirmeye ihtiyacınız yoksa ve Router genel bir politika kullanıyorsa Router rolünde `--policy round_robin` ayarını kullanın.
+- Önbelleği dikkate alan yönlendirmeyi sürdürmek için ilgili vLLM motorlarında `--enable-scale-out` kullanmayı değerlendirin. Bu seçenek başka uç noktaları da etkinleştirdiği için önce erişim denetimlerini kontrol edin.

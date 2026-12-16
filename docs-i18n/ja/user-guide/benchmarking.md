@@ -35,11 +35,7 @@ GPUStack は、実行中のモデルインスタンスを対象にベンチマ�
 2. 表示するベンチマークを探します。
 3. ベンチマーク名をクリックして、結果と構成のスナップショットを表示します。
 
-**PD ベンチマーク中に `/v1/chat/completions/render` が HTTP 403 を返す場合**
-
-元の `/v1/chat/completions` リクエストの結果を個別に確認してください。`vllm-nixl` で `cache_aware` ポリシーを使用すると、vLLM Router 0.1.17 はルーティングのために Prefill と Decode の両方のエンジンにプロンプトのレンダリングを依頼することがあります。エンジンがレンダリングを拒否しても、チャットリクエストは成功する場合があります。vLLM 0.33.0 では、エンジンの起動ログに `Scale-out endpoints are disabled` とあれば、該当するエンドポイントが無効になっています。403 には他の原因もあります。
-
-Router で実際に適用されているポリシーとエンジンのログを確認してください。Router の Prometheus ポートで `vllm_router_kv_routing_inputs_total{transport="pd_decode",result="preparation_rejected"}` が増加した場合、Decode 側で準備リクエストが拒否されています。このカウンターからは HTTP ステータスもチャットの失敗件数も判断できません。
+PD ベンチマーク中に Prefill または Decode エンジンのログに `/v1/chat/completions/render` の HTTP 403 が記録された場合は、元の `/v1/chat/completions` リクエストの結果を個別に確認してください。詳しくは「[レンダリングリクエストの HTTP 403](pd-disaggregation.md#http-403-on-render-requests)」を参照してください。
 
 ## 保存された監視データ { #saved-monitoring }
 

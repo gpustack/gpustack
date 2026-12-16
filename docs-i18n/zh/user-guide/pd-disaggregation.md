@@ -289,3 +289,14 @@ NVIDIA Mooncake 要求推理镜像中包含其 transfer-engine 运行时和 RDMA
 - 组内所有成员必须使用相同 GPU 类型；混用卡型的组无法原子准入。
 - 角色仅限 prefill、decode 和 router。
 - **路由策略。** `vllm-nixl` 和 `vllm-ascend-mooncake` 启用 `--enable-igw` 时，Prefill 和 Decode 共用一个全局策略。默认值为 `cache_aware`，可在 Router 角色中用 `--policy` 修改。静态 `vllm-mooncake` 和 SGLang 等支持分段策略的模式，可以用 `--prefill-policy` 和 `--decode-policy` 分别设置。
+
+### 渲染请求返回 HTTP 403 { #http-403-on-render-requests }
+
+使用 `cache_aware` 策略时，vLLM Router 在为 `/v1/chat/completions` 请求选择路由前，可能会向 Prefill 和 Decode 两端的引擎发送提示词渲染请求。如果 vLLM 引擎未启用 `--enable-scale-out`，其访问日志可能显示 Router 发起的 `POST /v1/chat/completions/render` 返回 HTTP 403。可在该引擎的启动日志中查找 `Scale-out endpoints are disabled`，确认 scale-out 端点已禁用。
+
+Router 将此类 403 归为 `preparation_rejected`，不会回退到 `/tokenize`。缺少用于前缀匹配评分的提示词 token 时，Router 可能会为受影响的阶段选择负载最低的 Worker。原始聊天请求仍可能成功。
+
+当两个阶段都使用 `cache_aware` 时，Router 的 Prometheus 计数器 `vllm_router_kv_routing_inputs_total{transport="pd_decode",result="preparation_rejected"}` 只统计 Decode 阶段被拒绝的准备请求。该计数器无法区分 HTTP 状态码，也不统计 Prefill 阶段被拒绝的准备请求或失败的聊天请求。
+
+- 如果无需按缓存亲和性选择路由，且 Router 使用全局策略，可在 Router 角色中设置 `--policy round_robin`。
+- 如果需要保留缓存感知路由，可考虑在受影响的 vLLM 引擎上启用 `--enable-scale-out`。此参数还会启用其他端点，请先检查访问控制。
