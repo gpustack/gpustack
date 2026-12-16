@@ -458,18 +458,26 @@ async def test_replacement_snapshot_preserves_unrelated_reservations_and_listene
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "runtime_state,owner,listener_pid,released",
+    "runtime,runtime_state,owner,listener_pid,released",
     [
-        ("Running", "7", None, True),
-        ("Running", "7", 101, True),
-        ("Running", "7", 700, False),
-        ("Running", "9", None, False),
-        ("Inactive", "7", None, False),
-        (None, "7", None, False),
+        ("docker", "Running", "7", None, True),
+        ("docker", "Running", "7", 101, True),
+        ("docker", "Running", "7", 700, False),
+        ("docker", "Running", "9", None, False),
+        ("docker", "Inactive", "7", None, False),
+        ("docker", None, "7", None, False),
+        ("kubernetes", "Running", "7", None, True),
+        ("kubernetes", "Running", "7", 101, True),
+        ("kubernetes", "Running", "7", 700, False),
+        ("kubernetes", "Running", "9", None, False),
+        ("kubernetes", "Pending", "7", None, False),
+        ("kubernetes", "Succeeded", "7", 101, False),
+        ("kubernetes", "Failed", "7", None, False),
+        ("kubernetes", None, "7", 101, False),
     ],
 )
-async def test_replacement_snapshot_with_isolated_docker_pid_namespace(
-    app, monkeypatch, runtime_state, owner, listener_pid, released
+async def test_replacement_snapshot_with_isolated_pid_namespace(
+    app, monkeypatch, runtime, runtime_state, owner, listener_pid, released
 ):
     import psutil
     from gpustack.worker import port_reservations
@@ -483,15 +491,35 @@ async def test_replacement_snapshot_with_isolated_docker_pid_namespace(
     registry.model_ports[7] = set(retiring.ports)
     registry.model_claims[9] = ("unrelated-attempt", {40001})
     registry.cache_ports[1] = (40002,)
-    status = SimpleNamespace(
+    container_id = "a" * 64
+    workload = SimpleNamespace(
         name=retiring.name,
-        state=runtime_state,
+        state=runtime_state if runtime == "docker" else "Running",
         labels={"gpustack.ai/model-instance-id": owner},
-        loggable=[SimpleNamespace(token="a" * 64)],
+        loggable=[SimpleNamespace(token=container_id)],
+        _k_pod=SimpleNamespace(
+            status=SimpleNamespace(
+                phase=runtime_state,
+                container_statuses=[
+                    SimpleNamespace(container_id=f"containerd://{container_id}")
+                ],
+            ),
+            spec=SimpleNamespace(
+                host_network=True,
+                containers=[
+                    SimpleNamespace(ports=[SimpleNamespace(container_port=40000)])
+                ],
+            ),
+        ),
     )
-    monkeypatch.setattr(port_reservations, "_is_kubernetes_deployer", lambda: False)
     monkeypatch.setattr(
-        port_reservations, "list_workloads", lambda: [status] if runtime_state else []
+        port_reservations, "_is_kubernetes_deployer", lambda: runtime == "kubernetes"
+    )
+    monkeypatch.setattr(
+        port_reservations, "_list_kubernetes_workloads", lambda: [workload]
+    )
+    monkeypatch.setattr(
+        port_reservations, "list_workloads", lambda: [workload] if runtime_state else []
     )
 
     def cgroup(path):

@@ -1,5 +1,6 @@
 import asyncio
 import json
+import logging
 from contextlib import asynccontextmanager, contextmanager, nullcontext
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -359,6 +360,8 @@ def _mount_deployment_fixtures(app, state):
 
     @app.get("/v2/models")
     async def model_list(search: str = "", page: int = 1, perPage: int = 100):
+        if isinstance(state.model_list_error, Exception):
+            raise state.model_list_error
         if state.model_list_error:
             return Response(status_code=state.model_list_error)
         return _page(
@@ -3532,6 +3535,32 @@ def test_assistant_mentions_rank_visible_resources(monkeypatch, denied):
             for _, path, headers in state.api_requests
             if path != url and "authorization" in headers
         )
+
+
+@pytest.mark.parametrize(
+    "error,error_type",
+    [(503, "HTTPStatusError"), (RuntimeError("route-secret"), "RuntimeError")],
+)
+def test_assistant_mentions_log_source_failure_and_keep_partial_results(
+    assistant_api, caplog, error, error_type
+):
+    client, state = assistant_api
+    state.model_list_error = error
+    state.catalog_entries = [{"id": 10, "name": "Model", "size": 1}]
+
+    response = client.get("/v2/assistant/mentions", headers=_COOKIE)
+
+    assert response.status_code == 200
+    data = response.json()
+    assert data["deployments"] == []
+    assert data["workers"][0]["name"] == "node-3"
+    assert data["catalog"][0]["id"] == 10
+    assert (
+        assistant_tools.__name__,
+        logging.WARNING,
+        f"Assistant mention source /models failed: {error_type}",
+    ) in caplog.record_tuples
+    assert "route-secret" not in caplog.text
 
 
 def test_catalog_mentions_need_total_size_for_moe():
