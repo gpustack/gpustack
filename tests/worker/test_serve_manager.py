@@ -5733,7 +5733,7 @@ def test_smg_lineage_switch_appends_a_boundary_and_replays_new_runtime_from_star
     for lineage, chunks, since, epoch in streams:
         stopped = threading.Event()
 
-        def stream():
+        def stream(chunks=chunks, stopped=stopped):
             yield from chunks
             stopped.set()
 
