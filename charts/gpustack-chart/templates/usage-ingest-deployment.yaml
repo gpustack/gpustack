@@ -34,8 +34,6 @@ spec:
               value: incluster
             - name: GPUSTACK_DISABLE_WORKER
               value: 'true'
-            - name: GPUSTACK_USAGE_INGEST_HOST
-              value: 0.0.0.0
             - name: GPUSTACK_USAGE_INGEST_PORT
               value: "{{ .Values.server.usageIngest.port }}"
             - name: POD_NAMESPACE

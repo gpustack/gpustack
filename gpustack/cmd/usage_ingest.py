@@ -30,10 +30,7 @@ def setup_usage_ingest_cmd(subparsers: argparse._SubParsersAction):
 def run(args: argparse.Namespace):
     cfg = parse_args(args, for_usage_ingest=True)
     setup_application_logging(cfg, "usage-ingest")
-    logger.info(
-        f"Serving GPUStack usage ingest on {cfg.usage_ingest_host}:"
-        f"{cfg.usage_ingest_port}."
-    )
+    logger.info(f"Serving GPUStack usage ingest on port {cfg.usage_ingest_port}.")
     try:
         run_asyncio(serve_usage_ingest(cfg))
     except (KeyboardInterrupt, asyncio.CancelledError):

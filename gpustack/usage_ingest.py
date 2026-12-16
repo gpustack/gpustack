@@ -11,6 +11,7 @@ from gpustack.api import exceptions
 from gpustack.config.config import Config
 from gpustack.routes.gateway_metrics import router as gateway_metrics_router
 from gpustack.routes.probes import router as probes_router
+from gpustack.schemas.config import GatewayModeEnum
 from gpustack.server.init_db import connect_db
 from gpustack.server.metrics_collector import (
     FLUSH_INTERVAL_SECONDS,
@@ -131,10 +132,10 @@ def create_usage_ingest_app(cfg: Config) -> FastAPI:
 async def serve_usage_ingest(cfg: Config) -> None:
     """Serve the usage-report endpoint.
 
-    Binds the configured interface: loopback for the container's sibling
-    process, where nothing outside the host can reach it and the gateway
-    token is the only credential needed; a Kubernetes deployment binds
-    behind its Service instead.
+    Binds loopback beside the embedded gateway, which reaches it from the
+    same network namespace so nothing outside the host can and the gateway
+    token is the only credential it needs; any other gateway mode binds all
+    interfaces, as the API server does, behind a deployment's Service.
 
     Raises:
         SystemExit: The server never started (a failed lifespan, such as an
@@ -144,7 +145,12 @@ async def serve_usage_ingest(cfg: Config) -> None:
     """
     config = uvicorn.Config(
         create_usage_ingest_app(cfg),
-        host=cfg.usage_ingest_host,
+        # Same rule as the API server: loopback beside the embedded gateway,
+        # which reaches it from the same network namespace; any other mode
+        # runs the service behind a deployment's Service.
+        host=(
+            "127.0.0.1" if cfg.gateway_mode == GatewayModeEnum.embedded else "0.0.0.0"
+        ),
         port=cfg.usage_ingest_port,
         access_log=False,
         log_level="debug" if cfg.debug else "error",

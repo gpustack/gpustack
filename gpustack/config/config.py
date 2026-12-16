@@ -141,7 +141,6 @@ class Config(WorkerConfig, BaseSettings):
         tls_port: Port to bind the TLS server to. Default is 443.
         api_port: Port to bind the gpustack API server to. Default is 30080.
         usage_ingest_port: Port to bind the gateway usage-ingest service to. Default is 30081.
-        usage_ingest_host: Interface the gateway usage-ingest service binds. Default is 127.0.0.1.
         usage_ingest_address: host:port of an ingest service running outside this host; unset uses loopback with the embedded gateway.
         disable_usage_ingest: Serve gateway usage reports from the API server instead of the usage-ingest service.
         advertise_address: The address to expose for external access. Auto-detected by default.
@@ -246,9 +245,6 @@ class Config(WorkerConfig, BaseSettings):
     # core instead of the server's event loop. The API server keeps serving the
     # same route for other gateway modes and as a fallback.
     usage_ingest_port: int = Field(default=30081, gt=0, le=65535)
-    # Interface the usage-ingest service binds. Loopback for the container's
-    # s6 service; a Kubernetes deployment sets 0.0.0.0 behind its Service.
-    usage_ingest_host: str = "127.0.0.1"
     # Where the gateway should send usage reports when the ingest service does
     # not run on this host's loopback: ``host:port`` of a separate deployment.
     # Unset means loopback (embedded gateway) or no ingest service at all.
