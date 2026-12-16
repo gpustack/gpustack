@@ -2438,13 +2438,14 @@ class ModelInstanceService:
             and not has_model_instance_stop_barrier(instance)
         ]
         bindings = {}
-        for worker_id in sorted(
+        worker_ids = sorted(
             {
-                worker_id
+                member_worker_id
                 for instance in to_guard
-                for worker_id in member_worker_ids(instance)
+                for member_worker_id in member_worker_ids(instance)
             }
-        ):
+        )
+        for worker_id in worker_ids:
             worker = await Worker.one_by_id(self.session, worker_id, refresh=True)
             bindings[worker_id] = getattr(worker, "system_principal_id", None)
         for instance in instances:
