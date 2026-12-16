@@ -119,9 +119,12 @@ class MessageClient:
             except Exception as e:
                 logger.error(f"[Client] Unexpected error: {e}, reconnecting...")
 
-            if connection_manager is not None:
-                # Nothing can reach the server over this WebSocket any more.
-                await connection_manager.close_all()
+            finally:
+                if connection_manager is not None:
+                    # Nothing can reach the server over this WebSocket any
+                    # more; on cancellation too, so a dial still in flight
+                    # does not serve a session after run() has returned.
+                    await connection_manager.close_all()
 
             # Exponential backoff with jitter
             jitter = (
