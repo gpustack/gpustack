@@ -96,7 +96,10 @@ async def test_shutdown_reports_reports_it_could_not_write(config, monkeypatch, 
 
     monkeypatch.setattr("gpustack.usage_ingest.flush_gateway_metrics", failing_flush)
     app = create_usage_ingest_app(config)
+    # The buffers are process-wide; other tests may have left reports in them.
     async with metrics_collector.gateway_buffers_lock:
+        metrics_collector.gateway_metrics_buffer.clear()
+        metrics_collector.gateway_details_buffer.clear()
         metrics_collector.gateway_details_buffer.append(
             metrics_collector.ModelUsageMetrics(model="qwen3-4b")
         )
