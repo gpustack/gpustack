@@ -33,11 +33,8 @@ function test() {
       gpustack::log::fatal "TEST_SHARD_INDEX (${shard_index}) must be between 1 and TEST_SHARD_TOTAL (${shard_total})"
     fi
 
-    local shard_files=()
-    local file
-    while IFS= read -r file; do
-      shard_files+=("${file}")
-    done < <(
+    local shard_output
+    shard_output="$(
       uv run python - "${ROOT_DIR}/tests" "${shard_index}" "${shard_total}" <<'PY'
 import os
 import sys
@@ -65,10 +62,23 @@ for f in sized:
 for f in sorted(shards[shard_index - 1]):
     print(f)
 PY
-    )
+    )"
+
+    local shard_files=()
+    local file
+    while IFS= read -r file; do
+      if [[ -n "${file}" ]]; then
+        shard_files+=("${file}")
+      fi
+    done <<< "${shard_output}"
+
+    if (( ${#shard_files[@]} == 0 )); then
+      gpustack::log::info "no test files in shard ${shard_index}/${shard_total}, skipping"
+      return 0
+    fi
 
     gpustack::log::info "running test shard ${shard_index}/${shard_total} (${#shard_files[@]} files)"
-    uv run pytest ${pytest_args[@]+"${pytest_args[@]}"} "$@" ${shard_files[@]+"${shard_files[@]}"}
+    uv run pytest ${pytest_args[@]+"${pytest_args[@]}"} "$@" "${shard_files[@]}"
   else
     uv run pytest ${pytest_args[@]+"${pytest_args[@]}"} "$@"
   fi
