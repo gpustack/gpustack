@@ -28,6 +28,7 @@ from gpustack.api.tenant import (
     validate_owner_principal,
 )
 from gpustack.schemas import Worker
+from gpustack.schemas.workers import WorkerStateEnum
 from gpustack.schemas.clusters import Cluster
 from gpustack.schemas.common import Pagination
 from gpustack.schemas.principals import PrincipalType
@@ -374,21 +375,41 @@ def get_runner_deprecate(runners: List[ServiceVersionedRunner]) -> bool:
 
 
 def _collect_worker_gpu_types(workers: List[Worker]) -> Optional[Set[str]]:
-    """Collect normalized GPU framework types from workers with reported status.
+    """Collect normalized GPU framework types from workers with reported inventory.
 
-    Returns ``None`` when no workers exist or none have reported status yet,
-    signalling that version filtering should not hide configured versions.
-    Returns an empty set when workers have reported status with no GPUs
-    (CPU-only cluster).
+    Returns ``None`` when no workers exist or none have reported real hardware
+    inventory yet (e.g. ``status is None`` or pending/placeholder workers created
+    with ``WorkerStatus.get_default_status()``), signalling that version filtering
+    should not hide configured versions. Returns an empty set when at least one
+    worker has reported real host hardware with no GPU devices (CPU-only cluster).
     """
-    if not workers or not any(worker.status is not None for worker in workers):
+    if not workers:
         return None
+
+    has_reported_inventory = False
     gpu_types: Set[str] = set()
     for worker in workers:
-        if worker.status and worker.status.gpu_devices:
-            for gpu in worker.status.gpu_devices:
+        status = worker.status
+        if status is None:
+            continue
+        if status.gpu_devices:
+            has_reported_inventory = True
+            for gpu in status.gpu_devices:
                 if gpu.type:
                     gpu_types.add(gpu.type.strip().lower())
+            continue
+        state = getattr(worker, "state", None)
+        if isinstance(state, WorkerStateEnum) and state.is_provisioning:
+            continue
+        cpu = getattr(status, "cpu", None)
+        memory = getattr(status, "memory", None)
+        if (cpu is not None and (cpu.total or 0) > 0) or (
+            memory is not None and (memory.total or 0) > 0
+        ):
+            has_reported_inventory = True
+
+    if not has_reported_inventory:
+        return None
     return gpu_types
 
 
@@ -399,7 +420,7 @@ def _version_config_matches_worker_gpu_types(
     """Return True if a version config is compatible with the workers' GPU types.
 
     Mirrors ``BackendFrameworkFilter._has_supported_runners``:
-    - If ``worker_gpu_types`` is ``None`` (no worker status available), keep all versions.
+    - If ``worker_gpu_types`` is ``None`` (no worker inventory available), keep all versions.
     - Versions declaring neither ``custom_framework`` nor ``built_in_frameworks``
       are unrestricted and kept visible.
     - ``"cpu"`` is compatible with any worker.
@@ -409,20 +430,52 @@ def _version_config_matches_worker_gpu_types(
     if worker_gpu_types is None:
         return True
     custom_fw = (version_config.custom_framework or "").strip().lower()
-    built_in_fws = [
+    built_in_fws = {
         fw.strip().lower()
         for fw in (version_config.built_in_frameworks or [])
         if fw and fw.strip()
-    ]
+    }
     if not custom_fw and not built_in_fws:
         return True
     if custom_fw and (custom_fw == "cpu" or custom_fw in worker_gpu_types):
         return True
     if built_in_fws and (
-        "cpu" in built_in_fws or any(fw in worker_gpu_types for fw in built_in_fws)
+        "cpu" in built_in_fws or not built_in_fws.isdisjoint(worker_gpu_types)
     ):
         return True
     return False
+
+
+def _resolve_default_version(
+    backend: InferenceBackend,
+    root_configs: Optional[Dict[str, VersionConfig]],
+    versions: List[VersionListItem],
+    worker_gpu_types: Optional[Set[str]],
+    runner_default_version: Optional[str] = None,
+) -> Optional[str]:
+    """Return the effective default version after GPU-type filtering.
+
+    If a configured ``default_version`` was filtered out as incompatible with
+    the cluster's GPU types, fall back only to a remaining compatible version
+    (preferring ``runner_default_version`` when it is still available).
+    """
+    available_versions = {item.version for item in versions}
+    fallback = (
+        runner_default_version
+        if runner_default_version and runner_default_version in available_versions
+        else (versions[0].version if versions else None)
+    )
+    if (
+        backend.default_version
+        and worker_gpu_types is not None
+        and root_configs
+        and backend.default_version in root_configs
+        and backend.default_version not in available_versions
+    ):
+        return fallback
+    if backend.is_built_in:
+        return backend.default_version or fallback
+    return backend.default_version
 
 
 def merge_list_runners(  # noqa: C901
@@ -599,29 +652,39 @@ async def list_backend_configs(  # noqa: C901
 
         for backend in grouped.values():
             effective_version_configs = backend.version_configs
+            root_configs = (
+                effective_version_configs.root if effective_version_configs else None
+            )
             # Get versions from version_config, filtered to frameworks compatible
             # with the selected cluster's (or visible) workers' GPU types.
             versions: List[VersionListItem] = []
-            if effective_version_configs and effective_version_configs.root:
-                versions = [
-                    VersionListItem(
-                        **version_config.model_dump(exclude={'env'}),
-                        version=version,
-                        env=backend.get_backend_env(version),
-                    )
-                    for version, version_config in effective_version_configs.root.items()
+            rejected_versions: Set[str] = set()
+            if root_configs:
+                for version, version_config in root_configs.items():
                     if _version_config_matches_worker_gpu_types(
                         version_config, worker_gpu_types
-                    )
-                ]
+                    ):
+                        versions.append(
+                            VersionListItem(
+                                **version_config.model_dump(exclude={'env'}),
+                                version=version,
+                                env=backend.get_backend_env(version),
+                            )
+                        )
+                    else:
+                        rejected_versions.add(version)
 
             if backend.is_built_in:
                 # For built-in backends, add runner versions and use special show name
                 runner_versions, version_configs, default_version = merge_list_runners(
                     backend.backend_name, workers, overrides
                 )
-                # Merge runner versions with existing versions
+                # Merge runner versions with existing versions, excluding any
+                # version key whose configured override was rejected above
+                # (deployment prioritizes version_configs over built-in runners).
                 for version, config in version_configs.root.items():
+                    if version in rejected_versions:
+                        continue
                     # Check if this version has any built-in frameworks
                     if config.built_in_frameworks:
                         # Versions are only marked deprecated when no worker is compatible with them.
@@ -643,22 +706,15 @@ async def list_backend_configs(  # noqa: C901
                 versions = deduplicate_versions(versions)
 
                 # Use the runner-derived default if the row didn't set one or if
-                # its configured custom default was filtered out for this cluster;
+                # its configured default was filtered out for this cluster;
                 # local var so we don't mutate the ORM object.
-                available_versions = {item.version for item in versions}
-                if (
-                    backend.default_version
-                    and worker_gpu_types is not None
-                    and effective_version_configs
-                    and effective_version_configs.root
-                    and backend.default_version in effective_version_configs.root
-                    and backend.default_version not in available_versions
-                ):
-                    effective_default_version = default_version
-                else:
-                    effective_default_version = (
-                        backend.default_version or default_version
-                    )
+                effective_default_version = _resolve_default_version(
+                    backend,
+                    root_configs,
+                    versions,
+                    worker_gpu_types,
+                    runner_default_version=default_version,
+                )
 
                 backend_item = InferenceBackendListItem(
                     backend_name=backend.backend_name,
@@ -680,20 +736,12 @@ async def list_backend_configs(  # noqa: C901
                     and not backend.enabled
                 ):
                     continue
-                available_versions = {item.version for item in versions}
-                if (
-                    backend.default_version
-                    and worker_gpu_types is not None
-                    and effective_version_configs
-                    and effective_version_configs.root
-                    and backend.default_version in effective_version_configs.root
-                    and backend.default_version not in available_versions
-                ):
-                    effective_default_version = (
-                        versions[0].version if versions else None
-                    )
-                else:
-                    effective_default_version = backend.default_version
+                effective_default_version = _resolve_default_version(
+                    backend,
+                    root_configs,
+                    versions,
+                    worker_gpu_types,
+                )
                 # For custom backends, use backend_name as show_name
                 backend_item = InferenceBackendListItem(
                     backend_name=backend.backend_name,

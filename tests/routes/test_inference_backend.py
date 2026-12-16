@@ -1507,10 +1507,12 @@ def _worker_with_gpu_types(*gpu_types: str, has_status: bool = True):
         return SimpleNamespace(status=None)
     return SimpleNamespace(
         status=SimpleNamespace(
+            cpu=SimpleNamespace(total=8),
+            memory=SimpleNamespace(total=32 * 1024**3),
             gpu_devices=[
                 SimpleNamespace(type=gpu_type, vendor=None, arch_family=None)
                 for gpu_type in gpu_types
-            ]
+            ],
         )
     )
 
@@ -1680,3 +1682,74 @@ async def test_list_backend_configs_mixed_cluster_and_cpu_only_filtering(monkeyp
         "v-cann",
         "v-cpu",
     ]
+
+    # Pending workers created with WorkerStatus.get_default_status() (cpu=0,
+    # memory=0, gpu_devices=[]) also do not hide configured GPU versions.
+    from types import SimpleNamespace
+    from gpustack.schemas.workers import WorkerStateEnum, WorkerStatus
+
+    pending_worker = SimpleNamespace(
+        state=WorkerStateEnum.PENDING,
+        status=WorkerStatus.get_default_status(),
+    )
+    monkeypatch.setattr(
+        Worker, "all_by_fields", AsyncMock(return_value=[pending_worker])
+    )
+    pending = await ib_route.list_backend_configs(MagicMock(), None)
+    assert [v.version for v in pending.items[0].versions] == [
+        "v-cuda",
+        "v-rocm",
+        "v-cann",
+        "v-cpu",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_list_backend_configs_does_not_readd_rejected_override_from_runners(
+    monkeypatch,
+):
+    """An incompatible configured override sharing a version key with a built-in
+    runner must stay excluded (and must not remain default_version)."""
+    vllm = InferenceBackend(
+        id=1,
+        backend_name="vLLM",
+        is_built_in=True,
+        enabled=True,
+        backend_source=BackendSourceEnum.BUILT_IN,
+        default_version="0.11.0",
+        version_configs=VersionConfigDict(
+            root={
+                "0.11.0": VersionConfig(
+                    image_name="custom/vllm:0.11.0-rocm", custom_framework="rocm"
+                ),
+            }
+        ),
+    )
+    monkeypatch.setattr(
+        ib_route, "_fetch_visible_backend_rows", AsyncMock(return_value=[vllm])
+    )
+    monkeypatch.setattr(
+        Worker,
+        "all_by_fields",
+        AsyncMock(return_value=[_worker_with_gpu_types("cuda")]),
+    )
+    monkeypatch.setattr(RunnerOverrideEntry, "all", AsyncMock(return_value=[]))
+    monkeypatch.setattr(
+        ib_route,
+        "merge_list_runners",
+        lambda *_args, **_kwargs: (
+            {},
+            VersionConfigDict(
+                root={
+                    "0.11.0": VersionConfig(built_in_frameworks=["cuda"]),
+                    "0.10.2": VersionConfig(built_in_frameworks=["cuda"]),
+                }
+            ),
+            "0.11.0",
+        ),
+    )
+
+    response = await ib_route.list_backend_configs(MagicMock(), None)
+    item = next(entry for entry in response.items if entry.backend_name == "vLLM")
+    assert [v.version for v in item.versions] == ["0.10.2"]
+    assert item.default_version == "0.10.2"
