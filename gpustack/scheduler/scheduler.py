@@ -57,7 +57,10 @@ from gpustack.policies.candidate_selectors.instance_type_whole_card_selector imp
 from gpustack.policies.candidate_selectors.custom_backend_resource_fit_selector import (
     CustomBackendResourceFitSelector,
 )
-from gpustack.policies.omni_profiles import should_skip_auto_omni_tp
+from gpustack.policies.omni_profiles import (
+    declared_omni_arguments,
+    should_skip_auto_omni_tp,
+)
 from gpustack.policies.utils import (
     ListMessageBuilder,
     default_manual_gpu_count,
@@ -2529,7 +2532,7 @@ def model_gpus_per_replica(
     is_vllm_omni = family == BackendEnum.VLLM and is_omni_model(
         model, backend_family=family
     )
-    if is_vllm_omni and should_skip_auto_omni_tp(model, model.backend_parameters or []):
+    if is_vllm_omni and should_skip_auto_omni_tp(model, declared_omni_arguments(model)):
         # Explicit stage topologies and unmodeled advanced omni configs own
         # their GPU layout and must not be clamped by a flat per-stage TP flag.
         if selector and selector.gpu_ids:

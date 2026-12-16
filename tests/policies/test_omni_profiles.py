@@ -4,7 +4,7 @@ import pytest
 from gpustack.policies.omni_profiles import (
     DEFAULT_OMNI_LLM_GPU_MEMORY_UTILIZATION,
     DEFAULT_OMNI_TTS_GPU_MEMORY_UTILIZATION,
-    is_multi_stage_omni_deployment,
+    has_advanced_omni_parallel_flags,
     load_omni_deploy_configs,
     load_omni_profiles,
     match_omni_profile,
@@ -293,7 +293,6 @@ def test_explicit_deploy_config_overrides_default_profile():
     assert mrv2_plan.slot_fractions == (0.3, 0.3)
     assert mrv2_plan.required_gpus == 2
     assert mrv2_plan.stage_count == 2
-    assert is_multi_stage_omni_deployment(mrv2_model, mrv2_model.backend_parameters)
 
     mrv2_single = _make_omni_model(
         "Qwen/Qwen3-TTS-12Hz-0.6B-Base",
@@ -351,9 +350,6 @@ def test_config_variant_selects_single_stage_when_audio_disabled():
     assert plan.slot_fractions == (0.9,)
     assert plan.required_gpus == 1
     assert plan.stage_count == 1
-    assert not is_multi_stage_omni_deployment(
-        model, model.backend_parameters, pretrained_config=captioner_cfg
-    )
 
 
 def test_non_device_stage_overrides_preserves_diffusion_modality_and_open_topology():
@@ -557,3 +553,27 @@ def test_modality_fallback_for_unknown_omni_models(categories, expected_slots):
 def test_resolve_omni_platform(vendor, gpu_type, expected):
     dev = SimpleNamespace(vendor=vendor, type=gpu_type)
     assert resolve_omni_platform(dev) == expected
+
+
+@pytest.mark.parametrize(
+    "repo_id,model_type,architecture",
+    [
+        ("Qwen/Qwen3-VL-8B-Instruct", "qwen3_vl", "Qwen3VLForConditionalGeneration"),
+        ("Qwen/Qwen3-ASR-1.7B", "qwen3_asr", "Qwen3ASRForConditionalGeneration"),
+    ],
+)
+def test_generic_base_architectures_do_not_falsely_match_specialized_omni_profiles(
+    repo_id, model_type, architecture
+):
+    """Generic HF base architectures reused as stage 0 must not hijack standard models."""
+    model = _make_omni_model(repo_id, categories=[CategoryEnum.LLM])
+    cfg = SimpleNamespace(model_type=model_type, architectures=[architecture])
+    assert match_omni_profile(model, pretrained_config=cfg) is None
+
+
+def test_advanced_bool_flag_respects_last_wins_negation():
+    assert has_advanced_omni_parallel_flags(["--use-hsdp"])
+    assert not has_advanced_omni_parallel_flags(["--use-hsdp", "--no-use-hsdp"])
+    assert has_advanced_omni_parallel_flags(
+        ["--use-hsdp", "--no-use-hsdp", "--use-hsdp"]
+    )

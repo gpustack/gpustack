@@ -458,20 +458,24 @@ def _normalize_devices(raw: Any) -> str:
     return str(raw).strip() or "0"
 
 
+def _is_number(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
 def _extract_gmu(
     raw: Any,
 ) -> Tuple[Optional[float], Dict[str, float]]:
-    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+    if _is_number(raw):
         return float(raw), {}
     if isinstance(raw, dict):
         default_val: Optional[float] = None
-        if isinstance(raw.get("default"), (int, float)):
+        if _is_number(raw.get("default")):
             default_val = float(raw["default"])
-        elif isinstance(raw.get("cuda"), (int, float)):
+        elif _is_number(raw.get("cuda")):
             default_val = float(raw["cuda"])
         per_plat: Dict[str, float] = {}
         for k, v in raw.items():
-            if k in _SUPPORTED_PLATFORMS and isinstance(v, (int, float)):
+            if k in _SUPPORTED_PLATFORMS and _is_number(v):
                 per_plat[k] = float(v)
         return default_val, per_plat
     return None, {}
@@ -533,10 +537,13 @@ def _merge_stage_dict_lists(
 
 
 def _load_resolved_deploy_data(
-    deploy_path: Path, _visited: Optional[set] = None
+    deploy_path: Path,
+    _visited: Optional[set] = None,
+    _root_dir: Optional[Path] = None,
 ) -> Dict[str, Any]:
     visited = set(_visited or ())
     resolved = deploy_path.resolve()
+    root_dir = _root_dir if _root_dir is not None else resolved.parent
     if resolved in visited:
         return {}
     visited.add(resolved)
@@ -549,11 +556,15 @@ def _load_resolved_deploy_data(
     if not isinstance(base_ref, str) or not base_ref.strip():
         return data
 
-    base_path = deploy_path.parent / base_ref.strip()
+    base_path = (deploy_path.parent / base_ref.strip()).resolve()
+    try:
+        base_path.relative_to(root_dir)
+    except ValueError:
+        return data
     if not base_path.is_file():
         return data
 
-    parent = _load_resolved_deploy_data(base_path, _visited=visited)
+    parent = _load_resolved_deploy_data(base_path, _visited=visited, _root_dir=root_dir)
     merged = dict(parent)
     merged.update(data)
     merged["stages"] = _merge_stage_dict_lists(parent.get("stages"), data.get("stages"))

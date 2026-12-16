@@ -1422,3 +1422,152 @@ async def test_candidates_populate_cached_vram_and_pretrained_config(config):
     assert len(candidates) == 1
     assert candidates[0].estimated_vram_claim == 6 * GiB
     assert candidates[0].pretrained_config is fake_cfg
+
+
+@pytest.mark.asyncio
+async def test_builtin_single_gpu_diffusion_profile_with_ulysses_scales_across_gpus(
+    config,
+):
+    """Matched 1-GPU diffusion profile (Wan2.2) + --ulysses-degree=2 opens topology."""
+    model_index = {"_class_name": "WanPipeline"}
+    params = ["--omni", "--ulysses-degree=2"]
+
+    # 2x24 GiB auto selection: distributes 30 GiB across both GPUs (15 GiB each).
+    worker_2x24g = _make_worker(1, "worker-2x24g", [24 * GiB, 24 * GiB])
+    auto_model = _make_model(
+        "Wan-AI/Wan2.2-TI2V-5B-Diffusers",
+        [CategoryEnum.VIDEO],
+        backend_parameters=params,
+    )
+    _, c_2x24 = await _run_omni_selector(
+        config,
+        auto_model,
+        [worker_2x24g],
+        weight_vram=30 * GiB,
+        model_index=model_index,
+    )
+    assert len(c_2x24) == 1
+    assert c_2x24[0].gpu_indexes == [0, 1]
+    assert c_2x24[0].computed_resource_claim.vram == {0: 15 * GiB, 1: 15 * GiB}
+
+    # 2x80 GiB auto selection: prefers multi-GPU instead of allocating a single GPU.
+    worker_2x80g = _make_worker(2, "worker-2x80g", [80 * GiB, 80 * GiB])
+    _, c_2x80 = await _run_omni_selector(
+        config,
+        auto_model,
+        [worker_2x80g],
+        weight_vram=30 * GiB,
+        model_index=model_index,
+    )
+    assert len(c_2x80) == 1
+    assert c_2x80[0].gpu_indexes == [0, 1]
+    assert c_2x80[0].computed_resource_claim.vram == {0: 15 * GiB, 1: 15 * GiB}
+
+    # 1x80 GiB fallback: still admits on a single-GPU worker when no multi-GPU host exists.
+    worker_1x80g = _make_worker(3, "worker-1x80g", [80 * GiB])
+    _, c_1x80 = await _run_omni_selector(
+        config,
+        auto_model,
+        [worker_1x80g],
+        weight_vram=30 * GiB,
+        model_index=model_index,
+    )
+    assert len(c_1x80) == 1
+    assert c_1x80[0].gpu_indexes == [0]
+
+    # Manual 2-GPU selection splits weights instead of booking 0 bytes on GPU 1.
+    manual_model = _make_model(
+        "Wan-AI/Wan2.2-TI2V-5B-Diffusers",
+        [CategoryEnum.VIDEO],
+        backend_parameters=params,
+        gpu_ids=["worker-2x24g:cuda:0", "worker-2x24g:cuda:1"],
+    )
+    _, c_manual = await _run_omni_selector(
+        config,
+        manual_model,
+        [worker_2x24g],
+        weight_vram=30 * GiB,
+        model_index=model_index,
+    )
+    assert len(c_manual) == 1
+    assert c_manual[0].overcommit is False
+    assert c_manual[0].computed_resource_claim.vram == {0: 15 * GiB, 1: 15 * GiB}
+
+
+@pytest.mark.asyncio
+async def test_auto_selection_reports_overcommitted_utilization_message(config):
+    """Overcommitted stage utilization (>100%) reports clear error instead of 0.0 GiB."""
+    worker = _make_worker(1, "worker-32g", [32 * GiB])
+    model = _make_model(
+        "Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice",
+        [CategoryEnum.TEXT_TO_SPEECH],
+        backend_parameters=["--omni", "--gpu-memory-utilization=0.6"],
+    )
+    sel, candidates = await _run_omni_selector(
+        config, model, [worker], weight_vram=6 * GiB
+    )
+    assert candidates == []
+    combined = " ".join(sel.get_messages())
+    assert "exceeds 100% VRAM utilization" in combined
+    assert "0.0 GiB allocatable VRAM" not in combined
+
+
+def test_model_gpus_per_replica_reads_omni_flags_from_run_command():
+    """run_command flags like --deploy-config and --ulysses-degree affect width derivation."""
+    from gpustack.scheduler.scheduler import model_gpus_per_replica
+
+    model = _make_model(
+        "Wan-AI/Wan2.2-TI2V-5B-Diffusers",
+        [CategoryEnum.VIDEO],
+        backend_parameters=["--omni", "--tensor-parallel-size=2"],
+    )
+    model.run_command = "vllm serve {{model_path}} --ulysses-degree 2"
+    assert model_gpus_per_replica(model, backend_family=BackendEnum.VLLM) is None
+
+
+@pytest.mark.asyncio
+async def test_estimate_diffusion_model_vram_propagates_timeout_and_avoids_duplicate_rpc(
+    monkeypatch,
+):
+    """TimeoutError is not retried for a second timeout, and missing local path runs one RPC."""
+    import asyncio
+    from gpustack.policies import utils as policy_utils
+
+    remote_calls = []
+
+    def _slow_diffusion(*_args, **_kwargs):
+        remote_calls.append("diffusion")
+        raise asyncio.TimeoutError()
+
+    def _should_not_run(*_args, **_kwargs):
+        remote_calls.append("fallback")
+        return 10 * GiB
+
+    monkeypatch.setattr(
+        policy_utils, "get_diffusion_model_weight_size", _slow_diffusion
+    )
+    monkeypatch.setattr(policy_utils, "get_model_weight_size", _should_not_run)
+
+    remote_model = _make_model("Wan-AI/Wan2.2-TI2V-5B-Diffusers", [CategoryEnum.VIDEO])
+    await policy_utils.estimate_diffusion_model_vram(remote_model, None, [])
+    assert remote_calls == ["diffusion"]
+
+    rpc_calls = []
+
+    async def _fake_local_weight_size(path, workers, is_diffusion=False):
+        rpc_calls.append(is_diffusion)
+        return 0
+
+    monkeypatch.setattr(
+        policy_utils, "get_local_model_weight_size", _fake_local_weight_size
+    )
+    local_model = Model(
+        id=2,
+        name="local-wan",
+        source=SourceEnum.LOCAL_PATH,
+        local_path="/nonexistent/worker-only/wan22",
+        backend=BackendEnum.VLLM,
+        categories=[CategoryEnum.VIDEO],
+    )
+    await policy_utils.estimate_diffusion_model_vram(local_model, None, [])
+    assert rpc_calls == [True]
