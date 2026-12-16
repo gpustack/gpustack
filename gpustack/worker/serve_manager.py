@@ -3530,40 +3530,16 @@ class ServeManager(ContainerLogPersister):
         *,
         backend_family: Optional[str] = None,
     ) -> bool:
-        """Is this member still serving? Asked of a member already RUNNING.
+        """Check a RUNNING instance through inference or its readiness endpoint.
 
-        The readiness probe answers this question once, on the way into
-        RUNNING, and is never asked again -- past that point an engine that is
-        listening but no longer answering is invisible to everything except
-        the container's own state, which stays healthy through a hang. So this
-        is the only thing that finds one, and every member needs an answer.
-
-        What differs per member is *which* question is worth its cost:
-
-        * An engine role -- a prefill, a decode, a role-less replica sharing
-          the group's engine -- is asked the same thing the readiness probe
-          asks, on the backend's own health path. One GET. It catches the
-          failure that matters here (the process lives, the server does not)
-          without spending a real request, and it cannot be answered wrongly
-          by a member that is healthy in isolation.
-
-        * The router, and a plain deployment, get the real inference request.
-          For the router that is the whole point: it is where a request meets
-          both roles, so its answer covers the KV path between them, which is
-          the failure disaggregation adds and the one no single member's
-          health endpoint can see.
-
-        Deliberately NOT a real request to a prefill or a decode. Measured on
-        a live 1P1D: each answers a chat completion on its own in ~0.1s,
-        because each is a complete engine that merely also carries KV
-        transfer. So the request costs a real generation and the KV cache
-        behind it, and buys a verdict on the member alone -- which the GET
-        already gives.
+        A minimal inference request exercises the full serving path, including
+        KV transfer through a PD router. Engine roles and deployments without
+        a suitable inference request use the same health path as readiness.
         """
         role = getattr(mi, "role", None)
         if backend_family is None:
             backend_family = self._get_engine_family(mi, model)
-        if not role or role == RoleNameEnum.ROUTER.value:
+        if _uses_inference_probe(model, role, backend_family=backend_family):
             return is_inference_ready(
                 mi, model, timeout=timeout, backend_family=backend_family
             )
@@ -3572,10 +3548,11 @@ class ServeManager(ContainerLogPersister):
         health_check_path = self._get_health_check_path(
             backend, model.owner_principal_id
         )
+        if not health_check_path:
+            health_check_path = managed_router_health_path(model, role)
         if model.env and 'GPUSTACK_MODEL_HEALTH_CHECK_PATH' in model.env:
             health_check_path = model.env['GPUSTACK_MODEL_HEALTH_CHECK_PATH']
-        # The probe's own timeout, not the readiness default: a failure
-        # here retires the member, so it has to outlast a busy engine.
+        # Allow a busy engine to answer before counting a failure.
         return is_ready(
             backend,
             mi,
@@ -3587,15 +3564,15 @@ class ServeManager(ContainerLogPersister):
 
     def sync_model_instances_inference_health(self):
         """
-        Synchronize model instances' inference health by sending actual inference requests.
+        Check RUNNING instances with inference requests or health endpoints.
 
-        Per-model configuration, read from model.env and nowhere else -- there
-        is no server- or worker-wide setting behind any of these, so a
-        deployment that sets none of them is not probed at all:
+        For instances without managed workloads, the periodic probe is opt-in
+        through model.env. It uses a minimal inference request where supported
+        and falls back to the readiness health endpoint otherwise.
         - GPUSTACK_MODEL_INFERENCE_HEALTH_CHECK_ENABLED: "true"/"false" (default: false)
         - GPUSTACK_MODEL_INFERENCE_HEALTH_CHECK_INTERVAL: seconds (default: 300)
         - GPUSTACK_MODEL_INFERENCE_HEALTH_CHECK_TIMEOUT: seconds (default: 15,
-          or 25 for SGLang PD engine roles)
+          or 25 for SGLang PD engine roles and role-less SGLang health endpoint probes)
         - GPUSTACK_MODEL_INFERENCE_HEALTH_CHECK_FAILURE_THRESHOLD: count (default: 3)
 
         If the model has received successful inference traffic recently
@@ -6299,10 +6276,7 @@ def is_ready(
 
 
 def _get_inference_endpoint_and_payload(model: Model) -> tuple[str, dict] | None:
-    """
-    Get inference endpoint and payload for the model.
-    Returns None if the model type should skip health check.
-    """
+    """Return a minimal inference request, or None for health endpoint fallback."""
     skip_categories = {
         CategoryEnum.IMAGE,
         CategoryEnum.VIDEO,
@@ -6336,6 +6310,22 @@ def _get_inference_endpoint_and_payload(model: Model) -> tuple[str, dict] | None
     }
 
 
+def _uses_inference_probe(
+    model: Model, role: Optional[str] = None, *, backend_family: Optional[str] = None
+) -> bool:
+    """Return whether a minimal inference request can check the running instance."""
+    if role and role != RoleNameEnum.ROUTER.value:
+        return False
+    family = require_backend_family(get_backend(model), backend_family, role=role)
+    if (
+        is_custom_backend(model.backend)
+        and family not in (BackendEnum.VLLM, BackendEnum.SGLANG)
+        and not is_managed_router(model, role)
+    ):
+        return False
+    return _get_inference_endpoint_and_payload(model) is not None
+
+
 def _get_inference_health_check_config(
     model: Model, role: Optional[str] = None, *, backend_family: Optional[str] = None
 ) -> dict:
@@ -6353,15 +6343,23 @@ def _get_inference_health_check_config(
     )
     # SGLang's /health can wait up to SGLANG_HEALTH_CHECK_TIMEOUT
     # (20s by default) for a scheduler response before returning 503.
-    # Periodic PD probes allow 25s so the server can return its verdict.
+    # Periodic health endpoint probes allow 25s so the server can return its verdict.
     # Ref: https://github.com/sgl-project/sglang/blob/v0.5.20/python/sglang/srt/entrypoints/http_server.py#L193
+    family = require_backend_family(get_backend(model), backend_family, role=role)
     default_timeout = (
         25
-        if require_backend_family(get_backend(model), backend_family, role=role)
-        == BackendEnum.SGLANG
-        and model.disaggregation is not None
-        and role
-        and role != RoleNameEnum.ROUTER.value
+        if family == BackendEnum.SGLANG
+        and (
+            (
+                model.disaggregation is not None
+                and role
+                and role != RoleNameEnum.ROUTER.value
+            )
+            or (
+                not role
+                and not _uses_inference_probe(model, role, backend_family=family)
+            )
+        )
         else 15
     )
     timeout = safe_int(
