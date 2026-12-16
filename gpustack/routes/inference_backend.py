@@ -377,11 +377,13 @@ def get_runner_deprecate(runners: List[ServiceVersionedRunner]) -> bool:
 def _collect_worker_gpu_types(workers: List[Worker]) -> Optional[Set[str]]:
     """Collect normalized GPU framework types from workers with reported inventory.
 
-    Returns ``None`` when no workers exist or none have reported real hardware
-    inventory yet (e.g. ``status is None`` or pending/placeholder workers created
+    Returns ``None`` when no workers exist or none have reported real GPU
+    inventory yet (e.g. ``status is None``, ``status.gpu_devices is None``
+    before GPU detection completes, or pending/placeholder workers created
     with ``WorkerStatus.get_default_status()``), signalling that version filtering
     should not hide configured versions. Returns an empty set when at least one
-    worker has reported real host hardware with no GPU devices (CPU-only cluster).
+    worker has reported real host hardware with an explicit empty GPU device list
+    (CPU-only cluster).
     """
     if not workers:
         return None
@@ -390,7 +392,7 @@ def _collect_worker_gpu_types(workers: List[Worker]) -> Optional[Set[str]]:
     gpu_types: Set[str] = set()
     for worker in workers:
         status = worker.status
-        if status is None:
+        if status is None or status.gpu_devices is None:
             continue
         if status.gpu_devices:
             has_reported_inventory = True

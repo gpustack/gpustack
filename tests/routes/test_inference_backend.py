@@ -1753,3 +1753,59 @@ async def test_list_backend_configs_does_not_readd_rejected_override_from_runner
     item = next(entry for entry in response.items if entry.backend_name == "vLLM")
     assert [v.version for v in item.versions] == ["0.10.2"]
     assert item.default_version == "0.10.2"
+
+
+@pytest.mark.asyncio
+async def test_list_backend_configs_skips_worker_with_unreported_gpu_devices(
+    monkeypatch,
+):
+    """A READY worker that has reported CPU/memory but gpu_devices=None
+    (initial registration or GPU detection failure) must not be treated as
+    CPU-only and hide GPU-specific configured versions."""
+    from types import SimpleNamespace
+    from gpustack.schemas.workers import (
+        CPUInfo,
+        MemoryInfo,
+        WorkerStateEnum,
+        WorkerStatus,
+    )
+
+    custom_backend = InferenceBackend(
+        id=1,
+        backend_name="my-custom-backend",
+        is_built_in=False,
+        enabled=True,
+        backend_source=BackendSourceEnum.CUSTOM,
+        default_version="v-cuda",
+        version_configs=VersionConfigDict(
+            root={
+                "v-cuda": VersionConfig(
+                    image_name="custom/cuda:1", custom_framework="cuda"
+                ),
+                "v-cpu": VersionConfig(
+                    image_name="custom/cpu:1", custom_framework="cpu"
+                ),
+            }
+        ),
+    )
+    partial_worker = SimpleNamespace(
+        state=WorkerStateEnum.READY,
+        status=WorkerStatus(
+            cpu=CPUInfo(total=16),
+            memory=MemoryInfo(total=32 * 1024**3),
+            gpu_devices=None,
+        ),
+    )
+    monkeypatch.setattr(
+        ib_route,
+        "_fetch_visible_backend_rows",
+        AsyncMock(return_value=[custom_backend]),
+    )
+    monkeypatch.setattr(RunnerOverrideEntry, "all", AsyncMock(return_value=[]))
+    monkeypatch.setattr(
+        Worker, "all_by_fields", AsyncMock(return_value=[partial_worker])
+    )
+
+    response = await ib_route.list_backend_configs(MagicMock(), None)
+    assert [v.version for v in response.items[0].versions] == ["v-cuda", "v-cpu"]
+    assert response.items[0].default_version == "v-cuda"
