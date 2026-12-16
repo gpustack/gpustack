@@ -1400,3 +1400,25 @@ async def test_non_gmu_stage_overrides_honor_env_vram_claim_in_selector(
     )
     assert len(candidates) == 1
     assert candidates[0].computed_resource_claim.vram == {0: 12 * GiB}
+
+
+@pytest.mark.asyncio
+async def test_candidates_populate_cached_vram_and_pretrained_config(config):
+    """Returned Omni candidates expose weight VRAM and pretrained_config for evaluator reuse."""
+    worker = _make_worker(1, "worker-32g", [32 * GiB])
+    model = _make_model(
+        "Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice",
+        [CategoryEnum.TEXT_TO_SPEECH],
+        backend_parameters=["--omni"],
+    )
+    fake_cfg = SimpleNamespace(model_type="qwen3_tts")
+    _, candidates = await _run_omni_selector(
+        config,
+        model,
+        [worker],
+        weight_vram=6 * GiB,
+        pretrained_config=fake_cfg,
+    )
+    assert len(candidates) == 1
+    assert candidates[0].estimated_vram_claim == 6 * GiB
+    assert candidates[0].pretrained_config is fake_cfg

@@ -470,6 +470,9 @@ class VLLMOmniResourceFitSelector(CustomBackendResourceFitSelector):
 
             candidates = candidate_func(workers)
             if candidates:
+                for candidate in candidates:
+                    candidate.estimated_vram_claim = self._vram_claim
+                    candidate.pretrained_config = self._pretrained_config
                 self._set_messages()
                 return candidates
 
