@@ -1603,6 +1603,7 @@ class VLLMServer(InferenceServer):
         arguments.extend(self._build_omni_arguments(ctx))
         if not (
             ctx.is_omni
+            and not ctx.is_distributed
             and self._should_skip_auto_omni_tp(
                 [*arguments, *(parallelism_parameters or [])]
             )

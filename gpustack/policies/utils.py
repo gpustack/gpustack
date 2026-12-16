@@ -508,6 +508,38 @@ async def estimate_model_vram(
     )
 
 
+async def _estimate_local_diffusion_weight_size(
+    model: Model,
+    workers: Optional[List[Worker]],
+    session: Optional[AsyncSession],
+    timeout_in_seconds: int,
+) -> int:
+    cached_size = await _get_cached_model_size(session, model)
+    if cached_size:
+        return cached_size
+    weight_size = 0
+    try:
+        weight_size = await asyncio.wait_for(
+            get_local_model_weight_size(model.local_path, workers, is_diffusion=True),
+            timeout=timeout_in_seconds,
+        )
+    except asyncio.TimeoutError:
+        raise
+    except Exception as e:
+        logger.debug(
+            "Local diffusion weight sizing failed for %s (%s); "
+            "falling back to standard local weight sizing.",
+            model.name,
+            e,
+        )
+    if not weight_size and os.path.exists(model.local_path):
+        weight_size = await asyncio.wait_for(
+            get_local_model_weight_size(model.local_path, workers, is_diffusion=False),
+            timeout=timeout_in_seconds,
+        )
+    return weight_size
+
+
 async def estimate_diffusion_model_vram(
     model: Model,
     token: Optional[str] = None,
@@ -535,6 +567,8 @@ async def estimate_diffusion_model_vram(
                     asyncio.to_thread(get_diffusion_model_weight_size, model, token),
                     timeout=timeout_in_seconds,
                 )
+            except asyncio.TimeoutError:
+                raise
             except Exception as e:
                 logger.debug(
                     "Diffusion weight sizing via model_index.json failed for %s (%s); "
@@ -548,26 +582,9 @@ async def estimate_diffusion_model_vram(
                     timeout=timeout_in_seconds,
                 )
         elif model.source == SourceEnum.LOCAL_PATH:
-            # Try to get cached size from ModelFile first
-            cached_size = await _get_cached_model_size(session, model)
-            if cached_size:
-                weight_size = cached_size
-            else:
-                try:
-                    weight_size = await get_local_model_weight_size(
-                        model.local_path, workers, is_diffusion=True
-                    )
-                except Exception as e:
-                    logger.debug(
-                        "Local diffusion weight sizing failed for %s (%s); "
-                        "falling back to standard local weight sizing.",
-                        model.name,
-                        e,
-                    )
-                if not weight_size:
-                    weight_size = await get_local_model_weight_size(
-                        model.local_path, workers, is_diffusion=False
-                    )
+            weight_size = await _estimate_local_diffusion_weight_size(
+                model, workers, session, timeout_in_seconds
+            )
     except asyncio.TimeoutError:
         logger.warning(f"Timeout when getting weight size for model {model.name}")
     except Exception as e:

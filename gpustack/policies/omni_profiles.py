@@ -51,6 +51,7 @@ import json
 import logging
 from pathlib import Path
 import re
+import shlex
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from gpustack_runtime.detector import ManufacturerEnum
@@ -397,6 +398,19 @@ def _extract_config_metadata(
     return architectures, model_type
 
 
+def _model_arch_matches_entry(entry: OmniProfileEntry, basename: str) -> bool:
+    """Require an entry's primary token in its model_arch or repo basename.
+
+    Prevents generic base architectures (e.g. Qwen3VLForConditionalGeneration
+    reused as stage 0 of joyai_vl_interaction) from matching standard HF models.
+    """
+    primary_token = entry.model_type.split("_")[0].lower()
+    if not primary_token:
+        return True
+    arch_lower = (entry.model_arch or "").lower()
+    return primary_token in arch_lower or primary_token in basename.lower()
+
+
 def _match_by_architecture(
     arch_set: set,
     basename: str,
@@ -409,7 +423,11 @@ def _match_by_architecture(
     matches: List[OmniProfileEntry] = []
     for entry in catalog.values():
         if use_model_arch:
-            if entry.model_arch and entry.model_arch in arch_set:
+            if (
+                entry.model_arch
+                and entry.model_arch in arch_set
+                and _model_arch_matches_entry(entry, basename)
+            ):
                 matches.append(entry)
         elif entry.hf_architectures and any(
             a in arch_set for a in entry.hf_architectures
@@ -773,13 +791,31 @@ _ADVANCED_OMNI_VALUE_FLAGS: Tuple[Tuple[str, ...], ...] = (
     ("hsdp-replicate-size", "hsdp_replicate_size"),
 )
 _ADVANCED_OMNI_BOOL_FLAGS = ["use-hsdp", "use_hsdp"]
-_STAGE_OVERRIDE_KNOWN_KEYS = frozenset({"devices", "gpu_memory_utilization"})
+_ADVANCED_OMNI_BOOL_NEG_FLAGS = ["no-use-hsdp", "no_use_hsdp"]
+
+
+def declared_omni_arguments(model: Model) -> List[str]:
+    """Return tokenized ``run_command`` plus ``backend_parameters`` in order."""
+    tokens: List[str] = []
+    command = getattr(model, "run_command", None)
+    if command:
+        try:
+            tokens.extend(shlex.split(command))
+        except ValueError:
+            pass
+    tokens.extend(model.backend_parameters or [])
+    return tokens
 
 
 def has_advanced_omni_parallel_flags(declared_arguments: Sequence[str] = ()) -> bool:
     """Return True when diffusion/omni-specific parallelism flags are present."""
     args = list(declared_arguments or [])
-    if find_bool_parameter(args, _ADVANCED_OMNI_BOOL_FLAGS):
+    if find_bool_parameter(
+        args,
+        _ADVANCED_OMNI_BOOL_FLAGS,
+        last_wins=True,
+        negative_param_names=_ADVANCED_OMNI_BOOL_NEG_FLAGS,
+    ):
         return True
     return any(
         find_last_parameter(args, list(names)) is not None
@@ -810,8 +846,7 @@ def has_unmodeled_omni_config(
     if stage_overrides:
         for ov in stage_overrides.values():
             if any(
-                k not in _STAGE_OVERRIDE_KNOWN_KEYS
-                and k
+                k
                 in (
                     "parallel_config",
                     "tensor_parallel_size",
@@ -1034,6 +1069,22 @@ def resolve_omni_memory_plan(
         source,
         has_explicit_topology=has_explicit_topology,
     )
+    if (
+        has_advanced_omni_parallel_flags(declared_arguments)
+        and plan.has_explicit_topology
+        and plan.required_gpus <= 1
+    ):
+        # Advanced diffusion/omni parallelism flags (e.g. --ulysses-degree,
+        # --use-hsdp) expand single-GPU profiles across multiple GPUs; relax to
+        # open-topology sizing so multi-GPU fallback and weight sharding work.
+        plan = ResolvedOmniMemoryPlan(
+            slot_fractions=plan.slot_fractions,
+            has_diffusion_stage=plan.has_diffusion_stage,
+            source=plan.source,
+            stage_count=plan.stage_count,
+            has_explicit_topology=False,
+            active_slots=plan.active_slot_flags,
+        )
     if has_env_claim and not overridden_sids and flat_gmu is None:
         return ResolvedOmniMemoryPlan(
             slot_fractions=(0.0,) * plan.required_gpus,
@@ -1095,28 +1146,3 @@ def should_skip_auto_omni_tp(
         model_index=model_index,
         platform=platform,
     )
-
-
-def is_multi_stage_omni_deployment(
-    model: Model,
-    declared_arguments: Sequence[str] = (),
-    *,
-    pretrained_config: Optional[Any] = None,
-    model_index: Optional[Dict[str, Any]] = None,
-    platform: str = "cuda",
-) -> bool:
-    """Return True when a vLLM-Omni deployment resolves to more than one stage."""
-    profile = match_omni_profile(
-        model,
-        pretrained_config=pretrained_config,
-        model_index=model_index,
-        declared_arguments=declared_arguments,
-    )
-    plan = resolve_omni_memory_plan(
-        model,
-        profile,
-        platform=platform,
-        declared_arguments=declared_arguments,
-        pretrained_config=pretrained_config,
-    )
-    return plan.stage_count > 1

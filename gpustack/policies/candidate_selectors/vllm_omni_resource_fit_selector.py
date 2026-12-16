@@ -93,19 +93,29 @@ class VLLMOmniResourceFitSelector(CustomBackendResourceFitSelector):
             families_by_owner=families_by_owner,
             resource_view=resource_view,
         )
+        declared_args = self._declared_arguments()
         world_size, _ = VLLMResourceFitSelector.get_world_size_from_backend_parameters(
             model
         )
-        parallelism = parse_user_parallelism(model.backend_parameters, last_wins=True)
-        # Flat parallelism flags apply to unmatched single-stage deployments
-        # only; explicit multi-stage profiles own their per-stage topology.
+        parallelism = parse_user_parallelism(declared_args, last_wins=True)
+        if world_size is None and any(
+            v is not None
+            for v in (parallelism.tp, parallelism.pp, parallelism.dp, parallelism.pcp)
+        ):
+            world_size = (
+                (parallelism.tp or 1)
+                * (parallelism.pp or 1)
+                * (parallelism.dp or 1)
+                * (parallelism.pcp or 1)
+            )
+        # Flat world_size applies to unmatched open-topology deployments only;
+        # explicit DP/PCP weight replication still prevents dividing full-copy
+        # weights across replicas even when stage devices are explicitly pinned.
         self._explicit_world_size: Optional[int] = world_size
         self._explicit_weight_replicas: int = max(
             1, (parallelism.dp or 1) * (parallelism.pcp or 1)
         )
-        self._has_unmodeled_config: bool = has_unmodeled_omni_config(
-            self._declared_arguments()
-        )
+        self._has_unmodeled_config: bool = has_unmodeled_omni_config(declared_args)
 
         self._omni_profile: Optional[OmniProfileEntry] = None
         self._model_index: Optional[Dict[str, Any]] = None
@@ -448,11 +458,25 @@ class VLLMOmniResourceFitSelector(CustomBackendResourceFitSelector):
             str(self._build_default_message()),
         )
 
-        candidate_functions = [
-            self.find_manual_gpu_selection_candidates,
-            self.find_single_worker_single_gpu_candidates,
-            self.find_single_worker_multi_gpu_candidates,
-        ]
+        explicit_single_gpu = (
+            self._model.gpu_selector is not None
+            and self._model.gpu_selector.gpus_per_replica == 1
+        )
+        if self._has_unmodeled_config and not explicit_single_gpu:
+            # Prefer multi-GPU workers first when advanced parallelism or custom
+            # deploy configs may span multiple cards, falling back to single-GPU
+            # workers when only 1-GPU hosts are available.
+            candidate_functions = [
+                self.find_manual_gpu_selection_candidates,
+                self.find_single_worker_multi_gpu_candidates,
+                self.find_single_worker_single_gpu_candidates,
+            ]
+        else:
+            candidate_functions = [
+                self.find_manual_gpu_selection_candidates,
+                self.find_single_worker_single_gpu_candidates,
+                self.find_single_worker_multi_gpu_candidates,
+            ]
         if self._model.cpu_offloading and not (
             self._model.gpu_selector and self._model.gpu_selector.label_selector
         ):
@@ -714,13 +738,21 @@ class VLLMOmniResourceFitSelector(CustomBackendResourceFitSelector):
 
         return []
 
-    def find_single_worker_single_gpu_candidates(
+    @staticmethod
+    def _overcommitted_slot_message(plan: ResolvedOmniMemoryPlan) -> str:
+        return (
+            f"vLLM-Omni stage configuration exceeds 100% VRAM utilization on a single "
+            f"GPU ({int(round(plan.max_fraction * 100))}%)."
+        )
+
+    def find_single_worker_single_gpu_candidates(  # noqa: C901
         self, workers: List[Worker]
     ) -> List[ModelInstanceScheduleCandidate]:
         candidates: List[ModelInstanceScheduleCandidate] = []
         largest_vram = 0
         skipped_all_for_topology = True
         conflict_msg: Optional[str] = None
+        overcommit_msg: Optional[str] = None
 
         workers_by_gpu_type = group_workers_by_gpu_type(workers)
         for gpu_type, workers_of_type in workers_by_gpu_type.items():
@@ -747,9 +779,10 @@ class VLLMOmniResourceFitSelector(CustomBackendResourceFitSelector):
                     or (target_gpu_count is not None and target_gpu_count > 1)
                 ):
                     continue
-                skipped_all_for_topology = False
                 if plan.has_overcommitted_slot:
+                    overcommit_msg = self._overcommitted_slot_message(plan)
                     continue
+                skipped_all_for_topology = False
 
                 slot_fractions, active_flags, weight_share = self._slot_specs_for_count(
                     plan, 1
@@ -790,6 +823,12 @@ class VLLMOmniResourceFitSelector(CustomBackendResourceFitSelector):
                     EventLevelEnum.INFO,
                     EVENT_ACTION_AUTO_SINGLE_GPU,
                     str(event_msg),
+                )
+            elif overcommit_msg is not None:
+                self._event_collector.add(
+                    EventLevelEnum.ERROR,
+                    EVENT_ACTION_AUTO_SINGLE_GPU,
+                    str(ListMessageBuilder(overcommit_msg)),
                 )
             elif conflict_msg is not None:
                 self._event_collector.add(
@@ -906,6 +945,7 @@ class VLLMOmniResourceFitSelector(CustomBackendResourceFitSelector):
         largest_worker_vram = 0
         largest_worker_gpu_count = 0
         conflict_msg: Optional[str] = None
+        overcommit_msg: Optional[str] = None
 
         workers_by_gpu_type = group_workers_by_gpu_type(workers)
         for gpu_type, workers_of_type in workers_by_gpu_type.items():
@@ -917,6 +957,9 @@ class VLLMOmniResourceFitSelector(CustomBackendResourceFitSelector):
                 conflict = self._parallelism_conflict_message(plan)
                 if conflict is not None:
                     conflict_msg = conflict
+                    continue
+                if plan.has_overcommitted_slot:
+                    overcommit_msg = self._overcommitted_slot_message(plan)
                     continue
                 target_gpu_count = self._effective_target_gpu_count(plan)
                 allocatable = self._resource_view.allocatable(worker, gpu_type)
@@ -931,7 +974,13 @@ class VLLMOmniResourceFitSelector(CustomBackendResourceFitSelector):
                     largest_worker_gpu_count = gpu_count
 
         if not candidates:
-            if largest_worker_gpu_count >= 2:
+            if overcommit_msg is not None:
+                self._event_collector.add(
+                    EventLevelEnum.ERROR,
+                    EVENT_ACTION_AUTO_SINGLE_WORKER_MULTI_GPU,
+                    str(ListMessageBuilder(overcommit_msg)),
+                )
+            elif largest_worker_gpu_count >= 2:
                 event_msg_list = ListMessageBuilder(
                     f"The largest available worker has {byte_to_gib(largest_worker_vram)} "
                     f"GiB allocatable VRAM across {largest_worker_gpu_count} GPUs."
