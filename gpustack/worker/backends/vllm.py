@@ -1466,6 +1466,7 @@ class VLLMServer(InferenceServer):
                     if vram:
                         return max(len(vram), 1)
                     break
+            return 1
 
         return self._whole_card_count()
 

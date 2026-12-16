@@ -312,7 +312,9 @@ Bu özellik yalnızca belirli arka uçlar ve çerçeveler için çalışır.
 | vLLM | CUDA, ROCm, CANN |
 | SGLang | CUDA, ROCm, CANN |
 
-CANN üzerinde vLLM ile yerel genişletilmiş KV önbelleği için vLLM Ascend v0.21.0 veya üzeri (Atlas 300I Duo / 310P hariç), CANN üzerinde boru hattı paralelliği için ise vLLM Ascend v0.33.0 veya üzeri gerekir. Önek önbelleklemeyi etkin tutun (`--no-enable-prefix-caching` geçirmeyin).
+CANN üzerinde vLLM ile yerel genişletilmiş KV önbelleği için vLLM Ascend v0.21.0 veya üzeri (Atlas 300I Duo / 310P hariç), CANN üzerinde boru hattı paralelliği için ise vLLM Ascend v0.33.0 veya üzeri gerekir.
+
+vLLM'nin yerleşik CPU aktarımını (CUDA/ROCm üzerinde vLLM v0.33.0 veya üzeri ve CANN üzerinde vLLM Ascend) kullanırken önek önbelleklemeyi etkin tutun (`--no-enable-prefix-caching` geçirmeyin).
 
 ## Planlama Yapılandırması { #scheduling-configuration }
 

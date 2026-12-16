@@ -1060,3 +1060,73 @@ def test_narrow_worker_gpus_prefers_strict_intersection_then_index_fallback():
 
     fallback = evaluator._narrow_worker_gpus(worker, [2], "cuda")
     assert [(g.type, g.index) for g in fallback.status.gpu_devices] == [("rocm", 2)]
+
+
+def test_candidate_has_pipeline_parallel_respects_epd_extra_arguments():
+    """EPD deployments fold entrypoint/run_command args into parallelism
+    detection, matching vllm._build_command_args."""
+    from gpustack.policies.base import (
+        ComputedResourceClaim,
+        ModelInstanceScheduleCandidate,
+    )
+    from gpustack.schemas.models import (
+        DisaggregationSpec,
+        ModelInstanceSubordinateWorker,
+    )
+    from gpustack.schemas.workers import GPUDeviceStatus, Worker, WorkerStatus
+
+    def _ascend_worker(wid: int) -> Worker:
+        return Worker(
+            id=wid,
+            name=f"worker-{wid}",
+            labels={"os": "linux", "arch": "arm64"},
+            status=WorkerStatus(
+                gpu_devices=[
+                    GPUDeviceStatus(
+                        vendor="ascend",
+                        type="cann",
+                        index=0,
+                        name="Ascend910B3",
+                        arch_family="Ascend910B3",
+                    )
+                ]
+            ),
+        )
+
+    w1, w2 = _ascend_worker(1), _ascend_worker(2)
+    candidate = ModelInstanceScheduleCandidate(
+        worker=w1,
+        gpu_type="cann",
+        gpu_indexes=[0],
+        computed_resource_claim=ComputedResourceClaim(vram={0: 10**9}),
+        subordinate_workers=[
+            ModelInstanceSubordinateWorker(
+                worker_id=2,
+                gpu_type="cann",
+                gpu_indexes=[0],
+                computed_resource_claim=ComputedResourceClaim(vram={0: 10**9}),
+            )
+        ],
+    )
+    epd_model = _model(_local(), backend_version="0.32.0")
+    epd_model.backend_parameters = ["--distributed-executor-backend", "ray"]
+    epd_model.disaggregation = DisaggregationSpec(mode="vllm-nixl", topology="epd")
+
+    assert (
+        evaluator._candidate_has_pipeline_parallel(
+            epd_model,
+            candidate,
+            [w1, w2],
+            extra_arguments=["--tensor-parallel-size", "2"],
+        )
+        is False
+    )
+    assert (
+        evaluator._candidate_has_pipeline_parallel(
+            epd_model,
+            candidate,
+            [w1, w2],
+            extra_arguments=None,
+        )
+        is True
+    )

@@ -84,7 +84,7 @@ def uses_vllm_simple_cpu_offload_connector(
     return compare_versions(backend_version, VLLM_SIMPLE_CPU_OFFLOAD_MIN_VERSION) >= 0
 
 
-def _combine_vllm_argv(
+def combine_vllm_argv(
     backend_parameters: Optional[Sequence[str]],
     extra_arguments: Optional[Sequence[str]] = None,
 ) -> List[str]:
@@ -117,7 +117,7 @@ def is_vllm_prefix_caching_disabled(
     Follows argparse last-wins semantics across ``--enable-prefix-caching`` and
     ``--no-enable-prefix-caching`` in final argv order.
     """
-    params = _combine_vllm_argv(backend_parameters, extra_arguments)
+    params = combine_vllm_argv(backend_parameters, extra_arguments)
     if not params:
         return False
     disabled = False
@@ -134,7 +134,7 @@ def has_vllm_pipeline_parallel(
     extra_arguments: Optional[Sequence[str]] = None,
 ) -> bool:
     """Whether pipeline parallelism (``pp > 1``) is enabled in the vLLM args."""
-    combined = _combine_vllm_argv(backend_parameters, extra_arguments)
+    combined = combine_vllm_argv(backend_parameters, extra_arguments)
     if not combined:
         return False
     pp = parse_user_parallelism(combined, last_wins=True, tokenized=True).pp
@@ -315,6 +315,7 @@ def vllm_local_kv_cache_unsupported_reason(
         )
 
     if backend_version:
+        engine_name = "vLLM Ascend" if is_ascend_target else "vLLM"
         if (
             pipeline_parallel
             and compare_versions(
@@ -324,8 +325,9 @@ def vllm_local_kv_cache_unsupported_reason(
         ):
             return (
                 f"Local extended KV cache with vLLM pipeline parallelism "
-                f"requires vLLM {VLLM_SIMPLE_CPU_OFFLOAD_PP_MIN_VERSION} or "
-                f"later, but version {backend_version} is selected."
+                f"requires {engine_name} "
+                f"{VLLM_SIMPLE_CPU_OFFLOAD_PP_MIN_VERSION} or later, "
+                f"but version {backend_version} is selected."
             )
         if (
             not advisory_version_floor
@@ -333,7 +335,7 @@ def vllm_local_kv_cache_unsupported_reason(
             and compare_versions(backend_version, ASCEND_LOCAL_KV_CACHE_MIN_VERSION) < 0
         ):
             return (
-                f"Extended KV cache with the vLLM backend requires vLLM "
+                f"Extended KV cache with the vLLM backend requires vLLM Ascend "
                 f"{ASCEND_LOCAL_KV_CACHE_MIN_VERSION} or later, "
                 f"but version {backend_version} is selected."
             )

@@ -2195,6 +2195,41 @@ def test_vllm_local_kv_cache_whole_card_subordinate_uses_own_claim():
     ]
 
 
+def test_vllm_local_kv_cache_subordinate_without_claim_defaults_to_one_rank():
+    """On a subordinate worker with gpu_indexes=None and no populated VRAM
+    claim, per-rank sizing falls back to 1 rank instead of reading the head
+    worker's VRAM claim."""
+    backend = _vllm_backend_with_kv_cache(
+        ExtendedKVCacheConfig(enabled=True, ram_size=4),
+        device_info=("cuda", None, None),
+        backend_version="0.34.0",
+        gpu_count=0,
+    )
+    backend._worker = types.SimpleNamespace(id=2, ip="10.0.0.8")
+    backend._model_instance = types.SimpleNamespace(
+        worker_id=1,
+        cache_config=None,
+        gpu_indexes=None,
+        computed_resource_claim=types.SimpleNamespace(
+            vram={0: 10**9, 1: 10**9, 2: 10**9, 3: 10**9}
+        ),
+        distributed_servers=types.SimpleNamespace(
+            subordinate_workers=[
+                types.SimpleNamespace(
+                    worker_id=2,
+                    computed_resource_claim=None,
+                )
+            ]
+        ),
+    )
+
+    assert backend._build_extended_kv_cache_arguments(None) == [
+        "--kv-transfer-config",
+        '{"kv_connector":"SimpleCPUOffloadConnector","kv_role":"kv_both",'
+        '"kv_connector_extra_config":{"cpu_bytes_to_use_per_rank":4294967296}}',
+    ]
+
+
 @pytest.mark.parametrize("device_info", [("cuda", None, None), ("rocm", None, None)])
 def test_vllm_legacy_local_kv_cache_retains_lmcache_below_0_33(device_info):
     """Existing CUDA/ROCm deployments pinned below vLLM 0.33.0 keep

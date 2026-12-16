@@ -96,7 +96,7 @@ def test_ascend_backend_version_below_floor_is_reported():
     )
 
     assert message is not None
-    assert "0.21.0" in message
+    assert "vLLM Ascend 0.21.0" in message
     assert "0.20.2" in message
 
 
@@ -126,7 +126,7 @@ def test_pipeline_parallel_requires_vllm_0_33_for_simple_cpu_offload(
         assert message is None
     else:
         assert message is not None
-        assert "0.33.0" in message
+        assert "vLLM Ascend 0.33.0" in message
         assert backend_version in message
 
 

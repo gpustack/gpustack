@@ -128,7 +128,6 @@ from gpustack.utils.command import flatten_to_argv
 from gpustack.utils.vllm_topology import (
     model_executor_backend,
     parse_user_parallelism,
-    validate_multinode_topology,
     vllm_lb_mode,
 )
 from gpustack.utils.context_length import (
@@ -158,6 +157,7 @@ from gpustack.validation.pd.pairing import one_sided_mtp_role
 from gpustack.utils.vllm_kv_cache import (
     VLLM_SIMPLE_CPU_OFFLOAD_MIN_VERSION,
     candidate_gpu_targets,
+    combine_vllm_argv,
     has_vllm_pipeline_parallel,
     is_vllm_local_kv_cache_vendor_supported,
     is_vllm_prefix_caching_disabled,
@@ -720,33 +720,19 @@ async def evaluate_model(
         session, model, backend_families=backend_families
     )
 
-    evaluations = [
-        (evaluate_model_input, (session, model, cluster_id), {}),
-        (evaluate_model_metadata, (config, model, workers), {}),
-        (
-            evaluate_environment,
-            (model, workers),
-            {"runner_overrides": runner_overrides},
-        ),
-        # Last: the metadata step has proven the pretrained config readable.
-        (
-            evaluate_hybrid_model_kv_cache,
-            (session, model, workers, None, cache_services),
-            {"runner_overrides": runner_overrides},
-        ),
-    ]
-    for evaluation, args, kwargs in evaluations:
-        compatible, messages = await evaluation(
-            *args, backend_families=backend_families, **kwargs
-        )
-        if not compatible:
-            result.compatible = False
-            result.compatibility_messages = (
-                ["Unable to verify model compatibility on the available workers."]
-                if private_worker_ids and evaluation is evaluate_model_metadata
-                else messages
-            )
-            return result
+    if not await _run_pre_placement_evaluations(
+        config=config,
+        session=session,
+        model=model,
+        workers=workers,
+        cluster_id=cluster_id,
+        cache_services=cache_services,
+        backend_families=backend_families,
+        runner_overrides=runner_overrides,
+        private_worker_ids=private_worker_ids,
+        result=result,
+    ):
+        return result
 
     workers_by_cluster: Dict[int, List[Worker]] = defaultdict(list)
     for worker in workers:
@@ -773,28 +759,21 @@ async def evaluate_model(
         retiring_by_worker=retiring_by_worker,
     )
 
-    placed_kv_cache_incompatibilities: List[str] = []
-    for cid in list(result.resource_claim_by_cluster_id):
-        incompatibility = await _check_placed_vllm_local_kv_cache(
-            session=session,
-            model=model,
-            cluster_workers=workers_by_cluster.get(cid, []),
-            candidate=candidate_by_cluster_id.get(cid),
-            candidates_by_role=group_candidates_by_cluster_id.get(cid),
-            backend_families=backend_families,
-            runner_overrides=runner_overrides,
-        )
-        if incompatibility:
-            placed_kv_cache_incompatibilities.append(incompatibility)
-            result.resource_claim_by_cluster_id.pop(cid, None)
-            role_claims_by_cluster_id.pop(cid, None)
-            candidate_by_cluster_id.pop(cid, None)
-            group_candidates_by_cluster_id.pop(cid, None)
-
-    if not result.resource_claim_by_cluster_id and placed_kv_cache_incompatibilities:
+    placed_incompatibility = await _filter_placed_vllm_local_kv_cache_clusters(
+        session=session,
+        model=model,
+        result=result,
+        workers_by_cluster=workers_by_cluster,
+        role_claims_by_cluster_id=role_claims_by_cluster_id,
+        candidate_by_cluster_id=candidate_by_cluster_id,
+        group_candidates_by_cluster_id=group_candidates_by_cluster_id,
+        backend_families=backend_families,
+        runner_overrides=runner_overrides,
+    )
+    if placed_incompatibility:
         result.resource_claim = None
         result.compatible = False
-        result.compatibility_messages.append(placed_kv_cache_incompatibilities[0])
+        result.compatibility_messages.append(placed_incompatibility)
         return result
 
     if result.resource_claim_by_cluster_id:
@@ -877,6 +856,50 @@ async def evaluate_model(
             # one would be two answers to one question.
             result.role_resource_demands_by_cluster_id = role_demands_by_cluster_id
     return result
+
+
+async def _run_pre_placement_evaluations(
+    *,
+    config: Config,
+    session: AsyncSession,
+    model: ModelSpec,
+    workers: List[Worker],
+    cluster_id: Optional[int],
+    cache_services: Optional[Dict[int, Optional[CacheService]]],
+    backend_families: Mapping[str, str],
+    runner_overrides: Optional[List],
+    private_worker_ids: frozenset[int],
+    result: ModelEvaluationResult,
+) -> bool:
+    """Run input, metadata, environment, and hybrid KV checks before placement."""
+    evaluations = [
+        (evaluate_model_input, (session, model, cluster_id), {}),
+        (evaluate_model_metadata, (config, model, workers), {}),
+        (
+            evaluate_environment,
+            (model, workers),
+            {"runner_overrides": runner_overrides},
+        ),
+        # Last: the metadata step has proven the pretrained config readable.
+        (
+            evaluate_hybrid_model_kv_cache,
+            (session, model, workers, None, cache_services),
+            {"runner_overrides": runner_overrides},
+        ),
+    ]
+    for evaluation, args, kwargs in evaluations:
+        compatible, messages = await evaluation(
+            *args, backend_families=backend_families, **kwargs
+        )
+        if not compatible:
+            result.compatible = False
+            result.compatibility_messages = (
+                ["Unable to verify model compatibility on the available workers."]
+                if private_worker_ids and evaluation is evaluate_model_metadata
+                else messages
+            )
+            return False
+    return True
 
 
 def _record_placement(result, model, grouped, simulated, workers):
@@ -994,17 +1017,6 @@ def _placed_workers_for_candidate(
     return placed
 
 
-def _candidate_node_gpu_count(
-    gpu_indexes: Optional[List[int]], claim, *, is_subordinate: bool = False
-) -> int:
-    if gpu_indexes:
-        return len(gpu_indexes)
-    vram = getattr(claim, "vram", None) if claim else None
-    if vram:
-        return len(vram)
-    return 0 if is_subordinate else 1
-
-
 def _candidate_has_pipeline_parallel(
     effective: ModelSpecBase,
     candidate: ModelInstanceScheduleCandidate,
@@ -1019,7 +1031,20 @@ def _candidate_has_pipeline_parallel(
         return True
     if not candidate.subordinate_workers:
         return False
-    if vllm_lb_mode(backend_parameters) == "multi_port_external":
+
+    # Mirror vllm._build_command_args: EPD folds entrypoint/run_command into
+    # parallelism detection; other deployments inspect backend_parameters only.
+    is_epd = (
+        getattr(getattr(effective, "disaggregation", None), "topology", None) == "epd"
+    )
+    if is_epd and extra_arguments:
+        parallelism_args = combine_vllm_argv(backend_parameters, extra_arguments)
+        tokenized = True
+    else:
+        parallelism_args = backend_parameters
+        tokenized = False
+
+    if vllm_lb_mode(parallelism_args, tokenized=tokenized) == "multi_port_external":
         return False
 
     resolved_version = get_engine_version(effective)
@@ -1041,30 +1066,13 @@ def _candidate_has_pipeline_parallel(
         if resolved_version and not get_engine_version(effective)
         else effective
     )
-    executor = model_executor_backend(executor_model)
-    user = parse_user_parallelism(backend_parameters, last_wins=True)
-    if executor == "mp":
-        gpu_per_node = [
-            _candidate_node_gpu_count(
-                candidate.gpu_indexes, candidate.computed_resource_claim
-            ),
-            *(
-                _candidate_node_gpu_count(
-                    sub.gpu_indexes, sub.computed_resource_claim, is_subordinate=True
-                )
-                for sub in candidate.subordinate_workers
-            ),
-        ]
-        try:
-            return validate_multinode_topology(gpu_per_node, user).pp > 1
-        except ValueError as e:
-            logger.debug(
-                "vLLM local KV cache: could not validate topology for "
-                f"candidate ({gpu_per_node}): {e}; assuming no pipeline parallelism"
-            )
-            return False
+    if model_executor_backend(executor_model) == "mp":
+        # Multinode MP topology preserves user.pp (default 1); explicit pp > 1
+        # is already caught above.
+        return False
 
     # Ray multi-node fallback derives pp >= nnodes (> 1) when user omits tp/pp/dp.
+    user = parse_user_parallelism(parallelism_args, last_wins=True, tokenized=tokenized)
     return user.tp is None and user.pp is None and user.dp is None
 
 
@@ -1234,6 +1242,48 @@ async def _check_placed_vllm_local_kv_cache(
         )
         if message:
             return message
+    return None
+
+
+async def _filter_placed_vllm_local_kv_cache_clusters(
+    *,
+    session: Optional[AsyncSession],
+    model: ModelSpec,
+    result: ModelEvaluationResult,
+    workers_by_cluster: Mapping[int, List[Worker]],
+    role_claims_by_cluster_id: Dict[int, Dict[str, ResourceClaim]],
+    candidate_by_cluster_id: Dict[int, ModelInstanceScheduleCandidate],
+    group_candidates_by_cluster_id: Dict[
+        int, Dict[str, List[ModelInstanceScheduleCandidate]]
+    ],
+    backend_families: Mapping[str, str],
+    runner_overrides: Optional[List] = None,
+) -> Optional[str]:
+    """Drop clusters whose placed devices fail local vLLM KV cache checks.
+
+    Returns the first incompatibility message only when every previously
+    placeable cluster was eliminated.
+    """
+    incompatibilities: List[str] = []
+    for cid in list(result.resource_claim_by_cluster_id):
+        incompatibility = await _check_placed_vllm_local_kv_cache(
+            session=session,
+            model=model,
+            cluster_workers=workers_by_cluster.get(cid, []),
+            candidate=candidate_by_cluster_id.get(cid),
+            candidates_by_role=group_candidates_by_cluster_id.get(cid),
+            backend_families=backend_families,
+            runner_overrides=runner_overrides,
+        )
+        if incompatibility:
+            incompatibilities.append(incompatibility)
+            result.resource_claim_by_cluster_id.pop(cid, None)
+            role_claims_by_cluster_id.pop(cid, None)
+            candidate_by_cluster_id.pop(cid, None)
+            group_candidates_by_cluster_id.pop(cid, None)
+
+    if not result.resource_claim_by_cluster_id and incompatibilities:
+        return incompatibilities[0]
     return None
 
 
