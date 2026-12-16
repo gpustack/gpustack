@@ -1,4 +1,4 @@
-from typing import Optional, Sequence, Tuple
+from typing import Collection, Optional, Sequence, Tuple
 
 from sqlmodel.ext.asyncio.session import AsyncSession
 
@@ -118,6 +118,7 @@ async def refresh_route_context_length(
 async def sync_target_routes_context_length(
     session: AsyncSession,
     model_id: int,
+    exclude_route_ids: Optional[Collection[int]] = None,
 ) -> None:
     """Refresh context length on every live route targeting ``model_id``.
 
@@ -128,11 +129,18 @@ async def sync_target_routes_context_length(
     Args:
         session: Database session.
         model_id: Model id whose metadata or lifecycle changed.
+        exclude_route_ids: Optional route ids already synchronized in the same
+            reconcile pass to avoid redundant queries.
     """
+    excluded = set(exclude_route_ids or ())
     targets = await ModelRouteTarget.all_by_fields(
         session,
         fields={"model_id": model_id, "deleted_at": None},
     )
-    route_ids = {t.route_id for t in targets if t.route_id is not None}
+    route_ids = {
+        t.route_id
+        for t in targets
+        if t.route_id is not None and t.route_id not in excluded
+    }
     for route_id in sorted(route_ids):
         await refresh_route_context_length(session, route_id)

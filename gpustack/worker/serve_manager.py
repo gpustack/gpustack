@@ -2814,9 +2814,7 @@ class ServeManager(ContainerLogPersister):
                                 model,
                                 backend_family=family,
                             )
-                            synced = getattr(self, "_meta_synced_instances", None)
-                            if synced is not None:
-                                synced.add(model_instance.id)
+                            self._meta_synced_instances.add(model_instance.id)
                         elif subordinate_state["should_update"]:
                             patch_dict = {
                                 "state": subordinate_state["state"],
@@ -2932,13 +2930,12 @@ class ServeManager(ContainerLogPersister):
     ) -> None:
         """Refresh model metadata once per worker lifecycle for surviving
         RUNNING instances (e.g. instances that stayed up across an upgrade)."""
-        synced = getattr(self, "_meta_synced_instances", None)
-        if synced is None or model_instance.id in synced:
+        if model_instance.id in self._meta_synced_instances:
             return
-        synced.add(model_instance.id)
         self._sync_observed_model_meta(
             model_instance, backend, model, backend_family=backend_family
         )
+        self._meta_synced_instances.add(model_instance.id)
 
     def _update_model_meta(
         self,
@@ -5971,7 +5968,7 @@ class ServeManager(ContainerLogPersister):
             self._restart_tracker.forget(mi.id)
         self._clear_rank_health(mi.id)
         self._inference_health_check_failures.pop(mi.id, None)
-        getattr(self, "_meta_synced_instances", set()).discard(mi.id)
+        self._meta_synced_instances.discard(mi.id)
         self._last_health_check_time.pop(mi.id, None)
         self._last_successful_inference.pop(mi.id, None)
         self._rank_health_last_dispatch.pop(mi.id, None)

@@ -3435,7 +3435,8 @@ async def _save_pd_worker_metadata(
             message="The Worker has no member of this PD execution."
         )
     if "meta" in update.model_fields_set:
-        async with _pd_worker_metadata_lock(model.id):
+        model_id = model.id
+        async with _pd_worker_metadata_lock(model_id):
             if _is_sqlite_session(session):
                 # SQLite ignores SELECT ... FOR UPDATE, so serialize concurrent
                 # worker reporters in-process and re-read the latest committed meta.
@@ -3443,7 +3444,7 @@ async def _save_pd_worker_metadata(
                 fresh = (
                     await session.exec(
                         select(Model)
-                        .where(Model.id == model.id)
+                        .where(Model.id == model_id)
                         .execution_options(populate_existing=True)
                     )
                 ).one_or_none()

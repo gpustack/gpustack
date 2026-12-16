@@ -532,7 +532,7 @@ async def test_legacy_registry_failure_does_not_block_existing_target_notificati
     monkeypatch.setattr(
         controllers,
         'sync_target_routes_context_length',
-        AsyncMock(side_effect=lambda *args: order.append('context_length')),
+        AsyncMock(side_effect=lambda *args, **kwargs: order.append('context_length')),
     )
 
     async def registry(**kwargs):
