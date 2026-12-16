@@ -96,7 +96,7 @@ async def _get_dispatch_worker(
     worker = await service.get_by_id(worker_id)
     if (
         worker is None
-        or worker.proxy_mode != ModelInstanceProxyModeEnum.TUNNEL
+        or getattr(worker, "proxy_mode", None) != ModelInstanceProxyModeEnum.TUNNEL
         or worker.proxy_address
     ):
         return worker
