@@ -285,8 +285,7 @@ async def authenticate_request(
     session: Optional[AsyncSession] = None,
 ) -> User:
     if hasattr(request.state, "user"):
-        user: User = getattr(request.state, "user")
-        return user
+        return request.state.user
     api_key: Optional[ApiKey] = None
     user = None
     error: Optional[HTTPException] = None
@@ -422,7 +421,7 @@ def is_policy_rejection(exc: BaseException) -> bool:
 
 async def authorize_login(request: Request, session: AsyncSession, user: User) -> None:
     """Let plugins check the resolved login before group sync and JWT issuance."""
-    if not getattr(request.app.state, "plugin_contexts", None):
+    if not getattr(request.app.state, "plugin_contexts", None) or not user.is_active:
         return
     request.state.user = user
     await _run_authenticated_hooks(request, session, None)
