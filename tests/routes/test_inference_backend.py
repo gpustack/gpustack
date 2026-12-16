@@ -1385,3 +1385,114 @@ async def test_race_loser_keeps_the_winners_in_use_version(monkeypatch):
     written = update.await_args.args[1]["version_configs"].root
     assert "winner-custom" in written
     assert written["v1"].image_name == "org-override:v1"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("from_yaml", [False, True])
+async def test_put_accepts_a_frameworkless_catalog_version(monkeypatch, from_yaml):
+    """A catalog version that declares no framework normalizes to ``[]``,
+    which is still source-owned (see the community migration and the downgrade
+    path). The suffix rule must treat it as catalog-owned too, or a valid
+    round trip of such a version is rejected for lacking ``-custom``."""
+    import yaml
+
+    backend = _built_in_engine_row()
+    monkeypatch.setattr(InferenceBackend, "one_by_id", AsyncMock(return_value=backend))
+    update = AsyncMock()
+    monkeypatch.setattr(InferenceBackend, "update", update)
+    monkeypatch.setattr(ib_route, "assert_org_owned_writable", MagicMock())
+    _patch_runner_catalog(
+        monkeypatch, {"0.99.0": VersionConfig(built_in_frameworks=[])}
+    )
+    ctx = _all_mode_admin_ctx()
+    payload = {
+        "backend_name": backend.backend_name,
+        "version_configs": {
+            "0.99.0": {"image_name": "example/vllm:0.99.0", "built_in_frameworks": []},
+        },
+    }
+
+    if from_yaml:
+        await ib_route.update_inference_backend_from_yaml(
+            MagicMock(), ctx, backend.id, {"content": yaml.safe_dump(payload)}
+        )
+    else:
+        await ib_route.update_inference_backend(
+            MagicMock(), ctx, backend.id, InferenceBackendUpdate.model_validate(payload)
+        )
+
+    versions = update.await_args.args[1]["version_configs"].root
+    assert "0.99.0" in versions
+
+
+@pytest.mark.asyncio
+async def test_put_still_rejects_a_forged_empty_marker(monkeypatch):
+    """Treating ``[]`` as catalog-owned must not let a client claim it on a
+    version the catalog does not publish."""
+    backend = _built_in_engine_row()
+    monkeypatch.setattr(InferenceBackend, "one_by_id", AsyncMock(return_value=backend))
+    update = AsyncMock()
+    monkeypatch.setattr(InferenceBackend, "update", update)
+    monkeypatch.setattr(ib_route, "assert_org_owned_writable", MagicMock())
+    _patch_runner_catalog(monkeypatch, {})
+    payload = {
+        "backend_name": backend.backend_name,
+        "version_configs": {
+            "hand-added": {"image_name": "example/hand:1", "built_in_frameworks": []},
+        },
+    }
+
+    with pytest.raises(BadRequestException) as error:
+        await ib_route.update_inference_backend(
+            MagicMock(),
+            _all_mode_admin_ctx(),
+            backend.id,
+            InferenceBackendUpdate.model_validate(payload),
+        )
+
+    assert "built_in_frameworks" in error.value.message
+    update.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("from_yaml", [False, True])
+async def test_a_catalog_version_put_twice_stays_accepted(monkeypatch, from_yaml):
+    """The first PUT clears the marker before storing, so the row — and every
+    later GET — no longer carries it. The suffix rule must key off the catalog
+    rather than the marker, or the second write of the same version is
+    rejected for lacking ``-custom``."""
+    import yaml
+
+    backend = _built_in_engine_row()
+    monkeypatch.setattr(InferenceBackend, "one_by_id", AsyncMock(return_value=backend))
+    update = AsyncMock()
+    monkeypatch.setattr(InferenceBackend, "update", update)
+    monkeypatch.setattr(ib_route, "assert_org_owned_writable", MagicMock())
+    _patch_runner_catalog(
+        monkeypatch, {"0.34.0": VersionConfig(built_in_frameworks=["cuda"])}
+    )
+    ctx = _all_mode_admin_ctx()
+
+    async def put(version_configs):
+        payload = {
+            "backend_name": backend.backend_name,
+            "version_configs": version_configs,
+        }
+        if from_yaml:
+            await ib_route.update_inference_backend_from_yaml(
+                MagicMock(), ctx, backend.id, {"content": yaml.safe_dump(payload)}
+            )
+        else:
+            await ib_route.update_inference_backend(
+                MagicMock(),
+                ctx,
+                backend.id,
+                InferenceBackendUpdate.model_validate(payload),
+            )
+
+    # First write: the marker is present and gets stripped on the way in.
+    await put({"0.34.0": {"image_name": "vllm:0.34", "built_in_frameworks": ["cuda"]}})
+    # Second write: same version, no marker, as a GET after the first PUT returns it.
+    await put({"0.34.0": {"image_name": "vllm:0.34"}})
+
+    assert update.await_count == 2

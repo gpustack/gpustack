@@ -1778,21 +1778,31 @@ async def _prepare_backend_version_update(
     if backend.backend_source != BackendSourceEnum.CUSTOM and (
         backend.backend_source is not None or backend.is_built_in
     ):
-        # ``validate_custom_suffix`` skips any version that carries
-        # ``built_in_frameworks``, and ``_clear_built_in_frameworks`` strips
-        # that marker afterwards. Trusting the submitted marker therefore let a
-        # client mark a hand-added version as catalog-owned to dodge the
-        # ``-custom`` suffix rule. Check the marker against the catalog first,
-        # so only a genuine catalog version is exempt. Reading the catalog is
-        # the expensive step here, so skip it when no version claims a marker.
+        # A catalog version is source-owned even when the payload carries no
+        # marker: ``_clear_built_in_frameworks`` strips the marker on the way
+        # in, so the stored row and the next GET come back without it. Read the
+        # catalog whenever a marker claims ownership or a name needs the suffix
+        # rule, and treat the catalog's own keys as exempt.
         if any(
-            config.built_in_frameworks is not None for config in versions.root.values()
+            config.built_in_frameworks is not None
+            or not (isinstance(version, str) and version.endswith("-custom"))
+            for version, config in versions.root.items()
         ):
             catalog_versions = await _built_in_catalog_versions(
                 session, backend.backend_name
             )
+            # The submitted marker is client-supplied: reject it unless the
+            # catalog really publishes that version, so it cannot be used to
+            # dodge the suffix rule below.
             _reject_manual_built_in_frameworks(versions, catalog_versions)
-        validate_custom_suffix(None, versions)
+            custom_versions = VersionConfigDict(
+                root={
+                    version: config
+                    for version, config in versions.root.items()
+                    if version not in catalog_versions
+                }
+            )
+            validate_custom_suffix(None, custom_versions)
         _clear_built_in_frameworks(versions)
     return versions
 
@@ -1899,8 +1909,12 @@ def validate_custom_suffix(
     # Validate version names
     if version_configs and version_configs.root:
         for version, config in version_configs.root.items():
-            # Skip predefined versions (built_in_frameworks has value)
-            if config.built_in_frameworks:
+            # Skip predefined versions. ``is not None``, not truthiness: a
+            # catalog version that declares no framework normalizes to ``[]``,
+            # which is still source-owned (see
+            # ``_migrate_community_built_in_versions`` and the downgrade path
+            # in ``reconcile_backend``).
+            if config.built_in_frameworks is not None:
                 continue
 
             # User-defined versions must have -custom suffix
