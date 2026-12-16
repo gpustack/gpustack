@@ -35,6 +35,7 @@ from gpustack.schemas.models import (
     ModelInstance,
     ModelUpdate,
     PDRevisionState,
+    RoleSpec,
     SourceEnum,
 )
 from gpustack.schemas.principals import Principal, PrincipalType
@@ -509,3 +510,29 @@ async def test_save_pd_worker_metadata_replaces_stale_backend_context_keys(db):
     )
 
     assert result.meta == {"keep": "yes", "max_model_len": 262144}
+
+
+@pytest.mark.asyncio
+async def test_pd_role_backend_override_uses_serving_role_backend(db):
+    """When PD serving roles override ``model.backend`` (e.g. vLLM roles under
+    a MindIE parent), context length is extracted using the serving roles'
+    effective backend."""
+    model = _model(
+        id=1,
+        name="pd-override",
+        backend=BackendEnum.ASCEND_MINDIE.value,
+        meta={"max_model_len": 131072},
+    )
+    model.roles = [
+        RoleSpec(name="router", backend="MindIE-Motor"),
+        RoleSpec(name="prefill", backend=BackendEnum.VLLM.value),
+        RoleSpec(name="decode", backend=BackendEnum.VLLM.value),
+    ]
+    await db.seed(
+        model,
+        _route(id=1, created_model_id=None, meta={"max_model_len": 1048576}),
+        _target(id=1, route_id=1, model_id=1),
+    )
+
+    await refresh_route_context_length(db, 1)
+    assert (await ModelRoute.one_by_id(db, 1)).meta == {"max_model_len": 131072}
