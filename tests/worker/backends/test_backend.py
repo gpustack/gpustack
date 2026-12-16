@@ -3008,6 +3008,43 @@ def _make_versioned_runner(backend_version, docker_image):
 
 
 @pytest.mark.parametrize(
+    "backend,filename,expected_service",
+    [(None, None, "vllm"), ("", None, "vllm"), (None, "model.gguf", "custom")],
+)
+def test_resolve_image_uses_inferred_backend(
+    backend, filename, expected_service, monkeypatch
+):
+    import gpustack.worker.backends.base as base_module
+
+    image = "gpustack/runner:cuda13.0-vllm0.10.2"
+    runner = types.SimpleNamespace(versions=[_make_versioned_runner("13.0", image)])
+    services = []
+
+    def catalog(_overrides, *, service, **kwargs):
+        services.append(service)
+        return [runner] if service == "vllm" else []
+
+    monkeypatch.setattr(base_module, "merged_backend_runners", catalog)
+    server = _StubServer.__new__(_StubServer)
+    server._model = new_model(
+        1,
+        "test",
+        huggingface_repo_id="test/model",
+        huggingface_filename=filename,
+        backend=backend,
+    )
+    server.inference_backend = None
+    server._get_device_info = lambda: ("cuda", "13.0", None)
+    server._fetch_runner_overrides = lambda: []
+
+    result = server._resolve_image()
+
+    assert services == [expected_service]
+    assert result == ((image, "0.10.2") if expected_service == "vllm" else (None, None))
+    assert server._model.backend == backend
+
+
+@pytest.mark.parametrize(
     "runtime_version, expected_image",
     [
         # Host runtime matches a runner exactly: pick it.
