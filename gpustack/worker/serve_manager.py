@@ -3662,7 +3662,10 @@ class ServeManager(ContainerLogPersister):
                         state=ModelInstanceStateEnum.ERROR,
                         state_message=INFERENCE_HEALTH_CHECK_FAILED_MESSAGE,
                     )
-                    self._record_running_probe_result(model_instance, healthy=True)
+                    with self._model_instance_start_lock:
+                        self._inference_health_check_failures.pop(
+                            model_instance.id, None
+                        )
                 else:
                     logger.debug(
                         f"Model instance {model_instance.name} inference health check failed "

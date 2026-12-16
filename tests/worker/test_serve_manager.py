@@ -4053,6 +4053,45 @@ def test_running_probe_discards_failure_after_local_assignment_changes(
     assert mi.id not in manager._inference_health_check_failures
 
 
+@pytest.mark.parametrize(
+    "change", [{"state": ModelInstanceStateEnum.ERROR}, {"worker_id": 2}]
+)
+def test_running_probe_clears_failures_when_assignment_changes_during_error_report(
+    change,
+):
+    manager, _ = _build_serve_manager()
+    model = new_model(1, "plain", huggingface_repo_id="example/model")
+    model.env = {
+        "GPUSTACK_MODEL_INFERENCE_HEALTH_CHECK_ENABLED": "true",
+        "GPUSTACK_MODEL_INFERENCE_HEALTH_CHECK_FAILURE_THRESHOLD": "1",
+    }
+    mi = _member(1, None)
+    manager._model_instance_by_instance_id[mi.id] = mi
+    manager._model_cache_by_instance[mi.id] = model
+
+    def report_error(instance, **fields):
+        with manager._model_instance_start_lock:
+            manager._model_instance_by_instance_id[instance.id] = instance.model_copy(
+                update=change
+            )
+
+    with (
+        patch.object(manager, "_probe_running_instance", return_value=False),
+        patch.object(
+            manager, "_report_model_instance", side_effect=report_error
+        ) as report,
+    ):
+        manager.sync_model_instances_inference_health()
+
+    report.assert_called_once_with(
+        mi,
+        fence_assignment=True,
+        state=ModelInstanceStateEnum.ERROR,
+        state_message="Inference health check failed.",
+    )
+    assert mi.id not in manager._inference_health_check_failures
+
+
 @pytest.mark.parametrize("server_restart_count", [1, 2])
 def test_running_probe_reports_error_only_to_observed_server_round(
     server_restart_count,
