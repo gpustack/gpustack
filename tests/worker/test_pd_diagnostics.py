@@ -17,6 +17,8 @@ serving has failed, whatever its state column says.
 
 from datetime import datetime, timedelta, timezone
 
+import pytest
+
 from gpustack.schemas.models import PortBand
 from gpustack.worker.pd_diagnostics import RestartTracker, diagnose
 
@@ -508,3 +510,83 @@ def test_a_member_that_served_stops_accumulating_restart_stamps():
     assert (
         len(tracker._restarts[1]) <= 6
     ), f"the window holds five minutes, not an hour: {len(tracker._restarts[1])}"
+
+
+# --- ENOSPC and bus error / SIGBUS ----------------------------------------- #
+
+
+@pytest.mark.parametrize(
+    "log_line",
+    [
+        "shm-alloc: FAILED after 31 GiB: [Errno 28] No space left on device",
+        "OSError: No space left on device",
+        "write failed: ENOSPC",
+        "allocate failed with errno=28",
+    ],
+)
+def test_enospc_guides_checks_for_both_disk_and_shm(log_line):
+    found = diagnose(f"INFO starting\n{log_line}\n")
+
+    assert found is not None
+    assert found.signature == "no space left on device"
+    assert "disk space" in found.summary
+    assert "/dev/shm" in found.summary
+    assert "GPUSTACK_MODEL_RUNTIME_SHM_SIZE_GIB" in found.summary
+    assert "GPUSTACK_HOST_IPC=false" in found.summary
+    assert found.line == log_line
+
+
+def test_bus_error_log_and_pytorch_shm_message_share_sigbus_guidance():
+    for line in (
+        "ERROR: Unexpected bus error encountered in worker. "
+        "This might be caused by insufficient shared memory (shm).\n",
+        "Fatal Python error: Bus error\n",
+        "Worker terminated by signal SIGBUS\n",
+    ):
+        found = diagnose(line)
+        assert found is not None
+        assert found.signature == "bus error"
+        assert "/dev/shm" in found.summary
+        assert "GPUSTACK_MODEL_RUNTIME_SHM_SIZE_GIB" in found.summary
+        assert "GPUSTACK_HOST_IPC=false" in found.summary
+        assert "verify the model files" in found.summary
+
+
+def test_sigbus_exit_code_diagnoses_without_log_output():
+    found = diagnose("", exit_codes=[135])
+
+    assert found is not None
+    assert found.signature == "bus error"
+    assert found.line == ""
+    assert "GPUSTACK_MODEL_RUNTIME_SHM_SIZE_GIB" in found.summary
+    assert "verify the model files" in found.summary
+
+
+def test_sigbus_exit_code_beats_benign_startup_warning():
+    found = diagnose(
+        "W0828 11:00:00.000000 1234 transport.cpp:42] No RDMA devices found\n",
+        exit_codes=[135],
+    )
+
+    assert found is not None
+    assert found.signature == "bus error"
+    assert found.line == ""
+
+
+def test_sigbus_exit_code_preserves_warning_bus_error_line():
+    line = "WARNING: Unexpected bus error encountered in worker."
+    found = diagnose(f"{line}\n", exit_codes=[135])
+
+    assert found is not None
+    assert found.signature == "bus error"
+    assert found.line == line
+
+
+def test_sigbus_exit_code_does_not_override_earlier_fatal_log_diagnosis():
+    found = diagnose(
+        "torch.OutOfMemoryError: CUDA out of memory.\n",
+        exit_codes=[135],
+    )
+
+    assert found is not None
+    assert found.signature == "accelerator out of memory"
