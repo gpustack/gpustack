@@ -16,6 +16,7 @@ import yaml
 from pydantic import ValidationError
 from pydantic_ai import UsageLimits
 from pydantic_ai.messages import ModelResponse, TextPart
+from starlette.datastructures import State
 from starlette.requests import ClientDisconnect
 
 from gpustack import envs
@@ -160,10 +161,11 @@ def _mock_evaluation(monkeypatch, state):
     monkeypatch.setattr(models.CacheService, "one_by_id", cache_lookup)
 
 
-def _mount_resource_fixtures(app, state):
+def _mount_resource_fixtures(app):
     # Fixtures for deployment-capacity evidence. Model reads use the production routers.
     @app.get("/v2/clusters")
     async def clusters(mine: bool = False, perPage: int = 5):
+        state = app.state.test_state
         state.resource_queries.append(("clusters", mine, perPage))
         return _page(
             *(
@@ -183,6 +185,7 @@ def _mount_resource_fixtures(app, state):
 
     @app.get("/v2/workers")
     async def workers(cluster_id: int = 1, perPage: int = 5):
+        state = app.state.test_state
         state.resource_queries.append(("workers", cluster_id, perPage))
         return _page(
             {
@@ -205,12 +208,13 @@ def _mount_resource_fixtures(app, state):
         return {
             "id": worker_id,
             "name": "node-3",
-            "state": state.worker_state,
+            "state": app.state.test_state.worker_state,
             "status": {"gpu_devices": (await gpus())["items"]},
         }
 
     @app.get("/v2/gpu-devices")
     async def gpus(cluster_id: int = 1, perPage: int = 5):
+        state = app.state.test_state
         state.resource_queries.append(("gpus", cluster_id, perPage))
         gib = 1024**3
         return _page(
@@ -240,7 +244,7 @@ def _mount_resource_fixtures(app, state):
         )
 
 
-def _mount_optimization_fixtures(app, state):
+def _mount_optimization_fixtures(app):
     metrics = {
         "available": True,
         "metrics": {
@@ -284,7 +288,7 @@ def _mount_optimization_fixtures(app, state):
             return _page(
                 *(
                     {"name": name}
-                    for name in state.benchmark_names
+                    for name in app.state.test_state.benchmark_names
                     if search.casefold() in name.casefold()
                 ),
                 per_page=perPage,
@@ -294,6 +298,7 @@ def _mount_optimization_fixtures(app, state):
 
     @app.get("/v2/benchmarks/{benchmark_id}")
     async def benchmark_detail(benchmark_id: int):
+        state = app.state.test_state
         if state.benchmark_detail_error:
             return Response(status_code=state.benchmark_detail_error)
         return {**benchmark(benchmark_id), **state.benchmark_detail_fields}
@@ -304,9 +309,10 @@ def _mount_optimization_fixtures(app, state):
         return metrics
 
 
-def _mount_deployment_fixtures(app, state):
+def _mount_deployment_fixtures(app):
     @app.get("/v2/model-sets")
     async def catalog(search: str | None = None, perPage: int = 10):
+        state = app.state.test_state
         state.catalog_searches.append((search, perPage))
         return _page(*state.catalog_entries)
 
@@ -314,7 +320,7 @@ def _mount_deployment_fixtures(app, state):
     async def catalog_specs(cluster_id: int, perPage: int):
         assert cluster_id == 1
         assert perPage == 50
-        return _page(*state.catalog_specs)
+        return _page(*app.state.test_state.catalog_specs)
 
     @app.get("/v2/clusters/1/topology")
     async def topology():
@@ -331,7 +337,7 @@ def _mount_deployment_fixtures(app, state):
         return _page(
             *(
                 service
-                for service in state.cache_services
+                for service in app.state.test_state.cache_services
                 if service["cluster_id"] == cluster_id
                 and (id is None or service["id"] == id)
             )
@@ -344,7 +350,7 @@ def _mount_deployment_fixtures(app, state):
     @app.get("/v2/model-files")
     async def model_files(search: str, perPage: int, worker_id: int = None):
         if search != "gguf":
-            return _page(*state.model_files)
+            return _page(*app.state.test_state.model_files)
         assert (search, worker_id, perPage) == ("gguf", 3, 20)
         return _page(
             {
@@ -360,6 +366,7 @@ def _mount_deployment_fixtures(app, state):
 
     @app.get("/v2/models")
     async def model_list(search: str = "", page: int = 1, perPage: int = 100):
+        state = app.state.test_state
         if isinstance(state.model_list_error, Exception):
             raise state.model_list_error
         if state.model_list_error:
@@ -373,16 +380,40 @@ def _mount_deployment_fixtures(app, state):
 
     @app.get("/v2/model-routes")
     async def model_route_list(search: str = ""):
+        state = app.state.test_state
         return _page(
             *({"name": name} for name in state.conflicting_routes if search in name)
         )
 
 
-@contextmanager
-def _assistant_platform(monkeypatch, *, allowed_calls=None):
+@pytest.fixture(scope="module")
+def _assistant_app():
     app = FastAPI()
     register_handlers(app)
+
+    @app.middleware("http")
+    async def record_requests(request, next_handler):
+        method_path = (request.method, request.url.path)
+        app.state.test_state.api_requests.append((*method_path, dict(request.headers)))
+        allowed_calls = app.state.allowed_calls
+        if allowed_calls is not None and method_path not in allowed_calls:
+            return Response(status_code=403)
+        return await next_handler(request)
+
+    _mount_resource_fixtures(app)
+    _mount_optimization_fixtures(app)
+    _mount_deployment_fixtures(app)
+    app.include_router(management_router)
+    return app
+
+
+@contextmanager
+def _assistant_platform(app, monkeypatch, *, allowed_calls=None):
+    monkeypatch.setattr(app, "state", State())
+    monkeypatch.setattr(app, "dependency_overrides", {})
+    monkeypatch.setattr(app, "openapi_schema", None)
     app.state.server_config = get_global_config()
+    app.state.allowed_calls = allowed_calls
     provider = ModelProvider(
         id=1,
         owner_principal_id=10,
@@ -421,6 +452,7 @@ def _assistant_platform(monkeypatch, *, allowed_calls=None):
         model_files=[],
         cache_services=[],
     )
+    app.state.test_state = state
     # Provider fixtures script the assistant's replies independently of routing.
     state.classifier = AsyncMock(
         return_value=ModelResponse(
@@ -480,18 +512,6 @@ def _assistant_platform(monkeypatch, *, allowed_calls=None):
     )
     monkeypatch.setattr(ModelProvider, "one_by_id", AsyncMock(return_value=provider))
 
-    @app.middleware("http")
-    async def record_requests(request, next_handler):
-        method_path = (request.method, request.url.path)
-        state.api_requests.append((*method_path, dict(request.headers)))
-        if allowed_calls is not None and method_path not in allowed_calls:
-            return Response(status_code=403)
-        return await next_handler(request)
-
-    _mount_resource_fixtures(app, state)
-    _mount_optimization_fixtures(app, state)
-    _mount_deployment_fixtures(app, state)
-    app.include_router(management_router)
     _mock_evaluation(monkeypatch, state)
 
     state.session = session
@@ -502,8 +522,8 @@ def _assistant_platform(monkeypatch, *, allowed_calls=None):
 
 
 @pytest.fixture
-def assistant_api(monkeypatch):
-    with _assistant_platform(monkeypatch) as (client, state):
+def assistant_api(_assistant_app, monkeypatch):
+    with _assistant_platform(_assistant_app, monkeypatch) as (client, state):
         _mock_assistant_provider(monkeypatch, state)
         yield client, state
 
@@ -1041,6 +1061,9 @@ def assistant_deployment(assistant_api, monkeypatch):
     monkeypatch.setattr(openai, "async_session", assistant.async_session)
     state.app.state.http_client = None
     state.app.state.http_client_no_proxy = None
+
+    router = state.app.router
+    monkeypatch.setattr(router, "routes", router.routes.copy())
 
     @state.app.get("/v1/models", dependencies=[Depends(inference_scope)])
     async def available_models():
@@ -3472,7 +3495,7 @@ def _prompt_context(prompt: str) -> dict:
 
 
 @pytest.mark.parametrize("denied", [None, "/v2/gpu-devices", "/v2/workers"])
-def test_assistant_mentions_rank_visible_resources(monkeypatch, denied):
+def test_assistant_mentions_rank_visible_resources(_assistant_app, monkeypatch, denied):
     paths = {
         "/v2/assistant/mentions",
         "/v2/models",
@@ -3482,7 +3505,7 @@ def test_assistant_mentions_rank_visible_resources(monkeypatch, denied):
     }
     paths.discard(denied)
     with _assistant_platform(
-        monkeypatch, allowed_calls={("GET", path) for path in paths}
+        _assistant_app, monkeypatch, allowed_calls={("GET", path) for path in paths}
     ) as (client, state):
         state.benchmark_models = [
             {
