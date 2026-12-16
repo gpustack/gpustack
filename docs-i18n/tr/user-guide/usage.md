@@ -122,6 +122,10 @@ Ayrıntı tablosu şu şekilde gruplandırılır:
 
 Filtreler: **tarih aralığı**, **kaynak türü** (GPU Örneği / Depolama), **olay türü** ve bulanık **kaynak adı** arama.
 
+`GET /v2/usage/resource-events` için sayfa numaraları `page=1` ile başlar. Varsayılan sayfa boyutu `perPage=50` değeridir.
+`page` 1'den küçükse veya `perPage` 1 ile 10.000 aralığının dışındaysa API, HTTP 422 döndürür.
+İstemciniz daha önce tek seferde 10.000'den fazla olay istiyorsa `perPage=10000` ayarını kullanın ve `page` değerini `pagination.totalPage` değerine ulaşana kadar birer birer artırın.
+
 ## Saat Dilimi { #timezone }
 
 Kullanım sayfasındaki tüm tarihler ve saatler (eğilim grupları, **Son Aktif** ve kaynak olayı saatleri) tek bir yapılandırılabilir **toplama zaman diliminde** gösterilir, böylece her sekme aynı takvim sınırları üzerinde sıralanır. `GPUSTACK_TIMEZONE` sunucu ortamı değişkeni tarafından kontrol edilir (eski `GPUSTACK_USAGE_ROLLUP_TIMEZONE` hala kullanımdan kaldırılmış bir takma ad olarak çalışır) ve varsayılan olarak sunucunun işletim sistemi yerel saat dilimini kullanır. Yaz Saati Uygulaması notu da dahil olmak üzere ayrıntılar için [Ortam Değişkenleri](../environment-variables.md#usage-tracking-configuration)'ye bakın.
