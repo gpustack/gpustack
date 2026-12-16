@@ -213,6 +213,49 @@ then use **Start**. Stopping retires the whole group; starting forms a new group
 from the saved configuration. Apply the change to the whole deployment so that
 Prefill and Decode cannot run configurations from different generations.
 
+### Restarting one role
+
+A change confined to one role does not need the whole group. The restart API
+accepts the roles to replace and leaves the other roles running:
+
+```bash
+curl -X POST http://your_gpustack_server_url/v2/models/${MODEL_ID}/restart \
+  -H "Authorization: Bearer $GPUSTACK_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"roles": ["router"]}'
+```
+
+`roles` accepts `prefill`, `decode` and `router`. GPUStack replaces the named
+roles' members one at a time: a Prefill or Decode member leaves the router,
+stops after the drain window, and its replacement starts on the saved
+configuration before the next member is taken. A role with a single member is
+unavailable while that member is replaced, and replacing the router interrupts
+serving until the new router is running. The same request restarts a role whose
+configuration did not change.
+
+The request is refused, and the whole deployment has to be restarted, when:
+
+- the saved change reaches beyond the named roles, for example a
+  deployment-level parameter, the PD mode, or a role that was added or removed;
+- Prefill and Decode changed together, because a new member of one would pair
+  with a running member of the other;
+- Prefill or Decode is named and the router's `membership_update` is not
+  `dynamic`, so the router cannot drop and admit members while running;
+- the group was formed before its configuration was saved as a PD revision;
+- the deployment uses the Motor router, which pairs only with members bound
+  to its own revision;
+- another role restart is still in progress and the request leaves out one of
+  its roles.
+
+A role restart that cannot finish, for example because a replacement does not
+start, leaves the remaining members in service. Save a corrected configuration
+if needed and request the same roles again: the new request takes over and
+replaces every member of those roles.
+
+Each role's entry in the deployment's `role_status` reports `stale: true` when
+that role runs an older configuration. When the whole group has to restart,
+every role is marked.
+
 While configuration changes are pending, failed group members are not
 automatically restarted, even with **Restart on error** enabled. Healthy members
 keep running, but the deployment becomes unavailable if a required role has no

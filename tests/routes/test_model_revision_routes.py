@@ -23,6 +23,7 @@ from gpustack.schemas.models import (
     ModelCreate,
     ModelUpdate,
     PDRevisionState,
+    PDRoleRollout,
     PDRevisionStatus,
 )
 from gpustack.schemas.principals import PrincipalType
@@ -406,10 +407,22 @@ async def test_latest_cannot_be_deleted(setup, monkeypatch):
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "field",
-    ["running_revision_id", "target_revision_id", "last_successful_revision_id"],
+    [
+        "running_revision_id",
+        "target_revision_id",
+        "last_successful_revision_id",
+        "role_revisions",
+        "rollout",
+    ],
 )
 async def test_referenced_revision_cannot_be_deleted(setup, field):
-    setup.model.pd_revision_state = PDRevisionState(**{field: setup.target.id})
+    value = {
+        "role_revisions": {"decode": setup.target.id},
+        "rollout": PDRoleRollout(
+            roles=["router"], revision_id=setup.target.id, instance_ids=[]
+        ),
+    }.get(field, setup.target.id)
+    setup.model.pd_revision_state = PDRevisionState(**{field: value})
     with pytest.raises(ConflictException):
         await routes.delete_model_revision(setup.session, setup.ctx, 1, 1)
     setup.session.execute.assert_not_awaited()
@@ -684,7 +697,7 @@ async def test_import_update_records_before_route_side_effects(setup, monkeypatc
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("member_revision", [2, 3, 1, None])
+@pytest.mark.parametrize("member_revision", [2, 3, 4, 1, None])
 async def test_worker_report_on_bound_plan_only_updates_metadata(
     setup, monkeypatch, member_revision
 ):
@@ -695,7 +708,12 @@ async def test_worker_report_on_bound_plan_only_updates_metadata(
     )
 
     setup.model.pd_revision_state = PDRevisionState(
-        running_revision_id=2, target_revision_id=3, execution_id="qa"
+        running_revision_id=2,
+        target_revision_id=3,
+        execution_id="qa",
+        # A Worker may host only a role that an earlier role restart left on
+        # its own revision.
+        role_revisions={"decode": 4},
     )
     setup.model.meta = {
         'user_note': 'saved after the worker read the model',
@@ -717,7 +735,7 @@ async def test_worker_report_on_bound_plan_only_updates_metadata(
         }
     )
 
-    if member_revision in (2, 3):
+    if member_revision in (2, 3, 4):
         await model_routes.save_model_update(
             setup.session, setup.ctx, setup.model, payload
         )

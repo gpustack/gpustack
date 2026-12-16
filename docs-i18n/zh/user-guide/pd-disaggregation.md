@@ -157,7 +157,33 @@ GPUStack 用 Worker 上报的 CPU 总量减去其他 PD Router 的预留量，�
 
 这是有意为之。逐个重启成员会在一段时间内将使用新配置的 prefill 与使用旧配置的 decode 配对，而引擎会接受这种配对。例如，上下文长度不匹配时，握手能完成，KV 能成功传输，短提示词也能正确回答；只有提示词超过 decode 侧窗口时才会失败，而此时 prefill 计算成本已经付出。错误答案比重启更糟，因此重新启动任何成员之前，会先停止整个组。
 
-在部署上使用 `Restart` 应用更改。它会停止整个组，并让其按当前配置重新组成。不提供仅重启部分角色的操作，因为这正会产生上述新旧混配。
+在部署上使用 `Restart` 应用更改。它会停止整个组，并让其按当前配置重新组成。
+
+### 重启单个角色 { #restarting-one-role }
+
+仅限于单个角色的更改不需要重启整个组。重启 API 接受要替换的角色，其余角色继续运行：
+
+```bash
+curl -X POST http://your_gpustack_server_url/v2/models/${MODEL_ID}/restart \
+  -H "Authorization: Bearer $GPUSTACK_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"roles": ["router"]}'
+```
+
+`roles` 可取 `prefill`、`decode` 和 `router`。GPUStack 逐个替换所列角色的成员：Prefill 或 Decode 成员先从 router 摘除，排空窗口结束后停止，其替换成员按已保存的配置启动后，才会处理下一个成员。只有一个成员的角色在替换期间不可用；替换 router 时，新 router 运行之前服务会中断。配置未更改的角色也可以用同一请求重启。
+
+出现以下情况时请求会被拒绝，必须重启整个部署：
+
+- 已保存的更改超出了所列角色的范围，例如部署级参数、PD 模式，或增删了角色；
+- Prefill 与 Decode 同时更改，因为一方的新成员会与另一方仍在运行的成员配对；
+- 请求包含 Prefill 或 Decode，而 router 的 `membership_update` 不是 `dynamic`，router 无法在运行时增删成员；
+- 组在其配置保存为 PD 修订之前就已形成；
+- 部署使用 Motor router，它只与绑定到同一修订的成员配对；
+- 另一次角色重启仍在进行，而请求遗漏了其中的角色。
+
+角色重启无法完成时（例如替换成员无法启动），其余成员继续服务。必要时保存修正后的配置，再次请求相同的角色：新请求会接管，并替换这些角色的全部成员。
+
+部署 `role_status` 中每个角色的条目在该角色运行旧配置时报告 `stale: true`。必须重启整个组时，所有角色都会被标记。
 
 如果没有待应用的配置更改，伸缩会修改各角色的实例数，而无需重启整个组。Router 行为取决于 `pd-modes.yaml` 中的 `router.membership_update`：
 

@@ -11,6 +11,7 @@ from gpustack.schemas.models import (
     ModelInstanceStateEnum,
     ModelStateEnum,
     PDRevisionState,
+    PDRoleRollout,
 )
 from gpustack.server.pd import runtime as pd_runtime
 
@@ -291,3 +292,67 @@ async def test_conductor_startup_failure_is_bound_to_active_worker_and_revision(
         persist.assert_not_called()
 
     lookup.assert_awaited_once_with(session, instance.id, for_update=True, refresh=True)
+
+
+def _rolling_model(**state):
+    return SimpleNamespace(
+        id=1,
+        replicas=1,
+        pd_revision_state=PDRevisionState(
+            running_revision_id=10, execution_id="run", **state
+        ),
+    )
+
+
+def _bound(id, role, revision, group="1-run"):
+    return SimpleNamespace(
+        id=id, role=role, pd_revision_id=revision, group_id=group, draining_since=None
+    )
+
+
+def test_a_role_restart_binds_only_its_roles_to_the_new_revision():
+    rollout = PDRoleRollout(roles=["router"], revision_id=11, instance_ids=[3])
+    model = _rolling_model(rollout=rollout)
+    members = [_bound(1, "prefill", 10), _bound(3, "router", 10)]
+
+    assert pd_runtime.execution_revision_id(model, members) == 11
+    assert pd_runtime.role_revision_id(model, "router", 11) == 11
+    assert pd_runtime.role_revision_id(model, "prefill", 11) == 10
+    # The member being replaced serves until it is drained; its replacement
+    # and the untouched role launch on their own revisions.
+    assert all(pd_runtime.bound_member_may_launch(model, m) for m in members)
+    assert pd_runtime.bound_member_may_launch(model, _bound(4, "router", 11))
+    assert not pd_runtime.bound_member_may_launch(model, _bound(5, "prefill", 11))
+
+
+def test_roles_keep_their_revisions_after_a_role_restart():
+    model = _rolling_model(role_revisions={"prefill": 9, "decode": 9})
+    model.pd_revision_state.running_revision_id = 11
+    members = [_bound(1, "prefill", 9), _bound(4, "router", 11)]
+
+    assert pd_runtime.execution_revision_id(model, members) == 11
+    # The group's plan does not fall back while the restarted role has no member.
+    assert pd_runtime.execution_revision_id(model, members[:1]) == 11
+    assert all(pd_runtime.bound_member_may_launch(model, m) for m in members)
+    assert pd_runtime.role_revision_id(model, "decode", 11) == 9
+    assert not pd_runtime.bound_member_may_launch(model, _bound(5, "decode", 11))
+    assert pd_runtime.referenced_revision_ids(model.pd_revision_state) == {9, 11}
+
+
+def test_a_new_execution_supersedes_role_revisions():
+    rollout = PDRoleRollout(roles=["router"], revision_id=11, instance_ids=[3])
+    model = _rolling_model(
+        target_revision_id=12, role_revisions={"prefill": 9}, rollout=rollout
+    )
+    assert pd_runtime.active_role_rollout(model) is None
+    assert pd_runtime.role_revision_id(model, "prefill", 12) == 12
+    assert not pd_runtime.bound_member_may_launch(model, _bound(3, "router", 10))
+    # The superseded group still resolves to one plan while it stops.
+    old = [_bound(1, "prefill", 9, "1-old"), _bound(3, "router", 10, "1-old")]
+    assert pd_runtime.execution_revision_id(model, old) == 10
+
+    promoted = pd_runtime.pd_state_after_reconcile(
+        model, [_bound(6, "prefill", 12)], ModelStateEnum.RUNNING
+    )
+    assert promoted.running_revision_id == 12
+    assert promoted.role_revisions == {} and promoted.rollout is None
