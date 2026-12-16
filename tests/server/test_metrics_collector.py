@@ -451,6 +451,7 @@ def _engine(dialect: str, acquired: int = 1) -> SimpleNamespace:
     connection.execute = AsyncMock()
     connection.execute.return_value = MagicMock()
     connection.execute.return_value.scalar.return_value = acquired
+    connection.commit = AsyncMock()
     connection.close = AsyncMock()
     connection.invalidate = AsyncMock()
     engine = MagicMock()
@@ -492,6 +493,9 @@ async def test_mysql_rollup_lock_needs_a_dedicated_connection(
             "SELECT GET_LOCK",
             "SELECT RELEASE_LOCK",
         ]
+        # The transaction GET_LOCK opened is committed before the session is
+        # bound, so the session owns the transaction its commit ends.
+        fake.connection.commit.assert_awaited_once()
         fake.connection.invalidate.assert_awaited_once()
         fake.connection.close.assert_awaited_once()
     else:

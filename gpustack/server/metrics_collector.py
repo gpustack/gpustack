@@ -684,6 +684,11 @@ async def acquire_mysql_rollup_lock(
             raise RollupLockContendedError(
                 "timed out waiting for the rollup write lock"
             )
+        # GET_LOCK left a transaction open on this connection. A session bound
+        # to a connection inside a transaction does not own that transaction
+        # and its commit would leave the writes uncommitted, so end it here;
+        # the named lock survives the commit.
+        await lock_connection.commit()
         return lock_connection
     except RollupLockContendedError:
         await lock_connection.close()
@@ -742,6 +747,13 @@ async def release_rollup_lock(lock_connection: Optional[AsyncConnection]) -> Non
         # and never returns a lock-owning connection to the pool.
         await lock_connection.invalidate()
         await lock_connection.close()
+
+
+def _flush_session(rollup_lock: Optional[AsyncConnection]):
+    """Open the flush session, on the MySQL lock connection when there is one."""
+    if rollup_lock is None:
+        return async_session()
+    return async_session(bind=rollup_lock)
 
 
 async def create_or_update_model_usage(
@@ -1057,7 +1069,7 @@ async def store_usage_metrics(
     # before anything is written, and the caller re-buffers the batch.
     rollup_lock = await acquire_mysql_rollup_lock(bool(metrics))
     try:
-        async with async_session(bind=rollup_lock) as session:
+        async with _flush_session(rollup_lock) as session:
             if metrics:
                 await acquire_session_rollup_lock(session)
             try:
