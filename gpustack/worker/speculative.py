@@ -6,7 +6,7 @@ for are the user's backend parameters, as the whole JSON or as
 ``--speculative-config.<key>=<value>``. vLLM keeps the last of several
 ``--speculative-config`` values rather than merging them, and folds the dotted
 form into one value it appends after the rest, so passed as they are, the
-the deployment's would be lost to the user's. ``compose_speculative_config``
+deployment's would be lost to the user's. ``compose_speculative_config``
 folds them into one, on every vLLM version, only then: the user's own flags
 alone reach vLLM as written. Where both set a key, the user's applies, as the
 backend parameters do over what GPUStack would set itself elsewhere.
