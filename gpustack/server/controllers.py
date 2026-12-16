@@ -288,6 +288,14 @@ from gpustack.routes.plugins.decision_service.plugin import (
     decision_referencing_route_ids,
 )
 from gpustack.routes.plugins.capability_policy import CapabilityPolicy
+from gpustack.server.route_context_length import (
+    derive_route_context_length,
+    sync_target_routes_context_length,
+)
+from gpustack.utils.model_meta import (
+    CONTEXT_LENGTH_META_KEYS,
+    apply_route_context_length,
+)
 from gpustack.gateway import get_async_k8s_config
 from gpustack.schemas.model_provider import (
     ModelProvider,
@@ -557,6 +565,7 @@ class ModelController:
         event_type = EventType.DELETED if model.deleted_at is not None else event.type
         await notify_model_route_target(session=session, model=model, event=event)
         await sync_categories_and_meta(session, model, event)
+        await sync_target_routes_context_length(session, model.id)
         await self._ensure_model_mcp_bridge(
             session,
             event_type,
@@ -8380,6 +8389,31 @@ async def sync_categories_and_meta(session: AsyncSession, model: Model, event: E
         declared = await derive_decision_image_input(session, route.id)
         if declared is not None:
             merged_meta[DECISION_IMAGE_INPUT_META_KEY] = declared
+        # Context length is a property of the route's live deployment targets,
+        # not of the creator model alone. Derive it from live targets so this
+        # sync and the target-side refresh always agree.
+        derived_ctx, has_deployment_targets = await derive_route_context_length(
+            session, route.id
+        )
+        if has_deployment_targets:
+            merged_meta, _ = apply_route_context_length(
+                merged_meta,
+                derived_ctx,
+                has_deployment_targets=True,
+            )
+        else:
+            merged_meta = {
+                **{
+                    k: v
+                    for k, v in merged_meta.items()
+                    if k not in CONTEXT_LENGTH_META_KEYS
+                },
+                **{
+                    k: v
+                    for k, v in (route.meta or {}).items()
+                    if k in CONTEXT_LENGTH_META_KEYS
+                },
+            }
         if route.categories != model.categories or route.meta != merged_meta:
             await ModelRouteService(session).update(
                 model_route=route,
@@ -9169,14 +9203,17 @@ class ModelRouteController:
         model_route: ModelRoute = await ModelRoute.one_by_id(
             session,
             model_route_id,
-            options=[selectinload(ModelRoute.route_targets)],
         )
         if not model_route:
             return False
-        # Soft-deleted targets linger in the table but no longer count —
-        # the same exclusion the API write path's ``_recount_route_targets``
-        # applies, so the two writers can never fight over a diverging row.
-        live_targets = [t for t in model_route.route_targets if t.deleted_at is None]
+        # Query targets directly rather than relying on selectinload over a
+        # lazy="noload" relationship (which an identity-map hit leaves empty),
+        # and exclude soft-deleted rows the same way ``_recount_route_targets``
+        # does so the two writers can never fight over a diverging row.
+        targets = await ModelRouteTarget.all_by_field(
+            session, "route_id", model_route_id
+        )
+        live_targets = [t for t in targets if t.deleted_at is None]
         target_total = len(live_targets)
         ready_target_total = len(
             [t for t in live_targets if t.state == TargetStateEnum.ACTIVE]
@@ -9186,12 +9223,23 @@ class ModelRouteController:
             await model_route_service.delete(model_route, auto_commit=True)
             return True
 
+        derived_ctx, has_deployment_targets = await derive_route_context_length(
+            session, model_route.id, live_targets=live_targets
+        )
+        updated_meta, meta_changed = apply_route_context_length(
+            model_route.meta,
+            derived_ctx,
+            has_deployment_targets=has_deployment_targets,
+        )
         if (
             model_route.targets != target_total
             or model_route.ready_targets != ready_target_total
+            or meta_changed
         ):
             model_route.targets = target_total
             model_route.ready_targets = ready_target_total
+            if meta_changed:
+                model_route.meta = updated_meta
 
             await model_route_service.update(model_route, auto_commit=True)
             return True

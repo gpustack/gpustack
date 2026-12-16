@@ -142,6 +142,10 @@ from gpustack.schemas.models import (
 from gpustack.routes.plugins.decision_service.providers import (
     assert_model_routes_accept_contract,
 )
+from gpustack.utils.model_meta import (
+    merge_observed_model_meta,
+    strip_backend_context_meta,
+)
 from gpustack.schemas.model_revisions import ModelRevision
 from gpustack.schemas.pd_mode_resolution import PDDeploymentPlan
 from gpustack.server.pd.plan_commit import (
@@ -3449,7 +3453,7 @@ async def _save_pd_worker_metadata(
             current_meta = model.meta or {}
             observations = dict(update.meta or {})
             observations.pop(DECISION_IMAGE_INPUT_META_KEY, None)
-            metadata = {**current_meta, **observations}
+            metadata = merge_observed_model_meta(current_meta, observations)
             if metadata != current_meta:
                 await ModelService(session).update(
                     model, {"meta": metadata}, auto_commit=False
@@ -3763,6 +3767,10 @@ async def _apply_model_update(
 
     model_in.model_fields_set.discard("pd_plan_commit")
     await ModelService(session).update(model, model_in, auto_commit=False)
+    if backend_switched and model.meta:
+        cleaned_meta = strip_backend_context_meta(model.meta)
+        if cleaned_meta != model.meta:
+            model.meta = cleaned_meta
     # Same contract as the create path: an update is the one write that can
     # change the deployment's category or serving backend after creation,
     # and existing rows created before the contract existed heal here too

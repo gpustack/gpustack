@@ -90,6 +90,7 @@ from gpustack.worker.log_sources import (
 from gpustack.worker.container_logs import ContainerLogPersister
 from gpustack.worker.log_export import EngineLogExport, pod_log_labels
 from gpustack.worker.model_meta import get_meta_from_running_instance
+from gpustack.utils.model_meta import merge_observed_model_meta
 from gpustack.client import ClientSet
 from gpustack.client.distributed_port_client import DistributedPortClient
 from gpustack.schemas.port_reservations import ModelPortClaim
@@ -627,6 +628,7 @@ class ServeManager(ContainerLogPersister):
         self._port_reservations = port_reservations or WorkerPortReservations()
         self._assigned_ports = self._port_reservations.model_ports
         self._restart_backoff_counts: Dict[int, int] = {}
+        self._meta_synced_instances: Set[int] = set()
         # Recognises a member that keeps restarting without ever serving. In
         # this process rather than on the row because the signal is a rate, and
         # the row records only a cumulative count and the last restart's time.
@@ -2759,6 +2761,12 @@ class ServeManager(ContainerLogPersister):
                                 self._pending_model_instance_errors.pop(
                                     model_instance.id, None
                                 )
+                                self._refresh_running_instance_meta(
+                                    model_instance,
+                                    backend,
+                                    model,
+                                    backend_family=family,
+                                )
                                 continue
 
                             # Probe a running workload after its observed failure,
@@ -2802,17 +2810,15 @@ class ServeManager(ContainerLogPersister):
                             }
 
                             # Fetch model meta once running.
-                            meta = get_meta_from_running_instance(
-                                model_instance, backend, model, backend_family=family
+                            self._sync_observed_model_meta(
+                                model_instance,
+                                backend,
+                                model,
+                                backend_family=family,
                             )
-                            if meta:
-                                merged_meta = dict(model.meta or {})
-                                merged_meta.update(meta)
-                                if merged_meta != model.meta:
-                                    # Versioned PD deployments merge observations on the server.
-                                    self._update_model_meta(
-                                        model_instance, model, meta, merged_meta
-                                    )
+                            synced = getattr(self, "_meta_synced_instances", None)
+                            if synced is not None:
+                                synced.add(model_instance.id)
                         elif subordinate_state["should_update"]:
                             patch_dict = {
                                 "state": subordinate_state["state"],
@@ -2900,6 +2906,42 @@ class ServeManager(ContainerLogPersister):
                     type(e).__name__,
                 )
 
+    def _sync_observed_model_meta(
+        self,
+        model_instance: ModelInstance,
+        backend: str,
+        model: Model,
+        *,
+        backend_family: Optional[str] = None,
+    ) -> None:
+        meta = get_meta_from_running_instance(
+            model_instance, backend, model, backend_family=backend_family
+        )
+        if not meta:
+            return
+        merged_meta = merge_observed_model_meta(model.meta, meta)
+        if merged_meta != model.meta:
+            # Versioned PD deployments merge observations on the server.
+            self._update_model_meta(model_instance, model, meta, merged_meta)
+
+    def _refresh_running_instance_meta(
+        self,
+        model_instance: ModelInstance,
+        backend: str,
+        model: Model,
+        *,
+        backend_family: Optional[str] = None,
+    ) -> None:
+        """Refresh model metadata once per worker lifecycle for surviving
+        RUNNING instances (e.g. instances that stayed up across an upgrade)."""
+        synced = getattr(self, "_meta_synced_instances", None)
+        if synced is None or model_instance.id in synced:
+            return
+        synced.add(model_instance.id)
+        self._sync_observed_model_meta(
+            model_instance, backend, model, backend_family=backend_family
+        )
+
     def _update_model_meta(
         self,
         model_instance: ModelInstance,
@@ -2924,7 +2966,7 @@ class ServeManager(ContainerLogPersister):
         meta_to_send = (
             meta
             if m_public.pd_revision_status is not None
-            else {**(m_public.meta or {}), **meta}
+            else merge_observed_model_meta(m_public.meta, meta)
         )
         self._update_model(model.id, model_public=m_public, meta=meta_to_send)
 
@@ -5934,6 +5976,7 @@ class ServeManager(ContainerLogPersister):
             self._restart_tracker.forget(mi.id)
         self._clear_rank_health(mi.id)
         self._inference_health_check_failures.pop(mi.id, None)
+        getattr(self, "_meta_synced_instances", set()).discard(mi.id)
         self._last_health_check_time.pop(mi.id, None)
         self._last_successful_inference.pop(mi.id, None)
         self._rank_health_last_dispatch.pop(mi.id, None)
