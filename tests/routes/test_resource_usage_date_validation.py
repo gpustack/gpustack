@@ -38,9 +38,11 @@ def usage_app_and_session():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("parameter", ["page", "perPage"])
-@pytest.mark.parametrize("value", [0, -1])
-async def test_resource_events_reject_nonpositive_pagination_before_query(
+@pytest.mark.parametrize(
+    "parameter,value",
+    [("page", 0), ("page", -1), ("perPage", 0), ("perPage", -1), ("perPage", 10001)],
+)
+async def test_resource_events_reject_invalid_pagination_before_query(
     parameter, value, usage_app_and_session
 ):
     app, session = usage_app_and_session
@@ -61,7 +63,13 @@ async def test_resource_events_reject_nonpositive_pagination_before_query(
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "params,total,page,per_page,total_pages",
-    [({}, 0, 1, 50, 0), ({"page": 2, "perPage": 2}, 3, 2, 2, 2)],
+    [
+        ({}, 0, 1, 50, 0),
+        ({"page": 2, "perPage": 2}, 3, 2, 2, 2),
+        ({"page": 3, "perPage": 2}, 4, 3, 2, 2),
+        ({"page": 10**20}, 3, 10**20, 50, 1),
+        ({"perPage": 10000}, 10001, 1, 10000, 2),
+    ],
 )
 async def test_resource_events_accept_valid_pagination(
     params, total, page, per_page, total_pages, usage_app_and_session
@@ -82,6 +90,11 @@ async def test_resource_events_accept_valid_pagination(
         "total": total,
         "totalPage": total_pages,
     }
+    if page > total_pages:
+        assert response.json()["items"] == []
+        session.exec.assert_awaited_once()
+    else:
+        assert session.exec.await_count == 2
 
 
 @pytest.mark.asyncio
