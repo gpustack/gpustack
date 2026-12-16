@@ -261,8 +261,7 @@ async def render_recipe(
             variant,
             request_in.features,
             backend_version=static.version if static else None,
-            source=request_in.source,
-            model=_source(request_in) if request_in.source else None,
+            model=request_in.model_source(),
         )
     except ValueError as e:
         raise BadRequestException(message=str(e))
