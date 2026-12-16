@@ -603,8 +603,7 @@ class RecipeRenderRequest(RecipeSourceRequest):
 
 
 class RecipeRenderResponse(BaseModel):
-    # The variant's own checkpoint. A form that already names a model keeps
-    # its own; deploying from the catalog takes this one.
+    # The requested checkpoint, or the variant's own for a catalog deployment.
     model_source: ModelSource
     quantization: Optional[str] = None
     backend: str

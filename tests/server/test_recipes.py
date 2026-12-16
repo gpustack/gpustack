@@ -1870,10 +1870,35 @@ def test_a_moded_feature_turned_on_without_a_mode_takes_the_default_mode():
     assert rendered.fields["speculative_config"]["algorithm"] == "mtp"
 
 
+@pytest.mark.parametrize(
+    "model",
+    [
+        ModelSource(source="local_path", local_path="/models/mine"),
+        ModelSource(
+            source="huggingface",
+            huggingface_repo_id="org/Mine",
+            huggingface_filename="mine.gguf",
+        ),
+        ModelSource(
+            source="model_scope",
+            model_scope_model_id="OrgCN/Mine",
+            model_scope_file_path="weights/mine.gguf",
+        ),
+    ],
+)
+def test_render_preserves_the_requested_checkpoint_without_catalog_fields(model):
+    recipe, variant = catalog_spec_variant(huggingface_filename="catalog.gguf")
+    rendered = service.render_variant(recipe, variant, {}, model=model)
+
+    assert rendered.model_source == model
+    assert not set(ModelSource.model_fields).intersection(rendered.fields)
+
+
 def test_a_catalog_spec_renders_its_own_checkpoint_and_deployment_fields():
     recipe, catalog_variant = catalog_spec_variant(
         source="model_scope",
         model_scope_model_id="org/New-8B",
+        model_scope_file_path="weights/catalog.gguf",
         huggingface_repo_id=None,
         quantization="FP8",
         image_name="example/vllm:custom",
@@ -1884,7 +1909,9 @@ def test_a_catalog_spec_renders_its_own_checkpoint_and_deployment_fields():
     rendered = service.render_variant(recipe, catalog_variant, {})
 
     assert rendered.model_source == ModelSource(
-        source=SourceEnum.MODEL_SCOPE, model_scope_model_id="org/New-8B"
+        source=SourceEnum.MODEL_SCOPE,
+        model_scope_model_id="org/New-8B",
+        model_scope_file_path="weights/catalog.gguf",
     )
     assert rendered.quantization == "FP8"
     assert rendered.fields == {"image_name": "example/vllm:custom"}
@@ -2214,6 +2241,10 @@ def test_detail_and_render_use_the_same_cluster_owner(monkeypatch, org):
     }
     assert client.post(path + "/render", json=data).status_code == 200
     assert [call.args[-1] for call in getter.await_args_list] == [2, 2]
+    model = ModelSource(source="local_path", local_path="/models/custom")
+    response = client.post(path + "/render", json={**data, **model.model_dump()})
+    assert response.status_code == 200
+    assert response.json()["model_source"] == model.model_dump(mode="json")
     assert (
         client.post(path + "/render", json={**data, "revision": "stale"}).status_code
         == 409

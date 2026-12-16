@@ -1509,13 +1509,11 @@ def evaluation_spec(
         variant,
         {},
         backend_version=version,
-        source=source.source if source is not None else None,
         model=source,
     )
-    model_source = source or rendered.model_source
     data: Dict[str, Any] = {
         **rendered.fields,
-        **model_source.model_dump(),
+        **rendered.model_source.model_dump(),
         "name": f"recipe-{recipe_id(recipe.name)}"[:63],
         "backend": variant.backend,
         "backend_version": version,
@@ -1906,8 +1904,8 @@ def render_variant(
 ) -> RecipeRenderResponse:
     """A variant as deployment fields, with the chosen features put back in.
 
-    A generic recipe's variant names no checkpoint: it deploys ``model``, the
-    deployment's own, and ``ValueError`` without one.
+    The deployment's ``model`` takes precedence over the variant's checkpoint.
+    A generic recipe has no checkpoint and requires a model.
 
     Deployed from ModelScope — the form's model there, or the variant's own
     checkpoint — whatever its parameters make the backend download comes from
@@ -1918,7 +1916,7 @@ def render_variant(
     model; see ``_speculative``.
     """
     params, env, needs_hub = _with_features(recipe, variant, choices)
-    deployed_from = source or variant.source
+    deployed_from = model.source if model is not None else source or variant.source
     roles = _disaggregated_roles(recipe, variant, params, env, deployed_from)
     params, speculative = _speculative(recipe, variant.backend, params, deployed_from)
     if deployed_from == SourceEnum.MODEL_SCOPE:
@@ -1928,14 +1926,12 @@ def render_variant(
     if speculative:
         fields["speculative_config"] = speculative
     checkpoint = {k: fields.pop(k) for k in list(fields) if k in _SOURCE_FIELDS}
-    if recipe.generic:
-        if model is None:
+    if model is None:
+        if recipe.generic:
             raise ValueError(
                 "A configuration for any model needs the model it deploys."
             )
-        model_source = model
-    else:
-        model_source = variant.model_source().model_copy(update=checkpoint)
+        model = variant.model_source().model_copy(update=checkpoint)
     categories = fields.pop("categories", None) or recipe.categories[:1]
     # An upstream variant spans the workers its hardware says; a catalog spec
     # that leaves it unset takes the backend's default.
@@ -1949,7 +1945,7 @@ def render_variant(
         # members sit on workers of their own whether or not one does.
         distributed = any(r.worker_count > 1 for r in variant.disaggregation.members)
     return RecipeRenderResponse(
-        model_source=model_source,
+        model_source=model,
         quantization=variant.quantization,
         backend=variant.backend,
         backend_version=backend_version,
