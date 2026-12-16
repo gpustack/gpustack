@@ -1,4 +1,3 @@
-import asyncio
 from datetime import datetime, timezone
 from unittest.mock import MagicMock
 from uuid import uuid4
@@ -16,7 +15,6 @@ from gpustack.schemas.models import (
     ModelInstanceUpdate,
     SourceEnum,
 )
-from gpustack.server.bus import Event, EventType
 from tests.utils.model import new_model_instance
 
 
@@ -54,96 +52,6 @@ def test_cached_lookup_never_falls_back_to_http(instance, enabled, watching, pre
         with pytest.raises(ServiceUnavailableException):
             client.get_cached(instance.id)
     transport.get_httpx_client.assert_not_called()
-
-
-@pytest.mark.asyncio
-async def test_replay_cancellation_does_not_cancel_other_waiters(instance):
-    transport = MagicMock()
-    client = ModelInstanceClient(transport)
-    client.expect_replay([7], timeout=5)
-    await asyncio.wait_for(client.wait_for_replay(8), timeout=1)
-    first = asyncio.create_task(client.wait_for_replay(7))
-    second = asyncio.create_task(client.wait_for_replay(7))
-    await asyncio.sleep(0)
-    first.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await first
-    assert not second.done()
-    client._watch_started = True
-    event = Event(type=EventType.UPDATED, data=instance)
-    await client._update_cache_from_event(event)
-    await asyncio.sleep(0)
-    assert not second.done()
-    client.complete_replay(event)
-    await asyncio.wait_for(second, timeout=1)
-    assert client.get_cached(7) == instance
-    transport.get_httpx_client.assert_not_called()
-
-
-@pytest.mark.asyncio
-async def test_disabled_cache_does_not_track_replay(instance):
-    client = ModelInstanceClient(MagicMock(), enable_cache=False)
-    client.expect_replay([7], timeout=5)
-    event = Event(type=EventType.CREATED, data=instance)
-    await client._update_cache_from_event(event)
-    client.complete_replay(event)
-    await asyncio.wait_for(client.wait_for_replay(7), timeout=1)
-    assert not client._cache
-
-
-@pytest.mark.asyncio
-async def test_reconnect_does_not_extend_an_existing_wait_or_expire_new_waiters():
-    client = ModelInstanceClient(MagicMock())
-    client.expect_replay([7], timeout=0)
-    first = asyncio.create_task(client.wait_for_replay(7))
-    await asyncio.sleep(0)
-    client.expect_replay([7], timeout=5)
-    await asyncio.wait_for(first, timeout=1)
-    with pytest.raises(ServiceUnavailableException):
-        client.get_cached(7)
-    second = asyncio.create_task(client.wait_for_replay(7))
-    await asyncio.sleep(0)
-    assert not second.done()
-    client._watch_started = True
-    await client._update_cache_from_event(Event(type=EventType.DELETED, data={'id': 7}))
-    await asyncio.wait_for(second, timeout=1)
-    assert client.get_cached(7) is None
-
-
-@pytest.mark.asyncio
-async def test_reconnect_does_not_wake_dropped_targets_or_accept_stale_sync(instance):
-    client = ModelInstanceClient(MagicMock())
-    client._watch_started = True
-    client.expect_replay([7, 8], timeout=5)
-    event = Event(type=EventType.CREATED, data=instance.model_dump())
-    await client._update_cache_from_event(event)
-    previous = client.list().items[0]
-    kept = asyncio.create_task(client.wait_for_replay(7))
-    dropped = asyncio.create_task(client.wait_for_replay(8))
-    try:
-        await asyncio.sleep(0)
-        client.expect_replay([7], timeout=5)
-        await asyncio.sleep(0)
-        assert not dropped.done()
-        await client._update_cache_from_event(event)
-        await asyncio.to_thread(client.complete_replay_from_sync, previous)
-        assert not kept.done()
-        await asyncio.to_thread(client.complete_replay_from_sync, client.get_cached(7))
-        await asyncio.wait_for(kept, timeout=1)
-    finally:
-        kept.cancel()
-        dropped.cancel()
-        await asyncio.gather(kept, dropped, return_exceptions=True)
-
-
-@pytest.mark.asyncio
-async def test_missing_snapshot_row_does_not_delay_every_request():
-    client = ModelInstanceClient(MagicMock())
-    client.expect_replay([7], timeout=0)
-    client._watch_started = True
-    await asyncio.wait_for(client.wait_for_replay(7), timeout=1)
-    assert client.get_cached(7) is None
-    assert not client._pending_replay
 
 
 @pytest.mark.parametrize(
@@ -297,3 +205,36 @@ def test_configuration_checked_get_bypasses_watch_cache(instance, status):
     send.assert_called_once_with(
         '/model-instances/7', params={'check_configuration': True}
     )
+
+
+@pytest.mark.asyncio
+async def test_watch_reports_only_unenriched_deletes_to_delete_miss_hook(instance):
+    import json
+
+    from gpustack.server.bus import EventType
+
+    transport = MagicMock()
+    client = ModelInstanceClient(transport)
+    events, misses = [], []
+
+    async def lines():
+        yield json.dumps(
+            {'type': EventType.CREATED.value, 'data': instance.model_dump(mode='json')}
+        )
+        for instance_id in (instance.id, instance.id + 1):
+            yield json.dumps(
+                {'type': EventType.DELETED.value, 'data': {'id': instance_id}}
+            )
+
+    stream = transport.get_async_httpx_client.return_value.stream.return_value
+    stream.__aenter__.return_value.status_code = 200
+    stream.__aenter__.return_value.aiter_lines = lines
+    await client.awatch(
+        callback=events.append,
+        on_delete_miss=misses.append,
+        stop_condition=lambda event: event.id == instance.id + 1,
+    )
+
+    assert [event.type for event in events] == [EventType.CREATED, EventType.DELETED]
+    assert events[-1].data.id == instance.id
+    assert misses == [instance.id + 1]

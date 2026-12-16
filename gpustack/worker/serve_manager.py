@@ -34,7 +34,11 @@ from gpustack_runtime.deployer import (
 from gpustack_runtime.deployer.__utils__ import compare_versions
 
 from gpustack import envs
-from gpustack.api.exceptions import HTTPException, NotFoundException
+from gpustack.api.exceptions import (
+    HTTPException,
+    NotFoundException,
+    ServiceUnavailableException,
+)
 from gpustack.config.config import Config
 from gpustack.config import registration
 from gpustack.logging import (
@@ -89,6 +93,7 @@ from gpustack.worker.log_sources import (
 from gpustack.worker.container_logs import ContainerLogPersister
 from gpustack.worker.log_export import EngineLogExport, pod_log_labels
 from gpustack.worker.model_meta import get_meta_from_running_instance
+from gpustack.worker.model_instance_replay import ModelInstanceReplay
 from gpustack.client import ClientSet
 from gpustack.client.distributed_port_client import DistributedPortClient
 from gpustack.schemas.port_reservations import ModelPortClaim
@@ -140,6 +145,7 @@ from gpustack.utils.model_instance_workers import (
     worker_workload_report,
     ModelInstanceTarget,
     ModelInstanceEndpoint,
+    model_instance_endpoints,
     resolve_model_instance_endpoint,
     router_cpu_rejection_message,
 )
@@ -571,6 +577,7 @@ class ServeManager(ContainerLogPersister):
         self._pending_model_instance_errors: Dict[int, dict] = {}
         self._model_cache_by_instance = {}
         self._model_instance_by_instance_id = {}
+        self._replay = ModelInstanceReplay()
         self._starting_model_instances: Set[int] = set()
         self._model_instance_start_lock = threading.Lock()
         self._model_lifecycle_locks = WeakValueDictionary()
@@ -1474,8 +1481,8 @@ class ServeManager(ContainerLogPersister):
         return True
 
     @partial(_model_lifecycle, blocking=False)
-    def _sync_managed_model_instance(self, mi: ModelInstance) -> bool:
-        """Return whether the current local assignment was adopted."""
+    def _sync_managed_model_instance(self, mi: ModelInstance) -> Optional[bool]:
+        """Return whether the assignment was adopted, or None for a busy lock."""
         tracked = self._model_instance_by_instance_id.get(mi.id)
         if tracked and self._resume_managed_stop(tracked):
             return False
@@ -2234,7 +2241,43 @@ class ServeManager(ContainerLogPersister):
 
     async def wait_for_model_instance_replay(self, instance_id: int) -> None:
         """Wait for a previously local route before looking up its current port."""
-        await self._clientset.model_instances.wait_for_replay(instance_id)
+        await self._replay.wait(instance_id)
+
+    def _replay_ready(
+        self, instance_id: int, handled: bool, *, from_sync: bool = False
+    ) -> bool:
+        """Check the reconciled launch against the live watch on its event loop."""
+        try:
+            live = self._clientset.model_instances.get_cached(instance_id)
+        except ServiceUnavailableException:
+            return False
+        if live is None:
+            return False
+        managed = get_model_instance_workloads(live) is not None
+        if not managed or not self._is_local_model_instance(live):
+            # Only watch dispatch handles legacy instances and reassignment.
+            return handled and not from_sync
+        generation = live.restart_count or 0
+        key = (instance_id, generation)
+        with self._model_instance_start_lock:
+            # Stopping the watched generation is terminal. Stopping an older
+            # generation must not release requests waiting for its replacement.
+            if key in self._managed_stopping or self._managed_stop_requested(live):
+                return True
+            local = self._model_instance_by_instance_id.get(instance_id)
+        # The list row can come from an uncached fetch. Reconciliation adopts
+        # the result of a separate GET and may report fresh workload state.
+        return (
+            handled
+            and local is not None
+            and get_model_instance_workloads(local) is not None
+            and local.model_id == live.model_id
+            and local.cluster_id == live.cluster_id
+            and (local.restart_count or 0) == generation
+            and self._is_local_model_instance(local)
+            and set(model_instance_endpoints(local))
+            == set(model_instance_endpoints(live))
+        )
 
     async def watch_model_instances_event(self):
         """
@@ -2246,15 +2289,17 @@ class ServeManager(ContainerLogPersister):
 
         async def handle_event(event: Event) -> None:
             handled = await self._handle_model_instance_event_async(event)
-            # A failed callback must not expose a stale local launch. A deletion
-            # already removed the endpoint, even if local cleanup failed.
-            if handled or event.type == EventType.DELETED:
-                instances.complete_replay(event)
+            if not self._replay.pending(event.id):
+                return
+            if event.type == EventType.DELETED or self._replay_ready(event.id, handled):
+                self._replay.release(event.id)
 
         while True:
             instances = self._clientset.model_instances
             try:
-                await instances.awatch(callback=handle_event)
+                await instances.awatch(
+                    callback=handle_event, on_delete_miss=self._replay.release
+                )
             except asyncio.CancelledError:
                 break
             except Exception as e:
@@ -2262,8 +2307,8 @@ class ServeManager(ContainerLogPersister):
                 # Keep only IDs, never ports from the disconnected watch.
                 with self._model_instance_start_lock:
                     instance_ids = tuple(self._model_instance_by_instance_id)
-                instances.expect_replay(
-                    instance_ids,
+                self._replay.expect(
+                    instance_ids if instances.cache_enabled else (),
                     timeout=_MODEL_INSTANCE_WATCH_RETRY
                     + _MODEL_INSTANCE_WATCH_CONNECT
                     + _MODEL_INSTANCE_REPLAY_GRACE,
@@ -2311,6 +2356,7 @@ class ServeManager(ContainerLogPersister):
                 self._log_export.prune()
             except OSError as exc:
                 logger.warning("Cannot expire retained log archives: %s", exc)
+        replay_epoch = self._replay.epoch
         self._retry_managed_stops()
 
         # Snapshot local state BEFORE the list call. Reversing this order
@@ -2463,10 +2509,17 @@ class ServeManager(ContainerLogPersister):
                 if get_model_instance_workloads(model_instance) is not None:
                     # A stop intent can outlive its local snapshot. Reconcile from
                     # Server authority so that cleanup can recover that ownership.
-                    if self._sync_managed_model_instance(model_instance):
-                        # A busy lifecycle lock may have deferred the watch callback.
-                        self._clientset.model_instances.complete_replay_from_sync(
-                            model_instance
+                    adopted = self._sync_managed_model_instance(model_instance)
+                    if replay_epoch is not None and adopted is not None:
+                        self._replay.complete_from_sync(
+                            replay_epoch,
+                            model_instance.id,
+                            partial(
+                                self._replay_ready,
+                                model_instance.id,
+                                adopted,
+                                from_sync=True,
+                            ),
                         )
                     continue
                 # Skip if the provision process has not exited yet.

@@ -29,6 +29,11 @@ class ModelInstanceClient:
         self._watch_started = False
         self._initial_sync_logged = False
 
+    @property
+    def cache_enabled(self) -> bool:
+        """Whether this client maintains a cache, independent of watch connectivity."""
+        return self._enable_cache
+
     def list(
         self, params: Dict[str, Any] = None, use_cache: bool = True
     ) -> ModelInstancesPublic:
@@ -196,6 +201,8 @@ class ModelInstanceClient:
         ] = None,
         stop_condition: Optional[Callable[[Event], bool]] = None,
         params: Optional[Dict[str, Any]] = None,
+        *,
+        on_delete_miss: Optional[Callable[[int], None]] = None,
     ):
         if params is None:
             params = {}
@@ -271,6 +278,11 @@ class ModelInstanceClient:
                                 logger.debug(
                                     f"Skipping callback for ID-only {event.type} event on model-instances {event.id}"
                                 )
+                                if (
+                                    event.type == EventType.DELETED
+                                    and on_delete_miss is not None
+                                ):
+                                    on_delete_miss(event.id)
                             elif callback:
                                 if asyncio.iscoroutinefunction(callback):
                                     await callback(event)
