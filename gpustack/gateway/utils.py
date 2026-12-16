@@ -1,8 +1,10 @@
+import asyncio
 import re
 import logging
 import copy
 import math
 from urllib.parse import urlparse
+from weakref import WeakValueDictionary
 from dataclasses import dataclass, field as dataclass_field
 from functools import partial
 from typing import (
@@ -835,6 +837,14 @@ def diff_proxies(
     return need_update, total_list
 
 
+# Different controllers use separate clients to replace the same bridge.
+_mcp_bridge_locks: WeakValueDictionary[
+    Tuple[asyncio.AbstractEventLoop, str, str], asyncio.Lock
+] = WeakValueDictionary()
+# The Kubernetes client has no default deadline. Bound time holding the lock.
+_MCP_BRIDGE_ATTEMPT_TIMEOUT = 15
+
+
 @retry(stop=stop_after_attempt(5), wait=wait_fixed(2))
 async def ensure_mcp_bridge(
     client: NetworkingHigressIoV1Api,
@@ -847,57 +857,66 @@ async def ensure_mcp_bridge(
     to_delete_proxies_prefix: Optional[str] = None,
     to_delete_proxies_names: Optional[List[str]] = None,
 ):
-    existing_bridge = None
-    try:
-        mcpbridge_dict = await client.get_mcpbridge(namespace, mcp_bridge_name)
-        existing_bridge = McpBridge.model_validate(mcpbridge_dict)
-    except ApiException as e:
-        if e.status != 404:
-            raise
-    if existing_bridge is None:
-        mcpbridge_body = McpBridge(
-            metadata={
-                "name": mcp_bridge_name,
-                "namespace": namespace,
-                "labels": managed_labels,
-            },
-            spec=McpBridgeSpec(registries=desired_registries, proxies=desired_proxies),
-        )
-        await client.create_mcpbridge(
-            namespace=namespace,
-            body=mcpbridge_body,
-        )
-        logger.info(f"Created MCP Bridge {mcp_bridge_name} in namespace {namespace}.")
-    else:
-        registry_need_update, registry_list = diff_registries(
-            existing=existing_bridge.spec.registries or [],
-            desired=desired_registries,
-            to_delete_prefix=to_delete_prefix,
-            to_delete_names=to_delete_names,
-        )
-        proxy_need_update = False
-        proxy_list = existing_bridge.spec.proxies or []
-        if desired_proxies is not None:
-            proxy_need_update, proxy_list = diff_proxies(
-                existing=existing_bridge.spec.proxies or [],
-                desired=desired_proxies,
-                to_delete_prefix=to_delete_proxies_prefix,
-                to_delete_names=to_delete_proxies_names,
+    # Merge against the latest snapshot. Lock one attempt so another writer
+    # can make progress during retry backoff.
+    key = (asyncio.get_running_loop(), namespace, mcp_bridge_name)
+    lock = _mcp_bridge_locks.setdefault(key, asyncio.Lock())
+    async with lock, asyncio.timeout(_MCP_BRIDGE_ATTEMPT_TIMEOUT):
+        existing_bridge = None
+        try:
+            mcpbridge_dict = await client.get_mcpbridge(namespace, mcp_bridge_name)
+            existing_bridge = McpBridge.model_validate(mcpbridge_dict)
+        except ApiException as e:
+            if e.status != 404:
+                raise
+        if existing_bridge is None:
+            mcpbridge_body = McpBridge(
+                metadata={
+                    "name": mcp_bridge_name,
+                    "namespace": namespace,
+                    "labels": managed_labels,
+                },
+                spec=McpBridgeSpec(
+                    registries=desired_registries, proxies=desired_proxies
+                ),
             )
-
-        if registry_need_update or proxy_need_update:
-            registry_list.sort(key=lambda r: r.name or "")
-            proxy_list.sort(key=lambda r: r.name or "")
-            existing_bridge.spec.registries = registry_list
-            existing_bridge.spec.proxies = proxy_list
-            await client.edit_mcpbridge(
-                name=mcp_bridge_name,
+            await client.create_mcpbridge(
                 namespace=namespace,
-                body=existing_bridge,
+                body=mcpbridge_body,
             )
             logger.info(
-                f"Updated MCP Bridge {mcp_bridge_name} in namespace {namespace}."
+                f"Created MCP Bridge {mcp_bridge_name} in namespace {namespace}."
             )
+        else:
+            registry_need_update, registry_list = diff_registries(
+                existing=existing_bridge.spec.registries or [],
+                desired=desired_registries,
+                to_delete_prefix=to_delete_prefix,
+                to_delete_names=to_delete_names,
+            )
+            proxy_need_update = False
+            proxy_list = existing_bridge.spec.proxies or []
+            if desired_proxies is not None:
+                proxy_need_update, proxy_list = diff_proxies(
+                    existing=existing_bridge.spec.proxies or [],
+                    desired=desired_proxies,
+                    to_delete_prefix=to_delete_proxies_prefix,
+                    to_delete_names=to_delete_proxies_names,
+                )
+
+            if registry_need_update or proxy_need_update:
+                registry_list.sort(key=lambda r: r.name or "")
+                proxy_list.sort(key=lambda r: r.name or "")
+                existing_bridge.spec.registries = registry_list
+                existing_bridge.spec.proxies = proxy_list
+                await client.edit_mcpbridge(
+                    name=mcp_bridge_name,
+                    namespace=namespace,
+                    body=existing_bridge,
+                )
+                logger.info(
+                    f"Updated MCP Bridge {mcp_bridge_name} in namespace {namespace}."
+                )
 
 
 # Higress' spelling of the TLS version enum on an Ingress: dots, not the
