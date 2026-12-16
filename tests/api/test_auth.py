@@ -2457,6 +2457,7 @@ async def test_sso_policy_denial_precedes_group_sync_and_session(monkeypatch, pr
             AsyncMock(return_value={"username": user.name}),
         )
 
+    request.state = SimpleNamespace()
     request.app.state.plugin_contexts = {
         "policy": PluginContext(
             name="policy", app=request.app, cfg=None, plugin_cls=Policy
@@ -2473,6 +2474,7 @@ async def test_sso_policy_denial_precedes_group_sync_and_session(monkeypatch, pr
     response = await callback(request=request, session=session)
 
     assert seen == [(user, session, None)]
+    assert not hasattr(request.state, "user")
     sync.assert_not_awaited()
     request.app.state.jwt_manager.create_jwt_token.assert_not_called()
     assert response.status_code == 303

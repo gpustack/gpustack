@@ -424,7 +424,12 @@ async def authorize_login(request: Request, session: AsyncSession, user: User) -
     if not getattr(request.app.state, "plugin_contexts", None) or not user.is_active:
         return
     request.state.user = user
-    await _run_authenticated_hooks(request, session, None)
+    try:
+        await _run_authenticated_hooks(request, session, None)
+    except Exception:
+        if hasattr(request.state, "user"):
+            del request.state.user
+        raise
 
 
 async def _run_authenticated_hooks(
