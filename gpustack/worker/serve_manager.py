@@ -130,6 +130,7 @@ from gpustack.schemas.models import (
     require_backend_family,
 )
 from gpustack.utils.model_instance_workers import (
+    INFERENCE_HEALTH_CHECK_FAILED_MESSAGE,
     WORKLOAD_RESTART_COUNT_LABEL,
     get_model_instance_workloads,
     model_instance_legacy_stop,
@@ -155,9 +156,6 @@ from gpustack.utils.inference_backend import backend_family_from_definition
 logger = logging.getLogger(__name__)
 
 _MANAGED_LOG_FLUSH_TIMEOUT = 5.0
-
-# Inference health check error message
-_INFERENCE_HEALTH_CHECK_FAILED_MESSAGE = "Inference health check failed."
 
 # Last-resort message for a workload that stopped serving without saying why.
 _WORKLOAD_FAILED_MESSAGE = "Inference server exited or unhealthy."
@@ -3728,44 +3726,59 @@ class ServeManager(ContainerLogPersister):
                     self._inference_health_check_failures.pop(model_instance.id, None)
                     continue
 
-                # Perform inference health check.
-                if not self._probe_running_instance(
+                healthy = self._probe_running_instance(
                     model_instance, model, timeout, backend_family=family
-                ):
-                    failure_count = self._inference_health_check_failures.get(
-                        model_instance.id, 0
-                    )
-                    failure_count += 1
-                    self._inference_health_check_failures[model_instance.id] = (
-                        failure_count
-                    )
+                )
+                failure_count = self._record_running_probe_result(
+                    model_instance, healthy
+                )
+                if not failure_count:
+                    continue
 
-                    if failure_count >= threshold:
-                        logger.warning(
-                            f"Model instance {model_instance.name} inference health check failed "
-                            f"{failure_count} times, updating state to ERROR."
-                        )
-                        patch_dict = {
-                            "state": ModelInstanceStateEnum.ERROR,
-                            "state_message": _INFERENCE_HEALTH_CHECK_FAILED_MESSAGE,
-                        }
-                        self._report_model_instance(model_instance, **patch_dict)
-                        # Reset failure count after marking as error.
-                        del self._inference_health_check_failures[model_instance.id]
-                    else:
-                        logger.debug(
-                            f"Model instance {model_instance.name} inference health check failed "
-                            f"{failure_count}/{threshold} times."
-                        )
+                if failure_count >= threshold:
+                    logger.warning(
+                        f"Model instance {model_instance.name} inference health check failed "
+                        f"{failure_count} times, updating state to ERROR."
+                    )
+                    self._report_model_instance(
+                        model_instance,
+                        fence_assignment=True,
+                        state=ModelInstanceStateEnum.ERROR,
+                        state_message=INFERENCE_HEALTH_CHECK_FAILED_MESSAGE,
+                    )
+                    self._record_running_probe_result(model_instance, healthy=True)
                 else:
-                    # Reset failure count on success.
-                    self._inference_health_check_failures.pop(model_instance.id, None)
+                    logger.debug(
+                        f"Model instance {model_instance.name} inference health check failed "
+                        f"{failure_count}/{threshold} times."
+                    )
             except Exception as e:
                 logger.warning(
                     "Failed to sync inference health for model instance %s (%s)",
                     model_instance.name,
                     type(e).__name__,
                 )
+
+    def _record_running_probe_result(
+        self, observed: ModelInstance, healthy: bool
+    ) -> int:
+        """Apply the result only to the RUNNING assignment that was probed."""
+        with self._model_instance_start_lock:
+            current = self._model_instance_by_instance_id.get(observed.id)
+            if (
+                current is None
+                or current.state != ModelInstanceStateEnum.RUNNING
+                or not _same_readiness_assignment(observed, current)
+                or current.name != observed.name
+                or self._is_provisioning(current)
+            ):
+                return 0
+            if healthy:
+                self._inference_health_check_failures.pop(observed.id, None)
+                return 0
+            failures = self._inference_health_check_failures.get(observed.id, 0) + 1
+            self._inference_health_check_failures[observed.id] = failures
+            return failures
 
     def _handle_model_instance_event(self, event: Event):
         """Handle a model instance event without ever crashing the watch stream.
@@ -5718,7 +5731,9 @@ class ServeManager(ContainerLogPersister):
                 message,
             )
 
-    def _report_model_instance(self, mi: ModelInstance, **fields):
+    def _report_model_instance(
+        self, mi: ModelInstance, *, fence_assignment: bool = False, **fields
+    ):
         """Keep the observed round attached to local runtime state reports."""
         if self._uses_group_recovery(mi):
             return self._clientset.model_instances.report_workloads(
@@ -5734,7 +5749,7 @@ class ServeManager(ContainerLogPersister):
             and value.state == ModelInstanceStateEnum.RUNNING
             for value in fields.values()
         )
-        if readiness and get_model_instance_workloads(mi) is None:
+        if (readiness or fence_assignment) and get_model_instance_workloads(mi) is None:
             return self._update_model_instance(
                 mi.id, readiness_observation=mi, **fields
             )
@@ -5765,7 +5780,7 @@ class ServeManager(ContainerLogPersister):
 
         Args:
             id: The ID of the model instance to update.
-            readiness_observation: The legacy assignment on which readiness was observed.
+            readiness_observation: The legacy assignment checked by the probe.
             **kwargs: The fields to update, group by field name and value.
         """
 
@@ -6420,20 +6435,29 @@ def _get_inference_endpoint_and_payload(model: Model) -> tuple[str, dict] | None
     }
 
 
+def _supports_standard_inference_api(
+    model: Model, role: Optional[str] = None, *, backend_family: Optional[str] = None
+) -> bool:
+    """Check whether the engine or a managed router serves the inference API."""
+    backend = get_backend(model)
+    family = require_backend_family(backend, backend_family, role=role)
+    return not (
+        is_custom_backend(backend)
+        and family not in (BackendEnum.VLLM, BackendEnum.SGLANG)
+        and not is_managed_router(model, role)
+    )
+
+
 def _uses_inference_probe(
     model: Model, role: Optional[str] = None, *, backend_family: Optional[str] = None
 ) -> bool:
     """Return whether a minimal inference request can check the running instance."""
     if role and role != RoleNameEnum.ROUTER.value:
         return False
-    family = require_backend_family(get_backend(model), backend_family, role=role)
-    if (
-        is_custom_backend(model.backend)
-        and family not in (BackendEnum.VLLM, BackendEnum.SGLANG)
-        and not is_managed_router(model, role)
-    ):
-        return False
-    return _get_inference_endpoint_and_payload(model) is not None
+    return (
+        _supports_standard_inference_api(model, role, backend_family=backend_family)
+        and _get_inference_endpoint_and_payload(model) is not None
+    )
 
 
 def _get_inference_health_check_config(
@@ -6498,14 +6522,8 @@ def is_inference_ready(
     """
     Send a minimal inference request to verify the inference capability is working.
     """
-    # Check Custom backend (no standard inference API). A managed router is the
-    # exception: it is only *launched* as a custom backend, and it serves the
-    # group's OpenAI API -- which is exactly what this probe is for.
-    family = require_backend_family(get_backend(model), backend_family, role=mi.role)
-    if (
-        is_custom_backend(model.backend)
-        and family not in (BackendEnum.VLLM, BackendEnum.SGLANG)
-        and not is_managed_router(model, mi.role)
+    if not _supports_standard_inference_api(
+        model, mi.role, backend_family=backend_family
     ):
         return True
 
