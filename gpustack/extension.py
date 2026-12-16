@@ -342,8 +342,8 @@ class Plugin:
     ) -> None:
         """Apply a policy at the moment a request authenticates.
 
-        Local and SSO logins call this hook after resolving the user
-        and before group sync or session issuance. Failed credential
+        Local and SSO logins call this hook only after resolving an active
+        user, before group sync or session issuance. Failed credential
         checks during login do not trigger it. SSO callbacks translate
         policy errors into the usual login failure redirect.
 

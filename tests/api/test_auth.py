@@ -16,6 +16,7 @@ from gpustack.api.auth import (
     SESSION_COOKIE_NAME,
     SSO_LOGIN_COOKIE_NAME,
     authenticate_request,
+    authorize_login,
     client_ip_getter,
     get_current_user,
     worker_auth,
@@ -2401,6 +2402,18 @@ def test_local_login_checks_policy_before_issuing_session(monkeypatch, outcome, 
 
 
 @pytest.mark.asyncio
+async def test_inactive_login_does_not_report_authenticated_user(monkeypatch):
+    monkeypatch.setattr(_RecordingPlugin, "seen", [])
+    ctx = PluginContext(name="hooked", app=None, cfg=None, plugin_cls=_RecordingPlugin)
+    request = _auth_hook_request({"hooked": ctx})
+
+    await authorize_login(request, object(), SimpleNamespace(is_active=False))
+
+    assert _RecordingPlugin.seen == []
+    assert not hasattr(request.state, "user")
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("provider", ["saml", "oidc", "cas"])
 async def test_sso_policy_denial_precedes_group_sync_and_session(monkeypatch, provider):
     user = SimpleNamespace(name="alice", is_active=True)
@@ -2462,6 +2475,7 @@ async def test_sso_policy_denial_precedes_group_sync_and_session(monkeypatch, pr
     assert seen == [(user, session, None)]
     sync.assert_not_awaited()
     request.app.state.jwt_manager.create_jwt_token.assert_not_called()
+    assert response.status_code == 303
     assert response.headers["location"] == auth_route.AUTH_FAILED_LOGIN_URL
     assert "set-cookie" not in response.headers
 
