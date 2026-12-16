@@ -378,10 +378,47 @@ def _mount_deployment_fixtures(app, state):
         )
 
 
-@contextmanager
-def _assistant_platform(monkeypatch, *, allowed_calls=None):
+class _StateProxy:
+    def __init__(self, slot):
+        object.__setattr__(self, "_slot", slot)
+
+    def __getattr__(self, name):
+        return getattr(self._slot["state"], name)
+
+    def __setattr__(self, name, value):
+        setattr(self._slot["state"], name, value)
+
+
+@pytest.fixture(scope="module")
+def _assistant_app():
     app = FastAPI()
     register_handlers(app)
+    slot = {"state": None, "allowed_calls": None}
+    state = _StateProxy(slot)
+
+    @app.middleware("http")
+    async def record_requests(request, next_handler):
+        method_path = (request.method, request.url.path)
+        slot["state"].api_requests.append((*method_path, dict(request.headers)))
+        allowed_calls = slot["allowed_calls"]
+        if allowed_calls is not None and method_path not in allowed_calls:
+            return Response(status_code=403)
+        return await next_handler(request)
+
+    _mount_resource_fixtures(app, state)
+    _mount_optimization_fixtures(app, state)
+    _mount_deployment_fixtures(app, state)
+    app.include_router(management_router)
+    return app, slot
+
+
+@contextmanager
+def _assistant_platform(app_bundle, monkeypatch, *, allowed_calls=None):
+    app, slot = app_bundle
+    monkeypatch.setattr(app, "dependency_overrides", {})
+    monkeypatch.setattr(app.router, "routes", list(app.router.routes))
+    monkeypatch.setattr(app, "openapi_schema", None)
+    monkeypatch.setattr(app.state, "_state", dict(app.state._state))
     app.state.server_config = get_global_config()
     provider = ModelProvider(
         id=1,
@@ -479,19 +516,8 @@ def _assistant_platform(monkeypatch, *, allowed_calls=None):
         ),
     )
     monkeypatch.setattr(ModelProvider, "one_by_id", AsyncMock(return_value=provider))
-
-    @app.middleware("http")
-    async def record_requests(request, next_handler):
-        method_path = (request.method, request.url.path)
-        state.api_requests.append((*method_path, dict(request.headers)))
-        if allowed_calls is not None and method_path not in allowed_calls:
-            return Response(status_code=403)
-        return await next_handler(request)
-
-    _mount_resource_fixtures(app, state)
-    _mount_optimization_fixtures(app, state)
-    _mount_deployment_fixtures(app, state)
-    app.include_router(management_router)
+    monkeypatch.setitem(slot, "state", state)
+    monkeypatch.setitem(slot, "allowed_calls", allowed_calls)
     _mock_evaluation(monkeypatch, state)
 
     state.session = session
@@ -502,8 +528,8 @@ def _assistant_platform(monkeypatch, *, allowed_calls=None):
 
 
 @pytest.fixture
-def assistant_api(monkeypatch):
-    with _assistant_platform(monkeypatch) as (client, state):
+def assistant_api(_assistant_app, monkeypatch):
+    with _assistant_platform(_assistant_app, monkeypatch) as (client, state):
         _mock_assistant_provider(monkeypatch, state)
         yield client, state
 
@@ -3472,7 +3498,7 @@ def _prompt_context(prompt: str) -> dict:
 
 
 @pytest.mark.parametrize("denied", [None, "/v2/gpu-devices", "/v2/workers"])
-def test_assistant_mentions_rank_visible_resources(monkeypatch, denied):
+def test_assistant_mentions_rank_visible_resources(_assistant_app, monkeypatch, denied):
     paths = {
         "/v2/assistant/mentions",
         "/v2/models",
@@ -3482,7 +3508,7 @@ def test_assistant_mentions_rank_visible_resources(monkeypatch, denied):
     }
     paths.discard(denied)
     with _assistant_platform(
-        monkeypatch, allowed_calls={("GET", path) for path in paths}
+        _assistant_app, monkeypatch, allowed_calls={("GET", path) for path in paths}
     ) as (client, state):
         state.benchmark_models = [
             {

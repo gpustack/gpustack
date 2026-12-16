@@ -318,11 +318,18 @@ async def test_search_with_no_match_is_empty():
     assert result.pagination.total == 0
 
 
-@pytest.fixture
-def model_specs_api(monkeypatch):
+@pytest.fixture(scope="module")
+def _model_specs_app():
     app = FastAPI()
     register_handlers(app)
     app.include_router(management_router)
+    return app
+
+
+@pytest.fixture
+def model_specs_api(_model_specs_app, monkeypatch):
+    app = _model_specs_app
+    monkeypatch.setattr(app, "dependency_overrides", {})
     user = SimpleNamespace(id=7, kind=PrincipalType.USER, is_admin=False)
     org = SimpleNamespace(id=10, kind=PrincipalType.ORG, deleted_at=None)
     tenant_session = Mock(
