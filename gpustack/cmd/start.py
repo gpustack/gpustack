@@ -251,8 +251,29 @@ def start_cmd_options(parser_server: argparse.ArgumentParser):
     server_group.add_argument(
         "--usage-ingest-port",
         type=int,
-        help="Port to bind the gateway usage-ingest service to (embedded gateway only).",
+        help="Port to bind the gateway usage-ingest service to.",
         default=get_gpustack_env("USAGE_INGEST_PORT"),
+    )
+    server_group.add_argument(
+        "--usage-ingest-host",
+        type=str,
+        help=(
+            "Interface the gateway usage-ingest service binds. Default is "
+            "loopback, where the embedded gateway reaches it; a separate "
+            "deployment binds 0.0.0.0 behind its service."
+        ),
+        default=get_gpustack_env("USAGE_INGEST_HOST"),
+    )
+    server_group.add_argument(
+        "--usage-ingest-address",
+        type=str,
+        help=(
+            "host:port the gateway sends usage reports to when the ingest "
+            "service runs outside this host, e.g. a Kubernetes Service. Set "
+            "together with --gateway-mode incluster or external; the embedded "
+            "gateway uses the loopback service."
+        ),
+        default=get_gpustack_env("USAGE_INGEST_ADDRESS"),
     )
     server_group.add_argument(
         "--disable-usage-ingest",
@@ -974,7 +995,7 @@ def load_config_from_yaml(yaml_file: str) -> Dict[str, Any]:
         return yaml.safe_load(file)
 
 
-def parse_args(args: argparse.Namespace) -> Config:
+def parse_args(args: argparse.Namespace, for_usage_ingest: bool = False) -> Config:
     config_data = {}
     if args.config_file:
         config_data.update(load_config_from_yaml(args.config_file))
@@ -984,6 +1005,15 @@ def parse_args(args: argparse.Namespace) -> Config:
     set_server_options(args, config_data)
     set_worker_options(args, config_data)
     _contribute_plugin_config(args, config_data)
+    if for_usage_ingest:
+        # Config.__init__ resolves the external-auth provider, which for OIDC
+        # fetches the discovery document over the network. The ingest service
+        # authenticates reports with the derived gateway token only, so it
+        # neither needs the provider nor should its startup depend on the IdP.
+        for option in ("oidc_issuer", "saml_idp_server_url", "cas_server_url"):
+            # None rather than absent, so an environment-provided value is
+            # overridden too.
+            config_data[option] = None
 
     try:
         cfg = Config(**config_data)
@@ -1094,6 +1124,8 @@ def set_server_options(args, config_data: dict):
         "database_port",
         "disable_metrics",
         "usage_ingest_port",
+        "usage_ingest_host",
+        "usage_ingest_address",
         "disable_usage_ingest",
         "database_url",
         "redis_url",

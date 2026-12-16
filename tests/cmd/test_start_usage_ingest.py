@@ -48,3 +48,19 @@ def test_serve_usage_parses_the_server_command_line():
     assert args.func is usage_ingest.run
     assert args.usage_ingest_port == 31000
     assert args.api_port == 30080
+
+
+def test_usage_ingest_config_skips_the_external_auth_provider(tmp_path, monkeypatch):
+    """Config resolves the external-auth provider on construction, and OIDC
+    fetches its discovery document to do so; the ingest service must not depend
+    on the IdP being reachable to start, nor need the provider at all."""
+    from gpustack.cmd.start import parse_args
+
+    monkeypatch.setenv("GPUSTACK_OIDC_ISSUER", "https://idp.example.com")
+    monkeypatch.setenv("GPUSTACK_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("GPUSTACK_GATEWAY_MODE", "disabled")
+
+    cfg = parse_args(_parse([]), for_usage_ingest=True)
+
+    assert cfg.oidc_issuer is None
+    assert cfg.external_auth_type is None

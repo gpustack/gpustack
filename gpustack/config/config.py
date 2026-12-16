@@ -141,6 +141,8 @@ class Config(WorkerConfig, BaseSettings):
         tls_port: Port to bind the TLS server to. Default is 443.
         api_port: Port to bind the gpustack API server to. Default is 30080.
         usage_ingest_port: Port to bind the gateway usage-ingest service to. Default is 30081.
+        usage_ingest_host: Interface the gateway usage-ingest service binds. Default is 127.0.0.1.
+        usage_ingest_address: host:port of an ingest service running outside this host; unset uses loopback with the embedded gateway.
         disable_usage_ingest: Serve gateway usage reports from the API server instead of the usage-ingest service.
         advertise_address: The address to expose for external access. Auto-detected by default.
         debug: Enable debug mode.
@@ -247,6 +249,13 @@ class Config(WorkerConfig, BaseSettings):
     # core instead of the server's event loop. The API server keeps serving the
     # same route for other gateway modes and as a fallback.
     usage_ingest_port: int = Field(default=30081, gt=0, le=65535)
+    # Interface the usage-ingest service binds. Loopback for the container's
+    # s6 service; a Kubernetes deployment sets 0.0.0.0 behind its Service.
+    usage_ingest_host: str = "127.0.0.1"
+    # Where the gateway should send usage reports when the ingest service does
+    # not run on this host's loopback: ``host:port`` of a separate deployment.
+    # Unset means loopback (embedded gateway) or no ingest service at all.
+    usage_ingest_address: Optional[str] = None
     # Keep usage reports on the API server instead of the usage-ingest service.
     disable_usage_ingest: bool = False
     database_port: Optional[int] = 5432
@@ -1172,13 +1181,22 @@ class Config(WorkerConfig, BaseSettings):
     def usage_ingest_enabled(self) -> bool:
         """Whether the usage-ingest service receives the gateway's usage reports.
 
-        It exists to take the embedded gateway's per-request reports off the
-        server's event loop. The other gateway modes run outside this host
-        with nothing on loopback to report to, so they keep the API port.
+        It exists to take the gateway's per-request reports off the server's
+        event loop. The embedded gateway reports to a sibling process on
+        loopback; any other deployment names where its ingest service lives
+        with ``usage_ingest_address``, and without either the API port serves.
         """
-        if self.disable_usage_ingest or self.gateway_mode != GatewayModeEnum.embedded:
+        if self.disable_usage_ingest:
             return False
-        return self.server_role() in [Config.ServerRole.SERVER, Config.ServerRole.BOTH]
+        if self.server_role() not in [Config.ServerRole.SERVER, Config.ServerRole.BOTH]:
+            return False
+        return self.gateway_mode == GatewayModeEnum.embedded or bool(
+            self.usage_ingest_address
+        )
+
+    def usage_ingest_endpoint(self) -> str:
+        """``host:port`` the gateway reports usage to."""
+        return self.usage_ingest_address or f"127.0.0.1:{self.usage_ingest_port}"
 
     def use_builtin_tempo(self) -> bool:
         """Return whether the Docker entrypoint should start its local Tempo."""

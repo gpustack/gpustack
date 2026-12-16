@@ -3,7 +3,7 @@ import asyncio
 import logging
 
 from gpustack.cmd.start import parse_args, start_cmd_options
-from gpustack.logging import setup_logging
+from gpustack.logging import setup_application_logging
 from gpustack.usage_ingest import serve_usage_ingest
 from gpustack.utils.task import run_asyncio
 
@@ -15,8 +15,9 @@ def setup_usage_ingest_cmd(subparsers: argparse._SubParsersAction):
         "serve-usage",
         help="Run the gateway usage-report ingest service.",
         description=(
-            "Run the gateway usage-report ingest service on the loopback "
-            "interface. Started by the container's usage-ingest s6 service."
+            "Run the gateway usage-report ingest service. Started by the "
+            "container's usage-ingest s6 service, or as its own deployment "
+            "alongside the server."
         ),
     )
     # The same options as ``gpustack start``: the service must derive the
@@ -27,9 +28,12 @@ def setup_usage_ingest_cmd(subparsers: argparse._SubParsersAction):
 
 
 def run(args: argparse.Namespace):
-    cfg = parse_args(args)
-    setup_logging(cfg.debug)
-    logger.info(f"Serving GPUStack usage ingest on 127.0.0.1:{cfg.usage_ingest_port}.")
+    cfg = parse_args(args, for_usage_ingest=True)
+    setup_application_logging(cfg, "usage-ingest")
+    logger.info(
+        f"Serving GPUStack usage ingest on {cfg.usage_ingest_host}:"
+        f"{cfg.usage_ingest_port}."
+    )
     try:
         run_asyncio(serve_usage_ingest(cfg))
     except (KeyboardInterrupt, asyncio.CancelledError):

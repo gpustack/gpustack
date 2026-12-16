@@ -133,8 +133,9 @@ def ports_for_services(cfg: Config) -> Dict[int, str]:
 
     # After the direct assignments above, which do not check for conflicts,
     # so an ingest port equal to the API port is rejected here instead of
-    # leaving the ingest service to fail on every bind.
-    if cfg.usage_ingest_enabled():
+    # leaving the ingest service to fail on every bind. Only the embedded
+    # gateway's sibling process binds a port on this host.
+    if cfg.gateway_mode == GatewayModeEnum.embedded and cfg.usage_ingest_enabled():
         usage_ingest_services.set_ports(cfg, ports)
 
     if cfg.use_builtin_tempo():
@@ -416,8 +417,9 @@ def determine_enabled_services(
     # gateway services
     if cfg.gateway_mode == GatewayModeEnum.embedded:
         services.extend(gateway_services.all_services())
-        # The usage reports of that gateway go to their own process; nothing
-        # else has a usage-ingest service to talk to.
+        # The embedded gateway's usage reports go to a sibling process that
+        # this container starts; elsewhere the ingest service is deployed
+        # separately and named by usage_ingest_address.
         if cfg.usage_ingest_enabled():
             services.extend(usage_ingest_services.all_services())
 
