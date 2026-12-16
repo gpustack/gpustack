@@ -572,10 +572,7 @@ class ModelController:
     async def _sync_model_gateway(self, session, model, event):
         event_type = EventType.DELETED if model.deleted_at is not None else event.type
         await notify_model_route_target(session=session, model=model, event=event)
-        synced_route_ids = await sync_categories_and_meta(session, model, event)
-        await sync_target_routes_context_length(
-            session, model.id, exclude_route_ids=synced_route_ids
-        )
+        await sync_categories_and_meta(session, model, event)
         await self._ensure_model_mcp_bridge(
             session,
             event_type,
@@ -8552,6 +8549,9 @@ async def sync_categories_and_meta(
                 source={"categories": model.categories, "meta": merged_meta},
                 auto_commit=True,
             )
+    await sync_target_routes_context_length(
+        session, model.id, exclude_route_ids=synced_route_ids
+    )
     return synced_route_ids
 
 
