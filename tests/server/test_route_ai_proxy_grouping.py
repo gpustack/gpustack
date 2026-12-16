@@ -529,6 +529,11 @@ async def test_legacy_registry_failure_does_not_block_existing_target_notificati
         'sync_categories_and_meta',
         AsyncMock(side_effect=lambda *args: order.append('categories')),
     )
+    monkeypatch.setattr(
+        controllers,
+        'sync_target_routes_context_length',
+        AsyncMock(side_effect=lambda *args: order.append('context_length')),
+    )
 
     async def registry(**kwargs):
         order.append('registry')
@@ -546,7 +551,7 @@ async def test_legacy_registry_failure_does_not_block_existing_target_notificati
         await controller._sync_model_gateway(
             None, model, Event(type=EventType.UPDATED, data=model)
         )
-    assert order == ['notify', 'categories', 'registry']
+    assert order == ['notify', 'categories', 'context_length', 'registry']
     controllers._model_gateway_registry_inputs.assert_awaited_once()
     controller._sync_model_ai_proxy.assert_not_awaited()
 
