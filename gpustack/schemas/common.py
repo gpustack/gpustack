@@ -7,6 +7,7 @@ from fastapi.encoders import jsonable_encoder
 from pydantic import BaseModel, TypeAdapter, computed_field, field_validator, Field
 import sqlalchemy as sa
 from sqlalchemy import JSON as SQLAlchemyJSON, TypeDecorator
+from sqlmodel.sql.sqltypes import AutoString
 
 from gpustack.api.exceptions import InvalidException
 
@@ -123,6 +124,36 @@ class UTCDateTime(sa.TypeDecorator):
         if value is not None:
             # Assume stored datetime is in UTC and attach tzinfo
             value = value.replace(tzinfo=timezone.utc)
+        return value
+
+
+class NullToEmptyString(sa.TypeDecorator):
+    """AutoString column that maps SQL NULL back to ``""`` on read.
+
+    openGauss with default ``sql_compatibility = A`` stores empty strings
+    (``""``) as ``NULL``, which violates ``NOT NULL`` constraints on insert and
+    returns ``None`` on select. Pairing this type with ``nullable=True`` lets
+    empty strings persist on openGauss while keeping ORM attributes, Pydantic
+    models, and API payloads as plain ``str`` (``""``) across all dialects.
+
+    Note: columns using this type should not rely on SQL ``= ''`` or ``!= ''``
+    predicates on openGauss A-compatibility (where ``""`` is stored as ``NULL``
+    and equality comparisons evaluate to unknown). Filter in Python or handle
+    ``IS NULL`` explicitly when querying at the SQL layer.
+    """
+
+    impl = AutoString
+
+    cache_ok = True
+
+    def process_bind_param(self, value, dialect):
+        if value is None:
+            return ""
+        return value
+
+    def process_result_value(self, value, dialect):
+        if value is None:
+            return ""
         return value
 
 

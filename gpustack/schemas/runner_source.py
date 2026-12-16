@@ -26,7 +26,7 @@ from .inference_backend import (
     deployed_backend_versions,
 )
 from .source import SourceContent, SourceMixin, SourceTypeEnum
-from .common import PaginatedList
+from .common import NullToEmptyString, PaginatedList
 
 logger = logging.getLogger(__name__)
 
@@ -66,9 +66,15 @@ class RunnerOverrideEntryBase(SQLModel):
     with the packaged ``gpustack_runner.Runner`` dataclass."""
 
     backend: str = SQLField(index=True)
-    backend_version: str = SQLField(default="")
-    original_backend_version: str = SQLField(default="")
-    backend_variant: str = SQLField(default="")
+    backend_version: str = SQLField(
+        default="", sa_column=Column(NullToEmptyString(), nullable=True)
+    )
+    original_backend_version: str = SQLField(
+        default="", sa_column=Column(NullToEmptyString(), nullable=True)
+    )
+    backend_variant: str = SQLField(
+        default="", sa_column=Column(NullToEmptyString(), nullable=True)
+    )
     service: str = SQLField(index=True)
     service_version: str = SQLField(default="")
     platform: str = SQLField(default="")
@@ -260,9 +266,17 @@ def _parse_runner_json(
         # 1:1 to an override row.
         runner = Runner(
             backend=item["backend"],
-            backend_version=item.get("backend_version", ""),
-            original_backend_version=item.get("original_backend_version", ""),
-            backend_variant=item.get("backend_variant", ""),
+            backend_version=(
+                "" if item.get("backend_version") is None else item["backend_version"]
+            ),
+            original_backend_version=(
+                ""
+                if item.get("original_backend_version") is None
+                else item["original_backend_version"]
+            ),
+            backend_variant=(
+                "" if item.get("backend_variant") is None else item["backend_variant"]
+            ),
             service=item["service"],
             service_version=item["service_version"],
             platform=item["platform"],
