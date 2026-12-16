@@ -13,6 +13,7 @@ import sqlalchemy as sa
 
 REVISION = 'e7b3c9a14f20'
 PARENT_REVISION = '921586f4a09b'
+CHILD_REVISION = '4c8a91e2f30b'
 
 
 def _migration_config(url=None):
@@ -59,10 +60,12 @@ def _create_tables(connection):
 
 def test_revision_chain_stays_single_head():
     scripts = ScriptDirectory.from_config(_migration_config())
-    assert scripts.get_heads() == [REVISION]
+    assert len(scripts.get_heads()) == 1
 
     fix_rev = scripts.get_revision(REVISION)
+    child_rev = scripts.get_revision(CHILD_REVISION)
     assert fix_rev.down_revision == PARENT_REVISION
+    assert child_rev.down_revision == REVISION
 
 
 @pytest.mark.parametrize(
@@ -229,7 +232,7 @@ def test_alembic_upgrade_from_v231_to_head_narrows_legacy_keys(tmp_path):
 
     config = _migration_config(str(engine.url))
     command.stamp(config, 'c8d3e6f1a902')
-    command.upgrade(config, 'head')
+    command.upgrade(config, REVISION)
 
     with engine.connect() as connection:
         assert (

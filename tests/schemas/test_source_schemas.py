@@ -1337,3 +1337,95 @@ def test_the_same_document_is_refused_on_the_way_in_through_the_api():
     assert normalize_backend_yaml(
         bare_framework, strict=True
     ) == normalize_backend_yaml(bare_framework)
+
+
+def test_parse_runner_json_coerces_null_optional_string_fields():
+    entry = dict(
+        _entry("1.0.0"),
+        backend_version=None,
+        original_backend_version=None,
+        backend_variant=None,
+    )
+    (parsed,) = runner_source._parse_runner_json(json.dumps([entry]), strict=True)
+    assert parsed.backend_version == ""
+    assert parsed.original_backend_version == ""
+    assert parsed.backend_variant == ""
+
+
+@pytest.mark.asyncio
+async def test_runner_overrides_round_trip_null_as_empty_string_for_opengauss():
+    """Simulate openGauss A-compat storing '' as NULL on optional string columns."""
+    from sqlalchemy import text as sa_text
+
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    try:
+        async with engine.begin() as connection:
+            await connection.run_sync(RunnerOverrideEntry.__table__.create)
+            # Mirror openGauss sql_compatibility = A converting '' to NULL on insert.
+            await connection.execute(
+                sa_text(
+                    """
+                    CREATE TRIGGER runner_empty_to_null
+                    AFTER INSERT ON runner_override_entries
+                    BEGIN
+                        UPDATE runner_override_entries
+                        SET
+                            backend_version = NULLIF(backend_version, ''),
+                            original_backend_version = NULLIF(original_backend_version, ''),
+                            backend_variant = NULLIF(backend_variant, '')
+                        WHERE id = NEW.id;
+                    END
+                    """
+                )
+            )
+
+        runner_payload = json.dumps(
+            [
+                dict(
+                    _entry("0.8.3"),
+                    backend="corex",
+                    backend_version="",
+                    original_backend_version="",
+                    backend_variant="",
+                )
+            ]
+        )
+
+        async with AsyncSession(engine) as session:
+            await reconcile_runner_overrides(
+                session,
+                [SourceContent("official", SourceTypeEnum.OFFICIAL, runner_payload)],
+            )
+
+        # Verify raw DB actually holds NULL (just like openGauss A-compat).
+        async with engine.connect() as connection:
+            raw_runner = (
+                await connection.execute(
+                    sa_text(
+                        "SELECT backend_version, original_backend_version, backend_variant "
+                        "FROM runner_override_entries"
+                    )
+                )
+            ).one()
+            assert raw_runner == (None, None, None)
+
+        # Verify ORM, pagination, Pydantic public schema, and Runner conversion all see "".
+        async with AsyncSession(engine) as session:
+            (runner_row,) = await RunnerOverrideEntry.all(session)
+            assert runner_row.backend_version == ""
+            assert runner_row.original_backend_version == ""
+            assert runner_row.backend_variant == ""
+
+            page = await RunnerOverrideEntry.paginated_by_query(session)
+            public = runner_source.RunnerOverrideEntriesPublic.model_validate(
+                page, from_attributes=True
+            )
+            assert public.items[0].backend_variant == ""
+            assert public.items[0].backend_version == ""
+            assert public.items[0].original_backend_version == ""
+
+            (merged,) = runner_source.merged_runners([runner_row], backend_variant="")
+            assert merged.backend_variant == ""
+            assert merged.backend_version == ""
+    finally:
+        await engine.dispose()
