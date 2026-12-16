@@ -38,6 +38,8 @@ dependencies = [
     "tzdata>=2024.1",
     "modelscope>=1.28",
     "uvicorn>=0.32.0",
+    "uvloop>=0.21.0; sys_platform != 'win32' and sys_platform != 'cygwin' and platform_python_implementation != 'PyPy'",
+    "httptools>=0.6.4",
     "transformers>=5.19.0,<6.0.0",
     "fastapi-cdn-host>=0.8.0",
     "wmi>=1.5.1; platform_system == 'Windows'",

@@ -45,7 +45,7 @@ from gpustack.client import ClientSet
 from gpustack.logging import setup_logging
 from gpustack.utils.process import add_signal_handlers_in_loop
 from gpustack.utils.system_check import check_glibc_version
-from gpustack.utils.task import run_periodically_in_thread
+from gpustack.utils.task import run_asyncio, run_periodically_in_thread
 from gpustack.worker.benchmark_manager import BenchmarkManager
 from gpustack.worker.cache_provider_manager import CacheProviderManager
 from gpustack.worker.cache_service_manager import CacheServiceManager
@@ -225,7 +225,7 @@ class Worker:
         catalog.prepare_chat_templates(self._config.data_dir)
 
         try:
-            asyncio.run(self.start_async())
+            run_asyncio(self.start_async())
         except (KeyboardInterrupt, asyncio.CancelledError):
             pass
         except Exception as e:
