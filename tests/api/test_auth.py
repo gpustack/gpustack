@@ -23,6 +23,7 @@ from gpustack.api.auth import (
 )
 from gpustack.api.exceptions import (
     BadRequestException,
+    ConflictException,
     ForbiddenException,
     InternalServerErrorException,
     UnauthorizedException,
@@ -2414,8 +2415,24 @@ async def test_inactive_login_does_not_report_authenticated_user(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_login_skips_policy_without_app():
+    request = SimpleNamespace(state=SimpleNamespace())
+
+    await authorize_login(request, object(), SimpleNamespace(is_active=True))
+
+    assert not hasattr(request.state, "user")
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("provider", ["saml", "oidc", "cas"])
-async def test_sso_policy_denial_precedes_group_sync_and_session(monkeypatch, provider):
+@pytest.mark.parametrize(
+    "policy_error",
+    [None, ForbiddenException, ConflictException, RuntimeError],
+    ids=["allow", "deny", "conflict", "crash"],
+)
+async def test_sso_checks_policy_before_group_sync_and_session(
+    monkeypatch, caplog, provider, policy_error
+):
     user = SimpleNamespace(name="alice", is_active=True)
     session = object()
     seen = []
@@ -2424,7 +2441,8 @@ async def test_sso_policy_denial_precedes_group_sync_and_session(monkeypatch, pr
         @classmethod
         async def on_authenticated(cls, ctx, request, session, error):
             seen.append((request.state.user, session, error))
-            raise ForbiddenException()
+            if policy_error:
+                raise policy_error()
 
     if provider == "saml":
         request = _saml_callback_request("dummy-b64")
@@ -2458,6 +2476,9 @@ async def test_sso_policy_denial_precedes_group_sync_and_session(monkeypatch, pr
         )
 
     request.state = SimpleNamespace()
+    issue = request.app.state.jwt_manager.create_jwt_token
+    issue.return_value = "test-session"
+    request.app.state.jwt_manager.expires_in_seconds = 60
     request.app.state.plugin_contexts = {
         "policy": PluginContext(
             name="policy", app=request.app, cfg=None, plugin_cls=Policy
@@ -2474,12 +2495,23 @@ async def test_sso_policy_denial_precedes_group_sync_and_session(monkeypatch, pr
     response = await callback(request=request, session=session)
 
     assert seen == [(user, session, None)]
+    if policy_error is None:
+        assert sync.await_count == (0 if provider == "cas" else 1)
+        issue.assert_called_once_with(username=user.name)
+        assert response.headers["location"] == "/"
+        assert any(
+            cookie.startswith(f"{SESSION_COOKIE_NAME}=test-session;")
+            for cookie in response.headers.getlist("set-cookie")
+        )
+        return
+
     assert not hasattr(request.state, "user")
     sync.assert_not_awaited()
-    request.app.state.jwt_manager.create_jwt_token.assert_not_called()
+    issue.assert_not_called()
     assert response.status_code == 303
     assert response.headers["location"] == auth_route.AUTH_FAILED_LOGIN_URL
     assert "set-cookie" not in response.headers
+    assert f"SSO callback {provider}_callback failed" in caplog.text
 
 
 @pytest.mark.asyncio

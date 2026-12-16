@@ -29,6 +29,7 @@ from gpustack.api.auth import (
     SSO_LOGIN_COOKIE_NAME,
     authenticate_user,
     authorize_login,
+    is_policy_rejection,
 )
 from gpustack.server.deps import CurrentUserDep, SessionDep
 from gpustack.server.passwords import change_password, is_password_change_required
@@ -169,21 +170,20 @@ def _sso_callback_errors_to_redirect(fn):
     """Decorator: turn auth failures inside an SSO callback into a
     redirect to ``/login?error=<code>``.
 
-    ``ConflictException`` maps to ``source_conflict`` (specific
-    actionable case). Any other exception — typed auth errors,
-    malformed-IdP-response errors, even programming errors — maps to
-    the generic ``auth_failed`` code and is logged with stacktrace so
-    the cause is recoverable from server-side logs without exposing
-    the original message to the browser.
+    Account source conflicts map to ``source_conflict``. All other
+    errors, including a policy hook raising ``ConflictException``, are
+    logged with a stack trace and map to ``auth_failed`` to keep the
+    original message out of the browser.
     """
 
     @functools.wraps(fn)
     async def wrapper(*args, **kwargs):
         try:
             return await fn(*args, **kwargs)
-        except ConflictException:
-            return _source_conflict_redirect()
         except Exception as exc:
+            if isinstance(exc, ConflictException) and not is_policy_rejection(exc):
+                return _source_conflict_redirect()
+
             # ``HTTPException`` subclasses store the description on
             # ``.message`` and don't pass it to ``Exception.__init__``,
             # so ``str(exc)`` (and thus the traceback's tail line) is
