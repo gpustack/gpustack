@@ -691,8 +691,8 @@ async def _refresh_route_lb_mode(session: AsyncSession, route_id: int) -> None:
                 route_id,
             )
         logger.exception(
-            "Failed to refresh route meta (lb_mode / decision_image_input) "
-            "for route %s after write; the reconcile will retry",
+            "Failed to refresh route meta (lb_mode / decision_image_input / "
+            "max_model_len) for route %s after write; the reconcile will retry",
             route_id,
         )
 

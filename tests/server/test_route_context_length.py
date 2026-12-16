@@ -7,6 +7,7 @@ reconciliation.
 """
 
 from datetime import datetime, timezone
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -28,7 +29,14 @@ from gpustack.schemas.model_routes import (
     ModelRouteTarget,
     TargetStateEnum,
 )
-from gpustack.schemas.models import BackendEnum, Model, ModelUpdate, SourceEnum
+from gpustack.schemas.models import (
+    BackendEnum,
+    Model,
+    ModelInstance,
+    ModelUpdate,
+    PDRevisionState,
+    SourceEnum,
+)
 from gpustack.schemas.principals import Principal, PrincipalType
 from gpustack.server.bus import Event, EventType
 from gpustack.server.controllers import (
@@ -48,6 +56,7 @@ async def db():
     async with engine.begin() as conn:
         await conn.run_sync(Principal.__table__.create)
         await conn.run_sync(Model.__table__.create)
+        await conn.run_sync(ModelInstance.__table__.create)
         await conn.run_sync(ModelRoute.__table__.create)
         await conn.run_sync(ModelRouteTarget.__table__.create)
         await conn.run_sync(ModelProvider.__table__.create)
@@ -403,3 +412,100 @@ async def test_backend_switch_strips_stale_context_keys_from_model_meta(monkeypa
         )
 
     assert model.meta == {"keep": "yes"}
+
+
+@pytest.mark.asyncio
+async def test_auto_created_route_replaced_with_provider_keeps_route_context_key(db):
+    """When a model-created route no longer has any live deployment targets
+    (e.g. replaced with a provider target), ``sync_categories_and_meta`` must
+    keep the route's context keys instead of copying the creator model's."""
+    gone_target = _target(id=1, route_id=1, model_id=1)
+    gone_target.deleted_at = datetime.now(timezone.utc).replace(tzinfo=None)
+    await db.seed(
+        _model(id=1, name="creator", meta={"max_model_len": 262144}),
+        _provider(id=2),
+        _route(
+            id=1,
+            created_model_id=1,
+            categories=["llm"],
+            meta={"max_model_len": 128000},
+        ),
+        gone_target,
+        _target(id=2, route_id=1, model_id=None, provider_id=2),
+    )
+
+    creator = await Model.one_by_id(db, 1)
+    synced = await sync_categories_and_meta(
+        db, creator, Event(type=EventType.UPDATED, data=creator)
+    )
+
+    assert synced == {1}
+    assert (await ModelRoute.one_by_id(db, 1)).meta == {"max_model_len": 128000}
+
+
+@pytest.mark.asyncio
+async def test_sync_target_routes_context_length_skips_excluded_routes(db):
+    """Routes already handled by ``sync_categories_and_meta`` are excluded from
+    ``sync_target_routes_context_length`` to avoid redundant queries."""
+    await db.seed(
+        _model(id=1, meta={"max_model_len": 262144}),
+        _route(id=1, name="auto", created_model_id=1, meta={"max_model_len": 1048576}),
+        _route(
+            id=2, name="manual", created_model_id=None, meta={"max_model_len": 1048576}
+        ),
+        _target(id=1, route_id=1, model_id=1),
+        _target(id=2, route_id=2, model_id=1),
+    )
+
+    with patch(
+        "gpustack.server.route_context_length.refresh_route_context_length",
+        wraps=refresh_route_context_length,
+    ) as spy:
+        await sync_target_routes_context_length(db, model_id=1, exclude_route_ids={1})
+
+    spy.assert_awaited_once_with(db, 2)
+    assert (await ModelRoute.one_by_id(db, 1)).meta == {"max_model_len": 1048576}
+    assert (await ModelRoute.one_by_id(db, 2)).meta == {"max_model_len": 262144}
+
+
+@pytest.mark.asyncio
+async def test_save_pd_worker_metadata_replaces_stale_backend_context_keys(db):
+    """PD worker metadata merges replace stale context keys from a previous
+    backend while preserving unrelated metadata."""
+    model = _model(
+        id=1,
+        name="pd-qwen",
+        meta={"n_ctx": 8192, "n_slot": 2, "keep": "yes"},
+    )
+    model.cluster_id = 1
+    model.pd_revision_state = PDRevisionState(
+        saved_revision_id=1,
+        target_revision_id=1,
+        running_revision_id=1,
+        execution_id="exec-1",
+    )
+    instance = ModelInstance(
+        id=10,
+        name="pd-qwen-1",
+        model_id=1,
+        model_name="pd-qwen",
+        worker_id=7,
+        source=SourceEnum.HUGGING_FACE,
+        pd_revision_id=1,
+    )
+    await db.seed(model, instance)
+
+    attached = await Model.one_by_id(db, 1)
+    worker_user = SimpleNamespace(worker=SimpleNamespace(id=7, cluster_id=1))
+    update = ModelUpdate(
+        name="pd-qwen",
+        source=SourceEnum.HUGGING_FACE,
+        huggingface_repo_id="org/repo",
+        meta={"max_model_len": 262144},
+    )
+
+    result = await models_module._save_pd_worker_metadata(
+        db, worker_user, attached, update
+    )
+
+    assert result.meta == {"keep": "yes", "max_model_len": 262144}

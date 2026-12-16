@@ -564,8 +564,10 @@ class ModelController:
     async def _sync_model_gateway(self, session, model, event):
         event_type = EventType.DELETED if model.deleted_at is not None else event.type
         await notify_model_route_target(session=session, model=model, event=event)
-        await sync_categories_and_meta(session, model, event)
-        await sync_target_routes_context_length(session, model.id)
+        synced_route_ids = await sync_categories_and_meta(session, model, event)
+        await sync_target_routes_context_length(
+            session, model.id, exclude_route_ids=synced_route_ids
+        )
         await self._ensure_model_mcp_bridge(
             session,
             event_type,
@@ -8323,7 +8325,9 @@ async def notify_model_route_target(session: AsyncSession, model: Model, event: 
         )
 
 
-async def sync_categories_and_meta(session: AsyncSession, model: Model, event: Event):
+async def sync_categories_and_meta(
+    session: AsyncSession, model: Model, event: Event
+) -> Set[int]:
     """Propagate a model's derived ``categories`` / ``meta`` onto the route it
     created.
 
@@ -8351,12 +8355,15 @@ async def sync_categories_and_meta(session: AsyncSession, model: Model, event: E
     `created_model_id` is also the more honest filter. The relationship goes
     through `ModelRouteTarget`, so a multi-target route reached from model A
     would have had A's categories written onto it even when B created it.
+
+    Returns:
+        Set of route IDs handled by this sync pass.
     """
     if event.type == EventType.DELETED:
-        return
+        return set()
     model: Model = await Model.one_by_id(session=session, id=model.id)
     if not model:
-        return
+        return set()
     routes = await ModelRoute.all_by_fields(
         session,
         fields={"created_model_id": model.id, "deleted_at": None},
@@ -8369,7 +8376,9 @@ async def sync_categories_and_meta(session: AsyncSession, model: Model, event: E
     from gpustack.routes.plugins import route_plugin_meta_keys
 
     plugin_meta_keys = route_plugin_meta_keys()
+    synced_route_ids: Set[int] = set()
     for route in routes:
+        synced_route_ids.add(route.id)
         merged_meta = {
             # A plugin-named key in model.meta is ordinary user data,
             # not plugin state — it must not be able to forge or
@@ -8402,24 +8411,17 @@ async def sync_categories_and_meta(session: AsyncSession, model: Model, event: E
                 has_deployment_targets=True,
             )
         else:
-            merged_meta = {
-                **{
-                    k: v
-                    for k, v in merged_meta.items()
-                    if k not in CONTEXT_LENGTH_META_KEYS
-                },
-                **{
-                    k: v
-                    for k, v in (route.meta or {}).items()
-                    if k in CONTEXT_LENGTH_META_KEYS
-                },
-            }
+            for key in CONTEXT_LENGTH_META_KEYS:
+                merged_meta.pop(key, None)
+                if route.meta and key in route.meta:
+                    merged_meta[key] = route.meta[key]
         if route.categories != model.categories or route.meta != merged_meta:
             await ModelRouteService(session).update(
                 model_route=route,
                 source={"categories": model.categories, "meta": merged_meta},
                 auto_commit=True,
             )
+    return synced_route_ids
 
 
 def _is_decision_payload(value: Any) -> bool:
@@ -9204,7 +9206,7 @@ class ModelRouteController:
             session,
             model_route_id,
         )
-        if not model_route:
+        if not model_route or model_route.deleted_at is not None:
             return False
         # Query targets directly rather than relying on selectinload over a
         # lazy="noload" relationship (which an identity-map hit leaves empty),
