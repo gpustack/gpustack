@@ -8,6 +8,7 @@ from functools import partial, wraps
 import json
 import multiprocessing
 from multiprocessing.connection import Connection
+import re
 import shutil
 import threading
 import time
@@ -80,6 +81,7 @@ from gpustack.worker.log_sources import (
     instance_log_dir,
     legacy_main_log_path,
     main_log_path,
+    newest_segment_log_path,
     restart_log_dirs,
     sidecar_container_log_path,
     list_log_sources,
@@ -153,6 +155,19 @@ _INFERENCE_HEALTH_CHECK_FAILED_MESSAGE = "Inference health check failed."
 # Last-resort message for a workload that stopped serving without saying why.
 _WORKLOAD_FAILED_MESSAGE = "Inference server exited or unhealthy."
 _SUBORDINATE_ERROR_PREFIX = "Distributed serving error in subordinate worker "
+_IMAGE_PULL_BLOCKED_REASONS = {
+    "ErrImageNeverPull",
+    "ErrImagePull",
+    "ImagePullBackOff",
+    "InvalidImageName",
+    "RegistryUnavailable",
+}
+_MANAGED_DIAGNOSTIC_SIGNATURES = (
+    "accelerator out of memory",
+    "no memory left for kv cache",
+    "bus error",
+    "no space left on device",
+)
 
 _RANK_HEALTH_CONCURRENCY = 4
 _MANAGED_TASK_CONCURRENCY = 4
@@ -319,6 +334,37 @@ class _LogPersistence:
                             f"{model_instance_id} did not stop within {timeout}s"
                         )
         return gone
+
+
+_EXIT_CODE_IN_MESSAGE = re.compile(r"\bexit code (\d+)\b")
+
+
+def _is_image_pull_blocked_message(text: Optional[str]) -> bool:
+    if not text:
+        return False
+    return text.lstrip().partition(" ")[0].rstrip(":;") in _IMAGE_PULL_BLOCKED_REASONS
+
+
+def _workload_exit_codes(
+    workload: Optional[WorkloadStatus] = None,
+    message: Optional[str] = None,
+) -> List[int]:
+    """Return non-null container exit codes from a workload or its failure message."""
+    if workload:
+        if _is_image_pull_blocked_message(getattr(workload, "state_message", "")):
+            return []
+        codes = [
+            exit_.exit_code
+            for exit_ in (getattr(workload, "exits", None) or [])
+            if getattr(exit_, "exit_code", None) is not None
+        ]
+        if codes:
+            return codes
+    if message:
+        if _is_image_pull_blocked_message(message):
+            return []
+        return [int(code) for code in _EXIT_CODE_IN_MESSAGE.findall(message)]
+    return []
 
 
 def _describe_workload_failure(workload) -> str:
@@ -488,6 +534,9 @@ class ServeManager(ContainerLogPersister):
         self._model_lifecycle_locks = WeakValueDictionary()
         self._managed_stopping: Dict[Tuple[int, int], bool] = {}
         self._managed_launches: Dict[Tuple[int, int], Connection] = {}
+        self._observed_managed_runtime_workloads: Dict[
+            int, Dict[str, List[WorkloadStatus]]
+        ] = {}
         self._managed_tasks: Dict[int, Future] = {}
         self._managed_task_executor: Optional[ThreadPoolExecutor] = None
         self._managed_stop_tasks: Dict[int, Future] = {}
@@ -948,6 +997,12 @@ class ServeManager(ContainerLogPersister):
         except Exception as exc:
             logger.warning("Cannot observe managed model instance %s: %s", mi.id, exc)
             observed = None
+        observed_cache = getattr(self, "_observed_managed_runtime_workloads", None)
+        if observed_cache is not None:
+            if observed is None:
+                observed_cache.pop(mi.id, None)
+            else:
+                observed_cache[mi.id] = observed
         states = {
             WorkloadStatusStateEnum.RUNNING: ModelInstanceWorkloadStateEnum.RUNNING,
             WorkloadStatusStateEnum.PENDING: ModelInstanceWorkloadStateEnum.PENDING,
@@ -1341,8 +1396,22 @@ class ServeManager(ContainerLogPersister):
                 self._schedule_managed_stop(current)
             return
         report = self._observe_managed_workloads(current)
+        observed_cache = getattr(self, "_observed_managed_runtime_workloads", None)
+        runtime_workloads = (
+            observed_cache.pop(current.id, None) if observed_cache is not None else None
+        )
         if report != local:
-            current = self._report_managed_workloads(current, report)
+            failed_engines = [
+                w
+                for w in report
+                if w.state == ModelInstanceWorkloadStateEnum.FAILED
+                and w.component is not None
+                and w.component.kind == 'sglang_engine'
+            ]
+            diagnostic = self._managed_workload_diagnostic(
+                current, failed_engines, runtime_workloads=runtime_workloads
+            )
+            current = self._report_managed_workloads(current, report, **diagnostic)
             self._hold_managed_instance(current)
         failed = [w for w in report if w.state == ModelInstanceWorkloadStateEnum.FAILED]
         if any(w.component.kind == 'sglang_engine' for w in failed):
@@ -1510,13 +1579,20 @@ class ServeManager(ContainerLogPersister):
             self._schedule_managed_stop(current)
             return
         report = self._observe_managed_workloads(current)
+        observed_cache = getattr(self, "_observed_managed_runtime_workloads", None)
+        runtime_workloads = (
+            observed_cache.pop(current.id, None) if observed_cache is not None else None
+        )
         try:
             if (
                 tracked is None
                 or tracked.restart_count != current.restart_count
                 or report != local
             ):
-                current = self._report_managed_workloads(current, report)
+                diagnostic = self._managed_workload_diagnostic(
+                    current, report, runtime_workloads=runtime_workloads
+                )
+                current = self._report_managed_workloads(current, report, **diagnostic)
                 self._hold_managed_instance(current)
             if any(
                 item.state == ModelInstanceWorkloadStateEnum.FAILED for item in report
@@ -1530,6 +1606,44 @@ class ServeManager(ContainerLogPersister):
             logger.warning(
                 "Cannot report managed model instance %s: %s", current.id, exc
             )
+
+    def _managed_workload_diagnostic(
+        self,
+        mi,
+        workloads,
+        runtime_workloads: Optional[Dict[str, List[WorkloadStatus]]] = None,
+    ):
+        """Report a known engine resource or bus-error failure alongside its observation."""
+        observed = runtime_workloads
+        for item in workloads:
+            if item.state != ModelInstanceWorkloadStateEnum.FAILED:
+                continue
+            if observed is None:
+                try:
+                    observed = self._managed_runtime_workloads(mi)
+                except Exception:
+                    observed = {}
+            matches = observed.get(item.name) or []
+            runtime_workload = matches[0] if len(matches) == 1 else None
+            if runtime_workload and _is_image_pull_blocked_message(
+                getattr(runtime_workload, "state_message", "")
+            ):
+                continue
+            diagnosis = diagnose(
+                self._read_container_log(mi, workload_name=item.name),
+                exit_codes=_workload_exit_codes(workload=runtime_workload),
+            )
+            # These summaries contain no engine log text. Leave full logs available
+            # only through the instance's log endpoint.
+            if diagnosis and diagnosis.signature in _MANAGED_DIAGNOSTIC_SIGNATURES:
+                return {
+                    "state": ModelInstanceStateEnum.ERROR,
+                    "state_message": (
+                        f"Workload {item.name} on Worker {item.worker_id} failed. "
+                        f"{diagnosis.summary}"
+                    ),
+                }
+        return {}
 
     @_model_lifecycle
     def _prepare_managed_model_instance(self, mi: ModelInstance) -> None:
@@ -3710,13 +3824,16 @@ class ServeManager(ContainerLogPersister):
                 return
             if subordinate.state != ModelInstanceStateEnum.ERROR:
                 position = mi.distributed_servers.subordinate_workers.index(subordinate)
+                failure_message = self._append_log_diagnosis(
+                    mi, _describe_workload_failure(workload)
+                )
                 self._report_model_instance(
                     mi,
                     **{
                         f'distributed_servers.subordinate_workers.{position}': subordinate.model_copy(
                             update={
                                 'state': ModelInstanceStateEnum.ERROR,
-                                'state_message': _describe_workload_failure(workload),
+                                'state_message': failure_message,
                             }
                         )
                     },
@@ -5065,13 +5182,27 @@ class ServeManager(ContainerLogPersister):
         # reports no message on Kubernetes and no exit code worth surfacing.
         # The log is where the root cause was written, several lines before the
         # exception that ended the process.
-        diagnosis = diagnose(self._read_container_log(mi), mi.named_ports)
-        message = f"Restarted {restarts} times without serving. " + (
-            f"{diagnosis.summary} Log: {diagnosis.line}"
-            if diagnosis
-            else "No known failure signature was found in its log; check "
-            "the instance log for the first error, not the last."
+        diagnosis = (
+            None
+            if _is_image_pull_blocked_message(getattr(workload, "state_message", ""))
+            else diagnose(
+                self._read_container_log(mi),
+                mi.named_ports,
+                exit_codes=_workload_exit_codes(workload=workload),
+            )
         )
+        if diagnosis:
+            detail = (
+                f"{diagnosis.summary} Log: {diagnosis.line}"
+                if diagnosis.line
+                else diagnosis.summary
+            )
+        else:
+            detail = (
+                "No known failure signature was found in its log; check "
+                "the instance log for the first error, not the last."
+            )
+        message = f"Restarted {restarts} times without serving. {detail}"
         with contextlib.suppress(NotFoundException):
             self._report_model_instance(
                 mi, state=ModelInstanceStateEnum.ERROR, state_message=message
@@ -5092,16 +5223,30 @@ class ServeManager(ContainerLogPersister):
         message is a much smaller problem than an instance that fails to be
         marked failed.
         """
+        if _is_image_pull_blocked_message(message):
+            return message
         try:
-            diagnosis = diagnose(self._read_container_log(mi), mi.named_ports)
+            diagnosis = diagnose(
+                self._read_container_log(mi),
+                mi.named_ports,
+                exit_codes=_workload_exit_codes(message=message),
+            )
         except Exception:
             return message
         if not diagnosis:
             return message
-        return f"{message} {diagnosis.summary} Log: {diagnosis.line}"
+        if diagnosis.line:
+            return f"{message} {diagnosis.summary} Log: {diagnosis.line}"
+        return f"{message} {diagnosis.summary}"
 
-    def _read_container_log(self, mi: ModelInstance, limit: int = 256_000) -> str:
-        """The tail of this instance's most recent container log.
+    def _read_container_log(
+        self,
+        mi: ModelInstance,
+        limit: int = 256_000,
+        *,
+        workload_name: Optional[str] = None,
+    ) -> str:
+        """Read the tail of a workload archive or the latest legacy container log.
 
         A tail rather than the whole file: an engine's startup log is large and
         the signatures being looked for are startup-time. Failures to read are
@@ -5110,18 +5255,33 @@ class ServeManager(ContainerLogPersister):
         """
         try:
             log_dir = Path(self._serve_log_dir)
-            candidates = sorted(
-                log_dir.glob(f"{mi.id}.container.*.log"),
-                key=lambda p: p.stat().st_mtime,
-            )
-            if not candidates:
-                return ""
-            path = candidates[-1]
-            size = path.stat().st_size
-            with open(path, "r", errors="replace") as f:
+            restart = mi.restart_count or 0
+            archive = None
+            if workload_name is not None:
+                targets = dict(engine_log_targets(mi, self._worker_id))
+                if workload_name not in targets:
+                    return ""
+                archive = targets[workload_name]
+            if archive is None:
+                path = container_log_path(log_dir, mi.name, mi.id, restart)
+            else:
+                path = sidecar_container_log_path(
+                    log_dir, mi.name, mi.id, archive, restart
+                )
+            path = newest_segment_log_path(path)
+            if workload_name is None and not path.is_file():
+                candidates = sorted(
+                    log_dir.glob(f"{mi.id}.container.*.log"),
+                    key=lambda p: p.stat().st_mtime,
+                )
+                if not candidates:
+                    return ""
+                path = candidates[-1]
+            with path.open("rb") as f:
+                size = os.fstat(f.fileno()).st_size
                 if size > limit:
                     f.seek(size - limit)
-                return f.read()
+                return f.read(limit).decode("utf-8", errors="replace")
         except Exception as e:
             logger.debug(f"Failed to read the container log for {mi.name}: {e}")
             return ""
@@ -5427,6 +5587,7 @@ class ServeManager(ContainerLogPersister):
         self._error_model_instances.pop(mi.id, None)
         self._pending_model_instance_errors.pop(mi.id, None)
         self._model_cache_by_instance.pop(mi.id, None)
+        getattr(self, "_observed_managed_runtime_workloads", {}).pop(mi.id, None)
         with self._model_instance_start_lock:
             if not retain_instance:
                 self._model_instance_by_instance_id.pop(mi.id, None)
