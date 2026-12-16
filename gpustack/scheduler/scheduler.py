@@ -47,6 +47,7 @@ from gpustack.policies.candidate_selectors import (
     GGUFResourceFitSelector,
     SGLangResourceFitSelector,
     VGPUResourceFitSelector,
+    VLLMOmniResourceFitSelector,
     VLLMResourceFitSelector,
 )
 from gpustack.policies.candidate_selectors.instance_type_whole_card_selector import (
@@ -56,6 +57,7 @@ from gpustack.policies.candidate_selectors.instance_type_whole_card_selector imp
 from gpustack.policies.candidate_selectors.custom_backend_resource_fit_selector import (
     CustomBackendResourceFitSelector,
 )
+from gpustack.policies.omni_profiles import should_skip_auto_omni_tp
 from gpustack.policies.utils import (
     ListMessageBuilder,
     default_manual_gpu_count,
@@ -1392,12 +1394,16 @@ def build_candidate_selector(
             backend_family=family,
             families_by_owner=families_by_owner,
         )
-    # vLLM-Omni uses the custom selector.
-    if (
-        model.backend
-        and family == BackendEnum.VLLM
-        and not is_omni_model(model, backend_family=family)
-    ):
+    if model.backend and family == BackendEnum.VLLM:
+        if is_omni_model(model, backend_family=family):
+            return VLLMOmniResourceFitSelector(
+                config,
+                model,
+                model_instances,
+                resource_view=resource_view,
+                backend_family=family,
+                families_by_owner=families_by_owner,
+            )
         return VLLMResourceFitSelector(
             config,
             model,
@@ -2520,11 +2526,27 @@ def model_gpus_per_replica(
         return width
     if family == BackendEnum.VOX_BOX:
         return 1
+    is_vllm_omni = family == BackendEnum.VLLM and is_omni_model(
+        model, backend_family=family
+    )
+    if is_vllm_omni and should_skip_auto_omni_tp(model, model.backend_parameters or []):
+        # Explicit stage topologies and unmodeled advanced omni configs own
+        # their GPU layout and must not be clamped by a flat per-stage TP flag.
+        if selector and selector.gpu_ids:
+            replicas = model.replicas or 1
+            return max(1, len(selector.gpu_ids) // replicas)
+        return None
     if not should_skip_gpu_count_check(model, backend_family=family):
         width = _backend_world_size(model, family)
         if width and width > 0:
             return width
     if selector and selector.gpu_ids:
+        if is_vllm_omni:
+            # vLLM-Omni models (including renamed checkpoints whose profile only
+            # resolves after loading config.json) may use non-power-of-2 stage
+            # counts such as 3 Ascend NPUs, so preserve the selected count.
+            replicas = model.replicas or 1
+            return max(1, len(selector.gpu_ids) // replicas)
         return default_manual_gpu_count(model, backend_family=family)
     return None
 
