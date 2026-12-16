@@ -166,9 +166,21 @@ images from Docker Hub.
 {{ end -}}
 
 
-{{ define "gpustack.image" -}}
-{{ printf "%s/%s" (include "gpustack.hub" .) .Values.image.repository -}}
+{{/* A repository whose first path segment is a registry host (it has a dot
+or a port) is already fully qualified, and global.hub would only corrupt it;
+otherwise the hub is prepended as for every other image in the release. */}}
+{{ define "gpustack.resolveImageRepository" -}}
+{{- $repo := .repo -}}
+{{- if regexMatch "^[^/]*[.:][^/]*/" $repo -}}
+{{- $repo -}}
+{{- else -}}
+{{- printf "%s/%s" (include "gpustack.hub" .root) $repo -}}
+{{- end -}}
 {{ end -}}
+
+{{ define "gpustack.image" -}}
+{{- include "gpustack.resolveImageRepository" (dict "root" . "repo" .Values.image.repository) -}}
+{{- end -}}
 
 
 {{ define "server_config" -}}
@@ -249,7 +261,7 @@ stay version-locked to the server that publishes their WasmPlugin URLs. Setting
 {{- if and (not .Values.higressPlugins.image.repository) .Values.higressPlugins.image.tag -}}
 {{- fail "higressPlugins.image.tag is set but higressPlugins.image.repository is empty: the tag would be ignored because the server image is used. Set repository too, or clear the tag." -}}
 {{- else if .Values.higressPlugins.image.repository -}}
-{{ printf "%s/%s:%s" (include "gpustack.hub" .) .Values.higressPlugins.image.repository (required "higressPlugins.image.tag is required when higressPlugins.image.repository is set" .Values.higressPlugins.image.tag) -}}
+{{ printf "%s:%s" (include "gpustack.resolveImageRepository" (dict "root" . "repo" .Values.higressPlugins.image.repository)) (required "higressPlugins.image.tag is required when higressPlugins.image.repository is set" .Values.higressPlugins.image.tag) -}}
 {{- else -}}
 {{ printf "%s:%s" (include "gpustack.image" .) (include "gpustack.imageTag" .) -}}
 {{- end -}}
