@@ -25,7 +25,7 @@ CATALOG_CASES = json.loads((FIXTURES / "catalog" / "manifest.json").read_text())
 ]
 # These checkpoints require the data-only fallback with the pinned Transformers.
 CUSTOM_CONFIGS = {
-    "DeepSeek-V4.1-Flash-1017",
+    "DeepSeek-V4.1-Flash-1214",
     "MiMo-V2.6-Pro-MOPD",
     "Kimi-K3",
     "Nemotron-3-Nano-Omni-30B-A3B-Reasoning",
