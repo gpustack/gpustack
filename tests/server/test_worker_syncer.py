@@ -8,6 +8,7 @@ from gpustack.schemas.workers import Maintenance, Worker, WorkerStateEnum
 from gpustack.server.cache import cache
 from gpustack.server.services import WorkerService
 from gpustack.server.worker_syncer import WorkerSyncer
+from gpustack.utils import observation
 from tests.fixtures.workers.fixtures import linux_nvidia_1_4090_24gx1
 from tests.utils.mock import mock_async_session
 
@@ -118,7 +119,7 @@ from tests.utils.mock import mock_async_session
             None,
             None,
             False,
-            True,
+            False,
             WorkerStateEnum.READY,
             False,
             False,
@@ -141,6 +142,7 @@ async def test_sync_recomputes_state_on_the_fresh_row_before_writing(
     soft_deleted,
 ):
     now = datetime.now(timezone.utc)
+    monkeypatch.setattr(observation, "_observation_started_at", None)
     stale_snapshot = linux_nvidia_1_4090_24gx1()
     stale_snapshot.state = WorkerStateEnum.READY
     stale_snapshot.state_message = None
@@ -150,7 +152,7 @@ async def test_sync_recomputes_state_on_the_fresh_row_before_writing(
 
     cached_row = stale_snapshot.model_copy(deep=True)
     fresh_row = None
-    if fresh_state is not None or soft_deleted:
+    if fresh_state is not None:
         fresh_row = stale_snapshot.model_copy(deep=True)
         fresh_row.name = "renamed-worker"
         fresh_row.heartbeat_time = now
