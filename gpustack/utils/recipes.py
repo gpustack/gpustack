@@ -159,7 +159,9 @@ def quantization_key(
 # A JSON value naming another repository, as a speculative config does.
 _JSON_MODEL = re.compile(r'"model"\s*:\s*"([A-Za-z0-9][\w.-]*/[\w.-]+)"')
 # Flags whose value is another repository the engine downloads itself.
+_VLLM_SPECULATIVE = "--speculative-config"
 _MODEL_FLAGS = (
+    _VLLM_SPECULATIVE + ".model",
     "--speculative-draft-model-path",
     "--speculative-draft-model",
 )
@@ -212,15 +214,24 @@ def _joined(params: Iterable[str], recognized: Callable[[str], bool]) -> List[st
     return joined
 
 
+def external_repo_parameters(params: Iterable[str]) -> Iterable[Tuple[str, List[str]]]:
+    """Pair each argument with the repositories it downloads. Join split
+    flags so discovery and rewriting see the same repository ids."""
+    for param in _joined(params, lambda name: name in _MODEL_FLAGS):
+        name, _, value = param.partition("=")
+        found = _JSON_MODEL.findall(param)
+        if name == _VLLM_SPECULATIVE + ".model":
+            value = _flag_value(value)
+        if name in _MODEL_FLAGS and isinstance(value, str) and names_repo(value):
+            found.append(value)
+        yield param, found
+
+
 def external_repos(params: Iterable[str]) -> List[str]:
     """The repositories a recipe's parameters make the engine download at
     startup, besides the model it serves: a draft model, for one."""
     repos: List[str] = []
-    for param in _joined(params, lambda name: name in _MODEL_FLAGS):
-        name, _, value = str(param).partition("=")
-        found = _JSON_MODEL.findall(param)
-        if name in _MODEL_FLAGS and _REPO_ID.match(value):
-            found.append(value)
+    for _, found in external_repo_parameters(params):
         repos.extend(r for r in found if r not in repos)
     return repos
 
@@ -233,7 +244,6 @@ _VLLM_SPECULATIVE_FIELDS = {
     "prompt_lookup_min": "ngram_min_match_length",
     "prompt_lookup_max": "ngram_max_match_length",
 }
-_VLLM_SPECULATIVE = "--speculative-config"
 # SGLang's flags GPUStack's speculative_config has fields for; its tuning,
 # such as --speculative-num-steps, stays among the parameters.
 _SGLANG_SPECULATIVE = {

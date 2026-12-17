@@ -23,6 +23,7 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    PrivateAttr,
     create_model,
     field_validator,
     model_validator,
@@ -369,6 +370,10 @@ class Recipe(BaseModel):
     written for them."""
 
     model_config = ConfigDict(hide_input_in_errors=True)
+
+    # Local checkpoints have no hub of their own. Only the serving catalog
+    # determines where their draft models come from, never imported YAML.
+    _catalog_on_modelscope: bool = PrivateAttr(default=False)
 
     # The model's repository, e.g. ``Qwen/Qwen3-8B``; unique in a document.
     name: str

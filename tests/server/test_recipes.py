@@ -640,16 +640,13 @@ def test_a_recipe_deploys_from_modelscope_what_modelscope_has():
         ),
     ]
     sglang = recipe.variants[1]
-    # The draft model it downloads is taken from ModelScope too.
-    assert sglang.backend_parameters == [
-        "--tp=8",
-        "--speculative-draft-model-path=OrgCN/New-Draft",
-    ]
-    assert sglang.env == {"SGLANG_USE_MODELSCOPE": "true"}
+    # The form may still choose a different hub for these downloads.
+    assert sglang.backend_parameters == ON_MODELSCOPE.variants[-1].backend_parameters
+    assert sglang.env == {}
     # A feature downloading what ModelScope lacks is not offered.
     draft = next(f for f in recipe.features if f.name == "draft")
-    assert draft.args == ['--speculative-config={"model":"OrgCN/New-Draft"}']
-    assert draft.env == {"SGLANG_USE_MODELSCOPE": "true"}
+    assert draft.args == ['--speculative-config={"model":"org/New-Draft"}']
+    assert draft.env == {}
     assert "other_draft" not in {f.name for f in recipe.features}
     assert sglang.features == ["draft"]
     assert recipe.home == "https://modelscope.cn/models/OrgCN/New-8B-FP8"
@@ -1278,6 +1275,73 @@ def test_a_draft_model_is_downloaded_by_gpustack_from_the_deployment_source(
     assert rendered.fields["speculative_config"]["draft_model"] == draft_model
     # GPUStack downloads it; the backend downloads nothing itself.
     assert "VLLM_USE_MODELSCOPE" not in rendered.env
+
+
+@pytest.mark.parametrize(
+    "model, draft",
+    [
+        (
+            ModelSource(
+                source=SourceEnum.HUGGING_FACE, huggingface_repo_id="org/New-8B-FP8"
+            ),
+            "org/New-Draft",
+        ),
+        (
+            ModelSource(
+                source=SourceEnum.MODEL_SCOPE, model_scope_model_id="OrgCN/New-8B-FP8"
+            ),
+            "OrgCN/New-Draft",
+        ),
+        (
+            ModelSource(source=SourceEnum.LOCAL_PATH, local_path="/models/FP8"),
+            "OrgCN/New-Draft",
+        ),
+    ],
+)
+def test_indexed_draft_uses_the_final_hub_for_the_model_and_pd_roles(model, draft):
+    upstream = ON_MODELSCOPE.model_copy(deep=True)
+    upstream.features[1].modes[1].args = [
+        '--speculative-config={"method":"eagle3","model":"org/New-Draft"}'
+    ]
+    upstream.variants = [disaggregated_variant(repo_id="org/New-8B-FP8")]
+    spec = {
+        "mode": "standard",
+        "source": "model_scope",
+        "model_scope_model_id": "OrgCN/New-8B-FP8",
+        "backend": "vLLM",
+    }
+    index = service.RecipeIndex.build(
+        [upstream], [(model_set(specs=[spec]), SourceTypeEnum.BUILTIN, "")]
+    )
+    recipe = index.recipes["new-8b"]
+    variant = recipe.variants[0]
+    assert variant.source == SourceEnum.MODEL_SCOPE
+    choices = {"spec_decoding": RecipeFeatureChoice(enabled=True, mode="eagle3")}
+
+    rendered = service.render_variant(recipe, variant, choices, model=model)
+
+    assert rendered.fields["speculative_config"]["draft_model"] == draft
+    assert "VLLM_USE_MODELSCOPE" not in rendered.env
+    for role in rendered.fields["roles"][:2]:
+        assert role["speculative_config"]["draft_model"] == draft
+        assert "VLLM_USE_MODELSCOPE" not in role["env"]
+
+
+def test_backend_downloads_use_the_final_hub_without_mutating_explicit_env():
+    recipe = service.on_modelscope(ON_MODELSCOPE)
+    variant = recipe.variants[1].model_copy(
+        update={
+            "backend_parameters": ["--speculative-draft-model-path", "org/New-Draft"],
+            "env": {"SGLANG_USE_MODELSCOPE": "false"},
+        }
+    )
+    off = {"draft": RecipeFeatureChoice(enabled=False)}
+    ms = service.render_variant(recipe, variant, off)
+    assert ms.backend_parameters == ["--speculative-draft-model-path=OrgCN/New-Draft"]
+    assert ms.env == {"SGLANG_USE_MODELSCOPE": "true"}
+    hf = service.render_variant(recipe, variant, off, source=SourceEnum.HUGGING_FACE)
+    assert hf.backend_parameters == variant.backend_parameters
+    assert hf.env == {"SGLANG_USE_MODELSCOPE": "false"}
 
 
 def test_a_draft_model_modelscope_has_no_copy_of_is_not_deployed_from_there():

@@ -81,6 +81,7 @@ from gpustack.utils.recipes import (
     MODELSLIM,
     MODELSLIM_DESCRIPTION,
     declares_quantization,
+    external_repo_parameters,
     external_repos,
     model_fingerprint,
     names_repo,
@@ -218,6 +219,8 @@ class RecipeIndex:
                 continue
             index._add_recipe(rid, recipe)
             index.upstream_only.append(rid)
+        for recipe in index.recipes.values():
+            recipe._catalog_on_modelscope = modelscope
         return index
 
     def _add_catalog_recipe(self, rid: str, recipe: Recipe, all_specs: bool) -> None:
@@ -302,25 +305,15 @@ def _set_repos(model_set: ModelSet) -> List[str]:
 _MODELSCOPE_ENV = {"vLLM": "VLLM_USE_MODELSCOPE", "SGLang": "SGLANG_USE_MODELSCOPE"}
 
 
-def _on_modelscope_params(
-    params: List[str], ids: Dict[str, str]
-) -> Optional[List[str]]:
-    """``params`` naming the repositories they download by their ModelScope
-    ids, or None when one has none."""
-    rewritten = []
-    for param in params:
-        for repo in external_repos([param]):
-            if repo.lower() not in ids:
-                return None
-            param = param.replace(repo, ids[repo.lower()])
-        rewritten.append(param)
-    return rewritten
-
-
-def _modelscope_env(backend: str, params: List[str], env: Dict[str, str]):
-    if external_repos(params) and backend in _MODELSCOPE_ENV:
-        return {**env, _MODELSCOPE_ENV[backend]: "true"}
-    return env
+def _download_source(recipe: Recipe, source: SourceEnum) -> SourceEnum:
+    """Use the catalog hub for local checkpoints, as get_draft_model_source does."""
+    if source == SourceEnum.LOCAL_PATH:
+        return (
+            SourceEnum.MODEL_SCOPE
+            if recipe._catalog_on_modelscope
+            else SourceEnum.HUGGING_FACE
+        )
+    return source
 
 
 def _modelscope_lookup(recipe: Recipe) -> Dict[str, str]:
@@ -351,33 +344,32 @@ def launch_on_modelscope(
             f"ModelScope has no copy of {', '.join(missing)}, which this "
             "configuration downloads"
         )
-    return (
-        _on_modelscope_params(params, _modelscope_lookup(recipe)) or [],
-        _modelscope_env(backend, params, env),
-    )
+    ids = _modelscope_lookup(recipe)
+    rewritten = []
+    for param, repos in external_repo_parameters(params):
+        for repo in repos:
+            param = param.replace(repo, ids[repo.lower()])
+        if repos and backend in _MODELSCOPE_ENV:
+            env = {**env, _MODELSCOPE_ENV[backend]: "true"}
+        rewritten.append(param)
+    return rewritten, env
 
 
 def on_modelscope(recipe: Recipe) -> Optional[Recipe]:
-    """An upstream recipe as a cluster that reaches only ModelScope deploys it:
-    each checkpoint, and each repository the backend downloads, by its
-    ModelScope id, the backend told to download from ModelScope. What has no
-    ModelScope id is left out; None when no variant is left."""
+    """Offer the checkpoints and options available on ModelScope. Keep
+    download arguments and environment as authored: the deployment can
+    override the checkpoint's hub, so only rendering can translate them."""
     ids = _modelscope_lookup(recipe)
+
+    def available(params: List[str]) -> bool:
+        return all(repo.lower() in ids for repo in external_repos(params))
+
     features = []
     for feature in recipe.features:
-        args = _on_modelscope_params(feature.args, ids)
-        if args is None:
+        if not available(feature.args):
             continue
-        modes = []
-        for mode in feature.modes:
-            mode_args = _on_modelscope_params(mode.args, ids)
-            if mode_args is not None:
-                env = _modelscope_env(feature.backend, mode.args, mode.env)
-                modes.append(mode.model_copy(update={"args": mode_args, "env": env}))
-        env = _modelscope_env(feature.backend, feature.args, feature.env)
-        features.append(
-            feature.model_copy(update={"args": args, "env": env, "modes": modes})
-        )
+        modes = [mode for mode in feature.modes if available(mode.args)]
+        features.append(feature.model_copy(update={"modes": modes}))
     offered = {(f.name, f.backend) for f in features}
 
     variants = []
@@ -387,10 +379,9 @@ def on_modelscope(recipe: Recipe) -> Optional[Recipe]:
     own = (SourceEnum.MODEL_SCOPE, SourceEnum.LOCAL_PATH)
     kept = {v.repo_id.lower() for v in recipe.variants if v.source in own}
     for variant in recipe.variants:
-        params = _on_modelscope_params(variant.backend_parameters, ids)
         repo = variant.repo_id.lower()
         as_is = variant.source in own
-        if (repo not in ids and not as_is) or params is None:
+        if (repo not in ids and not as_is) or not available(variant.backend_parameters):
             continue
         names = [n for n in variant.features if (n, variant.backend) in offered]
         variants.append(
@@ -398,10 +389,6 @@ def on_modelscope(recipe: Recipe) -> Optional[Recipe]:
                 update={
                     "source": variant.source if as_is else SourceEnum.MODEL_SCOPE,
                     "repo_id": variant.repo_id if as_is else ids[repo],
-                    "backend_parameters": params,
-                    "env": _modelscope_env(
-                        variant.backend, variant.backend_parameters, variant.env
-                    ),
                     "features": names,
                     "default_features": [
                         n for n in variant.default_features or [] if n in names
@@ -880,7 +867,10 @@ def sort_variant_rows(
 
 def recipe_revision(recipe: Recipe) -> str:
     """Detect a different effective configuration after a source or scope change."""
-    return hashlib.sha256(recipe.model_dump_json().encode()).hexdigest()
+    content = recipe.model_dump_json()
+    if recipe._catalog_on_modelscope:
+        content = "modelscope:" + content
+    return hashlib.sha256(content.encode()).hexdigest()
 
 
 def to_public(recipe: Recipe) -> RecipePublic:
@@ -1768,7 +1758,7 @@ async def evaluate_recipe(
     # Deploying from ModelScope, what a variant downloads comes from there too.
     for variant in variants:
         source_hub = source.source if source else variant.source
-        if source_hub != SourceEnum.MODEL_SCOPE:
+        if _download_source(recipe, source_hub) != SourceEnum.MODEL_SCOPE:
             continue
         missing = modelscope_gaps(recipe, launched_parameters(recipe, variant))
         if missing:
@@ -1889,8 +1879,7 @@ def _speculative(
     deployment's ``speculative_config``, whose draft model GPUStack downloads
     from the deployment's source: by its ModelScope id deploying from
     ModelScope, ``ValueError`` where ModelScope has no copy of it. Deploying
-    from a local path, it comes from the hub the catalog deploys from, which
-    the recipe already names it on.
+    from a local path, it comes from the hub the catalog deploys from.
     """
     rest, spec = split_speculative(backend, params)
     if spec is None:
@@ -1980,9 +1969,10 @@ def render_variant(
     """
     params, env, needs_hub = _with_features(recipe, variant, choices)
     deployed_from = model.source if model is not None else source or variant.source
-    roles = _disaggregated_roles(recipe, variant, params, env, deployed_from)
-    params, speculative = _speculative(recipe, variant.backend, params, deployed_from)
-    if deployed_from == SourceEnum.MODEL_SCOPE:
+    hub = _download_source(recipe, deployed_from)
+    roles = _disaggregated_roles(recipe, variant, params, env, hub)
+    params, speculative = _speculative(recipe, variant.backend, params, hub)
+    if hub == SourceEnum.MODEL_SCOPE:
         params, env = launch_on_modelscope(recipe, variant.backend, params, env)
 
     fields = dict(variant.deployment)

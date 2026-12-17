@@ -354,6 +354,7 @@ def _exported_recipe(
             downloads.update(external_repos(feature.args))
             for mode in feature.modes:
                 downloads.update(external_repos(mode.args))
+    downloads = {model_key(repo) for repo in downloads}
     strategies = {v.strategy for v in variants}
     entry = {
         "name": name,
@@ -367,7 +368,7 @@ def _exported_recipe(
         "modelscope_ids": {
             repo: ms
             for repo, ms in recipe.modelscope_ids.items()
-            if repo in downloads or ms in downloads
+            if model_key(repo) in downloads or model_key(ms) in downloads
         },
         "features": [
             f.model_dump(mode="json", exclude_defaults=True)
