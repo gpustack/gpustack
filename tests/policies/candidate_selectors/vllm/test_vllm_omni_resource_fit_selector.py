@@ -1204,6 +1204,85 @@ async def test_gpus_per_replica_conflicts_with_explicit_tp_world_size(config):
 
 
 @pytest.mark.asyncio
+async def test_manual_tp1_with_two_gpus_does_not_shard_weights(config):
+    """Explicit --tp=1 caps weight sharding even when manually selecting 2 GPUs."""
+    worker = _make_worker(1, "worker-2x32g", [32 * GiB, 32 * GiB])
+    model = _make_model(
+        "black-forest-labs/FLUX.2-dev",
+        [CategoryEnum.IMAGE],
+        backend_parameters=["--omni", "--tensor-parallel-size=1"],
+        gpu_ids=["worker-2x32g:cuda:0", "worker-2x32g:cuda:1"],
+        gpus_per_replica=2,
+    )
+    sel, candidates = await _run_omni_selector(
+        config, model, [worker], weight_vram=40 * GiB
+    )
+    assert len(candidates) == 1
+    assert candidates[0].overcommit is True
+    assert candidates[0].computed_resource_claim.vram == {0: 40 * GiB, 1: 40 * GiB}
+    assert "conflicts with parallelism world size (1)" in sel.get_messages()[0]
+
+
+@pytest.mark.asyncio
+async def test_matched_profile_warns_when_explicit_parallelism_exceeds_selected_gpus(
+    config,
+):
+    """Matched profiles warn & overcommit when --tp exceeds manual GPUs, but allow TP=1."""
+    worker = _make_worker(1, "worker-2x32g", [32 * GiB, 32 * GiB])
+
+    # Qwen3-TTS manual 1 GPU with --tp=2 warns & overcommits.
+    tts_model = _make_model(
+        "Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice",
+        [CategoryEnum.TEXT_TO_SPEECH],
+        backend_parameters=["--omni", "--tensor-parallel-size=2"],
+        gpu_ids=["worker-2x32g:cuda:0"],
+    )
+    tts_sel, tts_cands = await _run_omni_selector(
+        config, tts_model, [worker], weight_vram=6 * GiB
+    )
+    assert len(tts_cands) == 1
+    assert tts_cands[0].overcommit is True
+    assert (
+        "Parallelism world size (2) from backend parameters exceeds the 1 GPU(s)"
+        in tts_sel.get_messages()[0]
+    )
+
+    # Qwen2.5-Omni manual 2 GPUs with --tp=4 warns & overcommits.
+    omni_cfg = SimpleNamespace(
+        model_type="qwen2_5_omni",
+        architectures=["Qwen2_5OmniForConditionalGeneration"],
+    )
+    omni_tp4 = _make_model(
+        "Qwen/Qwen2.5-Omni-7B",
+        [CategoryEnum.LLM],
+        backend_parameters=["--omni", "--tensor-parallel-size=4"],
+        gpu_ids=["worker-2x32g:cuda:0", "worker-2x32g:cuda:1"],
+    )
+    tp4_sel, tp4_cands = await _run_omni_selector(
+        config, omni_tp4, [worker], weight_vram=16 * GiB, pretrained_config=omni_cfg
+    )
+    assert len(tp4_cands) == 1
+    assert tp4_cands[0].overcommit is True
+    assert (
+        "Parallelism world size (4) from backend parameters exceeds the 2 GPU(s)"
+        in tp4_sel.get_messages()[0]
+    )
+
+    # Qwen2.5-Omni manual 2 GPUs with --tp=1 stays valid without overcommit.
+    omni_tp1 = _make_model(
+        "Qwen/Qwen2.5-Omni-7B",
+        [CategoryEnum.LLM],
+        backend_parameters=["--omni", "--tensor-parallel-size=1"],
+        gpu_ids=["worker-2x32g:cuda:0", "worker-2x32g:cuda:1"],
+    )
+    _, tp1_cands = await _run_omni_selector(
+        config, omni_tp1, [worker], weight_vram=16 * GiB, pretrained_config=omni_cfg
+    )
+    assert len(tp1_cands) == 1
+    assert tp1_cands[0].overcommit is False
+
+
+@pytest.mark.asyncio
 async def test_non_device_stage_override_on_flux_preserves_tp2_and_diffusion_sizing(
     config,
 ):

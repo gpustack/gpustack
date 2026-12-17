@@ -112,6 +112,11 @@ class VLLMOmniResourceFitSelector(CustomBackendResourceFitSelector):
         # explicit DP/PCP weight replication still prevents dividing full-copy
         # weights across replicas even when stage devices are explicitly pinned.
         self._explicit_world_size: Optional[int] = world_size
+        self._explicit_model_shards: Optional[int] = (
+            max(1, (parallelism.tp or 1) * (parallelism.pp or 1))
+            if parallelism.tp is not None or parallelism.pp is not None
+            else None
+        )
         self._explicit_weight_replicas: int = max(
             1, (parallelism.dp or 1) * (parallelism.pcp or 1)
         )
@@ -275,6 +280,14 @@ class VLLMOmniResourceFitSelector(CustomBackendResourceFitSelector):
             active_flags = (True,) * slot_count
             active_count = max(1, slot_count)
         shard_count = max(1, active_count // self._explicit_weight_replicas)
+        if (
+            not plan.has_explicit_topology
+            and not self._has_unmodeled_config
+            and self._explicit_model_shards is not None
+        ):
+            # Do not divide weights beyond the explicitly declared TP*PP shards
+            # (e.g. manual gpus_per_replica=2 with --tensor-parallel-size=1).
+            shard_count = min(shard_count, self._explicit_model_shards)
         weight_share = self._vram_claim // shard_count
         return slot_fractions, active_flags, weight_share
 
@@ -554,6 +567,18 @@ class VLLMOmniResourceFitSelector(CustomBackendResourceFitSelector):
         conflict = self._parallelism_conflict_message(plan)
         if conflict is not None:
             warnings.append(conflict)
+        actual_slot_count = min(requested_slot_count, selected_count)
+        if (
+            plan.has_explicit_topology
+            and not self._has_unmodeled_config
+            and self._explicit_world_size is not None
+            and self._explicit_world_size > actual_slot_count
+        ):
+            warnings.append(
+                f"Parallelism world size ({self._explicit_world_size}) from backend "
+                f"parameters exceeds the {actual_slot_count} GPU(s) selected on "
+                f"worker {worker_name}."
+            )
         if selected_count < requested_slot_count:
             warnings.append(
                 f"Selected {selected_count} GPU(s) on worker {worker_name}, "
