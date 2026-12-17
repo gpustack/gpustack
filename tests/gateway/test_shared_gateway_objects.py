@@ -354,9 +354,9 @@ async def test_retry_exhaustion_reports_the_original_error():
     assert ensure_wasm_plugin.retry.reraise is True
     client = AsyncMock(spec=NetworkingHigressIoV1Api)
     client.get_mcpbridge.side_effect = ApiException(status=409)
-    once = ensure_mcp_bridge.retry_with(
-        stop=stop_after_attempt(2), wait=wait_none(), reraise=True
-    )
+    # retry_with inherits reraise from the decorated function, so this only
+    # passes if the shipped decorator re-raises.
+    once = ensure_mcp_bridge.retry_with(stop=stop_after_attempt(2), wait=wait_none())
     with pytest.raises(ApiException) as raised:
         await once(client, "gateway", "default", [])
     assert raised.value.status == 409
