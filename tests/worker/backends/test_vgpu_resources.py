@@ -29,6 +29,7 @@ def _gpu_device(index=0, device_type="cuda"):
         type=device_type,
         runtime_version="12.8",
         arch_family=None,
+        vendor="nvidia",
     )
 
 
@@ -496,6 +497,107 @@ def test_vllm_create_workload_enables_rdma_on_engine_only_not_ray_head(
     assert getattr(run_container, "rdma", False) is True
     assert run_container.execution.privileged is True
     assert getattr(sidecar_container, "rdma", False) is False
+
+
+@pytest.mark.parametrize(
+    "name, gpu_type, gpu_devices, distributed_leader, expect_pid_shared",
+    [
+        (
+            "cuda ray leader shares the PID namespace with the ray head",
+            "cuda",
+            [_gpu_device(index=0)],
+            True,
+            True,
+        ),
+        (
+            "ray follower has no sidecar and no PID sharing",
+            "cuda",
+            [_gpu_device(index=0)],
+            False,
+            False,
+        ),
+        (
+            "Ascend A5 keeps the host_pid derivation, no PID sharing",
+            "ascend",
+            [
+                types.SimpleNamespace(
+                    index=0,
+                    type="ascend",
+                    vendor="ascend",
+                    arch_family="Ascend950PR",
+                )
+            ],
+            True,
+            False,
+        ),
+    ],
+)
+def test_vllm_create_workload_shares_pid_namespace_for_ray_head_sidecar(
+    name, monkeypatch, gpu_type, gpu_devices, distributed_leader, expect_pid_shared
+):
+    from gpustack.worker.backends.vllm import VLLMServer
+
+    backend = VLLMServer.__new__(VLLMServer)
+    backend._model = types.SimpleNamespace(
+        gpu_type_selector=None,
+        backend_parameters=[],
+        env={},
+        roles=[],
+    )
+    backend._model_instance = ModelInstance(
+        name="vllm-distributed",
+        model_id=1,
+        model_name="model",
+        source=SourceEnum.HUGGING_FACE,
+        huggingface_repo_id="org/repo",
+        worker_id=1,
+        worker_ip="10.0.0.1",
+        gpu_indexes=[0],
+        gpu_type=gpu_type,
+    )
+    backend._worker = types.SimpleNamespace(
+        id=1,
+        ip="10.0.0.1",
+        status=types.SimpleNamespace(gpu_devices=gpu_devices),
+    )
+    backend._config = types.SimpleNamespace(
+        ray_port_range="40000-40020",
+        system_default_container_registry=None,
+    )
+    backend._fallback_registry = None
+    backend._get_configured_mounts = lambda: []
+    backend._get_configured_ports = lambda: []
+    backend._get_configured_files = lambda: []
+    backend._get_container_env_config = lambda env: types.SimpleNamespace(
+        user=0, group=0, shm_size_gib=1
+    )
+    backend._host_ipc_enabled = lambda: False
+    backend._executor_backend = lambda: "ray"
+    backend._transform_workload_plan = lambda plan: plan
+
+    captured = []
+    monkeypatch.setattr(
+        "gpustack.worker.backends.vllm.create_workload", captured.append
+    )
+
+    backend._create_workload(
+        types.SimpleNamespace(
+            name="vllm-w1",
+            distributed_leader=distributed_leader,
+            distributed_follower=not distributed_leader,
+            distributed=True,
+        ),
+        ["vllm", "serve"],
+        None,
+        ["/models/m"],
+        {},
+        "vllm/vllm-openai:latest",
+    )
+
+    plan = captured[0]
+    has_sidecar = any(c.name == "ray-head" for c in plan.containers)
+    assert has_sidecar is distributed_leader
+    assert plan.pid_shared is expect_pid_shared
 
 
 def test_sglang_create_workload_enables_rdma_while_smg_stays_disabled(monkeypatch):

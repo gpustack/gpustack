@@ -107,6 +107,7 @@ from gpustack.worker.backends.base import (
     InferenceServer,
     is_ascend_310p,
     is_ascend,
+    is_ascend_a5,
     cal_distributed_parallelism_arguments,
     read_lora_max_rank,
 )
@@ -469,9 +470,22 @@ class VLLMServer(InferenceServer):
             f"{os.linesep.join(f'{k}={v}' for k, v in sorted(sanitize_env(env).items()))}"
         )
 
+        # ray >= 2.55 (ray-project/ray#61029) requires the vLLM driver's
+        # ray.init() to discover a locally visible raylet. The ray-head
+        # sidecar keeps the raylet in a separate PID namespace, so join both
+        # containers to the pause container's shared PID namespace; the
+        # driver's psutil scan then sees the sidecar's raylet. Ascend A5
+        # keeps host_pid's auto-derivation instead: host_pid already exposes
+        # host processes to the driver, and an enabled pid_shared would
+        # suppress that derivation.
+        pid_shared = bool(sidecar_container) and not is_ascend_a5(
+            self._get_selected_gpu_devices()
+        )
+
         workload_plan = WorkloadPlan(
             name=deployment_metadata.name,
             host_network=True,
+            pid_shared=pid_shared,
             # Host IPC only when a shared cache service is attached: its
             # CUDA-IPC transfer path imports the engine's KV buffers by IPC
             # handle. Everything else keeps the private /dev/shm sized by
