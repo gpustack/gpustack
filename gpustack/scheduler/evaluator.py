@@ -1100,6 +1100,94 @@ def _candidate_has_pipeline_parallel(
     return user.tp is None and user.pp is None and user.dp is None
 
 
+async def _load_scoped_inference_backend(
+    session: AsyncSession,
+    backend_name: str,
+    owner_principal_id: Optional[int],
+):
+    """Load an InferenceBackend scoped to Platform and ``owner_principal_id``."""
+    from sqlalchemy import or_
+    from gpustack.schemas.inference_backend import InferenceBackend, VersionConfigDict
+
+    owner_clauses = [InferenceBackend.owner_principal_id.is_(None)]
+    if owner_principal_id is not None:
+        owner_clauses.append(InferenceBackend.owner_principal_id == owner_principal_id)
+    rows = await InferenceBackend.all_by_fields(
+        session,
+        fields={"backend_name": backend_name},
+        extra_conditions=[or_(*owner_clauses)],
+    )
+    platform_row = next((r for r in rows if r.owner_principal_id is None), None)
+    owner_row = (
+        next((r for r in rows if r.owner_principal_id == owner_principal_id), None)
+        if owner_principal_id is not None
+        else None
+    )
+    if owner_row is None:
+        return platform_row
+    if platform_row is None:
+        return owner_row
+
+    merged = owner_row.model_copy()
+    if merged.default_entrypoint is None:
+        merged.default_entrypoint = platform_row.default_entrypoint
+    if merged.default_version is None:
+        merged.default_version = platform_row.default_version
+    merged.version_configs = VersionConfigDict(
+        root={
+            **(
+                platform_row.version_configs.root
+                if platform_row.version_configs
+                else {}
+            ),
+            **(owner_row.version_configs.root if owner_row.version_configs else {}),
+        }
+    )
+    return merged
+
+
+def _resolve_backend_launch_args(
+    backend,
+    version: Optional[str],
+    *,
+    has_explicit_run_command: bool,
+    has_custom_image: bool,
+) -> Tuple[List[str], Optional[str]]:
+    """Extract entrypoint tokens and optional version-config run_command."""
+    entrypoint_args: List[str] = []
+    try:
+        entrypoint = backend.get_container_entrypoint(version)
+    except Exception:
+        entrypoint = None
+    if not entrypoint and getattr(backend, "default_entrypoint", None):
+        try:
+            entrypoint = safe_split(backend.default_entrypoint)
+        except Exception:
+            entrypoint = None
+    if entrypoint:
+        entrypoint_args.extend(entrypoint)
+
+    if has_explicit_run_command or has_custom_image or not version:
+        return entrypoint_args, None
+
+    version_config = None
+    try:
+        version_config, _ = backend.get_version_config(version)
+    except Exception:
+        configs = getattr(backend, "version_configs", None)
+        if configs and getattr(configs, "root", None):
+            version_config = configs.root.get(version)
+
+    # Built-in version configs keep the backend's default startup arguments.
+    if (
+        version_config
+        and version_config.built_in_frameworks is None
+        and version_config.run_command
+    ):
+        return entrypoint_args, version_config.run_command
+    return entrypoint_args, None
+
+
 async def _resolve_placed_launch_extra_args(
     session: Optional[AsyncSession],
     effective: ModelSpecBase,
@@ -1110,25 +1198,29 @@ async def _resolve_placed_launch_extra_args(
     if session is not None:
         backend_name = get_backend(effective)
         if backend_name:
-            from gpustack.schemas.inference_backend import InferenceBackend
-
-            backend = await InferenceBackend.one_by_field(
-                session, "backend_name", backend_name
+            backend = await _load_scoped_inference_backend(
+                session,
+                backend_name,
+                getattr(effective, "owner_principal_id", None),
             )
             if backend is not None:
-                version = getattr(effective, "backend_version", None)
-                entrypoint = backend.get_container_entrypoint(version)
-                if entrypoint:
-                    extra_args.extend(entrypoint)
-                if not run_command:
-                    try:
-                        version_config, _ = backend.get_version_config(version)
-                        if version_config and version_config.run_command:
-                            run_command = version_config.run_command
-                    except Exception:
-                        pass
+                entrypoint_args, fallback_cmd = _resolve_backend_launch_args(
+                    backend,
+                    (getattr(effective, "backend_version", None) or "").strip() or None,
+                    has_explicit_run_command=bool(run_command),
+                    has_custom_image=bool(getattr(effective, "image_name", None)),
+                )
+                extra_args.extend(entrypoint_args)
+                if not run_command and fallback_cmd:
+                    run_command = fallback_cmd
     if run_command:
-        extra_args.extend(safe_split(run_command))
+        try:
+            extra_args.extend(safe_split(run_command))
+        except Exception as e:
+            logger.debug(
+                "vLLM local KV cache: could not tokenize run_command during "
+                f"evaluation: {e}"
+            )
     return extra_args or None
 
 
@@ -1351,14 +1443,13 @@ async def evaluate_environment(
             )
         ]
 
-    if backend == BackendEnum.VLLM:
-        for effective in _cache_evaluation_models(model):
-            if get_backend(effective) == BackendEnum.VLLM:
-                message = evaluate_local_extended_kv_cache(
-                    effective, workers, runner_overrides=runner_overrides
-                )
-                if message:
-                    return False, [message]
+    for effective in _cache_evaluation_models(model):
+        if get_backend(effective) == BackendEnum.VLLM:
+            message = evaluate_local_extended_kv_cache(
+                effective, workers, runner_overrides=runner_overrides
+            )
+            if message:
+                return False, [message]
 
     return True, []
 
