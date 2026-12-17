@@ -4,7 +4,7 @@ GPUStack supports cloud credential management, allowing secure connections to ex
 
 ## Supported Providers
 
-`DigitalOcean` and `SHUIHUA FUTURE` are supported.
+`DigitalOcean`, `SHUIHUA FUTURE` and `Fluence` are supported.
 
 ## Create Cloud Credential
 
@@ -16,6 +16,7 @@ GPUStack supports cloud credential management, allowing secure connections to ex
    - The provider's secret, which is the only credential field either one needs:
      - `DigitalOcean` — `Access Token`, the API token generated on the DigitalOcean `Applications & API` page. The token scope must be `Full Access`.
      - `SHUIHUA FUTURE` — `API Key`, created on the [Shuihua console](https://hub.do.top/cn/signin) and prefixed with `amp_live_`.
+     - `Fluence` — `API Key`, with the `gpu:read` and `gpu:write` scopes.
    - `Description`: Additional information for the cloud credential.
 
 4. Click the `Save` button.
