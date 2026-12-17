@@ -1344,6 +1344,38 @@ async def test_matched_profile_warns_when_explicit_parallelism_exceeds_selected_
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("gpu_count,replicas", [(4, 1), (8, 2)])
+async def test_set_model_gpus_per_replica_combines_run_command_and_backend_parameters(
+    config, gpu_count, replicas
+):
+    """Scheduler width derivation matches Selector when TP/PP span run_command and params."""
+    from gpustack.scheduler.scheduler import set_model_gpus_per_replica
+
+    worker = _make_worker(1, "worker-8x32g", [32 * GiB] * gpu_count)
+    model = _make_model(
+        "black-forest-labs/FLUX.2-dev",
+        [CategoryEnum.IMAGE],
+        backend_parameters=["--omni", "--pipeline-parallel-size=2"],
+        gpu_ids=[f"worker-8x32g:cuda:{i}" for i in range(gpu_count)],
+        replicas=replicas,
+    )
+    model.run_command = "vllm serve {{model_path}} --tensor-parallel-size=2"
+
+    set_model_gpus_per_replica(model, backend_family=BackendEnum.VLLM)
+    assert model.gpu_selector.gpus_per_replica == 4
+
+    _, candidates = await _run_omni_selector(
+        config, model, [worker], weight_vram=40 * GiB
+    )
+    assert len(candidates) == 1
+    assert candidates[0].overcommit is False
+    assert len(candidates[0].gpu_indexes) == 4
+    assert all(
+        v == 10 * GiB for v in candidates[0].computed_resource_claim.vram.values()
+    )
+
+
+@pytest.mark.asyncio
 async def test_non_device_stage_override_on_flux_preserves_tp2_and_diffusion_sizing(
     config,
 ):

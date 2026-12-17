@@ -18,6 +18,7 @@ from gpustack.policies.omni_profiles import (
     ResolvedOmniMemoryPlan,
     has_unmodeled_omni_config,
     match_omni_profile,
+    parse_explicit_omni_parallelism,
     resolve_omni_memory_plan,
     resolve_omni_platform,
     resolve_worker_omni_platform,
@@ -43,7 +44,6 @@ from gpustack.schemas.models import (
 from gpustack.schemas.workers import Worker
 from gpustack.utils.inference_backend import ScopedBackendFamilies
 from gpustack.utils.unit import byte_to_gib
-from gpustack.utils.vllm_topology import parse_user_parallelism
 
 logger = logging.getLogger(__name__)
 
@@ -95,7 +95,7 @@ class VLLMOmniResourceFitSelector(CustomBackendResourceFitSelector):
             world_size,
             model_shards,
             weight_replicas,
-        ) = self._parse_explicit_parallelism(declared_args)
+        ) = parse_explicit_omni_parallelism(declared_args)
         # Flat world_size applies to unmatched open-topology deployments only;
         # explicit DP/PCP weight replication still prevents dividing full-copy
         # weights across replicas even when stage devices are explicitly pinned.
@@ -108,34 +108,6 @@ class VLLMOmniResourceFitSelector(CustomBackendResourceFitSelector):
         self._model_index: Optional[Dict[str, Any]] = None
         self._plans_by_platform: Dict[str, ResolvedOmniMemoryPlan] = {}
         self._default_plan: Optional[ResolvedOmniMemoryPlan] = None
-
-    @staticmethod
-    def _parse_explicit_parallelism(
-        declared_args: List[str],
-    ) -> Tuple[Optional[int], Optional[int], int]:
-        """Parse and validate explicit flat parallelism from combined launch args."""
-        parallelism = parse_user_parallelism(declared_args, last_wins=True)
-        for name, value in (
-            ("tensor-parallel-size", parallelism.tp),
-            ("pipeline-parallel-size", parallelism.pp),
-            ("prefill-context-parallel-size", parallelism.pcp),
-            ("data-parallel-size", parallelism.dp),
-            ("data-parallel-size-local", parallelism.dpl),
-        ):
-            if value is not None and value <= 0:
-                raise ValueError(f"vLLM: --{name} {value} must be positive.")
-
-        has_explicit = any(
-            v is not None
-            for v in (parallelism.tp, parallelism.pp, parallelism.dp, parallelism.pcp)
-        )
-        if not has_explicit:
-            return None, None, 1
-
-        model_shards = (parallelism.tp or 1) * (parallelism.pp or 1)
-        weight_replicas = (parallelism.dp or 1) * (parallelism.pcp or 1)
-        world_size = model_shards * weight_replicas
-        return world_size, model_shards, weight_replicas
 
     async def _load_omni_metadata(self, workers: List[Worker]) -> None:
         self._pretrained_config = None
