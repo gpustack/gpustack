@@ -786,6 +786,7 @@ async def release_rollup_lock(lock_connection: Optional[AsyncConnection]) -> Non
     """Release the MySQL named lock and retire its connection."""
     if lock_connection is None:
         return
+    returned = False
     try:
         result = await lock_connection.execute(
             text("SELECT RELEASE_LOCK(:name)"), {"name": _ROLLUP_LOCK_NAME}
@@ -796,13 +797,17 @@ async def release_rollup_lock(lock_connection: Optional[AsyncConnection]) -> Non
             # every flush.
             await lock_connection.commit()
             await lock_connection.close()
-            return
+            returned = True
     except Exception:
         logger.debug("Failed to release the rollup write lock", exc_info=True)
-    # The lock is still held or unknown: closing releases it, and the
-    # connection never returns to the pool holding it.
-    await lock_connection.invalidate()
-    await lock_connection.close()
+    finally:
+        # The lock is still held or unknown -- or a cancellation landed in
+        # the middle, which does not go through ``except Exception``: closing
+        # ends the lock, and the connection never returns to the pool
+        # holding it.
+        if not returned:
+            await lock_connection.invalidate()
+            await lock_connection.close()
 
 
 def _flush_session(rollup_lock: Optional[AsyncConnection]):

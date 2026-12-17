@@ -187,6 +187,13 @@ server:
     enabled: false
     replicas: 1
     port: 30081
+    # Files the ingest pod may need that the image does not carry, e.g. a CA
+    # bundle for an external database: `extraVolumes` as for the server pod,
+    # `extraVolumeMounts` where to mount them. The server's TLS settings do
+    # not reach this pod -- it serves plain HTTP -- so its own mounts are not
+    # needed here.
+    extraVolumes: []
+    extraVolumeMounts: []
     # The service parses reports and writes them to the database every few
     # seconds; it carries no request path. Sized for that, not for inference.
     resources:

@@ -24,6 +24,8 @@ from gpustack.api.auth import (
 )
 from gpustack.config.config import Config
 from gpustack.schemas.config import GatewayModeEnum
+from gpustack.utils.network import is_ipaddress
+from urllib.parse import urlsplit
 from gpustack import envs
 from gpustack.gateway import client as gw_client
 from gpustack.gateway.client import (
@@ -167,28 +169,37 @@ USAGE_INGEST_REGISTRY_NAME = "gpustack-usage"
 def get_usage_ingest_registry(cfg: Config) -> McpBridgeRegistry:
     """The usage-ingest service as an Higress registry.
 
-    Same typing rule as :func:`get_gpustack_higress_registry`: a ``static``
-    registry only works with an ``ip:port`` domain -- Higress rejects a
-    hostname there and every report fails to dispatch -- so the embedded
-    gateway's loopback sibling is static, and a separately deployed ingest
-    service is a ``dns`` registry whose real port is the registry's port.
+    Typed by the shape of the address, the same rule as the redis registry
+    (:func:`_redis_registry_from_parsed`) and the ``gpustack`` one: an IP
+    host is ``static`` -- Higress resolves it without DNS and the cluster
+    listens on 80, the real address being the domain's ``host:port`` -- and
+    a hostname is ``dns``, with the real port as the registry's port. A
+    hostname in a static registry is rejected and every report fails to
+    dispatch, so the mode is not what decides this.
     """
     endpoint = cfg.usage_ingest_endpoint()
-    if cfg.gateway_mode == GatewayModeEnum.embedded:
+    parsed = urlsplit("//" + endpoint)
+    host = parsed.hostname or endpoint
+    port = parsed.port or cfg.usage_ingest_port
+    if is_ipaddress(host):
+        if ":" in host:
+            # An IPv6 literal: urlsplit strips the brackets, but the
+            # host:port domain needs them back to tell the literal apart
+            # from the port.
+            host = f"[{host}]"
         return McpBridgeRegistry(
             type="static",
             name=USAGE_INGEST_REGISTRY_NAME,
             port=mcp_registry_port,
             protocol="http",
-            domain=endpoint,
+            domain=f"{host}:{port}",
         )
-    host, _, port = endpoint.rpartition(":")
     return McpBridgeRegistry(
         type="dns",
         name=USAGE_INGEST_REGISTRY_NAME,
-        port=int(port) if port.isdigit() else cfg.usage_ingest_port,
+        port=port,
         protocol="http",
-        domain=host or endpoint,
+        domain=host,
     )
 
 
