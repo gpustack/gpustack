@@ -194,6 +194,9 @@ async def get_benchmarks(
         default=None,
         description="Filter by benchmark state.",
     ),
+    model_id: Annotated[
+        Optional[int], Query(gt=0, description="Filter by model ID.")
+    ] = None,
     model_name: Optional[str] = Query(None, description="Filter by model name."),
     gpu_summary: Optional[str] = Query(None, description="Filter by GPU summary."),
     dataset_name: Optional[str] = Query(None, description="Filter by dataset name."),
@@ -220,6 +223,7 @@ async def get_benchmarks(
         params=params,
         state=state,
         search=search,
+        model_id=model_id,
         model_name=model_name,
         gpu_summary=gpu_summary,
         dataset_name=dataset_name,
@@ -278,6 +282,7 @@ async def _get_benchmarks(  # noqa: C901
     params: BenchmarkListParams,
     search: str = None,
     state: Optional[BenchmarkStateEnum] = None,
+    model_id: Optional[int] = None,
     model_name: Optional[str] = None,
     gpu_summary: Optional[str] = None,
     dataset_name: Optional[str] = None,
@@ -296,6 +301,8 @@ async def _get_benchmarks(  # noqa: C901
 
     if dataset_name:
         fields["dataset_name"] = dataset_name
+    if model_id is not None:
+        fields["model_id"] = model_id
 
     # Exact match, and deliberately in `fields` rather than `extra_conditions`:
     # `fields` is the only one of the two that the `watch` streaming branch
@@ -1432,7 +1439,48 @@ def _validate_benchmark_dataset(benchmark: BenchmarkCreate, model: Model) -> Non
             )
 
 
-async def validate_and_mutate_benchmark_in(  # noqa: C901
+def supports_benchmark(model: Model) -> bool:
+    return not (
+        is_image_or_video_model(model)
+        or is_audio_model(model)
+        or is_embedding_model(model)
+        or is_reranker_model(model)
+    )
+
+
+async def validate_benchmark_plan(
+    session: SessionDep, benchmark_in: BenchmarkCreate, ctx: TenantContext
+) -> tuple[Model, ModelInstance, Optional[str]]:
+    """Resolve the visible target and validate its workload without creating a run."""
+    model = await _resolve_target_model(session, benchmark_in)
+    assert_resource_visible(ctx, model, not_found_message="Model not found")
+    instance = await _resolve_target_endpoint(
+        session, model, benchmark_in.model_instance_name
+    )
+    # Route mode still resolves an instance above: the run has to be recorded
+    # against something, the placement still has to land where the weights are,
+    # and the snapshot still describes the deployment. What changes is only
+    # where the load is SENT, which the runner reads off `target_mode`.
+    route_name = None
+    if benchmark_in.target_mode == BenchmarkTargetModeEnum.ROUTE:
+        # Named by the caller when it had a list to pick from (the form does),
+        # derived when it did not (an API client naming only a model).
+        route_name = (
+            await _resolve_named_route(session, model, benchmark_in.route_name)
+            if benchmark_in.route_name
+            else await _resolve_route_name(session, model)
+        )
+
+    _validate_benchmark_dataset(benchmark_in, model)
+    if not supports_benchmark(model):
+        raise BadRequestException(
+            message=f"Benchmarking is not supported for model type '{model.type.value}'"
+        )
+    _validate_load_config(benchmark_in)
+    return model, instance, route_name
+
+
+async def validate_and_mutate_benchmark_in(
     session: SessionDep,
     benchmark_in: BenchmarkCreate,
     ctx: TenantContext,
@@ -1441,26 +1489,12 @@ async def validate_and_mutate_benchmark_in(  # noqa: C901
 
     mutated = Benchmark(**benchmark_in.model_dump())
     mutated.env = _validate_env(benchmark_in.env)
-    model = await _resolve_target_model(session, benchmark_in)
-    assert_resource_visible(ctx, model, not_found_message="Model not found")
-    instance = await _resolve_target_endpoint(
-        session, model, benchmark_in.model_instance_name
+    model, instance, route_name = await validate_benchmark_plan(
+        session, benchmark_in, ctx
     )
     placement = await _resolve_placement(session, model, instance)
-    # Route mode still resolves an instance above: the run has to be recorded
-    # against something, the placement still has to land where the weights are,
-    # and the snapshot still describes the deployment. What changes is only
-    # where the load is SENT, which the runner reads off `target_mode`.
-    route_name = None
     gateway_url = None
     if mutated.target_mode == BenchmarkTargetModeEnum.ROUTE:
-        # Named by the caller when it had a list to pick from (the form does),
-        # derived when it did not (an API client naming only a model).
-        route_name = (
-            await _resolve_named_route(session, model, benchmark_in.route_name)
-            if benchmark_in.route_name
-            else await _resolve_route_name(session, model)
-        )
         gateway_url = await _resolve_benchmark_gateway_url(
             session, ctx, placement, request
         )
@@ -1471,7 +1505,6 @@ async def validate_and_mutate_benchmark_in(  # noqa: C901
     # value is a request rather than the answer.
     mutated.model_instance_name = instance.name
 
-    _validate_benchmark_dataset(benchmark_in, model)
     mutated.dataset_image = benchmark_in.dataset_image
     if mutated.dataset_name in SYNTHETIC_DATASETS:
         if mutated.dataset_seed is None:
@@ -1481,24 +1514,12 @@ async def validate_and_mutate_benchmark_in(  # noqa: C901
             # An explicit seed with no stated provenance is a pinned one.
             mutated.dataset_seed_random = False
 
-    if (
-        is_image_or_video_model(model)
-        or is_audio_model(model)
-        or is_embedding_model(model)
-        or is_reranker_model(model)
-    ):
-        raise BadRequestException(
-            message=f"Benchmarking is not supported for model type '{model.type.value}'"
-        )
-
     if benchmark_in.request_rate <= 0:
         mutated.request_rate = (
             benchmark_in.total_requests
             if benchmark_in.total_requests is not None
             else 1000
         )  # treat non-positive request_rate as unlimited
-
-    _validate_load_config(benchmark_in)
 
     snapshot = await get_benchmark_snapshot(
         session, instance, model, route_name=route_name

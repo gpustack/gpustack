@@ -35,8 +35,9 @@ class StallPolicy:
     Silence means different things before and after the first response body
     byte, so a single idle value cannot express both: before it, silence is
     indistinguishable from queueing or the prefill of a long prompt; after it, a
-    healthy streaming upstream emits data continuously and a gap of tens of
-    seconds means it is wedged.
+    healthy streaming upstream usually emits data continuously and a long gap
+    often means it is wedged -- unless it is busy generating a tool-call
+    argument, which is why ``idle_timeout`` can be turned off.
 
     The error payloads are supplied by the caller so this package stays free of
     ``gpustack`` imports.
@@ -45,6 +46,8 @@ class StallPolicy:
     # Backstop on the wait for the first body byte of a streaming response.
     ttft_timeout: float
     # Inter-chunk budget, applied only once a streaming response has started.
+    # 0 disables it: an engine may emit nothing while it generates a long
+    # tool-call argument, and only the absolute ceiling then applies.
     idle_timeout: float
     # Absolute ceiling on the whole response, and the only bound that applies
     # while the response head has not arrived yet.
@@ -513,8 +516,11 @@ async def wait_for_complete_response(  # noqa: C901
             budget = None
         elif not headers_sent:
             budget = stall_policy.ttft_timeout
-        else:
+        elif stall_policy.idle_timeout > 0:
             budget = stall_policy.idle_timeout
+        else:
+            # Disabled: the absolute ceiling is the only bound left.
+            budget = None
         remaining = deadline - loop.time()
         if remaining <= 0:
             # A zero or negative budget must not be handed to the reader: some

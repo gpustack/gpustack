@@ -71,7 +71,7 @@ GPUStack 支持通过多种环境变量进行配置。
 | `GPUSTACK_PROXY_TIMEOUT_SECONDS`               | 代理推理请求的绝对最长时限，单位为秒。                                                                                                 | `1800`  | Server & Worker |
 | `GPUSTACK_LOG_STREAM_TIMEOUT_SECONDS` | 实时日志请求到 Worker 的总时长上限（秒），适用于模型实例、Benchmark 和 KV Cache。设为 `0` 可取消总时长上限；长时间无输出的空闲日志流仍受 `GPUSTACK_PROXY_TIMEOUT_SECONDS`（默认 `1800`）空闲超时限制。 | `GPUSTACK_PROXY_TIMEOUT_SECONDS` (默认为 `1800`) | Server |
 | `GPUSTACK_PROXY_TTFT_TIMEOUT_SECONDS`          | 等待流式响应首个数据块的兜底超时时间，单位为秒。由于包含排队和预填充阶段，应设置得足够宽裕。                             | `300`   | Server & Worker |
-| `GPUSTACK_PROXY_STREAM_IDLE_TIMEOUT_SECONDS`   | 流式响应开始后，数据块之间允许的最长间隔，单位为秒。不适用于非流式响应，因为其响应体仅在结束时返回。 | `60`    | Server & Worker |
+| `GPUSTACK_PROXY_STREAM_IDLE_TIMEOUT_SECONDS`   | 流式响应开始后，数据块之间允许的最长间隔，单位为秒。不适用于非流式响应，因为其响应体仅在结束时返回。部分后端在生成长工具调用参数期间不会输出任何数据，因此该值不宜过小；设为 `0` 可关闭此检查，仅保留 `GPUSTACK_PROXY_TIMEOUT_SECONDS` 总超时。 | `300`  | Server & Worker |
 | `GPUSTACK_PROXY_UPSTREAM_IDLE_TIMEOUT_SECONDS` | Higress 上游连接池的空闲超时时间，单位为秒。与请求持续时间无关：它回收空闲连接，不限制单个请求的时长。        | `3`     | Server          |
 | `GPUSTACK_TCP_CONNECTOR_LIMIT`                 | HTTP 客户端 TCP 连接器的连接数限制。                                                                                                                             | `1000`  | Server & Worker |
 | `GPUSTACK_SKIP_RESERVE_EPHEMERAL_PORTS` | 启动时不再将 GPUStack 配置的端口范围写入 `/proc/sys/net/ipv4/ip_local_reserved_ports`。适用于主机已自行管理端口保留，或保留这些范围会耗尽临时端口池的情况。 | `false` | Worker |
@@ -122,6 +122,9 @@ TLS 协议版本配置会写入 `GPUSTACK_GATEWAY_MIRROR_INGRESS_NAME` 指定的
 | `GPUSTACK_TRACE_ADVERTISE_ENDPOINT` | 新生成的 Worker 注册命令中使用的外部 OTLP/gRPC 接收端地址，格式为 `host:port`。启用 Server 追踪写入 API 时（包括使用内置 Tempo 时），GPUStack 会忽略此设置。 | — | Server |
 | `GPUSTACK_TRACE_QUERY_URL` | 部署详情查询 Trace 使用的 Tempo HTTP(S) 基础 URL。 | — | Server |
 | `GPUSTACK_LOG_OTLP_ENDPOINT` | 完整的 OTLP/HTTP 日志写入 URL，例如 `http://<collector-host>:4318/v1/logs`。设置后启用结构化日志上报。 | — | Server & Worker |
+| `GPUSTACK_LOG_QUERY_URL` | 通过 `GET /v2/system/logs` 与 `query_system_logs` 助手/MCP 工具查询已导出平台日志所使用的 Loki HTTP(S) 基础 URL。参见[系统健康与导出日志查询](user-guide/observability.md#system-health-and-exported-log-queries)。 | — | Server |
+| `GPUSTACK_LOG_QUERY_AUTHORIZATION` | HTTPS Loki 日志查询使用的 `Authorization` 请求头值。要求 `GPUSTACK_LOG_QUERY_URL` 使用 `https://`。 | — | Server |
+| `GPUSTACK_LOG_QUERY_CA_FILE` | 验证 HTTPS Loki 日志查询所使用的自定义 CA 证书包路径。要求 `GPUSTACK_LOG_QUERY_URL` 使用 `https://`。 | — | Server |
 | `GPUSTACK_LOG_REDACT_PATTERNS` | 由非空 RE2 正则表达式组成的 JSON 数组，用于掩码上报日志中的匹配内容。参见[对上报日志脱敏](user-guide/observability.md#redact-exported-logs)。 | `[]` | Server & Worker |
 
 ### 追踪存储配置 { #trace-storage-configuration }

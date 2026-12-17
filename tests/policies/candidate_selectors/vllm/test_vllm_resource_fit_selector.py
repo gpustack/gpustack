@@ -2251,9 +2251,8 @@ async def test_lora_vram_claim_in_output_schedule_msg(config):
 @pytest.mark.asyncio
 async def test_a_shared_kv_cache_books_no_host_ram(config):
     """`ram_ratio` sizes the cache the engine offloads into host memory, and a
-    shared deployment has none — the cache service holds it, and
-    `_set_lmcache_env` returns before it ever sets
-    `LMCACHE_MAX_LOCAL_CPU_SIZE`. Booked anyway, and with the field defaulting
+    shared deployment has none — the cache service holds it, and `vllm.py`
+    never injects `cpu_bytes_to_use_per_rank`. Booked anyway, and with the field defaulting
     to 1.2, a deployment whose author only picked a cache service reserved
     1.2x its VRAM claim of memory no process would take.
 

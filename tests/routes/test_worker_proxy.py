@@ -134,6 +134,86 @@ class TestStreamBody:
         assert chunks == [b"data: a\n\n", b"data: b\n\n", b"data: [DONE]\n\n"]
 
     @pytest.mark.asyncio
+    async def test_zero_idle_budget_waits_out_a_long_pause(self):
+        """An engine can stay silent while it generates a long tool-call
+        argument; 0 disables the budget and the pause must not end the stream."""
+        for disabled in (0, None):
+            chunks = await _collect(
+                worker_proxy._stream_body(
+                    ScriptedBody(
+                        [
+                            (SLOW_GENERATION, b"data: b\n\n"),
+                            (0, b"data: [DONE]\n\n"),
+                        ]
+                    ),
+                    b"data: a\n\n",
+                    disabled,
+                )
+            )
+            assert chunks == [
+                b"data: a\n\n",
+                b"data: b\n\n",
+                b"data: [DONE]\n\n",
+            ]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("idle_timeout", "steps", "reported"),
+        [
+            # The gap outlasted the inter-chunk budget: a genuine stall, and the
+            # budget is the only thing that could have expired.
+            (
+                IDLE_TIMEOUT,
+                [(0.5, asyncio.TimeoutError())],
+                "stopped sending data for 0.2s",
+            ),
+            # The request-wide ceiling expired with most of the budget still
+            # unspent, so the stream must not be reported as an idle gap.
+            (
+                IDLE_TIMEOUT,
+                [(0, asyncio.TimeoutError())],
+                "exceeded the 1800s request timeout",
+            ),
+            # A disabled budget leaves the ceiling as the only bound.
+            (0, [(0, asyncio.TimeoutError())], "exceeded the 1800s request timeout"),
+        ],
+    )
+    async def test_timeout_log_names_the_budget_that_expired(
+        self, caplog, monkeypatch, idle_timeout, steps, reported
+    ):
+        """A timeout is attributed to the budget that actually ran out: both
+        bounds surface as a plain TimeoutError from the read, so reporting the
+        idle duration whenever one arrives describes a slow response as a stall."""
+        monkeypatch.setattr(envs, "PROXY_TIMEOUT", 1800)
+        caplog.clear()
+        chunks = await _collect(
+            worker_proxy._stream_body(ScriptedBody(steps), b"data: a\n\n", idle_timeout)
+        )
+        assert chunks == [b"data: a\n\n", stall_error_sse()]
+        (record,) = (
+            record for record in caplog.records if "mid-stream" in record.getMessage()
+        )
+        assert reported in record.getMessage()
+
+    @pytest.mark.asyncio
+    async def test_non_streaming_timeout_breaks_the_connection(
+        self, caplog, monkeypatch
+    ):
+        """A half-delivered JSON body cannot carry an error frame: appending one
+        leaves the client with corrupt JSON instead of a failed request."""
+        monkeypatch.setattr(envs, "PROXY_TIMEOUT", 1800)
+        caplog.clear()
+        stream = worker_proxy._stream_body(
+            ScriptedBody([(0, asyncio.TimeoutError())]), b'{"id":"x', None
+        )
+        with pytest.raises((asyncio.TimeoutError, TimeoutError)):
+            await _collect(stream)
+        (record,) = (
+            record for record in caplog.records if "mid-response" in record.getMessage()
+        )
+        assert "exceeded the 1800s request timeout" in record.getMessage()
+
+    @pytest.mark.asyncio
     async def test_non_streaming_body_is_not_bound_by_idle_budget(self):
         chunks = await _collect(
             worker_proxy._stream_body(
@@ -442,6 +522,31 @@ async def test_stall_mid_stream_ends_stream_with_error_event(tight_budgets):
     body = resp.content
     assert body.startswith(b"data: one\n\ndata: two\n\n")
     assert body.endswith(stall_error_sse())
+
+
+@pytest.mark.asyncio
+async def test_request_ceiling_is_not_reported_as_an_idle_gap(monkeypatch, caplog):
+    """The request-wide ceiling arrives as the same plain TimeoutError the
+    inter-chunk budget does, so an upstream that outlived the ceiling while well
+    inside its budget must be logged as a request timeout, not as a gap of the
+    full budget duration."""
+    monkeypatch.setattr(envs, "PROXY_TTFT_TIMEOUT", TTFT_TIMEOUT)
+    monkeypatch.setattr(envs, "PROXY_STREAM_IDLE_TIMEOUT", 10)
+    monkeypatch.setattr(envs, "PROXY_TIMEOUT", 0.4)
+
+    async def handler(request):
+        return await _sse_response(request, [b"data: one\n\n"], stall_after=True)
+
+    async with _fake_inference_server(handler) as port:
+        async with _worker_client(port) as (client, _):
+            resp = await client.post("/v1/chat/completions", json={"stream": True})
+
+    assert resp.status_code == 200
+    assert resp.content.endswith(stall_error_sse())
+    (record,) = (
+        record for record in caplog.records if "mid-stream" in record.getMessage()
+    )
+    assert "exceeded the 0.4s request timeout" in record.getMessage()
 
 
 @pytest.mark.asyncio

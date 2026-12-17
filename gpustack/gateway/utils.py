@@ -1791,6 +1791,7 @@ async def ensure_fallback_filter(
     ingress_name: str,
     namespace: str,
     networking_istio_api: NetworkingIstioIoV1Alpha3Api,
+    fallback_status_codes: Optional[List[str]] = None,
 ):
     """Ensure the per-route fallback redirect EnvoyFilter of the legacy
     (non-LB) fallback path, named after the route itself.
@@ -1828,6 +1829,7 @@ async def ensure_fallback_filter(
         extra_req_headers={
             gpustack_fallback_path_header: f'%REQ({gpustack_original_path_header.upper()})%'
         },
+        fallback_status_codes=fallback_status_codes,
     )
     if existing_filter is None:
         await networking_istio_api.create_envoyfilter(

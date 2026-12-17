@@ -1,6 +1,6 @@
 # OTA Content Updates
 
-GPUStack fetches its model catalog, Community Backend Marketplace and built-in backend versions from an official OTA server, so new models and backend versions reach a running GPUStack service without an upgrade or a restart.
+GPUStack fetches its model catalog, deployment recipes, Community Backend Marketplace and built-in backend versions from an official OTA server, so new models and backend versions reach a running GPUStack service without an upgrade or a restart.
 
 Updates are on by default, and the content comes from a single host, `https://ota.gpustack.ai/latest`. If your GPUStack service runs in a restricted network, allowing that one host is enough. You can also switch to a file you maintain yourself that is reachable from that network. A third option is to host your own copy of the OTA server and point GPUStack at it at startup with `--ota-server-url`. All three kinds of content still update automatically, they just read from your copy. See [start](../cli-reference/start.md).
 
@@ -10,11 +10,11 @@ Sources are configured on the page that serves the content. The catalog is on th
 
 | Content | What the OTA server publishes |
 | --- | --- |
-| Model catalog | New and revised catalog entries |
+| Model catalog | New and revised catalog entries and a separate `model-recipes.yaml` document |
 | Community Backend Marketplace | New and revised community backend definitions |
 | Built-in backend versions | New versions, and their images, for built-in backends such as vLLM and SGLang |
 
-Each kind is served by one **source** at a time, and one source file carries all of that content. On save it replaces what that kind currently serves instead of adding to it, so any entry missing from the new file is taken out of service with it.
+A custom **source** normally replaces the corresponding content. A model catalog can also include platform entries or use the platform’s deployment recipes.
 
 | Source | Serves | Auto-updates |
 | --- | --- | --- |
@@ -22,7 +22,7 @@ Each kind is served by one **source** at a time, and one source file carries all
 | `Yaml File` | A file you paste in. Model catalog only. | No |
 | `Embedded` | Only what this release was packaged with. No network access. | No |
 
-Leave a source empty and that kind keeps following the OTA server, tagged `Official` in the UI. Once you configure a URL or a Yaml file of your own, that kind stops following the OTA server and uses what you provide.
+Leave a source empty and that kind keeps following the OTA server, tagged `Official` in the UI. For the model catalog, GPUStack keeps checking the official source if your catalog sets `include_platform_entries: true` or omits `recipes`. The catalog and recipe documents update independently. To replace both, leave `include_platform_entries` off and supply `recipes` (an empty list disables platform recipes). To stop all OTA network requests, select **Embedded** for every content source.
 
 A `Source URL` of your own has to meet these conditions:
 

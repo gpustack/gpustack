@@ -59,14 +59,28 @@ def vllm_executor_parameter(
 
 def model_executor_backend(model: ModelSpecBase) -> ExecutorBackend:
     """Choose the distributed launcher for a model using vLLM."""
-    explicit = vllm_executor_parameter(model.backend_parameters)
+    return vllm_executor_backend(
+        model.backend_parameters,
+        getattr(model, "backend", None),
+        getattr(model, "backend_version", None),
+        getattr(model, "image_name", None),
+    )
+
+
+def vllm_executor_backend(
+    parameters: Optional[List[str]],
+    backend: Optional[str],
+    backend_version: Optional[str],
+    image_name: Optional[str],
+) -> ExecutorBackend:
+    """Use the same launcher for resolved command parameters and stored models."""
+    explicit = vllm_executor_parameter(parameters)
     if explicit is not None:
         return "mp" if explicit == "mp" else "ray"
-    backend = getattr(model, "backend", None)
     if backend and backend != BackendEnum.VLLM:
         # Independent backend definitions select their own runtime image.
         return "mp"
-    return resolve_executor_backend(None, model.backend_version, model.image_name)
+    return resolve_executor_backend(None, backend_version, image_name)
 
 
 def manual_dp_enabled(env: Optional[Dict[str, str]]) -> bool:

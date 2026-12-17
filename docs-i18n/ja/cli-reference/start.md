@@ -126,6 +126,8 @@ gpustack start [OPTIONS]
 | `--gateway-concurrency` 値                    | `16`                                             | 組み込みゲートウェイの同時接続数。 |
 | `--disable-builtin-observability`                | `False`                                          | 組み込みGrafanaおよびPrometheusサービスを無効にします。 |
 | `--trace-query-url` value | (空) | デプロイの詳細画面から Tempo に問い合わせるための HTTP(S) ベース URL。 |
+| `--log-query-url` 値 | （空） | `/v2/system/logs` およびプラットフォーム診断ツール経由でエクスポート済みシステムログを検索するための Loki の HTTP(S) ベース URL。HTTPS 認証には `GPUSTACK_LOG_QUERY_AUTHORIZATION` を設定します。 |
+| `--log-query-ca-file` 値 | （空） | HTTPS での Loki クエリーに使用するカスタム CA バンドルのパス（`--log-query-url` は `https://` である必要があります）。 |
 | `--builtin-prometheus-port` 値                | `19090`                                          | 組み込みPrometheusサービスのポート。 |
 | `--builtin-grafana-port` 値                   | `13000`                                          | 組み込みGrafanaサービスのポート。 |
 | `--prometheus-url` 値                         | （空）                                          | クエリー先となる外部PrometheusのベースURL。未設定の場合、有効になっていれば組み込みPrometheusを使用します。可観測性を独自のスタックに委譲する構成でも、メトリクスに依存する機能（モデルとPDのダッシュボード、帯域幅のセルフチェック）を動作させるために設定します。 |

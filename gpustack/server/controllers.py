@@ -130,6 +130,8 @@ from gpustack.schemas.links import (
 from gpustack.utils.lora_model_source import (
     lora_entry_to_model_source,
     lora_route_name_for,
+    lora_source_matches_base_model,
+    normalize_local_path,
     normalized_lora_list,
     model_base_descriptor,
 )
@@ -208,6 +210,14 @@ from gpustack.schemas.inference_backend_source import (
     reconcile_backend,
 )
 from gpustack.server.catalog import read_builtin_catalog_text
+from gpustack.server.catalog_recipes import (
+    NO_RECIPES,
+    catalog_source_contents,
+    inline_recipe_fields,
+    read_packaged_recipes,
+    recipe_fields,
+    reconcile_recipe_entries,
+)
 from gpustack.schemas.source import SourceTypeEnum
 from gpustack.server.sources.core import gather_and_merge, sha256_of
 from gpustack.server.bus import (
@@ -3383,20 +3393,26 @@ def _instance_model_files_complete(
         return False
 
     existing = instance.model_files or []
-    if any(f.state == ModelFileStateEnum.ERROR for f in existing):
+    # Re-enter acquisition to retry failed downloads and repair self-marked
+    # local base files, even when the instance already links every file.
+    if any(
+        file.state == ModelFileStateEnum.ERROR
+        or _is_self_marked_local_base(file, instance)
+        for file in existing
+    ):
         return False
 
-    # Primary model files: each worker should have a non-LoRA file
-    primary_worker_ids = {f.worker_id for f in existing if not f.is_lora}
+    primary_files = [
+        file for file in existing if _is_primary_instance_model_file(file, instance)
+    ]
+    primary_worker_ids = {file.worker_id for file in primary_files}
     if not all(wid in primary_worker_ids for wid in worker_ids):
         return False
 
     # LoRA files: each LoRA entry × each worker should have a file
     expected_lora_count = len(normalized_lora_list(model)) if model else 0
-    if expected_lora_count > 0:
-        lora_files = [f for f in existing if f.is_lora]
-        if len(lora_files) < expected_lora_count * len(worker_ids):
-            return False
+    if len(existing) - len(primary_files) < expected_lora_count * len(worker_ids):
+        return False
 
     # Draft model files
     if instance.draft_model_source:
@@ -3448,18 +3464,83 @@ async def _link_instance_draft_model_files(
             )
 
 
-def _is_primary_instance_model_file(
-    file: ModelFile, instance: ModelInstance, is_draft_model: bool
+def _is_self_marked_local_base(file: ModelFile, instance: ModelInstance) -> bool:
+    if not (file.is_lora and file.source == instance.source == SourceEnum.LOCAL_PATH):
+        return False
+    path = normalize_local_path(instance.local_path)
+    return (
+        path is not None
+        and path == normalize_local_path(file.local_path)
+        and path == normalize_local_path(file.base_model)
+    )
+
+
+def _matching_resolved_path(paths: Iterable[str], preferred_path: str) -> Optional[str]:
+    """Return an exact path match, or the first POSIX-equivalent path."""
+    normalized = normalize_local_path(preferred_path)
+    equivalent = None
+    for path in paths:
+        if path == preferred_path:
+            return path
+        if equivalent is None and normalize_local_path(path) == normalized:
+            equivalent = path
+    return equivalent
+
+
+def _is_primary_instance_model_file(file: ModelFile, instance: ModelInstance) -> bool:
+    if not file.is_lora or _is_self_marked_local_base(file, instance):
+        return True
+    if instance.source != SourceEnum.LOCAL_PATH or not instance.local_path:
+        return False
+
+    paths = file.resolved_paths or []
+    if file.source == SourceEnum.LOCAL_PATH:
+        return instance.local_path in paths
+
+    # A remote cache row can report an equivalent path after downloading.
+    # Its shared LoRA metadata does not determine its role for this instance.
+    return _matching_resolved_path(paths, instance.local_path) is not None
+
+
+def _instance_lora_source(
+    entry: LoraListEntry, instance: ModelInstance, primary_files: Sequence[ModelFile]
+) -> ModelSource:
+    source = lora_entry_to_model_source(entry)
+    if lora_source_matches_base_model(source, instance) or any(
+        lora_source_matches_base_model(source, file) for file in primary_files
+    ):
+        raise ValueError("matches the base model source")
+    return source
+
+
+def _lora_file_matches_base_model(
+    file: ModelFile, instance: ModelInstance, primary_files: Sequence[ModelFile]
 ) -> bool:
-    if is_draft_model:
-        return False
-    if file.is_lora:
-        return False
-    return True
+    paths = {normalize_local_path(path) for path in file.resolved_paths or [] if path}
+    if (
+        instance.source == SourceEnum.LOCAL_PATH
+        and instance.local_path
+        and normalize_local_path(instance.local_path) in paths
+    ):
+        return True
+    return any(
+        (file.id is not None and file.id == primary.id)
+        or (
+            file.worker_id == primary.worker_id
+            and any(
+                normalize_local_path(path) in paths
+                for path in primary.resolved_paths or []
+            )
+        )
+        for primary in primary_files
+    )
 
 
 async def get_or_create_lora_model_files_for_instance(
-    session: AsyncSession, instance: ModelInstance, model: Model
+    session: AsyncSession,
+    instance: ModelInstance,
+    model: Model,
+    primary_files: Sequence[ModelFile],
 ) -> List[ModelFile]:
     """Ensure ModelFile rows exist for model.lora_list on the instance's workers (same session as caller)."""
     entries = normalized_lora_list(model)
@@ -3473,7 +3554,7 @@ async def get_or_create_lora_model_files_for_instance(
 
     for entry in entries:
         try:
-            lora_src = lora_entry_to_model_source(entry)
+            lora_src = _instance_lora_source(entry, instance, primary_files)
         except ValueError as e:
             logger.warning(
                 "Skip invalid LoRA entry %r for instance %s; ModelFile will not be created: %s",
@@ -3487,17 +3568,24 @@ async def get_or_create_lora_model_files_for_instance(
             lora_src.model_source_index
         )
         existing_list = existing_list or []
+        if any(
+            _lora_file_matches_base_model(file, instance, primary_files)
+            for file in existing_list
+            if file.worker_id in worker_ids
+        ):
+            logger.warning(
+                "Skip LoRA %r for instance %s: resolves to the base model path",
+                entry.lora_name,
+                instance.name,
+            )
+            continue
         for worker_id in worker_ids:
-            hit = next((f for f in existing_list if f.worker_id == worker_id), None)
-            if hit:
-                if not hit.is_lora:
-                    hit.is_lora = True
-                if hit.base_model != base_desc:
-                    hit.base_model = base_desc
-                    await hit.update(session, auto_commit=False)
-                if hit.id is not None and hit.id not in seen_ids:
-                    out.append(hit)
-                    seen_ids.add(hit.id)
+            file = next((f for f in existing_list if f.worker_id == worker_id), None)
+            if file:
+                if not file.is_lora or file.base_model != base_desc:
+                    file.is_lora = True
+                    file.base_model = base_desc
+                    await file.update(session, auto_commit=False)
             else:
                 cluster_id, owner_principal_id = worker_scopes.get(
                     worker_id, (None, None)
@@ -3517,11 +3605,10 @@ async def get_or_create_lora_model_files_for_instance(
                     cluster_id=cluster_id,
                     owner_principal_id=owner_principal_id,
                 )
-                created = await ModelFile.create(session, nf, auto_commit=False)
-                mf = created or nf
-                if mf.id is not None and mf.id not in seen_ids:
-                    out.append(mf)
-                    seen_ids.add(mf.id)
+                file = await ModelFile.create(session, nf, auto_commit=False) or nf
+            if file.id is not None and file.id not in seen_ids:
+                out.append(file)
+                seen_ids.add(file.id)
     return out
 
 
@@ -3584,6 +3671,12 @@ async def ensure_instance_model_file(session: AsyncSession, instance: ModelInsta
         )
     else:
         model_files = await get_or_create_model_files_for_instance(session, instance)
+        for file in model_files:
+            # A local base file marked as its own adapter has no valid LoRA role.
+            if _is_self_marked_local_base(file, instance):
+                await file.update(
+                    session, {"is_lora": False, "base_model": None}, auto_commit=False
+                )
     draft_model_files = []
     if not tokenizer_only and instance.draft_model_source:
         draft_model_files = await get_or_create_model_files_for_instance(
@@ -3592,7 +3685,7 @@ async def ensure_instance_model_file(session: AsyncSession, instance: ModelInsta
     lora_model_files: List[ModelFile] = []
     if not tokenizer_only and model:
         lora_model_files = await get_or_create_lora_model_files_for_instance(
-            session, instance, model
+            session, instance, model, model_files
         )
 
     for model_file in model_files + draft_model_files + lora_model_files:
@@ -6866,12 +6959,24 @@ class CatalogSourceController:
     async def _reconcile(self):
         try:
             async with async_session() as session:
-                await gather_and_merge(session, CatalogSource, reconcile_catalog)
+                # Ordered as every kind is, but with the platform's catalog
+                # beneath an admin's that includes its entries.
+                contents = await catalog_source_contents(
+                    await CatalogSource.all(session)
+                )
+                await reconcile_catalog(session, contents)
         except Exception as e:
             logger.error(f"Failed to reconcile catalog model entries: {e}")
+        try:
+            async with async_session() as session:
+                await reconcile_recipe_entries(session)
+        except Exception as e:
+            logger.error(f"Failed to reconcile deployment recipes: {e}")
 
     async def _seed_builtin_source(self):
-        """Upsert the BUILTIN CatalogSource from the packaged catalog.
+        """Upsert the BUILTIN CatalogSource from the packaged catalog and the
+        packaged recipe document beside it — or the recipes a catalog file the
+        server is configured with lists itself.
 
         The content is refreshed to the newest packaged catalog on every start
         (so a GPUStack upgrade ships it), while the user's ``enabled`` toggle on
@@ -6885,12 +6990,27 @@ class CatalogSourceController:
         except Exception as e:
             logger.error(f"Failed to seed built-in catalog source: {e}")
             return
+        try:
+            recipes = await inline_recipe_fields(content)
+            if recipes["recipe_content"] is None:
+                recipes = recipe_fields(await asyncio.to_thread(read_packaged_recipes))
+        except Exception as e:
+            # The catalog still seeds and keeps the recipes it had; seeded for
+            # the first time, it has none, and its models deploy without.
+            logger.error(f"Failed to read the built-in deployment recipes: {e}")
+            recipes = None
 
         content_hash = sha256_of(content)
         async with async_session() as session:
             existing = await CatalogSource.one_by_field(
                 session, "name", BUILTIN_CATALOG_SOURCE_NAME
             )
+            if recipes is None:
+                recipes = (
+                    {k: getattr(existing, k) for k in NO_RECIPES}
+                    if existing
+                    else dict(NO_RECIPES)
+                )
             if existing:
                 # Skip the write (and its UPDATED event → redundant reconcile)
                 # when a restart re-seeds the same packaged content. Judged by
@@ -6898,6 +7018,7 @@ class CatalogSourceController:
                 # "did this change" has one answer everywhere.
                 if (
                     existing.content_hash == content_hash
+                    and existing.recipe_content_hash == recipes["recipe_content_hash"]
                     and existing.source_type == SourceTypeEnum.BUILTIN
                 ):
                     return
@@ -6907,6 +7028,7 @@ class CatalogSourceController:
                         "content": content,
                         "content_hash": content_hash,
                         "source_type": SourceTypeEnum.BUILTIN,
+                        **recipes,
                     },
                 )
             else:
@@ -6918,6 +7040,7 @@ class CatalogSourceController:
                         content=content,
                         content_hash=content_hash,
                         enabled=True,
+                        **recipes,
                     ),
                 )
 
@@ -7141,17 +7264,26 @@ def _refresh_instance_download_progress(
 
 
 def _first_resolved_path(
-    files: Optional[List[ModelFile]], *, exclude_lora: bool = False
+    files: Optional[List[ModelFile]], *, preferred_cached_path: Optional[str] = None
 ) -> Optional[str]:
-    """Return the first resolved path among `files`, skipping LoRA files when
-    `exclude_lora` is set. mmproj paths are skipped so a stale or reordered
-    resolved_paths list can never hand the projector to `-m`. None if no file
-    carries a non-mmproj resolved path."""
+    """Choose a non-projector path, honoring an explicit remote cache selection."""
+    if preferred_cached_path:
+        preferred = _matching_resolved_path(
+            (
+                path
+                for file in files or []
+                if file.source != SourceEnum.LOCAL_PATH
+                for path in file.resolved_paths or []
+                if path and not is_mmproj_file(path)
+            ),
+            preferred_cached_path,
+        )
+        if preferred is not None:
+            return preferred
+
     for file in files or []:
-        if exclude_lora and file.is_lora:
-            continue
         for path in file.resolved_paths or []:
-            if not is_mmproj_file(path):
+            if path and not is_mmproj_file(path):
                 return path
     return None
 
@@ -7170,7 +7302,16 @@ async def _promote_to_starting_if_complete(
     # a None snapshot, which crashes the worker on Path(None).
     if not instance.resolved_path:
         instance.resolved_path = _first_resolved_path(
-            instance.model_files, exclude_lora=True
+            [
+                file
+                for file in instance.model_files or []
+                if _is_primary_instance_model_file(file, instance)
+            ],
+            preferred_cached_path=(
+                instance.local_path
+                if instance.source == SourceEnum.LOCAL_PATH
+                else None
+            ),
         )
     lora_skipped = []
     if not any(file.tokenizer_only for file in instance.model_files or []):
@@ -7239,7 +7380,7 @@ async def _sync_main_worker_ready(
     else:
         # Only the primary file owns resolved_path; LoRA files use mounted_loras.
         if (
-            _is_primary_instance_model_file(file, instance, is_draft_model)
+            _is_primary_instance_model_file(file, instance)
             and not instance.resolved_path
         ):
             # _first_resolved_path skips projector files so a file list that
@@ -7247,7 +7388,14 @@ async def _sync_main_worker_ready(
             # Guard on a non-None result: a projector-only file leaves
             # resolved_path unset, and an unconditional need_update would
             # re-run the DB update on every subsequent READY sync.
-            resolved = _first_resolved_path([file])
+            resolved = _first_resolved_path(
+                [file],
+                preferred_cached_path=(
+                    instance.local_path
+                    if instance.source == SourceEnum.LOCAL_PATH
+                    else None
+                ),
+            )
             if resolved:
                 instance.resolved_path = resolved
                 need_update = True
@@ -7407,18 +7555,30 @@ async def _build_mounted_loras_payload(
         return [], []
     out: List[LoraListEntry] = []
     skipped: List[str] = []
+    files = instance.model_files or []
+    primary_files = [
+        file for file in files if _is_primary_instance_model_file(file, instance)
+    ]
     for entry in entries:
         try:
-            src = lora_entry_to_model_source(entry)
+            src = _instance_lora_source(entry, instance, primary_files)
+            candidates = [
+                file
+                for file in files
+                if file.model_source_index == src.model_source_index
+            ]
+            if any(
+                _lora_file_matches_base_model(file, instance, primary_files)
+                for file in candidates
+            ):
+                raise ValueError("resolves to the base model path")
         except ValueError as e:
             msg = f"LoRA {entry.lora_name!r} skipped: {e}"
             logger.warning("%s (instance=%s, entry=%s)", msg, instance.name, entry)
             skipped.append(msg)
             continue
-        for f in instance.model_files or []:
-            if not getattr(f, "is_lora", False):
-                continue
-            if f.model_source_index != src.model_source_index:
+        for f in candidates:
+            if not f.is_lora:
                 continue
             if f.state != ModelFileStateEnum.READY or not f.resolved_paths:
                 continue

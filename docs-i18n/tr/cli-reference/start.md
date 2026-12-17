@@ -71,6 +71,9 @@ gpustack start [OPTIONS]
 | `--database-port` değer                          | `5432`                                           | Yerleşik PostgresSQL veritabanının portu. |
 | `--metrics-port` değer                           | `10161`                                          | Sunucu metriklerinin yayımlanacağı port. |
 | `--disable-metrics`                              | `False`                                          | Sunucu metriklerini devre dışı bırakır. |
+| `--usage-ingest-port` değer                       | `30081`                                          | Ağ geçidi kullanım alma servisinin bağlandığı port. |
+| `--usage-ingest-address` değer                    | (boş)                                            | Alma servisi bu ana makinenin dışında çalıştığında ağ geçidinin kullanım raporlarını gönderdiği `host:port` (örneğin Kubernetes'te bir Service). Belirtilmezse gömülü ağ geçidi için loopback servisi, aksi halde API sunucusu kullanılır. |
+| `--disable-usage-ingest`                         | `False`                                          | Ağ geçidi kullanım raporlarını ayrı bir alma servisi yerine API sunucusunda işler. |
 | `--disable-worker`                               | (boş)                                          | (KULLANIMDAN KALDIRILDI) GPUStack sunucusunun yerleşik worker'ını devre dışı bırakır. Yeni kurulumlarda varsayılan olarak yerleşik worker bulunmaz. Gerekirse '--enable-worker' ile etkinleştirin. İki bayrak da ayarlanmazsa geriye uyumluluk için v2.0.1 öncesindeki eski kurulumlarda yerleşik worker varsayılan olarak etkinleştirilir. |
 | `--enable-worker`                                | `False`                                          | GPUStack sunucusunun yerleşik worker'ını etkinleştirir. |
 | `--bootstrap-password` değer                     | Otomatik oluşturulur.                                  | Varsayılan yönetici kullanıcısının ilk parolası. |
@@ -126,6 +129,8 @@ gpustack start [OPTIONS]
 | `--gateway-concurrency` değer                    | `16`                                             | Yerleşik ağ geçidinin eş zamanlı bağlantı sayısı. |
 | `--disable-builtin-observability`                | `False`                                          | Yerleşik Grafana ve Prometheus servislerini devre dışı bırakır. |
 | `--trace-query-url` value | (boş) | Dağıtım ayrıntılarından Tempo'yu sorgulamak için HTTP(S) temel URL'si. |
+| `--log-query-url` değer | (boş) | `/v2/system/logs` ve platform tanılama araçları üzerinden aktarılan sistem günlüklerini sorgulamak için Loki HTTP(S) temel URL'si. HTTPS kimlik doğrulaması için `GPUSTACK_LOG_QUERY_AUTHORIZATION` ayarlayın. |
+| `--log-query-ca-file` değer | (boş) | HTTPS Loki sorguları için özel CA paketi yolu (`--log-query-url`, `https://` kullanmalıdır). |
 | `--builtin-prometheus-port` değer                | `19090`                                          | Yerleşik Prometheus servisinin portu. |
 | `--builtin-grafana-port` değer                   | `13000`                                          | Yerleşik Grafana servisinin portu. |
 | `--prometheus-url` değer                         | (boş)                                          | Sorgulanacak harici Prometheus'un temel URL'si. Ayarlanmazsa etkin olan yerleşik servis kullanılır. Gözlemlenebilirliği kendi yığınına devreden bir dağıtımda metriklere bağlı özellikleri (model ve PD panoları, bant genişliği öz denetimi) çalışır tutmak için ayarlayın. |

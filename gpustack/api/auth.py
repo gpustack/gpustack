@@ -56,7 +56,7 @@ from gpustack.security import (
 from gpustack.server.cache import delete_cache_by_key
 from gpustack.server.passwords import verify_password
 from gpustack.server.services import APIKeyService, UserService
-from gpustack.extension import Plugin, plugin_needs_instantiation
+from gpustack.extension import Plugin, PluginContext, plugin_needs_instantiation
 from gpustack.websocket_proxy.authenticator import (
     Authenticator as WebsocketAuthenticator,
 )
@@ -285,8 +285,7 @@ async def authenticate_request(
     session: Optional[AsyncSession] = None,
 ) -> User:
     if hasattr(request.state, "user"):
-        user: User = getattr(request.state, "user")
-        return user
+        return request.state.user
     api_key: Optional[ApiKey] = None
     user = None
     error: Optional[HTTPException] = None
@@ -420,6 +419,24 @@ def is_policy_rejection(exc: BaseException) -> bool:
     return getattr(exc, _POLICY_REJECTION_FLAG, False) is True
 
 
+def _get_plugin_contexts(request: Request) -> Optional[Dict[str, PluginContext]]:
+    state = getattr(getattr(request, "app", None), "state", None)
+    return getattr(state, "plugin_contexts", None)
+
+
+async def authorize_login(request: Request, session: AsyncSession, user: User) -> None:
+    """Let plugins check the resolved login before group sync and JWT issuance."""
+    if not _get_plugin_contexts(request) or not user.is_active:
+        return
+    request.state.user = user
+    try:
+        await _run_authenticated_hooks(request, session, None)
+    except Exception:
+        if hasattr(request.state, "user"):
+            del request.state.user
+        raise
+
+
 async def _run_authenticated_hooks(
     request: Request, session: AsyncSession, error: Optional[HTTPException]
 ) -> None:
@@ -431,8 +448,7 @@ async def _run_authenticated_hooks(
     already-failed one it is only logged, so it cannot mask the real
     auth error.
     """
-    state = getattr(getattr(request, "app", None), "state", None)
-    contexts = getattr(state, "plugin_contexts", None)
+    contexts = _get_plugin_contexts(request)
     if not contexts:
         return
     for name, ctx in contexts.items():

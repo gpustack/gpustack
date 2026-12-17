@@ -1,19 +1,31 @@
 from contextlib import contextmanager
+import logging
 import os
+from pathlib import Path
+import re
 import threading
-from typing import Dict, Iterable, Iterator, Optional, Set, Tuple, Union
+from typing import Dict, Iterable, Iterator, Mapping, Optional, Set, Tuple, Union
 from uuid import UUID, uuid4
+import psutil
 
 from gpustack_runtime import envs as runtime_envs
 import gpustack_runtime.deployer as runtime_deployer
 from gpustack_runtime.deployer import (
     DockerDeployer,
     KubernetesDeployer,
+    OperationError,
     PodmanDeployer,
+    UnsupportedError,
+    WorkloadStatusStateEnum,
+    list_workloads,
 )
 
 from gpustack.client import ClientSet
-from gpustack.schemas.models import ModelInstance, member_worker_ids
+from gpustack.schemas.models import (
+    ModelInstance,
+    ModelInstanceWorkload,
+    member_worker_ids,
+)
 from gpustack.schemas.port_reservations import PortClaimResult
 from gpustack.utils import network
 from gpustack.utils.model_instance_workers import (
@@ -21,6 +33,8 @@ from gpustack.utils.model_instance_workers import (
     get_model_instance_workloads,
 )
 from gpustack.utils.runtime import is_benchmark_workload, is_cache_service_workload
+
+logger = logging.getLogger(__name__)
 
 _TERMINAL_POD_PHASES = frozenset({"Succeeded", "Failed"})
 _kubernetes_deployer_active = False
@@ -168,6 +182,9 @@ def _collect_kubernetes_runtime_ports(
     own_model_workloads: Optional[Set[str]] = None,
     own_cache_workloads: Optional[Set[str]] = None,
     own_model_restart_count: Optional[int] = None,
+    retiring_workloads: Optional[Mapping[str, Set[str]]] = None,
+    retiring_containers: Optional[Set[str]] = None,
+    live_retiring_workloads: Optional[Set[str]] = None,
 ) -> Tuple[Dict[Tuple[str, str], Set[int]], bool]:
     """Read host ports claimed by non-terminal Kubernetes Pods on this node.
 
@@ -194,6 +211,20 @@ def _collect_kubernetes_runtime_ports(
                 f"Kubernetes workload {getattr(status, 'name', '<unknown>')} "
                 "is missing Pod metadata"
             )
+        if retiring_workloads and _is_retiring_workload(status, retiring_workloads):
+            pod_status = getattr(pod, "status", None)
+            if (
+                live_retiring_workloads is not None
+                and getattr(pod_status, "phase", None) == "Running"
+            ):
+                live_retiring_workloads.add(status.name)
+            if retiring_containers is not None:
+                for container in (
+                    getattr(pod_status, "container_statuses", None) or []
+                ) + (getattr(pod_status, "init_container_statuses", None) or []):
+                    if container.container_id:
+                        retiring_containers.add(container.container_id.split("://")[-1])
+            continue
         if _is_own_runtime_workload(
             status,
             model_instance_id=model_instance_id,
@@ -219,23 +250,104 @@ def _collect_kubernetes_runtime_ports(
     return claimed, pending_cleanup
 
 
+def _is_retiring_workload(status, retiring_workloads: Mapping[str, Set[str]]) -> bool:
+    instance_ids = retiring_workloads.get(status.name)
+    owner = (getattr(status, "labels", None) or {}).get("gpustack.ai/model-instance-id")
+    return (
+        bool(instance_ids)
+        and (owner is None or owner in instance_ids)
+        and not is_cache_service_workload(status)
+        and not is_benchmark_workload(status)
+    )
+
+
+def retiring_listener_ports(
+    container_ids: Set[str], start: int, end: int, *, assigned_ports: Set[int]
+) -> Set[int]:
+    """Find ports whose TCP listeners all belong to the retiring containers."""
+    if not container_ids:
+        return set()
+    owned, unrelated = set(), set()
+    owners = {}
+    try:
+        listeners = psutil.net_connections(kind="tcp")
+    except (psutil.Error, OSError):
+        return set()
+    for listener in listeners:
+        if not listener.laddr or listener.status != psutil.CONN_LISTEN:
+            continue
+        port = listener.laddr.port
+        if not start <= port <= end:
+            continue
+        pid = listener.pid
+        if pid not in owners:
+            owners[pid] = None
+            if pid is not None:
+                try:
+                    cgroup = Path(f"/proc/{pid}/cgroup").read_text()
+                    ids = set(
+                        re.findall(r"(?<![0-9a-f])[0-9a-f]{64}(?![0-9a-f])", cgroup)
+                    )
+                    owners[pid] = bool(ids & container_ids)
+                except OSError:
+                    pass
+        # A host-network Worker may share sockets with a container whose PID
+        # namespace it cannot read. Only a live workload's assigned ports can
+        # supply the missing attribution. A readable cgroup takes precedence.
+        owned_by_retiring = owners[pid]
+        if owned_by_retiring is None:
+            owned_by_retiring = port in assigned_ports
+        (owned if owned_by_retiring else unrelated).add(port)
+    return owned - unrelated
+
+
+def model_instance_listener_ports(
+    instance: ModelInstance, worker_id: int, name: str
+) -> Set[int]:
+    """Return the concrete listener ports assigned to the workload on this worker."""
+    workloads = get_model_instance_workloads(instance, worker_id)
+    if workloads is not None:
+        return {
+            port
+            for item in workloads
+            if item.name == name
+            for port in _managed_workload_listener_ports(item)
+        }
+    if instance.worker_id == worker_id:
+        return set(instance.ports or []) | ({instance.port} if instance.port else set())
+    servers = instance.distributed_servers
+    return {
+        port
+        for subordinate in (servers.subordinate_workers or [] if servers else [])
+        if subordinate.worker_id == worker_id
+        for port in subordinate.ports or []
+    }
+
+
+def _managed_workload_listener_ports(workload: ModelInstanceWorkload) -> Set[int]:
+    ports = {
+        placement.api_port
+        for placement in workload.dp_rank_placements
+        if placement.api_port is not None
+    }
+    if workload.component is not None:
+        ports.update(
+            port
+            for port in (workload.component.api_port, workload.component.metrics_port)
+            if port is not None
+        )
+    return ports
+
+
 def model_instance_ports(instance: ModelInstance, worker_id: int) -> Set[int]:
     """Collect the serving ports and complete bands held on one worker."""
     workloads = get_model_instance_workloads(instance, worker_id)
     if workloads is not None:
         ports = {
-            placement.api_port
+            port
             for item in workloads
-            for placement in item.dp_rank_placements
-            if placement.api_port is not None
+            for port in _managed_workload_listener_ports(item)
         }
-        for item in workloads:
-            if item.component is not None:
-                ports.update(
-                    port
-                    for port in (item.component.api_port, item.component.metrics_port)
-                    if port is not None
-                )
         # A published API band is an explicit pending allocation, including
         # before manifest registration. It is never an inference fallback.
         if workloads or any(
@@ -320,15 +432,22 @@ class WorkerPortReservations:
         self._claim_versions: Dict[int, UUID] = {}
         self._generation = 0
 
-    def local_ports(self, model_instance_id: Optional[int] = None) -> Set[int]:
+    def local_ports(
+        self,
+        model_instance_id: Optional[int] = None,
+        *,
+        retiring_instance_ids: Iterable[int] = (),
+    ) -> Set[int]:
         """Read pending and active local reservations without a server callback."""
+        excluded = set(retiring_instance_ids)
+        excluded.add(model_instance_id)
         with self.lock:
             ports = set()
             for instance_id, owned in self.model_ports.items():
-                if instance_id != model_instance_id:
+                if instance_id not in excluded:
                     ports.update(owned)
             for instance_id, (_, owned) in self.model_claims.items():
-                if instance_id != model_instance_id:
+                if instance_id not in excluded:
                     ports.update(owned)
             for owned in self.cache_ports.values():
                 ports.update(owned)
@@ -495,14 +614,40 @@ class WorkerPortReservations:
         own_model_workloads: Optional[Set[str]] = None,
         own_cache_workloads: Optional[Set[str]] = None,
         own_model_restart_count: Optional[int] = None,
+        retiring_workloads: Optional[Mapping[str, Set[str]]] = None,
+        retiring_containers: Optional[Set[str]] = None,
+        live_retiring_workloads: Optional[Set[str]] = None,
     ) -> Tuple[Set[int], bool]:
         """Read host ports claimed by runtime Pods without holding the lock."""
+        if (
+            retiring_workloads
+            and retiring_containers is not None
+            and not _is_kubernetes_deployer()
+        ):
+            try:
+                statuses = list_workloads()
+            except (OperationError, UnsupportedError):
+                logger.debug(
+                    "Cannot establish ownership of retiring runtime listeners."
+                )
+                statuses = []
+            for status in statuses or []:
+                if _is_retiring_workload(status, retiring_workloads):
+                    retiring_containers.update(op.token for op in status.loggable or [])
+                    if (
+                        live_retiring_workloads is not None
+                        and status.state == WorkloadStatusStateEnum.RUNNING
+                    ):
+                        live_retiring_workloads.add(status.name)
         claimed, pending_cleanup = _collect_kubernetes_runtime_ports(
             model_instance_id=model_instance_id,
             cache_instance_id=cache_instance_id,
             own_model_workloads=own_model_workloads,
             own_cache_workloads=own_cache_workloads,
             own_model_restart_count=own_model_restart_count,
+            retiring_workloads=retiring_workloads,
+            retiring_containers=retiring_containers,
+            live_retiring_workloads=live_retiring_workloads,
         )
         ports: Set[int] = set()
         for owned in claimed.values():

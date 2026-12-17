@@ -96,6 +96,7 @@ from gpustack.utils.vllm_topology import (
     external_lb_fragments,
 )
 from gpustack.utils.model_instance_workers import (
+    INFERENCE_HEALTH_CHECK_FAILED_MESSAGE,
     get_model_instance_worker_match,
     get_model_instance_workloads,
     inference_proxy_unavailable,
@@ -2345,10 +2346,17 @@ async def _locked_reporting_worker(session, ctx):
     return await Worker.one_by_id(session, worker.id, for_update=True, refresh=True)
 
 
-def _worker_readiness_snapshot(report, ctx) -> bool:
+def _worker_health_snapshot(report, ctx) -> bool:
+    """Identify worker health reports that require a locked assignment check."""
     return (
         isinstance(report, ModelInstanceUpdate)
-        and report.state == ModelInstanceStateEnum.RUNNING
+        and (
+            report.state == ModelInstanceStateEnum.RUNNING
+            or (
+                report.state == ModelInstanceStateEnum.ERROR
+                and report.state_message == INFERENCE_HEALTH_CHECK_FAILED_MESSAGE
+            )
+        )
         and get_model_instance_workloads(report) is None
         and ctx.user.kind == PrincipalType.SYSTEM
         and getattr(ctx.user, "worker", None) is not None
@@ -2382,6 +2390,15 @@ def _legacy_snapshot_readiness(instance, update, worker):
     ):
         raise ConflictException(
             message="Readiness report does not match the active assignment"
+        )
+    if update.state == ModelInstanceStateEnum.ERROR and (
+        worker.id != instance.worker_id
+        or instance.state != ModelInstanceStateEnum.RUNNING
+        or instance.draining_since is not None
+        or update.name != instance.name
+    ):
+        raise ConflictException(
+            message="Health probe report does not match the active running instance"
         )
     for key, value in _legacy_readiness_override(
         instance, worker, update.state
@@ -2447,7 +2464,7 @@ def _assert_reporting_worker_bound(ctx, worker, current_worker, model_instance) 
 async def _update_model_instance(session, ctx, id, model_instance_in):
     member_report = isinstance(model_instance_in, ModelInstanceMemberReport)
     stop_report = isinstance(model_instance_in, ModelInstanceStopReport)
-    readiness_snapshot = _worker_readiness_snapshot(model_instance_in, ctx)
+    health_snapshot = _worker_health_snapshot(model_instance_in, ctx)
     cpu_rejection = (
         router_cpu_rejection_message(model_instance_in.state_message)
         if isinstance(model_instance_in, ModelInstanceUpdate)
@@ -2455,7 +2472,7 @@ async def _update_model_instance(session, ctx, id, model_instance_in):
         else None
     )
     worker_report = (
-        member_report or stop_report or readiness_snapshot or cpu_rejection is not None
+        member_report or stop_report or health_snapshot or cpu_rejection is not None
     )
     worker = ctx.user.worker if worker_report else None
     current_worker = (
@@ -2470,7 +2487,7 @@ async def _update_model_instance(session, ctx, id, model_instance_in):
         not_found_message="Model instance not found",
     )
 
-    if member_report or readiness_snapshot:
+    if member_report or health_snapshot:
         # Authentication can precede a concurrent Worker deletion or rebind.
         # The instance lock serializes registration with the deletion guard.
         _assert_reporting_worker_bound(ctx, worker, current_worker, model_instance)
@@ -2518,7 +2535,7 @@ async def _update_model_instance(session, ctx, id, model_instance_in):
                 model_instance, model
             )
         if (
-            readiness_snapshot
+            health_snapshot
             and not legacy
             and get_model_instance_workloads(model_instance) is None
             and model_instance_legacy_stop(model_instance) is None

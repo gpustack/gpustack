@@ -25,6 +25,7 @@ from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from opentelemetry.trace import SpanKind
+from starlette.datastructures import State
 
 from gpustack.api import middlewares
 from gpustack.api.auth import get_current_user
@@ -39,10 +40,16 @@ from gpustack.api.middlewares import (
 )
 from gpustack.routes import openai as openai_route
 from gpustack.schemas.config import GatewayModeEnum
-from gpustack.server import worker_request
+from gpustack.server import app as server_app, worker_request
 from gpustack.server.app import create_app
 from gpustack.server.services import RouteTargetResolution
 from tests.utils.mock import mock_async_session
+
+
+@pytest.fixture(autouse=True)
+def skip_bundled_ui(monkeypatch):
+    monkeypatch.setattr(server_app.ui, "register", lambda app: None)
+    monkeypatch.setattr(server_app, "patch_docs", lambda *args: None)
 
 
 class _FakeWorkerResponse:
@@ -69,6 +76,7 @@ class _FakeWorkerResponse:
 
 def _request():
     request = MagicMock()
+    request.state = State()
     request.url.path = "/v1/chat/completions"
     request.method = "POST"
     request.headers = {"content-type": "application/json"}

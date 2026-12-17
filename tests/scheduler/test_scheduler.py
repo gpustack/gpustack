@@ -542,6 +542,23 @@ def test_set_model_gpus_per_replica_skip_gpu_count_check(case_name, env, expecte
     assert model.gpu_selector.gpus_per_replica == expected, f"case '{case_name}' failed"
 
 
+def test_pd_default_width_accounts_for_every_engine_sharing_the_pool():
+    from gpustack.schemas.models import RoleSpec
+
+    model = make_model(
+        gpus_per_replica=None,
+        gpu_ids=_MANUAL_8_GPU_IDS,
+        backend=BackendEnum.VLLM,
+        roles=[
+            RoleSpec(name="prefill", replicas=2),
+            RoleSpec(name="decode", replicas=2),
+            RoleSpec(name="router"),
+        ],
+    )
+    assert set_model_gpus_per_replica(model)
+    assert model.gpu_selector.gpus_per_replica == 2
+
+
 def _build_selector_for_set_gpu_count(model) -> VLLMResourceFitSelector:
     # Bypass __init__ to exercise _set_gpu_count in isolation.
     selector = VLLMResourceFitSelector.__new__(VLLMResourceFitSelector)
@@ -551,6 +568,16 @@ def _build_selector_for_set_gpu_count(model) -> VLLMResourceFitSelector:
     selector._selected_gpu_workers = []
     selector._selected_gpu_indexes_by_gpu_type_and_worker = {}
     return selector
+
+
+def test_legacy_count_only_selector_does_not_pin_automatic_placement():
+    model = make_model(gpus_per_replica=8, gpu_ids=[], backend=BackendEnum.VLLM)
+    selector = _build_selector_for_set_gpu_count(model)
+    selector._set_gpu_count()
+    assert not selector._gpu_count
+    assert scheduler.model_gpus_per_replica(model) is None
+    assert not set_model_gpus_per_replica(model)
+    assert model.gpu_selector.gpus_per_replica == 8
 
 
 def test_set_gpu_count_mismatch_raises_by_default():
@@ -604,6 +631,9 @@ def test_vllm_family_uses_engine_selector_for_non_omni_models(
     from gpustack.policies.candidate_selectors.custom_backend_resource_fit_selector import (
         CustomBackendResourceFitSelector,
     )
+    from gpustack.policies.candidate_selectors.vllm_omni_resource_fit_selector import (
+        VLLMOmniResourceFitSelector,
+    )
     from gpustack.policies.resource_view import ResourceView
 
     model = new_model(
@@ -622,12 +652,12 @@ def test_vllm_family_uses_engine_selector_for_non_omni_models(
         backend_family=family or backend,
     )
     vllm = backend == BackendEnum.VLLM or family == BackendEnum.VLLM
-    expected_selector = (
-        VLLMResourceFitSelector
-        if vllm and not omni
-        else CustomBackendResourceFitSelector
-    )
-    assert isinstance(selector, expected_selector)
+    if vllm and not omni:
+        assert type(selector) is VLLMResourceFitSelector
+    elif vllm and omni:
+        assert type(selector) is VLLMOmniResourceFitSelector
+    else:
+        assert type(selector) is CustomBackendResourceFitSelector
     assert model.backend == backend
 
 

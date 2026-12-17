@@ -4,7 +4,7 @@ translation_status: translated
 
 # OTA İçerik Güncellemeleri { #ota-content-updates }
 
-GPUStack, model kataloğunu, Topluluk Arka Uç Pazaryerini ve yerleşik arka uç sürümlerini resmi bir OTA sunucusundan alır, böylece yeni modeller ve arka uç sürümleri, yükseltme veya yeniden başlatma gerekmeden çalışan bir GPUStack hizmetine ulaşır.
+GPUStack model kataloğunu, dağıtım tariflerini, Topluluk Arka Uç Pazaryeri içeriğini ve yerleşik arka uç sürümlerini resmi OTA sunucusundan alır. Yeni modeller ve arka uç sürümleri GPUStack hizmetini yükseltmeden veya yeniden başlatmadan kullanılabilir.
 
 Güncellemeler varsayılan olarak açıktır ve içerik tek bir ana bilgisayardan gelir, `https://ota.gpustack.ai/latest`. GPUStack hizmetiniz kısıtlı bir ağda çalışıyorsa, bu tek ana bilgisayara izin vermek yeterlidir. Ayrıca, kendi bakımını yaptığınız ve o ağdan erişilebilen bir dosyaya da geçebilirsiniz. Üçüncü seçenek, OTA sunucusunun kendi kopyasını barındırmak ve GPUStack'i başlangıçta `--ota-server-url` ile ona yönlendirmektir. Her üç içerik türü de otomatik olarak güncellenmektedir; yalnızca kopyanızdan okunurlar. Bakınız [start](../cli-reference/start.md).
 
@@ -14,11 +14,11 @@ Kaynaklar içeriğin sunulduğu sayfada yapılandırılır. Katalog `Model Servi
 
 | İçerik | OTA sunucusunun yayınladığı şeyler |
 | --- | --- |
-| Model kataloğu | Yeni ve revize edilmiş katalog girişleri |
+| Model kataloğu | Yeni ve güncellenmiş katalog girişleri ile ayrı bir `model-recipes.yaml` belgesi |
 | Topluluk Arka Uç Pazaryeri | Yeni ve revize edilmiş topluluk arka uç tanımları |
 | Yerleşik arka uç sürümleri | vLLM ve SGLang gibi yerleşik arka uçlar için yeni sürümler ve bunların görüntüleri |
 
-Her tür aynı anda bir **kaynak** tarafından sunulur ve tüm bu içeriği tek bir kaynak dosya taşır. Kaydedildiğinde, bu türün kendisine eklemek yerine o anda hizmet ettiği şeyin yerini alır, böylece yeni dosyada eksik olan tüm girişler onunla birlikte hizmet dışı bırakılır.
+Özel bir **kaynak** genellikle ilgili içeriğin yerini alır. Model kataloğu platform girişlerini de içerebilir veya platformun dağıtım tariflerini kullanabilir.
 
 | Kaynak | Sunuyor | Otomatik güncellemeler |
 | --- | --- | --- |
@@ -26,7 +26,7 @@ Her tür aynı anda bir **kaynak** tarafından sunulur ve tüm bu içeriği tek 
 | `Yaml File` | Yapıştırdığınız bir dosya. Yalnızca model kataloğu. | Hayır |
 | `Embedded` | Yalnızca bu sürümün paketlendiği şey. Ağ erişimi yok. | Hayır |
 
-Bir kaynağı boş bırakın ve bu tür kullanıcı arayüzünde `Official` etiketli OTA sunucusunu takip etmeye devam edin. Kendi URL'nizi veya Yaml dosyanızı yapılandırdığınızda, bu tür OTA sunucusunu takip etmeyi bırakır ve sağladığınız şeyi kullanır.
+Kaynağı boş bırakırsanız GPUStack güncellemeleri OTA sunucusundan almaya devam eder. Bu kaynak arayüzde `Official` olarak işaretlenir. Kataloğunuzda `include_platform_entries: true` ayarlanmışsa veya `recipes` alanı yoksa GPUStack resmi kaynağı kontrol etmeyi sürdürür. Katalog ve tarif belgeleri birbirinden bağımsız güncellenir. İkisini de değiştirmek için `include_platform_entries` ayarını kapalı bırakın ve `recipes` alanını belirtin. Boş liste platform tariflerini devre dışı bırakır. Tüm OTA ağ isteklerini durdurmak için her içerik kaynağında **Embedded** seçeneğini belirleyin.
 
 Kendinize ait bir `Source URL` şu koşulları karşılamalıdır:
 

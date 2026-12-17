@@ -304,6 +304,78 @@ def test_vllm_max_model_len_preview_only_when_known_and_gt_8192(
         assert prefill.count("--max-model-len") == 1
 
 
+@pytest.mark.asyncio
+async def test_nixl_preview_commits_decode_only_mtp_despite_warning(monkeypatch):
+    from gpustack.api.tenant import TenantContext
+    from gpustack.routes import models, pd_modes
+    from gpustack.scheduler import evaluator
+    from gpustack.schemas.model_evaluations import ModelSpec
+    from gpustack.schemas.pd_mode_resolution import PDDeploymentResolveRequest
+    from gpustack.schemas.principals import OrgRole, Principal, PrincipalType
+
+    flag = "--speculative-config"
+    mtp = {"method": "mtp", "num_speculative_tokens": 2}
+    draft = {
+        "name": "qwen",
+        "source": "local_path",
+        "local_path": "/models/qwen",
+        "cluster_id": 2,
+        "backend": "vLLM",
+        "backend_version": "0.33.0",
+        "backend_parameters": [flag, json.dumps(mtp)],
+        "disaggregation": {"mode": "vllm-nixl", "topology": "pd"},
+        "roles": [
+            {"name": "prefill", "backend_parameters": []},
+            {"name": "decode", "backend_parameters": None},
+            {"name": "router"},
+        ],
+    }
+    config = {
+        "model_type": "qwen3_5",
+        "layer_types": ["linear_attention", "full_attention"],
+    }
+    monkeypatch.setattr(
+        evaluator, "get_pretrained_config_with_workers", AsyncMock(return_value=config)
+    )
+    compatible, messages = await evaluator.evaluate_hybrid_model_kv_cache(
+        None, ModelSpec.model_validate(draft), []
+    )
+    assert not compatible
+    assert "MTP enabled only on decode" in messages[0]
+
+    async def resolve(_session, deployment, **kwargs):
+        return resolve_pd_deployment(
+            deployment, {"nvidia"}, {}, {"vLLM": [_cuda_vllm_runner()]}
+        )
+
+    monkeypatch.setattr(pd_modes, "load_pd_deployment_resolution", resolve)
+    monkeypatch.setattr(pd_plan_commit, "load_pd_deployment_resolution", resolve)
+    cluster = SimpleNamespace(id=2, owner_principal_id=5, deleted_at=None)
+    ctx = TenantContext(
+        user=Principal(id=22, kind=PrincipalType.USER),
+        is_platform_admin=False,
+        current_principal_id=5,
+        org_role=OrgRole.OWNER,
+    )
+    monkeypatch.setattr(pd_modes.Cluster, "one_by_id", AsyncMock(return_value=cluster))
+    preview = await pd_modes.resolve_pd_deployment(
+        None, ctx, PDDeploymentResolveRequest(deployment=draft)
+    )
+    assert preview.can_commit and preview.preview_token, preview.reasons
+
+    commit = PDPlanCommit(
+        preview_token=preview.preview_token, **preview.commit_context.model_dump()
+    )
+    persist = AsyncMock()
+    monkeypatch.setattr(models.Model, "one_by_fields", AsyncMock(return_value=None))
+    monkeypatch.setattr(models, "_persist_model_create", persist)
+    session = SimpleNamespace(commit=AsyncMock(), rollback=AsyncMock())
+    await models.create_model(session, ctx, ModelCreate(**draft, pd_plan_commit=commit))
+    roles = persist.await_args.kwargs["plan"].roles
+    assert flag not in roles["prefill"].backend_parameters
+    assert json.loads(_flag_value(roles["decode"].backend_parameters, flag)) == mtp
+
+
 def test_vllm_nixl_pd_and_kv_events_launch_preview():
     # Standard vLLM NIXL PD without kv_event_routing
     base = ModelCreate.model_validate(

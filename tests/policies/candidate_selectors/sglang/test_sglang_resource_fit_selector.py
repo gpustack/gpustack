@@ -2325,10 +2325,10 @@ async def test_sglang_selector_adds_smg_ram_only_with_managed_context(
         backend='SGLang',
         backend_parameters=['--dp=4'],
     )
-    worker = linux_nvidia_1_4090_24gx1()
+    worker = linux_nvidia_4_4080_16gx4()
     candidate = ModelInstanceScheduleCandidate(
         worker=worker,
-        gpu_indexes=[0],
+        gpu_indexes=[0, 1, 2, 3],
         computed_resource_claim=ComputedResourceClaim(ram=3 * 1024**3),
     )
     selector = SGLangResourceFitSelector(
@@ -2592,6 +2592,12 @@ def test_sglang_selector_delegates_engine_feature_compatibility(
             ["--speculative-algorithm=eagle"],
             None,
             "EAGLE",
+            2,
+        ),
+        (
+            [],
+            SpeculativeConfig(enabled=True, algorithm="dflash"),
+            "DFLASH",
             2,
         ),
         (

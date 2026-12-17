@@ -353,7 +353,9 @@ async def test_rollback_to_a_plain_revision_turns_pd_off(rollback, restart):
 
     _, _, model, model_in = rollback.save.await_args.args
     assert model_in.disaggregation is None and model_in.roles is None
-    assert rollback.save.await_args.kwargs == {
+    options = dict(rollback.save.await_args.kwargs)
+    assert isinstance(options.pop("audit"), routes.ManagementAudit)
+    assert options == {
         "rollback_revision": rollback.target,
         **({"restart": True} if restart else {}),
     }
@@ -556,6 +558,7 @@ async def test_update_model_runs_pd_probe_before_acquiring_for_update_lock(
 
     async def fake_save(session, ctx, locked_model, incoming, **kwargs):
         events.append("save_model_update")
+        assert isinstance(kwargs.pop("audit"), routes.ManagementAudit)
         assert kwargs == {"pd_probe": pre_probe}
         return locked_model
 

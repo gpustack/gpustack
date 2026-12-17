@@ -55,12 +55,16 @@ DB_IDLE_IN_TRANSACTION_SESSION_TIMEOUT_SECONDS = int(
 # a long prompt, so the bound has to stay generous; after it, a healthy engine
 # emits tokens continuously and a gap of tens of seconds means the upstream is
 # wedged. A single idle value cannot express both.
+#
+# The inter-chunk budget still has to be generous: some backends emit nothing
+# at all while they generate a long tool-call argument, so a healthy stream can
+# go silent for minutes. 0 disables it, leaving PROXY_TIMEOUT as the only bound.
 PROXY_TIMEOUT = int(os.getenv("GPUSTACK_PROXY_TIMEOUT_SECONDS", 1800))
 # Backstop on the wait for the first body chunk of a streaming response.
 PROXY_TTFT_TIMEOUT = int(os.getenv("GPUSTACK_PROXY_TTFT_TIMEOUT_SECONDS", 300))
 # Inter-chunk budget, applied only once a streaming response has started.
 PROXY_STREAM_IDLE_TIMEOUT = int(
-    os.getenv("GPUSTACK_PROXY_STREAM_IDLE_TIMEOUT_SECONDS", 60)
+    os.getenv("GPUSTACK_PROXY_STREAM_IDLE_TIMEOUT_SECONDS", 300)
 )
 # Unrelated to request duration: this maps to the upstream cluster's
 # connection-pool reaping (common_http_protocol_options.idle_timeout) in the

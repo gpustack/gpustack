@@ -81,6 +81,16 @@ Bundles the pre-release schema changes for v2.4.0:
    ``ModelRoute.meta["lb"]`` and need no column. Same storage shape as
    ``fallback_status_codes``.
 
+9. Nullable ``variant`` column on ``router_override_entries``: openGauss with
+   default ``sql_compatibility = A`` stores empty strings as ``NULL``, causing
+   reconcile inserts to violate ``NOT NULL`` constraints. Relaxing ``variant``
+   to nullable lets empty strings persist on openGauss while
+   ``NullToEmptyString`` maps ``NULL`` back to ``""`` on read.
+
+10. Deployment recipes: the companion document on each catalog source,
+    a payload hash on catalog entries, and custom recipes scoped by owner
+    and model with optimistic concurrency control.
+
 Revision ID: b6e37a509d24
 Revises: f8c4a291bd65
 Create Date: 2026-11-26 10:00:00.000000
@@ -101,6 +111,22 @@ revision: str = 'b6e37a509d24'
 down_revision: Union[str, None] = 'f8c4a291bd65'
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
+
+CATALOG_SOURCES = 'catalog_sources'
+# Each catalog source keeps its recipe document beside the catalog document,
+# so either is fetched only when it moves. The recipes materialize into
+# catalog_model_entries as a further kind.
+RECIPE_DOCUMENT_COLUMNS = ('recipe_content', 'recipe_content_hash', 'recipe_remote_hash')
+CATALOG_MODEL_ENTRIES = 'catalog_model_entries'
+# A digest of each entry's payload, written with it, by which the recipe index
+# tells a changed row apart. A row written before it has none until it next
+# changes.
+PAYLOAD_HASH = 'payload_hash'
+
+# The recipes managed in the UI, one model per row, an Org's own or the
+# platform's (no owner); the platform's materialize into catalog_model_entries
+# beside the catalog sources' recipes.
+CUSTOM_RECIPES = 'custom_recipes'
 
 # Tables that carry per-request or rolled-up model usage quantities.
 _USAGE_TABLES = (
@@ -135,6 +161,7 @@ _RUNNER_LEGACY_COLUMNS = (
     ('dependency_probe', 'dependency_probe', _JSON),
     ('bundles', 'router_entrypoints', _JSON),
 )
+_ROUTER_NULLABLE_STRING_COLUMNS = ('variant',)
 
 # Rows are carried over in batches, so a large table does not have to be
 # read into memory at once.
@@ -320,9 +347,63 @@ def upgrade() -> None:
     _consolidate_runner_artifacts()
     _consolidate_motor_state()
     _create_router_source_tables()
+    _upgrade_router_override_nullable_strings()
+
+    if not table_exists(CUSTOM_RECIPES):
+        op.create_table(
+            CUSTOM_RECIPES,
+            sa.Column('created_at', gpustack.schemas.common.UTCDateTime(), nullable=False),
+            sa.Column('updated_at', gpustack.schemas.common.UTCDateTime(), nullable=False),
+            sa.Column('deleted_at', gpustack.schemas.common.UTCDateTime(), nullable=True),
+            sa.Column('name', sqlmodel.sql.sqltypes.AutoString(), nullable=False),
+            sa.Column('scope_key', sa.String(64), nullable=False),
+            sa.Column('revision', sa.Integer(), nullable=False),
+            sa.Column('recipe', sa.JSON(), nullable=False),
+            sa.Column('owner_principal_id', sa.Integer(), nullable=True),
+            sa.Column('id', sa.Integer(), nullable=False),
+            sa.ForeignKeyConstraint(
+                ['owner_principal_id'], ['principals.id'], ondelete='CASCADE'
+            ),
+            sa.PrimaryKeyConstraint('id'),
+            sa.UniqueConstraint(
+                'scope_key', name='uix_custom_recipes_name_per_owner'
+            ),
+        )
+
+    if table_exists(CATALOG_SOURCES):
+        columns = (
+            # LONGTEXT on MySQL, as ``content`` is: the document runs to megabytes.
+            sa.Column(
+                'recipe_content',
+                sa.Text().with_variant(mysql.LONGTEXT(), 'mysql'),
+                nullable=True,
+            ),
+            sa.Column('recipe_content_hash', sqlmodel.sql.sqltypes.AutoString(), nullable=True),
+            sa.Column('recipe_remote_hash', sqlmodel.sql.sqltypes.AutoString(), nullable=True),
+        )
+        for column in columns:
+            if not column_exists(CATALOG_SOURCES, column.name):
+                op.add_column(CATALOG_SOURCES, column)
+
+    if table_exists(CATALOG_MODEL_ENTRIES) and not column_exists(CATALOG_MODEL_ENTRIES, PAYLOAD_HASH):
+        op.add_column(
+            CATALOG_MODEL_ENTRIES,
+            sa.Column(PAYLOAD_HASH, sqlmodel.sql.sqltypes.AutoString(), nullable=True),
+        )
 
 
 def downgrade() -> None:
+    if table_exists(CATALOG_MODEL_ENTRIES) and column_exists(CATALOG_MODEL_ENTRIES, PAYLOAD_HASH):
+        op.drop_column(CATALOG_MODEL_ENTRIES, PAYLOAD_HASH)
+
+    if table_exists(CUSTOM_RECIPES):
+        op.drop_table(CUSTOM_RECIPES)
+
+    if table_exists(CATALOG_SOURCES):
+        for name in reversed(RECIPE_DOCUMENT_COLUMNS):
+            if column_exists(CATALOG_SOURCES, name):
+                op.drop_column(CATALOG_SOURCES, name)
+
     _drop_router_source_tables()
     _downgrade_versioned_deployment_columns()
 
@@ -685,7 +766,7 @@ def _create_router_override_entries() -> None:
             sa.Column(
                 'service_version', sqlmodel.sql.sqltypes.AutoString(), nullable=False
             ),
-            sa.Column('variant', sqlmodel.sql.sqltypes.AutoString(), nullable=False),
+            sa.Column('variant', sqlmodel.sql.sqltypes.AutoString(), nullable=True),
             sa.Column('platform', sqlmodel.sql.sqltypes.AutoString(), nullable=False),
             sa.Column('docker_image', sa.Text(), nullable=False),
             sa.Column('deprecated', sa.Boolean(), nullable=False),
@@ -748,3 +829,25 @@ def _drop_router_source_tables() -> None:
             ) as batch_op:
                 batch_op.drop_index(batch_op.f('ix_router_override_entries_service'))
         op.drop_table('router_override_entries')
+
+
+def _upgrade_router_override_nullable_strings() -> None:
+    table = 'router_override_entries'
+    if not table_exists(table):
+        return
+    inspector = sa.inspect(op.get_bind())
+    col_meta = {col['name']: col for col in inspector.get_columns(table)}
+    to_relax = [
+        col
+        for col in _ROUTER_NULLABLE_STRING_COLUMNS
+        if col in col_meta and not col_meta[col].get('nullable', True)
+    ]
+    if not to_relax:
+        return
+    with op.batch_alter_table(table, schema=None) as batch_op:
+        for col in to_relax:
+            batch_op.alter_column(
+                col,
+                existing_type=sqlmodel.sql.sqltypes.AutoString(),
+                nullable=True,
+            )

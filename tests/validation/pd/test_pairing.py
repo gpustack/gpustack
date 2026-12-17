@@ -11,9 +11,11 @@ from gpustack.schemas.models import (
     GPUSelector,
     Model,
     ModelCreate,
+    ModelUpdate,
     PDModeEnum,
     RoleSpec,
     SourceEnum,
+    SpeculativeConfig,
 )
 from gpustack.validation.pd.pairing import undecidable_factors
 
@@ -50,6 +52,40 @@ def _roles(prefill_params=None, decode_params=None):
         RoleSpec(name="decode", replicas=1, backend_parameters=decode_params),
         RoleSpec(name="router", replicas=1, cpu_only=True),
     ]
+
+
+@pytest.mark.parametrize("mode", [PDModeEnum.VLLM_NIXL, PDModeEnum.VLLM_MOONCAKE])
+@pytest.mark.parametrize("action", ["create", "update", "start", "stop"])
+@pytest.mark.asyncio
+async def test_one_sided_mtp_does_not_require_metadata_at_admission(
+    monkeypatch, mode, action
+):
+    from unittest.mock import AsyncMock
+
+    from gpustack.scheduler import calculator
+    from gpustack.validation.pd import validate_pd_config
+
+    fetch = AsyncMock(return_value={"layer_types": ["linear_attention"]})
+    monkeypatch.setattr(calculator, "get_pretrained_config_with_workers", fetch)
+    model = _model_in(_roles(), mode=mode)
+    model.roles[0].speculative_config = SpeculativeConfig(enabled=True, algorithm="mtp")
+    stored = None
+    request = model
+    if action in ("update", "start", "stop"):
+        stored = Model.model_validate(model)
+        fields = dict(
+            name=model.name,
+            source=model.source,
+            huggingface_repo_id=model.huggingface_repo_id,
+        )
+        if action == "start":
+            stored.replicas = 0
+            fields["replicas"] = 1
+        if action == "stop":
+            fields["replicas"] = 0
+        request = ModelUpdate(**fields)
+    await validate_pd_config(None, request, stored=stored)
+    fetch.assert_not_awaited()
 
 
 # --- the one nothing else checks ------------------------------------------- #
@@ -227,8 +263,6 @@ def test_a_sparse_update_is_judged_against_the_stored_roles():
     """A PUT that changes only the model-level parameters would otherwise be
     read as a role-less model, and the contradiction it creates with the
     stored decode override would be accepted by not mentioning it."""
-    from gpustack.schemas.models import ModelUpdate
-
     stored = Model(
         id=1,
         name="m",

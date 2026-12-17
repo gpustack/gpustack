@@ -140,6 +140,9 @@ class Config(WorkerConfig, BaseSettings):
         port: Port to bind the server to. Default is 80.
         tls_port: Port to bind the TLS server to. Default is 443.
         api_port: Port to bind the gpustack API server to. Default is 30080.
+        usage_ingest_port: Port to bind the gateway usage-ingest service to. Default is 30081.
+        usage_ingest_address: host:port of an ingest service running outside this host; unset uses loopback with the embedded gateway.
+        disable_usage_ingest: Serve gateway usage reports from the API server instead of the usage-ingest service.
         advertise_address: The address to expose for external access. Auto-detected by default.
         debug: Enable debug mode.
         data_dir: Directory to store data. Default is OS specific.
@@ -213,6 +216,9 @@ class Config(WorkerConfig, BaseSettings):
                              the source address.
         disable_builtin_observability: Disable embedded Grafana and Prometheus services.
         log_otlp_endpoint: Full OTLP/HTTP logs URL to enable structured log collection and export.
+        log_query_url: Loki HTTP base URL for querying exported system logs.
+        log_query_authorization: Authorization header for HTTPS Loki queries.
+        log_query_ca_file: Custom CA bundle for HTTPS Loki queries.
         disable_tracing: Disable GPUStack-managed trace export and embedded Tempo.
         trace_otlp_endpoint: OTLP/gRPC host:port for exporting traces to an external receiver.
         trace_advertise_endpoint: OTLP/gRPC host:port to include in Worker registration when the default address is unreachable from Workers.
@@ -237,6 +243,17 @@ class Config(WorkerConfig, BaseSettings):
     # The api_port is used in gpustack server/worker serving API requests.
     api_port: Optional[int] = 30080
     proxy_port: Optional[int] = 30079
+    # Loopback port of the usage-ingest service, the process that receives the
+    # embedded gateway's per-request usage reports so metering runs on its own
+    # core instead of the server's event loop. The API server keeps serving the
+    # same route for other gateway modes and as a fallback.
+    usage_ingest_port: int = Field(default=30081, gt=0, le=65535)
+    # Where the gateway should send usage reports when the ingest service does
+    # not run on this host's loopback: ``host:port`` of a separate deployment.
+    # Unset means loopback (embedded gateway) or no ingest service at all.
+    usage_ingest_address: Optional[str] = None
+    # Keep usage reports on the API server instead of the usage-ingest service.
+    disable_usage_ingest: bool = False
     database_port: Optional[int] = 5432
     database_url: Optional[str] = None
     # Redis URL for features that need shared, fast state (the LB
@@ -388,6 +405,9 @@ class Config(WorkerConfig, BaseSettings):
     log_otlp_authorization: Optional[SecretStr] = Field(default=None, repr=False)
     log_otlp_ca_file: Optional[str] = None
     log_pod_release: Optional[str] = None
+    log_query_url: Optional[str] = None
+    log_query_authorization: Optional[SecretStr] = Field(default=None, repr=False)
+    log_query_ca_file: Optional[str] = None
     disable_tracing: bool = False
     trace_otlp_endpoint: Optional[str] = None
     trace_advertise_endpoint: Optional[str] = None
@@ -595,6 +615,39 @@ class Config(WorkerConfig, BaseSettings):
         ):
             raise ValueError("trace_query_url must be an HTTP(S) base URL")
         return value
+
+    @field_validator("log_query_url")
+    @classmethod
+    def _validate_log_query_url(cls, value: Optional[str]) -> Optional[str]:
+        try:
+            value = cls._validate_trace_query_url(value)
+            if value is None:
+                return None
+            if (
+                urlparse(value).port != 0
+                and "?" not in value
+                and "#" not in value
+                and not any(char.isspace() or ord(char) < 32 for char in value)
+            ):
+                return value
+        except ValueError:
+            pass
+        raise ValueError("log_query_url must be an HTTP(S) base URL")
+
+    @model_validator(mode="after")
+    def _validate_log_query_security(self):
+        authorization = (
+            self.log_query_authorization.get_secret_value()
+            if self.log_query_authorization
+            else ""
+        )
+        if any(ord(char) < 32 or ord(char) == 127 for char in authorization):
+            raise ValueError("Invalid log query Authorization header")
+        if (authorization or self.log_query_ca_file) and not (
+            self.log_query_url and urlparse(self.log_query_url).scheme == "https"
+        ):
+            raise ValueError("Log query authentication and custom CAs require HTTPS")
+        return self
 
     @field_validator("trusted_proxy_cidrs")
     @classmethod
@@ -1121,6 +1174,26 @@ class Config(WorkerConfig, BaseSettings):
         else:
             return self.ServerRole.SERVER
 
+    def usage_ingest_enabled(self) -> bool:
+        """Whether the usage-ingest service receives the gateway's usage reports.
+
+        It exists to take the gateway's per-request reports off the server's
+        event loop. The embedded gateway reports to a sibling process on
+        loopback; any other deployment names where its ingest service lives
+        with ``usage_ingest_address``, and without either the API port serves.
+        """
+        if self.disable_usage_ingest:
+            return False
+        if self.server_role() not in [Config.ServerRole.SERVER, Config.ServerRole.BOTH]:
+            return False
+        return self.gateway_mode == GatewayModeEnum.embedded or bool(
+            self.usage_ingest_address
+        )
+
+    def usage_ingest_endpoint(self) -> str:
+        """``host:port`` the gateway reports usage to."""
+        return self.usage_ingest_address or f"127.0.0.1:{self.usage_ingest_port}"
+
     def use_builtin_tempo(self) -> bool:
         """Return whether the Docker entrypoint should start its local Tempo."""
         return (
@@ -1144,6 +1217,10 @@ class Config(WorkerConfig, BaseSettings):
         if self.use_builtin_tempo():
             return f"https://127.0.0.1:{self.builtin_tempo_http_port}"
         return None
+
+    def get_log_query_url(self) -> Optional[str]:
+        """Return the explicitly configured Loki query endpoint."""
+        return self.log_query_url
 
     def get_trace_ingest_url(self) -> Optional[str]:
         """Return the platform OTLP/HTTP receiver used by authenticated Worker ingest."""

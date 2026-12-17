@@ -666,6 +666,23 @@ def test_bundled_documentation_never_redirects_missing_pages_online(help_client)
     assert "location" not in response.headers
 
 
+def test_anonymous_console_links_to_public_agent_docs(tmp_path, monkeypatch, config):
+    from gpustack.server import app as server_app
+
+    _write_package_tree(tmp_path, with_help=False)
+    monkeypatch.setattr(ui_routes, "PACKAGE_DIR", str(tmp_path))
+    monkeypatch.setattr(server_app, "patch_docs", lambda *args: None)
+    client = TestClient(server_app.create_app(config))
+    response = client.get("/")
+    assert response.status_code == 200
+    assert response.headers["cache-control"] == CACHE_REVALIDATE
+    assert response.headers["link"] == '</llms.txt>; rel="describedby"'
+    for path in ("/llms.txt", "/skills/gpustack-model-management/SKILL.md"):
+        response = client.get(path, follow_redirects=False)
+        assert response.status_code == 200
+        assert response.headers["content-type"] == "text/markdown; charset=utf-8"
+
+
 def test_console_still_served_without_documentation(no_help_app):
     response = TestClient(no_help_app).get("/")
 
