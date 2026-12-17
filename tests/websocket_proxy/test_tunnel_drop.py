@@ -26,6 +26,7 @@ from gpustack.websocket_proxy.connection_manager import (
 )
 from gpustack.websocket_proxy.message import (
     ConnectRequestMessage,
+    ConnectResponseMessage,
     DisconnectMessage,
     RegisteredClientInfo,
 )
@@ -151,6 +152,51 @@ class TestServerSessionsEndWithTheirSocket:
 
         with pytest.raises(ConnectionError):
             await asyncio.wait_for(connecting, timeout=1)
+
+    @staticmethod
+    def _suspended_send(manager):
+        """Make the CONNECT_REQUEST send hang until the event is set."""
+        sent = asyncio.Event()
+
+        async def send_bytes(_data):
+            await sent.wait()
+
+        manager.websocket.send_bytes = send_bytes
+        return sent
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("success", [True, False])
+    async def test_a_response_during_the_connect_send_is_honored(self, success):
+        manager = ConnectionManager(_websocket())
+        sent = self._suspended_send(manager)
+        connecting = asyncio.create_task(manager.connect("tcp://10.0.0.5:8080"))
+        await _until(lambda: manager.connections())
+        session_id = next(iter(manager.connections()))
+
+        await manager.dispatch(
+            ConnectResponseMessage(
+                session_id=session_id, success=success, error="refused"
+            )
+        )
+        sent.set()
+
+        if success:
+            connection = await asyncio.wait_for(connecting, timeout=1)
+            assert manager.get_connection(session_id) is connection
+        else:
+            with pytest.raises(Exception, match="refused"):
+                await asyncio.wait_for(connecting, timeout=1)
+            assert manager.connections() == {}
+
+    @pytest.mark.asyncio
+    async def test_a_failed_connect_send_leaves_no_session(self):
+        manager = ConnectionManager(_websocket())
+        manager.websocket.send_bytes = AsyncMock(side_effect=RuntimeError("gone"))
+
+        with pytest.raises(RuntimeError, match="gone"):
+            await manager.connect("tcp://10.0.0.5:8080")
+
+        assert manager.connections() == {}
 
     @pytest.mark.asyncio
     async def test_the_handler_closes_sessions_when_the_worker_leaves(self):
