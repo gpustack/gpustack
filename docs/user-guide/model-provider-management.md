@@ -105,6 +105,12 @@ OpenAI token usage.
 4. Modify the route `Name` and `Route Targets` for the provider as needed.
 5. Click the `Save` button.
 
+## Diagnose Upstream Authorization Errors { #diagnose-upstream-authorization-errors }
+
+When a provider-backed route returns HTTP `502 Bad Gateway`, the failure can come from the upstream model provider rather than GPUStack. For example, the AI gateway can report an upstream HTTP `403` as `502` while preserving the upstream response body.
+
+Check the gateway logs for `upstream_auth_error_remapped` and its `original_status` field before deciding whether to retry. If the original status indicates an upstream authorization rejection, check the provider credentials, access to the configured model, and the provider's access restrictions. A successful connection test does not rule out a rejection of an individual inference request.
+
 ## Edit Provider
 
 1. Go to `Providers` Page.
