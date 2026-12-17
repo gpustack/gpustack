@@ -505,24 +505,87 @@ async def test_manual_selection_asymmetric_slots_not_flagged_overcommit(config):
 
 
 @pytest.mark.asyncio
-async def test_manual_selection_rejects_fewer_gpus_than_required_topology(config):
-    """Manually selecting 1 GPU for 2-GPU Qwen2.5-Omni is rejected."""
+async def test_manual_selection_allows_overcommit_for_fewer_gpus_than_required_topology(
+    config,
+):
+    """Single-replica manual selection with fewer GPUs than stage topology warns and overcommits."""
     worker = _make_worker(1, "worker-32g", [32 * GiB, 32 * GiB])
-    model = _make_model(
-        "Qwen/Qwen2.5-Omni-7B",
-        [CategoryEnum.LLM],
-        gpu_ids=["worker-32g:cuda:0"],
-    )
     pretrained = SimpleNamespace(
         model_type="qwen2_5_omni",
         architectures=["Qwen2_5OmniForConditionalGeneration"],
     )
 
+    # 1 GPU manually selected for 2-GPU Qwen2.5-Omni (replicas=1): admitted with overcommit=True.
+    model = _make_model(
+        "Qwen/Qwen2.5-Omni-7B",
+        [CategoryEnum.LLM],
+        gpu_ids=["worker-32g:cuda:0"],
+    )
     selector, candidates = await _run_omni_selector(
         config, model, [worker], weight_vram=16 * GiB, pretrained_config=pretrained
     )
-    assert candidates == []
+    assert len(candidates) == 1
+    assert candidates[0].overcommit is True
+    assert candidates[0].gpu_indexes == [0]
+    assert candidates[0].computed_resource_claim.vram == {0: int(32 * GiB * 0.95)}
     assert "requires at least 2 GPU(s)" in selector.get_messages()[0]
+
+    # 2 GPUs selected with gpus_per_replica=1 (replicas=1): admitted with overcommit=True.
+    gpr_model = _make_model(
+        "Qwen/Qwen2.5-Omni-7B",
+        [CategoryEnum.LLM],
+        gpu_ids=["worker-32g:cuda:0", "worker-32g:cuda:1"],
+        gpus_per_replica=1,
+    )
+    gpr_sel, gpr_candidates = await _run_omni_selector(
+        config, gpr_model, [worker], weight_vram=16 * GiB, pretrained_config=pretrained
+    )
+    assert len(gpr_candidates) == 1
+    assert gpr_candidates[0].overcommit is True
+    assert len(gpr_candidates[0].gpu_indexes) == 1
+    assert "Configured gpus_per_replica (1)" in gpr_sel.get_messages()[0]
+
+    # Multi-GPU under-count: 2 Ascend NPUs selected for 3-NPU Qwen2.5-Omni.
+    ascend_worker = _make_worker(
+        2, "ascend-3n", [64 * GiB, 64 * GiB, 64 * GiB], vendor="ascend", gpu_type="cann"
+    )
+    npu_model = _make_model(
+        "Qwen/Qwen2.5-Omni-7B",
+        [CategoryEnum.LLM],
+        gpu_ids=["ascend-3n:cann:0", "ascend-3n:cann:1"],
+    )
+    npu_sel, npu_candidates = await _run_omni_selector(
+        config,
+        npu_model,
+        [ascend_worker],
+        weight_vram=16 * GiB,
+        pretrained_config=pretrained,
+    )
+    assert len(npu_candidates) == 1
+    assert npu_candidates[0].overcommit is True
+    assert npu_candidates[0].gpu_indexes == [0, 1]
+    assert npu_candidates[0].computed_resource_claim.vram == {
+        0: int(64 * GiB * 0.8),
+        1: int(64 * GiB * 0.8),
+    }
+    assert "requires at least 3 GPU(s)" in npu_sel.get_messages()[0]
+
+    # Multi-replica (replicas=2) manual selection still disallows overcommit.
+    multi_replica_model = _make_model(
+        "Qwen/Qwen2.5-Omni-7B",
+        [CategoryEnum.LLM],
+        gpu_ids=["worker-32g:cuda:0", "worker-32g:cuda:1"],
+        gpus_per_replica=1,
+        replicas=2,
+    )
+    _, multi_candidates = await _run_omni_selector(
+        config,
+        multi_replica_model,
+        [worker],
+        weight_vram=16 * GiB,
+        pretrained_config=pretrained,
+    )
+    assert multi_candidates == []
 
 
 @pytest.mark.asyncio
