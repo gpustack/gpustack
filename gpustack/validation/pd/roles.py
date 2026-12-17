@@ -192,7 +192,12 @@ def validate_roles(  # noqa: C901
     _reject_an_engine_that_cannot_be_disaggregated(field, roles)
     _reject_cache_under_a_hand_written_mode(field, roles, disaggregation)
     _reject_a_policy_the_mode_cannot_apply(disaggregation)
-    _reject_router_params_the_platform_owns(roles, disaggregation)
+    _reject_router_params_the_platform_owns(
+        roles,
+        disaggregation,
+        backend_version=field("backend_version"),
+        image_name=field("image_name"),
+    )
     launch_fields = ("backend", "backend_parameters", "disaggregation")
     changed = stored is None or any(
         field(name) != getattr(stored, name) for name in launch_fields
@@ -368,12 +373,20 @@ def validate_managed_pd_topology(model: Model, topology: ValidatedTopology) -> N
         )
 
 
-def _reject_router_params_the_platform_owns(roles, disaggregation) -> None:
+def _reject_router_params_the_platform_owns(
+    roles,
+    disaggregation,
+    *,
+    backend_version: Optional[str] = None,
+    image_name: Optional[str] = None,
+) -> None:
     """Refuse peer flags that would append unreachable members to the router.
 
     The catalog declares ownership of peer flags, which append rather than
     replace upstreams. Tunable and connection flags remain user-overridable.
     """
+    from types import SimpleNamespace
+
     router = next(
         (
             r
@@ -385,9 +398,18 @@ def _reject_router_params_the_platform_owns(roles, disaggregation) -> None:
     if router is None:
         return
     mode = get_pd_mode(disaggregation.mode.value)
-    if mode is None or mode.router is None:
+    if mode is None:
         return
-    owned = set(mode.router.platform_owned_flags)
+    selected_router = mode.router_for_model(
+        SimpleNamespace(
+            backend_version=backend_version,
+            image_name=image_name,
+            roles=roles,
+        )
+    )
+    if selected_router is None:
+        return
+    owned = set(selected_router.platform_owned_flags)
     if not owned:
         return
     for param in flatten_to_argv(router.backend_parameters):
@@ -399,7 +421,7 @@ def _reject_router_params_the_platform_owns(roles, disaggregation) -> None:
                     f"'{name}' on the router is set by GPUStack from where the "
                     f"group was placed, so it cannot be given here. Adjustable "
                     f"router flags for this mode: "
-                    f"{', '.join(a.flag for a in mode.router.tunable_args) or 'none'}."
+                    f"{', '.join(a.flag for a in selected_router.tunable_args) or 'none'}."
                 )
             )
 

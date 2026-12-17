@@ -597,7 +597,8 @@ async def reconcile(  # noqa: C901
     rather than `Authorization`: the token authorises the HOP, and the router
     has its own opinion about `Authorization`.
     """
-    if mode is None or not mode.router.membership_api_usable:
+    router = mode.router_for_model(model) if mode is not None else None
+    if router is None or not router.membership_api_usable:
         # The recipe does not launch the flag the API needs. Nothing to do,
         # and specifically NOT a failure: the group is on the command-line
         # path, where the router already knows its peers.
@@ -608,7 +609,7 @@ async def reconcile(  # noqa: C901
             ok=False, reason="the router's address is not known yet"
         )
 
-    api = mode.router.membership_api
+    api = router.membership_api
     wanted = desired_members(model, instances, worker_ip_by_id)
     ports = desired_member_ports(instances, worker_ip_by_id)
     managed = mode.name.startswith("vllm-") and any(

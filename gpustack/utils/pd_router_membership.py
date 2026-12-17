@@ -136,4 +136,7 @@ def membership_update_policy(
     router = next((r for r in (model.roles or []) if r.name == "router"), None)
     if mode is None or router is None or router.run_command:
         return PDRouterMembershipUpdateEnum.MANUAL
-    return mode.router.membership_update
+    selected = mode.router_for_model(model)
+    if selected is None:
+        return PDRouterMembershipUpdateEnum.MANUAL
+    return selected.membership_update

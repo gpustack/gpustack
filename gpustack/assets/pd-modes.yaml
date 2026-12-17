@@ -654,102 +654,125 @@ modes:
           # both roles carry it. See prefill for what it costs to omit.
           MC_TCP_ENABLE_CONNECTION_POOL: "1"
     router:
-      membership_update: dynamic
+      membership_update: restart
       protocol: same_dispatch
       image: "{{runner_image}}"
-      ports:
-        # Without --prometheus-port the router still binds, on the hardcoded
-        # 29000, while its own port serves /metrics as 404 — so a second group's
-        # router on the same host collides and scraping finds nothing.
-        - { name: prometheus, count: 1, inject_to: args }
       entrypoint:
-        - python3
-        - -m
-        - sglang_router.launch_router
+        - sgl-router
       connection_args:
-        - --pd-disaggregation
+        - --model-id
+        - "{{model_name}}"
+        - --no-tokenizer
         - --host
         - "{{worker_ip}}"
         - --port
         - "{{port}}"
-        # A bind address, not just an advertised one: left unset the exposition
-        # is reachable only from the router's own netns, which puts the
-        # PD-effectiveness denominator out of reach of the server.
-        - --prometheus-host
-        - "{{worker_ip}}"
-        - --prometheus-port
-        - "{{ports.prometheus}}"
-      tunable_args:
-        # Stated rather than changed on the prefill side: this gateway also
-        # defaults to cache_aware, so writing it removes a silent divergence
-        # between the two recipes. Decode moves off the default for the reason
-        # given in vllm-nixl. This gateway's policy set is the vLLM fork's minus
-        # consistent_hash and rendezvous_hash, plus `manual` (explicit routing
-        # keys).
-        - flag: --prefill-policy
-          default: "cache_aware"
-          options: [random, round_robin, cache_aware, power_of_two, manual, bucket]
-        - flag: --decode-policy
-          default: "round_robin"
-          options: [random, round_robin, cache_aware, power_of_two, manual]
-        # The same two values as vllm-nixl, and for the same reason:
-        # `vllm-project/router` is a fork of this gateway, so its defaults are
-        # this one's verbatim. Unlike that fork, here the breaker IS fed on the
-        # PD path. See vllm-nixl for why the health check is left alone, and the
-        # header for the recovery side — on this recipe a stuck-open circuit
-        # also has an exit that needs no operator, since the roles'
-        # SGLANG_ENABLE_FAILED_SESSION_PROBE un-blacklists a session once it
-        # answers again.
-        - flag: --cb-failure-threshold
-          default: "10"
-          value_type: int
-          min: 1
-        - flag: --retry-max-retries
-          default: "3"
-          value_type: int
-          min: 0
       peers:
-        style: repeated_flag
-        # A prefill peer is "URL BOOTSTRAP_PORT". `peer.ports.` and not
-        # `ports.`: in the deployment scope that name means the *router's* band,
-        # and for a two-prefill group there is no single right answer there at
-        # all — each prefill was allocated its own.
-        prefill: { flag: "--prefill", value: "http://{{peer.ip}}:{{peer.port}} {{peer.ports.bootstrap}}" }
-        decode: { flag: "--decode", value: "http://{{peer.ip}}:{{peer.port}}" }
+        style: sglang_worker_urls
       capabilities:
         metrics: true
         models_endpoint: true
-        # SGLang's Mooncake path exports no KV-expiry counter.
         kv_expired_metric: false
-      # No `requires_args`, and that is the difference from the vLLM fork: here
-      # the CLI peers and the API go through the *same* registration job and the
-      # PD router reads the shared registry on every request, so there is no
-      # flag to turn membership on and no window where the group is empty.
-      #
-      # `remove` names `{id}`, not `{url}`, and the id is read back off `probe`
-      # rather than constructed: from v0.5.7 it is a UUID the registry mints on
-      # admission, and `DELETE /workers/{url}` answers `400 Invalid worker_id`.
-      #
-      # `bootstrap_port` renders to a NUMBER (the value template is a bare
-      # placeholder, which keeps the band's type); a string is refused with
-      # `invalid type: string "9002", expected u16` and the member never
-      # registers. Decode declares no bootstrap band, so the key resolves to
-      # nothing and is left out of its body — what upstream expects, since a
-      # decode has no bootstrap service to name.
-      membership_api:
-        add: POST /workers
-        remove: DELETE /workers/{id}
-        # Load-bearing twice over: the add is asynchronous (202 = queued), and
-        # upstream health-checks the peer before admitting it and drops it
-        # silently on timeout.
-        probe: GET /workers
-        body:
-          bootstrap_port: "{{peer.ports.bootstrap}}"
-        role_field: worker_type
-        role_values:
-          prefill: prefill
-          decode: decode
-      health_path: /health
+      health_path: /readyz
+    router_variants:
+      - backend_versions: "<1.0.0"
+        router:
+          membership_update: dynamic
+          protocol: same_dispatch
+          image: "{{runner_image}}"
+          ports:
+            # Without --prometheus-port the router still binds, on the hardcoded
+            # 29000, while its own port serves /metrics as 404 — so a second group's
+            # router on the same host collides and scraping finds nothing.
+            - { name: prometheus, count: 1, inject_to: args }
+          entrypoint:
+            - python3
+            - -m
+            - sglang_router.launch_router
+          connection_args:
+            - --pd-disaggregation
+            - --host
+            - "{{worker_ip}}"
+            - --port
+            - "{{port}}"
+            # A bind address, not just an advertised one: left unset the exposition
+            # is reachable only from the router's own netns, which puts the
+            # PD-effectiveness denominator out of reach of the server.
+            - --prometheus-host
+            - "{{worker_ip}}"
+            - --prometheus-port
+            - "{{ports.prometheus}}"
+          tunable_args:
+            # Stated rather than changed on the prefill side: this gateway also
+            # defaults to cache_aware, so writing it removes a silent divergence
+            # between the two recipes. Decode moves off the default for the reason
+            # given in vllm-nixl. This gateway's policy set is the vLLM fork's minus
+            # consistent_hash and rendezvous_hash, plus `manual` (explicit routing
+            # keys).
+            - flag: --prefill-policy
+              default: "cache_aware"
+              options: [random, round_robin, cache_aware, power_of_two, manual, bucket]
+            - flag: --decode-policy
+              default: "round_robin"
+              options: [random, round_robin, cache_aware, power_of_two, manual]
+            # The same two values as vllm-nixl, and for the same reason:
+            # `vllm-project/router` is a fork of this gateway, so its defaults are
+            # this one's verbatim. Unlike that fork, here the breaker IS fed on the
+            # PD path. See vllm-nixl for why the health check is left alone, and the
+            # header for the recovery side — on this recipe a stuck-open circuit
+            # also has an exit that needs no operator, since the roles'
+            # SGLANG_ENABLE_FAILED_SESSION_PROBE un-blacklists a session once it
+            # answers again.
+            - flag: --cb-failure-threshold
+              default: "10"
+              value_type: int
+              min: 1
+            - flag: --retry-max-retries
+              default: "3"
+              value_type: int
+              min: 0
+          peers:
+            style: repeated_flag
+            # A prefill peer is "URL BOOTSTRAP_PORT". `peer.ports.` and not
+            # `ports.`: in the deployment scope that name means the *router's* band,
+            # and for a two-prefill group there is no single right answer there at
+            # all — each prefill was allocated its own.
+            prefill: { flag: "--prefill", value: "http://{{peer.ip}}:{{peer.port}} {{peer.ports.bootstrap}}" }
+            decode: { flag: "--decode", value: "http://{{peer.ip}}:{{peer.port}}" }
+          capabilities:
+            metrics: true
+            models_endpoint: true
+            # SGLang's Mooncake path exports no KV-expiry counter.
+            kv_expired_metric: false
+          # No `requires_args`, and that is the difference from the vLLM fork: here
+          # the CLI peers and the API go through the *same* registration job and the
+          # PD router reads the shared registry on every request, so there is no
+          # flag to turn membership on and no window where the group is empty.
+          #
+          # `remove` names `{id}`, not `{url}`, and the id is read back off `probe`
+          # rather than constructed: from v0.5.7 it is a UUID the registry mints on
+          # admission, and `DELETE /workers/{url}` answers `400 Invalid worker_id`.
+          #
+          # `bootstrap_port` renders to a NUMBER (the value template is a bare
+          # placeholder, which keeps the band's type); a string is refused with
+          # `invalid type: string "9002", expected u16` and the member never
+          # registers. Decode declares no bootstrap band, so the key resolves to
+          # nothing and is left out of its body — what upstream expects, since a
+          # decode has no bootstrap service to name.
+          membership_api:
+            add: POST /workers
+            remove: DELETE /workers/{id}
+            # Load-bearing twice over: the add is asynchronous (202 = queued), and
+            # upstream health-checks the peer before admitting it and drops it
+            # silently on timeout.
+            probe: GET /workers
+            body:
+              bootstrap_port: "{{peer.ports.bootstrap}}"
+            role_field: worker_type
+            role_values:
+              prefill: prefill
+              decode: decode
+          health_path: /health
 
   - name: sglang-nixl
     transport: NIXL
@@ -812,72 +835,95 @@ modes:
           SGLANG_DISAGGREGATION_NIXL_BACKEND: UCX
           UCX_NET_DEVICES: "{{net_device}}"
     router:
-      membership_update: dynamic
+      membership_update: restart
       protocol: same_dispatch
       image: "{{runner_image}}"
-      ports:
-        # Same collision as sglang-mooncake: without this the router binds the
-        # hardcoded 29000 and its own port serves /metrics as 404.
-        - { name: prometheus, count: 1, inject_to: args }
       entrypoint:
-        - python3
-        - -m
-        - sglang_router.launch_router
+        - sgl-router
       connection_args:
-        - --pd-disaggregation
+        - --model-id
+        - "{{model_name}}"
+        - --no-tokenizer
         - --host
         - "{{worker_ip}}"
         - --port
         - "{{port}}"
-        # A bind address, not just an advertised one: left unset the exposition
-        # is reachable only from the router's own netns.
-        - --prometheus-host
-        - "{{worker_ip}}"
-        - --prometheus-port
-        - "{{ports.prometheus}}"
-      tunable_args:
-        # Same policies, same values and same reasoning as sglang-mooncake: the
-        # two recipes run the same router binary.
-        - flag: --prefill-policy
-          default: "cache_aware"
-          options: [random, round_robin, cache_aware, power_of_two, manual, bucket]
-        - flag: --decode-policy
-          default: "round_robin"
-          options: [random, round_robin, cache_aware, power_of_two, manual]
-        - flag: --cb-failure-threshold
-          default: "10"
-          value_type: int
-          min: 1
-        - flag: --retry-max-retries
-          default: "3"
-          value_type: int
-          min: 0
       peers:
-        style: repeated_flag
-        # `peer.ports.` and not `ports.`: in the deployment scope that name
-        # means the *router's* band, and for a two-prefill group there is no
-        # single right answer there at all.
-        prefill: { flag: "--prefill", value: "http://{{peer.ip}}:{{peer.port}} {{peer.ports.bootstrap}}" }
-        decode: { flag: "--decode", value: "http://{{peer.ip}}:{{peer.port}}" }
+        style: sglang_worker_urls
       capabilities:
         metrics: true
         models_endpoint: true
         kv_expired_metric: false
-      # Same gateway and the same shared registry as sglang-mooncake — only the
-      # engine's transfer backend differs, and membership is a property of the
-      # router. See that recipe for why `remove` names `{id}` and why
-      # `bootstrap_port` must render to a number.
-      membership_api:
-        add: POST /workers
-        remove: DELETE /workers/{id}
-        probe: GET /workers
-        body:
-          bootstrap_port: "{{peer.ports.bootstrap}}"
-        role_field: worker_type
-        role_values:
-          prefill: prefill
-          decode: decode
-      health_path: /health
+      health_path: /readyz
+    router_variants:
+      - backend_versions: "<1.0.0"
+        router:
+          membership_update: dynamic
+          protocol: same_dispatch
+          image: "{{runner_image}}"
+          ports:
+            # Same collision as sglang-mooncake: without this the router binds the
+            # hardcoded 29000 and its own port serves /metrics as 404.
+            - { name: prometheus, count: 1, inject_to: args }
+          entrypoint:
+            - python3
+            - -m
+            - sglang_router.launch_router
+          connection_args:
+            - --pd-disaggregation
+            - --host
+            - "{{worker_ip}}"
+            - --port
+            - "{{port}}"
+            # A bind address, not just an advertised one: left unset the exposition
+            # is reachable only from the router's own netns.
+            - --prometheus-host
+            - "{{worker_ip}}"
+            - --prometheus-port
+            - "{{ports.prometheus}}"
+          tunable_args:
+            # Same policies, same values and same reasoning as sglang-mooncake: the
+            # two recipes run the same router binary.
+            - flag: --prefill-policy
+              default: "cache_aware"
+              options: [random, round_robin, cache_aware, power_of_two, manual, bucket]
+            - flag: --decode-policy
+              default: "round_robin"
+              options: [random, round_robin, cache_aware, power_of_two, manual]
+            - flag: --cb-failure-threshold
+              default: "10"
+              value_type: int
+              min: 1
+            - flag: --retry-max-retries
+              default: "3"
+              value_type: int
+              min: 0
+          peers:
+            style: repeated_flag
+            # `peer.ports.` and not `ports.`: in the deployment scope that name
+            # means the *router's* band, and for a two-prefill group there is no
+            # single right answer there at all.
+            prefill: { flag: "--prefill", value: "http://{{peer.ip}}:{{peer.port}} {{peer.ports.bootstrap}}" }
+            decode: { flag: "--decode", value: "http://{{peer.ip}}:{{peer.port}}" }
+          capabilities:
+            metrics: true
+            models_endpoint: true
+            kv_expired_metric: false
+          # Same gateway and the same shared registry as sglang-mooncake — only the
+          # engine's transfer backend differs, and membership is a property of the
+          # router. See that recipe for why `remove` names `{id}` and why
+          # `bootstrap_port` must render to a number.
+          membership_api:
+            add: POST /workers
+            remove: DELETE /workers/{id}
+            probe: GET /workers
+            body:
+              bootstrap_port: "{{peer.ports.bootstrap}}"
+            role_field: worker_type
+            role_values:
+              prefill: prefill
+              decode: decode
+          health_path: /health
 
   - name: vllm-ascend-mooncake
     transport: Mooncake

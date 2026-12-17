@@ -131,9 +131,13 @@ def band_specs_for(model, role: Optional[str], *, context: str = "") -> List:
         )
         return []
 
-    # A router's declaration lives on `mode.router`, not in `mode.roles` -- it
-    # is a command line, not an engine.
-    holder = mode.router if role == RoleNameEnum.ROUTER.value else mode.role(role)
+    # A router's declaration lives on `mode.router` (or a versioned variant),
+    # not in `mode.roles` -- it is a command line, not an engine.
+    holder = (
+        mode.router_for_model(model)
+        if role == RoleNameEnum.ROUTER.value
+        else mode.role(role)
+    )
     specs = list(getattr(holder, "ports", None) or [])
     if (
         mode.name == "vllm-mooncake"

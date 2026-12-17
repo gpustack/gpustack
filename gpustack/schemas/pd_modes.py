@@ -1,6 +1,6 @@
 import re
 from enum import Enum
-from typing import Any, Dict, Iterator, List, Literal, Optional, Union
+from typing import Any, Dict, Iterator, List, Literal, Optional, Tuple, Union
 
 from pydantic import BaseModel, model_validator
 
@@ -81,6 +81,9 @@ class PDPeerStyleEnum(str, Enum):
 
     PARALLEL_LISTS = "parallel_lists"
     """--prefiller-hosts a b --prefiller-ports 1 2 (vllm-ascend's proxy example)."""
+
+    SGLANG_WORKER_URLS = "sglang_worker_urls"
+    """--worker-urls http://p:1 http://d:2 (native SGLang sgl-router binary)."""
 
     USER_PROVIDED = "user_provided"
     """The platform renders nothing; the image and command are the user's.
@@ -731,6 +734,8 @@ class PDRouter(BaseModel):
         """
         flags: List[str] = []
         if self.peers is not None:
+            if self.peers.style == PDPeerStyleEnum.SGLANG_WORKER_URLS:
+                flags.append("--worker-urls")
             for spec in (self.peers.prefill, self.peers.decode):
                 for key in ("flag", "host_flag", "port_flag"):
                     value = spec.get(key)
@@ -797,6 +802,19 @@ class PDRouter(BaseModel):
         return self
 
     @model_validator(mode="after")
+    def check_sglang_worker_urls(self) -> "PDRouter":
+        if (
+            self.peers is not None
+            and self.peers.style == PDPeerStyleEnum.SGLANG_WORKER_URLS
+            and (self.peers.prefill or self.peers.decode)
+        ):
+            raise ValueError(
+                "sglang_worker_urls passes all peers through --worker-urls and "
+                "must not declare per-role prefill/decode peer specs"
+            )
+        return self
+
+    @model_validator(mode="after")
     def check_membership_update(self) -> "PDRouter":
         if (
             self.membership_update == PDRouterMembershipUpdateEnum.DYNAMIC
@@ -826,6 +844,57 @@ class PDRouter(BaseModel):
     @property
     def port_names(self) -> List[str]:
         return [port.name for port in self.ports]
+
+
+class PDRouterVariant(BaseModel):
+    """Version-scoped managed router override for a PD mode."""
+
+    backend_versions: str
+    router: PDRouter
+
+
+def pd_model_backend_version(
+    model: Any,
+    backend_version: Optional[str] = None,
+) -> Optional[str]:
+    """Resolve the engine version used to select a PD mode's router variant."""
+    if backend_version:
+        return str(backend_version)
+    if model is None:
+        return None
+    direct = getattr(model, "backend_version", None)
+    if direct:
+        return str(direct)
+    roles = getattr(model, "roles", None) or []
+    role_by_name = {
+        getattr(role, "name", None): role for role in roles if role is not None
+    }
+    for name in ("router", "prefill", "decode"):
+        role = role_by_name.get(name)
+        role_ver = getattr(role, "backend_version", None) if role is not None else None
+        if role_ver:
+            return str(role_ver)
+    images = [getattr(model, "image_name", None)]
+    for name in ("router", "prefill", "decode"):
+        role = role_by_name.get(name)
+        if role is not None:
+            images.append(getattr(role, "image_name", None))
+    for image in images:
+        if not image:
+            continue
+        try:
+            from gpustack_runner import DockerImage, parse_image
+
+            parsed = DockerImage.from_string(str(image))
+            if parsed is None:
+                parts = parse_image(str(image))
+                if parts and parts[2] == "runner" and parts[3]:
+                    parsed = DockerImage.from_string(f"gpustack/runner:{parts[3]}")
+        except Exception:
+            continue
+        if parsed is not None and parsed.service_version:
+            return str(parsed.service_version)
+    return None
 
 
 class PDTensorParallelPairingEnum(str, Enum):
@@ -978,6 +1047,8 @@ class PDMode(BaseModel):
     """Required when variants are declared, for unreadable model KV layouts."""
 
     router: Optional[PDRouter] = None
+    router_variants: List[PDRouterVariant] = []
+    """Optional version-scoped router overrides evaluated before ``router``."""
 
     kv_lease: Optional[PDKVLease] = None
     """Resolved by the loader from the catalog's per-connector registry.
@@ -1004,6 +1075,35 @@ class PDMode(BaseModel):
 
     def role(self, name: str) -> Optional[PDModeRole]:
         return self.roles.get(name)
+
+    def router_for_version(
+        self, backend_version: Optional[str] = None
+    ) -> Optional[PDRouter]:
+        """Return the router configuration matching ``backend_version``."""
+        if backend_version and self.router_variants:
+            from gpustack.utils.version import version_in_range
+
+            for variant in self.router_variants:
+                if version_in_range(backend_version, variant.backend_versions) is True:
+                    return variant.router
+        return self.router
+
+    def router_for_model(
+        self, model: Any, backend_version: Optional[str] = None
+    ) -> Optional[PDRouter]:
+        """Return the router configuration for a model deployment."""
+        return self.router_for_version(
+            pd_model_backend_version(model, backend_version=backend_version)
+        )
+
+    def all_routers(self) -> List[Tuple[str, PDRouter]]:
+        """Return the default router and all versioned variants with labels."""
+        routers: List[Tuple[str, PDRouter]] = []
+        if self.router is not None:
+            routers.append(("router", self.router))
+        for idx, variant in enumerate(self.router_variants):
+            routers.append((f"router_variants[{idx}]", variant.router))
+        return routers
 
     def cache_service(self, provider: str) -> Optional[PDCacheService]:
         return next(
@@ -1127,28 +1227,29 @@ class PDMode(BaseModel):
         its ``bootstrap_port``, and every request routed to that member would
         hang with nothing anywhere saying why.
         """
-        if self.router is None or not self.router.membership_api.body:
-            return self
         allocated = {
             port.name for holder in self._holders_only() for port in holder.ports
         }
-        for key, template in self.router.membership_api.body.items():
-            for occurrence in iter_placeholders(str(template)):
-                parts = occurrence[2:-2].split(".")
-                if parts[:2] != ["peer", "ports"]:
-                    continue
-                if len(parts) != 3 or parts[2] not in allocated:
-                    raise ValueError(
-                        f"router membership_api.body['{key}']: {occurrence} "
-                        "references a port band nothing in this mode allocates"
-                    )
+        for scope, router in self.all_routers():
+            if not router.membership_api.body:
+                continue
+            for key, template in router.membership_api.body.items():
+                for occurrence in iter_placeholders(str(template)):
+                    parts = occurrence[2:-2].split(".")
+                    if parts[:2] != ["peer", "ports"]:
+                        continue
+                    if len(parts) != 3 or parts[2] not in allocated:
+                        raise ValueError(
+                            f"{scope} membership_api.body['{key}']: {occurrence} "
+                            "references a port band nothing in this mode allocates"
+                        )
         return self
 
     def _holders(self):
         for name, role in self.roles.items():
             yield f"role '{name}'", role
-        if self.router is not None:
-            yield "router", self.router
+        for scope, router in self.all_routers():
+            yield scope, router
 
     def _holders_only(self):
         return [holder for _, holder in self._holders()]

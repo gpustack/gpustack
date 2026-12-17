@@ -124,3 +124,27 @@ def test_pasted_tunable_and_connection_flags_are_accepted():
     _reject_router_params_the_platform_owns(
         _roles(["--host 0.0.0.0 --port 9000 --prefill-policy cache_aware"]), _spec()
     )
+
+
+@pytest.mark.parametrize("mode", [PDModeEnum.SGLANG_MOONCAKE, PDModeEnum.SGLANG_NIXL])
+@pytest.mark.parametrize("version", [None, "1.0.0"])
+def test_sglang_1_0_refuses_worker_urls_on_managed_router(mode, version):
+    with pytest.raises(BadRequestException) as error:
+        _reject_router_params_the_platform_owns(
+            _roles(["--worker-urls", "http://other:8000"]),
+            _spec(mode),
+            backend_version=version,
+        )
+    assert "--worker-urls" in error.value.message
+
+
+@pytest.mark.parametrize("mode", [PDModeEnum.SGLANG_MOONCAKE, PDModeEnum.SGLANG_NIXL])
+def test_sglang_legacy_version_refuses_prefill_and_decode_flags(mode):
+    for flag in ("--prefill", "--decode"):
+        with pytest.raises(BadRequestException) as error:
+            _reject_router_params_the_platform_owns(
+                _roles([flag, "http://other:8000"]),
+                _spec(mode),
+                backend_version="0.5.23",
+            )
+        assert flag in error.value.message
