@@ -1197,6 +1197,7 @@ def test_entry_fields_are_pinned():
         "native_anthropic_api",
         "request_priority_mode",
         "env",
+        "volume_mounts",
         "restart_on_error",
         "distributable",
         "extended_kv_cache",
