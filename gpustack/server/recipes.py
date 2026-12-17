@@ -1858,9 +1858,11 @@ def _with_features(
             (m for m in feature.modes if m.name == (mode_name or feature.default_mode)),
             None,
         )
-        for param in feature.args + (mode.args if mode else []):
-            if param not in params:
-                params.append(param)
+        # These are ordered argv fragments. Repeated tokens can be values
+        # of different flags, or intentional repetitions of a flag.
+        params.extend(feature.args)
+        if mode:
+            params.extend(mode.args)
         env.update(feature.env)
         env.update(mode.env if mode else {})
         needs_hub = needs_hub or feature.requires_hf_access
@@ -1873,7 +1875,7 @@ def launched_parameters(recipe: Recipe, variant: RecipeVariant) -> List[str]:
     params, _, _ = _with_features(recipe, variant, {})
     if variant.disaggregation:
         for role in variant.disaggregation.members:
-            params += [p for p in role.backend_parameters if p not in params]
+            params.extend(role.backend_parameters)
     return params
 
 
@@ -1924,7 +1926,7 @@ def _disaggregated_roles(
         return []
     roles: List[Dict[str, Any]] = []
     for role in variant.disaggregation.members:
-        role_params = params + [p for p in role.backend_parameters if p not in params]
+        role_params = params + role.backend_parameters
         role_env = {**env, **role.env}
         role_params, speculative = _speculative(
             recipe, variant.backend, role_params, source
