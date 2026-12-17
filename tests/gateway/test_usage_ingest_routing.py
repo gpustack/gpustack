@@ -156,6 +156,43 @@ def test_token_usage_plugin_targets_a_named_remote_ingest_service(monkeypatch):
     )
 
 
+@pytest.mark.parametrize(
+    "mode, address, expected",
+    [
+        # An IP literal resolves without DNS: static, port 80, real address in
+        # the domain -- whatever the gateway mode.
+        (
+            GatewayModeEnum.external,
+            "10.0.0.5:30081",
+            ("static", "10.0.0.5:30081", 80),
+        ),
+        (GatewayModeEnum.incluster, "10.0.0.5:30081", ("static", "10.0.0.5:30081", 80)),
+        # A hostname must be dns: Higress rejects it in a static registry and
+        # every report then fails to dispatch.
+        (
+            GatewayModeEnum.external,
+            "ingest.example.com:30081",
+            ("dns", "ingest.example.com", 30081),
+        ),
+        (
+            GatewayModeEnum.embedded,
+            "127.0.0.1:30081",
+            ("static", "127.0.0.1:30081", 80),
+        ),
+    ],
+)
+def test_usage_ingest_registry_types_the_address_not_the_mode(mode, address, expected):
+    ns = _role_cfg(mode, False)
+    ns.usage_ingest_address = address
+    registry = get_usage_ingest_registry(
+        SimpleNamespace(
+            usage_ingest_endpoint=Config.usage_ingest_endpoint.__get__(ns),
+            usage_ingest_port=30081,
+        )
+    )
+    assert (registry.type, registry.domain, registry.port) == expected
+
+
 def _bridge_api(existing: McpBridge):
     api = MagicMock()
     api.create_mcpbridge = AsyncMock()

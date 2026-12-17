@@ -524,6 +524,24 @@ async def test_release_retires_the_connection_when_the_lock_is_not_released(
 
 
 @pytest.mark.asyncio
+async def test_release_retires_the_connection_when_cancellation_hits_mid_release(
+    monkeypatch,
+):
+    """A cancellation during RELEASE_LOCK or its commit bypasses ``except
+    Exception``; the lock-owning connection must still be retired."""
+    from gpustack.server import metrics_collector as mc
+
+    fake = _engine("mysql")
+    fake.connection.execute.side_effect = asyncio.CancelledError()
+    monkeypatch.setattr(mc.db, "engine", fake.engine)
+
+    with pytest.raises(asyncio.CancelledError):
+        await mc.release_rollup_lock(fake.connection)
+    fake.connection.invalidate.assert_awaited_once()
+    fake.connection.close.assert_awaited_once()
+
+
+@pytest.mark.asyncio
 async def test_session_rollup_lock_follows_the_dialect():
     """The transaction-scoped advisory lock runs on the flush session for
     PostgreSQL and openGauss, and nowhere else."""

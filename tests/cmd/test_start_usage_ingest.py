@@ -64,3 +64,26 @@ def test_usage_ingest_config_skips_the_external_auth_provider(tmp_path, monkeypa
 
     assert cfg.oidc_issuer is None
     assert cfg.external_auth_type is None
+
+
+def test_usage_ingest_config_ignores_the_servers_tls_files(tmp_path, monkeypatch):
+    """The ingest pod inherits the server's ConfigMap but not its volume
+    mounts, so a TLS file path that is valid for the server would fail
+    Config's existence check there. The service speaks plain HTTP and must
+    not carry the setting at all."""
+    from gpustack.cmd.start import parse_args
+
+    missing = str(tmp_path / "mounts" / "ca.crt")
+    monkeypatch.setenv("GPUSTACK_SSL_CA_CERTFILE", missing)
+    monkeypatch.setenv("GPUSTACK_SSL_CERTFILE", missing)
+    monkeypatch.setenv("GPUSTACK_SSL_KEYFILE", missing)
+    monkeypatch.setenv("GPUSTACK_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("GPUSTACK_GATEWAY_MODE", "disabled")
+
+    cfg = parse_args(_parse([]), for_usage_ingest=True)
+
+    assert (cfg.ssl_ca_certfile, cfg.ssl_certfile, cfg.ssl_keyfile) == (
+        None,
+        None,
+        None,
+    )

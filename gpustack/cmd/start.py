@@ -997,10 +997,19 @@ def parse_args(args: argparse.Namespace, for_usage_ingest: bool = False) -> Conf
     _contribute_plugin_config(args, config_data)
     if for_usage_ingest:
         # Config.__init__ resolves the external-auth provider, which for OIDC
-        # fetches the discovery document over the network. The ingest service
-        # authenticates reports with the derived gateway token only, so it
-        # neither needs the provider nor should its startup depend on the IdP.
-        for option in ("oidc_issuer", "saml_idp_server_url", "cas_server_url"):
+        # fetches the discovery document over the network, and validates the
+        # TLS file settings. The ingest service authenticates reports with the
+        # derived gateway token over plain HTTP: it neither needs the
+        # provider nor should its startup depend on the IdP, and the TLS
+        # files the server mounts are not mounted in its pod.
+        for option in (
+            "oidc_issuer",
+            "saml_idp_server_url",
+            "cas_server_url",
+            "ssl_keyfile",
+            "ssl_certfile",
+            "ssl_ca_certfile",
+        ):
             # None rather than absent, so an environment-provided value is
             # overridden too.
             config_data[option] = None

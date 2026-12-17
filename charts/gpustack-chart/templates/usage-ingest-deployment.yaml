@@ -81,6 +81,9 @@ spec:
           volumeMounts:
             - mountPath: /var/lib/gpustack
               name: usage-ingest-data
+            {{- with .Values.server.usageIngest.extraVolumeMounts }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
       dnsPolicy: ClusterFirst
       restartPolicy: Always
       schedulerName: default-scheduler
@@ -89,4 +92,7 @@ spec:
       volumes:
         - name: usage-ingest-data
           emptyDir: {}
+        {{- with .Values.server.usageIngest.extraVolumes }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
 {{- end }}
