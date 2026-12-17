@@ -903,7 +903,7 @@ async def hold_shared_object_lock(
             raise
 
 
-@retry(stop=stop_after_attempt(5), wait=wait_fixed(2))
+@retry(stop=stop_after_attempt(5), wait=wait_fixed(2), reraise=True)
 async def ensure_mcp_bridge(
     client: NetworkingHigressIoV1Api,
     namespace: str,
@@ -1480,7 +1480,7 @@ async def ensure_model_ingress(
             )
 
 
-@retry(stop=stop_after_attempt(5), wait=wait_fixed(2))
+@retry(stop=stop_after_attempt(5), wait=wait_fixed(2), reraise=True)
 async def ensure_wasm_plugin(
     api: ExtensionsHigressIoV1Api,
     name: str,

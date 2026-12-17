@@ -5,7 +5,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from kubernetes_asyncio.client import ApiException
 from kubernetes_asyncio import client as k8s_client
-from tenacity import stop_after_attempt
+from tenacity import stop_after_attempt, wait_none
 
 from gpustack.gateway import utils
 from gpustack.gateway.client.extensions_higress_io_v1_api import (
@@ -343,6 +343,23 @@ async def test_ai_proxy_cleanup_waits_for_a_concurrent_writer(monkeypatch):
     assert [p["id"] for p in plugin["spec"]["defaultConfig"]["providers"]] == [
         provider_id
     ]
+
+
+@pytest.mark.asyncio
+async def test_retry_exhaustion_reports_the_original_error():
+    """The caller sees the conflict, not an opaque retry summary."""
+    # The shipped decorators must re-raise: behind a retry summary the
+    # caller cannot tell a conflict from a timeout.
+    assert ensure_mcp_bridge.retry.reraise is True
+    assert ensure_wasm_plugin.retry.reraise is True
+    client = AsyncMock(spec=NetworkingHigressIoV1Api)
+    client.get_mcpbridge.side_effect = ApiException(status=409)
+    once = ensure_mcp_bridge.retry_with(
+        stop=stop_after_attempt(2), wait=wait_none(), reraise=True
+    )
+    with pytest.raises(ApiException) as raised:
+        await once(client, "gateway", "default", [])
+    assert raised.value.status == 409
 
 
 @pytest.mark.asyncio
