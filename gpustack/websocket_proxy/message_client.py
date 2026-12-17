@@ -80,10 +80,6 @@ class MessageClient:
                 self._websocket = await connect(
                     self.server_uri,
                     proxy=None,
-                    # The tunnel carries inference output, mostly small and
-                    # already-compact messages: per-message deflate costs
-                    # the server CPU on every frame and saves little.
-                    compression=None,
                     additional_headers=headers,
                     ssl=(
                         make_ssl_context()
