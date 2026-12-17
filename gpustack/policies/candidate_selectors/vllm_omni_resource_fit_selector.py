@@ -252,13 +252,15 @@ class VLLMOmniResourceFitSelector(CustomBackendResourceFitSelector):
         if plan.has_explicit_topology:
             if slot_count < len(plan.slot_fractions):
                 # Manual overcommit fallback with fewer GPUs than the stage
-                # topology requires: compact active slots onto the selected GPUs.
+                # topology requires: keep the largest active slot fractions so
+                # asymmetric profiles (e.g. [0.7, 0.9]) reserve conservatively
+                # and stay consistent with reported vram_utilization.
                 active_fracs = [
                     frac
                     for frac, active in zip(plan.slot_fractions, plan.active_slot_flags)
                     if active
                 ]
-                chosen_fracs = active_fracs[:slot_count]
+                chosen_fracs = sorted(active_fracs, reverse=True)[:slot_count]
                 pad = slot_count - len(chosen_fracs)
                 slot_fractions = tuple(chosen_fracs) + (0.0,) * pad
                 active_flags = (True,) * len(chosen_fracs) + (False,) * pad
@@ -540,77 +542,81 @@ class VLLMOmniResourceFitSelector(CustomBackendResourceFitSelector):
             overcommit=overcommit,
         )
 
-    @staticmethod
-    def _manual_under_count_warning(
+    def _manual_warnings(
+        self,
         worker_name: str,
         selected_count: int,
-        slot_count: int,
+        requested_slot_count: int,
         plan: ResolvedOmniMemoryPlan,
-    ) -> Optional[str]:
-        if selected_count < plan.required_gpus:
-            return (
+    ) -> List[str]:
+        """Collect non-blocking warnings for manual GPU selection overcommit."""
+        warnings: List[str] = []
+        conflict = self._parallelism_conflict_message(plan)
+        if conflict is not None:
+            warnings.append(conflict)
+        if selected_count < requested_slot_count:
+            warnings.append(
+                f"Selected {selected_count} GPU(s) on worker {worker_name}, "
+                f"but deployment requires at least {requested_slot_count} GPU(s)."
+            )
+        elif selected_count < plan.required_gpus:
+            warnings.append(
                 f"Selected {selected_count} GPU(s) on worker {worker_name}, "
                 f"but vLLM-Omni stage configuration requires at least "
                 f"{plan.required_gpus} GPU(s)."
             )
-        if slot_count < plan.required_gpus:
-            return (
-                f"Configured gpus_per_replica ({slot_count}) on worker {worker_name} "
-                f"is fewer than the {plan.required_gpus} GPU(s) required by "
-                f"vLLM-Omni stage configuration."
+        elif requested_slot_count < plan.required_gpus:
+            warnings.append(
+                f"Configured gpus_per_replica ({requested_slot_count}) on worker "
+                f"{worker_name} is fewer than the {plan.required_gpus} GPU(s) "
+                f"required by vLLM-Omni stage configuration."
             )
-        return None
+        if plan.has_overcommitted_slot:
+            warnings.append(
+                f"vLLM-Omni stage configuration on worker {worker_name} exceeds 100% "
+                f"VRAM utilization on a single GPU ({plan.slot_fractions})."
+            )
+        return warnings
 
     def _evaluate_manual_worker(
         self,
         worker: Worker,
         gpu_type: Optional[str],
         non_overcommit: List[ModelInstanceScheduleCandidate],
-        overcommit: List[
-            Tuple[int, bool, ModelInstanceScheduleCandidate, Optional[str]]
-        ],
+        overcommit: List[Tuple[int, bool, ModelInstanceScheduleCandidate, List[str]]],
     ) -> Optional[str]:
         platform = resolve_worker_omni_platform(worker, gpu_type)
         plan = self._plan_for_platform(platform)
 
-        conflict = self._parallelism_conflict_message(plan)
-        if conflict is not None:
-            return conflict
-
         selected_devices = sorted(
             worker.status.gpu_devices or [], key=lambda d: d.index
         )
+        if not selected_devices:
+            return f"No selected GPUs available on worker {worker.name}."
+
         explicit_gpr = (
             self._model.gpu_selector.gpus_per_replica
             if self._model.gpu_selector
             else None
         )
         if explicit_gpr:
-            slot_count = explicit_gpr
+            requested_slot_count = explicit_gpr
         elif (
             not plan.has_explicit_topology
             and not self._has_unmodeled_config
             and self._explicit_world_size is not None
         ):
-            slot_count = self._explicit_world_size
+            requested_slot_count = self._explicit_world_size
         else:
-            slot_count = len(selected_devices)
+            requested_slot_count = len(selected_devices)
 
-        if len(selected_devices) < slot_count or slot_count <= 0:
-            return (
-                f"Selected {len(selected_devices)} GPU(s) on worker {worker.name}, "
-                f"but deployment requires at least {slot_count} GPU(s)."
-            )
+        if requested_slot_count <= 0:
+            return f"Invalid gpus_per_replica ({requested_slot_count}) on worker {worker.name}."
 
-        under_count_warning = self._manual_under_count_warning(
-            worker.name, len(selected_devices), slot_count, plan
+        warnings = self._manual_warnings(
+            worker.name, len(selected_devices), requested_slot_count, plan
         )
-
-        if plan.has_overcommitted_slot:
-            return (
-                f"vLLM-Omni stage configuration on worker {worker.name} exceeds 100% "
-                f"VRAM utilization on a single GPU ({plan.slot_fractions})."
-            )
+        slot_count = min(requested_slot_count, len(selected_devices))
 
         allocatable = self._resource_view.allocatable(worker, gpu_type)
         ram_ok = allocatable.ram >= self._ram_claim
@@ -625,7 +631,7 @@ class VLLMOmniResourceFitSelector(CustomBackendResourceFitSelector):
                 )
                 avail = allocatable.vram.get(dev.index, 0)
                 deficit = max(0, claim - avail)
-                fits = deficit == 0 and ram_ok and under_count_warning is None
+                fits = deficit == 0 and ram_ok and not warnings
                 cand = self._make_candidate(
                     worker,
                     gpu_type,
@@ -638,11 +644,11 @@ class VLLMOmniResourceFitSelector(CustomBackendResourceFitSelector):
                     non_overcommit.append(cand)
                 else:
                     overcommit.append(
-                        (deficit, deficit > 0 or not ram_ok, cand, under_count_warning)
+                        (deficit, deficit > 0 or not ram_ok, cand, warnings)
                     )
             return None
 
-        if ram_ok and under_count_warning is None:
+        if ram_ok and not warnings:
             feasible = self._select_best_feasible_slots(
                 selected_devices,
                 slot_fractions,
@@ -671,7 +677,7 @@ class VLLMOmniResourceFitSelector(CustomBackendResourceFitSelector):
                     self._make_candidate(
                         worker, gpu_type, chosen, vram_claims, plan, overcommit=True
                     ),
-                    under_count_warning,
+                    warnings,
                 )
             )
         return None
@@ -721,7 +727,7 @@ class VLLMOmniResourceFitSelector(CustomBackendResourceFitSelector):
 
         non_overcommit: List[ModelInstanceScheduleCandidate] = []
         overcommit: List[
-            Tuple[int, bool, ModelInstanceScheduleCandidate, Optional[str]]
+            Tuple[int, bool, ModelInstanceScheduleCandidate, List[str]]
         ] = []
         topology_errors: List[str] = []
 
@@ -759,12 +765,10 @@ class VLLMOmniResourceFitSelector(CustomBackendResourceFitSelector):
             return []
 
         if overcommit:
-            overcommit.sort(key=lambda item: (item[3] is not None, item[0]))
-            _, resource_shortfall, best, under_count_warning = overcommit[0]
+            overcommit.sort(key=lambda item: (bool(item[3]), item[0]))
+            _, resource_shortfall, best, manual_warnings = overcommit[0]
             best.overcommit = True
-            warning_msgs: List[str] = []
-            if under_count_warning:
-                warning_msgs.append(under_count_warning)
+            warning_msgs: List[str] = list(manual_warnings)
             if resource_shortfall or not warning_msgs:
                 warning_msgs.append(
                     f"Selected GPUs {best.gpu_indexes} on worker {best.worker.name} "
