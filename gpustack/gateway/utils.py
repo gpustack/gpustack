@@ -3,6 +3,7 @@ import re
 import logging
 import copy
 import math
+from contextlib import asynccontextmanager
 from urllib.parse import urlparse
 from weakref import WeakValueDictionary
 from dataclasses import dataclass, field as dataclass_field
@@ -18,6 +19,7 @@ from typing import (
     Literal,
     Callable,
     Set,
+    AsyncIterator,
 )
 from tenacity import retry, stop_after_attempt, wait_fixed
 from fastapi import HTTPException
@@ -83,6 +85,11 @@ default_mcp_bridge_name = "default"
 gpustack_ai_proxy_name = "gpustack-ai-proxy"
 gpustack_model_mapper_name = "gpustack-model-mapper"
 gpustack_generic_proxy_router_name = "gpustack-model-router"
+# Kinds of the shared gateway objects, used as the identity of their lock.
+# Writers of one object must name it with the same constant, or they take
+# different locks and the object is read-modify-written concurrently again.
+MCP_BRIDGE_KIND = "McpBridge"
+WASM_PLUGIN_KIND = "WasmPlugin"
 model_ingress_prefix = "ai-route-model-"
 model_route_ingress_prefix = "ai-route-route-"
 provider_id_prefix = "provider-"
@@ -837,12 +844,63 @@ def diff_proxies(
     return need_update, total_list
 
 
-# Different controllers use separate clients to replace the same bridge.
-_mcp_bridge_locks: WeakValueDictionary[
-    Tuple[asyncio.AbstractEventLoop, str, str], asyncio.Lock
+# The gateway's embedded apiserver checks resourceVersion on a replace, but
+# not atomically: two replaces carrying the same version that arrive together
+# are both accepted, and the later one drops what the earlier one wrote.
+# Several objects are shared by concurrent reconciles -- every deployment's
+# registries live in one McpBridge, every deployment's ai-proxy entry in one
+# WasmPlugin -- so their read-modify-write is serialized per object here.
+# The lock serializes the writers inside one server process; a second
+# replica writing the same object is not covered, and the store's own
+# version check is not atomic either, so the cross-process window stays.
+# The registry holds the locks weakly, so an idle process keeps no lock
+# state, and the running loop is part of the key, so a lock is never awaited
+# from two loops: the gateway publishes its resources on a throwaway loop
+# (initialize_gateway runs asyncio.run) before the server's own loop exists,
+# and every writer after that runs on the server's loop.
+_shared_object_locks: WeakValueDictionary[
+    Tuple[asyncio.AbstractEventLoop, str, str, str], asyncio.Lock
 ] = WeakValueDictionary()
-# The Kubernetes client has no default deadline. Bound time holding the lock.
-_MCP_BRIDGE_ATTEMPT_TIMEOUT = 15
+
+# The Kubernetes client has no default deadline. Bound how long one writer
+# may hold the lock. This bounds holding, not waiting: a writer queued behind
+# another one is not dropped while the holder finishes.
+_SHARED_OBJECT_HOLD_TIMEOUT_SECONDS = 15
+
+
+def shared_object_lock(kind: str, namespace: str, name: str) -> asyncio.Lock:
+    """Return the lock serializing read-modify-write of one gateway object."""
+    key = (asyncio.get_running_loop(), kind, namespace, name)
+    lock = _shared_object_locks.get(key)
+    if lock is None:
+        lock = asyncio.Lock()
+        _shared_object_locks[key] = lock
+    return lock
+
+
+@asynccontextmanager
+async def hold_shared_object_lock(
+    kind: str, namespace: str, name: str
+) -> AsyncIterator[None]:
+    """Serialize one read-modify-write of a shared gateway object.
+
+    The deadline covers the time spent holding the lock, not the time spent
+    waiting for it, so a writer queued behind a healthy one is not dropped.
+    A writer that never answers gives up after the deadline and names the
+    object it was writing, so the caller can tell a timeout from a conflict.
+    """
+    lock = shared_object_lock(kind, namespace, name)
+    async with lock:
+        try:
+            async with asyncio.timeout(_SHARED_OBJECT_HOLD_TIMEOUT_SECONDS) as scope:
+                yield
+        except TimeoutError:
+            if scope.expired():
+                raise TimeoutError(
+                    f"Gateway object {kind} {namespace}/{name} did not respond "
+                    f"within {_SHARED_OBJECT_HOLD_TIMEOUT_SECONDS}s"
+                ) from None
+            raise
 
 
 @retry(stop=stop_after_attempt(5), wait=wait_fixed(2))
@@ -859,12 +917,7 @@ async def ensure_mcp_bridge(
 ):
     # Merge against the latest snapshot. Lock one attempt so another writer
     # can make progress during retry backoff.
-    key = (asyncio.get_running_loop(), namespace, mcp_bridge_name)
-    lock = _mcp_bridge_locks.get(key)
-    if lock is None:
-        lock = asyncio.Lock()
-        _mcp_bridge_locks[key] = lock
-    async with lock, asyncio.timeout(_MCP_BRIDGE_ATTEMPT_TIMEOUT):
+    async with hold_shared_object_lock(MCP_BRIDGE_KIND, namespace, mcp_bridge_name):
         existing_bridge = None
         try:
             mcpbridge_dict = await client.get_mcpbridge(namespace, mcp_bridge_name)
@@ -1435,54 +1488,57 @@ async def ensure_wasm_plugin(
     spec_diff: Callable[[Optional[WasmPluginSpec]], WasmPluginSpec],
     extra_labels: Optional[Dict[str, str]] = None,
 ):
-    labels = copy.deepcopy(managed_labels)
-    if extra_labels:
-        labels.update(extra_labels)
-    current_plugin = None
-    try:
-        data: Dict[str, Any] = await api.get_wasmplugin(namespace=namespace, name=name)
-        current_plugin = WasmPlugin.model_validate(data)
-    except ApiException as e:
-        if e.status == 404:
-            current_plugin = None
-        else:
-            raise
-    current_spec = getattr(current_plugin, 'spec', None)
-    expected = spec_diff(copy.deepcopy(current_spec))
-    if expected is None:
-        # No owner can author this CR's spec (e.g. a capability whose
-        # module is unavailable): an absent CR stays absent rather than
-        # being created with an empty spec.
-        return
-    if current_plugin is None:
-        wasm_plugin_body = WasmPlugin(
-            metadata={
-                "name": name,
-                "namespace": namespace,
-                "labels": labels,
-            },
-            spec=expected,
-        )
-        await api.create_wasmplugin(
-            namespace=namespace,
-            body=wasm_plugin_body,
-        )
-        logger.info(f"Created WasmPlugin {name} in namespace {namespace}.")
-    elif match_labels(current_plugin.metadata.get("labels", {}), labels):
-        current_spec = (
-            current_plugin.spec.model_dump(exclude_none=True)
-            if current_plugin.spec
-            else {}
-        )
-        expected_spec = expected.model_dump(exclude_none=True) if expected else {}
-        if current_spec != expected_spec:
-            current_plugin.spec = expected
-            await api.edit_wasmplugin(
-                namespace=namespace,
-                name=name,
-                body=current_plugin,
+    async with hold_shared_object_lock(WASM_PLUGIN_KIND, namespace, name):
+        labels = copy.deepcopy(managed_labels)
+        if extra_labels:
+            labels.update(extra_labels)
+        current_plugin = None
+        try:
+            data: Dict[str, Any] = await api.get_wasmplugin(
+                namespace=namespace, name=name
             )
-            logger.info(f"Updated WasmPlugin {name} in namespace {namespace}.")
+            current_plugin = WasmPlugin.model_validate(data)
+        except ApiException as e:
+            if e.status == 404:
+                current_plugin = None
+            else:
+                raise
+        current_spec = getattr(current_plugin, 'spec', None)
+        expected = spec_diff(copy.deepcopy(current_spec))
+        if expected is None:
+            # No owner can author this CR's spec (e.g. a capability whose
+            # module is unavailable): an absent CR stays absent rather than
+            # being created with an empty spec.
+            return
+        if current_plugin is None:
+            wasm_plugin_body = WasmPlugin(
+                metadata={
+                    "name": name,
+                    "namespace": namespace,
+                    "labels": labels,
+                },
+                spec=expected,
+            )
+            await api.create_wasmplugin(
+                namespace=namespace,
+                body=wasm_plugin_body,
+            )
+            logger.info(f"Created WasmPlugin {name} in namespace {namespace}.")
+        elif match_labels(current_plugin.metadata.get("labels", {}), labels):
+            current_spec = (
+                current_plugin.spec.model_dump(exclude_none=True)
+                if current_plugin.spec
+                else {}
+            )
+            expected_spec = expected.model_dump(exclude_none=True) if expected else {}
+            if current_spec != expected_spec:
+                current_plugin.spec = expected
+                await api.edit_wasmplugin(
+                    namespace=namespace,
+                    name=name,
+                    body=current_plugin,
+                )
+                logger.info(f"Updated WasmPlugin {name} in namespace {namespace}.")
 
 
 async def cleanup_model_mapper(
@@ -2279,48 +2335,58 @@ async def cleanup_ai_proxy_config(
     ) -> bool:
         return _match_rule_provider_id(rule) in kept_provider_ids
 
-    try:
-        extensions_api = ExtensionsHigressIoV1Api(k8s_client.ApiClient(k8s_config))
-        ai_proxy_data = await extensions_api.get_wasmplugin(
-            namespace=namespace,
-            name=gpustack_ai_proxy_name,
-        )
-        existing_plugin = WasmPlugin.model_validate(ai_proxy_data)
-        default_config = existing_plugin.spec.defaultConfig or {}
-        current_providers = default_config.get("providers", [])
-        filtered_providers = [
-            p for p in current_providers if p.get("id") and p.get("id") in ids_to_keep
-        ]
-        default_config["providers"] = filtered_providers
-        # The operator's whitelisted settings ride this write too, so removing
-        # one from config.yaml is recycled even if no model event reconciles
-        # the CR afterwards.
-        apply_ai_proxy_override(default_config, cfg)
-        existing_plugin.spec.defaultConfig = default_config
-        filtered_provider_ids = {
-            p.get("id") for p in filtered_providers if p.get("id") is not None
-        }
-        filtered_rules = []
-        for rule in existing_plugin.spec.matchRules or []:
-            if should_keep_rule(rule, filtered_provider_ids):
-                filtered_rules.append(rule)
-            else:
-                logger.info(
-                    f"Removing ai proxy rule with provider "
-                    f"{_match_rule_provider_id(rule)} and ingress {rule.ingress} "
-                    "as its route, deployment or provider no longer exists."
-                )
-        existing_plugin.spec.matchRules = filtered_rules
-        await extensions_api.edit_wasmplugin(
-            namespace=namespace,
-            name=gpustack_ai_proxy_name,
-            body=existing_plugin,
-        )
-    except k8s_client.ApiException as e:
-        logger.error(
-            f"Failed to cleanup gpustack AI proxy wasmplugin {gpustack_ai_proxy_name}: {e}"
-        )
-        raise
+    # The same ai-proxy CR the model, provider and route reconcilers write
+    # through ensure_wasm_plugin, so it takes the same lock: a cleanup that
+    # read the CR before one of those writes and replaced it afterwards would
+    # drop that write.
+    async with hold_shared_object_lock(
+        WASM_PLUGIN_KIND, namespace, gpustack_ai_proxy_name
+    ):
+        try:
+            extensions_api = ExtensionsHigressIoV1Api(k8s_client.ApiClient(k8s_config))
+            ai_proxy_data = await extensions_api.get_wasmplugin(
+                namespace=namespace,
+                name=gpustack_ai_proxy_name,
+            )
+            existing_plugin = WasmPlugin.model_validate(ai_proxy_data)
+            default_config = existing_plugin.spec.defaultConfig or {}
+            current_providers = default_config.get("providers", [])
+            filtered_providers = [
+                p
+                for p in current_providers
+                if p.get("id") and p.get("id") in ids_to_keep
+            ]
+            default_config["providers"] = filtered_providers
+            # The operator's whitelisted settings ride this write too, so removing
+            # one from config.yaml is recycled even if no model event reconciles
+            # the CR afterwards.
+            apply_ai_proxy_override(default_config, cfg)
+            existing_plugin.spec.defaultConfig = default_config
+            filtered_provider_ids = {
+                p.get("id") for p in filtered_providers if p.get("id") is not None
+            }
+            filtered_rules = []
+            for rule in existing_plugin.spec.matchRules or []:
+                if should_keep_rule(rule, filtered_provider_ids):
+                    filtered_rules.append(rule)
+                else:
+                    logger.info(
+                        f"Removing ai proxy rule with provider "
+                        f"{_match_rule_provider_id(rule)} and ingress {rule.ingress} "
+                        "as its route, deployment or provider no longer exists."
+                    )
+            existing_plugin.spec.matchRules = filtered_rules
+            await extensions_api.edit_wasmplugin(
+                namespace=namespace,
+                name=gpustack_ai_proxy_name,
+                body=existing_plugin,
+            )
+        except k8s_client.ApiException as e:
+            logger.error(
+                f"Failed to cleanup gpustack AI proxy wasmplugin "
+                f"{gpustack_ai_proxy_name}: {e}"
+            )
+            raise
 
 
 # Generic-proxy router plugin: defaultConfig.aliasNameMapping is a flat
