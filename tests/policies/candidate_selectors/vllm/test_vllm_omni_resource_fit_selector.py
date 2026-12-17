@@ -1376,6 +1376,52 @@ async def test_set_model_gpus_per_replica_combines_run_command_and_backend_param
 
 
 @pytest.mark.asyncio
+async def test_set_model_gpus_per_replica_clamps_single_replica_manual_overcommit_and_omitted_backend(
+    config,
+):
+    """Single-replica manual selection caps inferred width to selected GPUs and handles backend=None."""
+    from gpustack.scheduler.scheduler import set_model_gpus_per_replica
+
+    # 2 manually selected GPUs with TP=2 (run_command) + PP=2 (backend_parameters):
+    # width is capped at 2 so pre-validation passes and the selector warns & overcommits.
+    worker_2x32g = _make_worker(1, "worker-2x32g", [32 * GiB, 32 * GiB])
+    under_model = _make_model(
+        "black-forest-labs/FLUX.2-dev",
+        [CategoryEnum.IMAGE],
+        backend_parameters=["--omni", "--pipeline-parallel-size=2"],
+        gpu_ids=["worker-2x32g:cuda:0", "worker-2x32g:cuda:1"],
+        replicas=1,
+    )
+    under_model.run_command = "vllm serve {{model_path}} --tensor-parallel-size=2"
+
+    set_model_gpus_per_replica(under_model, backend_family=BackendEnum.VLLM)
+    assert under_model.gpu_selector.gpus_per_replica == 2
+
+    sel, cands = await _run_omni_selector(
+        config, under_model, [worker_2x32g], weight_vram=40 * GiB
+    )
+    assert len(cands) == 1
+    assert cands[0].overcommit is True
+    assert cands[0].gpu_indexes == [0, 1]
+    assert "conflicts with parallelism world size (4)" in sel.get_messages()[0]
+
+    # Omitted backend (backend=None) still derives world_size=4 instead of 8.
+    omitted_backend_model = _make_model(
+        "black-forest-labs/FLUX.2-dev",
+        [CategoryEnum.IMAGE],
+        backend_parameters=["--omni", "--pipeline-parallel-size=2"],
+        gpu_ids=[f"worker-8x32g:cuda:{i}" for i in range(8)],
+        replicas=1,
+    )
+    omitted_backend_model.backend = None
+    omitted_backend_model.run_command = (
+        "vllm serve {{model_path}} --tensor-parallel-size=2"
+    )
+    set_model_gpus_per_replica(omitted_backend_model, backend_family=BackendEnum.VLLM)
+    assert omitted_backend_model.gpu_selector.gpus_per_replica == 4
+
+
+@pytest.mark.asyncio
 async def test_non_device_stage_override_on_flux_preserves_tp2_and_diffusion_sizing(
     config,
 ):
