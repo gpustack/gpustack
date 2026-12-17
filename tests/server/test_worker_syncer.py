@@ -14,38 +14,55 @@ from tests.utils.mock import mock_async_session
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "fresh_state, state_message, maintenance, reachable, expected_state",
+    "fresh_state, state_message, maintenance, fresh_unreachable, reachable, "
+    "expected_state, expected_unreachable, should_update, soft_deleted",
     [
         pytest.param(
             WorkerStateEnum.READY,
             None,
             None,
+            False,
             True,
             WorkerStateEnum.READY,
+            False,
+            False,
+            False,
             id="heartbeat-recovered",
         ),
         pytest.param(
             WorkerStateEnum.NOT_READY,
             "Worker reported a status error",
             None,
+            False,
             True,
             WorkerStateEnum.NOT_READY,
+            False,
+            False,
+            False,
             id="status-error",
         ),
         pytest.param(
-            WorkerStateEnum.READY,
-            None,
+            WorkerStateEnum.MAINTENANCE,
+            "Planned maintenance",
             Maintenance(enabled=True, message="Planned maintenance"),
+            False,
             True,
             WorkerStateEnum.MAINTENANCE,
+            False,
+            False,
+            False,
             id="maintenance-enabled",
         ),
         pytest.param(
             WorkerStateEnum.PROVISIONING,
             "Worker is being reprovisioned",
             None,
+            False,
             True,
             WorkerStateEnum.PROVISIONING,
+            False,
+            False,
+            False,
             id="provisioning-started",
         ),
         pytest.param(
@@ -53,10 +70,61 @@ from tests.utils.mock import mock_async_session
             None,
             None,
             False,
+            False,
             WorkerStateEnum.UNREACHABLE,
+            True,
+            True,
+            False,
             id="reachability-result-applied",
         ),
-        pytest.param(None, None, None, True, None, id="worker-deleted"),
+        pytest.param(
+            WorkerStateEnum.UNREACHABLE,
+            "Worker is unreachable",
+            None,
+            True,
+            True,
+            WorkerStateEnum.READY,
+            False,
+            True,
+            False,
+            id="unreachable-recovered",
+        ),
+        pytest.param(
+            WorkerStateEnum.MAINTENANCE,
+            "Planned maintenance",
+            Maintenance(enabled=True, message="Planned maintenance"),
+            False,
+            False,
+            WorkerStateEnum.MAINTENANCE,
+            True,
+            True,
+            False,
+            id="maintenance-reachability-changed",
+        ),
+        pytest.param(
+            None,
+            None,
+            None,
+            False,
+            True,
+            None,
+            False,
+            False,
+            False,
+            id="worker-hard-deleted",
+        ),
+        pytest.param(
+            WorkerStateEnum.READY,
+            None,
+            None,
+            False,
+            True,
+            WorkerStateEnum.READY,
+            False,
+            False,
+            True,
+            id="worker-soft-deleted",
+        ),
     ],
 )
 async def test_sync_recomputes_state_on_the_fresh_row_before_writing(
@@ -65,8 +133,12 @@ async def test_sync_recomputes_state_on_the_fresh_row_before_writing(
     fresh_state,
     state_message,
     maintenance,
+    fresh_unreachable,
     reachable,
     expected_state,
+    expected_unreachable,
+    should_update,
+    soft_deleted,
 ):
     now = datetime.now(timezone.utc)
     stale_snapshot = linux_nvidia_1_4090_24gx1()
@@ -78,14 +150,16 @@ async def test_sync_recomputes_state_on_the_fresh_row_before_writing(
 
     cached_row = stale_snapshot.model_copy(deep=True)
     fresh_row = None
-    if fresh_state is not None:
+    if fresh_state is not None or soft_deleted:
         fresh_row = stale_snapshot.model_copy(deep=True)
         fresh_row.name = "renamed-worker"
         fresh_row.heartbeat_time = now
         fresh_row.state = fresh_state
         fresh_row.state_message = state_message
         fresh_row.maintenance = maintenance
-        fresh_row.unreachable = reachable
+        fresh_row.unreachable = fresh_unreachable
+        if soft_deleted:
+            fresh_row.deleted_at = now
 
     monkeypatch.setattr(envs, "WORKER_UNREACHABLE_CHECK_MODE", "enabled")
     monkeypatch.setattr(envs, "WORKER_HEARTBEAT_GRACE_PERIOD", 60)
@@ -95,9 +169,8 @@ async def test_sync_recomputes_state_on_the_fresh_row_before_writing(
             "gpustack.server.worker_syncer.Worker.all",
             AsyncMock(return_value=[stale_snapshot]),
         ),
-        patch(
-            "gpustack.server.worker_syncer.Worker.one_by_id",
-            AsyncMock(return_value=cached_row),
+        patch.object(
+            Worker, "one_by_id", AsyncMock(return_value=cached_row)
         ) as load_row,
         patch(
             "gpustack.server.worker_syncer.Worker.all_by_ids",
@@ -123,11 +196,16 @@ async def test_sync_recomputes_state_on_the_fresh_row_before_writing(
             load_row.assert_awaited_once_with(session, stale_snapshot.id)
             caplog.set_level("INFO", logger="gpustack.server.worker_syncer")
             await WorkerSyncer(lambda: None, lambda: None)._sync_workers_states()
-            if fresh_row is not None and not expected_state.is_provisioning:
+            if should_update:
                 load_row.return_value = fresh_row
                 assert (
                     await WorkerService(session).get_by_id(stale_snapshot.id)
                     is fresh_row
+                )
+            else:
+                assert (
+                    await WorkerService(session).get_by_id(stale_snapshot.id)
+                    is cached_row
                 )
         finally:
             await cache.clear()
@@ -137,25 +215,29 @@ async def test_sync_recomputes_state_on_the_fresh_row_before_writing(
         session, [stale_snapshot.id], for_update=True, refresh=True
     )
     assert stale_snapshot.state == WorkerStateEnum.NOT_READY
-    if fresh_row is None or expected_state.is_provisioning:
+    if not should_update:
         load_row.assert_awaited_once_with(session, stale_snapshot.id)
         update_rows.assert_not_awaited()
         assert "Marked worker" not in caplog.text
         if fresh_row is not None:
+            if soft_deleted:
+                assert fresh_row.deleted_at is not None
             assert fresh_row.state == expected_state
             assert fresh_row.state_message == state_message
-            assert fresh_row.unreachable is reachable
+            assert fresh_row.unreachable is fresh_unreachable
         return
 
     assert load_row.await_count == 2
     update_rows.assert_awaited_once_with(session, [fresh_row])
     assert fresh_row.state == expected_state
     assert fresh_row.heartbeat_time == now
-    assert fresh_row.unreachable is not reachable
+    assert fresh_row.unreachable is expected_unreachable
     if expected_state == WorkerStateEnum.MAINTENANCE:
         assert fresh_row.state_message == maintenance.message
     elif expected_state == WorkerStateEnum.UNREACHABLE:
         assert "/healthz" in fresh_row.state_message
+    elif expected_state == WorkerStateEnum.READY:
+        assert fresh_row.state_message is None
     else:
         assert fresh_row.state_message == state_message
 
