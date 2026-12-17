@@ -647,6 +647,16 @@ class Worker(WorkerBase, BaseModelMixin, table=True):
     # This field should be replaced by x509 credential if mTLS is supported.
     token: Optional[str] = Field(default=None, nullable=True)
 
+    # Server-only registration idempotency key shared across replicas.
+    # Stores a SHA-256 digest of (cluster, caller principal, worker name,
+    # client idempotency key) for the worker's lifetime (cleared on soft delete)
+    # so retries reaching any replica after a timeout or restart recover the
+    # committed worker instead of duplicating or failing.
+    registration_idempotency_key: Optional[str] = Field(
+        default=None,
+        sa_column=Column(String(64), nullable=True, unique=True, index=True),
+    )
+
     @property
     def provision_progress(self) -> Optional[str]:
         """

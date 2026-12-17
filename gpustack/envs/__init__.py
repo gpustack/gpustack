@@ -272,6 +272,15 @@ WORKER_ORPHAN_BENCHMARK_WORKLOAD_CLEANUP_GRACE_PERIOD = int(
 WORKER_UNREACHABLE_CHECK_MODE = os.getenv(
     "GPUSTACK_WORKER_UNREACHABLE_CHECK_MODE", "auto"
 ).lower()
+# Startup grace period (in seconds) before probing a newly registered worker's
+# healthz endpoint when it has not yet reported its first heartbeat.
+WORKER_UNREACHABLE_STARTUP_GRACE_PERIOD = int(
+    os.getenv("GPUSTACK_WORKER_UNREACHABLE_STARTUP_GRACE_PERIOD", 30)
+)
+# HTTP client timeout (in seconds) for worker registration requests.
+WORKER_REGISTRATION_TIMEOUT = float(
+    os.getenv("GPUSTACK_WORKER_REGISTRATION_TIMEOUT", 120)
+)
 
 # Byte budget for one restart of one serving log; the main log, the workload
 # container's log and each sidecar's log are budgeted separately. 0 lifts the

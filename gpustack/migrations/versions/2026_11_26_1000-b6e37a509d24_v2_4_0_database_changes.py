@@ -87,6 +87,10 @@ Bundles the pre-release schema changes for v2.4.0:
    to nullable lets empty strings persist on openGauss while
    ``NullToEmptyString`` maps ``NULL`` back to ``""`` on read.
 
+10. ``workers.registration_idempotency_key``: nullable column with a unique
+    index so worker registration retries with ``X-Idempotency-Key`` recover
+    cleanly across server replicas and restarts.
+
 Revision ID: b6e37a509d24
 Revises: f8c4a291bd65
 Create Date: 2026-11-26 10:00:00.000000
@@ -328,9 +332,11 @@ def upgrade() -> None:
     _consolidate_motor_state()
     _create_router_source_tables()
     _upgrade_router_override_nullable_strings()
+    _upgrade_worker_registration_idempotency()
 
 
 def downgrade() -> None:
+    _downgrade_worker_registration_idempotency()
     _drop_router_source_tables()
     _downgrade_versioned_deployment_columns()
 
@@ -778,3 +784,31 @@ def _upgrade_router_override_nullable_strings() -> None:
                 existing_type=sqlmodel.sql.sqltypes.AutoString(),
                 nullable=True,
             )
+
+
+def _upgrade_worker_registration_idempotency() -> None:
+    if not table_exists('workers'):
+        return
+    if not column_exists('workers', 'registration_idempotency_key'):
+        op.add_column(
+            'workers',
+            sa.Column('registration_idempotency_key', sa.String(64), nullable=True),
+        )
+    index = 'ix_workers_registration_idempotency_key'
+    if not index_exists('workers', index):
+        op.create_index(
+            index,
+            'workers',
+            ['registration_idempotency_key'],
+            unique=True,
+        )
+
+
+def _downgrade_worker_registration_idempotency() -> None:
+    if not table_exists('workers'):
+        return
+    index = 'ix_workers_registration_idempotency_key'
+    if index_exists('workers', index):
+        op.drop_index(index, table_name='workers')
+    if column_exists('workers', 'registration_idempotency_key'):
+        op.drop_column('workers', 'registration_idempotency_key')

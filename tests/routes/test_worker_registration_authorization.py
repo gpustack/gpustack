@@ -50,6 +50,10 @@ def _payload(cluster_id, existing):
 @pytest.fixture
 def registration(monkeypatch):
     session = AsyncMock()
+    exec_result = MagicMock()
+    exec_result.first.return_value = None
+    exec_result.all.return_value = []
+    session.exec = AsyncMock(return_value=exec_result)
 
     @asynccontextmanager
     async def session_context():
@@ -61,17 +65,26 @@ def registration(monkeypatch):
         worker.created_at = worker.updated_at = datetime.now(timezone.utc)
         return worker
 
+    stored_workers = []
+
+    async def find_one_by_fields(_session, fields, options=None):
+        for candidate in stored_workers:
+            if all(getattr(candidate, k, None) == v for k, v in fields.items()):
+                return candidate
+        return None
+
     mocks = SimpleNamespace(
         session=session,
         open_session=MagicMock(side_effect=session_context),
-        list_workers=AsyncMock(return_value=[]),
+        stored_workers=stored_workers,
+        find_worker=AsyncMock(side_effect=find_one_by_fields),
         get_worker=AsyncMock(),
         get_cluster=AsyncMock(),
         get_principal=AsyncMock(return_value=None),
         persist=AsyncMock(side_effect=persisted_worker),
     )
     monkeypatch.setattr(workers, "async_session", mocks.open_session)
-    monkeypatch.setattr(Worker, "all_by_fields", mocks.list_workers)
+    monkeypatch.setattr(Worker, "one_by_fields", mocks.find_worker)
     monkeypatch.setattr(Worker, "one_by_id", mocks.get_worker)
     monkeypatch.setattr(
         workers.ModelInstance, "all_by_field", AsyncMock(return_value=[])
@@ -81,6 +94,7 @@ def registration(monkeypatch):
         workers, "_resolve_existing_worker_principal", mocks.get_principal
     )
     monkeypatch.setattr(workers, "_persist_worker_registration", mocks.persist)
+    workers._registration_inflight.clear()
     app = FastAPI()
     register_handlers(app)
     app.include_router(workers.router, prefix="/v2/workers")
@@ -102,7 +116,7 @@ def test_registration_denies_other_cluster_before_database_access(
     assert response.status_code == 403
     assert "token" not in response.json()
     registration.open_session.assert_not_called()
-    registration.list_workers.assert_not_awaited()
+    registration.find_worker.assert_not_awaited()
     registration.persist.assert_not_awaited()
 
 
@@ -147,7 +161,7 @@ def test_registration_allows_authorized_cluster(
                 "system_principal_id": 30,
             }
         )
-        registration.list_workers.return_value = [worker]
+        registration.stored_workers[:] = [worker]
         registration.get_worker.return_value = worker
         registration.get_principal.return_value = SimpleNamespace(api_keys=[object()])
 
@@ -199,7 +213,7 @@ def test_registration_cannot_reregister_another_workers_record(registration):
             "system_principal_id": 30,
         }
     )
-    registration.list_workers.return_value = [worker]
+    registration.stored_workers[:] = [worker]
     registration.get_worker.return_value = worker
     registration.get_principal.return_value = SimpleNamespace(api_keys=[object()])
 
@@ -223,7 +237,7 @@ def test_reregistration_rechecks_cluster_after_worker_lock(registration):
     )
     current = discovered.model_copy(deep=True)
     current.cluster_id = 200
-    api.list_workers.return_value = [discovered]
+    api.stored_workers[:] = [discovered]
     api.get_worker.return_value = current
     with TestClient(api.app) as client:
         response = client.post('/v2/workers', json=_payload(100, True))
@@ -306,7 +320,7 @@ def test_registration_closes_discovery_before_locking_worker(registration, monke
             'system_principal_id': 30,
         }
     )
-    api.list_workers.return_value = [worker]
+    api.stored_workers[:] = [worker]
     api.get_cluster.return_value = Cluster(
         id=100, name='cluster', provider=ClusterProvider.Docker
     )
@@ -317,6 +331,10 @@ def test_registration_closes_discovery_before_locking_worker(registration, monke
     async def session_context():
         assert len(sessions) == len(closed)
         session = AsyncMock()
+        exec_result = MagicMock()
+        exec_result.first.return_value = None
+        exec_result.all.return_value = []
+        session.exec = AsyncMock(return_value=exec_result)
         sessions.append(session)
         try:
             yield session
@@ -334,7 +352,7 @@ def test_registration_closes_discovery_before_locking_worker(registration, monke
         response = client.post('/v2/workers', json=_payload(100, True))
     assert response.status_code == 200, response.text
     assert len(sessions) == len(closed) == 2
-    assert api.list_workers.await_args.args[0] is sessions[0]
+    assert api.find_worker.await_args.args[0] is sessions[0]
     assert api.persist.await_args.args[0] is sessions[1]
 
 
@@ -591,7 +609,7 @@ def test_registration_repair_binding_obeys_only_assigned_managed_cohort(
     worker = Worker.model_validate(
         {**_payload(100, True), 'id': 20, 'token': 'old', 'system_principal_id': None}
     )
-    registration.list_workers.return_value = [worker]
+    registration.stored_workers[:] = [worker]
     registration.get_worker.return_value = worker
     registration.get_principal.return_value = None
     engine = new_model_instance(1, 'engine', model_id=1, worker_id=7)
@@ -614,7 +632,7 @@ def test_registration_repair_binding_obeys_only_assigned_managed_cohort(
         'all_by_field',
         AsyncMock(return_value=[engine, router]),
     )
-    registration.session.exec.return_value = MagicMock()
+    registration.session.exec.return_value.first.return_value = None
     registration.session.exec.return_value.all.return_value = [engine, router]
     payload = WorkerCreate.model_validate(_payload(100, True))
     payload.worker_version = '2.3.1'

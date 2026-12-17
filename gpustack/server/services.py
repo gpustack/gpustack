@@ -800,6 +800,7 @@ class WorkerService:
         worker_cluster_id = worker.cluster_id
         if kwargs.get("soft"):
             worker.state = WorkerStateEnum.DELETING
+            worker.registration_idempotency_key = None
         result = await worker.delete(self.session, **kwargs)
         # Worker cache is high-frequency, non-security-critical, skip coordinator sync
         await delete_cache_by_key(self.get_by_id, worker_id, sync_coordinator=False)
@@ -2437,13 +2438,14 @@ class ModelInstanceService:
             and not has_model_instance_stop_barrier(instance)
         ]
         bindings = {}
-        for worker_id in sorted(
+        worker_ids = sorted(
             {
-                worker_id
+                member_worker_id
                 for instance in to_guard
-                for worker_id in member_worker_ids(instance)
+                for member_worker_id in member_worker_ids(instance)
             }
-        ):
+        )
+        for worker_id in worker_ids:
             worker = await Worker.one_by_id(self.session, worker_id, refresh=True)
             bindings[worker_id] = getattr(worker, "system_principal_id", None)
         for instance in instances:

@@ -650,7 +650,8 @@ async def test_worker_shares_backend_watch_with_runtime_metrics(monkeypatch):
 
     await runtime.start_async()
 
-    construct_manager.assert_called_once_with(runtime._clientset)
+    construct_manager.assert_called_once_with(runtime._clientset, initialize=False)
+    manager._initialize_cache.assert_called_once_with()
     construct_aggregator.assert_called_once_with(
         cache=runtime._runtime_metrics_cache,
         worker_id_getter=runtime.worker_id,

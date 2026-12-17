@@ -27,7 +27,7 @@ class InferenceBackendManager:
     across the worker layer, combining database operations and real-time listening.
     """
 
-    def __init__(self, clientset: ClientSet):
+    def __init__(self, clientset: ClientSet, initialize: bool = True):
         # backend_name -> owner_principal_id (None = Platform row) -> row.
         # Rows are cached per Hybrid scope so one Org's update can never
         # clobber another Org's (or the Platform's) custom versions;
@@ -48,7 +48,8 @@ class InferenceBackendManager:
         self._watch_task: Optional[asyncio.Task] = None
         self._last_refresh: float = 0.0
 
-        self._initialize_cache()
+        if initialize:
+            self._initialize_cache()
 
     async def start_listener(self) -> None:
         """Start the listener service."""
