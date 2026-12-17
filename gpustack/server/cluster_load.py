@@ -189,41 +189,60 @@ def compute_cluster_load_summary(
     )
 
 
+def _cluster_needs_vram_allocation(cluster: Cluster) -> bool:
+    for worker in cluster.cluster_workers or []:
+        if (
+            getattr(worker, "deleted_at", None) is None
+            and worker.state == WorkerStateEnum.READY
+            and worker.status is not None
+            and (getattr(worker.status, "gpu_devices", None) or [])
+        ):
+            return True
+    return False
+
+
 async def populate_clusters_load(
     session: AsyncSession,
     clusters: Sequence[Cluster],
 ) -> None:
     """Compute and attach live load summaries for a batch of clusters in one DB read."""
-    cluster_ids = [cluster.id for cluster in clusters if cluster.id is not None]
-    if not cluster_ids:
+    if not clusters:
         return
 
-    statement = (
-        select(ModelInstance)
-        .options(
-            load_only(
-                ModelInstance.id,
-                ModelInstance.cluster_id,
-                ModelInstance.worker_id,
-                ModelInstance.gpu_indexes,
-                ModelInstance.gpu_type,
-                ModelInstance.role,
-                ModelInstance.computed_resource_claim,
-                ModelInstance.distributed_servers,
-                ModelInstance.deleted_at,
-            )
-        )
-        .where(
-            col(ModelInstance.cluster_id).in_(cluster_ids),
-            ModelInstance.deleted_at.is_(None),
-        )
-    )
-    all_instances = (await session.exec(statement)).all()
+    gpu_cluster_ids = [
+        cluster.id
+        for cluster in clusters
+        if cluster.id is not None and _cluster_needs_vram_allocation(cluster)
+    ]
 
     instances_by_cluster: Dict[int, List[ModelInstance]] = {}
-    for instance in all_instances:
-        if instance.cluster_id is not None:
-            instances_by_cluster.setdefault(instance.cluster_id, []).append(instance)
+    if gpu_cluster_ids:
+        statement = (
+            select(ModelInstance)
+            .options(
+                load_only(
+                    ModelInstance.id,
+                    ModelInstance.cluster_id,
+                    ModelInstance.worker_id,
+                    ModelInstance.gpu_indexes,
+                    ModelInstance.gpu_type,
+                    ModelInstance.role,
+                    ModelInstance.computed_resource_claim,
+                    ModelInstance.distributed_servers,
+                    ModelInstance.deleted_at,
+                )
+            )
+            .where(
+                col(ModelInstance.cluster_id).in_(gpu_cluster_ids),
+                ModelInstance.deleted_at.is_(None),
+            )
+        )
+        all_instances = (await session.exec(statement)).all()
+        for instance in all_instances:
+            if instance.cluster_id is not None:
+                instances_by_cluster.setdefault(instance.cluster_id, []).append(
+                    instance
+                )
 
     for cluster in clusters:
         cluster._load = compute_cluster_load_summary(

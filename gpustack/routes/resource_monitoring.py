@@ -290,7 +290,7 @@ async def _resolve_cluster(session, ctx, id: int) -> Cluster:
         )
     if not ctx.is_platform_admin and ctx.current_principal_id is None:
         raise ForbiddenException(message='A resolved resource tenant is required')
-    if type(id) is not int or not 0 < id <= 2**63 - 1:
+    if isinstance(id, bool) or not isinstance(id, int) or not 0 < id <= 2**63 - 1:
         raise InvalidException(message='Invalid cluster identifier')
     cluster = await Cluster.one_by_id(session, id)
     assert_cluster_visible(ctx, cluster, not_found_message='Cluster not found')

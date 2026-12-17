@@ -1,11 +1,18 @@
 """Native hardware details, independent of deployment permissions."""
 
-from typing import Dict, List, Literal, Optional
+from typing import Dict, List, Literal, Optional, Tuple
 
 from pydantic import BaseModel, Field, FiniteFloat
 
-from gpustack.schemas.model_metrics import ModelMetric, ResourceDevice
+from gpustack.schemas.model_metrics import (
+    MetricDimensions,
+    MetricStatus,
+    ModelMetric,
+    ResourceDevice,
+)
 from gpustack.schemas.workers import WorkerPublic
+
+ClusterMetricStatistic = Literal['current', 'avg', 'max']
 
 
 class ResourcePlacement(BaseModel):
@@ -56,6 +63,33 @@ class ResourceMetrics(BaseModel):
     metrics: Dict[str, ModelMetric] = Field(default_factory=dict)
 
 
+class ClusterMetricSeries(BaseModel):
+    name: str
+    statistic: ClusterMetricStatistic
+    dimensions: MetricDimensions = Field(default_factory=MetricDimensions)
+    points: List[Tuple[FiniteFloat, Optional[FiniteFloat]]] = Field(
+        default_factory=list
+    )
+
+
+class ClusterMetricSummary(BaseModel):
+    statistic: ClusterMetricStatistic
+    dimensions: MetricDimensions = Field(default_factory=MetricDimensions)
+    value: Optional[FiniteFloat]
+    sample_count: Optional[FiniteFloat] = None
+
+
+class ClusterMetric(BaseModel):
+    kind: Literal['gauge'] = 'gauge'
+    unit: str
+    measurement_scope: str
+    status: MetricStatus = 'no_data'
+    reason: Optional[str] = None
+    supported_statistics: List[ClusterMetricStatistic] = Field(default_factory=list)
+    series: List[ClusterMetricSeries] = Field(default_factory=list)
+    summaries: List[ClusterMetricSummary] = Field(default_factory=list)
+
+
 class ClusterMetrics(BaseModel):
     cluster_id: int
     source: Literal['hardware'] = 'hardware'
@@ -69,4 +103,4 @@ class ClusterMetrics(BaseModel):
     worker_count: int = 0
     ready_worker_count: int = 0
     gpu_count: int = 0
-    metrics: Dict[str, ModelMetric] = Field(default_factory=dict)
+    metrics: Dict[str, ClusterMetric] = Field(default_factory=dict)

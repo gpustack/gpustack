@@ -332,14 +332,13 @@ async def get_clusters(
         if order_by:
             for field, direction in reversed(order_by):
                 reverse = direction == "desc"
-                non_null = [
-                    item
-                    for item in items
-                    if _resolve_sort_value(item, field) is not None
-                ]
-                nulls = [
-                    item for item in items if _resolve_sort_value(item, field) is None
-                ]
+                non_null = []
+                nulls = []
+                for item in items:
+                    if _resolve_sort_value(item, field) is not None:
+                        non_null.append(item)
+                    else:
+                        nulls.append(item)
                 non_null.sort(
                     key=_make_sort_key(field),
                     reverse=reverse,

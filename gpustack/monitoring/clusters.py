@@ -10,13 +10,13 @@ from typing import Dict, List, Optional, Sequence, Tuple
 import aiohttp
 
 from gpustack.schemas.clusters import Cluster
-from gpustack.schemas.model_metrics import (
-    MetricDimensions,
-    MetricSeries,
-    MetricSummary,
-    ModelMetric,
+from gpustack.schemas.model_metrics import MetricDimensions
+from gpustack.schemas.resource_metrics import (
+    ClusterMetric,
+    ClusterMetrics,
+    ClusterMetricSeries,
+    ClusterMetricSummary,
 )
-from gpustack.schemas.resource_metrics import ClusterMetrics
 from gpustack.schemas.workers import Worker, WorkerStateEnum
 
 from . import config as query_config
@@ -83,9 +83,9 @@ def _empty_cluster_metric(
     mode: str,
     status: str,
     reason: Optional[str],
-) -> ModelMetric:
+) -> ClusterMetric:
     stats = ['avg', 'max'] if mode.startswith('avg_max') else ['current']
-    return ModelMetric(
+    return ClusterMetric(
         kind='gauge',
         unit=unit,
         measurement_scope=scope,
@@ -185,13 +185,13 @@ def _entity_expression(
 
 
 def _extract_scalar_points(
-    rows: Sequence[dict], bounds: Tuple[Optional[float], Optional[float]], field: str
+    rows: Sequence[dict], bounds: Tuple[Optional[float], Optional[float]]
 ) -> Dict[float, float]:
     out: Dict[float, float] = {}
     for row in rows:
-        values = row.get(field, [])
-        if field == 'value':
-            values = [values]
+        values = row.get('values')
+        if not isinstance(values, (list, tuple)):
+            continue
         for pair in values:
             if not isinstance(pair, (list, tuple)) or len(pair) != 2:
                 continue
@@ -258,7 +258,7 @@ async def _query_avg_max_metric(
     semaphore: asyncio.Semaphore,
     *,
     not_before: Optional[float] = None,
-) -> ModelMetric:
+) -> ClusterMetric:
     try:
         if len(chunks) == 1:
             base = _entity_expression(
@@ -272,8 +272,8 @@ async def _query_avg_max_metric(
                     client, url, f'max({base})', start, end, step, semaphore
                 ),
             )
-            avg_map = _extract_scalar_points(avg_hist, bounds, 'values')
-            max_map = _extract_scalar_points(max_hist, bounds, 'values')
+            avg_map = _extract_scalar_points(avg_hist, bounds)
+            max_map = _extract_scalar_points(max_hist, bounds)
         else:
             # Exact global average across chunks via sum / count, global max via max.
             sum_by_ts: Dict[float, float] = {}
@@ -299,9 +299,9 @@ async def _query_avg_max_metric(
             chunk_results = await asyncio.gather(*(eval_chunk(c) for c in chunks))
             unbounded = (0, None)
             for s_hist, c_hist, m_hist in chunk_results:
-                s_pts = _extract_scalar_points(s_hist, unbounded, 'values')
-                c_pts = _extract_scalar_points(c_hist, unbounded, 'values')
-                m_pts = _extract_scalar_points(m_hist, bounds, 'values')
+                s_pts = _extract_scalar_points(s_hist, unbounded)
+                c_pts = _extract_scalar_points(c_hist, unbounded)
+                m_pts = _extract_scalar_points(m_hist, bounds)
                 for ts, s_val in s_pts.items():
                     c_val = c_pts.get(ts)
                     if c_val and c_val > 0:
@@ -335,16 +335,16 @@ async def _query_avg_max_metric(
         metric = _empty_cluster_metric(key, unit, scope, mode, status, reason)
         dims = MetricDimensions()
         metric.series = [
-            MetricSeries(
+            ClusterMetricSeries(
                 name='avg', statistic='avg', dimensions=dims, points=avg_points
             ),
-            MetricSeries(
+            ClusterMetricSeries(
                 name='max', statistic='max', dimensions=dims, points=max_points
             ),
         ]
         metric.summaries = [
-            MetricSummary(statistic='avg', dimensions=dims, value=avg_cur),
-            MetricSummary(statistic='max', dimensions=dims, value=max_cur),
+            ClusterMetricSummary(statistic='avg', dimensions=dims, value=avg_cur),
+            ClusterMetricSummary(statistic='max', dimensions=dims, value=max_cur),
         ]
         return metric
     except Exception as exc:
@@ -370,7 +370,7 @@ async def _query_sum_metric(
     semaphore: asyncio.Semaphore,
     *,
     not_before: Optional[float] = None,
-) -> ModelMetric:
+) -> ClusterMetric:
     try:
 
         async def eval_chunk(chunk: Sequence[Dict[str, str]]):
@@ -382,7 +382,7 @@ async def _query_sum_metric(
         chunk_results = await asyncio.gather(*(eval_chunk(c) for c in chunks))
         sum_map: Dict[float, float] = {}
         for hist in chunk_results:
-            for ts, val in _extract_scalar_points(hist, bounds, 'values').items():
+            for ts, val in _extract_scalar_points(hist, bounds).items():
                 sum_map[ts] = sum_map.get(ts, 0.0) + val
 
         cur_total = _latest_recent_value(sum_map, end, step)
@@ -398,10 +398,12 @@ async def _query_sum_metric(
         metric = _empty_cluster_metric(key, unit, scope, mode, status, reason)
         dims = MetricDimensions()
         metric.series = [
-            MetricSeries(name=key, statistic='current', dimensions=dims, points=points)
+            ClusterMetricSeries(
+                name=key, statistic='current', dimensions=dims, points=points
+            )
         ]
         metric.summaries = [
-            MetricSummary(statistic='current', dimensions=dims, value=cur_total)
+            ClusterMetricSummary(statistic='current', dimensions=dims, value=cur_total)
         ]
         return metric
     except Exception as exc:
@@ -567,9 +569,12 @@ async def collect_cluster_metrics(
         if not tasks:
             return
         try:
+            timeout_budget = min(
+                30, _COLLECTION_TIMEOUT_SECONDS + max(0, len(chunks) - 1) * 4
+            )
             results = await asyncio.wait_for(
                 asyncio.gather(*(coro for _, coro in tasks)),
-                timeout=_COLLECTION_TIMEOUT_SECONDS,
+                timeout=timeout_budget,
             )
             for (key, _), metric in zip(tasks, results):
                 response.metrics[key] = metric
