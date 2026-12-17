@@ -69,21 +69,27 @@ class ConnectionManager:
         self, session_id: uuid.UUID, target_url: str
     ) -> TunnelConnection:
         connection = TunnelConnection(session_id, self.websocket)
+        # Taken before the send: the session can be settled while the send is
+        # suspended, and the connection drops its future once it is.
+        connect_result = connection.connect_result
         self._connections[session_id] = connection
 
         message = ConnectRequestMessage(session_id=session_id, target_url=target_url)
-        await self._send_to_websocket(pack_message(message))
-        logger.trace(
-            f"[ConnectionManager] Sent CONNECT_REQUEST for {target_url} (session={session_id})"
-        )
-
         try:
-            await asyncio.wait_for(connection.connect_result, timeout=30)
+            await self._send_to_websocket(pack_message(message))
+            logger.trace(
+                f"[ConnectionManager] Sent CONNECT_REQUEST for {target_url} (session={session_id})"
+            )
+            await asyncio.wait_for(connect_result, timeout=30)
         except (asyncio.TimeoutError, TimeoutError):
             self._connections.pop(session_id, None)
             raise TimeoutError(f"Connection to {target_url} timed out")
-        except asyncio.CancelledError:
+        except BaseException:
             self._connections.pop(session_id, None)
+            if connect_result.done() and not connect_result.cancelled():
+                # Mark it retrieved: when the send is what failed, nobody
+                # awaits the error close_all() may have set meanwhile.
+                connect_result.exception()
             raise
 
         return connection
@@ -222,6 +228,13 @@ class ClientConnectionManager:
         elif isinstance(msg, DataMessage):
             if connection:
                 await connection.handle_data(msg.data)
+            else:
+                # Expected when the target closed first: what the server sent
+                # before it saw the DISCONNECT still arrives.
+                logger.debug(
+                    f"[ClientConnectionManager] Dropping {len(msg.data)} bytes for "
+                    f"unknown session_id={msg.session_id}"
+                )
         elif isinstance(msg, DisconnectMessage):
             connection = self.pop_connection(msg.session_id)
             if connection:
