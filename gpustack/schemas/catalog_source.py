@@ -15,7 +15,7 @@ from gpustack.mixins import BaseModelMixin
 from gpustack.server.cache import delete_cache_by_key, evaluation_defaults_revision
 from .models import Model
 from .model_sets import Catalog, DraftModel, ModelSet, ModelSpec
-from .recipes import Recipe, RecipeVariant
+from .recipes import Recipe, RecipeDocument, RecipeVariant
 from .source import (
     SourceContent,
     SourceMixin,
@@ -157,15 +157,11 @@ def _load_recipes(
 
     Return None when all listed recipes are unreadable so the platform
     recipes remain available. An explicit empty list disables them."""
-    recipes: List[Dict[str, Any]] = []
+    recipes: List[Recipe] = []
     for raw in raw_recipes:
         name = raw.get("name") if isinstance(raw, dict) else None
         try:
-            recipes.append(
-                Recipe(**_string_keys_only(raw)).model_dump(
-                    mode="json", exclude_defaults=True
-                )
-            )
+            recipes.append(Recipe(**_string_keys_only(raw)))
         except (ValidationError, TypeError, ValueError) as e:
             if strict:
                 raise ValueError(f"recipe {name} is unreadable: {e}")
@@ -178,7 +174,13 @@ def _load_recipes(
     if raw_recipes and not recipes:
         logger.warning("Ignoring the catalog's recipes because none are readable")
         return None
-    return recipes
+    # Publication reads the whole document. Reject an invalid layer before
+    # it can replace the source that serves all platform recipes.
+    document = RecipeDocument(recipes=recipes)
+    return [
+        recipe.model_dump(mode="json", exclude_defaults=True)
+        for recipe in document.recipes
+    ]
 
 
 def _load_catalog(raw: Optional[str], strict: bool = False) -> Catalog:

@@ -28,7 +28,7 @@ from gpustack.schemas.catalog_source import (
     layers_on_platform,
     payload_digest,
 )
-from gpustack.schemas.custom_recipes import CustomRecipe
+from gpustack.schemas.custom_recipes import CustomRecipe, model_key
 from gpustack.schemas.recipes import Recipe, RecipeDocument, RecipeVerificationEnum
 from gpustack.schemas.source import SourceContent, SourceTypeEnum
 from gpustack.server.custom_recipes import (
@@ -240,7 +240,9 @@ async def _recipe_rows(session: AsyncSession) -> Tuple:
     return tuple(sorted((name, digest or "") for name, digest in rows.all()))
 
 
-async def reconcile_recipe_entries(session: AsyncSession) -> None:
+async def reconcile_recipe_entries(
+    session: AsyncSession, *, pending_write: bool = False
+) -> None:
     """Rewrite the recipe rows of ``CatalogModelEntry`` from the recipe
     documents in service, and the platform's recipes managed in the UI above
     them: one row per recipe, by name. A document's recipe replaces a lower
@@ -254,6 +256,10 @@ async def reconcile_recipe_entries(session: AsyncSession) -> None:
         try:
             await _rewrite_recipe_entries(session)
         except IntegrityError:
+            # Retrying just publication after rollback would silently discard
+            # the caller's custom recipe. The entire request must be retried.
+            if pending_write:
+                raise
             # Another server created a row of the same name meanwhile; it is
             # read back now, and rewritten over.
             await session.rollback()
@@ -307,17 +313,13 @@ def _desired_rows(
             desired[recipe.name] = (recipe, source.name, source.source_type)
     merged = merge_custom_recipes({n: d[0] for n, d in desired.items()}, customs)
     rows: Dict[str, _DesiredRow] = {}
-    # Names are compared case-insensitively by MySQL, and recipe ids by
-    # lower case alike: the first of names differing only by case is kept.
     taken: Dict[str, str] = {}
     for name, recipe in merged.items():
-        if name.lower() in taken:
-            logger.warning(
-                f"Skipping recipe {name}: its name differs from recipe "
-                f"{taken[name.lower()]}'s only by case"
-            )
+        key = model_key(name)
+        if key in taken:
+            logger.warning(f"Skipping recipe {name}: same model as {taken[key]}")
             continue
-        taken[name.lower()] = name
+        taken[key] = name
         # One of a model no document has is stamped as the UI's own.
         source_name, source_type = (
             desired[name][1:]
@@ -325,7 +327,10 @@ def _desired_rows(
             else (CUSTOM_RECIPES_SOURCE_NAME, SourceTypeEnum.FILE)
         )
         payload = recipe.model_dump(mode="json", exclude_defaults=True)
-        rows[name] = (payload, payload_digest(payload), source_name, source_type)
+        # MySQL can compare names case-insensitively. Keep the exact local
+        # path in the payload and use a distinct, bounded key for its row.
+        row_name = f"/{sha256_of(key)}" if key.startswith("/") else name
+        rows[row_name] = (payload, payload_digest(payload), source_name, source_type)
     return rows
 
 
@@ -339,6 +344,7 @@ async def _rewrite_recipe_entries(session: AsyncSession) -> None:
         tuple((c.id, custom_recipe_digest(c)) for c in customs),
     )
     if _reconciled.get("key") == (sources, await _recipe_rows(session)):
+        await session.commit()
         return
 
     documents = await _layer_documents(layers)

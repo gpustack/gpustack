@@ -154,6 +154,17 @@ def test_a_catalog_holds_its_recipes_to_their_schema():
         )
 
 
+@pytest.mark.parametrize("strict", [True, False])
+def test_a_catalog_must_publish_a_valid_recipe_document(strict):
+    recipe = {"name": "org/A", "title": "A", "variants": [_variant("x")]}
+    with pytest.raises(ValueError, match="unique"):
+        normalize_catalog_yaml(_catalog(recipes=[recipe, recipe]), strict=strict)
+
+    recipe["variants"].append(_variant("x"))
+    with pytest.raises(ValueError, match="duplicate configuration"):
+        normalize_catalog_yaml(_catalog(recipes=[recipe]), strict=strict)
+
+
 def test_a_catalog_whose_recipes_are_all_unreadable_lists_none():
     content = normalize_catalog_yaml(
         _catalog(model_sets=[{"name": "Set"}], recipes=[{"name": "org/A"}])
@@ -1102,6 +1113,30 @@ async def test_a_recipe_renamed_by_case_is_rewritten_where_names_ignore_case(ses
     await catalog_recipes.reconcile_recipe_entries(session)
 
     assert set(await _recipe_rows(session)) == {"org/DeepSeek-V3"}
+
+
+@pytest.mark.asyncio
+async def test_local_paths_are_distinct_even_where_row_names_ignore_case(session):
+    await _names_ignore_case(session)
+    paths = {"/models/Alpha", "/models/alpha"}
+    for path in paths:
+        recipe = {
+            "name": path,
+            "title": "Alpha",
+            "variants": [
+                _variant(
+                    "local", path, source="local_path", origin={"source": "custom"}
+                )
+            ],
+        }
+        await CustomRecipe.create(session, CustomRecipe(name=path, recipe=recipe))
+        await catalog_recipes.reconcile_recipe_entries(session)
+
+    rows = await _recipe_rows(session)
+    assert {row.payload["name"] for row in rows.values()} == paths
+    index = await recipe_service.load_recipe_index(session)
+    for path in paths:
+        assert index.recipes[recipe_service.recipe_id(path)].name == path
 
 
 @pytest.mark.asyncio

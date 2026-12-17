@@ -115,14 +115,6 @@ async def _stored(
     return recipe.model_dump(mode="json", exclude_defaults=True)
 
 
-async def _published(session, owner: Optional[int]) -> None:
-    """Bring what reads recipes up to a write to ``owner``'s: the platform's
-    are written into the recipe rows; an Org's join them when the Org reads
-    them, and need nothing more."""
-    if owner is None:
-        await reconcile_recipe_entries(session)
-
-
 @router.get("", response_model=CustomRecipesPublic)
 async def list_custom_recipes(session: SessionDep, ctx: TenantContextDep):
     """Only rows writable in the active view. All means platform for admins."""
@@ -132,15 +124,24 @@ async def list_custom_recipes(session: SessionDep, ctx: TenantContextDep):
 
 
 @asynccontextmanager
-async def _write(session):
-    """Map concurrent inserts and ORM version conflicts to the same retry."""
+async def _write(session, owner: Optional[int]):
+    """Commit platform writes together with their published rows. Org
+    recipes join the index at read time and need no publication."""
     try:
         yield
+        if owner is None:
+            await session.flush()
+            await reconcile_recipe_entries(session, pending_write=True)
+        else:
+            await session.commit()
     except (IntegrityError, StaleDataError) as exc:
         await session.rollback()
         raise ConflictException(
             message="Recipe changed. Refresh and try again."
         ) from exc
+    except Exception:
+        await session.rollback()
+        raise
 
 
 def _check_revision(row: CustomRecipe, revision: int) -> None:
@@ -185,7 +186,7 @@ async def import_custom_recipes(
         for name, recipe_in in merged.items()
     }
     # All of them or none: committed once, together.
-    async with _write(session):
+    async with _write(session, owner):
         for name, recipe in stored.items():
             if name in rows:
                 await rows[name].update(session, {"recipe": recipe}, auto_commit=False)
@@ -195,8 +196,6 @@ async def import_custom_recipes(
                     CustomRecipe(name=name, recipe=recipe, owner_principal_id=owner),
                     auto_commit=False,
                 )
-        await session.commit()
-    await _published(session, owner)
     return CustomRecipeImportResult(
         created=[n for n in stored if n not in rows],
         updated=[n for n in stored if n in rows],
@@ -218,7 +217,7 @@ async def create_custom_recipe(
         raise ConflictException(
             message=f"A custom recipe for {recipe_in.name} already exists."
         )
-    async with _write(session):
+    async with _write(session, owner):
         row = await CustomRecipe.create(
             session,
             CustomRecipe(
@@ -226,8 +225,8 @@ async def create_custom_recipe(
                 recipe=await _stored(session, ctx, recipe_in),
                 owner_principal_id=owner,
             ),
+            auto_commit=False,
         )
-    await _published(session, owner)
     return _public(row)
 
 
@@ -264,9 +263,12 @@ async def update_custom_recipe(
     # The model is what a custom recipe is of; another model is another one.
     if recipe_in.name != row.name:
         raise BadRequestException(message="A custom recipe's model cannot change.")
-    async with _write(session):
-        await row.update(session, {"recipe": await _stored(session, ctx, recipe_in)})
-    await _published(session, row.owner_principal_id)
+    async with _write(session, row.owner_principal_id):
+        await row.update(
+            session,
+            {"recipe": await _stored(session, ctx, recipe_in)},
+            auto_commit=False,
+        )
     return _public(row)
 
 
@@ -277,7 +279,5 @@ async def delete_custom_recipe(
     row = await _row_or_404(session, ctx, id)
     assert_org_owned_writable(ctx, row, resource_label=_LABEL)
     _check_revision(row, revision)
-    owner = row.owner_principal_id
-    async with _write(session):
-        await row.delete(session)
-    await _published(session, owner)
+    async with _write(session, row.owner_principal_id):
+        await row.delete(session, auto_commit=False)
