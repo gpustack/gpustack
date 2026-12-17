@@ -1,5 +1,6 @@
 import os
 import logging
+import threading
 from typing import Optional, Tuple
 
 import httpx
@@ -55,6 +56,7 @@ class WorkerManager:
         self._cfg = cfg
         self._collector = collector
         self.trace_proxy_enabled = False
+        self._status_sync_lock = threading.Lock()
         worker_token = read_worker_token(self._cfg.data_dir)
         if worker_token:
             self._prepare_clients(worker_token)
@@ -73,15 +75,16 @@ class WorkerManager:
         """
         if self._status_client is None:
             return
-        try:
-            workerStatus = self._collector.timed_collect(self._clientset)
-        except Exception as e:
-            logger.error(f"Failed to collect status for worker: {e}")
-            return
-        try:
-            self._status_client.create(workerStatus)
-        except Exception as e:
-            logger.error(f"Failed to update worker status: {e}")
+        with self._status_sync_lock:
+            try:
+                workerStatus = self._collector.timed_collect(self._clientset)
+            except Exception as e:
+                logger.error(f"Failed to collect status for worker: {e}")
+                return
+            try:
+                self._status_client.create(workerStatus)
+            except Exception as e:
+                logger.error(f"Failed to update worker status: {e}")
 
     async def register_with_server(
         self,

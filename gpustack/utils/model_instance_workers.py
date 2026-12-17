@@ -68,6 +68,7 @@ def inference_proxy_unavailable(worker: Worker) -> bool:
         return worker.proxy_address is None or worker.unreachable
     return worker.proxy_mode == ModelInstanceProxyModeEnum.WORKER and (
         worker.unreachable
+        or not worker.is_worker_proxy_ready()
         or (
             worker.state == WorkerStateEnum.MAINTENANCE
             and worker.maintenance is not None

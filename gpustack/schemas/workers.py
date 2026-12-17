@@ -355,6 +355,13 @@ class WorkerStatus(SystemInfo):
             "configuration. Null when unset."
         ),
     )
+    proxy_ready: Optional[bool] = Field(
+        default=None,
+        description=(
+            "Whether the Worker Proxy HTTP listener is bound and accepting "
+            "connections. Null for legacy workers that do not report it."
+        ),
+    )
     """
     What this worker was TOLD its KV-transfer NIC is -- `--kv-transfer-ifname`, verbatim,
     and `None` when the operator set nothing.
@@ -602,6 +609,18 @@ class WorkerBase(WorkerCreate):
         if self.proxy_mode != ModelInstanceProxyModeEnum.TUNNEL:
             return None
         return self.proxy_address
+
+    def is_worker_proxy_ready(self) -> bool:
+        """Whether the worker's HTTP proxy listener is ready to accept traffic.
+
+        Returns ``True`` for non-``WORKER`` proxy modes and for legacy workers
+        that do not report ``status.proxy_ready`` (``None``).
+        """
+        if self.proxy_mode != ModelInstanceProxyModeEnum.WORKER:
+            return True
+        if self.status is None or self.status.proxy_ready is None:
+            return True
+        return self.status.proxy_ready
 
     def get_dial_address(self) -> Optional[str]:
         """The host the SERVER dials to reach this worker directly.
