@@ -2,6 +2,8 @@
 
 from types import SimpleNamespace
 
+import pytest
+
 from gpustack.schemas.clusters import Cluster, ClusterLoadSummary, ClusterPublic
 from gpustack.schemas.workers import WorkerStateEnum
 from gpustack.server.cluster_load import compute_cluster_load_summary
@@ -217,7 +219,8 @@ def test_cluster_public_preserves_counts_on_orm_hydrated_instance():
         created_at=now,
         updated_at=now,
     )
-    # Simulate SQLAlchemy ORM hydration where __pydantic_private__ is None before _load is assigned.
+    # Simulate SQLAlchemy ORM hydration where __pydantic_private__ is None before
+    # _load is assigned.
     object.__setattr__(c, "__pydantic_private__", None)
     w1 = _make_worker(
         1,
@@ -235,7 +238,8 @@ def test_cluster_public_preserves_counts_on_orm_hydrated_instance():
     assert c.gpus == 1
     assert c.models == 1
 
-    # After _load is assigned, __pydantic_private__ contains only _load; counts must still resolve.
+    # After _load is assigned, __pydantic_private__ contains only _load; counts must
+    # still resolve.
     c._load = compute_cluster_load_summary([w1, w2])
     pub = ClusterPublic.model_validate(c)
     assert pub.workers == 2
@@ -303,3 +307,157 @@ def test_compute_cluster_load_excludes_mig_from_gpu_core_utilization():
     assert mig_only.gpu_utilization is None
     assert mig_only.gpu_utilization_max is None
     assert mig_only.vram_utilization == 50.0
+
+
+def test_sort_clusters_by_load_places_nulls_last_and_supports_multi_key():
+    from gpustack.routes.clusters import _sort_clusters
+
+    c_high = SimpleNamespace(
+        name="high",
+        load=ClusterLoadSummary(gpu_utilization=80.0, vram_utilization=40.0),
+    )
+    c_mid_b = SimpleNamespace(
+        name="mid-b",
+        load=ClusterLoadSummary(gpu_utilization=50.0, vram_utilization=70.0),
+    )
+    c_mid_a = SimpleNamespace(
+        name="mid-a",
+        load=ClusterLoadSummary(gpu_utilization=50.0, vram_utilization=20.0),
+    )
+    c_null_metric = SimpleNamespace(
+        name="cpu-only",
+        load=ClusterLoadSummary(gpu_utilization=None, vram_utilization=None),
+    )
+    c_no_load = SimpleNamespace(name="no-load", load=None)
+
+    items = [c_null_metric, c_mid_b, c_high, c_no_load, c_mid_a]
+
+    asc = _sort_clusters(items, [("load.gpu_utilization", "asc")])
+    assert [c.name for c in asc[:3]] == ["mid-b", "mid-a", "high"]
+    assert set(c.name for c in asc[3:]) == {"cpu-only", "no-load"}
+
+    desc = _sort_clusters(items, [("load.gpu_utilization", "desc")])
+    assert [c.name for c in desc[:3]] == ["high", "mid-b", "mid-a"]
+    assert set(c.name for c in desc[3:]) == {"cpu-only", "no-load"}
+
+    # Multi-key: primary gpu_utilization desc, secondary vram_utilization asc.
+    multi = _sort_clusters(
+        items,
+        [("load.gpu_utilization", "desc"), ("load.vram_utilization", "asc")],
+    )
+    assert [c.name for c in multi[:3]] == ["high", "mid-a", "mid-b"]
+    assert set(c.name for c in multi[3:]) == {"cpu-only", "no-load"}
+
+
+@pytest.mark.asyncio
+async def test_populate_clusters_load_uses_load_only_and_computes_allocation():
+    from datetime import datetime, timezone
+    from unittest.mock import AsyncMock
+
+    from sqlalchemy.dialects import postgresql
+
+    from gpustack.schemas.models import (
+        ComputedResourceClaim,
+        DistributedServers,
+        ModelInstance,
+        ModelInstanceSubordinateWorker,
+    )
+    from gpustack.server.cluster_load import populate_clusters_load
+
+    gib = 1024**3
+    now = datetime.now(timezone.utc)
+
+    # Cluster 1: READY GPU workers -> triggers single load_only ModelInstance query.
+    gpu_cluster = Cluster(id=1, name="gpu-cluster", created_at=now, updated_at=now)
+    gpu_cluster.__dict__["cluster_workers"] = [
+        _make_worker(
+            10,
+            WorkerStateEnum.READY,
+            gpus=[
+                {
+                    "index": 0,
+                    "util": 60.0,
+                    "vram_used": 40 * gib,
+                    "vram_total": 80 * gib,
+                }
+            ],
+        ),
+        _make_worker(
+            11,
+            WorkerStateEnum.READY,
+            gpus=[
+                {
+                    "index": 0,
+                    "util": 40.0,
+                    "vram_used": 20 * gib,
+                    "vram_total": 80 * gib,
+                }
+            ],
+        ),
+    ]
+    # Cluster 2: CPU-only READY worker -> excluded from ModelInstance query.
+    cpu_cluster = Cluster(id=2, name="cpu-cluster", created_at=now, updated_at=now)
+    cpu_cluster.__dict__["cluster_workers"] = [
+        _make_worker(20, WorkerStateEnum.READY, cpu_rate=30.0, gpus=[])
+    ]
+
+    mi = ModelInstance(
+        id=100,
+        name="llama-inst",
+        model_id=1,
+        model_name="llama",
+        cluster_id=1,
+        worker_id=10,
+        gpu_indexes=[0],
+        computed_resource_claim=ComputedResourceClaim(
+            ram=0, cpu_millicores=0, vram={0: 48 * gib}
+        ),
+        distributed_servers=DistributedServers(
+            subordinate_workers=[
+                ModelInstanceSubordinateWorker(
+                    worker_id=11,
+                    computed_resource_claim=ComputedResourceClaim(
+                        ram=0, vram={0: 32 * gib}
+                    ),
+                )
+            ]
+        ),
+    )
+
+    captured_sql = []
+
+    async def fake_exec(statement):
+        compiled = str(
+            statement.compile(
+                dialect=postgresql.dialect(),
+                compile_kwargs={"literal_binds": True},
+            )
+        )
+        captured_sql.append(compiled)
+        return SimpleNamespace(all=lambda: [mi])
+
+    session = SimpleNamespace(exec=AsyncMock(side_effect=fake_exec))
+    await populate_clusters_load(session, [gpu_cluster, cpu_cluster])
+
+    assert session.exec.await_count == 1
+    sql = captured_sql[0]
+    assert "computed_resource_claim" in sql
+    assert "distributed_servers" in sql
+    # Heavy ModelInstance fields outside load_only must not be selected.
+    assert "state_message" not in sql
+    assert "resolved_path" not in sql
+
+    assert gpu_cluster.load is not None
+    assert gpu_cluster.load.online_gpus == 2
+    assert gpu_cluster.load.vram_total == 160 * gib
+    assert gpu_cluster.load.vram_allocated == 80 * gib
+    assert gpu_cluster.load.vram_allocation_rate == 50.0
+
+    assert cpu_cluster.load is not None
+    assert cpu_cluster.load.cpu_utilization == 30.0
+    assert cpu_cluster.load.vram_allocated is None
+
+    # When no cluster has READY GPU workers, session.exec must not be called.
+    idle_session = SimpleNamespace(exec=AsyncMock())
+    await populate_clusters_load(idle_session, [cpu_cluster])
+    idle_session.exec.assert_not_called()

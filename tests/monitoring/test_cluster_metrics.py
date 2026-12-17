@@ -79,6 +79,12 @@ async def test_collect_cluster_metrics_returns_avg_max_and_sums(monkeypatch):
     )
 
     assert len(range_calls) == 12
+    assert any(
+        'clamp_max(' in q and 'worker_gpu_memory_used_bytes' in q for q in range_calls
+    )
+    assert any(
+        'clamp_max(' in q and 'worker_host_memory_used_bytes' in q for q in range_calls
+    )
     assert result.cluster_id == 7
     assert result.available is True
     assert result.worker_count == 2
@@ -339,7 +345,7 @@ async def test_collect_cluster_metrics_omits_partial_current_when_chunk_instant_
     assert vram_used.series[0].points == [(start_ts, 300.0)]
     assert vram_used.summaries[0].value is None
     assert vram_used.status == 'stale'
-    assert vram_used.reason == 'no_recent_samples'
+    assert vram_used.reason == 'query_failed'
 
 
 @pytest.mark.asyncio
@@ -377,3 +383,194 @@ async def test_collect_cluster_metrics_requires_final_slot_on_aligned_range(
         assert metric.reason == 'no_recent_samples'
         assert all(summary.value is None for summary in metric.summaries)
         assert len(metric.series[0].points) == 1
+
+
+def _tenant_ctx(
+    *,
+    kind=None,
+    admin: bool = False,
+    principal_id=17,
+    accessible_cluster_ids=None,
+):
+    from gpustack.api.tenant import TenantContext
+    from gpustack.schemas.principals import OrgRole, PrincipalType
+
+    return TenantContext(
+        user=SimpleNamespace(kind=kind or PrincipalType.USER, id=1),
+        is_platform_admin=admin,
+        current_principal_id=None if admin else principal_id,
+        org_role=OrgRole.OWNER,
+        accessible_cluster_ids=set(accessible_cluster_ids or ()),
+    )
+
+
+def _request():
+    return SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace()))
+
+
+@pytest.mark.asyncio
+async def test_cluster_monitoring_rejects_non_user_principal(monkeypatch):
+    from gpustack.api.exceptions import ForbiddenException
+    from gpustack.routes import resource_monitoring as routes
+    from gpustack.schemas.principals import PrincipalType
+
+    lookup = AsyncMock()
+    monkeypatch.setattr(routes.Cluster, 'one_by_id', lookup)
+    ctx = _tenant_ctx(kind=PrincipalType.SYSTEM)
+    with pytest.raises(ForbiddenException):
+        await routes.get_cluster_metrics(_request(), SimpleNamespace(), ctx, 1)
+    lookup.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_cluster_monitoring_rejects_missing_tenant(monkeypatch):
+    from gpustack.api.exceptions import ForbiddenException
+    from gpustack.routes import resource_monitoring as routes
+
+    lookup = AsyncMock()
+    monkeypatch.setattr(routes.Cluster, 'one_by_id', lookup)
+    ctx = _tenant_ctx(admin=False, principal_id=None)
+    with pytest.raises(ForbiddenException):
+        await routes.get_cluster_capabilities(_request(), SimpleNamespace(), ctx, 1)
+    lookup.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('cluster_id', [-1, 0, True, False, 2**63])
+async def test_cluster_monitoring_rejects_invalid_and_bool_ids(monkeypatch, cluster_id):
+    from gpustack.api.exceptions import InvalidException
+    from gpustack.routes import resource_monitoring as routes
+
+    lookup = AsyncMock()
+    monkeypatch.setattr(routes.Cluster, 'one_by_id', lookup)
+    with pytest.raises(InvalidException):
+        await routes.get_cluster_metrics(
+            _request(), SimpleNamespace(), _tenant_ctx(), cluster_id
+        )
+    lookup.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_cluster_monitoring_hides_foreign_and_soft_deleted_clusters(monkeypatch):
+    from datetime import datetime, timezone
+    from gpustack.api.exceptions import NotFoundException
+    from gpustack.routes import resource_monitoring as routes
+
+    collect = AsyncMock()
+    monkeypatch.setattr(routes, 'collect_cluster_metrics', collect)
+
+    # Foreign cluster without cluster_access grant -> 404.
+    foreign = SimpleNamespace(
+        id=42, name='private', owner_principal_id=99, deleted_at=None
+    )
+    monkeypatch.setattr(routes.Cluster, 'one_by_id', AsyncMock(return_value=foreign))
+    with pytest.raises(NotFoundException):
+        await routes.get_cluster_metrics(
+            _request(), SimpleNamespace(), _tenant_ctx(), 42
+        )
+
+    # Soft-deleted owned cluster -> 404.
+    deleted = SimpleNamespace(
+        id=43,
+        name='deleted',
+        owner_principal_id=17,
+        deleted_at=datetime.now(timezone.utc),
+    )
+    monkeypatch.setattr(routes.Cluster, 'one_by_id', AsyncMock(return_value=deleted))
+    with pytest.raises(NotFoundException):
+        await routes.get_cluster_metrics(
+            _request(), SimpleNamespace(), _tenant_ctx(), 43
+        )
+    collect.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_cluster_monitoring_allows_cluster_access_grantee(monkeypatch):
+    from gpustack.routes import resource_monitoring as routes
+
+    shared_cluster = SimpleNamespace(
+        id=55, name='shared-prod', owner_principal_id=99, deleted_at=None
+    )
+    monkeypatch.setattr(
+        routes.Cluster, 'one_by_id', AsyncMock(return_value=shared_cluster)
+    )
+    session = SimpleNamespace(
+        exec=AsyncMock(return_value=SimpleNamespace(all=lambda: []))
+    )
+    collect = AsyncMock(return_value=SimpleNamespace(cluster_id=55))
+    monkeypatch.setattr(routes, 'collect_cluster_metrics', collect)
+    monkeypatch.setattr(
+        routes,
+        'collect_storage_policy',
+        AsyncMock(
+            return_value={
+                'max_query_seconds': 604800,
+                'retention_seconds': None,
+                'retention_size': None,
+            }
+        ),
+    )
+
+    grantee_ctx = _tenant_ctx(principal_id=17, accessible_cluster_ids={55})
+    metrics_resp = await routes.get_cluster_metrics(
+        _request(), session, grantee_ctx, 55
+    )
+    assert metrics_resp.cluster_id == 55
+    collect.assert_awaited_once()
+
+    caps = await routes.get_cluster_capabilities(_request(), session, grantee_ctx, 55)
+    assert caps.min_query_seconds == 1
+    assert caps.max_query_seconds == 604800
+
+
+@pytest.mark.asyncio
+async def test_cluster_monitoring_dashboard_redirect_parameters(monkeypatch):
+    from urllib.parse import parse_qs, urlparse
+    from gpustack.api.exceptions import InvalidException
+    from gpustack.routes import resource_monitoring as routes
+
+    cluster = SimpleNamespace(
+        id=60, name='gpu-east', owner_principal_id=17, deleted_at=None
+    )
+    monkeypatch.setattr(routes.Cluster, 'one_by_id', AsyncMock(return_value=cluster))
+    monkeypatch.setattr(
+        routes,
+        'get_global_config',
+        lambda: SimpleNamespace(
+            get_grafana_url=lambda: 'https://grafana.example',
+            grafana_worker_dashboard_uid='gpustack-worker',
+        ),
+    )
+    monkeypatch.setattr(
+        routes, 'resolve_grafana_base_url', lambda *args: 'https://grafana.example'
+    )
+
+    resp = await routes.get_cluster_monitoring_dashboard(
+        _request(),
+        SimpleNamespace(),
+        _tenant_ctx(),
+        60,
+        start=1730000000,
+        end=1730003600,
+    )
+    assert resp.status_code == 302
+    parsed = urlparse(resp.headers['location'])
+    assert parsed.path == '/d/gpustack-worker/gpustack-worker'
+    query = parse_qs(parsed.query)
+    assert query['var-cluster_name'] == ['gpu-east']
+    assert query['from'] == ['1730000000000']
+    assert query['to'] == ['1730003600000']
+
+    # Unconfigured Grafana -> 422 InvalidException.
+    monkeypatch.setattr(
+        routes,
+        'get_global_config',
+        lambda: SimpleNamespace(
+            get_grafana_url=lambda: None,
+            grafana_worker_dashboard_uid=None,
+        ),
+    )
+    with pytest.raises(InvalidException):
+        await routes.get_cluster_monitoring_dashboard(
+            _request(), SimpleNamespace(), _tenant_ctx(), 60
+        )

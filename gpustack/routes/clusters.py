@@ -330,20 +330,7 @@ async def get_clusters(
             await populate_clusters_load(session, items)
 
         if order_by:
-            for field, direction in reversed(order_by):
-                reverse = direction == "desc"
-                non_null = []
-                nulls = []
-                for item in items:
-                    if _resolve_sort_value(item, field) is not None:
-                        non_null.append(item)
-                    else:
-                        nulls.append(item)
-                non_null.sort(
-                    key=_make_sort_key(field),
-                    reverse=reverse,
-                )
-                items = non_null + nulls
+            items = _sort_clusters(items, order_by)
 
         # Paginate results.
         start = (params.page - 1) * params.perPage
@@ -365,6 +352,25 @@ async def get_clusters(
         return PaginatedList[ClusterPublic](
             items=paginated_items, pagination=pagination
         )
+
+
+def _sort_clusters(items: list, order_by: list) -> list:
+    sorted_items = list(items)
+    for field, direction in reversed(order_by):
+        reverse = direction == "desc"
+        non_null = []
+        nulls = []
+        for item in sorted_items:
+            if _resolve_sort_value(item, field) is not None:
+                non_null.append(item)
+            else:
+                nulls.append(item)
+        non_null.sort(
+            key=_make_sort_key(field),
+            reverse=reverse,
+        )
+        sorted_items = non_null + nulls
+    return sorted_items
 
 
 def _resolve_sort_value(obj: Any, field: str) -> Any:

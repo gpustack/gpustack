@@ -177,7 +177,10 @@ def _entity_expression(
         total_expr = _fresh_dedup(
             total_family, chunk, entity_labels, not_before=not_before
         )
-        return f'((({used_expr}) / on ({entity_labels}) ({total_expr} > 0)) * 100)'
+        return (
+            f'clamp_max(((({used_expr}) / on ({entity_labels}) ({total_expr} > 0))'
+            ' * 100), 100)'
+        )
     entity_labels = _GPU_ENTITY_LABELS if is_gpu else _HOST_ENTITY_LABELS
     return _fresh_dedup(
         _DIRECT_FAMILY[key], chunk, entity_labels, not_before=not_before
@@ -202,7 +205,7 @@ def _extract_scalar_points(
     return out
 
 
-_ENDPOINT_TOLERANCE_SECONDS = 0.01
+_ENDPOINT_TOLERANCE_SECONDS = 0.002
 
 
 def _needs_endpoint_query(start: float, end: float, step: int) -> bool:
@@ -307,7 +310,7 @@ def _clamp_number(
 def _combine_chunk_instant_avg_max(
     chunk_results: Sequence,
     bounds: Tuple[Optional[float], Optional[float]],
-) -> Tuple[Optional[float], Optional[float]]:
+) -> Tuple[Optional[float], Optional[float], bool]:
     """Combine per-chunk endpoint instant values; drop summary if any chunk failed."""
     unbounded = (0, None)
     sum_cur = 0.0
@@ -335,7 +338,7 @@ def _combine_chunk_instant_avg_max(
     avg_cur = (
         None if avg_failed or cnt_cur <= 0 else _clamp_number(sum_cur / cnt_cur, bounds)
     )
-    return avg_cur, (None if max_failed else max_cur)
+    return avg_cur, (None if max_failed else max_cur), (avg_failed or max_failed)
 
 
 async def _eval_multi_chunk_avg_max(
@@ -353,7 +356,9 @@ async def _eval_multi_chunk_avg_max(
     endpoint_needed: bool,
     *,
     not_before: Optional[float] = None,
-) -> Tuple[Dict[float, float], Dict[float, float], Optional[float], Optional[float]]:
+) -> Tuple[
+    Dict[float, float], Dict[float, float], Optional[float], Optional[float], bool
+]:
     """Combine chunked sum/count/max queries into exact global avg and max."""
     sum_by_ts: Dict[float, float] = {}
     cnt_by_ts: Dict[float, float] = {}
@@ -420,11 +425,14 @@ async def _eval_multi_chunk_avg_max(
                 avg_map[ts] = val
 
     if endpoint_needed:
-        avg_cur, max_cur = _combine_chunk_instant_avg_max(chunk_results, bounds)
+        avg_cur, max_cur, endpoint_failed = _combine_chunk_instant_avg_max(
+            chunk_results, bounds
+        )
     else:
         avg_cur = _endpoint_value(avg_map, end)
         max_cur = _endpoint_value(max_map, end)
-    return avg_map, max_map, avg_cur, max_cur
+        endpoint_failed = False
+    return avg_map, max_map, avg_cur, max_cur, endpoint_failed
 
 
 async def _query_avg_max_metric(
@@ -486,21 +494,24 @@ async def _query_avg_max_metric(
                 if endpoint_needed
                 else _endpoint_value(max_map, end)
             )
+            endpoint_failed = endpoint_needed and (avg_inst is None or max_inst is None)
         else:
-            avg_map, max_map, avg_cur, max_cur = await _eval_multi_chunk_avg_max(
-                key,
-                mode,
-                is_gpu,
-                bounds,
-                chunks,
-                start,
-                end,
-                step,
-                client,
-                url,
-                semaphore,
-                endpoint_needed,
-                not_before=not_before,
+            avg_map, max_map, avg_cur, max_cur, endpoint_failed = (
+                await _eval_multi_chunk_avg_max(
+                    key,
+                    mode,
+                    is_gpu,
+                    bounds,
+                    chunks,
+                    start,
+                    end,
+                    step,
+                    client,
+                    url,
+                    semaphore,
+                    endpoint_needed,
+                    not_before=not_before,
+                )
             )
 
         timestamps = sorted(set(avg_map) | set(max_map))
@@ -512,7 +523,11 @@ async def _query_avg_max_metric(
         reason = (
             None
             if status == 'available'
-            else 'no_recent_samples' if has_history else 'no_samples'
+            else (
+                'query_failed'
+                if endpoint_failed
+                else 'no_recent_samples' if has_history else 'no_samples'
+            )
         )
         metric = _empty_cluster_metric(key, unit, scope, mode, status, reason)
         dims = MetricDimensions()
@@ -596,7 +611,11 @@ async def _query_sum_metric(
         reason = (
             None
             if status == 'available'
-            else 'no_recent_samples' if has_history else 'no_samples'
+            else (
+                'query_failed'
+                if inst_failed
+                else 'no_recent_samples' if has_history else 'no_samples'
+            )
         )
         metric = _empty_cluster_metric(key, unit, scope, mode, status, reason)
         dims = MetricDimensions()
