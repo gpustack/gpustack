@@ -218,6 +218,32 @@ async def _capture_image_request_params(
     )
 
 
+async def _attribute_unavailable_route(
+    model_route_service: ModelRouteService, model_route: ModelRoute
+) -> None:
+    """Attribute a native-inference outage when its route has one local model.
+
+    The native inference tracer is active only when gateway mode is disabled;
+    in gateway modes the span is not recording and this helper does nothing.
+    """
+    span = current_inference_span()
+    if not span.is_recording() or getattr(model_route, "deleted_at", None) is not None:
+        return
+
+    try:
+        model_ids = await model_route_service.get_live_target_model_ids(model_route.id)
+    except Exception:
+        logger.warning(
+            "Failed to load targets for unavailable model route %s",
+            model_route.id,
+            exc_info=True,
+        )
+        return
+
+    if len(model_ids) == 1 and model_ids[0] is not None:
+        span.set_attribute("gpustack.model_id", model_ids[0])
+
+
 async def proxy_request_by_model(
     request: Request,
     user: CurrentUserDep,
@@ -264,11 +290,13 @@ async def proxy_request_by_model(
             # misses /healthz does that to every model on it; a group with a
             # role at zero ready members does it too). 404 would tell the
             # caller a deployed model is gone and not to retry, so split them.
-            if await model_route_service.get_by_name(model_name) is None:
+            model_route = await model_route_service.get_by_name(model_name)
+            if model_route is None:
                 raise NotFoundException(
                     message="Model not found",
                     is_openai_exception=True,
                 )
+            await _attribute_unavailable_route(model_route_service, model_route)
             raise ServiceUnavailableException(
                 message="No running instances available",
                 is_openai_exception=True,

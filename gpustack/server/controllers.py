@@ -8983,9 +8983,12 @@ class ModelRouteTargetController:
             # Cover cascade create/delete that bypass ModelRouteService.
             # UPDATED is skipped — it cannot change the resolved target set.
             if event.type in (EventType.CREATED, EventType.DELETED):
+                route_service = ModelRouteService(session=session)
+                await delete_cache_by_key(
+                    route_service.get_live_target_model_ids, target.route_id
+                )
                 route_name = target.route_name
                 if route_name:
-                    route_service = ModelRouteService(session=session)
                     names = await collect_route_cache_names(
                         session, target.route_id, route_name
                     )

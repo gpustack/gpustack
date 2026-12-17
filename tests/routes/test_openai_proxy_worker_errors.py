@@ -354,6 +354,53 @@ def test_internal_benchmark_proxy_keeps_trace_context():
     assert headers == request.headers
 
 
+def test_native_unavailable_route_span_uses_create_app_wiring(config, monkeypatch):
+    app = create_app(
+        config.model_copy(
+            update={
+                "gateway_mode": GatewayModeEnum.disabled,
+                "trace_otlp_endpoint": "collector:4317",
+                "log_otlp_endpoint": None,
+            }
+        )
+    )
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider(shutdown_on_exit=False)
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    app.state.inference_tracer = provider.get_tracer(__name__)
+    app.dependency_overrides[get_current_user] = lambda: SimpleNamespace(id=1)
+    monkeypatch.setattr(openai_route, "async_session", lambda: mock_async_session())
+    monkeypatch.setattr(
+        openai_route.UserService,
+        "model_allowed_for_user",
+        AsyncMock(return_value=True),
+    )
+    monkeypatch.setattr(
+        openai_route.ModelRouteService,
+        "resolve_route_targets",
+        AsyncMock(return_value=[]),
+    )
+    monkeypatch.setattr(
+        openai_route.ModelRouteService,
+        "get_by_name",
+        AsyncMock(return_value=SimpleNamespace(id=7, deleted_at=None)),
+    )
+    monkeypatch.setattr(
+        openai_route.ModelRouteService,
+        "get_live_target_model_ids",
+        AsyncMock(return_value=[42]),
+    )
+
+    response = TestClient(app).post(
+        "/v1/chat/completions", json={"model": "qwen3", "stream": False}
+    )
+    provider.shutdown()
+
+    assert response.status_code == 503
+    spans = {span.kind: span for span in exporter.get_finished_spans()}
+    assert spans[SpanKind.SERVER].attributes["gpustack.model_id"] == 42
+
+
 async def _proxy(monkeypatch, *, status_code=None, body=b"", error=None, headers=None):
     request = _request()
     _stub_pipeline(monkeypatch)
