@@ -16,6 +16,7 @@ from gpustack.observability.request_traces import (
 from gpustack.server.assistant_optimization import ReadJSON
 
 _TRACE_PATH = re.compile(rf'(?:/v2/)?models/([0-9]+)/request-traces/({TRACE_ID})')
+_TRACE_QUERY_FIELDS = ('entry_span_id', 'request_id', 'scope')
 _REFERENCE_FIELDS = ('trace_id', 'entry_span_id', 'request_id')
 _LIST_FIELDS = (
     *_REFERENCE_FIELDS,
@@ -70,10 +71,19 @@ def _parse_trace_path(value: str) -> dict:
     if not match:
         raise ValueError('Expected a request trace detail URL, path, or ID.')
     params = parse_qs(
-        url.query, keep_blank_values=True, strict_parsing=True, max_num_fields=2
+        url.query,
+        keep_blank_values=True,
+        strict_parsing=True,
+        max_num_fields=len(_TRACE_QUERY_FIELDS),
     )
-    if any(key not in ('entry_span_id', 'request_id') for key in params) or any(
-        len(values) != 1 for values in params.values()
+    if 'scope' in params and (
+        params['scope'][0] not in ('platform', 'router', 'engine')
+        or 'entry_span_id' not in params
+    ):
+        raise ValueError('Invalid request trace scope.')
+    if any(
+        key not in _TRACE_QUERY_FIELDS or len(values) != 1
+        for key, values in params.items()
     ):
         raise ValueError('Invalid request trace URL query parameters.')
     return {
@@ -128,6 +138,7 @@ def parse_trace_reference(
         raise ValueError('Invalid request_id.')
     return {
         'model_id': model_id,
+        **_select_fields(parsed, ('scope',)),
         'trace_id': _merge_reference(
             'trace_id',
             _reference_id('trace_id', trace_id, TRACE_ID),
@@ -448,7 +459,11 @@ async def _fetch_trace_detail(read_json: ReadJSON, path: str, reference: dict) -
             # platform request ID, and the resolved entry selects the branch.
             request_id = match.get('request_id')
 
-    params = {'entry_span_id': entry_span_id, 'request_id': request_id}
+    params = {
+        'entry_span_id': entry_span_id,
+        'request_id': request_id,
+        'scope': reference.get('scope'),
+    }
     try:
         detail = await read_json(
             f'{path}/{trace_id}',
