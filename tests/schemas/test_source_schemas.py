@@ -1087,6 +1087,40 @@ async def test_falling_back_to_the_packaged_catalog_keeps_nothing():
     await engine.dispose()
 
 
+@pytest.mark.asyncio
+async def test_reconcile_runner_overrides_invalidates_evaluation_defaults_revision(
+    monkeypatch,
+):
+    """Updating runner overrides must bump evaluation_defaults_revision so
+    cached Auto-version compatibility verdicts are not served stale."""
+    invalidated = []
+
+    async def fake_delete_cache(fn):
+        invalidated.append(fn)
+
+    monkeypatch.setattr(runner_source, "delete_cache_by_key", fake_delete_cache)
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    async with engine.begin() as conn:
+        await conn.run_sync(
+            SQLModel.metadata.create_all,
+            tables=[RunnerOverrideEntry.__table__, Model.__table__],
+        )
+    async with AsyncSession(engine) as session:
+        await reconcile_runner_overrides(
+            session,
+            [
+                _runner_source(
+                    "official",
+                    SourceTypeEnum.OFFICIAL,
+                    _vllm_entry("0.32.0"),
+                )
+            ],
+        )
+    await engine.dispose()
+
+    assert invalidated == [runner_source.evaluation_defaults_revision]
+
+
 def test_an_override_row_carries_the_probed_package_versions():
     """These rows stand in for the packaged catalog whole, and a cache provider
     reads its release line off what each image was probed to carry. Dropping

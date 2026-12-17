@@ -2,9 +2,9 @@
 
 ``evaluate_hybrid_model_kv_cache`` answers the check the UI runs before a
 deploy. It is a warning the user may deploy through, so what it stays silent
-about matters as much as what it reports: the local mode is refused because
-no setting makes its connector serve a hybrid model, while an LMCache service
-is reported only until it carries the settings a hybrid model needs.
+about matters as much as what it reports: vLLM's local offload connector
+supports hybrid models natively and needs no warning, while a shared LMCache
+service is reported only until it carries the settings a hybrid model needs.
 """
 
 import types
@@ -40,7 +40,9 @@ OWNER = 42
 @pytest.mark.parametrize("role_only", [False, True])
 async def test_hybrid_verdict_checks_the_effective_vllm_family(monkeypatch, role_only):
     _patch_config(monkeypatch)
-    model = _model(_local(), backend="community-vllm")
+    _patch_provider(monkeypatch)
+    service = _service()
+    model = _model(_shared(service.id), backend="community-vllm")
     if role_only:
         model.backend = BackendEnum.SGLANG
         model.extended_kv_cache = None
@@ -48,26 +50,33 @@ async def test_hybrid_verdict_checks_the_effective_vllm_family(monkeypatch, role
             RoleSpec(
                 name="prefill",
                 backend="community-vllm",
-                extended_kv_cache=_local(),
+                extended_kv_cache=_shared(service.id),
             ),
             RoleSpec(name="decode"),
         ]
     backend_families = {"community-vllm": BackendEnum.VLLM}
 
     compatible, messages = await evaluator.evaluate_hybrid_model_kv_cache(
-        None, model, [_worker("nvidia")], None, backend_families=backend_families
+        None, model, [_worker("nvidia")], service, backend_families=backend_families
     )
 
     assert not compatible
-    assert "cannot run with the local extended KV cache" in messages[0]
+    assert evaluator.LMCACHE_HYBRID_SERVICE_NOTE in messages[0]
 
 
-def _model(ext, backend=BackendEnum.VLLM, gpu_ids=None, owner_principal_id=OWNER):
+def _model(
+    ext,
+    backend=BackendEnum.VLLM,
+    gpu_ids=None,
+    owner_principal_id=OWNER,
+    backend_version=None,
+):
     return ModelSpec(
         source=SourceEnum.HUGGING_FACE,
         huggingface_repo_id="Qwen/Qwen3.5-0.8B",
         name="qwen3-5",
         backend=backend,
+        backend_version=backend_version,
         extended_kv_cache=ext,
         owner_principal_id=owner_principal_id,
         gpu_selector=({"gpu_ids": gpu_ids} if gpu_ids is not None else None),
@@ -84,14 +93,16 @@ def _shared(cache_service_id=9):
     )
 
 
-def _worker(*vendors, name="worker-1"):
+def _worker(*vendors, name="worker-1", runtime_version=None, labels=None):
     return types.SimpleNamespace(
         name=name,
+        labels=labels,
         status=types.SimpleNamespace(
             gpu_devices=[
                 types.SimpleNamespace(
                     vendor=vendor,
                     arch_family=None,
+                    runtime_version=runtime_version,
                     type="cann" if vendor == "ascend" else "cuda",
                     index=index,
                 )
@@ -184,9 +195,10 @@ async def test_cache_not_enabled_reports_nothing(monkeypatch, ext):
 @pytest.mark.asyncio
 async def test_plain_model_reports_nothing(monkeypatch):
     _patch_config(monkeypatch, PLAIN_CONFIG)
+    _patch_provider(monkeypatch)
 
     compatible, messages = await evaluator.evaluate_hybrid_model_kv_cache(
-        None, _model(_local()), [_worker("nvidia")]
+        None, _model(_shared()), [_worker("nvidia")], _service()
     )
 
     assert (compatible, messages) == (True, [])
@@ -197,67 +209,112 @@ async def test_unreadable_config_reports_nothing(monkeypatch):
     """A gated repo or an offline hub must not turn into a claim about the
     model's architecture."""
     _patch_config(monkeypatch, raises=ValueError("no config"))
+    _patch_provider(monkeypatch)
 
     compatible, messages = await evaluator.evaluate_hybrid_model_kv_cache(
-        None, _model(_local()), [_worker("nvidia")]
+        None, _model(_shared()), [_worker("nvidia")], _service()
     )
 
     assert (compatible, messages) == (True, [])
 
 
 @pytest.mark.asyncio
-async def test_local_mode_is_refused(monkeypatch):
+@pytest.mark.parametrize(
+    "vendor, backend_version",
+    [
+        ("nvidia", "0.33.0"),
+        ("nvidia", "0.34.0"),
+        ("amd", "0.33.0"),
+        ("amd", "0.34.0"),
+        ("ascend", "0.23.0"),
+        ("ascend", None),
+    ],
+)
+async def test_local_mode_on_simple_cpu_offload_reports_nothing(
+    monkeypatch, vendor, backend_version
+):
+    """vLLM local extended KV cache uses SimpleCPUOffloadConnector on Ascend
+    and on CUDA/ROCm >= 0.33.0, which supports vLLM's hybrid memory allocator."""
+    _patch_config_unreachable(monkeypatch)
+
+    compatible, messages = await evaluator.evaluate_hybrid_model_kv_cache(
+        None, _model(_local(), backend_version=backend_version), [_worker(vendor)]
+    )
+
+    assert (compatible, messages) == (True, [])
+
+
+@pytest.mark.asyncio
+async def test_local_mode_on_legacy_lmcache_version_is_refused(monkeypatch):
+    """CUDA/ROCm vLLM < 0.33.0 retains LMCacheConnectorV1, which does not
+    support vLLM's hybrid memory allocator."""
     _patch_config(monkeypatch)
 
     compatible, messages = await evaluator.evaluate_hybrid_model_kv_cache(
-        None, _model(_local()), [_worker("nvidia")]
+        None, _model(_local(), backend_version="0.32.0"), [_worker("nvidia")]
     )
 
     assert compatible is False
     assert "cannot run with the local extended KV cache" in messages[0]
+    assert "0.33.0" in messages[0]
     assert evaluator.HYBRID_MODEL_DOC_URL in messages[0]
 
 
 @pytest.mark.asyncio
-async def test_local_mode_on_ascend_only_candidates_reports_nothing(monkeypatch):
-    """Ascend runs the connector vllm-ascend ships rather than LMCache, and
-    that path was not what was observed failing."""
+async def test_local_mode_auto_on_old_cuda_runtime_is_refused_for_hybrid(monkeypatch):
+    """Auto on CUDA 12.9 resolves to vLLM 0.32.0 (< 0.33.0, legacy LMCache)."""
     _patch_config(monkeypatch)
-
-    compatible, messages = await evaluator.evaluate_hybrid_model_kv_cache(
-        None, _model(_local()), [_worker("ascend")]
+    worker = _worker(
+        "nvidia", runtime_version="12.9", labels={"os": "linux", "arch": "amd64"}
     )
 
-    assert (compatible, messages) == (True, [])
+    compatible, messages = await evaluator.evaluate_hybrid_model_kv_cache(
+        None, _model(_local(), backend_version=None), [worker]
+    )
+
+    assert compatible is False
+    assert "cannot run with the local extended KV cache" in messages[0]
 
 
 @pytest.mark.asyncio
-async def test_local_mode_on_a_mixed_fleet_reports_nothing(monkeypatch):
-    """The candidates are not the placement: the label, GPU-type and
-    backend-framework filters run later, so one Ascend candidate is a
-    placement this cannot rule out. Reporting a deployment that would have
-    run costs more than staying quiet about one that will not."""
-    _patch_config(monkeypatch)
+async def test_local_mode_auto_without_runtime_version_uses_runner_fallback(
+    monkeypatch,
+):
+    """Missing runtime_version still resolves via runner fallback so hybrid
+    models targeting a single 0.32.0 runner cannot bypass the LMCache check."""
+    from types import SimpleNamespace
+    import gpustack.schemas.runner_source as runner_source
 
-    compatible, messages = await evaluator.evaluate_hybrid_model_kv_cache(
-        None, _model(_local()), [_worker("ascend"), _worker("nvidia", name="worker-2")]
+    _patch_config(monkeypatch)
+    single_runner = SimpleNamespace(
+        versions=[
+            SimpleNamespace(
+                version="12.9",
+                variants=[
+                    SimpleNamespace(
+                        services=[
+                            SimpleNamespace(
+                                versions=[SimpleNamespace(version="0.32.0")]
+                            )
+                        ]
+                    )
+                ],
+            )
+        ]
+    )
+    monkeypatch.setattr(
+        runner_source, "merged_backend_runners", lambda *_, **__: [single_runner]
+    )
+    worker = _worker(
+        "nvidia", runtime_version=None, labels={"os": "linux", "arch": "amd64"}
     )
 
-    assert (compatible, messages) == (True, [])
-
-
-@pytest.mark.asyncio
-async def test_local_mode_without_candidate_gpus_reports_nothing(monkeypatch):
-    """A pinned GPU whose worker was filtered out, or a fleet with no GPUs.
-    Scheduling reports either accurately — and it never gets to, because a
-    verdict here returns from the evaluation before scheduling runs."""
-    _patch_config(monkeypatch)
-
     compatible, messages = await evaluator.evaluate_hybrid_model_kv_cache(
-        None, _model(_local(), gpu_ids=["worker-down:cuda:0"]), [_worker("nvidia")]
+        None, _model(_local(), backend_version=None), [worker]
     )
 
-    assert (compatible, messages) == (True, [])
+    assert compatible is False
+    assert "cannot run with the local extended KV cache" in messages[0]
 
 
 @pytest.mark.asyncio
@@ -543,13 +600,21 @@ async def test_an_unknown_provider_reports_nothing(monkeypatch):
 @pytest.mark.parametrize(
     "model, service",
     [
+        (_model(_local(), backend=BackendEnum.VLLM), None),
         (_model(_local(), backend=BackendEnum.SGLANG), None),
         (_model(_shared(), backend=BackendEnum.SGLANG), _service()),
         (_model(_shared()), None),
         (_model(_shared()), _service(provider_name="Mooncake")),
         (_model(ExtendedKVCacheConfig(enabled=False)), None),
     ],
-    ids=["sglang_local", "sglang_shared", "no_service", "other_provider", "disabled"],
+    ids=[
+        "vllm_local",
+        "sglang_local",
+        "sglang_shared",
+        "no_service",
+        "other_provider",
+        "disabled",
+    ],
 )
 async def test_a_deployment_with_no_verdict_to_give_reads_no_config(
     monkeypatch, model, service
@@ -584,3 +649,484 @@ async def test_a_failed_service_lookup_reports_the_spec_not_the_request(monkeypa
 
     assert result.error is True
     assert "already running" in result.error_message
+
+
+@pytest.mark.asyncio
+async def test_placed_check_refuses_hybrid_model_landed_on_legacy_cuda_in_mixed_cluster(
+    monkeypatch,
+):
+    """In a mixed CUDA 12.9 + CUDA 13.0 cluster, pre-placement evaluation sees
+    CUDA 13.0 and passes, but if placement lands on CUDA 12.9 (e.g. via
+    worker_selector or gpu_type_selector), post-placement verification must
+    refuse the hybrid model."""
+    from gpustack.policies.base import (
+        ComputedResourceClaim,
+        ModelInstanceScheduleCandidate,
+    )
+
+    _patch_config(monkeypatch)
+    worker_old = _worker(
+        "nvidia",
+        runtime_version="12.9",
+        labels={"os": "linux", "arch": "amd64", "pool": "old"},
+    )
+    worker_new = _worker(
+        "nvidia",
+        runtime_version="13.0",
+        labels={"os": "linux", "arch": "amd64", "pool": "new"},
+    )
+    model = _model(_local(), backend_version=None)
+    candidate_old = ModelInstanceScheduleCandidate(
+        worker=worker_old,
+        gpu_indexes=[0],
+        computed_resource_claim=ComputedResourceClaim(vram={0: 10**9}),
+    )
+    candidate_new = ModelInstanceScheduleCandidate(
+        worker=worker_new,
+        gpu_indexes=[0],
+        computed_resource_claim=ComputedResourceClaim(vram={0: 10**9}),
+    )
+
+    # Placed on CUDA 12.9 -> resolves to 0.32.0 (LMCacheConnectorV1) -> refused.
+    message = await evaluator._check_placed_vllm_local_kv_cache(
+        model=model,
+        cluster_workers=[worker_old, worker_new],
+        candidate=candidate_old,
+        candidates_by_role=None,
+        backend_families={},
+    )
+    assert message is not None
+    assert "cannot run with the local extended KV cache" in message
+
+    # Placed on CUDA 13.0 -> resolves to 0.34.0 (SimpleCPUOffloadConnector) -> allowed.
+    assert (
+        await evaluator._check_placed_vllm_local_kv_cache(
+            model=model,
+            cluster_workers=[worker_old, worker_new],
+            candidate=candidate_new,
+            candidates_by_role=None,
+            backend_families={},
+        )
+        is None
+    )
+
+
+@pytest.mark.asyncio
+async def test_placed_check_refuses_prefix_caching_conflict_on_placed_cuda_13():
+    """In a mixed CUDA 12.9 + CUDA 13.0 cluster with --no-enable-prefix-caching,
+    placement onto CUDA 13.0 (0.34.0, SimpleCPUOffloadConnector) must be
+    refused even though CUDA 12.9 exists elsewhere in the cluster."""
+    from gpustack.policies.base import (
+        ComputedResourceClaim,
+        ModelInstanceScheduleCandidate,
+    )
+
+    worker_old = _worker(
+        "nvidia",
+        runtime_version="12.9",
+        labels={"os": "linux", "arch": "amd64"},
+    )
+    worker_new = _worker(
+        "nvidia",
+        runtime_version="13.0",
+        labels={"os": "linux", "arch": "amd64"},
+    )
+    model = _model(_local(), backend_version=None)
+    model.backend_parameters = ["--no-enable-prefix-caching"]
+    candidate_new = ModelInstanceScheduleCandidate(
+        worker=worker_new,
+        gpu_indexes=[0],
+        computed_resource_claim=ComputedResourceClaim(vram={0: 10**9}),
+    )
+
+    message = await evaluator._check_placed_vllm_local_kv_cache(
+        model=model,
+        cluster_workers=[worker_old, worker_new],
+        candidate=candidate_new,
+        candidates_by_role=None,
+        backend_families={},
+    )
+    assert message is not None
+    assert "prefix caching" in message
+
+
+@pytest.mark.asyncio
+async def test_placed_check_narrows_mixed_device_subordinate_by_gpu_type_and_index(
+    monkeypatch,
+):
+    """A subordinate worker holding both cuda:0 (12.9) and rocm:0 (7.2) must
+    filter by (gpu_type, index) so an unselected rocm:0 does not mask the
+    incompatible cuda:0 for a hybrid-attention model."""
+    from gpustack.policies.base import (
+        ComputedResourceClaim,
+        ModelInstanceScheduleCandidate,
+    )
+    from gpustack.schemas.models import ModelInstanceSubordinateWorker
+    from gpustack.schemas.workers import GPUDeviceStatus, Worker, WorkerStatus
+
+    _patch_config(monkeypatch)
+    main_worker = Worker(
+        id=1,
+        name="worker-main",
+        labels={"os": "linux", "arch": "amd64"},
+        status=WorkerStatus(
+            gpu_devices=[
+                GPUDeviceStatus(
+                    vendor="nvidia",
+                    type="cuda",
+                    index=0,
+                    name="GPU",
+                    runtime_version="13.0",
+                )
+            ]
+        ),
+    )
+    sub_worker = Worker(
+        id=2,
+        name="worker-sub",
+        labels={"os": "linux", "arch": "amd64"},
+        status=WorkerStatus(
+            gpu_devices=[
+                GPUDeviceStatus(
+                    vendor="nvidia",
+                    type="cuda",
+                    index=0,
+                    name="GPU",
+                    runtime_version="12.9",
+                ),
+                GPUDeviceStatus(
+                    vendor="amd",
+                    type="rocm",
+                    index=0,
+                    name="GPU",
+                    runtime_version="7.2",
+                ),
+            ]
+        ),
+    )
+    model = _model(_local(), backend_version=None)
+    candidate = ModelInstanceScheduleCandidate(
+        worker=main_worker,
+        gpu_type="cuda",
+        gpu_indexes=[0],
+        computed_resource_claim=ComputedResourceClaim(vram={0: 10**9}),
+        subordinate_workers=[
+            ModelInstanceSubordinateWorker(
+                worker_id=2,
+                gpu_type="cuda",
+                gpu_indexes=[0],
+                computed_resource_claim=ComputedResourceClaim(vram={0: 10**9}),
+            )
+        ],
+    )
+
+    message = await evaluator._check_placed_vllm_local_kv_cache(
+        model=model,
+        cluster_workers=[main_worker, sub_worker],
+        candidate=candidate,
+        candidates_by_role=None,
+        backend_families={},
+    )
+    assert message is not None
+    assert "cannot run with the local extended KV cache" in message
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "backend_parameters, backend_version, blocked",
+    [
+        # Dual-node Ascend 910B (1 card each): 0.32.0 defaults to Ray -> auto PP=2.
+        (None, "0.32.0", True),
+        # Explicit Ray executor with no explicit tp/pp/dp -> auto PP=2.
+        (["--distributed-executor-backend", "ray"], "0.32.0", True),
+        # Explicit MP on 2x1 cards with no parallelism flags derives DP=2, PP=1.
+        (["--distributed-executor-backend", "mp"], "0.32.0", False),
+        # Underscore alias and last-wins executor precedence match worker behavior.
+        (["--distributed_executor_backend=mp"], "0.32.0", False),
+        (
+            [
+                "--distributed-executor-backend",
+                "ray",
+                "--distributed-executor-backend",
+                "mp",
+            ],
+            "0.32.0",
+            False,
+        ),
+        (
+            [
+                "--distributed-executor-backend",
+                "mp",
+                "--distributed-executor-backend",
+                "ray",
+            ],
+            "0.32.0",
+            True,
+        ),
+        # Explicit TP=2 (hyphen or underscore) skips auto PP -> PP=1.
+        (["--tensor-parallel-size", "2"], "0.32.0", False),
+        (["--tensor_parallel_size=2"], "0.32.0", False),
+        # Version >= 0.33.0 allows auto PP=2.
+        (None, "0.33.0", False),
+    ],
+)
+async def test_placed_check_enforces_auto_derived_multinode_pp(
+    backend_parameters, backend_version, blocked
+):
+    """Multi-node placements that auto-derive PP > 1 without explicit --pp
+    must enforce the vLLM >= 0.33.0 PP safety floor in post-placement checks."""
+    from gpustack.policies.base import (
+        ComputedResourceClaim,
+        ModelInstanceScheduleCandidate,
+    )
+    from gpustack.schemas.models import ModelInstanceSubordinateWorker
+    from gpustack.schemas.workers import GPUDeviceStatus, Worker, WorkerStatus
+
+    def _ascend_worker(wid: int) -> Worker:
+        return Worker(
+            id=wid,
+            name=f"worker-{wid}",
+            labels={"os": "linux", "arch": "arm64"},
+            status=WorkerStatus(
+                gpu_devices=[
+                    GPUDeviceStatus(
+                        vendor="ascend",
+                        type="cann",
+                        index=0,
+                        name="Ascend910B3",
+                        arch_family="Ascend910B3",
+                        runtime_version="9.2",
+                    )
+                ]
+            ),
+        )
+
+    w1, w2 = _ascend_worker(1), _ascend_worker(2)
+    model = _model(_local(), backend_version=backend_version)
+    model.backend_parameters = backend_parameters
+    candidate = ModelInstanceScheduleCandidate(
+        worker=w1,
+        gpu_type="cann",
+        gpu_indexes=[0],
+        computed_resource_claim=ComputedResourceClaim(vram={0: 10**9}),
+        subordinate_workers=[
+            ModelInstanceSubordinateWorker(
+                worker_id=2,
+                gpu_type="cann",
+                gpu_indexes=[0],
+                computed_resource_claim=ComputedResourceClaim(vram={0: 10**9}),
+            )
+        ],
+    )
+
+    message = await evaluator._check_placed_vllm_local_kv_cache(
+        model=model,
+        cluster_workers=[w1, w2],
+        candidate=candidate,
+        candidates_by_role=None,
+        backend_families={},
+    )
+    if blocked:
+        assert message is not None
+        assert "0.33.0" in message
+    else:
+        assert message is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "vendor, gpu_type, arch, backend_version, run_command, backend_parameters, expected",
+    [
+        # Prefix caching disabled via run_command on CUDA 0.33.0 -> blocked.
+        (
+            "nvidia",
+            "cuda",
+            None,
+            "0.33.0",
+            "vllm serve {{model_path}} --no-enable-prefix-caching",
+            None,
+            "prefix caching",
+        ),
+        # User backend_parameters re-enabling prefix caching wins (last-wins).
+        (
+            "nvidia",
+            "cuda",
+            None,
+            "0.33.0",
+            "vllm serve {{model_path}} --no-enable-prefix-caching",
+            ["--enable-prefix-caching"],
+            None,
+        ),
+        # Explicit PP=2 in run_command on Ascend 0.32.0 (2 cards, TP=1) -> blocked.
+        (
+            "ascend",
+            "cann",
+            "Ascend910B3",
+            "0.32.0",
+            "vllm serve {{model_path}} --pipeline-parallel-size=2",
+            ["--tensor-parallel-size", "1"],
+            "0.33.0",
+        ),
+        # User backend_parameters overriding run_command PP=2 to PP=1 wins.
+        (
+            "ascend",
+            "cann",
+            "Ascend910B3",
+            "0.32.0",
+            "vllm serve {{model_path}} --pipeline-parallel-size=2",
+            ["--tensor-parallel-size", "2", "--pipeline-parallel-size", "1"],
+            None,
+        ),
+    ],
+)
+async def test_placed_check_inspects_run_command_with_user_last_wins(
+    vendor,
+    gpu_type,
+    arch,
+    backend_version,
+    run_command,
+    backend_parameters,
+    expected,
+):
+    """Startup flags inside run_command must be checked alongside
+    backend_parameters in worker launch order (user params win last)."""
+    from gpustack.policies.base import (
+        ComputedResourceClaim,
+        ModelInstanceScheduleCandidate,
+    )
+    from gpustack.schemas.workers import GPUDeviceStatus, Worker, WorkerStatus
+
+    worker = Worker(
+        id=1,
+        name="worker-1",
+        labels={"os": "linux", "arch": "amd64"},
+        status=WorkerStatus(
+            gpu_devices=[
+                GPUDeviceStatus(
+                    vendor=vendor,
+                    type=gpu_type,
+                    index=i,
+                    name=arch or "GPU",
+                    arch_family=arch,
+                )
+                for i in range(2)
+            ]
+        ),
+    )
+    model = _model(_local(), backend_version=backend_version)
+    model.run_command = run_command
+    model.backend_parameters = backend_parameters
+    candidate = ModelInstanceScheduleCandidate(
+        worker=worker,
+        gpu_type=gpu_type,
+        gpu_indexes=[0, 1],
+        computed_resource_claim=ComputedResourceClaim(vram={0: 10**9, 1: 10**9}),
+    )
+
+    message = await evaluator._check_placed_vllm_local_kv_cache(
+        model=model,
+        cluster_workers=[worker],
+        candidate=candidate,
+        candidates_by_role=None,
+        backend_families={},
+    )
+    if expected is None:
+        assert message is None
+    else:
+        assert message is not None
+        assert expected in message
+
+
+def test_narrow_worker_gpus_prefers_strict_intersection_then_index_fallback():
+    """Strict (gpu_type, index) intersection isolates same-index devices of
+    another type, while a mismatched type falls back to index rather than
+    exposing unselected devices of gpu_type."""
+    from gpustack.schemas.workers import GPUDeviceStatus, Worker, WorkerStatus
+
+    worker = Worker(
+        id=1,
+        name="worker-1",
+        status=WorkerStatus(
+            gpu_devices=[
+                GPUDeviceStatus(vendor="nvidia", type="cuda", index=0, name="A100"),
+                GPUDeviceStatus(vendor="amd", type="rocm", index=0, name="MI300"),
+                GPUDeviceStatus(vendor="amd", type="rocm", index=2, name="MI300"),
+            ]
+        ),
+    )
+
+    exact = evaluator._narrow_worker_gpus(worker, [0], "cuda")
+    assert [(g.type, g.index) for g in exact.status.gpu_devices] == [("cuda", 0)]
+
+    fallback = evaluator._narrow_worker_gpus(worker, [2], "cuda")
+    assert [(g.type, g.index) for g in fallback.status.gpu_devices] == [("rocm", 2)]
+
+
+def test_candidate_has_pipeline_parallel_respects_epd_extra_arguments():
+    """EPD deployments fold entrypoint/run_command args into parallelism
+    detection, matching vllm._build_command_args."""
+    from gpustack.policies.base import (
+        ComputedResourceClaim,
+        ModelInstanceScheduleCandidate,
+    )
+    from gpustack.schemas.models import (
+        DisaggregationSpec,
+        ModelInstanceSubordinateWorker,
+    )
+    from gpustack.schemas.workers import GPUDeviceStatus, Worker, WorkerStatus
+
+    def _ascend_worker(wid: int) -> Worker:
+        return Worker(
+            id=wid,
+            name=f"worker-{wid}",
+            labels={"os": "linux", "arch": "arm64"},
+            status=WorkerStatus(
+                gpu_devices=[
+                    GPUDeviceStatus(
+                        vendor="ascend",
+                        type="cann",
+                        index=0,
+                        name="Ascend910B3",
+                        arch_family="Ascend910B3",
+                    )
+                ]
+            ),
+        )
+
+    w1, w2 = _ascend_worker(1), _ascend_worker(2)
+    candidate = ModelInstanceScheduleCandidate(
+        worker=w1,
+        gpu_type="cann",
+        gpu_indexes=[0],
+        computed_resource_claim=ComputedResourceClaim(vram={0: 10**9}),
+        subordinate_workers=[
+            ModelInstanceSubordinateWorker(
+                worker_id=2,
+                gpu_type="cann",
+                gpu_indexes=[0],
+                computed_resource_claim=ComputedResourceClaim(vram={0: 10**9}),
+            )
+        ],
+    )
+    epd_model = _model(_local(), backend_version="0.32.0")
+    epd_model.backend_parameters = ["--distributed-executor-backend", "ray"]
+    epd_model.disaggregation = DisaggregationSpec(mode="vllm-nixl", topology="epd")
+
+    assert (
+        evaluator._candidate_has_pipeline_parallel(
+            epd_model,
+            candidate,
+            [w1, w2],
+            extra_arguments=["--tensor-parallel-size", "2"],
+        )
+        is False
+    )
+    assert (
+        evaluator._candidate_has_pipeline_parallel(
+            epd_model,
+            candidate,
+            [w1, w2],
+            extra_arguments=None,
+        )
+        is True
+    )
