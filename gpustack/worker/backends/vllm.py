@@ -301,7 +301,7 @@ class VLLMServer(InferenceServer):
         self._set_epd_nixl_conv_state_layout(env, command_args)
         command_script = self._get_serving_command_script(env)
 
-        self._record_launch_injection(injected, env)
+        self._record_injected_parameters(injected)
 
         self._create_workload(
             deployment_metadata=deployment_metadata,
@@ -484,11 +484,13 @@ class VLLMServer(InferenceServer):
                 "external": self._configure_external_workload,
             }[vllm_lb_mode(self._model.backend_parameters)]
             manifest = configure(workload_plan, original_command, original_args)
-            self._workload_plan_callback(
-                [manifest], [self._transform_workload_plan(workload_plan)]
-            )
+            transformed = self._transform_workload_plan(workload_plan)
+            self._record_workload_env(workload_plan)
+            self._workload_plan_callback([manifest], [transformed])
         else:
-            create_workload(self._transform_workload_plan(workload_plan))
+            transformed = self._transform_workload_plan(workload_plan)
+            self._record_workload_env(workload_plan)
+            create_workload(transformed)
 
         logger.info(
             "%s vLLM workload: %s",

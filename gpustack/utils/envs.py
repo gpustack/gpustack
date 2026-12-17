@@ -128,15 +128,16 @@ def sanitize_env(env: Dict[str, str]) -> Dict[str, str]:
 
 def launch_added_env(
     env: Dict[str, str],
-    configured: Dict[str, str],
-    inherited: Dict[str, str],
+    configured: Optional[Dict[str, str]] = None,
+    inherited: Optional[Dict[str, str]] = None,
 ) -> Dict[str, str]:
     """
     Select the variables a launch set beyond what it was given.
 
-    A variable is given when it holds the value the user configured for it or
-    the value inherited from the host environment. Anything else was set by
-    the launch itself — including a configured variable it overrode.
+    A variable is given when it still holds the value it was given: the user's
+    value when the user configured it, otherwise the value inherited from the
+    host environment. Anything else was set by the launch itself — including a
+    configured variable it overrode, even back to the host's value.
 
     Args:
         env: The environment the process is started with.
@@ -146,12 +147,14 @@ def launch_added_env(
     Returns:
         The variables the launch set, with their final values.
     """
-    return {
-        key: value
-        for key, value in env.items()
-        if (key not in configured or configured[key] != value)
-        and (key not in inherited or inherited[key] != value)
-    }
+    configured = configured or {}
+    inherited = inherited or {}
+    added = {}
+    for key, value in env.items():
+        given = configured if key in configured else inherited
+        if key not in given or given[key] != value:
+            added[key] = value
+    return added
 
 
 def filter_env_vars(env_dict: dict) -> dict:

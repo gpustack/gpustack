@@ -27,6 +27,14 @@ from gpustack.utils.envs import launch_added_env
             {"OMP_NUM_THREADS": "8"},
             {"OMP_NUM_THREADS": "1"},
         ),
+        # A configured variable the launch set back to the host's value was
+        # still overridden: the user's value is not what the process got.
+        (
+            {"TASK_QUEUE_ENABLE": "0"},
+            {"TASK_QUEUE_ENABLE": "1"},
+            {"TASK_QUEUE_ENABLE": "0"},
+            {"TASK_QUEUE_ENABLE": "0"},
+        ),
         # A user value that replaced the host's is the user's.
         ({"TZ": "UTC"}, {"TZ": "UTC"}, {"TZ": "Asia/Shanghai"}, {}),
         ({}, {"TEST": "123"}, {"HOME_DIR": "/root"}, {}),

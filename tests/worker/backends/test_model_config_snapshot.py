@@ -6,6 +6,13 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from gpustack_runtime.deployer import (
+    Container,
+    ContainerEnv,
+    ContainerExecution,
+    WorkloadPlan,
+)
+
 from gpustack.schemas.inference_backend import InferenceBackend
 from gpustack.schemas.models import (
     BackendEnum,
@@ -405,6 +412,20 @@ def _recorded_snapshots(server):
     ]
 
 
+def _plan(env):
+    return WorkloadPlan(
+        name="mi-1",
+        containers=[
+            Container(
+                image="runner",
+                name="default",
+                execution=ContainerExecution(),
+                envs=[ContainerEnv(name=k, value=v) for k, v in env.items()],
+            )
+        ],
+    )
+
+
 def test_launch_records_the_environment_gpustack_added(monkeypatch):
     server = _env_server(
         monkeypatch,
@@ -421,13 +442,11 @@ def test_launch_records_the_environment_gpustack_added(monkeypatch):
         },
     )
     env = server._get_configured_env()
-    # Added later in the launch, carrying the Worker's own credentials.
+    # Added while the workload is built, carrying the Worker's own credentials.
     env["OTEL_EXPORTER_OTLP_HEADERS"] = "authorization=Bearer worker-secret"
 
-    server._record_launch_injection(["--port", "8000"], env)
+    server._record_workload_env(_plan(env))
 
-    first = server._update_model_instance.call_args_list[0]
-    assert first.kwargs == {"injected_backend_parameters": ["--port=8000"]}
     (snapshot,) = _recorded_snapshots(server)
     # The user's own variables stay in `env`, a host passthrough is the
     # Worker's, and a user override of a PD variable is the user's value.
@@ -443,7 +462,20 @@ def test_launch_records_the_environment_gpustack_added(monkeypatch):
     assert "worker-secret" not in str(server._update_model_instance.call_args_list)
 
 
-def test_launch_without_a_bound_snapshot_records_only_parameters(monkeypatch):
+def test_environment_handed_to_the_runtime_separately_is_the_one_recorded(
+    monkeypatch,
+):
+    server = _env_server(monkeypatch, user_env={}, host_env={}, pd_env={})
+    server._should_disable_cuda_compat = lambda: False
+    server._get_configured_env()
+
+    server._record_workload_env(_plan({}), {"HOME": "/tmp", "TMPDIR": "/tmp"})
+
+    (snapshot,) = _recorded_snapshots(server)
+    assert snapshot.injected_env == {"HOME": "/tmp", "TMPDIR": "/tmp"}
+
+
+def test_launch_without_a_bound_snapshot_records_no_environment(monkeypatch):
     server = _env_server(
         monkeypatch,
         user_env={},
@@ -451,32 +483,22 @@ def test_launch_without_a_bound_snapshot_records_only_parameters(monkeypatch):
         pd_env={"UCX_NET_DEVICES": "eth0"},
         identity=None,
     )
-    env = server._get_configured_env()
 
-    server._record_launch_injection([], env)
+    server._record_workload_env(_plan(server._get_configured_env()))
 
-    server._update_model_instance.assert_called_once_with(
-        11, injected_backend_parameters=None
-    )
+    server._update_model_instance.assert_not_called()
 
 
-def test_failed_env_record_keeps_the_parameter_record(monkeypatch, caplog):
+def test_failed_env_record_does_not_block_the_launch(monkeypatch, caplog):
     server = _env_server(
         monkeypatch, user_env={}, host_env={}, pd_env={"UCX_NET_DEVICES": "eth0"}
     )
     env = server._get_configured_env()
+    server._update_model_instance.side_effect = RuntimeError("private-config-value")
 
-    def update(_id, **kwargs):
-        if "model_config_snapshot" in kwargs:
-            raise RuntimeError("private-config-value")
-
-    server._update_model_instance.side_effect = update
     with caplog.at_level(logging.WARNING, logger=base.__name__):
-        server._record_launch_injection(["--port", "8000"], env)
+        server._record_workload_env(_plan(env))
 
-    assert server._update_model_instance.call_args_list[0].kwargs == {
-        "injected_backend_parameters": ["--port=8000"]
-    }
     assert server._model_config_snapshot.injected_env is None
     assert "RuntimeError" in caplog.text
     assert "private-config-value" not in caplog.text

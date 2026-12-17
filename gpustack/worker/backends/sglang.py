@@ -337,7 +337,7 @@ class SGLangServer(InferenceServer):
                 env=env,
             )
 
-        self._record_launch_injection(injected, env)
+        self._record_injected_parameters(injected)
 
         self._create_workload(
             deployment_metadata=deployment_metadata,
@@ -440,7 +440,9 @@ class SGLangServer(InferenceServer):
         if get_model_instance_workloads(self._model_instance) is not None:
             self._prepare_component_workloads(workload_plan, image)
         else:
-            create_workload(self._transform_workload_plan(workload_plan))
+            transformed = self._transform_workload_plan(workload_plan)
+            self._record_workload_env(workload_plan)
+            create_workload(transformed)
 
         logger.info(f"Prepared SGLang container workload: {deployment_metadata.name}")
 
@@ -493,6 +495,7 @@ class SGLangServer(InferenceServer):
             )
         ]
         plans = [self._transform_workload_plan(engine_plan)]
+        self._record_workload_env(engine_plan)
         if primary:
             component = ModelInstanceComponent(
                 kind="sglang_smg",

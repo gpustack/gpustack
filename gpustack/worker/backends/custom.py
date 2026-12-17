@@ -114,7 +114,7 @@ class CustomServer(InferenceServer):
 
         command_args, injected = self._build_command_args(entrypoint=command)
 
-        self._record_launch_injection(injected, env)
+        self._record_injected_parameters(injected)
 
         self._create_workload(
             deployment_metadata=deployment_metadata,
@@ -278,11 +278,13 @@ class CustomServer(InferenceServer):
             # point caches (such as a Hub tokenizer download) at a writable path.
             runtime_env.setdefault('HOME', '/tmp')
             runtime_env.setdefault('TMPDIR', '/tmp')
+            self._record_workload_env(workload_plan, runtime_env)
             deployer = private_cpu_deployer(
                 runtime_env, tokenizer_directory=tokenizer_directory
             )
             deployer.create(workload=workload_plan)
         else:
+            self._record_workload_env(workload_plan)
             create_workload(workload_plan)
 
         logger.info(

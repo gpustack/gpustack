@@ -44,7 +44,7 @@ class VoxBoxServer(InferenceServer):
             entrypoint=command,
         )
 
-        self._record_launch_injection(injected, env)
+        self._record_injected_parameters(injected)
 
         self._create_workload(
             deployment_metadata=deployment_metadata,
@@ -135,7 +135,9 @@ class VoxBoxServer(InferenceServer):
             run_as_user=container_config.user,
             run_as_group=container_config.group,
         )
-        create_workload(self._transform_workload_plan(workload_plan))
+        transformed = self._transform_workload_plan(workload_plan)
+        self._record_workload_env(workload_plan)
+        create_workload(transformed)
 
         logger.info(f"Created VoxBox container workload: {deployment_metadata.name}")
 

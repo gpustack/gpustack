@@ -15,6 +15,10 @@ _MASK = "••••••"
         ("LMCACHE_RESP_PASSWORD", "hunter2", _MASK),
         ("AWS_SECRET_ACCESS_KEY", "abc", _MASK),
         ("HF_TOKEN", "hf_x", _MASK),
+        # Suffixes the export sanitizer already treats as credentials.
+        ("REDIS_PASS", "opaque", _MASK),
+        ("db_pass", "opaque", _MASK),
+        ("SERVICE_KEY", "opaque", _MASK),
         # Neutral names known to carry the Worker's credentials.
         ("OTEL_EXPORTER_OTLP_HEADERS", "authorization=Bearer abc", _MASK),
         ("OTEL_EXPORTER_OTLP_TRACES_HEADERS", "x=y", _MASK),

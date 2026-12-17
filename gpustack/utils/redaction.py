@@ -6,7 +6,7 @@ Apply these helpers to projected output, before clipping it for display.
 import re
 from typing import Any, Dict, Iterable, List, Tuple
 
-from gpustack.utils.envs import redact_url_credentials
+from gpustack.utils.envs import redact_url_credentials, sanitize_env
 
 _MASK = "••••••"
 _SECRET_KEY = (
@@ -99,14 +99,7 @@ _SECRET_ENV_KEY = re.compile(
 )
 
 
-# Exporter headers carry the Worker's own credentials under a neutral name.
-_CREDENTIAL_ENV_NAMES = {
-    "OTEL_EXPORTER_OTLP_HEADERS",
-    "OTEL_EXPORTER_OTLP_TRACES_HEADERS",
-}
-
-
-def mask_env_values(env: Dict[str, Any]) -> Dict[str, Any]:
+def mask_env_values(env: Dict[str, Any]) -> Dict[str, str]:
     """
     Keep every variable name visible and mask the values that may be credentials.
 
@@ -123,9 +116,10 @@ def mask_env_values(env: Dict[str, Any]) -> Dict[str, Any]:
         key: (
             _MASK
             if not isinstance(value, str)
-            or key.startswith("GPUSTACK_")
-            or key in _CREDENTIAL_ENV_NAMES
-            or _SECRET_ENV_KEY.search(key)
+            # Every name the export sanitizer withholds (credential suffixes
+            # such as `_PASS`, exporter headers, `GPUSTACK_*`), plus anything
+            # naming a credential.
+            or key not in sanitize_env({key: ""}) or _SECRET_ENV_KEY.search(key)
             else redact_text(value)
         )
         for key, value in env.items()

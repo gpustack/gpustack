@@ -1253,7 +1253,7 @@ class InferenceServer(ABC):
         if not runtime_envs.GPUSTACK_RUNTIME_DEPLOY_MIRRORED_DEPLOYMENT:
             env = filter_env_vars(os.environ)
         # What the launch was given, kept so the variables it adds itself can
-        # be told apart and reported (`_record_launch_injection`).
+        # be told apart and reported (`_record_injected_env`).
         self._inherited_launch_env = dict(env)
         self._configured_launch_env = {}
 
@@ -2229,18 +2229,16 @@ exec "$@"
 
         return len(arguments)
 
-    def _record_launch_injection(
-        self, injected_parameters: Optional[List[str]], env: Dict[str, str]
+    def _record_injected_parameters(
+        self, injected_parameters: Optional[List[str]]
     ) -> None:
         """
-        Persist what GPUStack added to this launch on top of the user's settings.
+        Persist the backend parameters GPUStack added to this launch's command.
 
-        Two independent records, each best-effort: neither is needed to serve,
-        and a failure to store one must not cost the other.
+        Best-effort: serving does not depend on it.
 
         Args:
             injected_parameters: Backend parameters GPUStack added to the command.
-            env: The environment the process is about to start with.
         """
         try:
             self._update_model_instance(
@@ -2254,6 +2252,25 @@ exec "$@"
                 "Failed to persist injected backend parameters for "
                 f"{self._model_instance.name}: {e}"
             )
+
+    def _record_workload_env(
+        self, workload: WorkloadPlan, env: Optional[Dict[str, str]] = None
+    ) -> None:
+        """
+        Record the environment of the workload about to be created.
+
+        Called with the finished plan, so every setting applied while building
+        it is included. The main container's environment is the member's;
+        per-task overlays of a supervised multi-rank workload differ by rank
+        and are not part of it.
+
+        Args:
+            workload: The plan handed to the runtime.
+            env: The main container's environment when the runtime receives it
+                separately from the plan.
+        """
+        if env is None:
+            env = {item.name: item.value for item in workload.containers[0].envs or []}
         self._record_injected_env(env)
 
     def _record_injected_env(self, env: Dict[str, str]) -> None:
@@ -2274,8 +2291,8 @@ exec "$@"
             return
         added = launch_added_env(
             env,
-            configured=getattr(self, "_configured_launch_env", None) or {},
-            inherited=getattr(self, "_inherited_launch_env", None) or {},
+            configured=getattr(self, "_configured_launch_env", None),
+            inherited=getattr(self, "_inherited_launch_env", None),
         )
         injected = mask_env_values(added) or None
         if injected == snapshot.injected_env:
