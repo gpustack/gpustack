@@ -20,7 +20,7 @@ from gpustack.schemas.recipes import (
     RecipeVerificationEnum,
 )
 from gpustack.server import custom_recipes as service
-from gpustack.server.recipes import RecipeIndex
+from gpustack.server.recipes import RecipeIndex, render_variant
 from gpustack.utils.recipes import model_fingerprint
 
 CONFIG = {
@@ -959,6 +959,29 @@ async def test_origin_is_server_owned_and_unknown_features_are_rejected():
         await service.prepare_custom_recipe(
             recipe_in(variant("mine", features=["missing"]))
         )
+
+
+@pytest.mark.asyncio
+async def test_export_import_preserves_the_dotted_draft_model_mapping():
+    recipe = exportable_recipe()
+    recipe.modelscope_ids = {"org/Draft": "OrgCN/Draft"}
+    variant = recipe.variants[0]
+    variant.backend_parameters = [
+        "--speculative-config.method=eagle3",
+        "--speculative-config.model=org/Draft",
+    ]
+    index = RecipeIndex(recipes={"org/New-8B": recipe})
+    content, _ = service.export_recipe_document(
+        index, [RecipeVariantRef(recipe_id="org/New-8B", name=variant.name)]
+    )
+    (incoming,) = service.read_recipe_import(content)
+    imported = await service.prepare_custom_recipe(incoming)
+
+    for entry in (recipe, imported):
+        rendered = render_variant(
+            entry, entry.variants[0], {}, source=SourceEnum.MODEL_SCOPE
+        )
+        assert rendered.fields["speculative_config"]["draft_model"] == "OrgCN/Draft"
 
 
 def test_export_keeps_downloads_from_all_feature_modes():

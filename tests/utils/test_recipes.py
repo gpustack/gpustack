@@ -144,6 +144,9 @@ def test_a_config_naming_its_quantization_is_taken_over_a_description():
 @pytest.mark.parametrize(
     "params",
     [
+        pytest.param(["--speculative-config.model=org/Draft"], id="dotted"),
+        pytest.param(["--speculative_config.model", "org/Draft"], id="dotted-apart"),
+        pytest.param(['--speculative-config.model="org/Draft"'], id="dotted-quoted"),
         pytest.param(["--speculative-draft-model-path=org/Draft"], id="joined"),
         pytest.param(["--speculative-draft-model-path", "org/Draft"], id="apart"),
         pytest.param(["--speculative-draft-model-path org/Draft"], id="spaced"),
