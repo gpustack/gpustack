@@ -217,6 +217,18 @@ def _needs_endpoint_query(
     return (end - last_grid_ts) > freshness
 
 
+async def _gather_strict(coros: Sequence):
+    """Run sibling coroutines concurrently and cancel unfinished ones on failure."""
+    tasks = [asyncio.create_task(coro) for coro in coros]
+    try:
+        return await asyncio.gather(*tasks)
+    finally:
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
 async def _run_promql_range(
     client: aiohttp.ClientSession,
     url: str,
@@ -236,11 +248,20 @@ async def _run_promql_range(
     if not _needs_endpoint_query(start, end, step, freshness):
         return await run_range(), []
 
-    async def run_instant() -> List[dict]:
-        async with semaphore:
-            return await prometheus_query.query_instant(client, url, expression, end)
+    async def run_instant_safe() -> List[dict]:
+        try:
+            async with semaphore:
+                return await prometheus_query.query_instant(
+                    client, url, expression, end
+                )
+        except Exception as exc:
+            logger.warning(
+                'Cluster instant endpoint query failed (%s); falling back to range data',
+                type(exc).__name__,
+            )
+            return []
 
-    range_rows, instant_rows = await asyncio.gather(run_range(), run_instant())
+    range_rows, instant_rows = await _gather_strict([run_range(), run_instant_safe()])
     return range_rows, instant_rows
 
 
@@ -308,19 +329,28 @@ async def _eval_multi_chunk_avg_max(
 
     async def eval_chunk(chunk: Sequence[Dict[str, str]]):
         base = _entity_expression(key, mode, is_gpu, chunk, not_before=not_before)
-        return await asyncio.gather(
-            _run_promql_range(
-                client, url, f'sum({base})', start, end, step, semaphore, freshness
-            ),
-            _run_promql_range(
-                client, url, f'count({base})', start, end, step, semaphore, freshness
-            ),
-            _run_promql_range(
-                client, url, f'max({base})', start, end, step, semaphore, freshness
-            ),
+        return await _gather_strict(
+            [
+                _run_promql_range(
+                    client, url, f'sum({base})', start, end, step, semaphore, freshness
+                ),
+                _run_promql_range(
+                    client,
+                    url,
+                    f'count({base})',
+                    start,
+                    end,
+                    step,
+                    semaphore,
+                    freshness,
+                ),
+                _run_promql_range(
+                    client, url, f'max({base})', start, end, step, semaphore, freshness
+                ),
+            ]
         )
 
-    chunk_results = await asyncio.gather(*(eval_chunk(c) for c in chunks))
+    chunk_results = await _gather_strict([eval_chunk(c) for c in chunks])
     unbounded = (0, None)
     for (s_hist, s_inst), (c_hist, c_inst), (m_hist, m_inst) in chunk_results:
         s_pts = _extract_scalar_points(s_hist, unbounded)
@@ -390,13 +420,29 @@ async def _query_avg_max_metric(
             base = _entity_expression(
                 key, mode, is_gpu, chunks[0], not_before=not_before
             )
-            (avg_hist, avg_inst), (max_hist, max_inst) = await asyncio.gather(
-                _run_promql_range(
-                    client, url, f'avg({base})', start, end, step, semaphore, freshness
-                ),
-                _run_promql_range(
-                    client, url, f'max({base})', start, end, step, semaphore, freshness
-                ),
+            (avg_hist, avg_inst), (max_hist, max_inst) = await _gather_strict(
+                [
+                    _run_promql_range(
+                        client,
+                        url,
+                        f'avg({base})',
+                        start,
+                        end,
+                        step,
+                        semaphore,
+                        freshness,
+                    ),
+                    _run_promql_range(
+                        client,
+                        url,
+                        f'max({base})',
+                        start,
+                        end,
+                        step,
+                        semaphore,
+                        freshness,
+                    ),
+                ]
             )
             avg_map = _extract_scalar_points(avg_hist, bounds)
             max_map = _extract_scalar_points(max_hist, bounds)
@@ -488,7 +534,7 @@ async def _query_sum_metric(
                 client, url, f'sum({base})', start, end, step, semaphore, freshness
             )
 
-        chunk_results = await asyncio.gather(*(eval_chunk(c) for c in chunks))
+        chunk_results = await _gather_strict([eval_chunk(c) for c in chunks])
         sum_map: Dict[float, float] = {}
         cur_inst_total: Optional[float] = None
         for hist, inst in chunk_results:
