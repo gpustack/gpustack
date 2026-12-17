@@ -854,10 +854,13 @@ def diff_proxies(
 # replica writing the same object is not covered, and the store's own
 # version check is not atomic either, so the cross-process window stays.
 # The registry holds the locks weakly, so an idle process keeps no lock
-# state, and the running loop is part of the key, so a lock is never awaited
-# from two loops: the gateway publishes its resources on a throwaway loop
-# (initialize_gateway runs asyncio.run) before the server's own loop exists,
-# and every writer after that runs on the server's loop.
+# state (the key still pins the loop the lock was made for, and a process
+# has one or two loops), and the running loop is part of the key, so a lock
+# is never awaited from two loops: the gateway publishes its resources on a
+# throwaway loop (initialize_gateway runs asyncio.run) before the server's
+# own loop exists, and every writer after that runs on the server's loop.
+# The startup publish therefore takes its own lock; the ordering is what
+# keeps it away from the reconcilers, and the lock covers it if that changes.
 _shared_object_locks: WeakValueDictionary[
     Tuple[asyncio.AbstractEventLoop, str, str, str], asyncio.Lock
 ] = WeakValueDictionary()

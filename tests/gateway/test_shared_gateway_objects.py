@@ -365,7 +365,12 @@ async def test_retry_exhaustion_reports_the_original_error():
 @pytest.mark.asyncio
 async def test_startup_bridge_write_and_model_update_share_one_lock(monkeypatch):
     """``ensure_mcp_resources`` writes the same default bridge the model
-    reconcilers replace, so the startup publish cannot race them."""
+    reconcilers replace, so the startup publish cannot race them.
+
+    Both writers are on one event loop here, which is the property the lock
+    provides: the startup publish normally runs on its own loop before the
+    server's loop exists, so the ordering keeps them apart today and the
+    lock keeps them apart if that ordering changes."""
     from gpustack import gateway
 
     bridge = {"spec": {"registries": []}}

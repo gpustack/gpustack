@@ -233,6 +233,9 @@ async def ensure_mcp_resources(cfg: Config, api_client: k8s_client.ApiClient):
     gateway_namespace = cfg.gateway_namespace
     # The default bridge is the same object the model, provider and cluster
     # reconcilers write through ensure_mcp_bridge, so it takes the same lock.
+    # This runs on the startup loop, before the server's own loop exists, so
+    # it cannot overlap the reconcilers today; the lock covers it if the
+    # startup order ever changes.
     async with hold_shared_object_lock(
         MCP_BRIDGE_KIND, gateway_namespace, default_mcp_bridge_name
     ):
