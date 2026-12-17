@@ -49,6 +49,7 @@ from gpustack.schemas.models import (
     ModelInstance,
     ModelInstancePublic,
     RoleNameEnum,
+    get_backend,
 )
 from gpustack.utils.model_instance_workers import (
     ModelInstanceEndpoint,
@@ -185,25 +186,30 @@ _ai_proxy_engine_fronting_roles = frozenset(
 def model_ai_proxy_engine(model: Model) -> Optional[str]:
     """The ai-proxy ``engine`` of a deployment.
 
-    Read from the deployment's own backend and its roles' backends: the
-    provider entry is per Model, so the answer has to hold for every instance
-    of it. A deployment whose members disagree, or that runs something the
-    plugin does not know, renders nothing -- the plugin then applies nothing
-    that needs the engine, where a guessed value would normalise payloads to
-    a dialect the engine does not speak.
+    Read from the backend each member *effectively* runs: the deployment's
+    own backend for a role-less deployment, and ``get_backend(model, role)``
+    per non-fronting role otherwise -- a role that names no backend inherits
+    the deployment's, and an unset one is the vLLM default the scheduler
+    places it with. The provider entry is per Model, so the answer has to
+    hold for every instance of it: members that end up on different engines
+    render nothing, as does anything the plugin does not know. The plugin
+    then applies nothing that needs the engine, where a guessed value would
+    normalise payloads to a dialect the engine does not speak.
 
-    The deployment-level default is deliberately not consulted (``get_backend``
-    would answer vLLM for an unset backend): a PD group leaves the deployment
-    backend empty and names its engines on the roles.
+    Fronting roles (router, KV conductor) are skipped: they carry a backend
+    of their own that says nothing about the engine they front.
     """
-    backends = {model.backend} if model.backend else set()
+    backends = set()
     for role in model.roles or []:
-        if role.backend and role.name not in _ai_proxy_engine_fronting_roles:
-            backends.add(role.backend)
-    if len(backends) != 1:
+        if role.name not in _ai_proxy_engine_fronting_roles:
+            backends.add(get_backend(model, role))
+    if not backends:
+        backends.add(get_backend(model))
+    engines = {_ai_proxy_engines.get(backend.strip().lower()) for backend in backends}
+    if len(engines) != 1:
         return None
-    (backend,) = backends
-    return _ai_proxy_engines.get(backend.strip().lower())
+    (engine,) = engines
+    return engine
 
 
 @dataclass
