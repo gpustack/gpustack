@@ -349,7 +349,8 @@ class Scheduler:
 
                 if getattr(instance, "pd_revision_id", None) is not None:
                     # Evaluation already resolved the deployable plan before saving.
-                    await self._queue.put(instance)
+                    if await _claim_forming_group_siblings(session, model, instance):
+                        await self._queue.put(instance)
                     return
 
                 # Get available workers for potential remote parsing
@@ -396,7 +397,8 @@ class Scheduler:
                 if should_update_model:
                     await ModelService(session).update(model)
 
-                await self._queue.put(instance)
+                if await _claim_forming_group_siblings(session, model, instance):
+                    await self._queue.put(instance)
             except Exception as e:
                 if (
                     recovering_router or bound_router_retry
@@ -541,10 +543,10 @@ class Scheduler:
         unchanged.
 
         The queue hands over one instance at a time, so the first member of an
-        unplaced group solves for all of them and writes every row. The
-        siblings arrive later, find themselves already scheduled, and take the
-        `False` branch — where `find_candidate` sees a placed instance and the
-        existing logic leaves it alone.
+        unplaced group solves for all of them and writes every row. Any sibling
+        already queued before that batch commit is dropped as stale by
+        `_schedule_one`, and a later scale-out finds an already-placed member and
+        falls through to the per-instance path.
         """
         group_instances = [
             i
@@ -685,13 +687,11 @@ class Scheduler:
                     f"Model instance(ID: {instance.id}) was deleted before scheduling due"
                 )
                 return
-            if getattr(
-                instance, 'role', None
-            ) == RoleNameEnum.ROUTER.value and _scheduling_identity(
-                model_instance
-            ) != _scheduling_identity(
-                instance
-            ):
+            if _is_stale_queued_instance(instance, model_instance):
+                logger.debug(
+                    "Model instance %s changed since enqueueing; skipping stale queue item",
+                    model_instance.name,
+                )
                 return
 
             revision_id = getattr(model_instance, "pd_revision_id", None)
@@ -976,6 +976,103 @@ def _scheduling_identity(row):
     )
 
 
+def _scheduling_identity_compatible(snapshot, current) -> bool:
+    """Allow an unplaced row's PENDING -> ANALYZING transition during placement."""
+    if current == snapshot:
+        return True
+    return (
+        current[:-1] == snapshot[:-1]
+        and snapshot[1] is None
+        and snapshot[-1] == ModelInstanceStateEnum.PENDING
+        and current[-1] == ModelInstanceStateEnum.ANALYZING
+    )
+
+
+def _is_stale_queued_instance(queued, current) -> bool:
+    """Return True when the persisted row moved on after `queued` was enqueued."""
+    if not hasattr(queued, "state"):
+        return False
+    if getattr(queued, "role", None) == RoleNameEnum.ROUTER.value:
+        return _scheduling_identity(current) != _scheduling_identity(queued)
+    return not _scheduling_identity_compatible(
+        _scheduling_identity(queued), _scheduling_identity(current)
+    )
+
+
+def _needs_group_claim(row: ModelInstance) -> bool:
+    if row.state == ModelInstanceStateEnum.PENDING:
+        return True
+    if row.state != ModelInstanceStateEnum.ANALYZING:
+        return False
+    if row.updated_at is None:
+        return False
+    return datetime.now(timezone.utc) - row.updated_at.replace(
+        tzinfo=timezone.utc
+    ) > timedelta(minutes=3)
+
+
+async def _claim_forming_group_siblings(
+    session: AsyncSession, model: Model, instance: ModelInstance
+) -> bool:
+    """Claim unplaced forming-group GPU siblings as ANALYZING before enqueueing one."""
+    group_id = getattr(instance, "group_id", None)
+    if (
+        not model.roles
+        or group_id is None
+        or instance.worker_id is not None
+        or instance.state != ModelInstanceStateEnum.ANALYZING
+        or role_takes_no_accelerator(model, getattr(instance, "role", None))
+    ):
+        return True
+
+    cohort = await ModelInstance.all_by_field(
+        session, "model_id", model.id, for_update=True, refresh=True
+    )
+    group_rows = [
+        row
+        for row in cohort
+        if getattr(row, "group_id", None) == group_id
+        and getattr(row, "deleted_at", None) is None
+        and not role_takes_no_accelerator(model, getattr(row, "role", None))
+    ]
+    current_self = next((row for row in group_rows if row.id == instance.id), None)
+    if (
+        current_self is None
+        or current_self.worker_id is not None
+        or current_self.state != ModelInstanceStateEnum.ANALYZING
+        or getattr(current_self, "draining_since", None) is not None
+        or model_instance_legacy_stop(current_self) is not None
+        or get_model_instance_workloads(current_self)
+    ):
+        await session.commit()
+        return False
+    if not is_group_forming(model, group_rows):
+        await session.commit()
+        return True
+
+    siblings = [
+        row
+        for row in group_rows
+        if row.id != instance.id
+        and row.worker_id is None
+        and _needs_group_claim(row)
+        and getattr(row, "draining_since", None) is None
+        and model_instance_legacy_stop(row) is None
+        and not get_model_instance_workloads(row)
+    ]
+    if not siblings:
+        await session.commit()
+        return True
+
+    now = datetime.now(timezone.utc)
+    for sibling in siblings:
+        sibling.state = ModelInstanceStateEnum.ANALYZING
+        sibling.state_message = "Evaluating resource requirements"
+        sibling.updated_at = now
+    await ModelInstanceService(session).batch_update(siblings)
+    return True
+
+
 def _worker_admitted(worker, model, requires_managed, *, require_ready=True):
     return (
         worker is not None
@@ -1118,7 +1215,9 @@ async def _lock_scheduling_admission(
             or rows[identity].draining_since is not None
             or model_instance_legacy_stop(rows[identity]) is not None
             or get_model_instance_workloads(rows[identity])
-            or _scheduling_identity(rows[identity]) != snapshot
+            or not _scheduling_identity_compatible(
+                snapshot, _scheduling_identity(rows[identity])
+            )
             for identity, snapshot in identities.items()
         )
         or any(
@@ -1167,7 +1266,9 @@ async def _lock_scheduling_instances(session, expected):
             or current.draining_since is not None
             or model_instance_legacy_stop(current) is not None
             or get_model_instance_workloads(current)
-            or _scheduling_identity(current) != identities[identity]
+            or not _scheduling_identity_compatible(
+                identities[identity], _scheduling_identity(current)
+            )
         ):
             await session.rollback()
             return None
