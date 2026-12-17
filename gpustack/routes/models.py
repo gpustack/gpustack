@@ -143,6 +143,7 @@ from gpustack.routes.plugins.decision_service.providers import (
     assert_model_routes_accept_contract,
 )
 from gpustack.utils.model_meta import (
+    has_heterogeneous_serving_backends,
     merge_observed_model_meta,
     strip_backend_context_meta,
 )
@@ -3454,7 +3455,11 @@ async def _save_pd_worker_metadata(
             current_meta = model.meta or {}
             observations = dict(update.meta or {})
             observations.pop(DECISION_IMAGE_INPUT_META_KEY, None)
-            metadata = merge_observed_model_meta(current_meta, observations)
+            metadata = merge_observed_model_meta(
+                current_meta,
+                observations,
+                replace_context_keys=not has_heterogeneous_serving_backends(model),
+            )
             if metadata != current_meta:
                 await ModelService(session).update(
                     model, {"meta": metadata}, auto_commit=False

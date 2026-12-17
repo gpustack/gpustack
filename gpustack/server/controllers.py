@@ -9225,7 +9225,7 @@ class ModelRouteController:
         derived_ctx = await derive_route_context_length(
             session, model_route.id, live_targets=live_targets
         )
-        updated_meta, meta_changed = apply_route_context_length(
+        _, meta_changed = apply_route_context_length(
             model_route.meta,
             derived_ctx,
         )
@@ -9234,12 +9234,29 @@ class ModelRouteController:
             or model_route.ready_targets != ready_target_total
             or meta_changed
         ):
-            model_route.targets = target_total
-            model_route.ready_targets = ready_target_total
-            if meta_changed:
-                model_route.meta = updated_meta
+            # Lock the single route row and re-read its latest meta before
+            # writing so concurrent route meta edits are not clobbered.
+            locked = await ModelRoute.one_by_id(
+                session, model_route_id, for_update=True, refresh=True
+            )
+            if not locked or locked.deleted_at is not None:
+                return False
+            updated_meta, locked_meta_changed = apply_route_context_length(
+                locked.meta,
+                derived_ctx,
+            )
+            if (
+                locked.targets == target_total
+                and locked.ready_targets == ready_target_total
+                and not locked_meta_changed
+            ):
+                return False
+            locked.targets = target_total
+            locked.ready_targets = ready_target_total
+            if locked_meta_changed:
+                locked.meta = updated_meta
 
-            await model_route_service.update(model_route, auto_commit=True)
+            await model_route_service.update(locked, auto_commit=True)
             return True
         return False
 

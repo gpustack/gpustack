@@ -580,3 +580,89 @@ async def test_sync_target_routes_context_length_gates_on_changed_fields(
 
     expected = 262144 if should_sync else 1048576
     assert (await ModelRoute.one_by_id(db, 1)).meta == {"max_model_len": expected}
+
+
+@pytest.mark.asyncio
+async def test_heterogeneous_pd_deployment_merges_additively_and_derives_minimum(db):
+    """A custom PD deployment mixing distinct serving backends (vLLM prefill +
+    MindIE decode) merges peer observations additively without oscillating,
+    and route derivation takes the minimum across each serving backend."""
+    model = _model(
+        id=1,
+        name="pd-mixed",
+        backend=BackendEnum.VLLM.value,
+        meta={},
+    )
+    model.cluster_id = 1
+    model.roles = [
+        RoleSpec(name="prefill", backend=BackendEnum.VLLM.value),
+        RoleSpec(name="decode", backend=BackendEnum.ASCEND_MINDIE.value),
+    ]
+    model.pd_revision_state = PDRevisionState(
+        saved_revision_id=1,
+        target_revision_id=1,
+        running_revision_id=1,
+        execution_id="exec-1",
+    )
+    instance = ModelInstance(
+        id=10,
+        name="pd-mixed-1",
+        model_id=1,
+        model_name="pd-mixed",
+        worker_id=7,
+        source=SourceEnum.HUGGING_FACE,
+        pd_revision_id=1,
+    )
+    await db.seed(
+        model,
+        instance,
+        _route(id=1, created_model_id=None, meta={"max_model_len": 1048576}),
+        _target(id=1, route_id=1, model_id=1),
+    )
+
+    worker_user = SimpleNamespace(worker=SimpleNamespace(id=7, cluster_id=1))
+    attached = await Model.one_by_id(db, 1)
+    await models_module._save_pd_worker_metadata(
+        db,
+        worker_user,
+        attached,
+        ModelUpdate(
+            name="pd-mixed",
+            source=SourceEnum.HUGGING_FACE,
+            huggingface_repo_id="org/repo",
+            meta={"max_model_len": 32768},
+        ),
+    )
+    attached = await Model.one_by_id(db, 1)
+    await models_module._save_pd_worker_metadata(
+        db,
+        worker_user,
+        attached,
+        ModelUpdate(
+            name="pd-mixed",
+            source=SourceEnum.HUGGING_FACE,
+            huggingface_repo_id="org/repo",
+            meta={"max_total_tokens": 8192, "max_input_length": 4096},
+        ),
+    )
+    # Re-reporting from prefill must keep decode's keys and settle without churning.
+    attached = await Model.one_by_id(db, 1)
+    settled = await models_module._save_pd_worker_metadata(
+        db,
+        worker_user,
+        attached,
+        ModelUpdate(
+            name="pd-mixed",
+            source=SourceEnum.HUGGING_FACE,
+            huggingface_repo_id="org/repo",
+            meta={"max_model_len": 32768},
+        ),
+    )
+    assert settled.meta == {
+        "max_model_len": 32768,
+        "max_total_tokens": 8192,
+        "max_input_length": 4096,
+    }
+
+    await refresh_route_context_length(db, 1)
+    assert (await ModelRoute.one_by_id(db, 1)).meta == {"max_model_len": 8192}

@@ -1,14 +1,7 @@
 import math
 from typing import Any, Dict, Mapping, Optional, Tuple
 
-CONTEXT_LENGTH_META_KEYS = frozenset(
-    {
-        "max_model_len",
-        "n_ctx",
-        "n_slot",
-        "max_total_tokens",
-    }
-)
+from gpustack.schemas.models import ModelSpecBase, RoleNameEnum, get_backend
 
 BACKEND_CONTEXT_META_KEYS = frozenset(
     {
@@ -21,9 +14,14 @@ BACKEND_CONTEXT_META_KEYS = frozenset(
     }
 )
 
+# All backend-specific context/token keys stripped from route.meta when
+# normalizing a derived context length to ``max_model_len``.
+CONTEXT_LENGTH_META_KEYS = BACKEND_CONTEXT_META_KEYS
+
 _OPENAI_MAX_MODEL_LEN_BACKENDS = frozenset({"vllm", "sglang", "voxbox"})
 _LLAMA_CTX_BACKENDS = frozenset({"llama-box", "llama.cpp"})
 _TGI_INFO_BACKENDS = frozenset({"mindie"})
+_NON_SERVING_ROLES = frozenset((RoleNameEnum.ROUTER, RoleNameEnum.KV_CONDUCTOR))
 
 
 def _positive_int(value: Any) -> Optional[int]:
@@ -46,6 +44,30 @@ def _extract_llama_context_length(meta: Mapping[str, Any]) -> Optional[int]:
     n_slot = _positive_int(meta.get("n_slot")) or 1
     ctx = n_ctx // n_slot
     return ctx if ctx > 0 else None
+
+
+def serving_backends(model: ModelSpecBase) -> Tuple[str, ...]:
+    """Return distinct normalized backend names for a model's serving roles.
+
+    Excludes control-plane roles (``router`` and ``kv_conductor``). For
+    single-role deployments with no ``roles`` list, returns ``model.backend``
+    if set.
+    """
+    roles = getattr(model, "roles", None) or []
+    serving_roles = [r for r in roles if r.name not in _NON_SERVING_ROLES]
+    if not serving_roles:
+        backend = getattr(model, "backend", None)
+        if isinstance(backend, str) and backend.strip():
+            return (backend.strip().lower(),)
+        return ()
+    return tuple(
+        sorted({get_backend(model, role).strip().lower() for role in serving_roles})
+    )
+
+
+def has_heterogeneous_serving_backends(model: ModelSpecBase) -> bool:
+    """Whether a multi-role deployment mixes more than one serving backend."""
+    return len(serving_backends(model)) > 1
 
 
 def extract_context_length(
@@ -84,6 +106,29 @@ def extract_context_length(
         or _extract_llama_context_length(meta)
         or _positive_int(meta.get("max_total_tokens"))
     )
+
+
+def extract_model_context_length(model: ModelSpecBase) -> Optional[int]:
+    """Extract the effective context length for a ``Model`` deployment.
+
+    Respects PD serving-role backend overrides; when serving roles mix
+    different backends (e.g. custom PD with vLLM prefill and MindIE decode),
+    takes the minimum across each serving backend's reported context key.
+    """
+    meta = getattr(model, "meta", None)
+    if not meta:
+        return None
+    backends = serving_backends(model)
+    if not backends:
+        return extract_context_length(meta, None)
+    if len(backends) == 1:
+        return extract_context_length(meta, backends[0])
+    lengths = [
+        ctx
+        for backend in backends
+        if (ctx := extract_context_length(meta, backend)) is not None
+    ]
+    return min(lengths) if lengths else None
 
 
 def apply_route_context_length(
@@ -132,16 +177,23 @@ def strip_backend_context_meta(
 def merge_observed_model_meta(
     existing_meta: Optional[Mapping[str, Any]],
     observed_meta: Optional[Mapping[str, Any]],
+    *,
+    replace_context_keys: bool = True,
 ) -> Dict[str, Any]:
     """Merge runtime-observed backend metadata onto ``model.meta``.
 
-    When ``observed_meta`` contains any backend context key, stale context keys
-    from previously used backends are cleared before merging so old keys cannot
-    outrank the current backend's observation.
+    When ``replace_context_keys`` is True (single-backend or homogeneous
+    deployments) and ``observed_meta`` contains any backend context key, stale
+    context keys from previously used backends are cleared before merging so
+    old keys cannot outrank the current backend's observation. Heterogeneous
+    multi-backend PD deployments pass ``replace_context_keys=False`` so peer
+    roles reporting different backend keys merge additively without oscillating.
 
     Args:
         existing_meta: Current ``Model.meta`` value.
         observed_meta: Newly observed metadata from a running instance.
+        replace_context_keys: Whether to clear existing backend context keys
+            when ``observed_meta`` reports one.
 
     Returns:
         Merged metadata dictionary.
@@ -149,7 +201,9 @@ def merge_observed_model_meta(
     merged = dict(existing_meta or {})
     if not observed_meta:
         return merged
-    if any(key in observed_meta for key in BACKEND_CONTEXT_META_KEYS):
+    if replace_context_keys and any(
+        key in observed_meta for key in BACKEND_CONTEXT_META_KEYS
+    ):
         for key in BACKEND_CONTEXT_META_KEYS:
             merged.pop(key, None)
     merged.update(observed_meta)
