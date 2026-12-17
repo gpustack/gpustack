@@ -202,6 +202,21 @@ def _extract_scalar_points(
     return out
 
 
+def _hardware_freshness_seconds() -> float:
+    return float(
+        query_config.get_query_config().time_windows.hardware.freshness_seconds
+    )
+
+
+def _needs_endpoint_query(
+    start: float, end: float, step: int, freshness: float
+) -> bool:
+    if step <= 0 or end <= start:
+        return False
+    last_grid_ts = start + math.floor((end - start) / step) * step
+    return (end - last_grid_ts) > freshness
+
+
 async def _run_promql_range(
     client: aiohttp.ClientSession,
     url: str,
@@ -210,20 +225,44 @@ async def _run_promql_range(
     end: float,
     step: int,
     semaphore: asyncio.Semaphore,
-) -> List[dict]:
-    async with semaphore:
-        return await prometheus_query.query_range(
-            client, url, expression, start, end, step
-        )
+    freshness: float,
+) -> Tuple[List[dict], List[dict]]:
+    async def run_range() -> List[dict]:
+        async with semaphore:
+            return await prometheus_query.query_range(
+                client, url, expression, start, end, step
+            )
+
+    if not _needs_endpoint_query(start, end, step, freshness):
+        return await run_range(), []
+
+    async def run_instant() -> List[dict]:
+        async with semaphore:
+            return await prometheus_query.query_instant(client, url, expression, end)
+
+    range_rows, instant_rows = await asyncio.gather(run_range(), run_instant())
+    return range_rows, instant_rows
+
+
+def _extract_instant_value(
+    rows: Sequence[dict], bounds: Tuple[Optional[float], Optional[float]]
+) -> Optional[float]:
+    for row in rows:
+        pair = row.get('value')
+        if not isinstance(pair, (list, tuple)) or len(pair) != 2:
+            continue
+        val = hardware._number(pair[1], *bounds)
+        if val is not None:
+            return val
+    return None
 
 
 def _latest_recent_value(
-    series_map: Dict[float, float], end: float, step: int
+    series_map: Dict[float, float], end: float, freshness: float
 ) -> Optional[float]:
     if not series_map:
         return None
     latest_ts = max(series_map)
-    freshness = max(step * 2, 120)
     if end - latest_ts > freshness:
         return None
     return series_map[latest_ts]
@@ -240,6 +279,91 @@ def _clamp_number(
     if maximum is not None and value > maximum:
         return maximum
     return value
+
+
+async def _eval_multi_chunk_avg_max(
+    key: str,
+    mode: str,
+    is_gpu: bool,
+    bounds: Tuple[Optional[float], Optional[float]],
+    chunks: Sequence[Sequence[Dict[str, str]]],
+    start: float,
+    end: float,
+    step: int,
+    client: aiohttp.ClientSession,
+    url: str,
+    semaphore: asyncio.Semaphore,
+    freshness: float,
+    endpoint_needed: bool,
+    *,
+    not_before: Optional[float] = None,
+) -> Tuple[Dict[float, float], Dict[float, float], Optional[float], Optional[float]]:
+    """Combine chunked sum/count/max queries into exact global avg and max."""
+    sum_by_ts: Dict[float, float] = {}
+    cnt_by_ts: Dict[float, float] = {}
+    max_map: Dict[float, float] = {}
+    sum_cur = 0.0
+    cnt_cur = 0.0
+    max_cur_inst: Optional[float] = None
+
+    async def eval_chunk(chunk: Sequence[Dict[str, str]]):
+        base = _entity_expression(key, mode, is_gpu, chunk, not_before=not_before)
+        return await asyncio.gather(
+            _run_promql_range(
+                client, url, f'sum({base})', start, end, step, semaphore, freshness
+            ),
+            _run_promql_range(
+                client, url, f'count({base})', start, end, step, semaphore, freshness
+            ),
+            _run_promql_range(
+                client, url, f'max({base})', start, end, step, semaphore, freshness
+            ),
+        )
+
+    chunk_results = await asyncio.gather(*(eval_chunk(c) for c in chunks))
+    unbounded = (0, None)
+    for (s_hist, s_inst), (c_hist, c_inst), (m_hist, m_inst) in chunk_results:
+        s_pts = _extract_scalar_points(s_hist, unbounded)
+        c_pts = _extract_scalar_points(c_hist, unbounded)
+        m_pts = _extract_scalar_points(m_hist, bounds)
+        for ts, s_val in s_pts.items():
+            c_val = c_pts.get(ts)
+            if c_val and c_val > 0:
+                sum_by_ts[ts] = sum_by_ts.get(ts, 0.0) + s_val
+                cnt_by_ts[ts] = cnt_by_ts.get(ts, 0.0) + c_val
+        for ts, m_val in m_pts.items():
+            if ts not in max_map or m_val > max_map[ts]:
+                max_map[ts] = m_val
+
+        if endpoint_needed:
+            s_cur = _extract_instant_value(s_inst, unbounded)
+            c_cur = _extract_instant_value(c_inst, unbounded)
+            if s_cur is not None and c_cur and c_cur > 0:
+                sum_cur += s_cur
+                cnt_cur += c_cur
+            m_cur = _extract_instant_value(m_inst, bounds)
+            if m_cur is not None and (max_cur_inst is None or m_cur > max_cur_inst):
+                max_cur_inst = m_cur
+
+    avg_map: Dict[float, float] = {}
+    for ts, total in sum_by_ts.items():
+        count = cnt_by_ts.get(ts, 0.0)
+        if count > 0:
+            val = _clamp_number(total / count, bounds)
+            if val is not None:
+                avg_map[ts] = val
+
+    avg_cur = (
+        (_clamp_number(sum_cur / cnt_cur, bounds) if cnt_cur > 0 else None)
+        if endpoint_needed
+        else _latest_recent_value(avg_map, end, freshness)
+    )
+    max_cur = (
+        max_cur_inst
+        if endpoint_needed
+        else _latest_recent_value(max_map, end, freshness)
+    )
+    return avg_map, max_map, avg_cur, max_cur
 
 
 async def _query_avg_max_metric(
@@ -260,67 +384,50 @@ async def _query_avg_max_metric(
     not_before: Optional[float] = None,
 ) -> ClusterMetric:
     try:
+        freshness = _hardware_freshness_seconds()
+        endpoint_needed = _needs_endpoint_query(start, end, step, freshness)
         if len(chunks) == 1:
             base = _entity_expression(
                 key, mode, is_gpu, chunks[0], not_before=not_before
             )
-            avg_hist, max_hist = await asyncio.gather(
+            (avg_hist, avg_inst), (max_hist, max_inst) = await asyncio.gather(
                 _run_promql_range(
-                    client, url, f'avg({base})', start, end, step, semaphore
+                    client, url, f'avg({base})', start, end, step, semaphore, freshness
                 ),
                 _run_promql_range(
-                    client, url, f'max({base})', start, end, step, semaphore
+                    client, url, f'max({base})', start, end, step, semaphore, freshness
                 ),
             )
             avg_map = _extract_scalar_points(avg_hist, bounds)
             max_map = _extract_scalar_points(max_hist, bounds)
+            avg_cur = (
+                _extract_instant_value(avg_inst, bounds)
+                if endpoint_needed
+                else _latest_recent_value(avg_map, end, freshness)
+            )
+            max_cur = (
+                _extract_instant_value(max_inst, bounds)
+                if endpoint_needed
+                else _latest_recent_value(max_map, end, freshness)
+            )
         else:
-            # Exact global average across chunks via sum / count, global max via max.
-            sum_by_ts: Dict[float, float] = {}
-            cnt_by_ts: Dict[float, float] = {}
-            max_map = {}
+            avg_map, max_map, avg_cur, max_cur = await _eval_multi_chunk_avg_max(
+                key,
+                mode,
+                is_gpu,
+                bounds,
+                chunks,
+                start,
+                end,
+                step,
+                client,
+                url,
+                semaphore,
+                freshness,
+                endpoint_needed,
+                not_before=not_before,
+            )
 
-            async def eval_chunk(chunk: Sequence[Dict[str, str]]):
-                base = _entity_expression(
-                    key, mode, is_gpu, chunk, not_before=not_before
-                )
-                return await asyncio.gather(
-                    _run_promql_range(
-                        client, url, f'sum({base})', start, end, step, semaphore
-                    ),
-                    _run_promql_range(
-                        client, url, f'count({base})', start, end, step, semaphore
-                    ),
-                    _run_promql_range(
-                        client, url, f'max({base})', start, end, step, semaphore
-                    ),
-                )
-
-            chunk_results = await asyncio.gather(*(eval_chunk(c) for c in chunks))
-            unbounded = (0, None)
-            for s_hist, c_hist, m_hist in chunk_results:
-                s_pts = _extract_scalar_points(s_hist, unbounded)
-                c_pts = _extract_scalar_points(c_hist, unbounded)
-                m_pts = _extract_scalar_points(m_hist, bounds)
-                for ts, s_val in s_pts.items():
-                    c_val = c_pts.get(ts)
-                    if c_val and c_val > 0:
-                        sum_by_ts[ts] = sum_by_ts.get(ts, 0.0) + s_val
-                        cnt_by_ts[ts] = cnt_by_ts.get(ts, 0.0) + c_val
-                for ts, m_val in m_pts.items():
-                    if ts not in max_map or m_val > max_map[ts]:
-                        max_map[ts] = m_val
-
-            avg_map = {}
-            for ts, total in sum_by_ts.items():
-                count = cnt_by_ts.get(ts, 0.0)
-                if count > 0:
-                    val = _clamp_number(total / count, bounds)
-                    if val is not None:
-                        avg_map[ts] = val
-
-        avg_cur = _latest_recent_value(avg_map, end, step)
-        max_cur = _latest_recent_value(max_map, end, step)
         timestamps = sorted(set(avg_map) | set(max_map))
         avg_points = [(ts, avg_map.get(ts)) for ts in timestamps]
         max_points = [(ts, max_map.get(ts)) for ts in timestamps]
@@ -372,20 +479,31 @@ async def _query_sum_metric(
     not_before: Optional[float] = None,
 ) -> ClusterMetric:
     try:
+        freshness = _hardware_freshness_seconds()
+        endpoint_needed = _needs_endpoint_query(start, end, step, freshness)
 
         async def eval_chunk(chunk: Sequence[Dict[str, str]]):
             base = _entity_expression(key, mode, is_gpu, chunk, not_before=not_before)
             return await _run_promql_range(
-                client, url, f'sum({base})', start, end, step, semaphore
+                client, url, f'sum({base})', start, end, step, semaphore, freshness
             )
 
         chunk_results = await asyncio.gather(*(eval_chunk(c) for c in chunks))
         sum_map: Dict[float, float] = {}
-        for hist in chunk_results:
+        cur_inst_total: Optional[float] = None
+        for hist, inst in chunk_results:
             for ts, val in _extract_scalar_points(hist, bounds).items():
                 sum_map[ts] = sum_map.get(ts, 0.0) + val
+            if endpoint_needed:
+                cur_val = _extract_instant_value(inst, bounds)
+                if cur_val is not None:
+                    cur_inst_total = (cur_inst_total or 0.0) + cur_val
 
-        cur_total = _latest_recent_value(sum_map, end, step)
+        cur_total = (
+            cur_inst_total
+            if endpoint_needed
+            else _latest_recent_value(sum_map, end, freshness)
+        )
         points = sorted(sum_map.items())
         has_history = bool(points)
         has_current = cur_total is not None
@@ -411,6 +529,93 @@ async def _query_sum_metric(
         return _empty_cluster_metric(
             key, unit, scope, mode, 'query_error', 'query_failed'
         )
+
+
+def _build_unavailable_metrics(
+    gpu_count: int, status: str, reason: str, *, all_gpu_na: bool = False
+) -> Dict[str, ClusterMetric]:
+    return {
+        key: _empty_cluster_metric(
+            key,
+            unit,
+            scope,
+            mode,
+            'not_applicable' if (is_gpu and (all_gpu_na or gpu_count == 0)) else status,
+            (
+                'role_not_applicable'
+                if (is_gpu and (all_gpu_na or gpu_count == 0))
+                else reason
+            ),
+        )
+        for key, unit, scope, mode, is_gpu, _ in _CLUSTER_METRIC_SPECS
+    }
+
+
+async def _run_cluster_queries(
+    response: ClusterMetrics,
+    cluster_id: int,
+    gpu_count: int,
+    chunks: Sequence[Sequence[Dict[str, str]]],
+    query_start: float,
+    query_end: float,
+    step: int,
+    url: str,
+    http_client: aiohttp.ClientSession,
+    *,
+    not_before: Optional[float] = None,
+) -> None:
+    semaphore = asyncio.Semaphore(6)
+    tasks = []
+    for key, unit, scope, mode, is_gpu, bounds in _CLUSTER_METRIC_SPECS:
+        if is_gpu and gpu_count == 0:
+            response.metrics[key] = _empty_cluster_metric(
+                key, unit, scope, mode, 'not_applicable', 'role_not_applicable'
+            )
+            continue
+        response.metrics[key] = _empty_cluster_metric(
+            key, unit, scope, mode, 'query_error', 'query_failed'
+        )
+        query_fn = (
+            _query_avg_max_metric if mode.startswith('avg_max') else _query_sum_metric
+        )
+        tasks.append(
+            (
+                key,
+                query_fn(
+                    key,
+                    unit,
+                    scope,
+                    mode,
+                    is_gpu,
+                    bounds,
+                    chunks,
+                    query_start,
+                    query_end,
+                    step,
+                    http_client,
+                    url,
+                    semaphore,
+                    not_before=not_before,
+                ),
+            )
+        )
+
+    if not tasks:
+        return
+
+    async def run_one(metric_key: str, coro):
+        response.metrics[metric_key] = await coro
+
+    timeout_budget = min(30, _COLLECTION_TIMEOUT_SECONDS + max(0, len(chunks) - 1) * 4)
+    running = [asyncio.create_task(run_one(key, coro)) for key, coro in tasks]
+    try:
+        await asyncio.wait_for(asyncio.gather(*running), timeout=timeout_budget)
+    except asyncio.TimeoutError:
+        for task in running:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*running, return_exceptions=True)
+        logger.warning('Cluster metric collection timed out for cluster %s', cluster_id)
 
 
 async def collect_cluster_metrics(
@@ -461,133 +666,57 @@ async def collect_cluster_metrics(
     identities = _worker_identities(active_workers)
     if not active_workers:
         response.reason = 'no_samples'
-        response.metrics = {
-            key: _empty_cluster_metric(
-                key,
-                unit,
-                scope,
-                mode,
-                'not_applicable' if is_gpu else 'no_data',
-                'role_not_applicable' if is_gpu else 'no_samples',
-            )
-            for key, unit, scope, mode, is_gpu, _ in _CLUSTER_METRIC_SPECS
-        }
+        response.metrics = _build_unavailable_metrics(
+            gpu_count, 'no_data', 'no_samples', all_gpu_na=True
+        )
         response.last_refreshed_at = time.time()
         return response
 
     if not identities:
         response.reason = 'source_identity_unresolved'
-        response.metrics = {
-            key: _empty_cluster_metric(
-                key,
-                unit,
-                scope,
-                mode,
-                'not_applicable' if (is_gpu and gpu_count == 0) else 'unsupported',
-                (
-                    'role_not_applicable'
-                    if (is_gpu and gpu_count == 0)
-                    else 'source_identity_unresolved'
-                ),
-            )
-            for key, unit, scope, mode, is_gpu, _ in _CLUSTER_METRIC_SPECS
-        }
+        response.metrics = _build_unavailable_metrics(
+            gpu_count, 'unsupported', 'source_identity_unresolved'
+        )
         response.last_refreshed_at = time.time()
         return response
 
     url = prometheus_query.prometheus_url()
     if url is None:
         response.reason = 'prometheus_unavailable'
-        response.metrics = {
-            key: _empty_cluster_metric(
-                key,
-                unit,
-                scope,
-                mode,
-                'not_applicable' if (is_gpu and gpu_count == 0) else 'query_error',
-                (
-                    'role_not_applicable'
-                    if (is_gpu and gpu_count == 0)
-                    else 'prometheus_unavailable'
-                ),
-            )
-            for key, unit, scope, mode, is_gpu, _ in _CLUSTER_METRIC_SPECS
-        }
+        response.metrics = _build_unavailable_metrics(
+            gpu_count, 'query_error', 'prometheus_unavailable'
+        )
         response.last_refreshed_at = time.time()
         return response
 
     chunks = _chunk_identities(identities)
-
-    async def run_all(http_client: aiohttp.ClientSession):
-        semaphore = asyncio.Semaphore(6)
-        tasks = []
-        for key, unit, scope, mode, is_gpu, bounds in _CLUSTER_METRIC_SPECS:
-            if is_gpu and gpu_count == 0:
-                response.metrics[key] = _empty_cluster_metric(
-                    key, unit, scope, mode, 'not_applicable', 'role_not_applicable'
-                )
-                continue
-            response.metrics[key] = _empty_cluster_metric(
-                key, unit, scope, mode, 'query_error', 'query_failed'
-            )
-            if mode.startswith('avg_max'):
-                coro = _query_avg_max_metric(
-                    key,
-                    unit,
-                    scope,
-                    mode,
-                    is_gpu,
-                    bounds,
-                    chunks,
-                    query_start,
-                    query_end,
-                    step,
-                    http_client,
-                    url,
-                    semaphore,
-                    not_before=not_before,
-                )
-            else:
-                coro = _query_sum_metric(
-                    key,
-                    unit,
-                    scope,
-                    mode,
-                    is_gpu,
-                    bounds,
-                    chunks,
-                    query_start,
-                    query_end,
-                    step,
-                    http_client,
-                    url,
-                    semaphore,
-                    not_before=not_before,
-                )
-            tasks.append((key, coro))
-
-        if not tasks:
-            return
-        try:
-            timeout_budget = min(
-                30, _COLLECTION_TIMEOUT_SECONDS + max(0, len(chunks) - 1) * 4
-            )
-            results = await asyncio.wait_for(
-                asyncio.gather(*(coro for _, coro in tasks)),
-                timeout=timeout_budget,
-            )
-            for (key, _), metric in zip(tasks, results):
-                response.metrics[key] = metric
-        except asyncio.TimeoutError:
-            logger.warning(
-                'Cluster metric collection timed out for cluster %s', cluster.id
-            )
-
     if client is None:
         async with aiohttp.ClientSession() as owned:
-            await run_all(owned)
+            await _run_cluster_queries(
+                response,
+                cluster.id,
+                gpu_count,
+                chunks,
+                query_start,
+                query_end,
+                step,
+                url,
+                owned,
+                not_before=not_before,
+            )
     else:
-        await run_all(client)
+        await _run_cluster_queries(
+            response,
+            cluster.id,
+            gpu_count,
+            chunks,
+            query_start,
+            query_end,
+            step,
+            url,
+            client,
+            not_before=not_before,
+        )
 
     response.available = any(
         m.status in ('available', 'stale') for m in response.metrics.values()

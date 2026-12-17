@@ -225,3 +225,65 @@ async def test_collect_cluster_metrics_marks_old_range_samples_as_stale(monkeypa
     assert gpu.reason == 'no_recent_samples'
     assert gpu.summaries[0].value is None
     assert len(gpu.series[0].points) == 1
+
+
+@pytest.mark.asyncio
+async def test_collect_cluster_metrics_7d_window_enforces_hardware_freshness(
+    monkeypatch,
+):
+    cluster = SimpleNamespace(id=12, name='7d-stale')
+    workers = [_worker(1, gpus=1)]
+    monkeypatch.setattr(
+        cluster_monitoring.prometheus_query,
+        'prometheus_url',
+        lambda: 'http://prom.local',
+    )
+
+    async def fake_range(client, url, query, start, end, step):
+        # On a 7d window (step=2520s), a point one step before end (42 min old)
+        # exceeds the configured hardware freshness limit and must be stale.
+        return [{'metric': {}, 'values': [[end - step, '55']]}]
+
+    monkeypatch.setattr(cluster_monitoring.prometheus_query, 'query_range', fake_range)
+
+    result = await cluster_monitoring.collect_cluster_metrics(
+        cluster, workers, window_seconds=7 * 24 * 3600, client=AsyncMock()
+    )
+
+    gpu = result.metrics['gpu_utilization']
+    assert gpu.status == 'stale'
+    assert gpu.reason == 'no_recent_samples'
+    assert gpu.summaries[0].value is None
+
+
+@pytest.mark.asyncio
+async def test_collect_cluster_metrics_preserves_completed_metrics_on_timeout(
+    monkeypatch,
+):
+    import asyncio
+
+    cluster = SimpleNamespace(id=13, name='partial-timeout')
+    workers = [_worker(1, gpus=1)]
+    monkeypatch.setattr(
+        cluster_monitoring.prometheus_query,
+        'prometheus_url',
+        lambda: 'http://prom.local',
+    )
+    monkeypatch.setattr(cluster_monitoring, '_COLLECTION_TIMEOUT_SECONDS', 0.05)
+
+    async def fake_range(client, url, query, start, end, step):
+        if 'worker_gpu_utilization_percent' in query:
+            return [{'metric': {}, 'values': [[end, '45']]}]
+        await asyncio.sleep(0.5)
+        return []
+
+    monkeypatch.setattr(cluster_monitoring.prometheus_query, 'query_range', fake_range)
+
+    result = await cluster_monitoring.collect_cluster_metrics(
+        cluster, workers, window_seconds=3600, client=AsyncMock()
+    )
+
+    assert result.available is True
+    assert result.metrics['gpu_utilization'].status == 'available'
+    assert result.metrics['gpu_utilization'].summaries[0].value == 45.0
+    assert result.metrics['host_cpu'].status == 'query_error'
