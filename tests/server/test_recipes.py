@@ -1150,6 +1150,32 @@ def disaggregated_variant(prefill_workers=1, **fields):
     )
 
 
+def test_feature_mode_and_role_parameters_preserve_repeated_values():
+    recipe = RECIPE.model_copy(deep=True)
+    base = ["--tensor-parallel-size", "2"]
+    feature = ["--pipeline-parallel-size", "2"]
+    mode = ["--data-parallel-size", "2"]
+    role = ["--max-num-seqs", "2"]
+    variant = disaggregated_variant(
+        backend_parameters=base, default_features=["spec_decoding"]
+    )
+    recipe.features[1].args = feature
+    recipe.features[1].modes[0].args = mode
+    prefill, decode = variant.disaggregation.members
+    prefill.backend_parameters = role
+
+    rendered = service.render_variant(recipe, variant, {})
+
+    assert rendered.backend_parameters == base + feature + mode
+    assert (
+        rendered.fields["roles"][0]["backend_parameters"]
+        == base + feature + mode + role
+    )
+    assert service.launched_parameters(recipe, variant) == (
+        base + feature + mode + role + decode.backend_parameters
+    )
+
+
 def test_a_disaggregated_variant_renders_each_role_whole_and_a_managed_router():
     rendered = service.render_variant(RECIPE, disaggregated_variant(), {}, "0.33.0")
     roles = {role["name"]: role for role in rendered.fields["roles"]}
