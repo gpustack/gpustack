@@ -1222,6 +1222,37 @@ async def test_manual_tp1_with_two_gpus_does_not_shard_weights(config):
     assert candidates[0].computed_resource_claim.vram == {0: 40 * GiB, 1: 40 * GiB}
     assert "conflicts with parallelism world size (1)" in sel.get_messages()[0]
 
+    # Explicit --dp=2 without --tp still caps model weight shards at TP*PP = 1.
+    worker_4x32g = _make_worker(2, "worker-4x32g", [32 * GiB] * 4)
+    for params, expected_per_gpu, expected_overcommit in (
+        (["--omni", "--data-parallel-size=2"], 40 * GiB, True),
+        (
+            ["--omni", "--data-parallel-size=2", "--tensor-parallel-size=1"],
+            40 * GiB,
+            True,
+        ),
+        (
+            ["--omni", "--data-parallel-size=2", "--tensor-parallel-size=2"],
+            20 * GiB,
+            False,
+        ),
+    ):
+        dp_model = _make_model(
+            "black-forest-labs/FLUX.2-dev",
+            [CategoryEnum.IMAGE],
+            backend_parameters=params,
+            gpu_ids=[f"worker-4x32g:cuda:{i}" for i in range(4)],
+            gpus_per_replica=4,
+        )
+        _, dp_cands = await _run_omni_selector(
+            config, dp_model, [worker_4x32g], weight_vram=40 * GiB
+        )
+        assert len(dp_cands) == 1
+        assert dp_cands[0].overcommit is expected_overcommit
+        assert dp_cands[0].computed_resource_claim.vram == {
+            i: expected_per_gpu for i in range(4)
+        }
+
 
 @pytest.mark.asyncio
 async def test_matched_profile_warns_when_explicit_parallelism_exceeds_selected_gpus(
@@ -1267,6 +1298,36 @@ async def test_matched_profile_warns_when_explicit_parallelism_exceeds_selected_
         "Parallelism world size (4) from backend parameters exceeds the 2 GPU(s)"
         in tp4_sel.get_messages()[0]
     )
+
+    # Split TP=2 in run_command + PP=2 in backend_parameters combines to world_size=4.
+    omni_split = _make_model(
+        "Qwen/Qwen2.5-Omni-7B",
+        [CategoryEnum.LLM],
+        backend_parameters=["--omni", "--pipeline-parallel-size=2"],
+        gpu_ids=["worker-2x32g:cuda:0", "worker-2x32g:cuda:1"],
+    )
+    omni_split.run_command = "vllm serve {{model_path}} --tensor-parallel-size=2"
+    split_sel, split_cands = await _run_omni_selector(
+        config, omni_split, [worker], weight_vram=16 * GiB, pretrained_config=omni_cfg
+    )
+    assert len(split_cands) == 1
+    assert split_cands[0].overcommit is True
+    assert (
+        "Parallelism world size (4) from backend parameters exceeds the 2 GPU(s)"
+        in split_sel.get_messages()[0]
+    )
+
+    # Non-positive parallelism in run_command still fails validation.
+    invalid_model = _make_model(
+        "Qwen/Qwen2.5-Omni-7B",
+        [CategoryEnum.LLM],
+        backend_parameters=["--omni"],
+    )
+    invalid_model.run_command = "vllm serve {{model_path}} --tensor-parallel-size=0"
+    with pytest.raises(ValueError, match="must be positive"):
+        VLLMOmniResourceFitSelector(
+            config, invalid_model, [], resource_view=ResourceView([])
+        )
 
     # Qwen2.5-Omni manual 2 GPUs with --tp=1 stays valid without overcommit.
     omni_tp1 = _make_model(
