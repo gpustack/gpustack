@@ -834,6 +834,7 @@ class ClusterProvider(Enum):
     Kubernetes = "Kubernetes"
     DigitalOcean = "DigitalOcean"
     Shuihua = "Shuihua"
+    Fluence = "Fluence"
 
 
 class CloudCredentialBase(SQLModel):
