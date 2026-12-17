@@ -61,9 +61,17 @@ def test_extract_context_length(meta, backend, expected):
             {"lb_mode": "weighted", "max_model_len": 262144},
             True,
         ),
-        # Strips conflicting backend keys and writes canonical max_model_len.
+        # Strips all conflicting backend context keys (including MindIE-only
+        # token keys) and writes canonical max_model_len.
         (
-            {"n_ctx": 16384, "n_slot": 2, "max_total_tokens": 4096, "voices": ["a"]},
+            {
+                "n_ctx": 16384,
+                "n_slot": 2,
+                "max_total_tokens": 4096,
+                "max_batch_total_tokens": 8192,
+                "max_input_length": 2048,
+                "voices": ["a"],
+            },
             8192,
             {"voices": ["a"], "max_model_len": 8192},
             True,
@@ -118,6 +126,19 @@ def test_merge_observed_model_meta_keeps_context_when_observation_has_none():
     merged = merge_observed_model_meta(existing, observed)
 
     assert merged == {"max_model_len": 262144, "voices": ["alloy"]}
+
+
+def test_merge_observed_model_meta_additive_for_heterogeneous_backends():
+    existing = {"max_model_len": 32768}
+    observed = {"max_total_tokens": 8192, "max_input_length": 4096}
+
+    merged = merge_observed_model_meta(existing, observed, replace_context_keys=False)
+
+    assert merged == {
+        "max_model_len": 32768,
+        "max_total_tokens": 8192,
+        "max_input_length": 4096,
+    }
 
 
 def test_strip_backend_context_meta_preserves_non_context_keys():

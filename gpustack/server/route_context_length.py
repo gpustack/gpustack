@@ -7,29 +7,15 @@ from gpustack.schemas.model_routes import (
     ModelRouteTarget,
     TargetStateEnum,
 )
-from gpustack.schemas.models import Model, RoleNameEnum, get_backend
+from gpustack.schemas.models import Model
 from gpustack.server.bus import Event, EventType
 from gpustack.server.services import ModelRouteService
 from gpustack.utils.model_meta import (
     apply_route_context_length,
-    extract_context_length,
+    extract_model_context_length,
 )
 
-_NON_SERVING_ROLES = frozenset((RoleNameEnum.ROUTER, RoleNameEnum.KV_CONDUCTOR))
 _MODEL_CONTEXT_SYNC_FIELDS = frozenset(("meta", "backend", "roles", "deleted_at"))
-
-
-def _serving_backend(model: Model) -> Optional[str]:
-    """Return the effective backend of a model's serving roles, or None if
-    serving roles use multiple distinct backends."""
-    roles = getattr(model, "roles", None) or []
-    serving_roles = [r for r in roles if r.name not in _NON_SERVING_ROLES]
-    if not serving_roles:
-        return model.backend
-    backends = {get_backend(model, role).strip().lower() for role in serving_roles}
-    if len(backends) == 1:
-        return next(iter(backends))
-    return None
 
 
 def _event_may_affect_context_length(event: Optional[Event]) -> bool:
@@ -109,7 +95,7 @@ async def derive_route_context_length(
             continue
         seen_model_ids.add(target.model_id)
         model = live_models[target.model_id]
-        ctx_len = extract_context_length(model.meta, _serving_backend(model))
+        ctx_len = extract_model_context_length(model)
         if ctx_len is not None:
             context_lengths.append(ctx_len)
 
@@ -124,6 +110,11 @@ async def refresh_route_context_length(
     live_targets: Optional[Sequence[ModelRouteTarget]] = None,
 ) -> bool:
     """Re-derive and persist context length in ``ModelRoute.meta`` on change.
+
+    Reads unlocked first so steady-state no-ops acquire no row lock; when a
+    write is needed, locks the single ``ModelRoute`` row with ``FOR UPDATE``
+    and re-applies the context update onto the freshly loaded ``meta`` so
+    concurrent route writers cannot be clobbered.
 
     Args:
         session: Database session.
@@ -140,18 +131,24 @@ async def refresh_route_context_length(
     derived_ctx = await derive_route_context_length(
         session, route_id, live_targets=live_targets
     )
-    updated_meta, changed = apply_route_context_length(
-        current.meta,
-        derived_ctx,
+    _, changed = apply_route_context_length(current.meta, derived_ctx)
+    if not changed:
+        return False
+
+    locked = await ModelRoute.one_by_id(
+        session, route_id, for_update=True, refresh=True
     )
-    if changed:
-        await ModelRouteService(session).update(
-            model_route=current,
-            source={"meta": updated_meta},
-            auto_commit=True,
-        )
-        return True
-    return False
+    if locked is None or locked.deleted_at is not None:
+        return False
+    updated_meta, changed = apply_route_context_length(locked.meta, derived_ctx)
+    if not changed:
+        return False
+    await ModelRouteService(session).update(
+        model_route=locked,
+        source={"meta": updated_meta},
+        auto_commit=True,
+    )
+    return True
 
 
 async def sync_target_routes_context_length(
