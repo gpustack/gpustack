@@ -499,24 +499,11 @@ def test_vllm_create_workload_enables_rdma_on_engine_only_not_ray_head(
 
 
 @pytest.mark.parametrize(
-    "name, gpu_type, gpu_devices, distributed_leader, expect_pid_shared",
+    "gpu_type, gpu_devices, distributed_leader, expect_pid_shared",
     [
+        ("cuda", [_gpu_device(index=0)], True, True),
+        ("cuda", [_gpu_device(index=0)], False, False),
         (
-            "cuda ray leader requests the shared PID namespace",
-            "cuda",
-            [_gpu_device(index=0)],
-            True,
-            True,
-        ),
-        (
-            "ray follower has no sidecar and requests no sharing",
-            "cuda",
-            [_gpu_device(index=0)],
-            False,
-            False,
-        ),
-        (
-            "Ascend A5 leader requests sharing too; the runtime prefers host_pid there",
             "ascend",
             [
                 types.SimpleNamespace(
@@ -530,9 +517,10 @@ def test_vllm_create_workload_enables_rdma_on_engine_only_not_ray_head(
             True,
         ),
     ],
+    ids=["cuda-leader", "ray-follower", "ascend-a5-leader"],
 )
 def test_vllm_create_workload_shares_pid_namespace_for_ray_head_sidecar(
-    name, monkeypatch, gpu_type, gpu_devices, distributed_leader, expect_pid_shared
+    monkeypatch, gpu_type, gpu_devices, distributed_leader, expect_pid_shared
 ):
     from gpustack.worker.backends.vllm import VLLMServer
 
