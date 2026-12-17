@@ -24,6 +24,7 @@ from typing import TYPE_CHECKING, Dict, List, Mapping, NamedTuple, Optional, Seq
 from pydantic import BaseModel
 
 from gpustack.utils.command import (
+    extract_flag_arguments,
     find_last_int_parameter,
     find_last_parameter,
     flatten_to_argv,
@@ -279,10 +280,36 @@ def _parallel_lists(spec: Mapping[str, str], peers: Sequence[PeerAddress]) -> Li
     return [host_flag, *hosts, port_flag, *ports]
 
 
+def _strip_overridden_flags(
+    args: List[str], parameters: Optional[Sequence[str]]
+) -> List[str]:
+    """Remove default flags that operator-supplied parameters override.
+
+    Native clap-based routers reject duplicate single-value flags and flag
+    conflicts such as ``--no-tokenizer`` paired with ``--tokenizer-path``.
+    """
+    if not parameters:
+        return args
+    overridden = {
+        token.split("=", 1)[0]
+        for token in flatten_to_argv(list(parameters))
+        if token.startswith("--")
+    }
+    if "--tokenizer-path" in overridden:
+        overridden.add("--no-tokenizer")
+    remaining = list(args)
+    for flag in sorted(overridden):
+        remaining, _ = extract_flag_arguments(remaining, flag)
+    return remaining
+
+
 def render_router(
     mode: PDMode,
     variables: Mapping[str, object],
     peers: PeerMap,
+    *,
+    backend_version: Optional[str] = None,
+    parameters: Optional[Sequence[str]] = None,
 ) -> Optional[RouterPlan]:
     """Render the router of `mode` for a group whose peers are `peers`.
 
@@ -295,7 +322,7 @@ def render_router(
     `ports.<name>`, `runner_image`, `model_name`, `group_id`). Peer addresses
     are NOT in it — see `_peer_scope`.
     """
-    router = mode.router
+    router = mode.router_for_version(backend_version)
     if router is None:
         return None
     if router.protocol == PDRouterProtocolEnum.USER_PROVIDED:
@@ -303,9 +330,18 @@ def render_router(
     if router.peers.style == PDPeerStyleEnum.USER_PROVIDED:
         return None
 
-    command = [
-        render(part, variables, context="router command") for part in router.command
+    entrypoint_len = len(router.entrypoint)
+    head = [
+        render(part, variables, context="router command")
+        for part in router.command[:entrypoint_len]
     ]
+    tail = [
+        render(part, variables, context="router command")
+        for part in router.command[entrypoint_len:]
+    ]
+    if router.peers.style == PDPeerStyleEnum.SGLANG_WORKER_URLS and parameters:
+        tail = _strip_overridden_flags(tail, parameters)
+    command = head + tail
     if mode.name == "vllm-mooncake" and "intra_node_data_parallel_size" in variables:
         command.extend(
             [
@@ -319,30 +355,41 @@ def render_router(
     # list is the part that changes on every scale, and keeping them apart is
     # what lets a scale re-render the tail without re-deriving the head.
     peer_args: List[str] = []
-    for role, spec in (
-        ("prefill", router.peers.prefill),
-        ("decode", router.peers.decode),
-    ):
-        if not spec:
-            continue
-        addresses = list(peers.get(role) or [])
-        if not addresses:
-            raise RouterPeersUnavailable(
-                f"No {role} address is available for the router. The router is "
-                f"created only after its dependencies report ready, so this "
-                f"means a member was lost between that check and this render."
-            )
-        if router.peers.style == PDPeerStyleEnum.REPEATED_FLAG:
-            peer_args.extend(_repeated_flag(spec, addresses))
-        elif router.peers.style == PDPeerStyleEnum.PARALLEL_LISTS:
-            peer_args.extend(_parallel_lists(spec, addresses))
-        else:
-            # Unreachable: the catalog loader rejects unknown styles, which is
-            # what keeps "a new wire protocol needs code" from being discovered
-            # at render time on a user's cluster.
-            raise RouterPeersUnavailable(
-                f"Peer style '{router.peers.style}' has no renderer."
-            )
+    if router.peers.style == PDPeerStyleEnum.SGLANG_WORKER_URLS:
+        from gpustack.worker.sglang_pd_router import (
+            SGLangPeerNotReady,
+            render_sglang_worker_urls,
+        )
+
+        try:
+            peer_args = render_sglang_worker_urls(peers)
+        except SGLangPeerNotReady as exc:
+            raise RouterPeersUnavailable(str(exc)) from exc
+    else:
+        for role, spec in (
+            ("prefill", router.peers.prefill),
+            ("decode", router.peers.decode),
+        ):
+            if not spec:
+                continue
+            addresses = list(peers.get(role) or [])
+            if not addresses:
+                raise RouterPeersUnavailable(
+                    f"No {role} address is available for the router. The router is "
+                    f"created only after its dependencies report ready, so this "
+                    f"means a member was lost between that check and this render."
+                )
+            if router.peers.style == PDPeerStyleEnum.REPEATED_FLAG:
+                peer_args.extend(_repeated_flag(spec, addresses))
+            elif router.peers.style == PDPeerStyleEnum.PARALLEL_LISTS:
+                peer_args.extend(_parallel_lists(spec, addresses))
+            else:
+                # Unreachable: the catalog loader rejects unknown styles, which is
+                # what keeps "a new wire protocol needs code" from being discovered
+                # at render time on a user's cluster.
+                raise RouterPeersUnavailable(
+                    f"Peer style '{router.peers.style}' has no renderer."
+                )
 
     return RouterPlan(
         image=render(router.image, variables, context="router image"),
@@ -375,7 +422,12 @@ def is_managed_router(model, role_name: Optional[str]) -> bool:
     return _managed_router(model, role_name) is not None
 
 
-def _managed_router(model, role_name: Optional[str]) -> Optional[PDRouter]:
+def _managed_router(
+    model,
+    role_name: Optional[str],
+    *,
+    backend_version: Optional[str] = None,
+) -> Optional[PDRouter]:
     """The catalog's router declaration for a role GPUStack launches itself.
 
     None for every reason there is not one: the member is not the router, the
@@ -400,14 +452,22 @@ def _managed_router(model, role_name: Optional[str]) -> Optional[PDRouter]:
     from gpustack.server.pd_mode_catalog import get_pd_mode
 
     mode = get_pd_mode(disaggregation.mode.value)
-    if mode is None or mode.router is None:
+    if mode is None:
         return None
-    if mode.router.protocol == PDRouterProtocolEnum.USER_PROVIDED:
+    router = mode.router_for_model(model, backend_version=backend_version)
+    if router is None:
         return None
-    return mode.router
+    if router.protocol == PDRouterProtocolEnum.USER_PROVIDED:
+        return None
+    return router
 
 
-def managed_router_health_path(model, role_name: Optional[str]) -> Optional[str]:
+def managed_router_health_path(
+    model,
+    role_name: Optional[str],
+    *,
+    backend_version: Optional[str] = None,
+) -> Optional[str]:
     """The path a managed router answers a readiness probe on, per the catalog.
 
     Needed because a managed router is launched as a custom backend, and a
@@ -425,7 +485,7 @@ def managed_router_health_path(model, role_name: Optional[str]) -> Optional[str]
     Returns None for anything that is not a managed router, and for a recipe
     that declares no path, leaving the generic behaviour untouched.
     """
-    router = _managed_router(model, role_name)
+    router = _managed_router(model, role_name, backend_version=backend_version)
     return router.health_path if router is not None else None
 
 
@@ -435,6 +495,7 @@ def apply_managed_router(
     *,
     peers: Optional[PeerMap] = None,
     variables: Optional[Mapping[str, object]] = None,
+    backend_version: Optional[str] = None,
 ):
     """Turn a managed router's role-effective model into the shape the existing
     launch path already runs: a custom backend with an image and a command.
@@ -475,6 +536,7 @@ def apply_managed_router(
     if peers is None or variables is None:
         return projected
 
+    from gpustack.schemas.pd_modes import pd_model_backend_version
     from gpustack.server.pd_mode_catalog import get_pd_mode
 
     disaggregation = model.disaggregation
@@ -489,7 +551,14 @@ def apply_managed_router(
         declared = _static_hybrid_router_parameters(
             declared, variables["intra_node_data_parallel_size"]
         )
-    plan = render_router(get_pd_mode(mode_name), variables, peers)
+    effective_version = pd_model_backend_version(model, backend_version=backend_version)
+    plan = render_router(
+        get_pd_mode(mode_name),
+        variables,
+        peers,
+        backend_version=effective_version,
+        parameters=declared,
+    )
     if plan is None:
         return projected
 

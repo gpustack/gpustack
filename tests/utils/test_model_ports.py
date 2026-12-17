@@ -8,12 +8,13 @@ from gpustack.utils.sglang_port_layout import sglang_port_layout
 from tests.utils.model import new_model
 
 
-def _model(mode='sglang-mooncake', attention=True):
+def _model(mode='sglang-mooncake', attention=True, backend_version=None):
     return new_model(
         1,
         'sg',
         huggingface_repo_id='org/model',
         backend='SGLang',
+        backend_version=backend_version,
         disaggregation=DisaggregationSpec(mode=mode),
         backend_parameters=['--tp=2']
         + (['--dp=2', '--enable-dp-attention'] if attention else []),
@@ -21,21 +22,23 @@ def _model(mode='sglang-mooncake', attention=True):
 
 
 @pytest.mark.parametrize('mode', ['sglang-mooncake', 'sglang-nixl'])
+@pytest.mark.parametrize('backend_version', ['1.0.0', '0.5.23'])
 @pytest.mark.parametrize('managed', [False, True])
 @pytest.mark.parametrize('attention', [False, True])
 @pytest.mark.parametrize('allocation', [[2], [1, 1]])
 def test_catalog_ports_are_combined_outside_native_sglang_layout(
-    mode, managed, attention, allocation
+    mode, backend_version, managed, attention, allocation
 ):
-    model = _model(mode, attention)
+    model = _model(mode, attention, backend_version=backend_version)
     for role in ('prefill', 'decode', 'router'):
         layout = sglang_port_layout(model, role, allocation, managed=managed)
         native = layout.port_requests()
         assert native[-1] == ('_api', 1, None)
+        router_ports = [('prometheus', 1, None)] if backend_version == '0.5.23' else []
         catalog = (
             [('bootstrap', 1, None)]
             if role == 'prefill'
-            else [('prometheus', 1, None)] if role == 'router' else []
+            else router_ports if role == 'router' else []
         )
         with patch.object(
             type(layout), 'port_requests', autospec=True, return_value=native

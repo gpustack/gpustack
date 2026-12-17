@@ -577,7 +577,7 @@ def test_a_bootstrap_port_reaches_the_body_as_a_number():
     router does not know about, which reads like a scheduling problem."""
     from gpustack.server.pd_mode_catalog import get_pd_mode
 
-    api = get_pd_mode("sglang-mooncake").router.membership_api
+    api = get_pd_mode("sglang-mooncake").router_for_version("0.5.23").membership_api
     ports = pd_membership.desired_member_ports([_prefill_with_bootstrap()])
     body = pd_membership._body(
         api, "http://10.0.0.1:40010", "prefill", "pd", ports["http://10.0.0.1:40010"]
@@ -595,7 +595,7 @@ def test_a_role_without_the_band_simply_omits_the_key():
     roles without growing a per-role section."""
     from gpustack.server.pd_mode_catalog import get_pd_mode
 
-    api = get_pd_mode("sglang-mooncake").router.membership_api
+    api = get_pd_mode("sglang-mooncake").router_for_version("0.5.23").membership_api
     body = pd_membership._body(api, "http://10.0.0.1:40011", "decode", "pd", {})
 
     assert "bootstrap_port" not in body, body
@@ -660,8 +660,10 @@ async def test_a_member_is_removed_by_the_id_the_registry_reports():
             return None
 
     # The registry holds a member the group no longer has, so it must go.
+    legacy_model = _model()
+    legacy_model.backend_version = "0.5.23"
     outcome = await pd_membership.reconcile(
-        _model(),
+        legacy_model,
         get_pd_mode("sglang-mooncake"),
         [_instance(RoleNameEnum.ROUTER.value, 40012), _prefill_with_bootstrap()],
         "10.0.0.1:40012",
@@ -706,8 +708,10 @@ async def test_a_router_without_the_route_is_not_a_failed_registration():
         async def close(self):
             return None
 
+    legacy_model = _model()
+    legacy_model.backend_version = "0.5.23"
     outcome = await pd_membership.reconcile(
-        _model(),
+        legacy_model,
         get_pd_mode("sglang-mooncake"),
         [_instance(RoleNameEnum.ROUTER.value, 40012), _prefill_with_bootstrap()],
         "10.0.0.1:40012",
@@ -727,9 +731,42 @@ def test_the_sglang_recipes_need_no_flag_to_make_membership_usable():
 
     for name in ("sglang-mooncake", "sglang-nixl"):
         mode = get_pd_mode(name)
-        assert mode.router.membership_api.requires_args == [], name
-        assert mode.router.membership_api.available is True, name
-        assert mode.router.membership_api_usable is True, name
+        legacy = mode.router_for_version("0.5.23")
+        assert legacy.membership_api.requires_args == [], name
+        assert legacy.membership_api.available is True, name
+        assert legacy.membership_api_usable is True, name
+        assert mode.router_for_version("1.0.0").membership_api_usable is False, name
+
+
+@pytest.mark.asyncio
+async def test_sglang_1_0_skips_dynamic_membership_api():
+    """SGLang 1.0 uses sgl-router with static restart membership and makes no
+    HTTP calls to /workers."""
+    from gpustack.server.pd_mode_catalog import get_pd_mode
+
+    called = []
+
+    class _Client:
+        def request(self, method, url, **kwargs):
+            called.append((method, url))
+            raise AssertionError("sgl-router must not be queried via /workers")
+
+        async def close(self):
+            return None
+
+    model = _model()
+    model.backend_version = "1.0.0"
+    outcome = await pd_membership.reconcile(
+        model,
+        get_pd_mode("sglang-mooncake"),
+        [_instance(RoleNameEnum.ROUTER.value, 40012), _prefill_with_bootstrap()],
+        "10.0.0.1:40012",
+        client=_Client(),
+    )
+
+    assert outcome.ok is True
+    assert outcome.reason is None
+    assert called == []
 
 
 # --- «restart on error» off means the platform does not repair, either -------

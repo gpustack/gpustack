@@ -540,12 +540,16 @@ def test_router_peer_styles_and_prometheus_band():
     )
     assert [band.name for band in ascend.router.ports] == ["prometheus"]
 
-    # A prefill peer carries THAT PEER'S bootstrap band as a second positional
-    # value. `peer.ports.` and not `ports.`: the latter is the deployment scope
-    # and means the router's own band of that name, so it renders verbatim into
-    # the address and a two-prefill group cannot be expressed correctly.
-    assert "{{peer.ports.bootstrap}}" in sglang.router.peers.prefill["value"]
-    assert "{{ports.bootstrap}}" not in sglang.router.peers.prefill["value"]
+    # SGLang 1.0+ uses the native sgl-router binary with --worker-urls and
+    # serves metrics on its main port; <1.0.0 uses sglang_router with per-peer
+    # bootstrap ports and a dedicated prometheus port band.
+    assert sglang.router.peers.style.value == "sglang_worker_urls"
+    assert sglang.router.ports == []
+    assert sglang.router.health_path == "/readyz"
+    legacy_sglang = sglang.router_for_version("0.5.23")
+    assert "{{peer.ports.bootstrap}}" in legacy_sglang.peers.prefill["value"]
+    assert "{{ports.bootstrap}}" not in legacy_sglang.peers.prefill["value"]
+    assert [band.name for band in legacy_sglang.ports] == ["prometheus"]
 
     # custom supplies nothing: image, command and ports are the user's.
     assert custom.router.protocol == PDRouterProtocolEnum.USER_PROVIDED
@@ -987,10 +991,11 @@ def test_the_sglang_recipes_declare_membership_without_a_flag_to_launch():
     """
     for name in (PDModeEnum.SGLANG_MOONCAKE.value, PDModeEnum.SGLANG_NIXL.value):
         mode = next(m for m in load_pd_modes() if m.name == name)
-        api = mode.router.membership_api
+        legacy_router = mode.router_for_version("0.5.23")
+        api = legacy_router.membership_api
         assert api.available is True, name
         assert api.requires_args == [], name
-        assert mode.router.membership_api_usable is True, name
+        assert legacy_router.membership_api_usable is True, name
         # `{id}`, not `{url}`: from v0.5.7 a member's id is a UUID the registry
         # mints, and the address form answers 400. The id comes off the probe
         # because nothing on this side can construct it.
@@ -1002,6 +1007,9 @@ def test_the_sglang_recipes_declare_membership_without_a_flag_to_launch():
         # The prefill's bootstrap port must reach the body, or the member
         # registers and then hangs every request routed to it.
         assert (api.body or {}).get("bootstrap_port") == "{{peer.ports.bootstrap}}"
+        # SGLang 1.0+ uses the native sgl-router binary with static restart membership.
+        assert mode.router.membership_api.available is False, name
+        assert mode.router.membership_api_usable is False, name
 
 
 def test_membership_api_round_trips_through_serialization():
@@ -1077,7 +1085,7 @@ def test_a_membership_body_may_only_name_a_band_the_mode_allocates():
         m for m in load_pd_modes() if m.name == PDModeEnum.SGLANG_MOONCAKE.value
     )
     dumped = shipped.model_dump(mode="json")
-    dumped["router"]["membership_api"]["body"][
+    dumped["router_variants"][0]["router"]["membership_api"]["body"][
         "bootstrap_port"
     ] = "{{peer.ports.bootstrp}}"
 
@@ -1324,18 +1332,120 @@ def test_nvidia_mooncake_metrics_follow_the_sender_and_keep_ascend_capabilities_
 
 
 @pytest.mark.parametrize(
-    "name,policy",
+    "name,backend_version,policy",
     [
-        ("vllm-nixl", "dynamic"),
-        ("vllm-mooncake", "restart"),
-        ("sglang-mooncake", "dynamic"),
-        ("sglang-nixl", "dynamic"),
-        ("vllm-ascend-mooncake", "dynamic"),
-        ("custom", "manual"),
+        ("vllm-nixl", None, "dynamic"),
+        ("vllm-mooncake", None, "restart"),
+        ("sglang-mooncake", None, "restart"),
+        ("sglang-mooncake", "1.0.0", "restart"),
+        ("sglang-mooncake", "0.5.23", "dynamic"),
+        ("sglang-nixl", None, "restart"),
+        ("sglang-nixl", "1.0.0", "restart"),
+        ("sglang-nixl", "0.5.23", "dynamic"),
+        ("vllm-ascend-mooncake", None, "dynamic"),
+        ("custom", None, "manual"),
     ],
 )
-def test_catalog_declares_membership_update_policy(name, policy):
-    assert get_pd_mode(name).router.membership_update == policy
+def test_catalog_declares_membership_update_policy(name, backend_version, policy):
+    assert (
+        get_pd_mode(name).router_for_version(backend_version).membership_update
+        == policy
+    )
+
+
+def test_sglang_router_variant_selection_handles_versions_and_runner_images():
+    from types import SimpleNamespace
+
+    mode = get_pd_mode("sglang-mooncake")
+    assert mode.router_for_version(None).entrypoint == ["sgl-router"]
+    assert mode.router_for_version("1.0.0").entrypoint == ["sgl-router"]
+    assert mode.router_for_version("1.2.0").entrypoint == ["sgl-router"]
+    assert mode.router_for_version("0.5.23").entrypoint == [
+        "python3",
+        "-m",
+        "sglang_router.launch_router",
+    ]
+    assert mode.router_for_version("0.5.7").entrypoint == [
+        "python3",
+        "-m",
+        "sglang_router.launch_router",
+    ]
+
+    legacy_by_image = SimpleNamespace(
+        backend_version=None,
+        image_name="gpustack/runner:cuda13.0-sglang0.5.23",
+        roles=[],
+    )
+    mirrored_legacy = SimpleNamespace(
+        backend_version=None,
+        image_name="registry.example.com:5000/mirror/gpustack/runner:cuda13.0-sglang0.5.23",
+        roles=[],
+    )
+    modern_by_image = SimpleNamespace(
+        backend_version=None,
+        image_name="gpustack/runner:cuda13.0-sglang1.0.0",
+        roles=[],
+    )
+    assert mode.router_for_model(legacy_by_image).entrypoint == [
+        "python3",
+        "-m",
+        "sglang_router.launch_router",
+    ]
+    assert mode.router_for_model(mirrored_legacy).entrypoint == [
+        "python3",
+        "-m",
+        "sglang_router.launch_router",
+    ]
+    assert mode.router_for_model(modern_by_image).entrypoint == ["sgl-router"]
+
+
+def test_sglang_router_variants_drift_fails_the_load():
+    document = _document(
+        [
+            {
+                "name": PDModeEnum.SGLANG_MOONCAKE.value,
+                "backends": [BackendEnum.SGLANG.value],
+                "router": {
+                    "protocol": "same_dispatch",
+                    "entrypoint": ["sgl-router"],
+                    "connection_args": ["--host", "{{worker_ip}}"],
+                    "peers": {"style": "sglang_worker_urls"},
+                    "health_path": "/readyz",
+                },
+                "router_variants": [
+                    {
+                        "backend_versions": "<1.0.0",
+                        "router": {
+                            "protocol": "same_dispatch",
+                            "entrypoint": [
+                                "python3",
+                                "-m",
+                                "sglang_router.launch_router",
+                            ],
+                            "connection_args": ["--host", "{{worker_ip}}"],
+                            "peers": {"style": "repeated_flag"},
+                            "health_path": "/health",
+                        },
+                    }
+                ],
+            },
+            {
+                "name": PDModeEnum.SGLANG_NIXL.value,
+                "backends": [BackendEnum.SGLANG.value],
+                "router": {
+                    "protocol": "same_dispatch",
+                    "entrypoint": ["sgl-router"],
+                    "connection_args": ["--host", "{{worker_ip}}"],
+                    "peers": {"style": "sglang_worker_urls"},
+                    "health_path": "/readyz",
+                },
+                "router_variants": [],
+            },
+        ]
+    )
+
+    with pytest.raises(PDModeCatalogError, match="router_variants"):
+        parse_pd_mode_catalog(document)
 
 
 def test_dynamic_membership_requires_a_launched_api():

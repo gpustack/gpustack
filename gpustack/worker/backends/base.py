@@ -806,9 +806,36 @@ class InferenceServer(ABC):
 
         peers = group_peer_addresses(members, instance.group_id, worker_ips)
         variables = self._template_variables(**self._pd_template_variables())
+        source_model = getattr(self, "_model_spec", None) or model
+        from gpustack.schemas.models import find_role
+        from gpustack.schemas.pd_modes import (
+            PDPeerStyleEnum,
+            pd_model_backend_version,
+        )
+        from gpustack.server.pd_mode_catalog import get_pd_mode
+
+        effective_version = pd_model_backend_version(
+            source_model,
+            backend_version=getattr(self, "_resolved_router_backend_version", None),
+        )
+        role_spec = find_role(source_model, instance.role)
+        mode = get_pd_mode(source_model.disaggregation.mode.value)
+        selected_router = (
+            mode.router_for_version(effective_version) if mode is not None else None
+        )
+        if (
+            selected_router is not None
+            and selected_router.peers is not None
+            and selected_router.peers.style == PDPeerStyleEnum.SGLANG_WORKER_URLS
+            and not (role_spec and role_spec.run_command)
+        ):
+            from gpustack.worker.sglang_pd_router import validate_sglang_peer_readiness
+
+            validate_sglang_peer_readiness(peers)
+
         variables.update(
             static_hybrid_router_variables(
-                getattr(self, "_model_spec", None) or model,
+                source_model,
                 members,
                 instance.group_id,
             )
@@ -823,7 +850,11 @@ class InferenceServer(ABC):
             variables[f"ports.{name}"] = band.base
             variables[f"ports.{name}.count"] = band.count
         rendered = apply_managed_router(
-            model, instance.role, peers=peers, variables=variables
+            model,
+            instance.role,
+            peers=peers,
+            variables=variables,
+            backend_version=effective_version,
         )
         _refuse_unrendered_router(rendered, instance)
         from gpustack.utils.pd_router_membership import router_peer_snapshot
@@ -950,11 +981,12 @@ class InferenceServer(ABC):
             # The raw image: no registry override and no version write-back,
             # since this is a template value, not the image being deployed.
             spec = self._model_spec or self._model
-            runner_image, _ = self._resolve_image(
+            runner_image, resolved_version = self._resolve_image(
                 backend=get_backend(spec),
                 spec=spec,
                 inference_backend=self._engine_inference_backend(spec),
             )
+            self._resolved_router_backend_version = resolved_version
             if runner_image:
                 variables["runner_image"] = runner_image
         except Exception as e:

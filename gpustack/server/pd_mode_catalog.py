@@ -353,6 +353,12 @@ def _assert_shared_routers_have_not_drifted(modes: List[PDMode]) -> None:
                 f"'{left_name}' and '{right_name}' differ in {unexpected} "
                 f"(allowed: {sorted(allowed) or 'nothing'})"
             )
+        left_variants = [v.model_dump(mode="json") for v in left.router_variants]
+        right_variants = [v.model_dump(mode="json") for v in right.router_variants]
+        if left_variants != right_variants:
+            drifted.append(
+                f"'{left_name}' and '{right_name}' differ in router_variants"
+            )
     if drifted:
         raise PDModeCatalogError(
             f"{_ASSET_NAME} declares router blocks that are meant to stay the "
@@ -408,22 +414,20 @@ def _assert_router_invocation_is_classified(modes: List[PDMode]) -> None:
     """
     problems = []
     for mode in modes:
-        router = mode.router
-        if router is None:
-            continue
-        if router.protocol == PDRouterProtocolEnum.USER_PROVIDED:
-            continue
-        if not router.entrypoint:
-            problems.append(
-                f"'{mode.name}': router declares no entrypoint — say which "
-                f"executable inside the image runs"
-            )
-        if not router.connection_args:
-            problems.append(
-                f"'{mode.name}': router declares no connection_args — the "
-                f"flags a deployment may not override are read from there, so "
-                f"an empty list silently permits all of them"
-            )
+        for scope, router in mode.all_routers():
+            if router.protocol == PDRouterProtocolEnum.USER_PROVIDED:
+                continue
+            if not router.entrypoint:
+                problems.append(
+                    f"'{mode.name}' ({scope}): router declares no entrypoint — say "
+                    f"which executable inside the image runs"
+                )
+            if not router.connection_args:
+                problems.append(
+                    f"'{mode.name}' ({scope}): router declares no connection_args — "
+                    f"the flags a deployment may not override are read from there, "
+                    f"so an empty list silently permits all of them"
+                )
     if problems:
         raise PDModeCatalogError("; ".join(problems))
 
@@ -518,16 +522,15 @@ def _assert_expired_metric_agrees(modes: List[PDMode]) -> None:
     counter, and a mode claiming otherwise would poll for a metric that
     never appears."""
     for mode in modes:
-        if mode.router is None:
-            continue
-        claimed = mode.router.capabilities.kv_expired_metric
         available = mode.kv_lease is not None and bool(mode.kv_lease.expired_metric)
-        if claimed != available:
-            declared = mode.kv_lease.expired_metric if mode.kv_lease else None
-            raise PDModeCatalogError(
-                f"mode '{mode.name}' claims kv_expired_metric={claimed} but its "
-                f"kv_lease declares expired_metric={declared}"
-            )
+        for scope, router in mode.all_routers():
+            claimed = router.capabilities.kv_expired_metric
+            if claimed != available:
+                declared = mode.kv_lease.expired_metric if mode.kv_lease else None
+                raise PDModeCatalogError(
+                    f"mode '{mode.name}' ({scope}) claims kv_expired_metric="
+                    f"{claimed} but its kv_lease declares expired_metric={declared}"
+                )
 
 
 def load_pd_modes(reload: bool = False) -> List[PDMode]:

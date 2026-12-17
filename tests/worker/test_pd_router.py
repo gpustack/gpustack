@@ -89,22 +89,24 @@ def test_the_catalog_router_renders_a_complete_command():
 
 
 @pytest.mark.parametrize(
-    "mode",
+    "mode,backend_version",
     [
-        "vllm-nixl",
-        "vllm-mooncake",
-        "vllm-ascend-mooncake",
-        "sglang-mooncake",
-        "sglang-nixl",
+        ("vllm-nixl", None),
+        ("vllm-mooncake", None),
+        ("vllm-ascend-mooncake", None),
+        ("sglang-mooncake", "0.5.23"),
+        ("sglang-nixl", "0.5.23"),
     ],
 )
-def test_prefill_reuses_prefixes_and_decode_rotates_workers(mode):
+def test_prefill_reuses_prefixes_and_decode_rotates_workers(mode, backend_version):
     """The rendered policies keep prefix affinity on the prefill side."""
     peers = {
         "prefill": [PeerAddress("10.0.0.1", 40027, {"bootstrap": 40000})],
         "decode": [PeerAddress("10.0.0.2", 40028)],
     }
-    command = render_router(get_pd_mode(mode), VARIABLES, peers).command
+    command = render_router(
+        get_pd_mode(mode), VARIABLES, peers, backend_version=backend_version
+    ).command
 
     assert command[command.index("--prefill-policy") + 1] == "cache_aware"
     assert command[command.index("--decode-policy") + 1] == "round_robin"
@@ -155,11 +157,15 @@ def test_the_routers_own_placeholders_resolve():
     assert "40040" in plan.command
 
 
-ROUTER_MODES = ["vllm-nixl", "sglang-mooncake", "sglang-nixl"]
+ROUTER_MODES = [
+    ("vllm-nixl", None),
+    ("sglang-mooncake", "0.5.23"),
+    ("sglang-nixl", "0.5.23"),
+]
 
 
-@pytest.mark.parametrize("mode", ROUTER_MODES)
-def test_the_breaker_is_what_carries_fast_failure_detection(mode):
+@pytest.mark.parametrize("mode,backend_version", ROUTER_MODES)
+def test_the_breaker_is_what_carries_fast_failure_detection(mode, backend_version):
     """The circuit breaker is the router's fast failure path, and the
     threshold is what keeps it from becoming an outage of its own.
 
@@ -175,14 +181,19 @@ def test_the_breaker_is_what_carries_fast_failure_detection(mode):
     `--retry-max-retries` is separate: retries are bounded work on the request
     path and have no latching state to get stuck in.
     """
-    command = render_router(get_pd_mode(mode), VARIABLES, PEERS).command
+    command = render_router(
+        get_pd_mode(mode), VARIABLES, PEERS, backend_version=backend_version
+    ).command
 
     assert command[command.index("--cb-failure-threshold") + 1] == "10"
     assert command[command.index("--retry-max-retries") + 1] == "3"
 
 
-@pytest.mark.parametrize("mode", ROUTER_MODES)
-def test_the_health_check_is_left_to_the_router(mode):
+@pytest.mark.parametrize(
+    "mode,backend_version",
+    [*ROUTER_MODES, ("sglang-mooncake", "1.0.0"), ("sglang-nixl", "1.0.0")],
+)
+def test_the_health_check_is_left_to_the_router(mode, backend_version):
     """The regression this guards is a short health-check interval, which
     reads like an obvious improvement and is not.
 
@@ -196,7 +207,9 @@ def test_the_health_check_is_left_to_the_router(mode):
     Fast detection is the breaker's job, above. The health check is allowed to
     be slow, and at 60s it is also nowhere near the keep-alive boundary.
     """
-    command = render_router(get_pd_mode(mode), VARIABLES, PEERS).command
+    command = render_router(
+        get_pd_mode(mode), VARIABLES, PEERS, backend_version=backend_version
+    ).command
 
     overrides = [c for c in command if str(c).startswith("--health")]
     assert not overrides, (
@@ -712,7 +725,9 @@ def test_each_prefill_peer_carries_its_own_bootstrap_port():
         "decode": [PeerAddress("10.0.0.3", 40102)],
     }
 
-    command = render_router(get_pd_mode("sglang-mooncake"), VARIABLES, peers).command
+    command = render_router(
+        get_pd_mode("sglang-mooncake"), VARIABLES, peers, backend_version="0.5.23"
+    ).command
 
     # Separate argv tokens, not one string: the router parses the pair
     # positionally.
@@ -733,9 +748,12 @@ def test_a_peer_port_never_resolves_from_the_deployment_scope():
     }
 
     for mode in ("sglang-mooncake", "sglang-nixl"):
-        command = render_router(get_pd_mode(mode), VARIABLES, peers).command
-        unresolved = [c for c in command if "{{" in str(c)]
-        assert not unresolved, f"{mode} left {unresolved}"
+        for version in ("1.0.0", "0.5.23"):
+            command = render_router(
+                get_pd_mode(mode), VARIABLES, peers, backend_version=version
+            ).command
+            unresolved = [c for c in command if "{{" in str(c)]
+            assert not unresolved, f"{mode} ({version}) left {unresolved}"
 
 
 def test_a_decode_peer_needs_no_band_and_renders_without_one():
@@ -744,10 +762,111 @@ def test_a_decode_peer_needs_no_band_and_renders_without_one():
         "decode": [PeerAddress("10.0.0.3", 40102)],
     }
 
-    command = render_router(get_pd_mode("sglang-mooncake"), VARIABLES, peers).command
+    command = render_router(
+        get_pd_mode("sglang-mooncake"), VARIABLES, peers, backend_version="0.5.23"
+    ).command
 
     i = command.index("--decode")
     assert command[i : i + 2] == ["--decode", "http://10.0.0.3:40102"]
+
+
+@pytest.mark.parametrize("mode", ["sglang-mooncake", "sglang-nixl"])
+def test_sglang_1_0_renders_native_sgl_router_with_worker_urls(mode):
+    """SGLang 1.0+ invokes the native sgl-router binary with --worker-urls
+    covering both prefill and decode endpoints and probes /readyz."""
+    peers = {
+        "prefill": [PeerAddress("10.0.0.1", 40101, {"bootstrap": 40300})],
+        "decode": [PeerAddress("10.0.0.3", 40102)],
+    }
+
+    plan = render_router(get_pd_mode(mode), VARIABLES, peers, backend_version="1.0.0")
+
+    assert plan.image == VARIABLES["runner_image"]
+    assert plan.health_path == "/readyz"
+    assert plan.command == [
+        "sgl-router",
+        "--model-id",
+        "qwen3-0.6b",
+        "--no-tokenizer",
+        "--host",
+        "192.168.50.15",
+        "--port",
+        "40030",
+        "--worker-urls",
+        "http://10.0.0.1:40101",
+        "http://10.0.0.3:40102",
+    ]
+
+
+def test_sglang_1_0_strips_overridden_default_flags_for_clap():
+    """Native sgl-router rejects duplicate single-value flags and conflicts
+    between --no-tokenizer and --tokenizer-path."""
+    peers = {
+        "prefill": [PeerAddress("10.0.0.1", 40101, {"bootstrap": 40300})],
+        "decode": [PeerAddress("10.0.0.3", 40102)],
+    }
+
+    plan = render_router(
+        get_pd_mode("sglang-mooncake"),
+        VARIABLES,
+        peers,
+        backend_version="1.0.0",
+        parameters=["--host=0.0.0.0", "--tokenizer-path /models/tok.json"],
+    )
+
+    assert "--host" not in plan.command
+    assert "--no-tokenizer" not in plan.command
+    assert "--port" in plan.command
+    assert "--worker-urls" in plan.command
+
+
+def test_sglang_managed_router_health_path_and_ports_follow_version():
+    """SGLang 1.0 uses /readyz with no dedicated prometheus port band; <1.0.0
+    uses /health with a dedicated prometheus band."""
+    from gpustack.schemas.models import (
+        DisaggregationSpec,
+        Model,
+        PDModeEnum,
+        RoleSpec,
+        SourceEnum,
+    )
+    from gpustack.worker.pd_injection import band_specs_for
+    from gpustack.worker.pd_router import managed_router_health_path
+
+    def _sglang_model(version):
+        return Model(
+            id=33,
+            name="qwen3-0.6b",
+            source=SourceEnum.HUGGING_FACE,
+            huggingface_repo_id="Qwen/Qwen3-0.6B",
+            owner_principal_id=1,
+            backend="SGLang",
+            backend_version=version,
+            roles=[
+                RoleSpec(name="prefill", replicas=1),
+                RoleSpec(name="decode", replicas=1),
+                RoleSpec(name="router", replicas=1),
+            ],
+            disaggregation=DisaggregationSpec(mode=PDModeEnum.SGLANG_MOONCAKE),
+        )
+
+    m1 = _sglang_model("1.0.0")
+    m0 = _sglang_model("0.5.23")
+    assert managed_router_health_path(m1, "router") == "/readyz"
+    assert managed_router_health_path(m0, "router") == "/health"
+    assert band_specs_for(m1, "router") == []
+    assert [spec.name for spec in band_specs_for(m0, "router")] == ["prometheus"]
+
+    from gpustack.schemas.pd_modes import PDRouterMembershipUpdateEnum
+    from gpustack.utils.pd_router_membership import membership_update_policy
+
+    mode = get_pd_mode("sglang-mooncake")
+    assert membership_update_policy(m1, mode) == PDRouterMembershipUpdateEnum.RESTART
+    assert membership_update_policy(m0, mode) == PDRouterMembershipUpdateEnum.DYNAMIC
+    assert (
+        membership_update_policy(_sglang_model(None), mode)
+        == PDRouterMembershipUpdateEnum.RESTART
+    )
 
 
 def test_a_router_that_needs_env_to_boot_gets_it_from_the_catalog():

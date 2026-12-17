@@ -1735,21 +1735,31 @@ def test_single_node_sglang_reuses_published_allocations(mode):
     assert mi.id in manager._assigned_ports
 
 
-def test_sglang_pd_router_does_not_reserve_engine_dpa_ports():
+@pytest.mark.parametrize(
+    'backend_version,expected_ports,expected_bands',
+    [
+        ('1.0.0', 1, set()),
+        ('0.5.23', 2, {'prometheus'}),
+    ],
+)
+def test_sglang_pd_router_does_not_reserve_engine_dpa_ports(
+    backend_version, expected_ports, expected_bands
+):
     from gpustack.scheduler.port_budget import member_port_demand
     from gpustack.worker.port_reservations import model_instance_ports
 
     model = _pd_model(
         PDModeEnum.SGLANG_MOONCAKE,
         backend='SGLang',
+        backend_version=backend_version,
         backend_parameters=['--tp=8', '--dp=8', '--enable-dp-attention'],
         roles=[RoleSpec(name='router')],
     )
     mi = _instance(role='router')
     _manager()._select_ports(mi, model, BackendEnum.SGLANG, set(), PORT_RANGE)
-    assert member_port_demand(model, 'router', 0) == 2
-    assert len(model_instance_ports(mi, 1)) == 2
-    assert set(mi.named_ports) == {'prometheus'}
+    assert member_port_demand(model, 'router', 0) == expected_ports
+    assert len(model_instance_ports(mi, 1)) == expected_ports
+    assert set(mi.named_ports or {}) == expected_bands
 
 
 @pytest.mark.parametrize('ranks', [2, 8, 16])
