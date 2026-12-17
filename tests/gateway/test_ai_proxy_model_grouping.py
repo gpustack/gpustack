@@ -151,31 +151,45 @@ def test_plain_group_renders_gpustack_model_provider_type():
     [
         ("vLLM", [], "vllm"),
         ("SGLang", [], "sglang"),
-        (" sglang ", [], "sglang"),
+        # Unset is the vLLM default the scheduler places the deployment with.
+        (None, [], "vllm"),
         # A custom backend is not an engine the plugin knows, whatever it wraps.
         ("vllm-ascend", [], None),
         ("VoxBox", [], None),
-        (None, [], None),
-        # A PD group names its engines on the roles; the fronting ones do not
-        # count, and the members have to agree.
+        # A PD group: each member's *effective* backend counts. A role naming
+        # no backend inherits the deployment's; one backend in two spellings
+        # is one engine; the fronting roles do not count.
         (
             None,
             [
-                RoleSpec(name="prefill", backend="SGLang"),
-                RoleSpec(name="decode", backend="SGLang"),
+                RoleSpec(name="prefill"),
+                RoleSpec(name="decode", backend="sglang"),
+                RoleSpec(name="router", backend="sglang-router"),
+            ],
+            None,
+        ),
+        (
+            "SGLang",
+            [
+                RoleSpec(name="prefill"),
+                RoleSpec(name="decode", backend=" SGLang "),
                 RoleSpec(name="router", backend="sglang-router"),
             ],
             "sglang",
         ),
+        ("vLLM", [RoleSpec(name="decode", backend=" vllm ")], "vllm"),
+        # Every member overrides the deployment backend: the deployment's own
+        # value names no engine that runs.
         (
-            None,
+            "vLLM",
             [
-                RoleSpec(name="prefill", backend="vLLM"),
+                RoleSpec(name="prefill", backend="SGLang"),
                 RoleSpec(name="decode", backend="SGLang"),
             ],
-            None,
+            "sglang",
         ),
-        ("vLLM", [RoleSpec(name="decode", backend="SGLang")], None),
+        ("vLLM", [RoleSpec(name="decode", backend="SGLang")], "sglang"),
+        ("SGLang", [RoleSpec(name="decode", backend="VoxBox")], None),
     ],
 )
 def test_engine_follows_the_deployment_backend(backend, roles, engine):
