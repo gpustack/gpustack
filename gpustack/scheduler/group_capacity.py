@@ -24,19 +24,24 @@ reactions from an operator.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import logging
-from typing import Dict, List, NamedTuple, Optional, Sequence, Set, Tuple, Mapping
+from typing import Any, Dict, List, NamedTuple, Optional, Sequence, Set, Tuple, Mapping
 
 from gpustack.utils.inference_backend import ScopedBackendFamilies
 from gpustack.schemas.models import ModelInstance, get_backend_family, find_role
 from gpustack.schemas.port_reservations import WorkerPortAvailability
 from gpustack.config.config import Config
 from gpustack.scheduler import port_budget
+from gpustack.scheduler.calculator import reuse_pretrained_configs
 from gpustack.policies.base import MemberResourceClaim, WorkerFilterChain
+from gpustack.policies.lookup_table import reuse_lookup_tensors
 from gpustack.policies.utils import (
     group_workers_by_gpu_memory_size,
+    reuse_model_weight_sizes,
     worker_largest_gpu_memory,
 )
+from gpustack.policies.worker_filters.local_path_filter import reuse_path_checks
 from gpustack.schemas.models import (
     Model,
     RoleNameEnum,
@@ -47,7 +52,7 @@ from gpustack.schemas.models import (
 from gpustack.schemas.workers import Worker
 from gpustack.policies.resource_view import ResourceView, worker_cpu_millicores
 from gpustack.utils.unit import cores_to_millicores
-from gpustack.scheduler.offer_slot import _stand_in_for, count_offer_slots
+from gpustack.scheduler.offer_slot import OfferSlot, _stand_in_for, count_offer_slots
 from gpustack.scheduler.pd_artifact_platform import filter_pd_artifact_workers
 from gpustack.utils.model_ports import (
     PDPortScopeUnsupportedError,
@@ -105,6 +110,10 @@ class GroupCapacity:
     ):
         self._config = config
         self._model = model
+        self._pretrained_configs: Dict[Any, Any] = {}
+        self._model_weight_sizes: Dict[Any, int] = {}
+        self._lookup_tensors: Dict[Any, Dict[str, Dict[str, Any]]] = {}
+        self._path_checks: Dict[Any, Optional[bool]] = {}
         self._families = backend_families
         self._families_by_owner = families_by_owner or {}
         self._workers = {w.id: w for w in workers}
@@ -294,21 +303,7 @@ class GroupCapacity:
                     role, [f"Worker {worker.name}: CPU capacity unavailable."]
                 )
                 continue
-            offer = await count_offer_slots(
-                make_selector=lambda instances_now, p=projected: (
-                    self._selector(
-                        p.model,
-                        instances_now,
-                        p.cpu_only,
-                        p.ram_claim,
-                        p.cpu_millicores,
-                        backend_family=p.backend_family,
-                    )
-                ),
-                workers=[worker],
-                model_instances=instances,
-                limit=limit,
-            )
+            offer = await self._count_offer_slots(projected, [worker], instances, limit)
             if offer.placements:
                 # Learned here so `_translate` can turn the solver's commits
                 # into something the allocation accounting can read. The whole
@@ -548,20 +543,8 @@ class GroupCapacity:
             # reads on the way here hold for a role no worker can host.
             return measured
 
-        offer = await count_offer_slots(
-            make_selector=lambda instances_now, p=self._projected[role]: (
-                self._selector(
-                    p.model,
-                    instances_now,
-                    p.cpu_only,
-                    p.ram_claim,
-                    p.cpu_millicores,
-                    backend_family=p.backend_family,
-                )
-            ),
-            workers=usable,
-            model_instances=instances,
-            limit=limit,
+        offer = await self._count_offer_slots(
+            self._projected[role], usable, instances, limit
         )
         self._remember_notes(role, offer.notes)
         self._remember_claim(role, offer.claim)
@@ -1171,6 +1154,40 @@ class GroupCapacity:
             )
         return out
 
+    @contextmanager
+    def _placement_metadata_scope(self):
+        with (
+            reuse_pretrained_configs(self._pretrained_configs),
+            reuse_model_weight_sizes(self._model_weight_sizes),
+            reuse_lookup_tensors(self._lookup_tensors),
+            reuse_path_checks(self._path_checks),
+        ):
+            yield
+
+    async def _count_offer_slots(
+        self,
+        projected: _RoleProjection,
+        workers: Sequence[Worker],
+        instances: Sequence[object],
+        limit: int,
+    ) -> OfferSlot:
+        # Metadata and path checks are shared for the solve, while each slot still
+        # reads the resource view with the instances already placed for that trial.
+        with self._placement_metadata_scope():
+            return await count_offer_slots(
+                make_selector=lambda instances_now: self._selector(
+                    projected.model,
+                    instances_now,
+                    projected.cpu_only,
+                    projected.ram_claim,
+                    projected.cpu_millicores,
+                    backend_family=projected.backend_family,
+                ),
+                workers=workers,
+                model_instances=instances,
+                limit=limit,
+            )
+
     def _selector(
         self,
         model,
@@ -1251,7 +1268,8 @@ class GroupCapacity:
             # refusal could count members but never say that the count is zero
             # because a selector matched nothing — the two paths described the
             # same cluster and only one of them named the reason.
-            kept, messages = await chain.filter(platform_workers)
+            with self._placement_metadata_scope():
+                kept, messages = await chain.filter(platform_workers)
         except Exception as e:
             # A broken filter is not an empty cluster. Returning nothing here
             # would make every domain look too small and the refusal would
@@ -1332,21 +1350,7 @@ class GroupCapacity:
             ]
             if not span:
                 return []
-            offer = await count_offer_slots(
-                make_selector=lambda instances_now, p=projected: (
-                    self._selector(
-                        p.model,
-                        instances_now,
-                        p.cpu_only,
-                        p.ram_claim,
-                        p.cpu_millicores,
-                        backend_family=p.backend_family,
-                    )
-                ),
-                workers=span,
-                model_instances=instances,
-                limit=count,
-            )
+            offer = await self._count_offer_slots(projected, span, instances, count)
             if offer.slots < count:
                 # The winning solve said this fits, and the two passes read
                 # one snapshot of the instance list -- taken when this object

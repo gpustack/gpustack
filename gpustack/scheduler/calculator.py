@@ -1,5 +1,6 @@
 import argparse
 import asyncio
+from contextlib import contextmanager
 from contextvars import ContextVar
 import dataclasses
 import json
@@ -9,7 +10,7 @@ import os
 import subprocess
 from dataclasses import dataclass
 import time
-from typing import List, Optional, Dict, Tuple, Any
+from typing import List, Optional, Dict, Tuple, Any, Iterator
 from dataclasses_json import dataclass_json
 
 from gpustack.client.worker_filesystem_client import WorkerFilesystemClient
@@ -724,6 +725,34 @@ async def _try_parse_on_workers(
 _CACHED_PRETRAINED_CONFIG: ContextVar[Optional[Tuple[Any, Any]]] = ContextVar(
     "_CACHED_PRETRAINED_CONFIG", default=None
 )
+_PRETRAINED_CONFIGS: ContextVar[Optional[Dict[Any, Any]]] = ContextVar(
+    "_PRETRAINED_CONFIGS", default=None
+)
+
+
+@contextmanager
+def reuse_pretrained_configs(configs: Dict[Any, Any]) -> Iterator[None]:
+    """Share successful model configuration reads during a group placement."""
+    token = _PRETRAINED_CONFIGS.set(configs)
+    try:
+        yield
+    finally:
+        _PRETRAINED_CONFIGS.reset(token)
+
+
+def _pretrained_config_cache_key(model: Model) -> Optional[Tuple[Any, str]]:
+    source = getattr(model, "source", None)
+    if source == SourceEnum.HUGGING_FACE:
+        identifier = getattr(model, "huggingface_repo_id", None)
+    elif source == SourceEnum.MODEL_SCOPE:
+        identifier = getattr(model, "model_scope_model_id", None)
+    elif source == SourceEnum.LOCAL_PATH:
+        identifier = getattr(model, "local_path", None)
+    else:
+        return None
+    if not identifier:
+        return None
+    return (source, identifier)
 
 
 async def get_pretrained_config_with_workers(
@@ -761,6 +790,10 @@ async def get_pretrained_config_with_workers(
 
     pretrained_config = None
     timeout_in_seconds = 15
+    configs = _PRETRAINED_CONFIGS.get()
+    cache_key = _pretrained_config_cache_key(model)
+    if configs is not None and cache_key and cache_key in configs:
+        return configs[cache_key]
 
     try:
         if model.source == SourceEnum.LOCAL_PATH and not os.path.exists(
@@ -780,6 +813,8 @@ async def get_pretrained_config_with_workers(
                 asyncio.to_thread(get_pretrained_config, model),
                 timeout=timeout_in_seconds,
             )
+        if configs is not None and cache_key and pretrained_config is not None:
+            configs[cache_key] = pretrained_config
     except Exception as e:
         if should_fallback_load_config_json(e, model, backend_family=backend_family):
             config_dict = await asyncio.wait_for(
@@ -792,7 +827,10 @@ async def get_pretrained_config_with_workers(
                 timeout=timeout_in_seconds,
             )
             if config_dict:
-                return safe_pretrained_config_from_dict(config_dict)
+                pretrained_config = safe_pretrained_config_from_dict(config_dict)
+                if configs is not None and cache_key and pretrained_config is not None:
+                    configs[cache_key] = pretrained_config
+                return pretrained_config
 
             # If config_dict is None for LOCAL_PATH, provide a clearer error message
             if model.source == SourceEnum.LOCAL_PATH:

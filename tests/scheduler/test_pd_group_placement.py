@@ -20,7 +20,7 @@ through the real `count_offer_slots`, and the placement is a real
 `solve_group_placement`. The only things patched are the ones that would reach
 the network or the database and answer nothing about placement:
 
-- `get_pretrained_config_with_workers` -- a HuggingFace download. Pinned to
+- `get_pretrained_config` -- a HuggingFace download. Pinned to
   Llama-3.1-8B's published hyperparameters so the VRAM estimate is a fixed
   number rather than whatever the hub serves today.
 - `get_model_weight_size` -- HuggingFace repository metadata, using the
@@ -33,7 +33,13 @@ Every assertion names **which worker and which cards**, because "a placement
 was returned" is the one thing all three defects above also did.
 """
 
+from gpustack.client.worker_filesystem_client import WorkerFilesystemClient
+from gpustack.policies import lookup_table, utils as policy_utils
 from gpustack.policies.resource_view import ResourceView
+from gpustack.policies.worker_filters.local_path_filter import (
+    cached_path_diagnostics,
+    reuse_path_checks,
+)
 import re
 from types import SimpleNamespace
 from typing import Dict, List, Optional, Sequence, Tuple
@@ -56,7 +62,7 @@ from gpustack.schemas.models import (
 )
 from gpustack.schemas.port_reservations import WorkerPortAvailability
 from gpustack.schemas.workers import CPUInfo, KernelInfo
-from gpustack.scheduler import group_schedule
+from gpustack.scheduler import calculator, group_schedule
 from gpustack.scheduler.group_capacity import GroupCapacity
 from gpustack.topology.tree import NODE_LAYER
 from gpustack.scheduler.group_schedule import schedule_group
@@ -94,10 +100,11 @@ LLAMA_31_8B = SimpleNamespace(
 )
 
 
-async def _pretrained_config(
-    model, workers=None, trust_remote_code=False, *, backend_family=None
-):
-    return LLAMA_31_8B
+@pytest.fixture(autouse=True)
+def hf_config_loader(monkeypatch):
+    loader = MagicMock(return_value=LLAMA_31_8B)
+    monkeypatch.setattr(calculator, "get_pretrained_config", loader)
+    return loader
 
 
 @pytest.fixture(autouse=True)
@@ -133,19 +140,21 @@ def _session_cm():
     return cm
 
 
-def _offline():
+def _offline(weight_size=None):
     """Replace remote reads for both the group solver and direct capacity tests."""
+    weight_patch = (
+        patch("gpustack.policies.utils.get_model_weight_size", new=weight_size)
+        if weight_size is not None
+        else patch(
+            "gpustack.policies.utils.get_model_weight_size", return_value=16 * GIB
+        )
+    )
     return (
-        patch(
-            "gpustack.policies.candidate_selectors.base_candidate_selector."
-            "get_pretrained_config_with_workers",
-            new=_pretrained_config,
-        ),
         patch(
             "gpustack.policies.worker_filters.backend_framework_filter.async_session",
             side_effect=_session_cm,
         ),
-        patch("gpustack.policies.utils.get_model_weight_size", return_value=16 * GIB),
+        weight_patch,
     )
 
 
@@ -253,6 +262,7 @@ async def _place(
     workers: Sequence,
     topology=None,
     raw: bool = False,
+    weight_size=None,
 ) -> Tuple[Optional[Placement], List[str]]:
     """Drive `schedule_group` and read the answer off the member rows.
 
@@ -268,14 +278,13 @@ async def _place(
     """
     rows = _members(model)
     cluster = SimpleNamespace(id=1, topology=topology)
-    pretrained, backend_session, weight_size = _offline()
+    backend_session, weight_size_patch = _offline(weight_size=weight_size)
     with (
         patch.object(
             group_schedule.Cluster, "one_by_id", AsyncMock(return_value=cluster)
         ),
-        pretrained,
         backend_session,
-        weight_size,
+        weight_size_patch,
     ):
         by_instance, messages = await schedule_group(
             session=_read_only_session(),
@@ -382,6 +391,205 @@ async def test_a_2p2d_at_tp4_fills_two_eight_card_hosts_exactly(config):
         "decode": [(22, [0, 1, 2, 3]), (23, [0, 1, 2, 3])],
     }
     assert len(set(_cards(placed))) == 16
+
+
+@pytest.mark.parametrize(
+    "source_mode",
+    ["huggingface_direct", "huggingface_config_json_fallback", "modelscope"],
+)
+@pytest.mark.asyncio
+async def test_group_loads_hf_config_once_per_placement_attempt(
+    config, hf_config_loader, monkeypatch, source_mode
+):
+    model = _pd_model(1, 1, params=["--tensor-parallel-size=8"])
+    model.disaggregation = DisaggregationSpec(mode="vllm-nixl")
+    if source_mode == "modelscope":
+        model.source = SourceEnum.MODEL_SCOPE
+        model.huggingface_repo_id = None
+        model.model_scope_model_id = "LLM-Research/Meta-Llama-3.1-8B-Instruct"
+    fleet = _fleet("H100x8", 2)
+    snapshots = {
+        worker.id: WorkerPortAvailability(
+            worker_id=worker.id, generation=uuid4(), port_range="40000-40063"
+        )
+        for worker in fleet
+    }
+    monkeypatch.setattr(
+        group_schedule, "worker_port_snapshots", AsyncMock(return_value=snapshots)
+    )
+    fallback_reader = None
+    if source_mode == "huggingface_config_json_fallback":
+        hf_config_loader.side_effect = ValueError(
+            "Transformers does not recognize this architecture"
+        )
+        fallback_reader = MagicMock(
+            return_value={**vars(LLAMA_31_8B), "model_type": "llama"}
+        )
+        monkeypatch.setattr(calculator, "read_repo_file_content", fallback_reader)
+
+    weight_size_loader = MagicMock(return_value=16 * GIB)
+    tensor_reader = MagicMock(return_value={})
+    monkeypatch.setattr(lookup_table, "read_safetensors_tensors", tensor_reader)
+
+    for expected_calls in (1, 2):
+        placed, messages = await _place(
+            config, model, fleet, weight_size=weight_size_loader
+        )
+
+        assert messages == []
+        assert placed == {
+            "prefill": [(23, list(range(8)))],
+            "decode": [(22, list(range(8)))],
+        }
+        assert hf_config_loader.call_count == expected_calls
+        assert weight_size_loader.call_count == expected_calls
+        assert tensor_reader.call_count == expected_calls
+        if fallback_reader is not None:
+            assert fallback_reader.call_count == expected_calls
+
+
+@pytest.mark.asyncio
+async def test_group_reuses_worker_local_path_metadata_once_per_placement_attempt(
+    config, monkeypatch
+):
+    model = _pd_model(1, 1, params=["--tensor-parallel-size=8"])
+    model.source = SourceEnum.LOCAL_PATH
+    model.huggingface_repo_id = None
+    model.local_path = "/worker-only/llama-3.1-8b"
+    model.disaggregation = DisaggregationSpec(mode="vllm-nixl")
+    fleet = _fleet("H100x8", 2)
+    snapshots = {
+        worker.id: WorkerPortAvailability(
+            worker_id=worker.id, generation=uuid4(), port_range="40000-40063"
+        )
+        for worker in fleet
+    }
+    monkeypatch.setattr(
+        group_schedule, "worker_port_snapshots", AsyncMock(return_value=snapshots)
+    )
+
+    path_exists = AsyncMock(return_value=SimpleNamespace(exists=True))
+    read_model_config = AsyncMock(
+        return_value={**vars(LLAMA_31_8B), "model_type": "llama"}
+    )
+    get_weight_size = AsyncMock(return_value=16 * GIB)
+    read_tensors = AsyncMock(return_value={})
+    monkeypatch.setattr(WorkerFilesystemClient, "__init__", lambda self: None)
+    monkeypatch.setattr(WorkerFilesystemClient, "close", AsyncMock())
+    monkeypatch.setattr(WorkerFilesystemClient, "path_exists", path_exists)
+    monkeypatch.setattr(WorkerFilesystemClient, "read_model_config", read_model_config)
+    monkeypatch.setattr(
+        WorkerFilesystemClient, "get_model_weight_size", get_weight_size
+    )
+    monkeypatch.setattr(
+        WorkerFilesystemClient, "read_safetensors_tensors", read_tensors
+    )
+
+    for expected_calls in (1, 2):
+        placed, messages = await _place(config, model, fleet)
+
+        assert messages == []
+        assert placed == {
+            "prefill": [(23, list(range(8)))],
+            "decode": [(22, list(range(8)))],
+        }
+        assert path_exists.call_count == 2 * expected_calls
+        assert read_model_config.call_count == expected_calls
+        assert get_weight_size.call_count == expected_calls
+        assert read_tensors.call_count == expected_calls
+
+
+@pytest.mark.asyncio
+async def test_group_reuses_server_local_path_metadata_once_per_placement_attempt(
+    config, hf_config_loader, monkeypatch, tmp_path
+):
+    model = _pd_model(1, 1, params=["--tensor-parallel-size=8"])
+    model.source = SourceEnum.LOCAL_PATH
+    model.huggingface_repo_id = None
+    model.local_path = str(tmp_path)
+    model.disaggregation = DisaggregationSpec(mode="vllm-nixl")
+    fleet = _fleet("H100x8", 2)
+    snapshots = {
+        worker.id: WorkerPortAvailability(
+            worker_id=worker.id, generation=uuid4(), port_range="40000-40063"
+        )
+        for worker in fleet
+    }
+    monkeypatch.setattr(
+        group_schedule, "worker_port_snapshots", AsyncMock(return_value=snapshots)
+    )
+
+    path_exists = AsyncMock(return_value=SimpleNamespace(exists=True))
+    monkeypatch.setattr(WorkerFilesystemClient, "__init__", lambda self: None)
+    monkeypatch.setattr(WorkerFilesystemClient, "close", AsyncMock())
+    monkeypatch.setattr(WorkerFilesystemClient, "path_exists", path_exists)
+
+    local_weight_size = MagicMock(return_value=16 * GIB)
+    monkeypatch.setattr(
+        policy_utils, "calculate_local_model_weight_size", local_weight_size
+    )
+    tensor_reader = MagicMock(return_value={})
+    monkeypatch.setattr(lookup_table, "read_safetensors_tensors", tensor_reader)
+
+    for expected_calls in (1, 2):
+        placed, messages = await _place(config, model, fleet)
+
+        assert messages == []
+        assert placed == {
+            "prefill": [(23, list(range(8)))],
+            "decode": [(22, list(range(8)))],
+        }
+        assert path_exists.call_count == 2 * expected_calls
+        assert hf_config_loader.call_count == expected_calls
+        assert local_weight_size.call_count == expected_calls
+        assert tensor_reader.call_count == expected_calls
+
+
+@pytest.mark.asyncio
+async def test_group_preserves_outer_path_check_diagnostics(config, monkeypatch):
+    model = _pd_model(1, 1, params=["--tensor-parallel-size=8"])
+    model.source = SourceEnum.LOCAL_PATH
+    model.huggingface_repo_id = None
+    model.local_path = "/worker-only/missing"
+    model.disaggregation = DisaggregationSpec(mode="vllm-nixl")
+    fleet = _fleet("H100x8", 2)
+    snapshots = {
+        worker.id: WorkerPortAvailability(
+            worker_id=worker.id, generation=uuid4(), port_range="40000-40063"
+        )
+        for worker in fleet
+    }
+    monkeypatch.setattr(
+        group_schedule, "worker_port_snapshots", AsyncMock(return_value=snapshots)
+    )
+
+    async def fake_path_exists(self, worker, path):
+        return SimpleNamespace(exists=(worker.id == fleet[0].id))
+
+    monkeypatch.setattr(WorkerFilesystemClient, "__init__", lambda self: None)
+    monkeypatch.setattr(WorkerFilesystemClient, "close", AsyncMock())
+    monkeypatch.setattr(WorkerFilesystemClient, "path_exists", fake_path_exists)
+    monkeypatch.setattr(
+        WorkerFilesystemClient,
+        "read_model_config",
+        AsyncMock(return_value={**vars(LLAMA_31_8B), "model_type": "llama"}),
+    )
+    monkeypatch.setattr(
+        WorkerFilesystemClient,
+        "get_model_weight_size",
+        AsyncMock(return_value=16 * GIB),
+    )
+    monkeypatch.setattr(
+        WorkerFilesystemClient, "read_safetensors_tensors", AsyncMock(return_value={})
+    )
+
+    with reuse_path_checks():
+        placed, _ = await _place(config, model, fleet)
+        diagnostics = cached_path_diagnostics(fleet)
+
+    assert placed is None
+    assert any(fleet[1].name in msg for msg in diagnostics)
+    assert not any(fleet[0].name in msg for msg in diagnostics)
 
 
 @pytest.mark.asyncio
@@ -720,8 +928,8 @@ async def test_e_a_worker_reporting_no_memory_is_unknown_not_zero(config):
     fleet = _fleet("A100x2", 2, ram=[0, 185695764480])
     model = _pd_model(2, 2)
 
-    pretrained, backend_session, weight_size = _offline()
-    with pretrained, backend_session, weight_size:
+    backend_session, weight_size = _offline()
+    with backend_session, weight_size:
         capacity = GroupCapacity(
             config, model, fleet, [], [], resource_view=ResourceView([])
         )
