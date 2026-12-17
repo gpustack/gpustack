@@ -52,13 +52,12 @@ def test_extract_context_length(meta, backend, expected):
 
 
 @pytest.mark.parametrize(
-    "meta, context_length, has_deployment_targets, expected_meta, expected_changed",
+    "meta, context_length, expected_meta, expected_changed",
     [
         # Overwrites stale max_model_len while preserving unrelated keys.
         (
             {"max_model_len": 1048576, "lb_mode": "weighted"},
             262144,
-            True,
             {"lb_mode": "weighted", "max_model_len": 262144},
             True,
         ),
@@ -66,7 +65,6 @@ def test_extract_context_length(meta, backend, expected):
         (
             {"n_ctx": 16384, "n_slot": 2, "max_total_tokens": 4096, "voices": ["a"]},
             8192,
-            True,
             {"voices": ["a"], "max_model_len": 8192},
             True,
         ),
@@ -74,39 +72,27 @@ def test_extract_context_length(meta, backend, expected):
         (
             {"max_model_len": 262144, "lb_mode": "weighted"},
             262144,
-            True,
             {"max_model_len": 262144, "lb_mode": "weighted"},
             False,
         ),
-        # Clears stale context keys when deployment targets report none.
+        # Preserves existing route context keys when no target reports a length.
         (
-            {"max_model_len": 1048576, "keep": 1},
+            {"max_model_len": 128000, "keep": 1},
             None,
-            True,
-            {"keep": 1},
-            True,
-        ),
-        # No-op when deployment targets report none and route meta has no context keys.
-        (None, None, True, None, False),
-        ({}, None, True, {}, False),
-        # Provider-only / targetless routes keep their existing meta untouched.
-        (
-            {"max_model_len": 128000},
-            None,
-            False,
-            {"max_model_len": 128000},
+            {"max_model_len": 128000, "keep": 1},
             False,
         ),
+        # No-op when targets report none and route meta is empty/None.
+        (None, None, None, False),
+        ({}, None, {}, False),
+        # Non-positive derived values are treated as unavailable.
+        ({"max_model_len": 128000}, 0, {"max_model_len": 128000}, False),
     ],
 )
 def test_apply_route_context_length(
-    meta, context_length, has_deployment_targets, expected_meta, expected_changed
+    meta, context_length, expected_meta, expected_changed
 ):
-    updated, changed = apply_route_context_length(
-        meta,
-        context_length,
-        has_deployment_targets=has_deployment_targets,
-    )
+    updated, changed = apply_route_context_length(meta, context_length)
     assert updated == expected_meta
     assert changed is expected_changed
 

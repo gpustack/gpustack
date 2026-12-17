@@ -202,37 +202,40 @@ async def test_active_targets_take_precedence_over_unavailable_targets(db):
         _target(id=2, route_id=1, model_id=2, state=TargetStateEnum.UNAVAILABLE),
     )
 
-    derived, has_deployments = await derive_route_context_length(db, 1)
-    assert (derived, has_deployments) == (262144, True)
+    assert await derive_route_context_length(db, 1) == 262144
 
     # Active target without meta must not borrow an unavailable target's length.
     m1 = await Model.one_by_id(db, 1)
     await m1.update(db, {"meta": {}}, auto_commit=True)
-    derived, has_deployments = await derive_route_context_length(db, 1)
-    assert (derived, has_deployments) == (None, True)
+    assert await derive_route_context_length(db, 1) is None
 
     # When all deployment targets are unavailable, fall back to live targets.
     t1 = await ModelRouteTarget.one_by_id(db, 1)
     await t1.update(db, {"state": TargetStateEnum.UNAVAILABLE}, auto_commit=True)
-    derived, has_deployments = await derive_route_context_length(db, 1)
-    assert (derived, has_deployments) == (32768, True)
+    assert await derive_route_context_length(db, 1) == 32768
 
 
 @pytest.mark.asyncio
-async def test_clears_stale_context_key_when_all_deployment_targets_have_empty_meta(db):
+async def test_preserves_route_context_key_when_no_deployment_target_reports_one(db):
+    """When no selected deployment target reports a context length (e.g. a
+    custom backend that omits runtime metadata), an operator-configured value
+    on ``route.meta`` is preserved instead of erased."""
     await db.seed(
-        _model(id=1, meta={}),
+        _model(id=1, backend=BackendEnum.CUSTOM.value, meta={}),
         _route(
             id=1,
             created_model_id=None,
-            meta={"max_model_len": 1048576, "lb_mode": "weighted"},
+            meta={"max_model_len": 128000, "lb_mode": "weighted"},
         ),
         _target(id=1, route_id=1, model_id=1),
     )
 
     changed = await refresh_route_context_length(db, 1)
-    assert changed is True
-    assert (await ModelRoute.one_by_id(db, 1)).meta == {"lb_mode": "weighted"}
+    assert changed is False
+    assert (await ModelRoute.one_by_id(db, 1)).meta == {
+        "max_model_len": 128000,
+        "lb_mode": "weighted",
+    }
 
 
 @pytest.mark.asyncio
@@ -368,16 +371,21 @@ async def test_soft_deleted_targets_are_excluded_from_context_derivation(db):
 
 
 @pytest.mark.asyncio
-async def test_backend_switch_strips_stale_context_keys_from_model_meta(monkeypatch):
+async def test_backend_switch_strips_stale_context_keys_from_model_meta(
+    db, monkeypatch
+):
     """Switching a deployment's backend removes runtime context keys observed
-    from the previous backend while preserving non-context metadata."""
-    model = _model(
-        id=1,
-        name="qwen",
-        backend=BackendEnum.ASCEND_MINDIE.value,
-        meta={"max_total_tokens": 8192, "max_input_length": 4096, "keep": "yes"},
+    from the previous backend while preserving non-context metadata, and
+    persists the cleaned dict through the session commit."""
+    await db.seed(
+        _model(
+            id=1,
+            name="qwen",
+            backend=BackendEnum.ASCEND_MINDIE.value,
+            meta={"max_total_tokens": 8192, "max_input_length": 4096, "keep": "yes"},
+        )
     )
-    session = MagicMock()
+    model = await Model.one_by_id(db, 1)
     monkeypatch.setattr(
         models_module, "_assert_model_update_name_available", AsyncMock()
     )
@@ -396,23 +404,24 @@ async def test_backend_switch_strips_stale_context_keys_from_model_meta(monkeypa
     monkeypatch.setattr(
         models_module.ModelRoute, "one_by_fields", AsyncMock(return_value=None)
     )
-    service = MagicMock()
-    service.update = AsyncMock()
-    with patch.object(models_module, "ModelService", return_value=service):
-        await models_module._apply_model_update(
-            session,
-            MagicMock(),
-            model,
-            ModelUpdate(
-                name="qwen",
-                source=SourceEnum.HUGGING_FACE,
-                huggingface_repo_id="org/repo",
-                replicas=1,
-                backend=BackendEnum.VLLM.value,
-            ),
-        )
+    await models_module._apply_model_update(
+        db,
+        MagicMock(),
+        model,
+        ModelUpdate(
+            name="qwen",
+            source=SourceEnum.HUGGING_FACE,
+            huggingface_repo_id="org/repo",
+            replicas=1,
+            backend=BackendEnum.VLLM.value,
+        ),
+    )
+    await db.commit()
+    db.expunge_all()
 
-    assert model.meta == {"keep": "yes"}
+    persisted = await Model.one_by_id(db, 1)
+    assert persisted.backend == BackendEnum.VLLM.value
+    assert persisted.meta == {"keep": "yes"}
 
 
 @pytest.mark.asyncio
@@ -536,3 +545,38 @@ async def test_pd_role_backend_override_uses_serving_role_backend(db):
 
     await refresh_route_context_length(db, 1)
     assert (await ModelRoute.one_by_id(db, 1)).meta == {"max_model_len": 131072}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "changed_fields, changes_unknown, should_sync",
+    [
+        ({"ready_replicas": ([0], [1])}, False, False),
+        ({"description": (["a"], ["b"])}, False, False),
+        ({"meta": ([{}], [{"max_model_len": 262144}])}, False, True),
+        ({"backend": (["MindIE"], ["vLLM"])}, False, True),
+        ({"roles": ([], [])}, False, True),
+        ({}, False, True),
+        ({"ready_replicas": ([0], [1])}, True, True),
+    ],
+)
+async def test_sync_target_routes_context_length_gates_on_changed_fields(
+    db, changed_fields, changes_unknown, should_sync
+):
+    await db.seed(
+        _model(id=1, meta={"max_model_len": 262144}),
+        _route(id=1, created_model_id=None, meta={"max_model_len": 1048576}),
+        _target(id=1, route_id=1, model_id=1),
+    )
+    model = await Model.one_by_id(db, 1)
+    event = Event(
+        type=EventType.UPDATED,
+        data=model,
+        changed_fields=changed_fields,
+        changes_unknown=changes_unknown,
+    )
+
+    await sync_target_routes_context_length(db, model_id=1, event=event)
+
+    expected = 262144 if should_sync else 1048576
+    assert (await ModelRoute.one_by_id(db, 1)).meta == {"max_model_len": expected}

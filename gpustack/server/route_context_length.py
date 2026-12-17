@@ -1,4 +1,4 @@
-from typing import Collection, Optional, Sequence, Tuple
+from typing import Collection, Optional, Sequence
 
 from sqlmodel.ext.asyncio.session import AsyncSession
 
@@ -8,14 +8,15 @@ from gpustack.schemas.model_routes import (
     TargetStateEnum,
 )
 from gpustack.schemas.models import Model, RoleNameEnum, get_backend
+from gpustack.server.bus import Event, EventType
 from gpustack.server.services import ModelRouteService
 from gpustack.utils.model_meta import (
     apply_route_context_length,
     extract_context_length,
 )
 
-
 _NON_SERVING_ROLES = frozenset((RoleNameEnum.ROUTER, RoleNameEnum.KV_CONDUCTOR))
+_MODEL_CONTEXT_SYNC_FIELDS = frozenset(("meta", "backend", "roles", "deleted_at"))
 
 
 def _serving_backend(model: Model) -> Optional[str]:
@@ -31,17 +32,39 @@ def _serving_backend(model: Model) -> Optional[str]:
     return None
 
 
+def _event_may_affect_context_length(event: Optional[Event]) -> bool:
+    """Whether a ``Model`` event could change a route's derived context length.
+
+    Matches ``notify_model_route_target``: bare events (empty ``changed_fields``)
+    and coalesced ``changes_unknown`` events are treated conservatively as
+    eligible, while fielded updates that only touch unrelated columns (e.g.
+    ``ready_replicas`` or ``description``) are skipped.
+    """
+    if event is None or event.type != EventType.UPDATED:
+        return True
+    if not event.changed_fields or event.changes_unknown:
+        return True
+    return bool(set(event.changed_fields) & _MODEL_CONTEXT_SYNC_FIELDS)
+
+
 async def derive_route_context_length(
     session: AsyncSession,
     route_id: int,
     live_targets: Optional[Sequence[ModelRouteTarget]] = None,
-) -> Tuple[Optional[int], bool]:
+) -> Optional[int]:
     """Derive the effective context length from a route's live deployment targets.
+
+    External ``ModelProvider`` targets carry no context-length metadata and are
+    deliberately excluded so a mixed (deployment + provider) route publishes the
+    conservative minimum across its managed deployments rather than exceeding
+    what a local deployment can serve.
 
     Prefers ``ACTIVE`` deployment targets because only active targets serve
     traffic, falling back to all live deployment targets when none are active
     yet. Within the selected set, targets that do not report a context length
-    are ignored and the minimum known value is returned.
+    are ignored and the minimum known value is returned, or ``None`` if no
+    selected deployment target reports one (leaving any existing route value
+    untouched).
 
     Args:
         session: Database session.
@@ -50,7 +73,8 @@ async def derive_route_context_length(
             route.
 
     Returns:
-        Tuple ``(derived_context_length, has_deployment_targets)``.
+        Derived positive context length, or ``None`` when none of the selected
+        deployment targets report one.
     """
     if live_targets is None:
         targets = await ModelRouteTarget.all_by_field(session, "route_id", route_id)
@@ -58,7 +82,7 @@ async def derive_route_context_length(
 
     deployment_targets = [t for t in live_targets if t.model_id is not None]
     if not deployment_targets:
-        return None, False
+        return None
 
     model_ids = {t.model_id for t in deployment_targets}
     models = await Model.all_by_fields(
@@ -71,7 +95,7 @@ async def derive_route_context_length(
         t for t in deployment_targets if t.model_id in live_models
     ]
     if not live_deployment_targets:
-        return None, False
+        return None
 
     active_targets = [
         t for t in live_deployment_targets if t.state == TargetStateEnum.ACTIVE
@@ -90,8 +114,8 @@ async def derive_route_context_length(
             context_lengths.append(ctx_len)
 
     if not context_lengths:
-        return None, True
-    return min(context_lengths), True
+        return None
+    return min(context_lengths)
 
 
 async def refresh_route_context_length(
@@ -113,13 +137,12 @@ async def refresh_route_context_length(
     if current is None or current.deleted_at is not None:
         return False
 
-    derived_ctx, has_deployment_targets = await derive_route_context_length(
+    derived_ctx = await derive_route_context_length(
         session, route_id, live_targets=live_targets
     )
     updated_meta, changed = apply_route_context_length(
         current.meta,
         derived_ctx,
-        has_deployment_targets=has_deployment_targets,
     )
     if changed:
         await ModelRouteService(session).update(
@@ -135,6 +158,7 @@ async def sync_target_routes_context_length(
     session: AsyncSession,
     model_id: int,
     exclude_route_ids: Optional[Collection[int]] = None,
+    event: Optional[Event] = None,
 ) -> None:
     """Refresh context length on every live route targeting ``model_id``.
 
@@ -147,7 +171,11 @@ async def sync_target_routes_context_length(
         model_id: Model id whose metadata or lifecycle changed.
         exclude_route_ids: Optional route ids already synchronized in the same
             reconcile pass to avoid redundant queries.
+        event: Optional triggering model event used to skip updates whose
+            changed fields cannot affect derived context length.
     """
+    if not _event_may_affect_context_length(event):
+        return
     excluded = set(exclude_route_ids or ())
     targets = await ModelRouteTarget.all_by_fields(
         session,

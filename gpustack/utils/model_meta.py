@@ -89,34 +89,31 @@ def extract_context_length(
 def apply_route_context_length(
     meta: Optional[Mapping[str, Any]],
     context_length: Optional[int],
-    *,
-    has_deployment_targets: bool,
 ) -> Tuple[Optional[Dict[str, Any]], bool]:
     """Apply a target-derived context length onto a route's metadata.
 
-    For routes targeting at least one deployment, context-length keys are
-    derived from the deployment targets and normalized to ``max_model_len``;
-    stale keys from previous targets or backends are removed. Routes without
-    deployment targets (e.g. provider-only routes) are left unchanged.
+    When a positive ``context_length`` is derived from deployment targets,
+    conflicting backend-specific context keys are removed and
+    ``max_model_len`` is written. When ``context_length`` is ``None`` (e.g.
+    provider-only routes, deployments whose backend does not report runtime
+    metadata, or before the first observation), existing route metadata is
+    preserved unchanged.
 
     Args:
         meta: Current ``ModelRoute.meta`` value.
-        context_length: Derived positive context length, or ``None`` when none
-            of the chosen deployment targets report one.
-        has_deployment_targets: Whether the route currently has at least one
-            live target pointing to a non-deleted deployment.
+        context_length: Derived positive context length, or ``None`` when no
+            selected deployment target reports one.
 
     Returns:
         Tuple ``(updated_meta, changed)``.
     """
-    if not has_deployment_targets:
+    normalized_len = _positive_int(context_length)
+    if normalized_len is None:
         return (dict(meta) if meta is not None else None), False
 
     original = dict(meta or {})
     updated = {k: v for k, v in original.items() if k not in CONTEXT_LENGTH_META_KEYS}
-    normalized_len = _positive_int(context_length)
-    if normalized_len is not None:
-        updated["max_model_len"] = normalized_len
+    updated["max_model_len"] = normalized_len
 
     if updated == original:
         return (dict(meta) if meta is not None else None), False

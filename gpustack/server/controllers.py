@@ -8528,16 +8528,13 @@ async def sync_categories_and_meta(
             merged_meta[DECISION_IMAGE_INPUT_META_KEY] = declared
         # Context length is a property of the route's live deployment targets,
         # not of the creator model alone. Derive it from live targets so this
-        # sync and the target-side refresh always agree.
-        derived_ctx, has_deployment_targets = await derive_route_context_length(
-            session, route.id
-        )
-        if has_deployment_targets:
-            merged_meta, _ = apply_route_context_length(
-                merged_meta,
-                derived_ctx,
-                has_deployment_targets=True,
-            )
+        # sync and the target-side refresh always agree; when no selected
+        # deployment target reports a context length, preserve the route's
+        # existing context keys rather than copying a stale creator value or
+        # erasing an operator-configured limit.
+        derived_ctx = await derive_route_context_length(session, route.id)
+        if derived_ctx is not None:
+            merged_meta, _ = apply_route_context_length(merged_meta, derived_ctx)
         else:
             for key in CONTEXT_LENGTH_META_KEYS:
                 merged_meta.pop(key, None)
@@ -8550,7 +8547,7 @@ async def sync_categories_and_meta(
                 auto_commit=True,
             )
     await sync_target_routes_context_length(
-        session, model.id, exclude_route_ids=synced_route_ids
+        session, model.id, exclude_route_ids=synced_route_ids, event=event
     )
     return synced_route_ids
 
@@ -9356,13 +9353,12 @@ class ModelRouteController:
             await model_route_service.delete(model_route, auto_commit=True)
             return True
 
-        derived_ctx, has_deployment_targets = await derive_route_context_length(
+        derived_ctx = await derive_route_context_length(
             session, model_route.id, live_targets=live_targets
         )
         updated_meta, meta_changed = apply_route_context_length(
             model_route.meta,
             derived_ctx,
-            has_deployment_targets=has_deployment_targets,
         )
         if (
             model_route.targets != target_total
