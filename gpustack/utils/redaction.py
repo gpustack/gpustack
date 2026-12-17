@@ -4,7 +4,7 @@ Apply these helpers to projected output, before clipping it for display.
 """
 
 import re
-from typing import Any, Iterable, List, Tuple
+from typing import Any, Dict, Iterable, List, Tuple
 
 from gpustack.utils.envs import redact_url_credentials
 
@@ -97,6 +97,39 @@ _SECRET_ENV_KEY = re.compile(
     r"TOKEN|KEY|SECRET|PASSWORD|PASSWD|CREDENTIAL|AUTH|COOKIE|BEARER",
     re.IGNORECASE,
 )
+
+
+# Exporter headers carry the Worker's own credentials under a neutral name.
+_CREDENTIAL_ENV_NAMES = {
+    "OTEL_EXPORTER_OTLP_HEADERS",
+    "OTEL_EXPORTER_OTLP_TRACES_HEADERS",
+}
+
+
+def mask_env_values(env: Dict[str, Any]) -> Dict[str, Any]:
+    """
+    Keep every variable name visible and mask the values that may be credentials.
+
+    For records of what a process ran with, where the presence of a variable is
+    the information and its value is only shown when it cannot be a secret.
+
+    Args:
+        env: Environment variables to protect.
+
+    Returns:
+        A copy with credential-like values replaced by a mask.
+    """
+    return {
+        key: (
+            _MASK
+            if not isinstance(value, str)
+            or key.startswith("GPUSTACK_")
+            or key in _CREDENTIAL_ENV_NAMES
+            or _SECRET_ENV_KEY.search(key)
+            else redact_text(value)
+        )
+        for key, value in env.items()
+    }
 
 
 def _visible_env(key: str, value: Any, secrets: Tuple[str, ...] = ()) -> bool:

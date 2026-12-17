@@ -55,7 +55,6 @@ from gpustack.utils.command import (
     find_bool_parameter,
     find_last_int_parameter,
     extend_args_no_exist,
-    format_backend_parameters,
     resolve_executor_backend,
 )
 from gpustack.utils.envs import sanitize_env
@@ -302,15 +301,7 @@ class VLLMServer(InferenceServer):
         self._set_epd_nixl_conv_state_layout(env, command_args)
         command_script = self._get_serving_command_script(env)
 
-        try:
-            self._update_model_instance(
-                self._model_instance.id,
-                injected_backend_parameters=format_backend_parameters(injected) or None,
-            )
-        except Exception as e:
-            logger.warning(
-                f"Failed to persist injected backend parameters for {self._model_instance.name}: {e}"
-            )
+        self._record_launch_injection(injected, env)
 
         self._create_workload(
             deployment_metadata=deployment_metadata,

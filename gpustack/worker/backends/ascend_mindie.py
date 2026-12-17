@@ -23,7 +23,6 @@ from gpustack.schemas.models import ModelInstanceDeploymentMetadata
 from gpustack.utils.command import (
     build_pypi_packages_install_script,
     find_parameter,
-    format_backend_parameters,
 )
 from gpustack.utils.envs import sanitize_env
 from gpustack.utils.runtime import set_container_rdma
@@ -1656,19 +1655,7 @@ class AscendMindIEServer(InferenceServer):
             ]
         )
 
-        try:
-            self._update_model_instance(
-                self._model_instance.id,
-                injected_backend_parameters=format_backend_parameters(
-                    injected_backend_parameters
-                )
-                or None,
-            )
-        except Exception as e:
-            logger.warning(
-                "Failed to persist injected backend parameters for "
-                f"{self._model_instance.name}: {e}"
-            )
+        self._record_launch_injection(injected_backend_parameters, env)
 
         self._create_workload(
             deployment_metadata=deployment_metadata,

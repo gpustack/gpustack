@@ -126,6 +126,34 @@ def sanitize_env(env: Dict[str, str]) -> Dict[str, str]:
     }
 
 
+def launch_added_env(
+    env: Dict[str, str],
+    configured: Dict[str, str],
+    inherited: Dict[str, str],
+) -> Dict[str, str]:
+    """
+    Select the variables a launch set beyond what it was given.
+
+    A variable is given when it holds the value the user configured for it or
+    the value inherited from the host environment. Anything else was set by
+    the launch itself — including a configured variable it overrode.
+
+    Args:
+        env: The environment the process is started with.
+        configured: The user's variables, with their values as rendered.
+        inherited: The host variables passed through to the process.
+
+    Returns:
+        The variables the launch set, with their final values.
+    """
+    return {
+        key: value
+        for key, value in env.items()
+        if (key not in configured or configured[key] != value)
+        and (key not in inherited or inherited[key] != value)
+    }
+
+
 def filter_env_vars(env_dict: dict) -> dict:
     """
     Filter out environment variables that should not be passed to the model
