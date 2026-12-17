@@ -492,7 +492,12 @@ def test_serving_script_env_applies_the_scripts_own_settings():
     from gpustack.worker.backends.ascend_mindie import serving_script_env
 
     effective = serving_script_env(
-        {"MINDIE_LOG_TO_STDOUT": "0", "MINDIE_LLM_LOG_LEVEL": "DEBUG", "X": "1"}
+        {
+            "MINDIE_LOG_TO_STDOUT": "0",
+            "MINDIE_LLM_LOG_LEVEL": "DEBUG",
+            "ATB_LOG_LEVEL": "",
+            "X": "1",
+        }
     )
 
     # Fixed exports replace the launch's value.
@@ -500,6 +505,8 @@ def test_serving_script_env_applies_the_scripts_own_settings():
     # Re-exported variables keep the launch's value or take the fallback.
     assert effective["MINDIE_LLM_LOG_LEVEL"] == "DEBUG"
     assert effective["MINDIE_LOG_LEVEL"] == "INFO"
+    # `${NAME:-fallback}` also replaces an empty value.
+    assert effective["ATB_LOG_LEVEL"] == "ERROR"
     assert effective["X"] == "1"
     # A fallback the script does not export never reaches the engine.
     assert "CANN_HOME" not in effective

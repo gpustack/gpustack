@@ -124,12 +124,13 @@ def serving_script_env(env: Dict[str, str]) -> Dict[str, str]:
         The environment after the script's own settings.
     """
     reexported = {name for name, value in _SERVING_SCRIPT_EXPORTS if value is None}
-    effective = {
-        name: value
+    effective = dict(env)
+    # `${NAME:-fallback}` replaces an empty value as well as a missing one.
+    effective.update(
+        (name, value)
         for name, value in _SERVING_SCRIPT_DEFAULT_ENV.items()
-        if name in reexported
-    }
-    effective.update(env)
+        if name in reexported and not env.get(name)
+    )
     effective.update(
         (name, value) for name, value in _SERVING_SCRIPT_EXPORTS if value is not None
     )
