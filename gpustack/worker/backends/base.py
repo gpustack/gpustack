@@ -1255,7 +1255,6 @@ class InferenceServer(ABC):
         # What the launch was given, kept so the variables it adds itself can
         # be told apart and reported (`_record_injected_env`).
         self._inherited_launch_env = dict(env)
-        self._configured_launch_env = {}
 
         pd_injection = self._pd_injection()
         model_env = self._model_env_for_launch(pd_injection)
@@ -1273,6 +1272,8 @@ class InferenceServer(ABC):
                 )
             env.update(pd_injection.env)
 
+        variables = None
+        rendered = {}
         if model_env:
             # Render the *values*. This is the point of gpustack.utils.template
             # existing at all: `replace_command_param` is gated on a version
@@ -1284,11 +1285,10 @@ class InferenceServer(ABC):
             if pd_injection:
                 variables.update(pd_injection.variables)
             rendered = render_values(model_env, variables)
-            configured_keys = (self._model.env or {}).keys()
-            self._configured_launch_env = {
-                key: value for key, value in rendered.items() if key in configured_keys
-            }
             env.update(rendered)
+        self._configured_launch_env = self._configured_env_as_rendered(
+            rendered, variables, pd_injection
+        )
 
         # Skip the container toolkit's NVIDIA_REQUIRE_CUDA check so a newer-minor
         # image starts on an older host driver. setdefault keeps user overrides.
@@ -1296,6 +1296,45 @@ class InferenceServer(ABC):
             env.setdefault("NVIDIA_DISABLE_REQUIRE", "1")
 
         return env
+
+    def _configured_env_as_rendered(
+        self,
+        rendered: Dict[str, str],
+        variables: Optional[Dict[str, object]],
+        pd_injection: Optional[PDInjection],
+    ) -> Dict[str, str]:
+        """
+        The user's own variables with their values as rendered for this launch.
+
+        The launch renders `model_env`, which leaves out the variables a
+        built-in connector resolves itself (`_model_env_for_launch`); those are
+        rendered here on their own, so the record still knows the user set them.
+        Only the launch record reads the result, so a value that fails to render
+        is kept as written rather than failing the launch.
+
+        Args:
+            rendered: The launch's rendered `model_env`.
+            variables: The template variables it was rendered with, if any.
+            pd_injection: This member's PD injection, for its variables.
+
+        Returns:
+            The user's variables and their rendered values.
+        """
+        configured = self._model.env or {}
+        result = {key: rendered[key] for key in configured if key in rendered}
+        unrendered = {
+            key: value for key, value in configured.items() if key not in rendered
+        }
+        if unrendered:
+            try:
+                if variables is None:
+                    variables = self._template_variables()
+                    if pd_injection:
+                        variables.update(pd_injection.variables)
+                result.update(render_values(unrendered, variables) or {})
+            except Exception:
+                result.update(unrendered)
+        return result
 
     def _set_cache_env(self, env: Dict[str, str], variable: str, subdirectory: str):
         """

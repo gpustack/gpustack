@@ -462,6 +462,34 @@ def test_launch_records_the_environment_gpustack_added(monkeypatch):
     assert "worker-secret" not in str(server._update_model_instance.call_args_list)
 
 
+@pytest.mark.parametrize(
+    "resolved,expected",
+    [
+        # The connector resolved the user's device unchanged: still the user's.
+        ("mlx5_0:1", {}),
+        # It resolved to something else: that is what the engine got.
+        ("mlx5_1:1", {"UCX_NET_DEVICES": "mlx5_1:1"}),
+    ],
+)
+def test_a_connector_managed_variable_keeps_the_users_value_as_baseline(
+    monkeypatch, resolved, expected
+):
+    server = _env_server(
+        monkeypatch,
+        user_env={"UCX_NET_DEVICES": "mlx5_0:1"},
+        host_env={"UCX_NET_DEVICES": "all"},
+        pd_env={"UCX_NET_DEVICES": resolved},
+    )
+    server._should_disable_cuda_compat = lambda: False
+    # A built-in NIXL launch leaves the device to the connector, which resolves
+    # the user's value into its own.
+    server._model_env_for_launch = lambda injection: {}
+
+    server._record_workload_env(_plan(server._get_configured_env()))
+
+    assert (server._model_config_snapshot.injected_env or {}) == expected
+
+
 def test_environment_handed_to_the_runtime_separately_is_the_one_recorded(
     monkeypatch,
 ):
