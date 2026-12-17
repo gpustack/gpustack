@@ -35,6 +35,7 @@ from gpustack.schemas.inference_backend import is_built_in_backend
 from gpustack.schemas.models import (
     Model,
     ModelInstance,
+    VLLMAutoParallelism,
     BackendEnum,
     get_backend,
     role_effective_model,
@@ -56,6 +57,7 @@ from gpustack.utils.command import (
 from gpustack.utils.vllm_topology import (
     ValidatedTopology,
     managed_lb_parallelism,
+    merge_auto_parallelism,
     model_executor_backend,
     normalize_vllm_parameters,
     parse_user_parallelism,
@@ -241,6 +243,7 @@ def member_band_width(
     gpu_per_node: List[int],
     *,
     backend_family: Optional[str] = None,
+    auto_parallelism: Optional[VLLMAutoParallelism] = None,
 ) -> Optional[int]:
     """Resolve a shared port band covering every rank of one member.
 
@@ -266,9 +269,14 @@ def member_band_width(
             return managed_lb_parallelism(parameters, gpu_per_node).dp
         if len(gpu_per_node) > 1 and model_executor_backend(model) == "mp":
             try:
-                return validate_multinode_topology(
-                    gpu_per_node, parse_user_parallelism(parameters, last_wins=True)
-                ).dp
+                user = parse_user_parallelism(parameters, last_wins=True)
+                if auto_parallelism is not None:
+                    user = merge_auto_parallelism(
+                        user,
+                        tp=auto_parallelism.tp,
+                        pp=auto_parallelism.pp,
+                    )
+                return validate_multinode_topology(gpu_per_node, user).dp
             except ValueError as e:
                 logger.warning(
                     "Cannot resolve port band %r for model %r: %s",

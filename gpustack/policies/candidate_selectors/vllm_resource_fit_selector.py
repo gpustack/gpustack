@@ -67,6 +67,14 @@ _EVENT_ACTION_GPU_SUBSET_SEARCH_LIMIT = "gpu_subset_search_limit"
 _EVENT_ACTION_RAM_NOT_ENOUGH = "ram_not_enough"
 
 
+def _record_skip_reason(
+    message: Optional[str], seen: set, event_message: ListMessageBuilder
+) -> None:
+    if message and message not in seen:
+        seen.add(message)
+        event_message.append(message)
+
+
 def parse_model_size_by_name(model_name: str) -> int:
     """
     Parse the model size from the model name.
@@ -418,6 +426,11 @@ class VLLMResourceFitSelector(ScheduleCandidatesSelector):
         ):
             return candidates
 
+        event_action = (
+            EVENT_ACTION_MANUAL_MULTI
+            if self._selected_gpu_workers
+            else EVENT_ACTION_AUTO_MULTI_WORKER_MULTI_GPU
+        )
         kept: List[ModelInstanceScheduleCandidate] = []
         for candidate in candidates:
             rejection, override = self._plan_auto_shard(candidate)
@@ -427,7 +440,7 @@ class VLLMResourceFitSelector(ScheduleCandidatesSelector):
                 )
                 self._event_collector.add(
                     EventLevelEnum.INFO,
-                    EVENT_ACTION_AUTO_MULTI_WORKER_MULTI_GPU,
+                    event_action,
                     rejection,
                 )
                 continue
@@ -439,7 +452,7 @@ class VLLMResourceFitSelector(ScheduleCandidatesSelector):
                 workers = 1 + len(candidate.subordinate_workers or [])
                 self._event_collector.add(
                     EventLevelEnum.INFO,
-                    EVENT_ACTION_AUTO_MULTI_WORKER_MULTI_GPU,
+                    event_action,
                     "A data-parallel replica does not fit on one worker. "
                     f"Sharding one replica across {workers} workers "
                     f"with tensor-parallel-size={override.tp}{pp}.",
@@ -532,9 +545,7 @@ class VLLMResourceFitSelector(ScheduleCandidatesSelector):
                         worker.status.gpu_devices[0].type,
                     )
                     if message:
-                        if message not in seen_skip_reasons:
-                            seen_skip_reasons.add(message)
-                            event_message.append(message)
+                        _record_skip_reason(message, seen_skip_reasons, event_message)
                         continue
                     workers.append(worker)
                     if len(workers) == width:
@@ -555,14 +566,13 @@ class VLLMResourceFitSelector(ScheduleCandidatesSelector):
                 self._gpu_memory_utilization,
             )
             if candidate is None:
-                if skip_reason and skip_reason not in seen_skip_reasons:
-                    seen_skip_reasons.add(skip_reason)
-                    event_message.append(skip_reason)
-                return None
+                _record_skip_reason(skip_reason, seen_skip_reasons, event_message)
+                continue
             rejection, _override = self._plan_auto_shard(candidate)
             if rejection is None:
                 return candidate
             logger.info("Skipping placement for %s: %s", self._model.name, rejection)
+            _record_skip_reason(rejection, seen_skip_reasons, event_message)
             self._event_collector.add(
                 EventLevelEnum.INFO,
                 EVENT_ACTION_AUTO_MULTI_WORKER_MULTI_GPU,
@@ -1316,7 +1326,9 @@ class VLLMResourceFitSelector(ScheduleCandidatesSelector):
             if not self._is_tp_size_divisible(gpu_count):
                 continue
 
-            if self._gpu_count and self._gpu_count % gpu_count:
+            if self._gpu_count and (
+                self._gpu_count % gpu_count or self._gpu_count <= gpu_count
+            ):
                 continue
             # Automatic multi-node candidates use equal GPU counts. This gives
             # each worker the complete layout needed for RAM admission before
@@ -1375,8 +1387,6 @@ class VLLMResourceFitSelector(ScheduleCandidatesSelector):
                     )
                     if candidate is not None:
                         return [candidate]
-                    gpu_sum = gpu_count * len(selected_workers)
-                    vram_sum = self._admission_vram(selected_workers)
             message_workers = self._message_worker_combination(
                 selected_workers, gpu_count
             )

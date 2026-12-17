@@ -1,9 +1,13 @@
 """Automatic MP placement shards one replica when DP does not fit a node."""
 
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 from gpustack.policies.base import Allocatable, ModelInstanceScheduleCandidate
+from gpustack.policies.candidate_selectors.base_candidate_selector import (
+    EVENT_ACTION_MANUAL_MULTI,
+)
+from gpustack.policies.event_recorder.recorder import EventCollector, EventLevelEnum
 from gpustack.policies.candidate_selectors.vllm_resource_fit_selector import (
     VLLMResourceFitSelector,
 )
@@ -28,6 +32,7 @@ def _selector():
         extended_kv_cache=None,
     )
     selector._event_collector = MagicMock()
+    selector._selected_gpu_workers = []
     selector._is_tp_size_divisible = lambda size: size in (1, 2)
     selector._gpu_memory_utilization = 0.9
     selector._offloaded_ram = 0
@@ -222,7 +227,7 @@ def test_fixed_gpu_count_does_not_fall_back_to_one_worker():
     selector._gpu_memory_utilization = 0
     selector._gpu_count = 2
     selector._vram_claim = 24 * _GIB
-    selector._worker_ram_fits = lambda *args, **kwargs: True
+    selector._worker_ram_fits = MagicMock(return_value=True)
     workers = [_two_gpu_worker("first", 1), _two_gpu_worker("second", 2)]
     selector._workers_by_id = {worker.id: worker for worker in workers}
     selector.get_worker_allocatable_resource = lambda worker, gpu_type=None: (
@@ -232,6 +237,7 @@ def test_fixed_gpu_count_does_not_fall_back_to_one_worker():
     found = selector.auto_select_multi_worker_multi_gpu_candidates(workers, "cuda")
 
     assert found == []
+    selector._worker_ram_fits.assert_not_called()
 
 
 def test_non_llm_shard_requires_every_gpu_to_hold_its_share():
@@ -518,9 +524,64 @@ def test_ray_inferred_pipeline_requires_each_stage_allowance():
     assert found == []
 
 
+def test_manual_shard_rejection_stays_visible_after_an_overcommit_warning():
+    selector = _selector()
+    selector._selected_gpu_workers = ["worker:0"]
+    selector._event_collector = EventCollector(selector._model)
+    selector._event_collector.add(
+        EventLevelEnum.INFO, EVENT_ACTION_MANUAL_MULTI, "Overcommit requested."
+    )
+    selector._messages = []
+    selector._plan_auto_shard = MagicMock(
+        return_value=("per-GPU share does not fit", None)
+    )
+    candidate = ModelInstanceScheduleCandidate(
+        worker=MagicMock(),
+        gpu_indexes=[],
+        computed_resource_claim=ComputedResourceClaim(),
+        subordinate_workers=[ModelInstanceSubordinateWorker()],
+    )
+
+    assert selector._shard_when_dp_replica_does_not_fit([candidate]) == []
+    selector._set_messages()
+
+    assert selector.get_messages()[0].endswith("per-GPU share does not fit")
+
+
+def test_invalid_narrow_layout_does_not_stop_a_wider_retry():
+    selector = _selector()
+    selector._gpu_count = None
+    selector._vram_claim = 40 * _GIB
+    selector._worker_ram_fits = lambda *args, **kwargs: True
+    workers = [
+        _one_gpu_worker(f"worker-{index}", index, 32 * _GIB) for index in (1, 2, 3)
+    ]
+    selector._workers_by_id = {worker.id: worker for worker in workers}
+    selector.get_worker_allocatable_resource = lambda worker, gpu_type=None: (
+        Allocatable(ram=64 * _GIB, vram={0: 32 * _GIB})
+    )
+    selector._plan_auto_shard = MagicMock(return_value=(None, None))
+    candidate = ModelInstanceScheduleCandidate(
+        worker=workers[0],
+        gpu_indexes=[0],
+        computed_resource_claim=ComputedResourceClaim(),
+    )
+
+    with patch(
+        "gpustack.policies.candidate_selectors.vllm_resource_fit_selector._create_candidate",
+        side_effect=[(None, "narrow layout is invalid"), (candidate, None)],
+    ):
+        found = selector.auto_select_multi_worker_multi_gpu_candidates(workers, "cuda")
+
+    assert found == [candidate]
+    selector._plan_auto_shard.assert_called_once_with(candidate)
+
+
 def test_failed_worker_combination_is_not_planned_twice():
     """Replacement scans do not replan an unchanged candidate."""
     selector = _selector()
+    selector._event_collector = EventCollector(selector._model)
+    selector._messages = []
     selector._gpu_count = 2
     selector._vram_claim = 40 * _GIB
     selector._worker_ram_fits = lambda *args, **kwargs: True
@@ -544,6 +605,8 @@ def test_failed_worker_combination_is_not_planned_twice():
 
     assert found == []
     selector._plan_auto_shard.assert_called_once()
+    selector._set_messages()
+    assert selector.get_messages()[0].count("per-GPU share does not fit") == 1
 
 
 def test_fixed_width_failure_message_uses_only_the_allowed_subset():

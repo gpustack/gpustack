@@ -1228,6 +1228,16 @@ def test_static_hybrid_router_counts_internal_api_global_scope(global_dp):
             )
 
 
+def test_internal_api_dp_size_uses_the_scheduled_mp_shard():
+    from gpustack.schemas.models import VLLMAutoParallelism
+    from gpustack.worker.pd_router import _internal_api_dp_size
+
+    instance = _static_hybrid_member("decode", 2, (2,))
+    instance.distributed_servers.auto_parallelism = VLLMAutoParallelism(tp=2)
+
+    assert _internal_api_dp_size(_pd_model(), instance) == 1
+
+
 def test_static_hybrid_router_keeps_original_role_scope_after_router_projection():
     from types import SimpleNamespace
     from unittest.mock import Mock

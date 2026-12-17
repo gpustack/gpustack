@@ -2179,8 +2179,8 @@ class VLLMAutoParallelism(BaseModel):
     Empty means the worker keeps deriving parallelism from the GPU counts.
     """
 
-    tp: Optional[int] = None
-    pp: Optional[int] = None
+    tp: Optional[PositiveInt] = None
+    pp: Optional[PositiveInt] = None
 
 
 class DistributedServers(BaseModel):
@@ -2223,7 +2223,9 @@ class DistributedServers(BaseModel):
         default=None, json_schema_extra={"readOnly": True}
     )
     # Set only for an MP placement whose default DP replica does not fit.
-    auto_parallelism: Optional[VLLMAutoParallelism] = None
+    auto_parallelism: Optional[VLLMAutoParallelism] = PydanticField(
+        default=None, json_schema_extra={"readOnly": True}
+    )
     model_config = ConfigDict(from_attributes=True)
 
     @model_validator(mode="before")

@@ -28,7 +28,12 @@ import logging
 from typing import Dict, List, NamedTuple, Optional, Sequence, Set, Tuple, Mapping
 
 from gpustack.utils.inference_backend import ScopedBackendFamilies
-from gpustack.schemas.models import ModelInstance, get_backend_family, find_role
+from gpustack.schemas.models import (
+    ModelInstance,
+    VLLMAutoParallelism,
+    get_backend_family,
+    find_role,
+)
 from gpustack.config.config import Config
 from gpustack.scheduler import port_budget
 from gpustack.policies.base import MemberResourceClaim, WorkerFilterChain
@@ -307,6 +312,7 @@ class GroupCapacity:
                 worker_id,
                 offer,
                 len(getattr(first, "gpu_indexes", None) or []) if first else 0,
+                auto_parallelism=getattr(first, "auto_parallelism", None),
             )
 
         # Narrowed before the spanning fallback below, and it cannot divert a
@@ -565,11 +571,13 @@ class GroupCapacity:
                 len(getattr(worker, "gpu_indexes", None) or [])
                 for worker in (getattr(candidate, "subordinate_workers", None) or [])
             ]
+            auto_parallelism = getattr(candidate, "auto_parallelism", None)
             demand = port_budget.member_port_demand(
                 self._projected[role].model,
                 role,
                 cards,
                 gpu_per_node=gpu_per_node,
+                auto_parallelism=auto_parallelism,
                 backend_family=self._projected[role].backend_family,
             )
             widest, hosts = self._spanning_port_demands.get((role, primary), (0, set()))
@@ -579,7 +587,12 @@ class GroupCapacity:
             )
             allowed = min(
                 self._within_port_budget(
-                    role, worker_id, offer, cards, gpu_per_node=gpu_per_node
+                    role,
+                    worker_id,
+                    offer,
+                    cards,
+                    gpu_per_node=gpu_per_node,
+                    auto_parallelism=auto_parallelism,
                 )
                 for worker_id in span
             )
@@ -747,6 +760,9 @@ class GroupCapacity:
                 role,
                 cards,
                 gpu_per_node=gpu_per_node,
+                auto_parallelism=(
+                    getattr(offers[0], "auto_parallelism", None) if offers else None
+                ),
                 backend_family=self._projected[role].backend_family,
             )
             for machine in self._spans.get((role, worker_id), [worker_id]):
@@ -760,6 +776,7 @@ class GroupCapacity:
         offer,
         cards: int,
         gpu_per_node: Optional[List[int]] = None,
+        auto_parallelism: Optional[VLLMAutoParallelism] = None,
     ) -> int:
         """`offer.slots`, capped by what the host has ports for.
 
@@ -789,6 +806,7 @@ class GroupCapacity:
             role,
             cards,
             gpu_per_node=gpu_per_node,
+            auto_parallelism=auto_parallelism,
             backend_family=self._projected[role].backend_family,
         )
 

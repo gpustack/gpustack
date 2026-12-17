@@ -482,6 +482,38 @@ class TestPortsCommittedDuringOneSolve:
         assert wide == 64 // (1 + 8)
         assert narrow == 20, "three ports each leaves room for every slot offered"
 
+    def test_mp_shard_prices_committed_and_new_members_from_the_same_topology(self):
+        from gpustack.schemas.models import VLLMAutoParallelism
+
+        model = _model("vllm-nixl")
+        model.image_name = "example/runner:cuda"
+        override = VLLMAutoParallelism(tp=2)
+        cap = self._capacity(model)
+        cap._config = SimpleNamespace(service_port_range="40000-40063")
+        cap._ports_taken = {1: 0}
+        cap._offers[(RoleNameEnum.PREFILL.value, 1)] = [
+            SimpleNamespace(
+                gpu_indexes=[0],
+                subordinate_workers=[SimpleNamespace(gpu_indexes=[0])],
+                auto_parallelism=override,
+            )
+        ]
+
+        assert cap._committed_port_demand(
+            [SimpleNamespace(worker_id=1, role=RoleNameEnum.PREFILL.value)]
+        ) == {1: 6}
+        assert (
+            cap._within_port_budget(
+                RoleNameEnum.PREFILL.value,
+                1,
+                SimpleNamespace(slots=20, placements=[]),
+                1,
+                gpu_per_node=[1, 1],
+                auto_parallelism=override,
+            )
+            == 64 // 6
+        )
+
     @pytest.mark.asyncio
     @pytest.mark.parametrize("mode, demand", [("vllm-nixl", 20), (MOONCAKE, 26)])
     @pytest.mark.parametrize("reverse", [False, True])

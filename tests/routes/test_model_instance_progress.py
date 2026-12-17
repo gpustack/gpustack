@@ -33,6 +33,7 @@ from gpustack.schemas.models import (
     ModelInstanceSubordinateWorker,
     ModelInstanceUpdate,
     RouterCPURejection,
+    VLLMAutoParallelism,
     SourceEnum,
 )
 from gpustack.schemas.principals import PrincipalType
@@ -927,6 +928,45 @@ async def test_old_snapshot_cannot_erase_server_recovery_policy(
         response = await client.put('/model-instances/7', json=payload)
     assert response.status_code == 200, response.text
     assert response.json()['distributed_servers']['group_recovery'] is policy
+
+
+def test_auto_parallelism_requires_positive_sizes():
+    for field in ('tp', 'pp'):
+        for value in (0, -1):
+            with pytest.raises(ValidationError):
+                VLLMAutoParallelism(**{field: value})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('missing', ['field', 'null', 'servers'])
+async def test_old_snapshot_cannot_erase_auto_parallelism(report_api, missing):
+    api = report_api
+    stored = VLLMAutoParallelism(tp=2)
+    api.instance.distributed_servers.auto_parallelism = stored
+    payload = ModelInstanceUpdate(**api.instance.model_dump()).model_dump(mode='json')
+    if missing == 'field':
+        payload['distributed_servers'].pop('auto_parallelism')
+    elif missing == 'null':
+        payload['distributed_servers']['auto_parallelism'] = None
+    else:
+        payload['distributed_servers'] = None
+    update = ModelInstanceUpdate.model_validate(payload)
+
+    routes._preserve_managed_fields(api.instance, update)
+
+    assert update.distributed_servers.auto_parallelism == stored
+
+
+@pytest.mark.asyncio
+async def test_snapshot_cannot_change_auto_parallelism(report_api):
+    api = report_api
+    api.instance.distributed_servers.auto_parallelism = VLLMAutoParallelism(tp=2)
+    update = ModelInstanceUpdate(**api.instance.model_dump())
+    update.distributed_servers.auto_parallelism = VLLMAutoParallelism(tp=4)
+
+    with pytest.raises(ConflictException) as exc_info:
+        routes._preserve_managed_fields(api.instance, update)
+    assert exc_info.value.message == 'Auto parallelism is server-owned'
 
 
 @pytest.mark.asyncio
@@ -3287,6 +3327,7 @@ async def test_snapshot_cannot_forge_or_clear_server_stop_release(
         {'group_recovery': False},
         {'group_recovery': True},
         {'router_cpu_rejection': {'worker_ids': [1], 'message': 'OutOfcpu'}},
+        {'auto_parallelism': {'tp': 2}},
     ],
 )
 async def test_create_cannot_supply_server_recovery_intent(report_api, intent):

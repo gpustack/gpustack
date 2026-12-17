@@ -54,6 +54,7 @@ def member_port_demand(
     role: Optional[str],
     cards: int,
     gpu_per_node: Optional[List[int]] = None,
+    auto_parallelism: Optional[VLLMAutoParallelism] = None,
     *,
     backend_family: Optional[str] = None,
 ) -> int:
@@ -75,7 +76,11 @@ def member_port_demand(
     return sum(
         count
         for count, _ in member_port_requests(
-            model, role, gpu_per_node or [cards], backend_family=backend_family
+            model,
+            role,
+            gpu_per_node or [cards],
+            backend_family=backend_family,
+            auto_parallelism=auto_parallelism,
         )
     )
 

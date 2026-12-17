@@ -250,6 +250,7 @@ def _internal_api_dp_size(model, instance) -> int:
             return value
         raise ValueError("Cannot determine the Internal API data parallel size.")
     from gpustack.utils.vllm_topology import (
+        merge_auto_parallelism,
         parse_user_parallelism,
         validate_multinode_topology,
     )
@@ -258,6 +259,11 @@ def _internal_api_dp_size(model, instance) -> int:
     members = [instance] + list(servers.subordinate_workers or [] if servers else [])
     counts = [len(member.gpu_indexes or []) for member in members]
     parallelism = parse_user_parallelism(parameters, last_wins=True)
+    override = getattr(servers, "auto_parallelism", None)
+    if override is not None:
+        parallelism = merge_auto_parallelism(
+            parallelism, tp=override.tp, pp=override.pp
+        )
     return validate_multinode_topology(counts, parallelism).dp
 
 

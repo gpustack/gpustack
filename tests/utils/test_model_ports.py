@@ -156,3 +156,23 @@ def test_scheduled_mp_shard_does_not_override_user_port_topology():
     )
 
     assert ('_connecting', 10, None) in requests
+
+
+def test_scheduled_mp_shard_sizes_the_dp_connector_band():
+    model = new_model(
+        1,
+        'vllm',
+        huggingface_repo_id='org/model',
+        backend=BackendEnum.VLLM,
+        image_name='example/runner:cuda',
+        disaggregation=DisaggregationSpec(mode='vllm-nixl'),
+    )
+
+    requests = model_port_requests(
+        model,
+        'prefill',
+        [1, 1],
+        auto_parallelism=VLLMAutoParallelism(tp=2),
+    )
+
+    assert ('kv_side_channel', 1, None) in requests

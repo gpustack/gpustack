@@ -143,6 +143,7 @@ def connector_port_requests(
     allocation: List[int],
     *,
     backend_family: Optional[str] = None,
+    auto_parallelism: Optional[VLLMAutoParallelism] = None,
 ) -> List[Tuple[str, int]]:
     """Resolve connector bands in catalog order, leaving unknown widths unresolved."""
     from gpustack.worker.pd_injection import (
@@ -163,7 +164,13 @@ def connector_port_requests(
                 "a registry shared by the members of one role, which does not exist "
                 "yet; allocating one per instance would give each member a different base."
             )
-        count = member_band_width(spec, model, allocation, backend_family=family)
+        count = member_band_width(
+            spec,
+            model,
+            allocation,
+            backend_family=family,
+            auto_parallelism=auto_parallelism,
+        )
         if count is None:
             why = (
                 "has no accelerators assigned to size it from"
@@ -209,7 +216,13 @@ def model_port_requests(
             backend == BackendEnum.VLLM
             and manual_dp_enabled(getattr(model, 'env', None))
         )
-    connector = connector_port_requests(model, role, allocation, backend_family=backend)
+    connector = connector_port_requests(
+        model,
+        role,
+        allocation,
+        backend_family=backend,
+        auto_parallelism=auto_parallelism,
+    )
     bands = [
         (name, count, None)
         for name, count in sorted(connector, key=lambda item: item[1], reverse=True)

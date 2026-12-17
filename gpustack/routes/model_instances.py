@@ -1292,6 +1292,7 @@ async def create_model_instance(
                 is not None
                 or model_instance_in.distributed_servers.group_recovery is not None
                 or model_instance_in.distributed_servers.recovery_backend is not None
+                or model_instance_in.distributed_servers.auto_parallelism is not None
             )
         )
     ):
@@ -1862,7 +1863,10 @@ def _preserve_managed_fields(
     if (
         update.distributed_servers is None
         and instance.distributed_servers is not None
-        and instance.distributed_servers.group_recovery is not None
+        and (
+            instance.distributed_servers.group_recovery is not None
+            or instance.distributed_servers.auto_parallelism is not None
+        )
     ):
         update.distributed_servers = instance.distributed_servers.model_copy(deep=True)
     if update.distributed_servers is not None:
@@ -1884,6 +1888,18 @@ def _preserve_managed_fields(
         if reported_backend is not None and reported_backend != stored_backend:
             raise ConflictException(message='Recovery backend is server-owned')
         update.distributed_servers.recovery_backend = stored_backend
+        stored_parallelism = (
+            instance.distributed_servers.auto_parallelism
+            if instance.distributed_servers
+            else None
+        )
+        reported_parallelism = update.distributed_servers.auto_parallelism
+        if (
+            reported_parallelism is not None
+            and reported_parallelism != stored_parallelism
+        ):
+            raise ConflictException(message='Auto parallelism is server-owned')
+        update.distributed_servers.auto_parallelism = stored_parallelism
     if (
         update.distributed_servers is not None
         and update.distributed_servers.stop_requested
