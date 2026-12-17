@@ -238,7 +238,7 @@ async def _run_promql_range(
     step: int,
     semaphore: asyncio.Semaphore,
     freshness: float,
-) -> Tuple[List[dict], List[dict]]:
+) -> Tuple[List[dict], Optional[List[dict]]]:
     async def run_range() -> List[dict]:
         async with semaphore:
             return await prometheus_query.query_range(
@@ -248,7 +248,7 @@ async def _run_promql_range(
     if not _needs_endpoint_query(start, end, step, freshness):
         return await run_range(), []
 
-    async def run_instant_safe() -> List[dict]:
+    async def run_instant_safe() -> Optional[List[dict]]:
         try:
             async with semaphore:
                 return await prometheus_query.query_instant(
@@ -256,18 +256,22 @@ async def _run_promql_range(
                 )
         except Exception as exc:
             logger.warning(
-                'Cluster instant endpoint query failed (%s); falling back to range data',
+                'Cluster instant endpoint query failed (%s: %s); '
+                'omitting current summary',
                 type(exc).__name__,
+                exc,
             )
-            return []
+            return None
 
     range_rows, instant_rows = await _gather_strict([run_range(), run_instant_safe()])
     return range_rows, instant_rows
 
 
 def _extract_instant_value(
-    rows: Sequence[dict], bounds: Tuple[Optional[float], Optional[float]]
+    rows: Optional[Sequence[dict]], bounds: Tuple[Optional[float], Optional[float]]
 ) -> Optional[float]:
+    if rows is None:
+        return None
     for row in rows:
         pair = row.get('value')
         if not isinstance(pair, (list, tuple)) or len(pair) != 2:
@@ -302,6 +306,40 @@ def _clamp_number(
     return value
 
 
+def _combine_chunk_instant_avg_max(
+    chunk_results: Sequence,
+    bounds: Tuple[Optional[float], Optional[float]],
+) -> Tuple[Optional[float], Optional[float]]:
+    """Combine per-chunk endpoint instant values; drop summary if any chunk failed."""
+    unbounded = (0, None)
+    sum_cur = 0.0
+    cnt_cur = 0.0
+    max_cur: Optional[float] = None
+    avg_failed = False
+    max_failed = False
+
+    for (_, s_inst), (_, c_inst), (_, m_inst) in chunk_results:
+        if s_inst is None or c_inst is None:
+            avg_failed = True
+        else:
+            s_cur = _extract_instant_value(s_inst, unbounded)
+            c_cur = _extract_instant_value(c_inst, unbounded)
+            if s_cur is not None and c_cur and c_cur > 0:
+                sum_cur += s_cur
+                cnt_cur += c_cur
+        if m_inst is None:
+            max_failed = True
+        else:
+            m_cur = _extract_instant_value(m_inst, bounds)
+            if m_cur is not None and (max_cur is None or m_cur > max_cur):
+                max_cur = m_cur
+
+    avg_cur = (
+        None if avg_failed or cnt_cur <= 0 else _clamp_number(sum_cur / cnt_cur, bounds)
+    )
+    return avg_cur, (None if max_failed else max_cur)
+
+
 async def _eval_multi_chunk_avg_max(
     key: str,
     mode: str,
@@ -323,9 +361,6 @@ async def _eval_multi_chunk_avg_max(
     sum_by_ts: Dict[float, float] = {}
     cnt_by_ts: Dict[float, float] = {}
     max_map: Dict[float, float] = {}
-    sum_cur = 0.0
-    cnt_cur = 0.0
-    max_cur_inst: Optional[float] = None
 
     async def eval_chunk(chunk: Sequence[Dict[str, str]]):
         base = _entity_expression(key, mode, is_gpu, chunk, not_before=not_before)
@@ -352,7 +387,7 @@ async def _eval_multi_chunk_avg_max(
 
     chunk_results = await _gather_strict([eval_chunk(c) for c in chunks])
     unbounded = (0, None)
-    for (s_hist, s_inst), (c_hist, c_inst), (m_hist, m_inst) in chunk_results:
+    for (s_hist, _), (c_hist, _), (m_hist, _) in chunk_results:
         s_pts = _extract_scalar_points(s_hist, unbounded)
         c_pts = _extract_scalar_points(c_hist, unbounded)
         m_pts = _extract_scalar_points(m_hist, bounds)
@@ -365,16 +400,6 @@ async def _eval_multi_chunk_avg_max(
             if ts not in max_map or m_val > max_map[ts]:
                 max_map[ts] = m_val
 
-        if endpoint_needed:
-            s_cur = _extract_instant_value(s_inst, unbounded)
-            c_cur = _extract_instant_value(c_inst, unbounded)
-            if s_cur is not None and c_cur and c_cur > 0:
-                sum_cur += s_cur
-                cnt_cur += c_cur
-            m_cur = _extract_instant_value(m_inst, bounds)
-            if m_cur is not None and (max_cur_inst is None or m_cur > max_cur_inst):
-                max_cur_inst = m_cur
-
     avg_map: Dict[float, float] = {}
     for ts, total in sum_by_ts.items():
         count = cnt_by_ts.get(ts, 0.0)
@@ -383,16 +408,11 @@ async def _eval_multi_chunk_avg_max(
             if val is not None:
                 avg_map[ts] = val
 
-    avg_cur = (
-        (_clamp_number(sum_cur / cnt_cur, bounds) if cnt_cur > 0 else None)
-        if endpoint_needed
-        else _latest_recent_value(avg_map, end, freshness)
-    )
-    max_cur = (
-        max_cur_inst
-        if endpoint_needed
-        else _latest_recent_value(max_map, end, freshness)
-    )
+    if endpoint_needed:
+        avg_cur, max_cur = _combine_chunk_instant_avg_max(chunk_results, bounds)
+    else:
+        avg_cur = _latest_recent_value(avg_map, end, freshness)
+        max_cur = _latest_recent_value(max_map, end, freshness)
     return avg_map, max_map, avg_cur, max_cur
 
 
@@ -537,16 +557,20 @@ async def _query_sum_metric(
         chunk_results = await _gather_strict([eval_chunk(c) for c in chunks])
         sum_map: Dict[float, float] = {}
         cur_inst_total: Optional[float] = None
+        inst_failed = False
         for hist, inst in chunk_results:
             for ts, val in _extract_scalar_points(hist, bounds).items():
                 sum_map[ts] = sum_map.get(ts, 0.0) + val
             if endpoint_needed:
-                cur_val = _extract_instant_value(inst, bounds)
-                if cur_val is not None:
-                    cur_inst_total = (cur_inst_total or 0.0) + cur_val
+                if inst is None:
+                    inst_failed = True
+                else:
+                    cur_val = _extract_instant_value(inst, bounds)
+                    if cur_val is not None:
+                        cur_inst_total = (cur_inst_total or 0.0) + cur_val
 
         cur_total = (
-            cur_inst_total
+            (None if inst_failed else cur_inst_total)
             if endpoint_needed
             else _latest_recent_value(sum_map, end, freshness)
         )

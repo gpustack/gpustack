@@ -287,3 +287,55 @@ async def test_collect_cluster_metrics_preserves_completed_metrics_on_timeout(
     assert result.metrics['gpu_utilization'].status == 'available'
     assert result.metrics['gpu_utilization'].summaries[0].value == 45.0
     assert result.metrics['host_cpu'].status == 'query_error'
+
+
+@pytest.mark.asyncio
+async def test_collect_cluster_metrics_omits_partial_current_when_chunk_instant_fails(
+    monkeypatch,
+):
+    cluster = SimpleNamespace(id=14, name='multi-chunk-partial-instant')
+    workers = [_worker(1, gpus=1), _worker(2, gpus=1), _worker(3, gpus=1)]
+    monkeypatch.setattr(cluster_monitoring, '_WORKER_CHUNK_SIZE', 2)
+    monkeypatch.setattr(
+        cluster_monitoring.prometheus_query,
+        'prometheus_url',
+        lambda: 'http://prom.local',
+    )
+
+    # Unaligned custom range (>24h with non-multiple duration so endpoint instant query runs).
+    end_ts = 1_700_500_000.0
+    start_ts = end_ts - (6 * 86400 + 1000)
+
+    async def fake_range(client, url, query, start, end, step):
+        is_first_chunk = 'worker_id=~"1|2"' in query
+        if 'worker_gpu_memory_used_bytes' in query and query.startswith('sum('):
+            return [
+                {'metric': {}, 'values': [[start, '100' if is_first_chunk else '200']]}
+            ]
+        return []
+
+    async def fake_instant(client, url, query, at):
+        if 'worker_id=~"1|2"' in query:
+            return [{'metric': {}, 'value': [at, '100']}]
+        raise RuntimeError('chunk 2 instant failed')
+
+    monkeypatch.setattr(cluster_monitoring.prometheus_query, 'query_range', fake_range)
+    monkeypatch.setattr(
+        cluster_monitoring.prometheus_query, 'query_instant', fake_instant
+    )
+
+    result = await cluster_monitoring.collect_cluster_metrics(
+        cluster,
+        workers,
+        window_seconds=int(end_ts - start_ts),
+        start=start_ts,
+        end=end_ts,
+        client=AsyncMock(),
+    )
+
+    vram_used = result.metrics['gpu_memory_used']
+    # Range history (100 + 200 = 300) is preserved, while partial current total (100) is NOT reported.
+    assert vram_used.series[0].points == [(start_ts, 300.0)]
+    assert vram_used.summaries[0].value is None
+    assert vram_used.status == 'stale'
+    assert vram_used.reason == 'no_recent_samples'
