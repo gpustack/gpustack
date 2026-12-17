@@ -587,6 +587,64 @@ async def test_manual_selection_allows_overcommit_for_fewer_gpus_than_required_t
     )
     assert multi_candidates == []
 
+    # Asymmetric profile [0.7, 0.9] (Step-Audio-2) on 1x80 GiB GPU reserves the
+    # conservative max fraction (0.9 = 72 GiB), consistent with vram_utilization.
+    worker_80g = _make_worker(3, "worker-80g", [80 * GiB])
+    step_audio_model = _make_model(
+        "stepfun-ai/Step-Audio-2-mini",
+        [CategoryEnum.LLM],
+        gpu_ids=["worker-80g:cuda:0"],
+    )
+    step_audio_cfg = SimpleNamespace(
+        model_type="step_audio_2",
+        architectures=["StepAudio2ForConditionalGeneration"],
+    )
+    step_sel, step_candidates = await _run_omni_selector(
+        config,
+        step_audio_model,
+        [worker_80g],
+        weight_vram=40 * GiB,
+        pretrained_config=step_audio_cfg,
+    )
+    assert len(step_candidates) == 1
+    assert step_candidates[0].overcommit is True
+    assert step_candidates[0].computed_resource_claim.vram == {0: int(80 * GiB * 0.9)}
+    assert step_candidates[0].computed_resource_claim.vram_utilization == pytest.approx(
+        0.9
+    )
+    assert "requires at least 2 GPU(s)" in step_sel.get_messages()[0]
+
+    # Explicit --stage-overrides sparse devices on 2 GPUs still admits with warning
+    # so the engine can report any runtime error to the operator.
+    sparse_model = _make_model(
+        "Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice",
+        [CategoryEnum.TEXT_TO_SPEECH],
+        backend_parameters=["--omni", '--stage-overrides={"1":{"devices":"2"}}'],
+        gpu_ids=["worker-32g:cuda:0", "worker-32g:cuda:1"],
+    )
+    sparse_sel, sparse_candidates = await _run_omni_selector(
+        config, sparse_model, [worker], weight_vram=6 * GiB
+    )
+    assert len(sparse_candidates) == 1
+    assert sparse_candidates[0].overcommit is True
+    assert sparse_candidates[0].gpu_indexes == [0, 1]
+    assert "requires at least 3 GPU(s)" in sparse_sel.get_messages()[0]
+
+    # Overcommitted >100% single-GPU utilization in manual selection warns & overcommits.
+    over_gmu_model = _make_model(
+        "Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice",
+        [CategoryEnum.TEXT_TO_SPEECH],
+        backend_parameters=["--omni", "--gpu-memory-utilization=0.6"],
+        gpu_ids=["worker-32g:cuda:0"],
+    )
+    over_gmu_sel, over_gmu_candidates = await _run_omni_selector(
+        config, over_gmu_model, [worker], weight_vram=6 * GiB
+    )
+    assert len(over_gmu_candidates) == 1
+    assert over_gmu_candidates[0].overcommit is True
+    assert over_gmu_candidates[0].gpu_indexes == [0]
+    assert "exceeds 100% VRAM utilization" in over_gmu_sel.get_messages()[0]
+
 
 @pytest.mark.asyncio
 async def test_env_vram_claim_preserves_multi_gpu_topology(config):
@@ -1112,7 +1170,7 @@ async def test_dp_replicates_full_weights_while_tp_shards_weights(config):
 
 @pytest.mark.asyncio
 async def test_gpus_per_replica_conflicts_with_explicit_tp_world_size(config):
-    """gpus_per_replica=1 with --tp=2 is rejected in manual and label paths."""
+    """gpus_per_replica=1 with --tp=2 warns & overcommits in manual mode, rejects in label mode."""
     worker = _make_worker(1, "worker-2x32g", [32 * GiB, 32 * GiB])
     params = ["--omni", "--tensor-parallel-size=2"]
 
@@ -1126,7 +1184,9 @@ async def test_gpus_per_replica_conflicts_with_explicit_tp_world_size(config):
     sel_manual, c_manual = await _run_omni_selector(
         config, manual_model, [worker], weight_vram=20 * GiB
     )
-    assert c_manual == []
+    assert len(c_manual) == 1
+    assert c_manual[0].overcommit is True
+    assert c_manual[0].gpu_indexes == [0]
     assert "conflicts with parallelism world size (2)" in sel_manual.get_messages()[0]
 
     label_model = _make_model(
