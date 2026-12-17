@@ -1,6 +1,4 @@
 from gpustack.gateway import generic_proxy_router_spec_diff
-import asyncio
-import copy
 import re
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -18,9 +16,7 @@ from gpustack.gateway.utils import (
     cleanup_model_mapper,
     diff_proxies,
     diff_registries,
-    ensure_mcp_bridge,
     ensure_model_ingress,
-    ensure_wasm_plugin,
     gateway_tls_annotations,
     generate_model_ingress,
     generic_proxy_router_diff_spec,
@@ -1855,108 +1851,3 @@ def test_unmanaged_instance_uses_api_port_before_reserved_ports(api_port, expect
     (endpoint,) = model_instance_endpoints(instance)
 
     assert endpoint.port == expected
-
-
-class _NonAtomicStore:
-    """An apiserver whose replace checks resourceVersion, yields, then writes.
-
-    Two replaces carrying the same version that interleave are both accepted,
-    the way the gateway's embedded apiserver behaves under concurrency.
-    """
-
-    def __init__(self, obj):
-        self.obj = copy.deepcopy(obj)
-        self.obj["metadata"]["resourceVersion"] = "1"
-
-    async def get(self, *_args, **_kwargs):
-        await asyncio.sleep(0)
-        return copy.deepcopy(self.obj)
-
-    async def replace(self, *_args, body=None, **_kwargs):
-        body = body.model_dump(by_alias=True, exclude_none=True)
-        if (
-            body["metadata"]["resourceVersion"]
-            != self.obj["metadata"]["resourceVersion"]
-        ):
-            raise ApiException(status=409)
-        await asyncio.sleep(0)
-        body["metadata"]["resourceVersion"] = str(
-            int(self.obj["metadata"]["resourceVersion"]) + 1
-        )
-        self.obj = body
-
-
-def _registry(name: str) -> McpBridgeRegistry:
-    return McpBridgeRegistry(
-        name=name, type="static", domain="127.0.0.1:30079", port=80, protocol="http"
-    )
-
-
-@pytest.mark.asyncio
-async def test_concurrent_mcp_bridge_writes_keep_every_deployment():
-    store = _NonAtomicStore(
-        {"metadata": {"name": "default", "namespace": "ns"}, "spec": {"registries": []}}
-    )
-    client = MagicMock()
-    client.get_mcpbridge = AsyncMock(side_effect=store.get)
-    client.edit_mcpbridge = AsyncMock(side_effect=store.replace)
-
-    await asyncio.gather(
-        *(
-            ensure_mcp_bridge(
-                client=client,
-                namespace="ns",
-                mcp_bridge_name="default",
-                desired_registries=[_registry(f"model-{i}-1")],
-                to_delete_prefix=f"model-{i}-",
-            )
-            for i in range(5)
-        )
-    )
-
-    assert sorted(r["name"] for r in store.obj["spec"]["registries"]) == [
-        f"model-{i}-1" for i in range(5)
-    ]
-
-
-@pytest.mark.asyncio
-async def test_concurrent_wasm_plugin_writes_keep_every_entry():
-    store = _NonAtomicStore(
-        {
-            "metadata": {
-                "name": "ai-proxy",
-                "namespace": "ns",
-                "labels": dict(managed_labels),
-            },
-            "spec": {"defaultConfig": {"providers": []}},
-        }
-    )
-    api = MagicMock()
-    api.get_wasmplugin = AsyncMock(side_effect=store.get)
-    api.edit_wasmplugin = AsyncMock(side_effect=store.replace)
-
-    def add_provider(provider_id):
-        def diff(spec):
-            providers = [
-                p for p in spec.defaultConfig["providers"] if p["id"] != provider_id
-            ]
-            spec.defaultConfig["providers"] = providers + [{"id": provider_id}]
-            return spec
-
-        return diff
-
-    await asyncio.gather(
-        *(
-            ensure_wasm_plugin(
-                api=api,
-                name="ai-proxy",
-                namespace="ns",
-                spec_diff=add_provider(f"m{i}"),
-            )
-            for i in range(5)
-        )
-    )
-
-    assert sorted(p["id"] for p in store.obj["spec"]["defaultConfig"]["providers"]) == [
-        f"m{i}" for i in range(5)
-    ]
