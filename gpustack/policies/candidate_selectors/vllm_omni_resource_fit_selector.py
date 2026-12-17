@@ -12,9 +12,6 @@ from gpustack.policies.candidate_selectors.base_candidate_selector import (
 from gpustack.policies.candidate_selectors.custom_backend_resource_fit_selector import (
     CustomBackendResourceFitSelector,
 )
-from gpustack.policies.candidate_selectors.vllm_resource_fit_selector import (
-    VLLMResourceFitSelector,
-)
 from gpustack.policies.event_recorder.recorder import EventLevelEnum
 from gpustack.policies.omni_profiles import (
     OmniProfileEntry,
@@ -94,38 +91,51 @@ class VLLMOmniResourceFitSelector(CustomBackendResourceFitSelector):
             resource_view=resource_view,
         )
         declared_args = self._declared_arguments()
-        world_size, _ = VLLMResourceFitSelector.get_world_size_from_backend_parameters(
-            model
-        )
-        parallelism = parse_user_parallelism(declared_args, last_wins=True)
-        if world_size is None and any(
-            v is not None
-            for v in (parallelism.tp, parallelism.pp, parallelism.dp, parallelism.pcp)
-        ):
-            world_size = (
-                (parallelism.tp or 1)
-                * (parallelism.pp or 1)
-                * (parallelism.dp or 1)
-                * (parallelism.pcp or 1)
-            )
+        (
+            world_size,
+            model_shards,
+            weight_replicas,
+        ) = self._parse_explicit_parallelism(declared_args)
         # Flat world_size applies to unmatched open-topology deployments only;
         # explicit DP/PCP weight replication still prevents dividing full-copy
         # weights across replicas even when stage devices are explicitly pinned.
         self._explicit_world_size: Optional[int] = world_size
-        self._explicit_model_shards: Optional[int] = (
-            max(1, (parallelism.tp or 1) * (parallelism.pp or 1))
-            if parallelism.tp is not None or parallelism.pp is not None
-            else None
-        )
-        self._explicit_weight_replicas: int = max(
-            1, (parallelism.dp or 1) * (parallelism.pcp or 1)
-        )
+        self._explicit_model_shards: Optional[int] = model_shards
+        self._explicit_weight_replicas: int = weight_replicas
         self._has_unmodeled_config: bool = has_unmodeled_omni_config(declared_args)
 
         self._omni_profile: Optional[OmniProfileEntry] = None
         self._model_index: Optional[Dict[str, Any]] = None
         self._plans_by_platform: Dict[str, ResolvedOmniMemoryPlan] = {}
         self._default_plan: Optional[ResolvedOmniMemoryPlan] = None
+
+    @staticmethod
+    def _parse_explicit_parallelism(
+        declared_args: List[str],
+    ) -> Tuple[Optional[int], Optional[int], int]:
+        """Parse and validate explicit flat parallelism from combined launch args."""
+        parallelism = parse_user_parallelism(declared_args, last_wins=True)
+        for name, value in (
+            ("tensor-parallel-size", parallelism.tp),
+            ("pipeline-parallel-size", parallelism.pp),
+            ("prefill-context-parallel-size", parallelism.pcp),
+            ("data-parallel-size", parallelism.dp),
+            ("data-parallel-size-local", parallelism.dpl),
+        ):
+            if value is not None and value <= 0:
+                raise ValueError(f"vLLM: --{name} {value} must be positive.")
+
+        has_explicit = any(
+            v is not None
+            for v in (parallelism.tp, parallelism.pp, parallelism.dp, parallelism.pcp)
+        )
+        if not has_explicit:
+            return None, None, 1
+
+        model_shards = (parallelism.tp or 1) * (parallelism.pp or 1)
+        weight_replicas = (parallelism.dp or 1) * (parallelism.pcp or 1)
+        world_size = model_shards * weight_replicas
+        return world_size, model_shards, weight_replicas
 
     async def _load_omni_metadata(self, workers: List[Worker]) -> None:
         self._pretrained_config = None
