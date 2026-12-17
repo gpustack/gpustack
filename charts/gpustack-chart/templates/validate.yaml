@@ -12,6 +12,14 @@ separate change, not here: two such guards currently sit dead at the top of
 {{- fail "Nothing to deploy: set server.enabled and/or worker.enabled to true." }}
 {{- end }}
 
+{{/* The usage-ingest Deployment is a second process writing the same database
+as the server. Without server.externalDatabaseURL the server runs PostgreSQL
+inside its own pod and the ingest pod has nothing it can connect to: it would
+start its own empty database and the server would never see a report. */}}
+{{- if and .Values.server.enabled .Values.server.usageIngest.enabled (not .Values.server.externalDatabaseURL) }}
+{{- fail "server.usageIngest.enabled requires server.externalDatabaseURL: the ingest Deployment is a separate pod and cannot reach the PostgreSQL the server runs inside its own pod." }}
+{{- end }}
+
 {{/*
 A worker install with no DaemonSet to render. The CPU DaemonSet is the one that
 covers the nodes no GPU runtime claims, so switching it off without naming a

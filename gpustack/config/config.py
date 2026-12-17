@@ -17,7 +17,7 @@ from gpustack_runtime.detector import (
     available_manufacturers,
     available_backends,
 )
-from pydantic import BaseModel, ConfigDict, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from gpustack.utils import validators
 from gpustack.schemas.workers import (
@@ -129,6 +129,9 @@ class Config(WorkerConfig, BaseSettings):
         port: Port to bind the server to. Default is 80.
         tls_port: Port to bind the TLS server to. Default is 443.
         api_port: Port to bind the gpustack API server to. Default is 30080.
+        usage_ingest_port: Port to bind the gateway usage-ingest service to. Default is 30081.
+        usage_ingest_address: host:port of an ingest service running outside this host; unset uses loopback with the embedded gateway.
+        disable_usage_ingest: Serve gateway usage reports from the API server instead of the usage-ingest service.
         advertise_address: The address to expose for external access. Auto-detected by default.
         debug: Enable debug mode.
         data_dir: Directory to store data. Default is OS specific.
@@ -218,6 +221,37 @@ class Config(WorkerConfig, BaseSettings):
     # The api_port is used in gpustack server/worker serving API requests.
     api_port: Optional[int] = 30080
     proxy_port: Optional[int] = 30079
+    # Loopback port of the usage-ingest service, the process that receives the
+    # embedded gateway's per-request usage reports so metering runs on its own
+    # core instead of the server's event loop. The API server keeps serving the
+    # same route for other gateway modes and as a fallback.
+    usage_ingest_port: int = Field(default=30081, gt=0, le=65535)
+    # Where the gateway should send usage reports when the ingest service does
+    # not run on this host's loopback: ``host:port`` of a separate deployment.
+    # Unset means loopback (embedded gateway) or no ingest service at all.
+    usage_ingest_address: Optional[str] = None
+
+    @field_validator("usage_ingest_address")
+    @classmethod
+    def _validate_usage_ingest_address(cls, value: Optional[str]) -> Optional[str]:
+        """A malformed address would otherwise build a registry every report
+        fails to dispatch against, with nothing pointing at the setting."""
+        if value is None:
+            return value
+        value = value.strip()
+        parsed = urlparse("//" + value)
+        try:
+            port = parsed.port
+        except ValueError:
+            port = None
+        if not parsed.hostname or port is None or any(c.isspace() for c in value):
+            raise ValueError(
+                f"usage_ingest_address must be 'host:port' (IPv6 in brackets), got: {value!r}"
+            )
+        return value
+
+    # Keep usage reports on the API server instead of the usage-ingest service.
+    disable_usage_ingest: bool = False
     database_port: Optional[int] = 5432
     database_url: Optional[str] = None
     # Redis URL for features that need shared, fast state (the LB
@@ -1008,6 +1042,26 @@ class Config(WorkerConfig, BaseSettings):
             return self.ServerRole.BOTH
         else:
             return self.ServerRole.SERVER
+
+    def usage_ingest_enabled(self) -> bool:
+        """Whether the usage-ingest service receives the gateway's usage reports.
+
+        It exists to take the gateway's per-request reports off the server's
+        event loop. The embedded gateway reports to a sibling process on
+        loopback; any other deployment names where its ingest service lives
+        with ``usage_ingest_address``, and without either the API port serves.
+        """
+        if self.disable_usage_ingest:
+            return False
+        if self.server_role() not in [Config.ServerRole.SERVER, Config.ServerRole.BOTH]:
+            return False
+        return self.gateway_mode == GatewayModeEnum.embedded or bool(
+            self.usage_ingest_address
+        )
+
+    def usage_ingest_endpoint(self) -> str:
+        """``host:port`` the gateway reports usage to."""
+        return self.usage_ingest_address or f"127.0.0.1:{self.usage_ingest_port}"
 
     def _is_both_role(self) -> bool:
         """

@@ -87,6 +87,9 @@ observability_services = S6Services(
     S6Service("prometheus", ["builtin_prometheus_port"]),
     support_pipeline=True,
 )
+usage_ingest_services = S6Services(
+    S6Service("usage-ingest", ["usage_ingest_port"]),
+)
 
 
 def all_services() -> List[str]:
@@ -95,6 +98,7 @@ def all_services() -> List[str]:
         *postgres_services.all_services(),
         *migration_services.all_services(),
         *observability_services.all_services(),
+        *usage_ingest_services.all_services(),
     ]
 
 
