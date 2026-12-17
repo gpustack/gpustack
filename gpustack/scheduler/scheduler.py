@@ -59,6 +59,7 @@ from gpustack.policies.candidate_selectors.custom_backend_resource_fit_selector 
 )
 from gpustack.policies.omni_profiles import (
     declared_omni_arguments,
+    parse_explicit_omni_parallelism,
     should_skip_auto_omni_tp,
 )
 from gpustack.policies.utils import (
@@ -2540,7 +2541,12 @@ def model_gpus_per_replica(
             return max(1, len(selector.gpu_ids) // replicas)
         return None
     if not should_skip_gpu_count_check(model, backend_family=family):
-        width = _backend_world_size(model, family)
+        if is_vllm_omni and model.backend:
+            width, _, _ = parse_explicit_omni_parallelism(
+                declared_omni_arguments(model)
+            )
+        else:
+            width = _backend_world_size(model, family)
         if width and width > 0:
             return width
     if selector and selector.gpu_ids:
