@@ -113,6 +113,38 @@ def test_vllm_034_model_categories(architecture, category, multimodal):
 
 
 @pytest.mark.parametrize(
+    "architecture,category,multimodal",
+    [
+        ("MiniCPM5MoEForCausalLM", CategoryEnum.LLM, False),
+        ("NemotronLabsDiffusionForCausalLM", CategoryEnum.LLM, False),
+        ("NemotronLabsDiffusionModel", CategoryEnum.LLM, False),
+        ("ModernBertDecoderForCausalLM", CategoryEnum.LLM, False),
+        ("YoutuForCausalLM", CategoryEnum.LLM, False),
+        ("GteForSequenceClassification", CategoryEnum.RERANKER, False),
+        ("ShieldGemma2ForImageClassification", CategoryEnum.RERANKER, False),
+        ("GraniteDoclingForConditionalGeneration", CategoryEnum.LLM, True),
+        ("HYV4VLForConditionalGeneration", CategoryEnum.LLM, True),
+        ("Inkling2ForConditionalGeneration", CategoryEnum.LLM, True),
+        ("Inkling2LoopForConditionalGeneration", CategoryEnum.LLM, True),
+        ("Lfm3OmniForConditionalGeneration", CategoryEnum.LLM, True),
+        ("Nemotron4ForConditionalGeneration", CategoryEnum.LLM, True),
+        ("Qwen2_5OmniThinkerForConditionalGeneration", CategoryEnum.LLM, True),
+        ("Qwen3OmniMoeThinkerForConditionalGeneration", CategoryEnum.LLM, True),
+        ("Qwen3_5ForSlotDecision", CategoryEnum.LLM, True),
+        ("OmniASRForConditionalGeneration", CategoryEnum.SPEECH_TO_TEXT, False),
+        (
+            "TransformersMultiModalForTranscription",
+            CategoryEnum.SPEECH_TO_TEXT,
+            False,
+        ),
+    ],
+)
+def test_vllm_035_model_categories(architecture, category, multimodal):
+    assert detect_model_type([architecture]) == category
+    assert is_multimodal_model([architecture]) is multimodal
+
+
+@pytest.mark.parametrize(
     "architecture,multimodal",
     [
         ("DeepseekV41ForCausalLM", True),
@@ -160,6 +192,10 @@ def test_catalog_model_classification(architecture, multimodal):
         "DSparkMiniMaxDraftModel",
         "MistralLarge4DSparkModel",
         "Nemotron3_5TranscribeMTPModel",
+        "DSpineDraftModel",
+        "HYV4DFlyModel",
+        "Inkling2DSparkModel",
+        "NemotronShortcutMTPModel",
     ],
 )
 def test_draft_architectures_are_not_standalone_models(architecture):

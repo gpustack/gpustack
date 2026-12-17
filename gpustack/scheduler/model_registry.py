@@ -1,4 +1,4 @@
-# Synced with https://github.com/vllm-project/vllm/blob/v0.34.0/vllm/model_executor/models/registry.py
+# Synced with https://github.com/vllm-project/vllm/blob/v0.35.0/vllm/model_executor/models/registry.py
 # Update these when the builtin vLLM is updated
 # NOTE: entries are only added/renamed here, never removed, so that older vLLM
 # versions and other backends (SGLang, Ascend MindIE) keep recognizing them.
@@ -107,6 +107,7 @@ _TEXT_GENERATION_MODELS = [
     "MellumForCausalLM",
     "MiniCPMForCausalLM",
     "MiniCPM3ForCausalLM",
+    "MiniCPM5MoEForCausalLM",
     "MiniMaxForCausalLM",
     "MiniMaxText01ForCausalLM",
     "MiniMaxM1ForCausalLM",
@@ -124,6 +125,8 @@ _TEXT_GENERATION_MODELS = [
     "NemotronForCausalLM",
     "NemotronHForCausalLM",
     "NemotronHPuzzleForCausalLM",
+    "NemotronLabsDiffusionForCausalLM",
+    "NemotronLabsDiffusionModel",
     "OlmoForCausalLM",
     "Olmo2ForCausalLM",
     "Olmo3ForCausalLM",
@@ -272,6 +275,7 @@ _CROSS_ENCODER_MODELS = [
     "ClefOmniForJointSchema",
     "D3ForSequenceClassification",
     "GteNewForSequenceClassification",
+    "GteForSequenceClassification",
     "RobertaForSequenceClassification",
     "RobertaForTokenClassification",
     "XLMRobertaForSequenceClassification",
@@ -288,6 +292,7 @@ _CROSS_ENCODER_MODELS = [
     "Qwen3ASRForcedAlignerForTokenClassification",
     "OpenAIPrivacyFilterForTokenClassification",
     "JinaForRanking",
+    "ShieldGemma2ForImageClassification",
 ]
 
 _MULTIMODAL_MODELS = [
@@ -350,6 +355,7 @@ _MULTIMODAL_MODELS = [
     "LightOnOCRForConditionalGeneration",
     "Lfm2VlForConditionalGeneration",
     "Lfm3AudioForConditionalGeneration",
+    "Lfm3OmniForConditionalGeneration",
     "Lfm3VlForConditionalGeneration",
     "Llama_Nemotron_Nano_VL",
     "Llama4ForConditionalGeneration",
@@ -387,14 +393,18 @@ _MULTIMODAL_MODELS = [
     "Qwen2AudioForConditionalGeneration",
     "Qwen2_5OmniModel",
     "Qwen2_5OmniForConditionalGeneration",
+    "Qwen2_5OmniThinkerForConditionalGeneration",
     "Qwen3OmniMoeForConditionalGeneration",
+    "Qwen3OmniMoeThinkerForConditionalGeneration",
     "Qwen3VLForConditionalGeneration",
     "Qwen3VLMoeForConditionalGeneration",
     "Qwen3_5ForConditionalGeneration",
     "Qwen3_5MoeForConditionalGeneration",
+    "Qwen3_5ForSlotDecision",
     "Qwen4ExpForConditionalGeneration",
     "Qwen4MoeForConditionalGeneration",
     "HYV4FlashVLForConditionalGeneration",
+    "HYV4VLForConditionalGeneration",
     "UltravoxModel",
     "SkyworkR1VChatModel",
     "Step3VLForConditionalGeneration",
@@ -417,8 +427,11 @@ _MULTIMODAL_MODELS = [
     "Gemma4UnifiedForConditionalGeneration",
     "DiffusionGemmaForBlockDiffusion",
     "Granite4VisionForConditionalGeneration",
+    "GraniteDoclingForConditionalGeneration",
     "Moondream3ForCausalLM",
     "HfMoondream",
+    "Inkling2ForConditionalGeneration",
+    "Inkling2LoopForConditionalGeneration",
     "InternS2PreviewForConditionalGeneration",
     "MiMoV2OmniForCausalLM",
     "MiniCPMV4_6ForConditionalGeneration",
@@ -428,6 +441,7 @@ _MULTIMODAL_MODELS = [
     "NemotronH_Nano_Omni_Reasoning_V3",
     "NemotronH_Super_Omni_Reasoning_V3",
     "NemotronH_Omni_Reasoning_V3",
+    "Nemotron4ForConditionalGeneration",
     "OpenCUAForConditionalGeneration",
     "OpenVLAForActionPrediction",
     "Phi4ForCausalLMV",
@@ -449,6 +463,7 @@ _SPEECH_TO_TEXT_MODELS = [
     "CohereAsrForConditionalGeneration",
     "FireRedLIDForConditionalGeneration",
     "VibeVoiceAsrForConditionalGeneration",
+    "OmniASRForConditionalGeneration",
     "CanaryForConditionalGeneration",
     "MingV3ASRForConditionalGeneration",
     "Nemotron3_5TranscribeForConditionalGeneration",
@@ -461,9 +476,11 @@ _TEXT_TO_SPEECH_MODELS = [
 _TRANSFORMERS_SUPPORTED_MODELS = [
     # Text generation models
     "Kolibri1ForCausalLM",
+    "ModernBertDecoderForCausalLM",
     "NanbeigeForCausalLM",
     "SmolLM3ForCausalLM",
     "VaultGemmaForCausalLM",
+    "YoutuForCausalLM",
     # Multimodal models
     "Emu3ForConditionalGeneration",
 ]
@@ -493,6 +510,10 @@ _TRANSFORMERS_BACKEND_CROSS_ENCODER_MODELS = [
     "TransformersMultiModalForSequenceClassification",
 ]
 
+_TRANSFORMERS_BACKEND_SPEECH_TO_TEXT_MODELS = [
+    "TransformersMultiModalForTranscription",
+]
+
 _LLM_MODELS = (
     _TEXT_GENERATION_MODELS
     + _MULTIMODAL_MODELS
@@ -504,6 +525,10 @@ _LLM_MODELS = (
 _EMBEDDING_MODELS = _EMBEDDING_MODELS + _TRANSFORMERS_BACKEND_EMBEDDING_MODELS
 
 _RERANKER_MODELS = _CROSS_ENCODER_MODELS + _TRANSFORMERS_BACKEND_CROSS_ENCODER_MODELS
+
+_SPEECH_TO_TEXT_MODELS = (
+    _SPEECH_TO_TEXT_MODELS + _TRANSFORMERS_BACKEND_SPEECH_TO_TEXT_MODELS
+)
 
 
 def detect_model_type(architectures: List[str]) -> CategoryEnum:
