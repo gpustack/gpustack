@@ -934,3 +934,118 @@ def test_narrow_worker_gpus_prefers_strict_intersection_then_index_fallback():
 
     fallback = evaluator._narrow_worker_gpus(worker, [2], "cuda")
     assert [(g.type, g.index) for g in fallback.status.gpu_devices] == [("rocm", 2)]
+
+
+@pytest.mark.asyncio
+async def test_resolve_placed_launch_extra_args_handles_unclosed_quote():
+    """Malformed draft run_command quotes must not crash model evaluation."""
+    model = _model(_local(), backend_version="0.34.0")
+    model.run_command = 'vllm serve "{{model_path}}'
+
+    assert await evaluator._resolve_placed_launch_extra_args(None, model) is None
+
+
+@pytest.mark.asyncio
+async def test_resolve_placed_launch_extra_args_scoped_and_worker_aligned(monkeypatch):
+    """Backend lookup must stay scoped to Platform + effective owner, fall back
+    to default_entrypoint, and skip version_config.run_command on built-in or
+    custom-image deployments."""
+    from unittest.mock import AsyncMock, MagicMock
+    from gpustack.schemas.inference_backend import (
+        InferenceBackend,
+        VersionConfig,
+        VersionConfigDict,
+    )
+
+    platform_backend = InferenceBackend(
+        backend_name="vLLM",
+        owner_principal_id=None,
+        default_entrypoint="vllm serve --no-enable-prefix-caching",
+        version_configs=VersionConfigDict(
+            root={
+                "0.34.0": VersionConfig(
+                    built_in_frameworks=["cuda"],
+                    run_command="vllm serve --pipeline-parallel-size 4",
+                ),
+                "custom-v1": VersionConfig(
+                    image_name="example/vllm:custom",
+                    run_command="vllm serve --pipeline-parallel-size 2",
+                ),
+            }
+        ),
+    )
+    owner_backend = InferenceBackend(
+        backend_name="vLLM",
+        owner_principal_id=OWNER,
+        default_entrypoint="vllm serve --enable-prefix-caching",
+        version_configs=VersionConfigDict(root={}),
+    )
+    other_org_backend = InferenceBackend(
+        backend_name="vLLM",
+        owner_principal_id=999,
+        default_entrypoint="vllm serve --no-enable-prefix-caching",
+        version_configs=VersionConfigDict(root={}),
+    )
+
+    captured_calls = []
+
+    async def fake_all_by_fields(session, fields=None, extra_conditions=None, **_):
+        captured_calls.append((fields, extra_conditions))
+        # Simulate DB returning only rows matching Platform + OWNER (not 999).
+        return [platform_backend, owner_backend]
+
+    monkeypatch.setattr(
+        InferenceBackend, "all_by_fields", AsyncMock(side_effect=fake_all_by_fields)
+    )
+    assert other_org_backend.owner_principal_id == 999
+
+    # Built-in version_config skips version_config.run_command, and owner row's
+    # default_entrypoint overrides platform row's default_entrypoint.
+    builtin_model = _model(_local(), backend_version="0.34.0")
+    args = await evaluator._resolve_placed_launch_extra_args(MagicMock(), builtin_model)
+    assert args == ["vllm", "serve", "--enable-prefix-caching"]
+    assert captured_calls and captured_calls[-1][1]
+
+    # Custom-version (non-built-in) uses version_config.run_command unless a
+    # custom image_name is set on the model.
+    custom_ver_model = _model(_local(), backend_version="custom-v1")
+    args_custom = await evaluator._resolve_placed_launch_extra_args(
+        MagicMock(), custom_ver_model
+    )
+    assert "--pipeline-parallel-size" in args_custom
+
+    custom_img_model = _model(_local(), backend_version="custom-v1")
+    custom_img_model.image_name = "myrepo/vllm:latest"
+    args_img = await evaluator._resolve_placed_launch_extra_args(
+        MagicMock(), custom_img_model
+    )
+    assert "--pipeline-parallel-size" not in args_img
+
+
+@pytest.mark.asyncio
+async def test_evaluate_environment_checks_vllm_role_under_non_vllm_top_level():
+    """A mixed-engine PD deployment whose top-level backend is not vLLM still
+    validates a vLLM role's local extended KV cache."""
+    from gpustack.schemas.models import RoleSpec
+
+    model = ModelSpec(
+        source=SourceEnum.HUGGING_FACE,
+        huggingface_repo_id="Qwen/Qwen3.5-0.8B",
+        backend=BackendEnum.SGLANG,
+        roles=[
+            RoleSpec(
+                name="prefill",
+                backend=BackendEnum.VLLM,
+                backend_version="0.34.0",
+                backend_parameters=["--no-enable-prefix-caching"],
+                extended_kv_cache=_local(),
+            ),
+            RoleSpec(name="decode"),
+        ],
+    )
+
+    worker = _worker("nvidia")
+    worker.status.gpu_devices[0].compute_capability = "8.0"
+    compatible, messages = await evaluator.evaluate_environment(model, [worker])
+    assert not compatible
+    assert "prefix caching" in messages[0]
