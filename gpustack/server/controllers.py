@@ -2464,6 +2464,10 @@ async def model_spec_digest(
         if independent_backends and field in ROLE_BACKEND_FIELDS:
             continue
         value = getattr(model, field, None)
+        if field == "volume_mounts" and not value:
+            # Omit unset/empty volume_mounts so existing deployments keep an
+            # identical spec_digest on upgrade.
+            continue
         if field == "backend_version" and backend_version is not _UNSET:
             value = backend_version
         if field == "roles":

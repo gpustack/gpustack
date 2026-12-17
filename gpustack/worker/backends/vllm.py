@@ -14,6 +14,7 @@ from gpustack_runtime.deployer import (
     WorkloadPlan,
     create_workload,
     ContainerMount,
+    ContainerMountModeEnum,
     ContainerPort,
     ContainerRestartPolicyEnum,
     ContainerFile,
@@ -398,12 +399,21 @@ class VLLMServer(InferenceServer):
         # ray-head sidecar is required.
         sidecar_container = None
         if deployment_metadata.distributed_leader and executor_backend == "ray":
-            run_container.mounts.append(
-                ContainerMount(
-                    path="/tmp",
-                    volume="tmp-volume",
-                ),
+            existing_tmp = next(
+                (m for m in run_container.mounts if m.path.rstrip("/") == "/tmp"),
+                None,
             )
+            if existing_tmp is None:
+                run_container.mounts.append(
+                    ContainerMount(
+                        path="/tmp",
+                        volume="tmp-volume",
+                    ),
+                )
+            elif existing_tmp.mode == ContainerMountModeEnum.ROX:
+                raise ValueError(
+                    "Distributed Ray vLLM deployments require a writable '/tmp' mount."
+                )
 
             ray_command, ray_command_args, ray_ports = self._build_ray_configuration(
                 is_leader=True,
