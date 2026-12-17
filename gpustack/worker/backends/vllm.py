@@ -469,9 +469,21 @@ class VLLMServer(InferenceServer):
             f"{os.linesep.join(f'{k}={v}' for k, v in sorted(sanitize_env(env).items()))}"
         )
 
+        # The ray-head sidecar keeps the raylet outside the driver
+        # container's PID namespace, and ray >= 2.55
+        # (ray-project/ray#61029) resolves the driver's node by scanning
+        # locally visible raylet processes. Always request the shared PID
+        # namespace when the sidecar exists: the runtime prefers a resolved
+        # host_pid (explicit, or the Ascend A5 derivation) over this field,
+        # so A5 keeps the host namespace its CPU binding needs, while every
+        # other backend joins the pause container's shared namespace and
+        # the driver's scan sees the sidecar's raylet.
+        pid_shared = bool(sidecar_container)
+
         workload_plan = WorkloadPlan(
             name=deployment_metadata.name,
             host_network=True,
+            pid_shared=pid_shared,
             # Host IPC only when a shared cache service is attached: its
             # CUDA-IPC transfer path imports the engine's KV buffers by IPC
             # handle. Everything else keeps the private /dev/shm sized by
