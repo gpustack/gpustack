@@ -1809,3 +1809,79 @@ async def test_list_backend_configs_skips_worker_with_unreported_gpu_devices(
     response = await ib_route.list_backend_configs(MagicMock(), None)
     assert [v.version for v in response.items[0].versions] == ["v-cuda", "v-cpu"]
     assert response.items[0].default_version == "v-cuda"
+
+
+@pytest.mark.asyncio
+async def test_list_backend_configs_skips_untyped_gpu_devices(monkeypatch):
+    """GPU device entries with empty or whitespace-only types do not establish
+    a CPU-only inventory and must not hide GPU-specific configured versions."""
+    custom_backend = InferenceBackend(
+        id=103,
+        backend_name="my-untyped-gpu-backend",
+        is_built_in=False,
+        enabled=True,
+        backend_source=BackendSourceEnum.CUSTOM,
+        default_version="v-cuda",
+        version_configs=VersionConfigDict(
+            root={
+                "v-cuda": VersionConfig(
+                    image_name="custom/cuda:1", custom_framework="cuda"
+                ),
+                "v-cpu": VersionConfig(
+                    image_name="custom/cpu:1", custom_framework="cpu"
+                ),
+            }
+        ),
+    )
+    monkeypatch.setattr(
+        ib_route,
+        "_fetch_visible_backend_rows",
+        AsyncMock(return_value=[custom_backend]),
+    )
+    monkeypatch.setattr(RunnerOverrideEntry, "all", AsyncMock(return_value=[]))
+    monkeypatch.setattr(
+        Worker,
+        "all_by_fields",
+        AsyncMock(return_value=[_worker_with_gpu_types("", "   ")]),
+    )
+
+    response = await ib_route.list_backend_configs(MagicMock(), None)
+    assert [v.version for v in response.items[0].versions] == ["v-cuda", "v-cpu"]
+    assert response.items[0].default_version == "v-cuda"
+
+
+@pytest.mark.asyncio
+async def test_list_backend_configs_clears_default_when_all_versions_filtered(
+    monkeypatch,
+):
+    """When every configured version of a custom/community backend is filtered
+    out by cluster GPU types, versions is empty and default_version is None."""
+    community = InferenceBackend(
+        id=104,
+        backend_name="rocm-only-community",
+        is_built_in=False,
+        enabled=True,
+        backend_source=BackendSourceEnum.COMMUNITY,
+        default_version="v-rocm",
+        version_configs=VersionConfigDict(
+            root={
+                "v-rocm": VersionConfig(image_name="img:rocm", custom_framework="rocm"),
+                "v-cann": VersionConfig(
+                    image_name="img:cann", built_in_frameworks=["cann"]
+                ),
+            }
+        ),
+    )
+    monkeypatch.setattr(
+        ib_route, "_fetch_visible_backend_rows", AsyncMock(return_value=[community])
+    )
+    monkeypatch.setattr(RunnerOverrideEntry, "all", AsyncMock(return_value=[]))
+    monkeypatch.setattr(
+        Worker,
+        "all_by_fields",
+        AsyncMock(return_value=[_worker_with_gpu_types("cuda")]),
+    )
+
+    response = await ib_route.list_backend_configs(MagicMock(), None)
+    assert response.items[0].versions == []
+    assert response.items[0].default_version is None

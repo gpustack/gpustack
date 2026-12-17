@@ -395,10 +395,11 @@ def _collect_worker_gpu_types(workers: List[Worker]) -> Optional[Set[str]]:
         if status is None or status.gpu_devices is None:
             continue
         if status.gpu_devices:
-            has_reported_inventory = True
             for gpu in status.gpu_devices:
-                if gpu.type:
-                    gpu_types.add(gpu.type.strip().lower())
+                gpu_type = (gpu.type or "").strip().lower()
+                if gpu_type:
+                    has_reported_inventory = True
+                    gpu_types.add(gpu_type)
             continue
         state = getattr(worker, "state", None)
         if isinstance(state, WorkerStateEnum) and state.is_provisioning:
@@ -653,6 +654,12 @@ async def list_backend_configs(  # noqa: C901
         worker_gpu_types = _collect_worker_gpu_types(workers)
 
         for backend in grouped.values():
+            if (
+                not backend.is_built_in
+                and backend.backend_source == BackendSourceEnum.COMMUNITY
+                and not backend.enabled
+            ):
+                continue
             effective_version_configs = backend.version_configs
             root_configs = (
                 effective_version_configs.root if effective_version_configs else None
@@ -733,11 +740,6 @@ async def list_backend_configs(  # noqa: C901
                     common_parameters=backend.common_parameters,
                 )
             else:
-                if (
-                    backend.backend_source == BackendSourceEnum.COMMUNITY
-                    and not backend.enabled
-                ):
-                    continue
                 effective_default_version = _resolve_default_version(
                     backend,
                     root_configs,
