@@ -334,8 +334,46 @@ async def test_collect_cluster_metrics_omits_partial_current_when_chunk_instant_
     )
 
     vram_used = result.metrics['gpu_memory_used']
-    # Range history (100 + 200 = 300) is preserved, while partial current total (100) is NOT reported.
+    # Range history (100 + 200 = 300) is preserved, while partial current total
+    # (100) is NOT reported.
     assert vram_used.series[0].points == [(start_ts, 300.0)]
     assert vram_used.summaries[0].value is None
     assert vram_used.status == 'stale'
     assert vram_used.reason == 'no_recent_samples'
+
+
+@pytest.mark.asyncio
+async def test_collect_cluster_metrics_requires_final_slot_on_aligned_range(
+    monkeypatch,
+):
+    cluster = SimpleNamespace(id=15, name='aligned-stale-tail')
+    workers = [_worker(1, gpus=1)]
+    monkeypatch.setattr(
+        cluster_monitoring.prometheus_query,
+        'prometheus_url',
+        lambda: 'http://prom.local',
+    )
+
+    async def fake_range(client, url, query, start, end, step):
+        # Last scrape was at end - 180s: PromQL freshness (120s) still admits
+        # the evaluation slot at end - 60s, but leaves the final slot (end) empty.
+        return [{'metric': {}, 'values': [[end - 60, '55']]}]
+
+    async def fail_instant(*args, **kwargs):
+        raise AssertionError('query_instant should not run on an aligned 1h grid')
+
+    monkeypatch.setattr(cluster_monitoring.prometheus_query, 'query_range', fake_range)
+    monkeypatch.setattr(
+        cluster_monitoring.prometheus_query, 'query_instant', fail_instant
+    )
+
+    result = await cluster_monitoring.collect_cluster_metrics(
+        cluster, workers, window_seconds=3600, client=AsyncMock()
+    )
+
+    for key in ('gpu_utilization', 'gpu_memory_used', 'host_cpu', 'host_memory_used'):
+        metric = result.metrics[key]
+        assert metric.status == 'stale'
+        assert metric.reason == 'no_recent_samples'
+        assert all(summary.value is None for summary in metric.summaries)
+        assert len(metric.series[0].points) == 1

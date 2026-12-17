@@ -202,19 +202,18 @@ def _extract_scalar_points(
     return out
 
 
-def _hardware_freshness_seconds() -> float:
-    return float(
-        query_config.get_query_config().time_windows.hardware.freshness_seconds
-    )
+_ENDPOINT_TOLERANCE_SECONDS = 0.01
 
 
-def _needs_endpoint_query(
-    start: float, end: float, step: int, freshness: float
-) -> bool:
+def _needs_endpoint_query(start: float, end: float, step: int) -> bool:
+    """Return True when the query_range grid does not land on ``end``."""
     if step <= 0 or end <= start:
         return False
-    last_grid_ts = start + math.floor((end - start) / step) * step
-    return (end - last_grid_ts) > freshness
+    start_ms = round(start * 1000)
+    end_ms = round(end * 1000)
+    step_ms = step * 1000
+    last_grid_ms = start_ms + ((end_ms - start_ms) // step_ms) * step_ms
+    return end_ms > last_grid_ms
 
 
 async def _gather_strict(coros: Sequence):
@@ -237,7 +236,7 @@ async def _run_promql_range(
     end: float,
     step: int,
     semaphore: asyncio.Semaphore,
-    freshness: float,
+    endpoint_needed: bool,
 ) -> Tuple[List[dict], Optional[List[dict]]]:
     async def run_range() -> List[dict]:
         async with semaphore:
@@ -245,7 +244,7 @@ async def _run_promql_range(
                 client, url, expression, start, end, step
             )
 
-    if not _needs_endpoint_query(start, end, step, freshness):
+    if not endpoint_needed:
         return await run_range(), []
 
     async def run_instant_safe() -> Optional[List[dict]]:
@@ -282,13 +281,12 @@ def _extract_instant_value(
     return None
 
 
-def _latest_recent_value(
-    series_map: Dict[float, float], end: float, freshness: float
-) -> Optional[float]:
+def _endpoint_value(series_map: Dict[float, float], end: float) -> Optional[float]:
+    """Return the value at the final evaluation slot ``end``, if present."""
     if not series_map:
         return None
     latest_ts = max(series_map)
-    if end - latest_ts > freshness:
+    if abs(end - latest_ts) > _ENDPOINT_TOLERANCE_SECONDS:
         return None
     return series_map[latest_ts]
 
@@ -352,7 +350,6 @@ async def _eval_multi_chunk_avg_max(
     client: aiohttp.ClientSession,
     url: str,
     semaphore: asyncio.Semaphore,
-    freshness: float,
     endpoint_needed: bool,
     *,
     not_before: Optional[float] = None,
@@ -367,7 +364,14 @@ async def _eval_multi_chunk_avg_max(
         return await _gather_strict(
             [
                 _run_promql_range(
-                    client, url, f'sum({base})', start, end, step, semaphore, freshness
+                    client,
+                    url,
+                    f'sum({base})',
+                    start,
+                    end,
+                    step,
+                    semaphore,
+                    endpoint_needed,
                 ),
                 _run_promql_range(
                     client,
@@ -377,10 +381,17 @@ async def _eval_multi_chunk_avg_max(
                     end,
                     step,
                     semaphore,
-                    freshness,
+                    endpoint_needed,
                 ),
                 _run_promql_range(
-                    client, url, f'max({base})', start, end, step, semaphore, freshness
+                    client,
+                    url,
+                    f'max({base})',
+                    start,
+                    end,
+                    step,
+                    semaphore,
+                    endpoint_needed,
                 ),
             ]
         )
@@ -411,8 +422,8 @@ async def _eval_multi_chunk_avg_max(
     if endpoint_needed:
         avg_cur, max_cur = _combine_chunk_instant_avg_max(chunk_results, bounds)
     else:
-        avg_cur = _latest_recent_value(avg_map, end, freshness)
-        max_cur = _latest_recent_value(max_map, end, freshness)
+        avg_cur = _endpoint_value(avg_map, end)
+        max_cur = _endpoint_value(max_map, end)
     return avg_map, max_map, avg_cur, max_cur
 
 
@@ -434,8 +445,7 @@ async def _query_avg_max_metric(
     not_before: Optional[float] = None,
 ) -> ClusterMetric:
     try:
-        freshness = _hardware_freshness_seconds()
-        endpoint_needed = _needs_endpoint_query(start, end, step, freshness)
+        endpoint_needed = _needs_endpoint_query(start, end, step)
         if len(chunks) == 1:
             base = _entity_expression(
                 key, mode, is_gpu, chunks[0], not_before=not_before
@@ -450,7 +460,7 @@ async def _query_avg_max_metric(
                         end,
                         step,
                         semaphore,
-                        freshness,
+                        endpoint_needed,
                     ),
                     _run_promql_range(
                         client,
@@ -460,7 +470,7 @@ async def _query_avg_max_metric(
                         end,
                         step,
                         semaphore,
-                        freshness,
+                        endpoint_needed,
                     ),
                 ]
             )
@@ -469,12 +479,12 @@ async def _query_avg_max_metric(
             avg_cur = (
                 _extract_instant_value(avg_inst, bounds)
                 if endpoint_needed
-                else _latest_recent_value(avg_map, end, freshness)
+                else _endpoint_value(avg_map, end)
             )
             max_cur = (
                 _extract_instant_value(max_inst, bounds)
                 if endpoint_needed
-                else _latest_recent_value(max_map, end, freshness)
+                else _endpoint_value(max_map, end)
             )
         else:
             avg_map, max_map, avg_cur, max_cur = await _eval_multi_chunk_avg_max(
@@ -489,7 +499,6 @@ async def _query_avg_max_metric(
                 client,
                 url,
                 semaphore,
-                freshness,
                 endpoint_needed,
                 not_before=not_before,
             )
@@ -545,13 +554,19 @@ async def _query_sum_metric(
     not_before: Optional[float] = None,
 ) -> ClusterMetric:
     try:
-        freshness = _hardware_freshness_seconds()
-        endpoint_needed = _needs_endpoint_query(start, end, step, freshness)
+        endpoint_needed = _needs_endpoint_query(start, end, step)
 
         async def eval_chunk(chunk: Sequence[Dict[str, str]]):
             base = _entity_expression(key, mode, is_gpu, chunk, not_before=not_before)
             return await _run_promql_range(
-                client, url, f'sum({base})', start, end, step, semaphore, freshness
+                client,
+                url,
+                f'sum({base})',
+                start,
+                end,
+                step,
+                semaphore,
+                endpoint_needed,
             )
 
         chunk_results = await _gather_strict([eval_chunk(c) for c in chunks])
@@ -572,7 +587,7 @@ async def _query_sum_metric(
         cur_total = (
             (None if inst_failed else cur_inst_total)
             if endpoint_needed
-            else _latest_recent_value(sum_map, end, freshness)
+            else _endpoint_value(sum_map, end)
         )
         points = sorted(sum_map.items())
         has_history = bool(points)
