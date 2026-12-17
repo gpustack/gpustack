@@ -1405,7 +1405,10 @@ async def test_set_model_gpus_per_replica_clamps_single_replica_manual_overcommi
     assert cands[0].gpu_indexes == [0, 1]
     assert "conflicts with parallelism world size (4)" in sel.get_messages()[0]
 
-    # Omitted backend (backend=None) still derives world_size=4 instead of 8.
+    # Omitted backend (backend=None) still derives world_size=4 instead of 8
+    # and routes through VLLMOmniResourceFitSelector in build_candidate_selector.
+    from gpustack.scheduler.scheduler import build_candidate_selector
+
     omitted_backend_model = _make_model(
         "black-forest-labs/FLUX.2-dev",
         [CategoryEnum.IMAGE],
@@ -1419,6 +1422,22 @@ async def test_set_model_gpus_per_replica_clamps_single_replica_manual_overcommi
     )
     set_model_gpus_per_replica(omitted_backend_model, backend_family=BackendEnum.VLLM)
     assert omitted_backend_model.gpu_selector.gpus_per_replica == 4
+    built_omni = build_candidate_selector(
+        config, omitted_backend_model, [], resource_view=ResourceView([])
+    )
+    assert isinstance(built_omni, VLLMOmniResourceFitSelector)
+
+    # Non-Omni text models with backend=None keep their existing CustomBackend dispatch.
+    plain_text_model = _make_model(
+        "Qwen/Qwen3-8B",
+        [CategoryEnum.LLM],
+    )
+    plain_text_model.backend = None
+    plain_text_model.backend_parameters = []
+    built_plain = build_candidate_selector(
+        config, plain_text_model, [], resource_view=ResourceView([])
+    )
+    assert type(built_plain) is CustomBackendResourceFitSelector
 
 
 @pytest.mark.asyncio

@@ -1398,16 +1398,16 @@ def build_candidate_selector(
             backend_family=family,
             families_by_owner=families_by_owner,
         )
+    if family == BackendEnum.VLLM and is_omni_model(model, backend_family=family):
+        return VLLMOmniResourceFitSelector(
+            config,
+            model,
+            model_instances,
+            resource_view=resource_view,
+            backend_family=family,
+            families_by_owner=families_by_owner,
+        )
     if model.backend and family == BackendEnum.VLLM:
-        if is_omni_model(model, backend_family=family):
-            return VLLMOmniResourceFitSelector(
-                config,
-                model,
-                model_instances,
-                resource_view=resource_view,
-                backend_family=family,
-                families_by_owner=families_by_owner,
-            )
         return VLLMResourceFitSelector(
             config,
             model,
