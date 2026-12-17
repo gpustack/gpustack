@@ -1032,6 +1032,25 @@ class ClusterBase(ClusterCreateBase):
     )
 
 
+class ClusterLoadSummary(BaseModel):
+    ready_workers: int = Field(default=0)
+    online_gpus: int = Field(default=0)
+    gpu_utilization: Optional[float] = Field(default=None)
+    gpu_utilization_max: Optional[float] = Field(default=None)
+    vram_utilization: Optional[float] = Field(default=None)
+    vram_utilization_max: Optional[float] = Field(default=None)
+    vram_used: Optional[int] = Field(default=None)
+    vram_allocated: Optional[int] = Field(default=None)
+    vram_total: Optional[int] = Field(default=None)
+    vram_allocation_rate: Optional[float] = Field(default=None)
+    cpu_utilization: Optional[float] = Field(default=None)
+    cpu_utilization_max: Optional[float] = Field(default=None)
+    ram_utilization: Optional[float] = Field(default=None)
+    ram_utilization_max: Optional[float] = Field(default=None)
+    ram_used: Optional[int] = Field(default=None)
+    ram_total: Optional[int] = Field(default=None)
+
+
 class Cluster(ClusterBase, BaseModelMixin, table=True):
     __tablename__ = "clusters"
     __table_args__ = (
@@ -1089,6 +1108,16 @@ class Cluster(ClusterBase, BaseModelMixin, table=True):
     _workers: int = PrivateAttr(default=-1)
     _ready_workers: int = PrivateAttr(default=-1)
     _gpus: int = PrivateAttr(default=-1)
+    _load: Optional[ClusterLoadSummary] = PrivateAttr(default=None)
+
+    @computed_field()
+    @property
+    def load(self) -> Optional[ClusterLoadSummary]:
+        try:
+            value = self._load
+        except (TypeError, AttributeError):
+            return None
+        return value if isinstance(value, ClusterLoadSummary) else None
 
     @computed_field()
     @property
@@ -1096,7 +1125,7 @@ class Cluster(ClusterBase, BaseModelMixin, table=True):
         try:
             if self._workers >= 0:
                 return self._workers
-        except TypeError:
+        except (TypeError, AttributeError):
             pass
         return len(self.cluster_workers or [])
 
@@ -1106,7 +1135,7 @@ class Cluster(ClusterBase, BaseModelMixin, table=True):
         try:
             if self._ready_workers >= 0:
                 return self._ready_workers
-        except TypeError:
+        except (TypeError, AttributeError):
             pass
         return len([w for w in self.cluster_workers or [] if w.state.value == 'ready'])
 
@@ -1116,7 +1145,7 @@ class Cluster(ClusterBase, BaseModelMixin, table=True):
         try:
             if self._gpus >= 0:
                 return self._gpus
-        except TypeError:
+        except (TypeError, AttributeError):
             pass
         count = 0
         for worker in self.cluster_workers or []:
@@ -1131,7 +1160,7 @@ class Cluster(ClusterBase, BaseModelMixin, table=True):
         try:
             if self._models >= 0:
                 return self._models
-        except TypeError:
+        except (TypeError, AttributeError):
             pass
         return len(self.cluster_models or [])
 
@@ -1167,6 +1196,11 @@ class ClusterListParams(ListParams):
         "ready_workers",
         "gpus",
         "models",
+        "load.gpu_utilization",
+        "load.vram_utilization",
+        "load.vram_allocation_rate",
+        "load.cpu_utilization",
+        "load.ram_utilization",
         "created_at",
         "updated_at",
     ]
@@ -1177,6 +1211,7 @@ class ClusterPublic(ClusterBase, PublicFields):
     ready_workers: int = Field(default=0)
     gpus: int = Field(default=0)
     models: int = Field(default=0)
+    load: Optional[ClusterLoadSummary] = Field(default=None)
     worker_config: Optional[PredefinedConfigPublic] = Field(default=None)
     k8s_options: Optional[K8sOptionsPublic] = Field(default=None)
 

@@ -54,3 +54,19 @@ class ResourceMetrics(BaseModel):
     history_scope: str = 'owner_qualified_current_resource'
     devices: List[ResourceDevice] = Field(default_factory=list)
     metrics: Dict[str, ModelMetric] = Field(default_factory=dict)
+
+
+class ClusterMetrics(BaseModel):
+    cluster_id: int
+    source: Literal['hardware'] = 'hardware'
+    available: bool = False
+    reason: Optional[str] = None
+    start: FiniteFloat
+    end: FiniteFloat
+    step: int
+    last_refreshed_at: FiniteFloat
+    history_scope: str = 'owner_qualified_cluster_resources'
+    worker_count: int = 0
+    ready_worker_count: int = 0
+    gpu_count: int = 0
+    metrics: Dict[str, ModelMetric] = Field(default_factory=dict)

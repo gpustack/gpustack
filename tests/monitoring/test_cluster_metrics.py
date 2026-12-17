@@ -1,0 +1,227 @@
+"""Unit tests for cluster-level aggregated hardware monitoring."""
+
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import pytest
+
+from gpustack.monitoring import clusters as cluster_monitoring
+from gpustack.schemas.workers import WorkerStateEnum
+
+
+def _worker(
+    worker_id: int, *, owner: int = 1, gpus: int = 1, state=WorkerStateEnum.READY
+):
+    return SimpleNamespace(
+        id=worker_id,
+        name=f'worker-{worker_id}',
+        worker_uuid=f'uuid-{worker_id}',
+        owner_principal_id=owner,
+        deleted_at=None,
+        state=state,
+        status=SimpleNamespace(
+            gpu_devices=[SimpleNamespace(index=i) for i in range(gpus)]
+        ),
+    )
+
+
+@pytest.mark.asyncio
+async def test_collect_cluster_metrics_returns_avg_max_and_sums(monkeypatch):
+    cluster = SimpleNamespace(id=7, name='prod-a')
+    workers = [_worker(1, gpus=2), _worker(2, gpus=2)]
+    monkeypatch.setattr(
+        cluster_monitoring.prometheus_query,
+        'prometheus_url',
+        lambda: 'http://prom.local',
+    )
+
+    range_calls = []
+
+    async def fake_range(client, url, query, start, end, step):
+        range_calls.append(query)
+        t0, t1 = end - 60, end
+        if query.startswith('avg(') and 'worker_gpu_utilization_percent' in query:
+            return [{'metric': {}, 'values': [[t0, '40'], [t1, '50']]}]
+        if query.startswith('max(') and 'worker_gpu_utilization_percent' in query:
+            return [{'metric': {}, 'values': [[t0, '85'], [t1, '95']]}]
+        if query.startswith('avg(') and 'worker_gpu_memory_used_bytes' in query:
+            return [{'metric': {}, 'values': [[t1, '60']]}]
+        if query.startswith('max(') and 'worker_gpu_memory_used_bytes' in query:
+            return [{'metric': {}, 'values': [[t1, '92']]}]
+        if query.startswith('sum(') and 'worker_gpu_memory_used_bytes' in query:
+            return [{'metric': {}, 'values': [[t1, '1000']]}]
+        if query.startswith('sum(') and 'worker_gpu_memory_total_bytes' in query:
+            return [{'metric': {}, 'values': [[t1, '2000']]}]
+        if query.startswith('avg(') and 'worker_host_cpu_utilization_percent' in query:
+            return [{'metric': {}, 'values': [[t1, '25']]}]
+        if query.startswith('max(') and 'worker_host_cpu_utilization_percent' in query:
+            return [{'metric': {}, 'values': [[t1, '70']]}]
+        if query.startswith('avg(') and 'worker_host_memory_used_bytes' in query:
+            return [{'metric': {}, 'values': [[t1, '55']]}]
+        if query.startswith('max(') and 'worker_host_memory_used_bytes' in query:
+            return [{'metric': {}, 'values': [[t1, '80']]}]
+        if query.startswith('sum(') and 'worker_host_memory_used_bytes' in query:
+            return [{'metric': {}, 'values': [[t1, '4000']]}]
+        if query.startswith('sum(') and 'worker_host_memory_total_bytes' in query:
+            return [{'metric': {}, 'values': [[t1, '8000']]}]
+        return []
+
+    async def fail_instant(*args, **kwargs):
+        raise AssertionError('query_instant should not be called for cluster metrics')
+
+    monkeypatch.setattr(cluster_monitoring.prometheus_query, 'query_range', fake_range)
+    monkeypatch.setattr(
+        cluster_monitoring.prometheus_query, 'query_instant', fail_instant
+    )
+
+    result = await cluster_monitoring.collect_cluster_metrics(
+        cluster, workers, window_seconds=3600, client=AsyncMock()
+    )
+
+    assert len(range_calls) == 12
+    assert result.cluster_id == 7
+    assert result.available is True
+    assert result.worker_count == 2
+    assert result.ready_worker_count == 2
+    assert result.gpu_count == 4
+
+    gpu = result.metrics['gpu_utilization']
+    assert gpu.status == 'available'
+    assert gpu.supported_statistics == ['avg', 'max']
+    assert [(s.statistic, [v for _, v in s.points]) for s in gpu.series] == [
+        ('avg', [40.0, 50.0]),
+        ('max', [85.0, 95.0]),
+    ]
+    assert [(s.statistic, s.value) for s in gpu.summaries] == [
+        ('avg', 50.0),
+        ('max', 95.0),
+    ]
+
+    assert result.metrics['vram_utilization'].summaries[1].value == 92.0
+    assert result.metrics['gpu_memory_used'].summaries[0].value == 1000.0
+    assert result.metrics['gpu_memory_total'].summaries[0].value == 2000.0
+    assert result.metrics['host_cpu'].summaries[0].value == 25.0
+    assert result.metrics['host_cpu'].summaries[1].value == 70.0
+    assert result.metrics['host_memory_utilization'].summaries[1].value == 80.0
+    assert result.metrics['host_memory_used'].summaries[0].value == 4000.0
+    assert result.metrics['host_memory_total'].summaries[0].value == 8000.0
+
+
+@pytest.mark.asyncio
+async def test_collect_cluster_metrics_handles_prometheus_unavailable(monkeypatch):
+    cluster = SimpleNamespace(id=3, name='offline-prom')
+    workers = [_worker(1, gpus=1)]
+    monkeypatch.setattr(
+        cluster_monitoring.prometheus_query, 'prometheus_url', lambda: None
+    )
+
+    result = await cluster_monitoring.collect_cluster_metrics(
+        cluster, workers, window_seconds=3600, client=AsyncMock()
+    )
+
+    assert result.available is False
+    assert result.reason == 'prometheus_unavailable'
+    assert result.metrics['gpu_utilization'].status == 'query_error'
+    assert result.metrics['gpu_utilization'].reason == 'prometheus_unavailable'
+    assert result.metrics['host_cpu'].reason == 'prometheus_unavailable'
+
+
+@pytest.mark.asyncio
+async def test_collect_cluster_metrics_marks_gpu_not_applicable_on_cpu_only(
+    monkeypatch,
+):
+    cluster = SimpleNamespace(id=4, name='cpu-only')
+    workers = [_worker(1, gpus=0)]
+    monkeypatch.setattr(
+        cluster_monitoring.prometheus_query,
+        'prometheus_url',
+        lambda: 'http://prom.local',
+    )
+
+    async def fake_range(client, url, query, start, end, step):
+        assert 'worker_gpu_' not in query
+        if 'worker_host_cpu' in query:
+            return [{'metric': {}, 'values': [[end, '35']]}]
+        return [{'metric': {}, 'values': [[end, '50']]}]
+
+    monkeypatch.setattr(cluster_monitoring.prometheus_query, 'query_range', fake_range)
+
+    result = await cluster_monitoring.collect_cluster_metrics(
+        cluster, workers, window_seconds=3600, client=AsyncMock()
+    )
+
+    assert result.available is True
+    assert result.gpu_count == 0
+    assert result.metrics['gpu_utilization'].status == 'not_applicable'
+    assert result.metrics['vram_utilization'].status == 'not_applicable'
+    assert result.metrics['gpu_memory_used'].status == 'not_applicable'
+    assert result.metrics['host_cpu'].status == 'available'
+
+
+@pytest.mark.asyncio
+async def test_collect_cluster_metrics_multi_chunk_combines_exact_weighted_avg(
+    monkeypatch,
+):
+    cluster = SimpleNamespace(id=9, name='large')
+    workers = [_worker(1, gpus=1), _worker(2, gpus=1), _worker(3, gpus=1)]
+    monkeypatch.setattr(cluster_monitoring, '_WORKER_CHUNK_SIZE', 2)
+    monkeypatch.setattr(
+        cluster_monitoring.prometheus_query,
+        'prometheus_url',
+        lambda: 'http://prom.local',
+    )
+
+    async def fake_range(client, url, query, start, end, step):
+        is_first_chunk = 'worker_id=~"1|2"' in query
+        if 'worker_gpu_utilization_percent' in query:
+            if query.startswith('sum('):
+                return [
+                    {'metric': {}, 'values': [[end, '100' if is_first_chunk else '90']]}
+                ]
+            if query.startswith('count('):
+                return [
+                    {'metric': {}, 'values': [[end, '2' if is_first_chunk else '1']]}
+                ]
+            if query.startswith('max('):
+                return [
+                    {'metric': {}, 'values': [[end, '60' if is_first_chunk else '90']]}
+                ]
+        return []
+
+    monkeypatch.setattr(cluster_monitoring.prometheus_query, 'query_range', fake_range)
+
+    result = await cluster_monitoring.collect_cluster_metrics(
+        cluster, workers, window_seconds=3600, client=AsyncMock()
+    )
+
+    gpu = result.metrics['gpu_utilization']
+    # (100 + 90) / (2 + 1) = 63.333..., max = 90
+    assert pytest.approx(gpu.summaries[0].value, rel=1e-4) == 190.0 / 3.0
+    assert gpu.summaries[1].value == 90.0
+
+
+@pytest.mark.asyncio
+async def test_collect_cluster_metrics_marks_old_range_samples_as_stale(monkeypatch):
+    cluster = SimpleNamespace(id=11, name='stale-cluster')
+    workers = [_worker(1, gpus=1)]
+    monkeypatch.setattr(
+        cluster_monitoring.prometheus_query,
+        'prometheus_url',
+        lambda: 'http://prom.local',
+    )
+
+    async def fake_range(client, url, query, start, end, step):
+        # Last sample was 30 minutes before end -> stale.
+        return [{'metric': {}, 'values': [[end - 1800, '42']]}]
+
+    monkeypatch.setattr(cluster_monitoring.prometheus_query, 'query_range', fake_range)
+
+    result = await cluster_monitoring.collect_cluster_metrics(
+        cluster, workers, window_seconds=3600, client=AsyncMock()
+    )
+
+    gpu = result.metrics['gpu_utilization']
+    assert gpu.status == 'stale'
+    assert gpu.reason == 'no_recent_samples'
+    assert gpu.summaries[0].value is None
+    assert len(gpu.series[0].points) == 1

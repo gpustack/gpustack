@@ -1,0 +1,247 @@
+"""Unit tests for cluster live load aggregation and sorting."""
+
+from types import SimpleNamespace
+
+from gpustack.schemas.clusters import Cluster, ClusterLoadSummary, ClusterPublic
+from gpustack.schemas.workers import WorkerStateEnum
+from gpustack.server.cluster_load import compute_cluster_load_summary
+
+
+def _make_worker(
+    worker_id: int,
+    state: WorkerStateEnum = WorkerStateEnum.READY,
+    *,
+    cpu_rate=None,
+    ram_used=None,
+    ram_total=None,
+    ram_rate=None,
+    gpus=None,
+    deleted_at=None,
+):
+    gpu_devices = []
+    for index, gpu in enumerate(gpus or []):
+        gpu_devices.append(
+            SimpleNamespace(
+                index=gpu.get("index", index),
+                core=SimpleNamespace(utilization_rate=gpu.get("util")),
+                memory=SimpleNamespace(
+                    used=gpu.get("vram_used"),
+                    total=gpu.get("vram_total"),
+                    utilization_rate=gpu.get("vram_rate"),
+                ),
+            )
+        )
+    return SimpleNamespace(
+        id=worker_id,
+        state=state,
+        deleted_at=deleted_at,
+        status=SimpleNamespace(
+            cpu=SimpleNamespace(utilization_rate=cpu_rate),
+            memory=SimpleNamespace(
+                used=ram_used,
+                total=ram_total,
+                utilization_rate=ram_rate,
+            ),
+            gpu_devices=gpu_devices,
+        ),
+    )
+
+
+def _make_instance(worker_id: int, vram_by_gpu: dict, subordinates=None):
+    return SimpleNamespace(
+        deleted_at=None,
+        worker_id=worker_id,
+        gpu_indexes=list(vram_by_gpu.keys()),
+        gpu_type=None,
+        role=None,
+        computed_resource_claim=SimpleNamespace(
+            ram=0,
+            cpu_millicores=0,
+            vram=vram_by_gpu,
+        ),
+        distributed_servers=(
+            SimpleNamespace(
+                subordinate_workers=[
+                    SimpleNamespace(
+                        worker_id=sub_id,
+                        gpu_type=None,
+                        computed_resource_claim=SimpleNamespace(ram=0, vram=sub_vram),
+                    )
+                    for sub_id, sub_vram in subordinates
+                ]
+            )
+            if subordinates
+            else None
+        ),
+    )
+
+
+def test_compute_cluster_load_only_includes_ready_workers():
+    gib = 1024**3
+    w1 = _make_worker(
+        1,
+        WorkerStateEnum.READY,
+        cpu_rate=20.0,
+        ram_used=40 * gib,
+        ram_total=100 * gib,
+        gpus=[
+            {"index": 0, "util": 30.0, "vram_used": 20 * gib, "vram_total": 80 * gib},
+            {"index": 1, "util": 90.0, "vram_used": 72 * gib, "vram_total": 80 * gib},
+        ],
+    )
+    w2 = _make_worker(
+        2,
+        WorkerStateEnum.READY,
+        cpu_rate=80.0,
+        ram_used=80 * gib,
+        ram_total=100 * gib,
+        gpus=[
+            {"index": 0, "util": 60.0, "vram_used": 40 * gib, "vram_total": 80 * gib},
+        ],
+    )
+    # Offline and maintenance workers must be excluded from live load.
+    w_offline = _make_worker(
+        3,
+        WorkerStateEnum.NOT_READY,
+        cpu_rate=99.0,
+        ram_used=99 * gib,
+        ram_total=100 * gib,
+        gpus=[
+            {"index": 0, "util": 100.0, "vram_used": 80 * gib, "vram_total": 80 * gib}
+        ],
+    )
+    w_maint = _make_worker(
+        4,
+        WorkerStateEnum.MAINTENANCE,
+        cpu_rate=99.0,
+        ram_used=99 * gib,
+        ram_total=100 * gib,
+        gpus=[
+            {"index": 0, "util": 100.0, "vram_used": 80 * gib, "vram_total": 80 * gib}
+        ],
+    )
+    instances = [
+        _make_instance(
+            1,
+            {0: 30 * gib, 1: 60 * gib},
+            subordinates=[(2, {0: 50 * gib}), (3, {0: 80 * gib})],
+        )
+    ]
+
+    summary = compute_cluster_load_summary([w1, w2, w_offline, w_maint], instances)
+
+    assert summary.ready_workers == 2
+    assert summary.online_gpus == 3
+    assert summary.gpu_utilization == 60.0
+    assert summary.gpu_utilization_max == 90.0
+    # Per-GPU VRAM rates: 25%, 90%, 50% -> avg 55.0%, max 90.0%
+    assert summary.vram_utilization == 55.0
+    assert summary.vram_utilization_max == 90.0
+    assert summary.vram_used == 132 * gib
+    assert summary.vram_total == 240 * gib
+    # Allocated excludes offline worker 3: 30 + 60 + 50 = 140 GiB / 240 GiB = 58.3%
+    assert summary.vram_allocated == 140 * gib
+    assert summary.vram_allocation_rate == 58.3
+    assert summary.cpu_utilization == 50.0
+    assert summary.cpu_utilization_max == 80.0
+    assert summary.ram_utilization == 60.0
+    assert summary.ram_utilization_max == 80.0
+    assert summary.ram_used == 120 * gib
+    assert summary.ram_total == 200 * gib
+
+
+def test_compute_cluster_load_cpu_only_and_empty():
+    gib = 1024**3
+    cpu_worker = _make_worker(
+        10,
+        WorkerStateEnum.READY,
+        cpu_rate=42.5,
+        ram_used=16 * gib,
+        ram_total=64 * gib,
+        gpus=[],
+    )
+    cpu_summary = compute_cluster_load_summary([cpu_worker])
+    assert cpu_summary.ready_workers == 1
+    assert cpu_summary.online_gpus == 0
+    assert cpu_summary.gpu_utilization is None
+    assert cpu_summary.vram_utilization is None
+    assert cpu_summary.vram_allocated is None
+    assert cpu_summary.vram_total is None
+    assert cpu_summary.cpu_utilization == 42.5
+    assert cpu_summary.ram_utilization == 25.0
+
+    empty_summary = compute_cluster_load_summary([])
+    assert empty_summary.ready_workers == 0
+    assert empty_summary.online_gpus == 0
+    assert empty_summary.cpu_utilization is None
+    assert empty_summary.gpu_utilization is None
+
+
+def test_cluster_public_serializes_load_summary():
+    from datetime import datetime, timezone
+
+    now = datetime.now(timezone.utc)
+    c1 = Cluster(
+        id=1,
+        name="a",
+        workers=2,
+        ready_workers=2,
+        gpus=4,
+        models=1,
+        created_at=now,
+        updated_at=now,
+    )
+    c1._load = ClusterLoadSummary(
+        ready_workers=2,
+        online_gpus=4,
+        gpu_utilization=20.0,
+        gpu_utilization_max=45.0,
+        vram_utilization=50.0,
+        vram_utilization_max=70.0,
+    )
+    pub = ClusterPublic.model_validate(c1)
+    assert pub.load is not None
+    assert pub.load.gpu_utilization == 20.0
+    assert pub.load.gpu_utilization_max == 45.0
+    assert pub.load.vram_utilization == 50.0
+
+
+def test_cluster_public_preserves_counts_on_orm_hydrated_instance():
+    from datetime import datetime, timezone
+
+    now = datetime.now(timezone.utc)
+    c = Cluster(
+        id=1,
+        name="orm-cluster",
+        created_at=now,
+        updated_at=now,
+    )
+    # Simulate SQLAlchemy ORM hydration where __pydantic_private__ is None before _load is assigned.
+    object.__setattr__(c, "__pydantic_private__", None)
+    w1 = _make_worker(
+        1,
+        WorkerStateEnum.READY,
+        gpus=[{"index": 0, "util": 50.0, "vram_used": 10, "vram_total": 20}],
+    )
+    w2 = _make_worker(2, WorkerStateEnum.NOT_READY, gpus=[])
+    c.__dict__["cluster_workers"] = [w1, w2]
+    c.__dict__["cluster_models"] = [SimpleNamespace(id=1)]
+
+    # Before _load is assigned, load must safely return None (not ModelPrivateAttr).
+    assert c.load is None
+    assert c.workers == 2
+    assert c.ready_workers == 1
+    assert c.gpus == 1
+    assert c.models == 1
+
+    # After _load is assigned, __pydantic_private__ contains only _load; counts must still resolve.
+    c._load = compute_cluster_load_summary([w1, w2])
+    pub = ClusterPublic.model_validate(c)
+    assert pub.workers == 2
+    assert pub.ready_workers == 1
+    assert pub.gpus == 1
+    assert pub.models == 1
+    assert pub.load is not None
+    assert pub.load.ready_workers == 1
+    assert pub.load.online_gpus == 1
+    assert pub.load.gpu_utilization == 50.0

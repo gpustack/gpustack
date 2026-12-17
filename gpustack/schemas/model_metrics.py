@@ -11,7 +11,7 @@ from pydantic import (
     model_validator,
 )
 
-MetricStatistic = Literal['avg', 'p50', 'p95', 'p99', 'rate', 'current']
+MetricStatistic = Literal['avg', 'max', 'p50', 'p95', 'p99', 'rate', 'current']
 MetricStatus = Literal[
     'available',
     'no_data',
