@@ -23,6 +23,7 @@ def _make_worker(
         gpu_devices.append(
             SimpleNamespace(
                 index=gpu.get("index", index),
+                uuid=gpu.get("uuid", ""),
                 core=SimpleNamespace(utilization_rate=gpu.get("util")),
                 memory=SimpleNamespace(
                     used=gpu.get("vram_used"),
@@ -245,3 +246,60 @@ def test_cluster_public_preserves_counts_on_orm_hydrated_instance():
     assert pub.load.ready_workers == 1
     assert pub.load.online_gpus == 1
     assert pub.load.gpu_utilization == 50.0
+
+
+def test_compute_cluster_load_excludes_mig_from_gpu_core_utilization():
+    gib = 1024**3
+    w_mixed = _make_worker(
+        1,
+        WorkerStateEnum.READY,
+        gpus=[
+            {
+                "index": 0,
+                "uuid": "GPU-phys-0",
+                "util": 80.0,
+                "vram_used": 40 * gib,
+                "vram_total": 80 * gib,
+            },
+            {
+                "index": 1,
+                "uuid": "MIG-part-1",
+                "util": 0.0,
+                "vram_used": 10 * gib,
+                "vram_total": 20 * gib,
+            },
+            {
+                "index": 2,
+                "uuid": "MIG-part-2",
+                "util": 0.0,
+                "vram_used": 10 * gib,
+                "vram_total": 20 * gib,
+            },
+        ],
+    )
+    mixed = compute_cluster_load_summary([w_mixed])
+    assert mixed.online_gpus == 3
+    assert mixed.gpu_utilization == 80.0
+    assert mixed.gpu_utilization_max == 80.0
+    assert mixed.vram_used == 60 * gib
+    assert mixed.vram_total == 120 * gib
+    assert mixed.vram_utilization == 50.0
+
+    w_mig_only = _make_worker(
+        2,
+        WorkerStateEnum.READY,
+        gpus=[
+            {
+                "index": 0,
+                "uuid": "MIG-only-0",
+                "util": 0.0,
+                "vram_used": 10 * gib,
+                "vram_total": 20 * gib,
+            }
+        ],
+    )
+    mig_only = compute_cluster_load_summary([w_mig_only])
+    assert mig_only.online_gpus == 1
+    assert mig_only.gpu_utilization is None
+    assert mig_only.gpu_utilization_max is None
+    assert mig_only.vram_utilization == 50.0

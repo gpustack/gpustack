@@ -11,6 +11,7 @@ from gpustack.policies.resource_view import compute_workers_allocated
 from gpustack.schemas.clusters import Cluster, ClusterLoadSummary
 from gpustack.schemas.models import ModelInstance
 from gpustack.schemas.workers import Worker, WorkerStateEnum
+from gpustack.utils.hardware_metrics import is_gpu_partition
 
 
 def _finite_number(value: object) -> Optional[float]:
@@ -46,6 +47,12 @@ def _avg_and_max(values: Sequence[float]) -> tuple[Optional[float], Optional[flo
     if not values:
         return None, None
     return round(sum(values) / len(values), 1), round(max(values), 1)
+
+
+def _is_mig_partition(device: object) -> bool:
+    if isinstance(device, dict):
+        return str(device.get("uuid") or "").upper().startswith("MIG-")
+    return is_gpu_partition(device)
 
 
 def _accumulate_memory(
@@ -138,11 +145,12 @@ def compute_cluster_load_summary(
         devices = getattr(status, "gpu_devices", None) or []
         online_gpus += len(devices)
         for device in devices:
-            gpu_rate = _finite_number(
-                _get_attr(_get_attr(device, "core"), "utilization_rate")
-            )
-            if gpu_rate is not None:
-                gpu_rates.append(gpu_rate)
+            if not _is_mig_partition(device):
+                gpu_rate = _finite_number(
+                    _get_attr(_get_attr(device, "core"), "utilization_rate")
+                )
+                if gpu_rate is not None:
+                    gpu_rates.append(gpu_rate)
             vram_total, vram_used, has_vram_used = _accumulate_memory(
                 _get_attr(device, "memory"),
                 vram_rates,
