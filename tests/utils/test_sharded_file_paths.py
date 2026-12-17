@@ -33,6 +33,23 @@ def test_collects_all_shards_from_any_shard(tmp_path):
     assert get_sharded_file_paths(str(shards[0])) == [str(p) for p in shards]
 
 
+@pytest.mark.parametrize("extension", ["gguf", "safetensors"])
+def test_collects_only_the_selected_shard_set(tmp_path, extension):
+    shards = _touch_shards(tmp_path, "model", total=2, extension=extension)
+    _touch_shards(tmp_path, "model", total=3, extension=extension)
+    _touch_shards(tmp_path, "model-q4", total=2, extension=extension)
+    (tmp_path / f"model-draft-of-00002.{extension}").touch()
+
+    assert get_sharded_file_paths(str(shards[1])) == [str(p) for p in shards]
+
+
+def test_shard_sidecar_is_not_a_shard(tmp_path):
+    shards = _touch_shards(tmp_path, "model")
+    sidecar = str(shards[0]) + ".sha256"
+
+    assert get_sharded_file_paths(sidecar) == [sidecar]
+
+
 @pytest.mark.parametrize(
     "directory, prefix",
     [
