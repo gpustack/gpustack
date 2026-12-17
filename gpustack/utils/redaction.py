@@ -97,6 +97,9 @@ _SECRET_ENV_KEY = re.compile(
     r"TOKEN|KEY|SECRET|PASSWORD|PASSWD|CREDENTIAL|AUTH|COOKIE|BEARER",
     re.IGNORECASE,
 )
+# A bare `key` or `auth` field inside a value, such as `{"auth": ...}` or
+# `?key=...`, which the credential patterns of `redact_text` do not cover.
+_EMBEDDED_CREDENTIAL = re.compile(r"""(?i)\b(?:key|auth)["']?\s*[:=]""")
 
 
 def mask_env_values(env: Dict[str, Any]) -> Dict[str, str]:
@@ -117,9 +120,11 @@ def mask_env_values(env: Dict[str, Any]) -> Dict[str, str]:
             _MASK
             if not isinstance(value, str)
             # Every name the export sanitizer withholds (credential suffixes
-            # such as `_PASS`, exporter headers, `GPUSTACK_*`), plus anything
-            # naming a credential.
-            or key not in sanitize_env({key: ""}) or _SECRET_ENV_KEY.search(key)
+            # such as `_PASS`, exporter headers, `GPUSTACK_*`), anything
+            # naming a credential, and values carrying a `key`/`auth` field.
+            or key not in sanitize_env({key: ""})
+            or _SECRET_ENV_KEY.search(key)
+            or _EMBEDDED_CREDENTIAL.search(value)
             else redact_text(value)
         )
         for key, value in env.items()
@@ -133,7 +138,7 @@ def _visible_env(key: str, value: Any, secrets: Tuple[str, ...] = ()) -> bool:
         and isinstance(value, str)
         and len(value) <= 200
         and (not value or value.isprintable())
-        and not re.search(r"""(?i)\b(?:key|auth)["']?\s*[:=]""", value)
+        and not _EMBEDDED_CREDENTIAL.search(value)
         and redact_text(value, secrets) == value
     )
 

@@ -30,6 +30,11 @@ _MASK = "••••••"
             "[redacted]",
         ),
         ("UPSTREAM", "https://user:pw@host/path", "https://***@host/path"),
+        # A bare `auth` or `key` field inside an otherwise neutral value.
+        ("VLLM_EXTRA_CONFIG", '{"auth": "opaque-secret"}', _MASK),
+        ("SERVICE_URL", "https://host/?key=opaque-secret", _MASK),
+        # A word merely containing "key" is not a field.
+        ("KV_CONNECTOR", "monkey-patch", "monkey-patch"),
     ],
 )
 def test_mask_env_values_keeps_names_and_hides_credentials(key, value, expected):
