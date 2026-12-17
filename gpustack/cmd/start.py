@@ -17,6 +17,8 @@ from gpustack.utils.envs import get_gpustack_env, get_gpustack_env_bool
 from gpustack.utils.task import run_asyncio
 from gpustack.worker.worker import Worker
 from gpustack.config import Config
+from gpustack.schemas.config import GatewayModeEnum
+from gpustack.utils import platform
 from gpustack.server.server import Server
 from gpustack.gateway import initialize_gateway
 
@@ -230,6 +232,32 @@ def start_cmd_options(parser_server: argparse.ArgumentParser):
         default=get_gpustack_env_bool(
             "DISABLE_METRICS",
         ),
+    )
+    server_group.add_argument(
+        "--usage-ingest-port",
+        type=int,
+        help="Port to bind the gateway usage-ingest service to.",
+        default=get_gpustack_env("USAGE_INGEST_PORT"),
+    )
+    server_group.add_argument(
+        "--usage-ingest-address",
+        type=str,
+        help=(
+            "host:port the gateway sends usage reports to when the ingest "
+            "service runs outside this host, e.g. a Kubernetes Service. Set "
+            "together with --gateway-mode incluster or external; the embedded "
+            "gateway uses the loopback service."
+        ),
+        default=get_gpustack_env("USAGE_INGEST_ADDRESS"),
+    )
+    server_group.add_argument(
+        "--disable-usage-ingest",
+        action=OptionalBoolAction,
+        help=(
+            "Serve gateway usage reports from the API server instead of the "
+            "dedicated usage-ingest service."
+        ),
+        default=get_gpustack_env_bool("DISABLE_USAGE_INGEST"),
     )
     server_group.add_argument(
         "--bootstrap-password",
@@ -843,7 +871,7 @@ def load_config_from_yaml(yaml_file: str) -> Dict[str, Any]:
         return yaml.safe_load(file)
 
 
-def parse_args(args: argparse.Namespace) -> Config:
+def parse_args(args: argparse.Namespace, for_usage_ingest: bool = False) -> Config:
     config_data = {}
     if args.config_file:
         config_data.update(load_config_from_yaml(args.config_file))
@@ -853,6 +881,50 @@ def parse_args(args: argparse.Namespace) -> Config:
     set_server_options(args, config_data)
     set_worker_options(args, config_data)
     _contribute_plugin_config(args, config_data)
+    if for_usage_ingest:
+        # Config.__init__ resolves the external-auth provider, which for OIDC
+        # fetches the discovery document over the network, and validates the
+        # TLS file settings. The ingest service authenticates reports with the
+        # derived gateway token over plain HTTP: it neither needs the
+        # provider nor should its startup depend on the IdP, and the TLS
+        # files the server mounts are not mounted in its pod.
+        for option in (
+            "oidc_issuer",
+            "saml_idp_server_url",
+            "cas_server_url",
+            "ssl_keyfile",
+            "ssl_certfile",
+            "ssl_ca_certfile",
+        ):
+            # None rather than absent, so an environment-provided value is
+            # overridden too.
+            config_data[option] = None
+        # The process never talks to the gateway; it reads the mode only to
+        # pick its bind address (loopback beside the embedded gateway, all
+        # interfaces otherwise). Resolve it here without the discovery Config
+        # would run: external, and auto with a kubeconfig, validate that the
+        # cluster runs Higress, which needs a kubeconfig this process has no
+        # reason to hold. External and disabled bind the same way, so the
+        # former is lowered to the latter.
+        mode = config_data.get("gateway_mode") or os.environ.get(
+            "GPUSTACK_GATEWAY_MODE"
+        )
+        kubeconfig = config_data.get("gateway_kubeconfig") or os.environ.get(
+            "GPUSTACK_GATEWAY_KUBECONFIG"
+        )
+        if mode == GatewayModeEnum.external.value or (
+            mode in (None, GatewayModeEnum.auto.value) and kubeconfig
+        ):
+            resolved = GatewayModeEnum.disabled.value
+        elif mode in (None, GatewayModeEnum.auto.value):
+            resolved = (
+                GatewayModeEnum.incluster.value
+                if platform.is_inside_kubernetes()
+                else GatewayModeEnum.embedded.value
+            )
+        else:
+            resolved = mode
+        config_data["gateway_mode"] = resolved
 
     try:
         cfg = Config(**config_data)
@@ -905,6 +977,9 @@ def set_server_options(args, config_data: dict):
         "metrics_port",
         "database_port",
         "disable_metrics",
+        "usage_ingest_port",
+        "usage_ingest_address",
+        "disable_usage_ingest",
         "database_url",
         "redis_url",
         "disable_worker",
