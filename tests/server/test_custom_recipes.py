@@ -5,6 +5,7 @@ import pytest_asyncio
 import yaml
 
 from gpustack.api.tenant import TenantContext
+from gpustack.schemas.catalog_source import CatalogModelEntry, CatalogSource
 from gpustack.schemas.custom_recipes import (
     CustomRecipe,
     CustomRecipeImportRequest,
@@ -691,11 +692,83 @@ async def db(tmp_path):
     engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path}/db.sqlite")
     async with engine.begin() as conn:
         await conn.run_sync(
-            SQLModel.metadata.create_all, tables=[CustomRecipe.__table__]
+            SQLModel.metadata.create_all,
+            tables=[
+                CustomRecipe.__table__,
+                CatalogSource.__table__,
+                CatalogModelEntry.__table__,
+            ],
         )
     async with AsyncSession(engine, expire_on_commit=False) as session:
         yield session
     await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_unreadable_source_leaves_platform_create_retryable(db):
+    from gpustack.routes import custom_recipes as routes
+
+    admin = tenant(admin=True)
+    incoming = recipe_in(variant("shared"))
+    await CatalogSource.create(
+        db,
+        CatalogSource(name="custom", enabled=True, recipe_content="recipes: invalid"),
+    )
+    with pytest.raises(ValueError, match="unreadable"):
+        await routes.create_custom_recipe(db, admin, incoming)
+    assert await CustomRecipe.all(db) == []
+    assert await CatalogModelEntry.all(db) == []
+
+    (source,) = await CatalogSource.all(db)
+    await source.delete(db)
+    created = await routes.create_custom_recipe(db, admin, incoming)
+    (published,) = await CatalogModelEntry.all(db)
+    assert published.payload["variants"][0]["origin"]["custom_recipe_id"] == created.id
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ["create", "update", "delete", "import"])
+async def test_platform_write_rolls_back_on_publication_conflict(
+    db, monkeypatch, operation
+):
+    from sqlalchemy.exc import IntegrityError
+    from gpustack.api.exceptions import ConflictException
+    from gpustack.routes import custom_recipes as routes
+
+    admin = tenant(admin=True)
+    incoming = recipe_in(variant("incoming"))
+    if operation in ("update", "delete"):
+        row = await routes.create_custom_recipe(
+            db, admin, recipe_in(variant("original"))
+        )
+
+    # A competing publisher can cause a unique key conflict. Retrying
+    # publication alone would acknowledge a rolled-back recipe write.
+    conflict = AsyncMock(side_effect=IntegrityError("insert", {}, ValueError()))
+    monkeypatch.setattr(
+        CatalogModelEntry,
+        "create" if operation in ("create", "import") else operation,
+        conflict,
+    )
+    with pytest.raises(ConflictException):
+        if operation == "create":
+            await routes.create_custom_recipe(db, admin, incoming)
+        elif operation == "update":
+            await routes.update_custom_recipe(db, admin, row.id, incoming, row.revision)
+        elif operation == "delete":
+            await routes.delete_custom_recipe(db, admin, row.id, row.revision)
+        else:
+            content = yaml.safe_dump({"recipes": [incoming.model_dump(mode="json")]})
+            await routes.import_custom_recipes(
+                db, admin, CustomRecipeImportRequest(content=content)
+            )
+
+    conflict.assert_awaited_once()
+    expected = ["original"] if operation in ("update", "delete") else []
+    stored = await CustomRecipe.all(db)
+    published = await CatalogModelEntry.all(db)
+    assert [r.recipe["variants"][0]["name"] for r in stored] == expected
+    assert [r.payload["variants"][0]["name"] for r in published] == expected
 
 
 @pytest.mark.asyncio
@@ -729,11 +802,9 @@ async def test_an_org_owner_manages_the_org_s_recipes_alone(db, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_an_admin_acting_in_no_org_manages_the_platform_s_alone(db, monkeypatch):
+async def test_an_admin_acting_in_no_org_manages_the_platform_s_alone(db):
     from gpustack.routes import custom_recipes as routes
 
-    reconcile = AsyncMock()
-    monkeypatch.setattr(routes, "reconcile_recipe_entries", reconcile)
     await routes.create_custom_recipe(db, tenant(7), recipe_in(variant("org")))
 
     platform = await routes.create_custom_recipe(
@@ -741,7 +812,7 @@ async def test_an_admin_acting_in_no_org_manages_the_platform_s_alone(db, monkey
     )
 
     assert platform.owner_principal_id is None
-    reconcile.assert_awaited_once()
+    assert await CatalogModelEntry.count(db) == 1
     listed = await routes.list_custom_recipes(db, tenant(admin=True))
     assert sorted(r.owner_principal_id or 0 for r in listed.items) == [0]
     # Acting in an Org, an admin manages that Org's.
@@ -769,13 +840,10 @@ async def test_a_local_checkpoint_is_looked_for_on_the_org_s_clusters_alone(
 
 
 @pytest.mark.asyncio
-async def test_custom_variants_are_scoped_and_require_a_current_revision(
-    db, monkeypatch
-):
+async def test_custom_variants_are_scoped_and_require_a_current_revision(db):
     from gpustack.api.exceptions import ConflictException, NotFoundException
     from gpustack.routes import custom_recipes as routes
 
-    monkeypatch.setattr(routes, "reconcile_recipe_entries", AsyncMock())
     admin = tenant(admin=True)
     original = recipe_in(variant("shared"))
     for org in [7, 8]:
