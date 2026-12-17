@@ -1,10 +1,13 @@
 import asyncio
 import base64
 import gzip
+import hashlib
 import io
+import json
 import re
 import time
 import zlib
+from collections import Counter
 from typing import Annotated, List, Optional
 
 import aiohttp
@@ -34,6 +37,7 @@ from gpustack.monitoring.time_range import measured_interval
 from gpustack.observability.request_traces import (
     SPAN_ID,
     TRACE_ID,
+    ObservationSource,
     RequestOutcome,
     RequestTraceCapabilities,
     RequestTraceDetail,
@@ -45,6 +49,7 @@ from gpustack.observability.request_traces import (
     get_request_trace,
     search_request_trace_page,
 )
+from gpustack.observability.trace_search import HttpStatusFilter, search_trace_entries
 from gpustack.schemas.model_usage_details import ModelUsageDetails
 from gpustack.schemas.models import Model, ModelInstance, member_worker_ids
 from gpustack.schemas.principals import Principal, PrincipalType
@@ -95,7 +100,14 @@ async def _populate_request_metrics(
     model_id: int,
     rows: List[RequestTraceRecord],
 ) -> None:
-    request_ids = {row.request_id for row in rows if row.request_id}
+    # An ID shared by multiple entries cannot attribute usage to one of them.
+    counts = Counter(
+        row.request_id
+        for row in rows
+        if row.observation_source == "platform" and row.request_id
+    )
+    request_ids = {request_id for request_id, count in counts.items() if count == 1}
+    request_ids.difference_update(row.request_id for row in rows if row.usage_ambiguous)
     if not request_ids:
         return
 
@@ -127,7 +139,8 @@ async def _populate_request_metrics(
             )
 
     for row in rows:
-        row.request_metrics = metrics.get(row.request_id)
+        if row.observation_source == "platform" and row.request_id in request_ids:
+            row.request_metrics = metrics.get(row.request_id)
 
 
 @router.get("/capabilities")
@@ -153,6 +166,8 @@ async def list_traces(
     session: SessionDep,
     window: str = "24h",
     q: Optional[str] = None,
+    scope: Optional[ObservationSource] = None,
+    http_status: Optional[HttpStatusFilter] = None,
     outcome: Optional[RequestOutcome] = None,
     instance_id: Annotated[Optional[int], Query(gt=0)] = None,
     no_engine: bool = False,
@@ -165,38 +180,90 @@ async def list_traces(
         raise BadRequestException(
             message="Trace search identifier must be at most 255 characters"
         )
-    now = int(time.time())
-    if cursor is not None:
-        position = _decode_cursor(cursor, now)
+    if scope and (outcome or no_engine):
+        raise BadRequestException(
+            message="outcome and no_engine require an unscoped query"
+        )
+    if http_status and scope not in ("platform", "router"):
+        raise BadRequestException(
+            message="HTTP status requires platform or router scope"
+        )
+    position = _page_position(cursor, window, start, end)
+    if (
+        scope
+        and cursor
+        and (
+            (start is not None and start != position.start)
+            or (end is not None and end != position.end)
+        )
+    ):
+        raise BadRequestException(message="Trace page cursor does not match range")
+    # Legacy callers have no query hash. Never resume a lightweight cursor
+    # through the branch-based query, or reuse one across models or filters.
+    if scope:
+        key = [
+            model_id,
+            scope,
+            q or None,
+            instance_id,
+            http_status,
+            position.start,
+            position.end,
+        ]
+        query_hash = hashlib.sha256(json.dumps(key).encode()).hexdigest()
+        if cursor is not None and position.query_hash != query_hash:
+            raise BadRequestException(message="Trace page cursor does not match query")
+        position.query_hash = query_hash
+        page = await search_trace_entries(
+            _query_client(request),
+            _query_url(),
+            model_id,
+            position=position,
+            page_size=page_size,
+            scope=scope,
+            identifier=q or None,
+            http_status=http_status,
+            instance_id=instance_id,
+        )
     else:
-        if start is None and end is None:
-            end = now + 1
-            try:
-                start = end - parse_window(window)
-            except ValueError as exc:
-                raise BadRequestException(message=str(exc)) from None
-        else:
-            try:
-                interval = measured_interval(start, end, now=now)
-            except ValueError:
-                raise BadRequestException(
-                    message="Provide start and end in the past with a span of up to 7 days"
-                ) from None
-            start, end = int(interval.start), int(interval.end)
-        position = TracePagePosition(start=start, end=end, before=end)
-    page = await search_request_trace_page(
-        _query_client(request),
-        _query_url(),
-        model_id,
-        position=position,
-        page_size=page_size,
-        identifier=q or None,
-        outcome=outcome,
-        instance_id=instance_id,
-        no_engine=no_engine,
-    )
+        if position.query_hash is not None:
+            raise BadRequestException(message="Trace page cursor does not match query")
+        page = await search_request_trace_page(
+            _query_client(request),
+            _query_url(),
+            model_id,
+            position=position,
+            page_size=page_size,
+            identifier=q or None,
+            outcome=outcome,
+            instance_id=instance_id,
+            no_engine=no_engine,
+        )
     await _populate_request_metrics(session, model_id, page.items)
     return page
+
+
+def _page_position(
+    cursor: Optional[str], window: str, start: Optional[int], end: Optional[int]
+) -> TracePagePosition:
+    now = int(time.time())
+    if cursor is not None:
+        return _decode_cursor(cursor, now)
+    if start is None and end is None:
+        end = now + 1
+        try:
+            start = end - parse_window(window)
+        except ValueError as exc:
+            raise BadRequestException(message=str(exc)) from None
+    else:
+        try:
+            interval = measured_interval(start, end, now=now)
+        except ValueError:
+            raise BadRequestException(
+                message="Provide start and end in the past with a span of up to 7 days"
+            ) from None
+        start, end = int(interval.start), int(interval.end)
+    return TracePagePosition(start=start, end=end, before=end)
 
 
 def _decode_cursor(cursor: str, now: int) -> TracePagePosition:
@@ -211,6 +278,20 @@ def _decode_cursor(cursor: str, now: int) -> TracePagePosition:
         or position.end - position.start > 7 * 24 * 3600
     ):
         raise BadRequestException(message="Invalid trace page cursor")
+    # A trace boundary cannot be resumed as a span boundary. An initial
+    # cursor with just the fixed window can still reopen the first page.
+    if position.query_hash is not None and (
+        position.before != position.end
+        or position.boundary is not None
+        or position.partial is not None
+        or position.after_request is not None
+        or (position.skipped and position.after_entry is None)
+    ):
+        raise BadRequestException(message="Invalid trace entry cursor")
+    if position.after_entry is not None:
+        second = position.after_entry[0] // 1_000_000_000
+        if position.query_hash is None or not position.start <= second < position.end:
+            raise BadRequestException(message="Invalid trace entry cursor")
     return position
 
 
@@ -222,7 +303,10 @@ async def get_trace(
     trace_id: Annotated[str, Path(pattern=f"^{TRACE_ID}$")],
     request_id: Optional[str] = None,
     entry_span_id: Annotated[Optional[str], Query(pattern=f"^{SPAN_ID}$")] = None,
+    scope: Optional[ObservationSource] = None,
 ) -> RequestTraceDetail:
+    if scope and entry_span_id is None:
+        raise BadRequestException(message="A scoped detail requires entry_span_id")
     detail = await get_request_trace(
         _query_client(request),
         _query_url(),
@@ -230,6 +314,7 @@ async def get_trace(
         trace_id,
         request_id,
         entry_span_id.lower() if entry_span_id is not None else None,
+        scope=scope,
     )
     if detail is None:
         raise NotFoundException(message="Request trace not found")
