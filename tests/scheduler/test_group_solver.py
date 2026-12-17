@@ -1166,3 +1166,81 @@ async def test_a_role_wider_than_any_machine_still_places():
     )
 
     assert isinstance(got, GroupPlacement)
+
+
+@pytest.mark.asyncio
+async def test_a_domain_smaller_than_first_role_is_not_examined():
+    """Domains proven smaller than the first role's replicas are skipped when viable ones exist."""
+    root, layers = tree([worker(1, "w1", "rack-a"), worker(2, "w2", "rack-b")])
+    examined = []
+    room = {1: 2, 2: 4}
+
+    async def capacity(role, worker_ids, placed):
+        if len(worker_ids) == 1:
+            examined.append(worker_ids[0])
+        used = {}
+        for entry in placed:
+            used[entry.worker_id] = used.get(entry.worker_id, 0) + 1
+        return {w: max(0, room[w] - used.get(w, 0)) for w in worker_ids}
+
+    got = await solve_group_placement(root, pd(prefill=3, decode=1), capacity, layers)
+
+    assert isinstance(got, GroupPlacement)
+    assert set(got.worker_ids()) == {2}
+    assert 1 not in examined
+
+
+@pytest.mark.asyncio
+async def test_non_ceiling_layer_below_requirement_examines_only_roomiest_domain():
+    """When every node holds 1 < 3 replicas, NODE_LAYER checks only 1 host before widening."""
+    workers = [worker(i, f"w{i}") for i in range(1, 5)]
+    root, layers = tree(workers, specs=[])
+    examined_single = []
+
+    async def capacity(role, worker_ids, placed):
+        if len(worker_ids) == 1:
+            examined_single.append(worker_ids[0])
+        used = {}
+        for entry in placed:
+            used[entry.worker_id] = used.get(entry.worker_id, 0) + 1
+        return {w: max(0, 1 - used.get(w, 0)) for w in worker_ids}
+
+    got = await solve_group_placement(root, pd(prefill=3, decode=1), capacity, layers)
+
+    assert isinstance(got, GroupPlacement)
+    assert len(got.worker_ids()) == 4
+    # Only the single roomiest tie-breaker node is probed once before widening.
+    assert examined_single == [4]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("spanning", [False, True])
+async def test_spanning_roles_are_not_pruned_by_single_worker_bound(spanning):
+    """Spanning roles disable the single-worker capacity bound so multi-node domains are kept."""
+    root, layers = tree(
+        [
+            worker(1, "w1", "rack-a"),
+            worker(2, "w2", "rack-b"),
+            worker(3, "w3", "rack-c"),
+        ]
+    )
+    examined = []
+
+    class Capacity:
+        async def __call__(self, _role, worker_ids, placed):
+            if len(worker_ids) == 1 and not placed:
+                examined.append(worker_ids[0])
+            used = {}
+            for entry in placed:
+                used[entry.worker_id] = used.get(entry.worker_id, 0) + 1
+            return {w: max(0, 1 - used.get(w, 0)) for w in worker_ids}
+
+        def spans_for(self, _role, worker_id):
+            if spanning and worker_id == 1:
+                return [1, 2]
+            return [worker_id]
+
+    got = await solve_group_placement(root, pd(prefill=2, decode=1), Capacity(), layers)
+
+    assert isinstance(got, GroupPlacement)
+    assert examined == ([1, 2, 3, 1, 2, 3] if spanning else [3, 3])

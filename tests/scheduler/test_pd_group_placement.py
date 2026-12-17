@@ -593,6 +593,168 @@ async def test_group_preserves_outer_path_check_diagnostics(config, monkeypatch)
 
 
 @pytest.mark.asyncio
+async def test_group_capacity_memoizes_worker_offers_across_layers_and_roles(
+    monkeypatch, config
+):
+    from gpustack.policies.candidate_selectors.vllm_resource_fit_selector import (
+        VLLMResourceFitSelector,
+    )
+
+    model = _pd_model(1, 1, router=0, params=["--tensor-parallel-size=8"])
+    fleet = _fleet("H100x8", 2)
+    selector_calls = []
+    real_select = VLLMResourceFitSelector.select_candidates
+
+    async def spy_select(self, workers):
+        selector_calls.append(([w.id for w in workers], len(self._model_instances)))
+        return await real_select(self, workers)
+
+    monkeypatch.setattr(VLLMResourceFitSelector, "select_candidates", spy_select)
+
+    placed, messages = await _place(config, model, fleet)
+
+    assert messages == []
+    assert placed == {
+        "prefill": [(23, list(range(8)))],
+        "decode": [(22, list(range(8)))],
+    }
+    # Untouched workers are probed once during sizing, then reused across
+    # NODE_LAYER, cluster root, and the identical-projection decode role;
+    # only the placed worker is re-probed when already occupied, plus 2 commit
+    # calls = 6 total selector passes.
+    assert len(selector_calls) == 6
+    assert selector_calls[:2] == [([22], 0), ([23], 0)]
+
+
+@pytest.mark.asyncio
+async def test_group_capacity_does_not_share_offers_across_different_role_overrides(
+    config,
+):
+    model = Model(
+        name="pd",
+        source=SourceEnum.HUGGING_FACE,
+        huggingface_repo_id="meta-llama/Llama-3.1-8B-Instruct",
+        backend=BackendEnum.VLLM.value,
+        roles=[
+            RoleSpec(
+                name="prefill",
+                replicas=2,
+                backend_parameters=["--gpu-memory-utilization=0.9"],
+            ),
+            RoleSpec(
+                name="decode",
+                replicas=2,
+                backend_parameters=["--gpu-memory-utilization=0.45"],
+            ),
+        ],
+    )
+    model.id = 1
+    model.cluster_id = 1
+    fleet = _fleet("A100x2", 1, cards=1)
+
+    backend_session, weight_size = _offline()
+    with backend_session, weight_size:
+        capacity = GroupCapacity(
+            config, model, fleet, [], [], resource_view=ResourceView([])
+        )
+        prefill_slots = await capacity("prefill", [fleet[0].id], [])
+        decode_slots = await capacity("decode", [fleet[0].id], [])
+
+    assert prefill_slots == {fleet[0].id: 1}
+    assert decode_slots == {fleet[0].id: 2}
+
+
+@pytest.mark.asyncio
+async def test_group_capacity_reprobes_when_cached_offer_hit_lower_limit(
+    monkeypatch, config
+):
+    from gpustack.policies.candidate_selectors.vllm_resource_fit_selector import (
+        VLLMResourceFitSelector,
+    )
+
+    model = _pd_model(2, 1, router=0, params=["--gpu-memory-utilization=0.9"])
+    fleet = _fleet("A100x2", 1)
+    selector_calls = 0
+    real_select = VLLMResourceFitSelector.select_candidates
+
+    async def spy_select(self, workers):
+        nonlocal selector_calls
+        selector_calls += 1
+        return await real_select(self, workers)
+
+    monkeypatch.setattr(VLLMResourceFitSelector, "select_candidates", spy_select)
+
+    backend_session, weight_size = _offline()
+    with backend_session, weight_size:
+        capacity = GroupCapacity(
+            config, model, fleet, [], [], resource_view=ResourceView([])
+        )
+        decode_slots = await capacity("decode", [fleet[0].id], [])
+        prefill_slots = await capacity("prefill", [fleet[0].id], [])
+        repeat_decode = await capacity("decode", [fleet[0].id], [])
+
+    assert decode_slots == {fleet[0].id: 1}
+    assert prefill_slots == {fleet[0].id: 2}
+    assert repeat_decode == {fleet[0].id: 1}
+    # 1 pass for decode (cap=1), 2 passes for prefill (limit=2 fits both), 0 for repeat decode.
+    assert selector_calls == 3
+
+
+@pytest.mark.asyncio
+async def test_group_placement_quiets_selector_info_logs_and_preserves_refusals(
+    caplog, config
+):
+    import logging
+    from gpustack.policies.event_recorder.recorder import (
+        EventCollector,
+        EventLevelEnum,
+    )
+
+    caplog.set_level(logging.INFO)
+    fleet = _fleet("H100x8", 2)
+
+    caplog.clear()
+    placed, messages = await _place(
+        config, _pd_model(1, 1, router=0, params=["--tensor-parallel-size=8"]), fleet
+    )
+    assert messages == []
+    assert placed is not None
+    selector_info = [
+        r
+        for r in caplog.records
+        if r.levelno == logging.INFO
+        and r.name.startswith("gpustack.policies.candidate_selectors")
+    ]
+    summary_info = [
+        r
+        for r in caplog.records
+        if r.levelno == logging.INFO
+        and r.name == "gpustack.scheduler.group_capacity"
+        and "Calculated resource claim for model" in r.getMessage()
+    ]
+    assert selector_info == []
+    assert len(summary_info) == 2
+
+    caplog.clear()
+    refused, refusal_messages = await _place(
+        config, _pd_model(2, 2, router=0, params=["--tensor-parallel-size=8"]), fleet
+    )
+    assert refused is None
+    assert any("requires approximately" in m for m in refusal_messages)
+
+    caplog.clear()
+    direct_logger = logging.getLogger("gpustack.test.direct_selector")
+    collector = EventCollector(_pd_model(1, 1, router=0), event_logger=direct_logger)
+    collector.add(EventLevelEnum.INFO, "direct_msg", "direct event")
+    assert any(
+        r.levelno == logging.INFO
+        and r.name == "gpustack.test.direct_selector"
+        and "direct event" in r.getMessage()
+        for r in caplog.records
+    )
+
+
+@pytest.mark.asyncio
 async def test_a_low_utilization_lets_two_members_share_one_card(config):
     """`--gpu-memory-utilization` is the whole of "how many fit on a card".
 
