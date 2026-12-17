@@ -71,7 +71,10 @@ logger = logging.getLogger(__name__)
 
 
 # A worker that is down or unroutable fails the connect quickly; the total
-# budget is for generation, which can legitimately run long.
+# budget is for generation, which can legitimately run long. This bounds the
+# socket the server itself opens: the worker's for a direct-mode worker, the
+# local proxy listener's for a tunnel-mode one, whose connect through the
+# tunnel has its own timeouts in the websocket proxy.
 _WORKER_CONNECT_TIMEOUT = 10
 
 
@@ -91,6 +94,11 @@ async def _get_dispatch_worker(
     put the old row back for the cache's whole TTL. A tunnel-mode worker
     without an address cannot be dispatched to at all, so that case is
     re-read from the database before it is treated as disconnected.
+
+    The re-read is one attempt, in the request's own transaction: where that
+    reads from a snapshot (REPEATABLE READ, the MySQL default) it can still
+    miss an address committed after the transaction began. That request gets a
+    503, and the next one sees the address.
     """
     service = WorkerService(session)
     worker = await service.get_by_id(worker_id)
