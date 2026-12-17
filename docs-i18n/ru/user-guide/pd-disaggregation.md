@@ -184,11 +184,11 @@ GPUStack сравнивает запрос CPU для Router (по умолча�
 
 | Режим | Без кэша | Внутрипроцессный кэш | Служба кэширования |
 | --- | --- | --- | --- |
-| `vllm-nixl` (по умолчанию NVIDIA) | `NixlConnector` | `NixlConnector` + `LMCacheConnectorV1` | Только предварительное заполнение: `NixlConnector` + LMCache; Только LMCache |
-| `vllm-mooncake` (NVIDIA) | `MooncakeConnector` | `MooncakeConnector` + `LMCacheConnectorV1` | `MooncakeConnector` + `MooncakeStoreConnector`; Только Mooncake |
+| `vllm-nixl` (по умолчанию NVIDIA) | `NixlConnector` | `NixlConnector` + `SimpleCPUOffloadConnector` | Только предварительное заполнение: `NixlConnector` + LMCache; Только LMCache |
+| `vllm-mooncake` (NVIDIA) | `MooncakeConnector` | `MooncakeConnector` + `SimpleCPUOffloadConnector` | `MooncakeConnector` + `MooncakeStoreConnector`; Только Mooncake |
 | `vllm-ascend-mooncake` | Разъем Mooncake PD, выбранная моделью | Разъем PD + `SimpleCPUOffloadConnector` | Разъем PD + `AscendStoreConnector`; Только Mooncake |
 
-Дочерний элемент LMCache в процессе использует `kv_both` в обеих ролях. Общий LMCache поддерживается при предварительном заполнении только для NIXL. Его соединитель MP может загружать кэшированный префикс, даже если MultiConnector назначает загрузку запроса NIXL; второе асинхронное завершение может привести к сбою декодирования ([vLLM #53049](https://github.com/vllm-project/vllm/issues/53049)). NVIDIA Mooncake Store использует `kv_both` при предварительном заполнении и `kv_consumer` при декодировании. Ascend Store использует `kv_producer` при предварительном заполнении и `kv_consumer` при декодировании. Эти конфигурации соответствуют [vLLM 0.29 Mooncake Store](https://docs.vllm.ai/en/v0.29.0/features/mooncake_store_connector_usage/#disaggregated-prefill-decode-xpyd) и [vLLM-Ascend 0.23 KV пулу](https://docs.vllm.ai/projects/ascend/en/v0.23.0/user_guide/feature_guide/kv_pool.html).
+Внутрипроцессный дочерний элемент `SimpleCPUOffloadConnector` использует `kv_both` в обеих ролях. Общий LMCache поддерживается при предварительном заполнении только для NIXL. Его соединитель MP может загружать кэшированный префикс, даже если MultiConnector назначает загрузку запроса NIXL; второе асинхронное завершение может привести к сбою декодирования ([vLLM #53049](https://github.com/vllm-project/vllm/issues/53049)). NVIDIA Mooncake Store использует `kv_both` при предварительном заполнении и `kv_consumer` при декодировании. Ascend Store использует `kv_producer` при предварительном заполнении и `kv_consumer` при декодировании. Эти конфигурации соответствуют [vLLM 0.29 Mooncake Store](https://docs.vllm.ai/en/v0.29.0/features/mooncake_store_connector_usage/#disaggregated-prefill-decode-xpyd) и [vLLM-Ascend 0.23 KV пулу](https://docs.vllm.ai/projects/ascend/en/v0.23.0/user_guide/feature_guide/kv_pool.html).
 
 Ascend выбирает `MooncakeConnectorV1` для стандартных макетов KV, включая Qwen3, GLM-5 и DeepSeek V3.1, и `MooncakeHybridConnector` для гибридных макетов, таких как DeepSeek V4, V4 Flash и V4 Pro. Выбор считывает предварительно подготовленную конфигурацию, включая сжатое внимание и повторяющиеся уровни, а не имя развертывания. Обе роли используют один и тот же сохраненный выбор. Если метаданные макета недоступны, гибридный соединитель обрабатывает резервный вариант стандартного макета. GPUStack сохраняет этот выбор для входных данных модели развертывания, поэтому метаданные, которые становятся доступными после запуска члена, не могут заставить другого участника использовать другой соединитель.
 
@@ -289,3 +289,14 @@ GPUStack считает значение, состоящее только из �
 - Все члены группы должны использовать один и тот же тип графического процессора; групповое смешивание типов карт не может быть допущено атомарно.
 - Роли ограничены: предварительное заполнение, декодирование и маршрутизация.
 - **Политика маршрутизации.** Когда в режимах `vllm-nixl` и `vllm-ascend-mooncake` включён `--enable-igw`, Prefill и Decode используют общую политику. Значение по умолчанию — `cache_aware`. Чтобы изменить его, задайте `--policy` для роли Router. В режимах с отдельными политиками для стадий, включая статический `vllm-mooncake` и SGLang, используйте `--prefill-policy` и `--decode-policy`.
+
+### HTTP 403 в ответ на запросы рендеринга { #http-403-on-render-requests }
+
+При использовании политики `cache_aware` vLLM Router может запросить рендеринг промпта у обоих движков, Prefill и Decode, прежде чем выбрать маршрут для запроса к `/v1/chat/completions`. Если движок vLLM запущен без `--enable-scale-out`, в его журнале доступа может появиться код HTTP 403 для запроса `POST /v1/chat/completions/render` от маршрутизатора. Сообщение `Scale-out endpoints are disabled` в журнале запуска этого движка подтверждает, что конечные точки горизонтального масштабирования отключены.
+
+Маршрутизатор классифицирует этот ответ 403 как `preparation_rejected` и пропускает резервный вызов `/tokenize`. Без токенов промпта для оценки совпадения префиксов маршрутизатор может выбрать наименее загруженный воркер на соответствующем этапе. При этом исходный запрос чата может завершиться успешно.
+
+Когда на обоих этапах используется `cache_aware`, счётчик Prometheus `vllm_router_kv_routing_inputs_total{transport="pd_decode",result="preparation_rejected"}` на маршрутизаторе учитывает только отклонённые запросы на подготовку данных на этапе Decode. Он не различает коды ответа HTTP и не учитывает отказы на этапе Prefill или неудачные запросы чата.
+
+- Если маршрутизация с учётом кэша не нужна и маршрутизатор использует общую политику, задайте `--policy round_robin` для роли Router.
+- Чтобы сохранить маршрутизацию с учётом кэша, рассмотрите возможность включить `--enable-scale-out` на затронутых движках vLLM. Предварительно проверьте настройки доступа, поскольку этот флаг также включает другие конечные точки.

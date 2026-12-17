@@ -45,13 +45,11 @@ from gpustack.policies.worker_filters.gpu_schedulability_filter import (
 )
 from gpustack.policies.worker_filters.label_matching_filter import (
     LabelMatchingFilter,
-    label_matching,
 )
 from gpustack.policies.worker_filters.local_path_filter import (
     cached_path_diagnostics,
     reuse_path_checks,
 )
-from gpustack.utils.gpu_config import get_gpu_labels, is_gpu_in_maintenance
 from gpustack import envs
 from gpustack.routes.models import validate_model_in
 from gpustack.policies.utils import _CACHED_ESTIMATE_VRAM
@@ -123,11 +121,15 @@ from gpustack.utils.gpu import (
     all_gpu_match,
     any_gpu_match,
     find_one_gpu,
-    make_gpu_id,
     compare_compute_capability,
 )
 from gpustack.scheduler.offer_slot import _stand_in_for
 from gpustack.utils.command import flatten_to_argv
+from gpustack.utils.vllm_topology import (
+    model_executor_backend,
+    parse_user_parallelism,
+    vllm_lb_mode,
+)
 from gpustack.utils.context_length import (
     MIN_CONTEXT_LENGTH,
     estimate_available_kv_bytes_per_gpu,
@@ -152,7 +154,18 @@ from gpustack.utils.hybrid_attention import (
 )
 from gpustack.validation.pd.common import pairing_metadata_model
 from gpustack.validation.pd.pairing import one_sided_mtp_role
-from gpustack.utils.vllm_kv_cache import ascend_local_kv_cache_unsupported_reason
+from gpustack.utils.vllm_kv_cache import (
+    VLLM_SIMPLE_CPU_OFFLOAD_MIN_VERSION,
+    candidate_gpu_targets,
+    combine_vllm_argv,
+    has_vllm_pipeline_parallel,
+    is_vllm_local_kv_cache_vendor_supported,
+    is_vllm_prefix_caching_disabled,
+    resolve_vllm_target_version,
+    uses_vllm_simple_cpu_offload_connector,
+    vllm_local_kv_cache_unsupported_reason,
+    worker_platform_arch,
+)
 from gpustack.utils.hub import (
     auth_check,
     get_hugging_face_model_min_gguf_path,
@@ -703,28 +716,23 @@ async def evaluate_model(
 
     await set_gguf_model_file_path(config, model)
 
-    evaluations = [
-        (evaluate_model_input, (session, model, cluster_id)),
-        (evaluate_model_metadata, (config, model, workers)),
-        (evaluate_environment, (model, workers)),
-        # Last: the metadata step has proven the pretrained config readable.
-        (
-            evaluate_hybrid_model_kv_cache,
-            (session, model, workers, None, cache_services),
-        ),
-    ]
-    for evaluation, args in evaluations:
-        compatible, messages = await evaluation(
-            *args, backend_families=backend_families
-        )
-        if not compatible:
-            result.compatible = False
-            result.compatibility_messages = (
-                ["Unable to verify model compatibility on the available workers."]
-                if private_worker_ids and evaluation is evaluate_model_metadata
-                else messages
-            )
-            return result
+    runner_overrides = await _load_vllm_local_cache_runner_overrides(
+        session, model, backend_families=backend_families
+    )
+
+    if not await _run_pre_placement_evaluations(
+        config=config,
+        session=session,
+        model=model,
+        workers=workers,
+        cluster_id=cluster_id,
+        cache_services=cache_services,
+        backend_families=backend_families,
+        runner_overrides=runner_overrides,
+        private_worker_ids=private_worker_ids,
+        result=result,
+    ):
+        return result
 
     workers_by_cluster: Dict[int, List[Worker]] = defaultdict(list)
     for worker in workers:
@@ -750,6 +758,23 @@ async def evaluate_model(
         private_worker_ids=private_worker_ids,
         retiring_by_worker=retiring_by_worker,
     )
+
+    placed_incompatibility = await _filter_placed_vllm_local_kv_cache_clusters(
+        session=session,
+        model=model,
+        result=result,
+        workers_by_cluster=workers_by_cluster,
+        role_claims_by_cluster_id=role_claims_by_cluster_id,
+        candidate_by_cluster_id=candidate_by_cluster_id,
+        group_candidates_by_cluster_id=group_candidates_by_cluster_id,
+        backend_families=backend_families,
+        runner_overrides=runner_overrides,
+    )
+    if placed_incompatibility:
+        result.resource_claim = None
+        result.compatible = False
+        result.compatibility_messages.append(placed_incompatibility)
+        return result
 
     if result.resource_claim_by_cluster_id:
         first_cluster_id = next(iter(result.resource_claim_by_cluster_id))
@@ -833,6 +858,50 @@ async def evaluate_model(
     return result
 
 
+async def _run_pre_placement_evaluations(
+    *,
+    config: Config,
+    session: AsyncSession,
+    model: ModelSpec,
+    workers: List[Worker],
+    cluster_id: Optional[int],
+    cache_services: Optional[Dict[int, Optional[CacheService]]],
+    backend_families: Mapping[str, str],
+    runner_overrides: Optional[List],
+    private_worker_ids: frozenset[int],
+    result: ModelEvaluationResult,
+) -> bool:
+    """Run input, metadata, environment, and hybrid KV checks before placement."""
+    evaluations = [
+        (evaluate_model_input, (session, model, cluster_id), {}),
+        (evaluate_model_metadata, (config, model, workers), {}),
+        (
+            evaluate_environment,
+            (model, workers),
+            {"runner_overrides": runner_overrides},
+        ),
+        # Last: the metadata step has proven the pretrained config readable.
+        (
+            evaluate_hybrid_model_kv_cache,
+            (session, model, workers, None, cache_services),
+            {"runner_overrides": runner_overrides},
+        ),
+    ]
+    for evaluation, args, kwargs in evaluations:
+        compatible, messages = await evaluation(
+            *args, backend_families=backend_families, **kwargs
+        )
+        if not compatible:
+            result.compatible = False
+            result.compatibility_messages = (
+                ["Unable to verify model compatibility on the available workers."]
+                if private_worker_ids and evaluation is evaluate_model_metadata
+                else messages
+            )
+            return False
+    return True
+
+
 def _record_placement(result, model, grouped, simulated, workers):
     if not grouped and not simulated:
         return
@@ -890,6 +959,332 @@ def _cluster_diagnostics(
     # Filter, topology, selector and port messages can describe multiple
     # workers at once. Only publish diagnostics with visible provenance.
     return cached_path_diagnostics(visible)
+
+
+def _narrow_worker_gpus(
+    worker: Worker,
+    gpu_indexes: Optional[List[int]],
+    gpu_type: Optional[str] = None,
+) -> Worker:
+    if not worker.status or not worker.status.gpu_devices:
+        return worker
+    all_devices = list(worker.status.gpu_devices)
+    selected = set(gpu_indexes) if gpu_indexes else None
+    devices = all_devices
+    if gpu_type and selected is not None:
+        matched = [
+            g
+            for g in all_devices
+            if (g.type == gpu_type or g.name == gpu_type) and g.index in selected
+        ]
+        if matched:
+            devices = matched
+        else:
+            by_index = [g for g in all_devices if g.index in selected]
+            if by_index:
+                devices = by_index
+    elif selected is not None:
+        matched = [g for g in all_devices if g.index in selected]
+        if matched:
+            devices = matched
+    elif gpu_type:
+        matched = [g for g in all_devices if g.type == gpu_type or g.name == gpu_type]
+        if matched:
+            devices = matched
+    if len(devices) == len(all_devices):
+        return worker
+    return worker.model_copy(
+        update={"status": worker.status.model_copy(update={"gpu_devices": devices})}
+    )
+
+
+def _placed_workers_for_candidate(
+    candidate: ModelInstanceScheduleCandidate,
+    cluster_workers: List[Worker],
+) -> List[Worker]:
+    placed = [
+        _narrow_worker_gpus(candidate.worker, candidate.gpu_indexes, candidate.gpu_type)
+    ]
+    if candidate.subordinate_workers:
+        workers_by_id = {w.id: w for w in cluster_workers}
+        for sub in candidate.subordinate_workers:
+            sub_worker = workers_by_id.get(sub.worker_id)
+            if sub_worker is not None:
+                sub_gpu_type = sub.gpu_type or candidate.gpu_type
+                placed.append(
+                    _narrow_worker_gpus(sub_worker, sub.gpu_indexes, sub_gpu_type)
+                )
+    return placed
+
+
+def _candidate_has_pipeline_parallel(
+    effective: ModelSpecBase,
+    candidate: ModelInstanceScheduleCandidate,
+    placed_workers: List[Worker],
+    runner_overrides: Optional[List] = None,
+    *,
+    extra_arguments: Optional[List[str]] = None,
+) -> bool:
+    """Whether the placed candidate uses pipeline parallelism (explicit or auto)."""
+    backend_parameters = getattr(effective, "backend_parameters", None)
+    if has_vllm_pipeline_parallel(backend_parameters, extra_arguments):
+        return True
+    if not candidate.subordinate_workers:
+        return False
+
+    # Mirror vllm._build_command_args: EPD folds entrypoint/run_command into
+    # parallelism detection; other deployments inspect backend_parameters only.
+    is_epd = (
+        getattr(getattr(effective, "disaggregation", None), "topology", None) == "epd"
+    )
+    if is_epd and extra_arguments:
+        parallelism_args = combine_vllm_argv(backend_parameters, extra_arguments)
+        tokenized = True
+    else:
+        parallelism_args = backend_parameters
+        tokenized = False
+
+    if vllm_lb_mode(parallelism_args, tokenized=tokenized) == "multi_port_external":
+        return False
+
+    resolved_version = get_engine_version(effective)
+    if (
+        not resolved_version
+        and placed_workers
+        and placed_workers[0].status
+        and placed_workers[0].status.gpu_devices
+    ):
+        resolved_version = _resolve_target_vllm_version(
+            effective,
+            placed_workers[0],
+            placed_workers[0].status.gpu_devices[0],
+            runner_overrides,
+        )
+
+    executor_model = (
+        effective.model_copy(update={"backend_version": resolved_version})
+        if resolved_version and not get_engine_version(effective)
+        else effective
+    )
+    if model_executor_backend(executor_model) == "mp":
+        # Multinode MP topology preserves user.pp (default 1); explicit pp > 1
+        # is already caught above.
+        return False
+
+    # Ray multi-node fallback derives pp >= nnodes (> 1) when user omits tp/pp/dp.
+    user = parse_user_parallelism(parallelism_args, last_wins=True, tokenized=tokenized)
+    return user.tp is None and user.pp is None and user.dp is None
+
+
+async def _resolve_placed_launch_extra_args(
+    session: Optional[AsyncSession],
+    effective: ModelSpecBase,
+    role_name: Optional[str],
+    candidate: ModelInstanceScheduleCandidate,
+) -> Optional[List[str]]:
+    """Render entrypoint and run_command args ahead of user backend_parameters."""
+    template = await _load_launch_template(session, effective, role_name=role_name)
+    launch_args, resolvable = _render_launch_args(template, effective, candidate)
+    if not resolvable:
+        return None
+    tail_len = len(template.backend_parameters)
+    extra_args = launch_args[:-tail_len] if tail_len else launch_args
+    return extra_args or None
+
+
+def _placed_vllm_local_cache_checks(
+    model: ModelSpec,
+    cluster_workers: List[Worker],
+    candidate: Optional[ModelInstanceScheduleCandidate],
+    candidates_by_role: Optional[Dict[str, List[ModelInstanceScheduleCandidate]]],
+    backend_families: Mapping[str, str],
+) -> List[
+    Tuple[ModelSpecBase, Optional[str], ModelInstanceScheduleCandidate, List[Worker]]
+]:
+    """Pair each vLLM local-cache effective spec with its placed worker(s)."""
+    checks: List[
+        Tuple[
+            ModelSpecBase, Optional[str], ModelInstanceScheduleCandidate, List[Worker]
+        ]
+    ] = []
+    if not model.roles:
+        ext = model.extended_kv_cache
+        if (
+            candidate is not None
+            and ext
+            and ext.is_local()
+            and get_backend_family(model, backend_families) == BackendEnum.VLLM
+        ):
+            checks.append(
+                (
+                    model,
+                    None,
+                    candidate,
+                    _placed_workers_for_candidate(candidate, cluster_workers),
+                )
+            )
+        return checks
+
+    if not candidates_by_role:
+        return checks
+
+    projection_input = model.model_copy(
+        update={
+            "name": model.name or "model-evaluation",
+            "owner_principal_id": model.owner_principal_id or _platform_principal_id(),
+        }
+    )
+    for role in model.roles:
+        if role_takes_no_accelerator(model, role.name):
+            continue
+        effective = role_effective_model(projection_input, role.name)
+        ext = effective.extended_kv_cache
+        if (
+            not (ext and ext.is_local())
+            or get_backend_family(effective, backend_families) != BackendEnum.VLLM
+        ):
+            continue
+        for role_candidate in candidates_by_role.get(role.name) or []:
+            checks.append(
+                (
+                    effective,
+                    role.name,
+                    role_candidate,
+                    _placed_workers_for_candidate(role_candidate, cluster_workers),
+                )
+            )
+    return checks
+
+
+async def _check_placed_vllm_local_kv_cache(
+    *,
+    model: ModelSpec,
+    cluster_workers: List[Worker],
+    candidate: Optional[ModelInstanceScheduleCandidate],
+    candidates_by_role: Optional[Dict[str, List[ModelInstanceScheduleCandidate]]],
+    backend_families: Mapping[str, str],
+    runner_overrides: Optional[List] = None,
+    session: Optional[AsyncSession] = None,
+) -> Optional[str]:
+    """Re-verify local vLLM KV cache compatibility against placed devices.
+
+    Pre-placement checks see the unfiltered cluster so they do not duplicate
+    scheduler filters (``worker_selector``, ``gpu_type_selector``, resource
+    fit). Re-running the same local and hybrid checks against the scheduler's
+    selected worker(s) catches mixed-cluster placements that land on an
+    incompatible device or runtime.
+    """
+    checks = _placed_vllm_local_cache_checks(
+        model, cluster_workers, candidate, candidates_by_role, backend_families
+    )
+    if not checks:
+        return None
+
+    hybrid_targets: List[Tuple[ModelSpecBase, Worker, Any]] = []
+    for effective, role_name, placed_candidate, placed_workers in checks:
+        extra_arguments = await _resolve_placed_launch_extra_args(
+            session, effective, role_name, placed_candidate
+        )
+        pipeline_parallel = _candidate_has_pipeline_parallel(
+            effective,
+            placed_candidate,
+            placed_workers,
+            runner_overrides,
+            extra_arguments=extra_arguments,
+        )
+        for placed_worker in placed_workers:
+            message = evaluate_local_extended_kv_cache(
+                effective,
+                [placed_worker],
+                runner_overrides=runner_overrides,
+                pipeline_parallel=pipeline_parallel,
+                extra_arguments=extra_arguments,
+            )
+            if message:
+                return message
+            if hybrid_verdict_possible(
+                effective,
+                None,
+                backend_family=BackendEnum.VLLM,
+                workers=[placed_worker],
+                runner_overrides=runner_overrides,
+            ):
+                hybrid_targets.append(
+                    (effective, placed_worker, placed_candidate.pretrained_config)
+                )
+
+    if not hybrid_targets:
+        return None
+
+    pretrained_config = next(
+        (cfg for _, _, cfg in hybrid_targets if cfg is not None), None
+    )
+    if pretrained_config is None:
+        try:
+            pretrained_config = await get_pretrained_config_with_workers(
+                model,
+                workers=cluster_workers,
+                backend_family=get_backend_family(model, backend_families),
+            )
+        except Exception as e:
+            logger.debug(
+                f"Skipping placed hybrid-model KV cache check for "
+                f"{model.name or model.readable_source}: {e}"
+            )
+            return None
+
+    if not is_hybrid_attention(pretrained_config):
+        return None
+
+    for effective, placed_worker, _ in hybrid_targets:
+        message = evaluate_local_hybrid_kv_cache(
+            effective, [placed_worker], runner_overrides=runner_overrides
+        )
+        if message:
+            return message
+    return None
+
+
+async def _filter_placed_vllm_local_kv_cache_clusters(
+    *,
+    session: Optional[AsyncSession],
+    model: ModelSpec,
+    result: ModelEvaluationResult,
+    workers_by_cluster: Mapping[int, List[Worker]],
+    role_claims_by_cluster_id: Dict[int, Dict[str, ResourceClaim]],
+    candidate_by_cluster_id: Dict[int, ModelInstanceScheduleCandidate],
+    group_candidates_by_cluster_id: Dict[
+        int, Dict[str, List[ModelInstanceScheduleCandidate]]
+    ],
+    backend_families: Mapping[str, str],
+    runner_overrides: Optional[List] = None,
+) -> Optional[str]:
+    """Drop clusters whose placed devices fail local vLLM KV cache checks.
+
+    Returns the first incompatibility message only when every previously
+    placeable cluster was eliminated.
+    """
+    incompatibilities: List[str] = []
+    for cid in list(result.resource_claim_by_cluster_id):
+        incompatibility = await _check_placed_vllm_local_kv_cache(
+            session=session,
+            model=model,
+            cluster_workers=workers_by_cluster.get(cid, []),
+            candidate=candidate_by_cluster_id.get(cid),
+            candidates_by_role=group_candidates_by_cluster_id.get(cid),
+            backend_families=backend_families,
+            runner_overrides=runner_overrides,
+        )
+        if incompatibility:
+            incompatibilities.append(incompatibility)
+            result.resource_claim_by_cluster_id.pop(cid, None)
+            role_claims_by_cluster_id.pop(cid, None)
+            candidate_by_cluster_id.pop(cid, None)
+            group_candidates_by_cluster_id.pop(cid, None)
+
+    if not result.resource_claim_by_cluster_id and incompatibilities:
+        return incompatibilities[0]
+    return None
 
 
 async def _evaluate_cluster_placements(
@@ -1459,11 +1854,37 @@ async def _schedulable_environment_workers(
     return result
 
 
+async def _load_vllm_local_cache_runner_overrides(
+    session: Optional[AsyncSession],
+    model: ModelSpec,
+    *,
+    backend_families: Optional[Mapping[str, str]] = None,
+) -> Optional[List]:
+    """Load runner overrides only when evaluating an Auto built-in vLLM local cache."""
+    if session is None:
+        return None
+    needs_auto_lookup = any(
+        effective.extended_kv_cache
+        and effective.extended_kv_cache.is_local()
+        and get_backend(effective) == BackendEnum.VLLM
+        and get_backend_family(effective, backend_families) == BackendEnum.VLLM
+        and not getattr(effective, "image_name", None)
+        and not get_engine_version(effective)
+        for effective in _cache_evaluation_models(model)
+    )
+    if not needs_auto_lookup:
+        return None
+    from gpustack.schemas.runner_source import RunnerOverrideEntry
+
+    return await RunnerOverrideEntry.all(session)
+
+
 async def evaluate_environment(
     model: ModelSpec,
     workers: List[Worker],
     *,
     backend_families: Optional[Mapping[str, str]] = None,
+    runner_overrides: Optional[List] = None,
 ) -> Tuple[bool, List[str]]:
     roles = model.roles or [None]
     families = {
@@ -1505,11 +1926,60 @@ async def evaluate_environment(
     if BackendEnum.VLLM in families:
         for effective in _cache_evaluation_models(model):
             if get_backend_family(effective, backend_families) == BackendEnum.VLLM:
-                message = evaluate_local_extended_kv_cache(effective, workers)
+                message = evaluate_local_extended_kv_cache(
+                    effective, workers, runner_overrides=runner_overrides
+                )
                 if message:
                     return False, [message]
 
     return True, []
+
+
+def _candidate_gpu_targets(
+    model: ModelSpecBase, workers: List[Worker]
+) -> List[Tuple[Worker, GPUDeviceStatus]]:
+    return candidate_gpu_targets(model.gpu_selector, workers)
+
+
+def _resolve_target_vllm_version(
+    model: ModelSpecBase,
+    worker: Worker,
+    gpu: GPUDeviceStatus,
+    runner_overrides: Optional[List] = None,
+) -> Optional[str]:
+    return resolve_vllm_target_version(
+        get_backend(model),
+        get_engine_version(model),
+        getattr(model, "image_name", None),
+        worker,
+        gpu,
+        runner_overrides=runner_overrides,
+    )
+
+
+def _make_target_vllm_version_resolver(
+    model: ModelSpecBase,
+    runner_overrides: Optional[List] = None,
+) -> Callable[[Worker, GPUDeviceStatus], Optional[str]]:
+    cache: Dict[
+        Tuple[Optional[str], Optional[str], Optional[str], Optional[str]],
+        Optional[str],
+    ] = {}
+
+    def resolve(worker: Worker, gpu: GPUDeviceStatus) -> Optional[str]:
+        key = (
+            gpu.vendor,
+            gpu.arch_family,
+            getattr(gpu, "runtime_version", None),
+            worker_platform_arch(worker),
+        )
+        if key not in cache:
+            cache[key] = _resolve_target_vllm_version(
+                model, worker, gpu, runner_overrides
+            )
+        return cache[key]
+
+    return resolve
 
 
 def candidate_gpus(
@@ -1523,33 +1993,16 @@ def candidate_gpus(
     filters are not replayed here — they run in ``find_candidate``, further
     down the evaluation.
     """
-    selector = model.gpu_selector
-    selected = set(getattr(selector, "gpu_ids", None) or []) if selector else set()
-    label_selector = getattr(selector, "label_selector", None) if selector else None
-
-    gpus: List[GPUDeviceStatus] = []
-    for worker in workers:
-        if not worker.status or not worker.status.gpu_devices:
-            continue
-        for gpu in worker.status.gpu_devices:
-            if is_gpu_in_maintenance(worker, gpu):
-                continue
-            if (
-                selected
-                and make_gpu_id(worker.name, gpu.type, gpu.index) not in selected
-            ):
-                continue
-            if label_selector and not label_matching(
-                label_selector, get_gpu_labels(worker, gpu)
-            ):
-                continue
-            gpus.append(gpu)
-    return gpus
+    return [gpu for _, gpu in _candidate_gpu_targets(model, workers)]
 
 
 def evaluate_local_extended_kv_cache(
     model: ModelSpecBase,
     workers: List[Worker],
+    *,
+    runner_overrides: Optional[List] = None,
+    pipeline_parallel: Optional[bool] = None,
+    extra_arguments: Optional[List[str]] = None,
 ) -> Optional[str]:
     """Why no GPU the deployment could land on runs vLLM's local extended
     KV cache.
@@ -1562,44 +2015,50 @@ def evaluate_local_extended_kv_cache(
     extended_kv_cache = model.extended_kv_cache
     if not (extended_kv_cache and extended_kv_cache.is_local()):
         return None
-    # PD engine-version ranges are advisory; accelerator compatibility is
-    # still evaluated before deployment.
+    # PD general engine-version floors are advisory; accelerator limits,
+    # prefix-caching conflicts, and known unsafe PP version bounds are still
+    # enforced before deployment.
     disaggregation = getattr(model, "disaggregation", None)
-    backend_version = None if disaggregation else get_engine_version(model)
+    backend_parameters = getattr(model, "backend_parameters", None)
+    if pipeline_parallel is None:
+        pipeline_parallel = has_vllm_pipeline_parallel(
+            backend_parameters, extra_arguments
+        )
+    prefix_caching_disabled = is_vllm_prefix_caching_disabled(
+        backend_parameters, extra_arguments
+    )
 
-    def ascend_reason(gpu) -> Optional[str]:
-        return ascend_local_kv_cache_unsupported_reason(
+    resolve_version = _make_target_vllm_version_resolver(model, runner_overrides)
+
+    def unsupported_reason(worker: Worker, gpu: GPUDeviceStatus) -> Optional[str]:
+        resolved_version = resolve_version(worker, gpu)
+        return vllm_local_kv_cache_unsupported_reason(
+            gpu.vendor,
             gpu.arch_family,
-            backend_version,
+            resolved_version,
+            pipeline_parallel=pipeline_parallel,
+            prefix_caching_disabled=prefix_caching_disabled,
+            advisory_version_floor=bool(disaggregation),
         )
 
-    def supported(gpu) -> bool:
-        if gpu.vendor in (
-            ManufacturerEnum.NVIDIA.value,
-            ManufacturerEnum.AMD.value,
-        ):
-            return True
-        if gpu.vendor == ManufacturerEnum.ASCEND.value:
-            return ascend_reason(gpu) is None
-        return False
-
-    gpus = candidate_gpus(model, workers)
-    if not gpus:
+    targets = _candidate_gpu_targets(model, workers)
+    if not targets:
         # Nothing to judge: a pinned GPU whose worker was filtered out, or a
         # fleet with no GPUs at all. Scheduling reports either accurately,
         # and this check runs before it — a verdict here would take its place.
         return None
 
-    if any(supported(gpu) for gpu in gpus):
+    if any(unsupported_reason(worker, gpu) is None for worker, gpu in targets):
         return None
 
-    # Every reason among the candidates, not the first one: a 310P beside a
-    # 910B on a version below the floor blocks for two different reasons, and
-    # acting on one of them alone leaves the deployment where it was.
+    # Every reason among the supported-vendor candidates, not the first one: a
+    # 310P beside a 910B on a version below the floor blocks for two different
+    # reasons, and acting on one of them alone leaves the deployment where it
+    # was.
     reasons = {
-        ascend_reason(gpu)
-        for gpu in gpus
-        if gpu.vendor == ManufacturerEnum.ASCEND.value
+        unsupported_reason(worker, gpu)
+        for worker, gpu in targets
+        if is_vllm_local_kv_cache_vendor_supported(gpu.vendor)
     }
     reasons.discard(None)
     if reasons:
@@ -1619,16 +2078,15 @@ async def evaluate_hybrid_model_kv_cache(
     cache_services: Optional[Dict[int, Optional[CacheService]]] = None,
     *,
     backend_families: Optional[Mapping[str, str]] = None,
+    runner_overrides: Optional[List] = None,
 ) -> Tuple[bool, List[str]]:
     """Report hybrid-attention compatibility risks for extended cache and PD.
 
     Hybrid models (recurrent Mamba / linear-attention layers beside full
-    attention) need a connector built for them, and a shared one needs its
-    cache service configured for the model's block size. Neither is
-    something the platform can arrange on the user's behalf: the block size
-    comes out of the engine's own startup, so this reports what to do while
-    the deployment is still being configured rather than guessing at
-    runtime.
+    attention) require HMA-capable connectors: vLLM's local
+    ``SimpleCPUOffloadConnector`` supports HMA natively, while legacy
+    ``LMCacheConnectorV1`` (used on CUDA/ROCm vLLM < 0.33.0) does not, and a
+    shared LMCache service needs to be configured for the model's block size.
 
     The verdict errs toward silence — an unreadable config, a backend or
     accelerator this was never observed on, a provider declaring no caveat,
@@ -1645,6 +2103,8 @@ async def evaluate_hybrid_model_kv_cache(
             effective,
             service,
             backend_family=get_backend_family(effective, backend_families),
+            workers=workers,
+            runner_overrides=runner_overrides,
         ):
             candidates.append((effective, service))
     mtp_role = None
@@ -1675,7 +2135,9 @@ async def evaluate_hybrid_model_kv_cache(
     messages = []
     for effective, service in candidates:
         message = (
-            evaluate_local_hybrid_kv_cache(effective, workers)
+            evaluate_local_hybrid_kv_cache(
+                effective, workers, runner_overrides=runner_overrides
+            )
             if effective.extended_kv_cache.is_local()
             else await evaluate_shared_hybrid_kv_cache(session, service)
         )
@@ -1700,29 +2162,46 @@ def hybrid_verdict_possible(
     cache_service: Optional[CacheService],
     *,
     backend_family: Optional[str] = None,
+    workers: Optional[List[Worker]] = None,
+    runner_overrides: Optional[List] = None,
 ) -> bool:
     """Whether a verdict could come out of this deployment at all.
 
     Answered from the spec and the already-resolved service, ahead of
     reading the model's config: that read is a local cache hit on the happy
     path but a hub round-trip on a cold or evicted one, and a deployment
-    the checks below can only stay silent about — an SGLang backend, a
-    service from another provider — should not pay for it on every
-    evaluation that misses the cache.
+    the checks below can only stay silent about — a local SimpleCPUOffloadConnector,
+    an SGLang backend, a service from another provider — should not pay for it on
+    every evaluation that misses the cache.
     """
     family = require_backend_family(get_backend(model), backend_family)
     ext = model.extended_kv_cache
     if not (ext and ext.enabled) or is_gguf_model(model):
         return False
 
-    # Both verdicts are about vLLM's connectors. SGLang's in-process mode
-    # runs its own hierarchical cache, and its LMCache adapter has not been
-    # run against a hybrid model.
     if family != BackendEnum.VLLM:
         return False
 
     if ext.is_local():
-        return True
+        if workers is not None:
+            resolve_version = _make_target_vllm_version_resolver(
+                model, runner_overrides
+            )
+            return any(
+                is_vllm_local_kv_cache_vendor_supported(gpu.vendor)
+                and not uses_vllm_simple_cpu_offload_connector(
+                    gpu.vendor,
+                    resolve_version(worker, gpu),
+                )
+                for worker, gpu in _candidate_gpu_targets(model, workers)
+            )
+        version = get_engine_version(model)
+        return bool(
+            version
+            and not uses_vllm_simple_cpu_offload_connector(
+                ManufacturerEnum.NVIDIA.value, version
+            )
+        )
 
     # None means the spec names no service, or names one its Org cannot see
     # (``visible_cache_service`` resolves both). Another provider's
@@ -1736,38 +2215,37 @@ def hybrid_verdict_possible(
 def evaluate_local_hybrid_kv_cache(
     model: ModelSpecBase,
     workers: List[Worker],
+    *,
+    runner_overrides: Optional[List] = None,
 ) -> Optional[str]:
-    """Why a hybrid-attention model cannot run vLLM's local extended KV
-    cache. ``None`` when the verdict does not apply to this deployment.
+    """Why a hybrid-attention model cannot run vLLM's legacy LMCacheConnectorV1.
 
-    The in-process connector does not declare support for vLLM's hybrid
-    memory allocator, so the engine turns the allocator off and then has to
-    unify every layer onto one cache spec — which the recurrent and
-    full-attention layers have none in common. No setting changes that, so
-    the message points at the shared mode instead of at a knob.
+    ``None`` when at least one candidate GPU runs ``SimpleCPUOffloadConnector``
+    (Ascend, or CUDA/ROCm on vLLM >= 0.33.0), which supports vLLM's hybrid
+    memory allocator natively.
     """
-    gpus = candidate_gpus(model, workers)
-    if not gpus:
-        # Nothing to judge: a pinned GPU whose worker was filtered out, or a
-        # fleet with no GPUs at all. Scheduling reports either accurately,
-        # and a verdict here would take its place — this check returns
-        # before scheduling ever runs.
+    targets = _candidate_gpu_targets(model, workers)
+    if not targets:
         return None
 
-    if any(gpu.vendor == ManufacturerEnum.ASCEND.value for gpu in gpus):
-        # An Ascend placement runs the connector vllm-ascend ships rather
-        # than this one. The label, GPU-type and backend-framework filters
-        # are not replayed here, so one Ascend candidate is a placement this
-        # cannot rule out — and reporting a deployment that would have run
-        # costs more than staying quiet about one that will not.
+    resolve_version = _make_target_vllm_version_resolver(model, runner_overrides)
+    if any(
+        uses_vllm_simple_cpu_offload_connector(
+            gpu.vendor,
+            resolve_version(worker, gpu),
+        )
+        for worker, gpu in targets
+    ):
         return None
 
     return (
         "Hybrid-attention models (recurrent layers beside full attention) "
-        "cannot run with the local extended KV cache: its connector does "
+        "cannot run with the local extended KV cache on vLLM versions earlier "
+        f"than {VLLM_SIMPLE_CPU_OFFLOAD_MIN_VERSION}: LMCacheConnectorV1 does "
         "not support vLLM's hybrid memory allocator, so the engine turns "
-        "the allocator off and fails to start. Attach the deployment to a "
-        "cache service configured for the model instead, or turn extended "
+        "the allocator off and fails to start. Upgrade to vLLM "
+        f"{VLLM_SIMPLE_CPU_OFFLOAD_MIN_VERSION} or later, attach the deployment "
+        "to a cache service configured for the model, or turn extended "
         f"KV cache off. See the {_doc_link()}."
     )
 

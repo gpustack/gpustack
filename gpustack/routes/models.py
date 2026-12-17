@@ -77,6 +77,7 @@ from gpustack.schemas.models import (
     get_engine_version,
     ModelListParams,
     RoleNameEnum,
+    SourceEnum,
     shared_cache_service_ids_by_role,
     require_backend_family,
 )
@@ -212,7 +213,12 @@ from gpustack.utils.grafana import (
     model_monitoring_dashboard_params,
     resolve_grafana_base_url,
 )
-from gpustack.utils.lora_model_source import lora_route_name_for
+from gpustack.utils.lora_model_source import (
+    lora_entry_to_model_source,
+    lora_route_name_for,
+    lora_source_matches_base_model,
+    normalized_lora_list,
+)
 from gpustack.server.pd.router_membership import router_worker_ips
 from gpustack.utils.model_instance_workers import (
     is_motor_metrics_router,
@@ -839,7 +845,13 @@ def _is_schedule_pause_only_update(
         exclude={"paused"}
     ):
         return False
-    fields = model_in.model_fields_set - {"replicas", "scaling_schedule"}
+    return _unchanged_model_settings(model_in, stored, {"replicas", "scaling_schedule"})
+
+
+def _unchanged_model_settings(
+    model_in: ModelSpecBase, stored: Model, ignored_fields: Set[str]
+) -> bool:
+    fields = model_in.model_fields_set - ignored_fields
     if (
         not is_custom_backend(model_in.backend)
         and model_in.image_name
@@ -849,7 +861,24 @@ def _is_schedule_pause_only_update(
         # An unchanged image selects the runtime; clearing its unused catalog
         # version does not change the deployment's placement configuration.
         fields.discard("backend_version")
-    return all(getattr(model_in, field) == getattr(stored, field) for field in fields)
+    # A null request-only field such as pd_plan_commit matches its absence in storage.
+    return all(
+        getattr(model_in, field) == getattr(stored, field, None) for field in fields
+    )
+
+
+def _is_manual_stop_only_update(
+    model_in: ModelSpecBase, stored: Optional[Model], effective: ModelSpecBase
+) -> bool:
+    """Allow stopping an unchanged deployment with legacy LoRA settings."""
+    return (
+        isinstance(model_in, ModelUpdate)
+        and stored is not None
+        and "replicas" in model_in.model_fields_set
+        and model_in.replicas == 0
+        and not (effective.scaling_schedule and effective.scaling_schedule.enabled)
+        and _unchanged_model_settings(model_in, stored, {"replicas"})
+    )
 
 
 def _validate_gpu_selector_conflicts(effective: ModelSpecBase) -> None:
@@ -952,7 +981,7 @@ async def validate_model_in(
     )
     manual_dp = _validate_manual_dp_config(effective, backend_family=family)
     # API responses use short LoRA names; compare their stored form when
-    # deciding whether a request only pauses an unchanged deployment.
+    # deciding whether a request only stops an unchanged deployment.
     if not generic_custom:
         validate_and_normalize_lora_list(model_in)
 
@@ -975,6 +1004,12 @@ async def validate_model_in(
     )
 
     if not pause_only:
+        if canonical_builtin_backend_name(family) in (
+            BackendEnum.VLLM,
+            BackendEnum.SGLANG,
+            BackendEnum.ASCEND_MINDIE,
+        ) and not _is_manual_stop_only_update(model_in, stored, effective):
+            _validate_lora_sources(effective)
         _validate_gpu_selector_conflicts(effective)
         if effective.gpu_type_selector is not None:
             await validate_gpu_type_selector(session, effective, cluster_id=cluster_id)
@@ -1108,6 +1143,27 @@ def _default_distributed_inference(
     else:
         model_in.distributed_inference_across_workers = value
         effective.distributed_inference_across_workers = value
+
+
+def _validate_lora_sources(model: ModelSpecBase) -> None:
+    """Require valid adapter sources distinct from the base model."""
+    for entry in normalized_lora_list(model):
+        try:
+            adapter = lora_entry_to_model_source(entry)
+        except ValueError as exc:
+            raise BadRequestException(message=str(exc)) from exc
+        if lora_source_matches_base_model(adapter, model):
+            distinct_field = (
+                "local path"
+                if adapter.source == model.source == SourceEnum.LOCAL_PATH
+                else "source"
+            )
+            raise BadRequestException(
+                message=(
+                    f"LoRA adapter '{entry.lora_name}' must use a different {distinct_field} "
+                    "from the base model."
+                )
+            )
 
 
 def validate_and_normalize_lora_list(
@@ -1708,7 +1764,7 @@ def _drop_local_only_cache_knobs(declarations: List[_CacheDeclaration]) -> None:
     into host memory, and only a "local" cache has one. In "shared" mode the
     cache is a separate service with its own memory, which both worker
     backends say outright by returning before they apply either knob —
-    `vllm.py`'s `_set_lmcache_env` never sets `LMCACHE_MAX_LOCAL_CPU_SIZE`,
+    `vllm.py` never passes `cpu_bytes_to_use_per_rank` in shared mode,
     `sglang.py` never passes `--hicache-ratio`.
 
     Left on the row they are not merely inert. The scheduler books host RAM

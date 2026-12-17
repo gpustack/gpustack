@@ -631,6 +631,9 @@ def test_vllm_family_uses_engine_selector_for_non_omni_models(
     from gpustack.policies.candidate_selectors.custom_backend_resource_fit_selector import (
         CustomBackendResourceFitSelector,
     )
+    from gpustack.policies.candidate_selectors.vllm_omni_resource_fit_selector import (
+        VLLMOmniResourceFitSelector,
+    )
     from gpustack.policies.resource_view import ResourceView
 
     model = new_model(
@@ -649,12 +652,12 @@ def test_vllm_family_uses_engine_selector_for_non_omni_models(
         backend_family=family or backend,
     )
     vllm = backend == BackendEnum.VLLM or family == BackendEnum.VLLM
-    expected_selector = (
-        VLLMResourceFitSelector
-        if vllm and not omni
-        else CustomBackendResourceFitSelector
-    )
-    assert isinstance(selector, expected_selector)
+    if vllm and not omni:
+        assert type(selector) is VLLMResourceFitSelector
+    elif vllm and omni:
+        assert type(selector) is VLLMOmniResourceFitSelector
+    else:
+        assert type(selector) is CustomBackendResourceFitSelector
     assert model.backend == backend
 
 

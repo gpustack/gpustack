@@ -450,11 +450,7 @@ async def estimate_model_vram(
 
     try:
         if is_image_or_video_model(model):
-            weight_size = await asyncio.wait_for(
-                estimate_diffusion_model_vram(model, token, workers, session),
-                timeout=timeout_in_seconds,
-            )
-            return weight_size
+            return await estimate_diffusion_model_vram(model, token, workers, session)
         elif (
             model.source == SourceEnum.HUGGING_FACE
             or model.source == SourceEnum.MODEL_SCOPE
@@ -512,16 +508,53 @@ async def estimate_model_vram(
     )
 
 
+async def _estimate_local_diffusion_weight_size(
+    model: Model,
+    workers: Optional[List[Worker]],
+    session: Optional[AsyncSession],
+    timeout_in_seconds: int,
+) -> int:
+    cached_size = await _get_cached_model_size(session, model)
+    if cached_size:
+        return cached_size
+    weight_size = 0
+    try:
+        weight_size = await asyncio.wait_for(
+            get_local_model_weight_size(model.local_path, workers, is_diffusion=True),
+            timeout=timeout_in_seconds,
+        )
+    except asyncio.TimeoutError:
+        raise
+    except Exception as e:
+        logger.debug(
+            "Local diffusion weight sizing failed for %s (%s); "
+            "falling back to standard local weight sizing.",
+            model.name,
+            e,
+        )
+    if not weight_size and os.path.exists(model.local_path):
+        weight_size = await asyncio.wait_for(
+            get_local_model_weight_size(model.local_path, workers, is_diffusion=False),
+            timeout=timeout_in_seconds,
+        )
+    return weight_size
+
+
 async def estimate_diffusion_model_vram(
     model: Model,
     token: Optional[str] = None,
     workers: Optional[List[Worker]] = None,
     session: Optional[AsyncSession] = None,
 ) -> int:
-    """ """
-    if model.env and 'GPUSTACK_MODEL_VRAM_CLAIM' in model.env:
-        # Use as a potential workaround if the empirical vram estimation is far beyond the expected value.
-        return int(model.env['GPUSTACK_MODEL_VRAM_CLAIM'])
+    """Estimate VRAM weight size for image/video diffusion and hybrid models.
+
+    Uses ``model_index.json`` component sizing when present and falls back to
+    standard repository weight sizing for models without ``model_index.json``
+    (such as hybrid AR+diffusion checkpoints like BAGEL).
+    """
+    env_vram_claim = get_vram_claim_from_model_env(model)
+    if env_vram_claim is not None:
+        return env_vram_claim
     weight_size = 0
     timeout_in_seconds = 15
     try:
@@ -529,20 +562,29 @@ async def estimate_diffusion_model_vram(
             model.source == SourceEnum.HUGGING_FACE
             or model.source == SourceEnum.MODEL_SCOPE
         ):
-            weight_size = await asyncio.wait_for(
-                asyncio.to_thread(get_diffusion_model_weight_size, model, token),
-                timeout=timeout_in_seconds,
-            )
-        elif model.source == SourceEnum.LOCAL_PATH:
-            # Try to get cached size from ModelFile first
-            cached_size = await _get_cached_model_size(session, model)
-            if cached_size:
-                weight_size = cached_size
-            else:
-                # Fall back to querying workers with is_diffusion=True
-                weight_size = await get_local_model_weight_size(
-                    model.local_path, workers, is_diffusion=True
+            try:
+                weight_size = await asyncio.wait_for(
+                    asyncio.to_thread(get_diffusion_model_weight_size, model, token),
+                    timeout=timeout_in_seconds,
                 )
+            except asyncio.TimeoutError:
+                raise
+            except Exception as e:
+                logger.debug(
+                    "Diffusion weight sizing via model_index.json failed for %s (%s); "
+                    "falling back to standard model weight sizing.",
+                    model.name,
+                    e,
+                )
+            if not weight_size:
+                weight_size = await asyncio.wait_for(
+                    asyncio.to_thread(get_model_weight_size, model, token),
+                    timeout=timeout_in_seconds,
+                )
+        elif model.source == SourceEnum.LOCAL_PATH:
+            weight_size = await _estimate_local_diffusion_weight_size(
+                model, workers, session, timeout_in_seconds
+            )
     except asyncio.TimeoutError:
         logger.warning(f"Timeout when getting weight size for model {model.name}")
     except Exception as e:

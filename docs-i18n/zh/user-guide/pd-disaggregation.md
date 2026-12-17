@@ -183,11 +183,11 @@ GPUStack 用 Worker 上报的 CPU 总量减去其他 PD Router 的预留量，�
 
 | 模式 | 无缓存 | 进程内缓存 | 缓存服务 |
 | --- | --- | --- | --- |
-| `vllm-nixl`（NVIDIA 默认） | `NixlConnector` | `NixlConnector` + `LMCacheConnectorV1` | 仅 prefill：`NixlConnector` + LMCache；仅支持 LMCache |
-| `vllm-mooncake`（NVIDIA） | `MooncakeConnector` | `MooncakeConnector` + `LMCacheConnectorV1` | `MooncakeConnector` + `MooncakeStoreConnector`；仅支持 Mooncake |
+| `vllm-nixl`（NVIDIA 默认） | `NixlConnector` | `NixlConnector` + `SimpleCPUOffloadConnector` | 仅 prefill：`NixlConnector` + LMCache；仅支持 LMCache |
+| `vllm-mooncake`（NVIDIA） | `MooncakeConnector` | `MooncakeConnector` + `SimpleCPUOffloadConnector` | `MooncakeConnector` + `MooncakeStoreConnector`；仅支持 Mooncake |
 | `vllm-ascend-mooncake` | 根据模型选择的 Mooncake PD 连接器 | PD 连接器 + `SimpleCPUOffloadConnector` | PD 连接器 + `AscendStoreConnector`；仅支持 Mooncake |
 
-进程内 LMCache 子连接器在两个角色上都使用 `kv_both`。对于 NIXL，共享 LMCache 仅支持 prefill。即使 MultiConnector 将请求的加载分配给 NIXL，其 MP 连接器仍可能加载缓存前缀；第二次异步完成可能使 decode 崩溃（[vLLM #53049](https://github.com/vllm-project/vllm/issues/53049)）。NVIDIA Mooncake Store 在 prefill 上使用 `kv_both`，在 decode 上使用 `kv_consumer`。昇腾 Store 在 prefill 上使用 `kv_producer`，在 decode 上使用 `kv_consumer`。这些配置遵循 [vLLM 0.29 Mooncake Store](https://docs.vllm.ai/en/v0.29.0/features/mooncake_store_connector_usage/#disaggregated-prefill-decode-xpyd) 和 [vLLM-Ascend 0.23 KV pool](https://docs.vllm.ai/projects/ascend/en/v0.23.0/user_guide/feature_guide/kv_pool.html)。
+进程内 `SimpleCPUOffloadConnector` 子连接器在两个角色上都使用 `kv_both`。对于 NIXL，共享 LMCache 仅支持 prefill。即使 MultiConnector 将请求的加载分配给 NIXL，其 MP 连接器仍可能加载缓存前缀；第二次异步完成可能使 decode 崩溃（[vLLM #53049](https://github.com/vllm-project/vllm/issues/53049)）。NVIDIA Mooncake Store 在 prefill 上使用 `kv_both`，在 decode 上使用 `kv_consumer`。昇腾 Store 在 prefill 上使用 `kv_producer`，在 decode 上使用 `kv_consumer`。这些配置遵循 [vLLM 0.29 Mooncake Store](https://docs.vllm.ai/en/v0.29.0/features/mooncake_store_connector_usage/#disaggregated-prefill-decode-xpyd) 和 [vLLM-Ascend 0.23 KV pool](https://docs.vllm.ai/projects/ascend/en/v0.23.0/user_guide/feature_guide/kv_pool.html)。
 
 昇腾为标准 KV 布局选择 `MooncakeConnectorV1`，包括 Qwen3、GLM-5 和 DeepSeek V3.1；为 DeepSeek V4、V4 Flash 和 V4 Pro 等混合布局选择 `MooncakeHybridConnector`。选择依据是预训练配置，包括压缩注意力和循环层，而非部署名称。两个角色使用同一份保存的选择。如果布局元数据不可用，混合连接器负责回退处理标准布局。GPUStack 会针对部署的模型输入保留此选择，避免某成员启动后元数据才变得可用，导致其他成员使用不同连接器。
 
@@ -289,3 +289,14 @@ NVIDIA Mooncake 要求推理镜像中包含其 transfer-engine 运行时和 RDMA
 - 组内所有成员必须使用相同 GPU 类型；混用卡型的组无法原子准入。
 - 角色仅限 prefill、decode 和 router。
 - **路由策略。** `vllm-nixl` 和 `vllm-ascend-mooncake` 启用 `--enable-igw` 时，Prefill 和 Decode 共用一个全局策略。默认值为 `cache_aware`，可在 Router 角色中用 `--policy` 修改。静态 `vllm-mooncake` 和 SGLang 等支持分段策略的模式，可以用 `--prefill-policy` 和 `--decode-policy` 分别设置。
+
+### 渲染请求返回 HTTP 403 { #http-403-on-render-requests }
+
+使用 `cache_aware` 策略时，vLLM Router 在为 `/v1/chat/completions` 请求选择路由前，可能会向 Prefill 和 Decode 两端的引擎发送提示词渲染请求。如果 vLLM 引擎未启用 `--enable-scale-out`，其访问日志可能显示 Router 发起的 `POST /v1/chat/completions/render` 返回 HTTP 403。可在该引擎的启动日志中查找 `Scale-out endpoints are disabled`，确认 scale-out 端点已禁用。
+
+Router 将此类 403 归为 `preparation_rejected`，不会回退到 `/tokenize`。缺少用于前缀匹配评分的提示词 token 时，Router 可能会为受影响的阶段选择负载最低的 Worker。原始聊天请求仍可能成功。
+
+当两个阶段都使用 `cache_aware` 时，Router 的 Prometheus 计数器 `vllm_router_kv_routing_inputs_total{transport="pd_decode",result="preparation_rejected"}` 只统计 Decode 阶段被拒绝的准备请求。该计数器无法区分 HTTP 状态码，也不统计 Prefill 阶段被拒绝的准备请求或失败的聊天请求。
+
+- 如果无需按缓存亲和性选择路由，且 Router 使用全局策略，可在 Router 角色中设置 `--policy round_robin`。
+- 如果需要保留缓存感知路由，可考虑在受影响的 vLLM 引擎上启用 `--enable-scale-out`。此参数还会启用其他端点，请先检查访问控制。

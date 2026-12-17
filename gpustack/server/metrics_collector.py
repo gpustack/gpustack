@@ -5,11 +5,13 @@ from datetime import date, datetime, timezone, tzinfo
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from pydantic import BaseModel, field_validator
-from sqlalchemy import insert
+from sqlalchemy import insert, text
+from sqlalchemy.ext.asyncio import AsyncConnection
 from sqlmodel import or_
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from gpustack import envs
+from gpustack.server import db
 from gpustack.schemas.api_keys import ApiKey
 from gpustack.schemas.clusters import Cluster
 from gpustack.schemas.model_provider import ModelProvider
@@ -618,11 +620,24 @@ async def flush_gateway_metrics():
 
     try:
         await store_usage_metrics(pending_rollups, pending_details)
-    except Exception as e:
-        logger.error(f"Error flushing gateway metrics to DB: {e}")
+    except BaseException as e:
+        # The buffers were drained above, so whatever happens next has to put
+        # the batch back or it is lost -- including a cancellation at shutdown,
+        # which does not go through ``except Exception``.
+        if isinstance(e, Exception):
+            logger.error(f"Error flushing gateway metrics to DB: {e}")
+        else:
+            logger.warning(
+                "Gateway metrics flush was interrupted; re-buffering %d rollup "
+                "and %d detail reports.",
+                len(pending_rollups),
+                len(pending_details),
+            )
         # Re-buffering raw details restores both buffers via the same
         # aggregation logic as the original ingest path.
         await accumulate_gateway_metrics(pending_details)
+        if not isinstance(e, Exception):
+            raise
 
 
 async def flush_gateway_metrics_to_db():
@@ -639,11 +654,180 @@ async def flush_gateway_metrics_to_db():
             logger.exception("Error in gateway metrics flush loop")
 
 
+# Named lock that serializes rollup writes across processes for the duration
+# of one flush transaction.
+_ROLLUP_LOCK_NAME = "gpustack.model_usage_rollup"
+# Kept under the ingest service's shutdown budget so a contended lock at
+# shutdown fails the flush (and re-buffers) before the supervisor's deadline.
+_MYSQL_LOCK_WAIT_SECONDS = 2
+
+
+class RollupLockContendedError(Exception):
+    """The rollup lock exists but could not be taken in time."""
+
+
+def _is_missing_function_error(exc: BaseException) -> bool:
+    """Whether the database said it has no such function: SQLSTATE 42883 on
+    PostgreSQL and openGauss, error 1305 on MySQL and OceanBase."""
+    seen = []
+    candidate = exc
+    while candidate is not None and candidate not in seen:
+        seen.append(candidate)
+        if getattr(candidate, "sqlstate", None) == "42883":
+            return True
+        if getattr(candidate, "errno", None) == 1305:
+            return True
+        args = getattr(candidate, "args", None)
+        if args and getattr(args[0], "errno", None) == 1305:
+            return True
+        candidate = getattr(candidate, "orig", None) or getattr(
+            candidate, "__cause__", None
+        )
+    message = str(exc)
+    return "does not exist" in message and "function" in message.lower()
+
+
+async def acquire_mysql_rollup_lock(
+    needs_rollups: bool,
+) -> Optional[AsyncConnection]:
+    """Take MySQL's named rollup lock on a dedicated connection.
+
+    MySQL's ``GET_LOCK`` belongs to the connection, not the transaction, and
+    the session returns its connection to the pool at commit, so a lock taken
+    through the session would be released on a different connection and stay
+    held. The flush session is instead bound to this connection, which also
+    keeps a ``pool_size=1`` database from deadlocking between the lock and
+    the session's first query.
+
+    Returns:
+        The connection holding the lock for the caller to bind the session
+        to and release afterwards; None when no rollups are written or the
+        database has no such function (logged, flush proceeds unlocked).
+
+    Raises:
+        RollupLockContendedError: The lock was contended for too long.
+        Exception: Any other database error. Contention, timeouts and lost
+            connections must fail the flush so it is retried, never be
+            downgraded to an unlocked write.
+    """
+    if not needs_rollups or db.engine is None or db.engine.dialect.name != "mysql":
+        return None
+    lock_connection = await db.engine.connect()
+    acquired = False
+    try:
+        result = await lock_connection.execute(
+            text("SELECT GET_LOCK(:name, :wait)"),
+            {"name": _ROLLUP_LOCK_NAME, "wait": _MYSQL_LOCK_WAIT_SECONDS},
+        )
+        acquired = result.scalar() == 1
+        if not acquired:
+            raise RollupLockContendedError(
+                "timed out waiting for the rollup write lock"
+            )
+        # GET_LOCK left a transaction open on this connection. A session bound
+        # to a connection inside a transaction does not own that transaction
+        # and its commit would leave the writes uncommitted, so end it here;
+        # the named lock survives the commit.
+        await lock_connection.commit()
+        return lock_connection
+    except BaseException as e:
+        # A connection that holds the named lock must never go back to the
+        # pool, and a cancellation must not leak it: the lock ends with it.
+        if acquired:
+            await lock_connection.invalidate()
+        await lock_connection.close()
+        if isinstance(e, Exception) and _is_missing_function_error(e):
+            logger.warning(
+                "Could not take the rollup write lock on mysql (%s: %s); "
+                "flushing without it.",
+                type(e).__name__,
+                e,
+            )
+            return None
+        raise
+
+
+async def acquire_session_rollup_lock(session: AsyncSession) -> None:
+    """Take the transaction-scoped rollup lock, where the database has one.
+
+    PostgreSQL and openGauss hold ``pg_advisory_xact_lock`` until the
+    transaction ends. The other databases have no transaction-scoped named
+    lock and are unprotected here; MySQL's is taken separately on its own
+    connection by :func:`acquire_mysql_rollup_lock`.
+
+    Only a database without the function falls back to an unlocked flush. A
+    lock timeout or a lost connection propagates, so the flush is retried.
+    """
+    dialect = None
+    try:
+        dialect = session.get_bind().dialect.name
+        if dialect != "postgresql":
+            return
+        await session.execute(
+            text("SELECT pg_advisory_xact_lock(hashtext(:name))"),
+            {"name": _ROLLUP_LOCK_NAME},
+        )
+    except Exception as e:
+        if not _is_missing_function_error(e):
+            raise
+        # The rejected statement aborted the transaction, so it is rolled
+        # back before the flush continues without the lock.
+        await session.rollback()
+        logger.warning(
+            "Could not take the rollup write lock on %s (%s: %s); flushing "
+            "without it.",
+            dialect,
+            type(e).__name__,
+            e,
+        )
+
+
+async def release_rollup_lock(lock_connection: Optional[AsyncConnection]) -> None:
+    """Release the MySQL named lock and retire its connection."""
+    if lock_connection is None:
+        return
+    returned = False
+    try:
+        result = await lock_connection.execute(
+            text("SELECT RELEASE_LOCK(:name)"), {"name": _ROLLUP_LOCK_NAME}
+        )
+        if result.scalar() == 1:
+            # Released cleanly: end the statement's transaction and give the
+            # connection back to the pool rather than paying for a new one
+            # every flush.
+            await lock_connection.commit()
+            await lock_connection.close()
+            returned = True
+    except Exception:
+        logger.debug("Failed to release the rollup write lock", exc_info=True)
+    finally:
+        # The lock is still held or unknown -- or a cancellation landed in
+        # the middle, which does not go through ``except Exception``: closing
+        # ends the lock, and the connection never returns to the pool
+        # holding it.
+        if not returned:
+            await lock_connection.invalidate()
+            await lock_connection.close()
+
+
+def _flush_session(rollup_lock: Optional[AsyncConnection]):
+    """Open the flush session, on the MySQL lock connection when there is one."""
+    if rollup_lock is None:
+        return async_session()
+    return async_session(bind=rollup_lock)
+
+
 async def create_or_update_model_usage(
     session: AsyncSession, metric: ModelUsage, auto_commit: bool = True
 ):
+    # The rollup row is read, incremented and written back. More than one
+    # process flushes into it -- the API server and the usage-ingest service
+    # each hold their own buffer -- so the read takes the row lock for the
+    # transaction; without it two flushes into the same cell lose one side's
+    # counts.
     current_usage = await ModelUsage.one_by_fields(
         session=session,
+        for_update=True,
         fields={
             "model_id": metric.model_id,
             "user_id": metric.user_id,
@@ -941,248 +1125,261 @@ async def store_usage_metrics(
     dedup_route_ids = {
         m.model_route_id for m in all_metrics if m.model_route_id is not None
     }
-    async with async_session() as session:
-        try:
-            # Load models by name OR id. LoRA requests carry the LoRA route
-            # name in `metric.model` (no Model row by that name), so the base
-            # model can only be reached via `metric.model_id`.
-            model_conditions = []
-            if dedup_model_names:
-                model_conditions.append(Model.name.in_(dedup_model_names))
-            if dedup_model_ids:
-                model_conditions.append(Model.id.in_(dedup_model_ids))
-            models = await Model.all_by_fields(
-                session=session,
-                fields={},
-                extra_conditions=[or_(*model_conditions)] if model_conditions else [],
-            )
-            providers = await ModelProvider.all_by_fields(
-                session=session,
-                fields={},
-                extra_conditions=(
-                    [ModelProvider.id.in_(dedup_provider_ids)]
-                    if dedup_provider_ids
-                    else []
-                ),
-            )
-            # Generic principal lookup — the caller of a model_usage
-            # record can be a USER (human via login + API key) or a
-            # SYSTEM principal (worker proxying inference). No kind
-            # filter, no User-shape implication.
-            users = await Principal.all_by_fields(
-                session=session,
-                fields={},
-                extra_conditions=[Principal.id.in_(dedup_user_ids)],
-            )
-            api_keys = await ApiKey.all_by_fields(
-                session=session,
-                fields={},
-                extra_conditions=(
-                    [ApiKey.access_key.in_(dedup_access_keys)]
-                    if dedup_access_keys
-                    else []
-                ),
-            )
-            route_name_by_id: Dict[int, str] = {}
-            route_base_model_id_by_id: Dict[int, int] = {}
-            route_owner_by_id: Dict[int, int] = {}
-            if dedup_route_ids:
-                routes = await ModelRoute.all_by_fields(
+    # MySQL's named lock lives on the connection the session is bound to, so
+    # it is taken before the session exists. A contended lock raises here,
+    # before anything is written, and the caller re-buffers the batch.
+    rollup_lock = await acquire_mysql_rollup_lock(bool(metrics))
+    try:
+        async with _flush_session(rollup_lock) as session:
+            if metrics:
+                await acquire_session_rollup_lock(session)
+            try:
+                # Load models by name OR id. LoRA requests carry the LoRA route
+                # name in `metric.model` (no Model row by that name), so the base
+                # model can only be reached via `metric.model_id`.
+                model_conditions = []
+                if dedup_model_names:
+                    model_conditions.append(Model.name.in_(dedup_model_names))
+                if dedup_model_ids:
+                    model_conditions.append(Model.id.in_(dedup_model_ids))
+                models = await Model.all_by_fields(
                     session=session,
                     fields={},
-                    extra_conditions=[ModelRoute.id.in_(dedup_route_ids)],
+                    extra_conditions=(
+                        [or_(*model_conditions)] if model_conditions else []
+                    ),
                 )
-                route_name_by_id = {r.id: r.name for r in routes}
-                route_base_model_id_by_id = {
-                    r.id: r.created_model_id
-                    for r in routes
-                    if r.created_model_id is not None
-                }
-                route_owner_by_id = {
-                    r.id: r.owner_principal_id
-                    for r in routes
-                    if r.owner_principal_id is not None
-                }
-            validated_user_ids = {u.id for u in users}
-            user_by_id = {u.id: u for u in users}
-            api_key_by_access_key = {k.access_key: k for k in api_keys}
-            model_by_id = {m.id: m for m in models}
-            cluster_ids = {m.cluster_id for m in models if m.cluster_id is not None}
-            clusters = await Cluster.all_by_fields(
-                session=session,
-                fields={},
-                extra_conditions=([Cluster.id.in_(cluster_ids)] if cluster_ids else []),
-            )
-            cluster_names_by_id = {c.id: c.name for c in clusters}
-            provider_by_id = {p.id: p for p in providers}
+                providers = await ModelProvider.all_by_fields(
+                    session=session,
+                    fields={},
+                    extra_conditions=(
+                        [ModelProvider.id.in_(dedup_provider_ids)]
+                        if dedup_provider_ids
+                        else []
+                    ),
+                )
+                # Generic principal lookup — the caller of a model_usage
+                # record can be a USER (human via login + API key) or a
+                # SYSTEM principal (worker proxying inference). No kind
+                # filter, no User-shape implication.
+                users = await Principal.all_by_fields(
+                    session=session,
+                    fields={},
+                    extra_conditions=[Principal.id.in_(dedup_user_ids)],
+                )
+                api_keys = await ApiKey.all_by_fields(
+                    session=session,
+                    fields={},
+                    extra_conditions=(
+                        [ApiKey.access_key.in_(dedup_access_keys)]
+                        if dedup_access_keys
+                        else []
+                    ),
+                )
+                route_name_by_id: Dict[int, str] = {}
+                route_base_model_id_by_id: Dict[int, int] = {}
+                route_owner_by_id: Dict[int, int] = {}
+                if dedup_route_ids:
+                    routes = await ModelRoute.all_by_fields(
+                        session=session,
+                        fields={},
+                        extra_conditions=[ModelRoute.id.in_(dedup_route_ids)],
+                    )
+                    route_name_by_id = {r.id: r.name for r in routes}
+                    route_base_model_id_by_id = {
+                        r.id: r.created_model_id
+                        for r in routes
+                        if r.created_model_id is not None
+                    }
+                    route_owner_by_id = {
+                        r.id: r.owner_principal_id
+                        for r in routes
+                        if r.owner_principal_id is not None
+                    }
+                validated_user_ids = {u.id for u in users}
+                user_by_id = {u.id: u for u in users}
+                api_key_by_access_key = {k.access_key: k for k in api_keys}
+                model_by_id = {m.id: m for m in models}
+                cluster_ids = {m.cluster_id for m in models if m.cluster_id is not None}
+                clusters = await Cluster.all_by_fields(
+                    session=session,
+                    fields={},
+                    extra_conditions=(
+                        [Cluster.id.in_(cluster_ids)] if cluster_ids else []
+                    ),
+                )
+                cluster_names_by_id = {c.id: c.name for c in clusters}
+                provider_by_id = {p.id: p for p in providers}
 
-            consumer_info_by_id = await _resolve_consumer_info_by_id(
-                session, api_keys, all_metrics, users
-            )
+                consumer_info_by_id = await _resolve_consumer_info_by_id(
+                    session, api_keys, all_metrics, users
+                )
 
-            for metric in metrics:
-                if not _validate_usage_metric(
-                    metric,
-                    model_by_id,
-                    provider_by_id,
-                    validated_user_ids,
-                    route_name_by_id,
-                    route_base_model_id_by_id,
-                ):
-                    continue
-                snapshot = _build_metric_snapshot(
-                    metric,
-                    model_by_id,
-                    provider_by_id,
-                    user_by_id,
-                    api_key_by_access_key,
-                    cluster_names_by_id,
-                    route_name_by_id,
-                    route_owner_by_id,
-                )
-                prompt_tokens, completion_tokens = _resolve_usage_tokens(
-                    metric, model_by_id.get(metric.model_id)
-                )
-                metric_date, _ = _resolve_metric_datetime(metric)
-                # Capture consumer display attributes alongside the stable
-                # principal ID for historical organization labels.
-                consumer_id = snapshot.get("consumer_principal_id")
-                consumer_info = (
-                    consumer_info_by_id.get(consumer_id)
-                    if consumer_id is not None
-                    else None
-                )
-                model_usage = ModelUsage(
-                    date=metric_date,
-                    cluster_id=(
-                        metric.cluster_id
-                        if metric.cluster_id is not None
-                        else getattr(
+                for metric in metrics:
+                    if not _validate_usage_metric(
+                        metric,
+                        model_by_id,
+                        provider_by_id,
+                        validated_user_ids,
+                        route_name_by_id,
+                        route_base_model_id_by_id,
+                    ):
+                        continue
+                    snapshot = _build_metric_snapshot(
+                        metric,
+                        model_by_id,
+                        provider_by_id,
+                        user_by_id,
+                        api_key_by_access_key,
+                        cluster_names_by_id,
+                        route_name_by_id,
+                        route_owner_by_id,
+                    )
+                    prompt_tokens, completion_tokens = _resolve_usage_tokens(
+                        metric, model_by_id.get(metric.model_id)
+                    )
+                    metric_date, _ = _resolve_metric_datetime(metric)
+                    # Capture consumer display attributes alongside the stable
+                    # principal ID for historical organization labels.
+                    consumer_id = snapshot.get("consumer_principal_id")
+                    consumer_info = (
+                        consumer_info_by_id.get(consumer_id)
+                        if consumer_id is not None
+                        else None
+                    )
+                    model_usage = ModelUsage(
+                        date=metric_date,
+                        cluster_id=(
+                            metric.cluster_id
+                            if metric.cluster_id is not None
+                            else getattr(
+                                model_by_id.get(metric.model_id), "cluster_id", None
+                            )
+                        ),
+                        prompt_token_count=prompt_tokens,
+                        completion_token_count=completion_tokens,
+                        prompt_cached_token_count=metric.input_cached_token,
+                        request_count=metric.request_count,
+                        image_count=metric.image_count,
+                        image_pixel_count=metric.image_pixel_count,
+                        operation=metric.operation,
+                        consumer_name=consumer_info[0] if consumer_info else None,
+                        consumer_principal_kind=(
+                            consumer_info[1] if consumer_info else None
+                        ),
+                        **snapshot,
+                    )
+                    await create_or_update_model_usage(
+                        session, model_usage, auto_commit=False
+                    )
+
+                detail_rows: List[dict] = []
+                for metric in detail_metrics:
+                    if not _validate_usage_metric(
+                        metric,
+                        model_by_id,
+                        provider_by_id,
+                        validated_user_ids,
+                        route_name_by_id,
+                        route_base_model_id_by_id,
+                    ):
+                        continue
+                    snapshot = _build_metric_snapshot(
+                        metric,
+                        model_by_id,
+                        provider_by_id,
+                        user_by_id,
+                        api_key_by_access_key,
+                        cluster_names_by_id,
+                        route_name_by_id,
+                        route_owner_by_id,
+                    )
+                    prompt_tokens, completion_tokens = _resolve_usage_tokens(
+                        metric, model_by_id.get(metric.model_id)
+                    )
+                    # Prefer the request-time cluster snapshot, which survives model
+                    # deletion; fall back to the live model only when the
+                    # ingest source didn't carry one (older gateway clients).
+                    cluster_id = metric.cluster_id
+                    if cluster_id is None:
+                        cluster_id = getattr(
                             model_by_id.get(metric.model_id), "cluster_id", None
                         )
-                    ),
-                    prompt_token_count=prompt_tokens,
-                    completion_token_count=completion_tokens,
-                    prompt_cached_token_count=metric.input_cached_token,
-                    request_count=metric.request_count,
-                    image_count=metric.image_count,
-                    image_pixel_count=metric.image_pixel_count,
-                    operation=metric.operation,
-                    consumer_name=consumer_info[0] if consumer_info else None,
-                    consumer_principal_kind=(
-                        consumer_info[1] if consumer_info else None
-                    ),
-                    **snapshot,
-                )
-                await create_or_update_model_usage(
-                    session, model_usage, auto_commit=False
-                )
-
-            detail_rows: List[dict] = []
-            for metric in detail_metrics:
-                if not _validate_usage_metric(
-                    metric,
-                    model_by_id,
-                    provider_by_id,
-                    validated_user_ids,
-                    route_name_by_id,
-                    route_base_model_id_by_id,
-                ):
-                    continue
-                snapshot = _build_metric_snapshot(
-                    metric,
-                    model_by_id,
-                    provider_by_id,
-                    user_by_id,
-                    api_key_by_access_key,
-                    cluster_names_by_id,
-                    route_name_by_id,
-                    route_owner_by_id,
-                )
-                prompt_tokens, completion_tokens = _resolve_usage_tokens(
-                    metric, model_by_id.get(metric.model_id)
-                )
-                # Prefer the request-time cluster snapshot, which survives model
-                # deletion; fall back to the live model only when the
-                # ingest source didn't carry one (older gateway clients).
-                cluster_id = metric.cluster_id
-                if cluster_id is None:
-                    cluster_id = getattr(
-                        model_by_id.get(metric.model_id), "cluster_id", None
+                    metric_date, metric_dt = _resolve_metric_datetime(metric)
+                    started_dt = _unixmilli_to_naive_utc(metric.started_at)
+                    completed_dt = _unixmilli_to_naive_utc(metric.completed_at)
+                    consumer_info = consumer_info_by_id.get(
+                        snapshot.get("consumer_principal_id"), (None, None)
                     )
-                metric_date, metric_dt = _resolve_metric_datetime(metric)
-                started_dt = _unixmilli_to_naive_utc(metric.started_at)
-                completed_dt = _unixmilli_to_naive_utc(metric.completed_at)
-                consumer_info = consumer_info_by_id.get(
-                    snapshot.get("consumer_principal_id"), (None, None)
-                )
-                row = dict.fromkeys(_DETAIL_NULLABLE_COLUMNS)
-                row.update(snapshot)
-                row.update(
-                    {
-                        "date": metric_date,
-                        "consumer_name": consumer_info[0],
-                        "consumer_principal_kind": consumer_info[1],
-                        "cluster_id": cluster_id,
-                        "request_count": metric.request_count,
-                        "prompt_token_count": prompt_tokens,
-                        "completion_token_count": completion_tokens,
-                        "prompt_cached_token_count": metric.input_cached_token,
-                        "image_count": metric.image_count,
-                        "image_pixel_count": metric.image_pixel_count,
-                        # Persist the completion flag so downstream billing
-                        # can tell authoritative token counts from estimated
-                        # ones, and gate per-request charges (image/tts/stt)
-                        # on actual completion.
-                        "completed": metric.completed,
-                        "status_code": _resolve_status_code(metric),
-                        "operation": metric.operation,
-                        # Proxy-reported wall-clock — preserved as NULL when
-                        # the report didn't carry it, so reconciliation jobs
-                        # can tell estimated rows apart from authoritative
-                        # ones.
-                        "started_at": started_dt,
-                        "completed_at": completed_dt,
-                        # Per-request locating data, on the audit row only:
-                        # a daily rollup covers many requests, so neither id
-                        # nor a single TTFT would mean anything there. The
-                        # server has nothing to add to a reported value or to
-                        # check it against, so the only handling is the range
-                        # bounds below.
-                        "ttft_ms": _bounded_ttft_ms(metric.ttft_ms),
-                        "request_id": _bounded_reported_id(
-                            metric.request_id, "request_id"
-                        ),
-                        "upstream_response_id": _bounded_reported_id(
-                            metric.upstream_response_id, "upstream_response_id"
-                        ),
-                        "request_path": _bounded_reported_id(
-                            metric.request_path, "request_path"
-                        ),
-                        "request_method": _bounded_request_method(
-                            metric.request_method
-                        ),
-                        "tags": _bounded_tags(metric.attributes),
-                        # Audit timestamps still pinned to the request's
-                        # wall-clock so the row's lifecycle stamps don't
-                        # drift by the flush interval.
-                        "created_at": metric_dt,
-                        "updated_at": metric_dt,
-                    }
-                )
-                detail_rows.append(row)
+                    row = dict.fromkeys(_DETAIL_NULLABLE_COLUMNS)
+                    row.update(snapshot)
+                    row.update(
+                        {
+                            "date": metric_date,
+                            "consumer_name": consumer_info[0],
+                            "consumer_principal_kind": consumer_info[1],
+                            "cluster_id": cluster_id,
+                            "request_count": metric.request_count,
+                            "prompt_token_count": prompt_tokens,
+                            "completion_token_count": completion_tokens,
+                            "prompt_cached_token_count": metric.input_cached_token,
+                            "image_count": metric.image_count,
+                            "image_pixel_count": metric.image_pixel_count,
+                            # Persist the completion flag so downstream billing
+                            # can tell authoritative token counts from estimated
+                            # ones, and gate per-request charges (image/tts/stt)
+                            # on actual completion.
+                            "completed": metric.completed,
+                            "status_code": _resolve_status_code(metric),
+                            "operation": metric.operation,
+                            # Proxy-reported wall-clock — preserved as NULL when
+                            # the report didn't carry it, so reconciliation jobs
+                            # can tell estimated rows apart from authoritative
+                            # ones.
+                            "started_at": started_dt,
+                            "completed_at": completed_dt,
+                            # Per-request locating data, on the audit row only:
+                            # a daily rollup covers many requests, so neither id
+                            # nor a single TTFT would mean anything there. The
+                            # server has nothing to add to a reported value or to
+                            # check it against, so the only handling is the range
+                            # bounds below.
+                            "ttft_ms": _bounded_ttft_ms(metric.ttft_ms),
+                            "request_id": _bounded_reported_id(
+                                metric.request_id, "request_id"
+                            ),
+                            "upstream_response_id": _bounded_reported_id(
+                                metric.upstream_response_id, "upstream_response_id"
+                            ),
+                            "request_path": _bounded_reported_id(
+                                metric.request_path, "request_path"
+                            ),
+                            "request_method": _bounded_request_method(
+                                metric.request_method
+                            ),
+                            "tags": _bounded_tags(metric.attributes),
+                            # Audit timestamps still pinned to the request's
+                            # wall-clock so the row's lifecycle stamps don't
+                            # drift by the flush interval.
+                            "created_at": metric_dt,
+                            "updated_at": metric_dt,
+                        }
+                    )
+                    detail_rows.append(row)
 
-            for i in range(0, len(detail_rows), _DETAIL_INSERT_BATCH_SIZE):
-                await session.exec(
-                    insert(ModelUsageDetails.__table__),
-                    params=detail_rows[i : i + _DETAIL_INSERT_BATCH_SIZE],
-                )
+                for i in range(0, len(detail_rows), _DETAIL_INSERT_BATCH_SIZE):
+                    await session.exec(
+                        insert(ModelUsageDetails.__table__),
+                        params=detail_rows[i : i + _DETAIL_INSERT_BATCH_SIZE],
+                    )
 
-            await session.commit()
-        except Exception as e:
-            logger.exception(f"Error storing gateway metrics: {e}")
-            await session.rollback()
-            # Propagate so flush_gateway_metrics can re-buffer the pending
-            # records — without this, a transactional rollback silently
-            # drops a flush window's worth of audit rows.
-            raise
+                await session.commit()
+            except Exception as e:
+                logger.exception(f"Error storing gateway metrics: {e}")
+                await session.rollback()
+                # Propagate so flush_gateway_metrics can re-buffer the pending
+                # records — without this, a transactional rollback silently
+                # drops a flush window's worth of audit rows.
+                raise
+    finally:
+        await release_rollup_lock(rollup_lock)

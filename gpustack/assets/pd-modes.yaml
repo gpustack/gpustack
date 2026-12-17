@@ -407,8 +407,8 @@ modes:
     #   P: NixlConnector(P)
     #   D: NixlConnector(D)
     # in_process:
-    #   P: MultiConnector[NixlConnector(P), LMCacheConnectorV1(B)]
-    #   D: MultiConnector[NixlConnector(D), LMCacheConnectorV1(B)]
+    #   P: MultiConnector[NixlConnector(P), SimpleCPUOffloadConnector(B)]
+    #   D: MultiConnector[NixlConnector(D), SimpleCPUOffloadConnector(B)]
     # cache_service (LMCache only):
     #   P: MultiConnector[NixlConnector(P), LMCacheMPConnector(B)]
     #   D: NixlConnector(D)
@@ -662,8 +662,8 @@ modes:
             kv_role: kv_consumer
     # none: P=MooncakeConnector(P); D=MooncakeConnector(D).
     # in_process:
-    #   P: MultiConnector[MooncakeConnector(P), LMCacheConnectorV1(B)]
-    #   D: MultiConnector[MooncakeConnector(D), LMCacheConnectorV1(B)]
+    #   P: MultiConnector[MooncakeConnector(P), SimpleCPUOffloadConnector(B)]
+    #   D: MultiConnector[MooncakeConnector(D), SimpleCPUOffloadConnector(B)]
     # cache_service (Mooncake only):
     #   P: MultiConnector[MooncakeConnector(P), MooncakeStoreConnector(B)]
     #   D: MultiConnector[MooncakeConnector(D), MooncakeStoreConnector(D)]
