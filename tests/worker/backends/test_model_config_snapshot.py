@@ -489,7 +489,8 @@ def test_launch_without_a_bound_snapshot_records_no_environment(monkeypatch):
     server._update_model_instance.assert_not_called()
 
 
-def test_failed_env_record_does_not_block_the_launch(monkeypatch, caplog):
+@pytest.mark.parametrize("record", ["parameters", "environment"])
+def test_failed_launch_record_does_not_block_or_leak(monkeypatch, caplog, record):
     server = _env_server(
         monkeypatch, user_env={}, host_env={}, pd_env={"UCX_NET_DEVICES": "eth0"}
     )
@@ -497,7 +498,10 @@ def test_failed_env_record_does_not_block_the_launch(monkeypatch, caplog):
     server._update_model_instance.side_effect = RuntimeError("private-config-value")
 
     with caplog.at_level(logging.WARNING, logger=base.__name__):
-        server._record_workload_env(_plan(env))
+        if record == "parameters":
+            server._record_injected_parameters(["--port", "8000"])
+        else:
+            server._record_workload_env(_plan(env))
 
     assert server._model_config_snapshot.injected_env is None
     assert "RuntimeError" in caplog.text

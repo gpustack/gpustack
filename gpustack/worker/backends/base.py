@@ -2248,9 +2248,11 @@ exec "$@"
                 ),
             )
         except Exception as e:
+            # Exception text can contain configuration values; log only its type.
             logger.warning(
-                "Failed to persist injected backend parameters for "
-                f"{self._model_instance.name}: {e}"
+                "Failed to persist injected backend parameters for %s: %s",
+                self._model_instance.name,
+                type(e).__name__,
             )
 
     def _record_workload_env(
