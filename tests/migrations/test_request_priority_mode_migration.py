@@ -208,6 +208,44 @@ def test_settle_names_the_default_for_classless_upgraded_users(db):
     assert org is None
 
 
+def test_settle_uses_a_legacy_normal_row_as_the_anchor(db):
+    """A database an earlier build of this release seeded carries the anchor
+    under its old name `normal` at value 0, and the unique value index would
+    reject a second value-0 baseline. The settle lands on that existing row
+    rather than inserting a duplicate, leaving the startup sync to rename it."""
+    connection = db
+    connection.execute(
+        sa.text(
+            "CREATE TABLE request_priority_classes (id INTEGER PRIMARY KEY, "
+            "name TEXT, value INTEGER, builtin INTEGER, is_default INTEGER, "
+            "description TEXT, created_at TEXT, updated_at TEXT, deleted_at TEXT)"
+        )
+    )
+    connection.execute(
+        sa.text(
+            "INSERT INTO request_priority_classes "
+            "(id, name, value, builtin, is_default, created_at, updated_at) "
+            "VALUES (1, 'normal', 0, 1, 1, '', '')"
+        )
+    )
+    _principals_without_numbers(connection)
+    connection.execute(sa.text("INSERT INTO principals (id, kind) VALUES (1, 'USER')"))
+    connection.commit()
+
+    migration._settle_request_priority_users()
+    connection.commit()
+
+    # No duplicate value-0 row was inserted.
+    count = connection.execute(
+        sa.text("SELECT COUNT(*) FROM request_priority_classes WHERE value = 0")
+    ).scalar()
+    assert count == 1
+    settled = connection.execute(
+        sa.text("SELECT request_priority_class_id FROM principals WHERE id = 1")
+    ).scalar()
+    assert settled == 1
+
+
 def test_settle_leaves_a_number_bearing_database_to_the_conversion(db):
     """Where an earlier build of this release left the number, the startup
     conversion -- not this blanket settle -- places each user's class from

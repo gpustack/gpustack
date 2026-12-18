@@ -553,10 +553,13 @@ def _settle_request_priority_users() -> None:
     and leaves. A user an administrator clears after the upgrade stays
     cleared, because no later start repeats this.
 
-    The insert runs only when the classes table holds no anchor -- a database
-    an earlier build of this release seeded already carries its rows -- and
-    the update names the baseline in a subquery on a different table, so all
-    four databases accept it.
+    The anchor is whatever already fills the baseline slot: a database an
+    earlier build of this release seeded carries the row under its earlier
+    name ``normal`` (value 0), which the startup sync renames in place -- so
+    this settles onto that row rather than inserting a second value-0 the
+    unique index would reject. Only a database that carries no value-0 row at
+    all gets the insert. The update names a single id in a subquery on a
+    different table, so all four databases accept it.
     """
     classes = 'request_priority_classes'
     if not table_exists(classes) or not table_exists('principals'):
@@ -571,7 +574,10 @@ def _settle_request_priority_users() -> None:
         return
     bind = op.get_bind()
     anchor = bind.execute(
-        sa.text("SELECT id FROM request_priority_classes WHERE name = 'baseline'")
+        sa.text(
+            "SELECT id FROM request_priority_classes "
+            "WHERE name = 'baseline' OR value = 0"
+        )
     ).first()
     if anchor is None:
         bind.execute(
@@ -582,12 +588,17 @@ def _settle_request_priority_users() -> None:
                 "true, true)"
             )
         )
+        anchor = bind.execute(
+            sa.text(
+                "SELECT id FROM request_priority_classes WHERE name = 'baseline'"
+            )
+        ).first()
     bind.execute(
         sa.text(
-            "UPDATE principals SET request_priority_class_id = "
-            "(SELECT id FROM request_priority_classes WHERE name = 'baseline') "
+            "UPDATE principals SET request_priority_class_id = :anchor "
             "WHERE kind = 'USER' AND request_priority_class_id IS NULL"
-        )
+        ),
+        {"anchor": anchor[0]},
     )
 
 
