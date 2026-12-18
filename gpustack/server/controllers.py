@@ -252,6 +252,14 @@ from gpustack.routes.plugins.decision_service.plugin import (
     decision_referencing_route_ids,
 )
 from gpustack.routes.plugins.capability_policy import CapabilityPolicy
+from gpustack.server.route_context_length import (
+    derive_route_context_length,
+    sync_target_routes_context_length,
+)
+from gpustack.utils.model_meta import (
+    CONTEXT_LENGTH_META_KEYS,
+    apply_route_context_length,
+)
 from gpustack.gateway import get_async_k8s_config
 from gpustack.schemas.model_provider import (
     ModelProvider,
@@ -7447,7 +7455,9 @@ async def notify_model_route_target(session: AsyncSession, model: Model, event: 
         )
 
 
-async def sync_categories_and_meta(session: AsyncSession, model: Model, event: Event):
+async def sync_categories_and_meta(
+    session: AsyncSession, model: Model, event: Event
+) -> Set[int]:
     """Propagate a model's derived ``categories`` / ``meta`` onto the route it
     created.
 
@@ -7475,12 +7485,15 @@ async def sync_categories_and_meta(session: AsyncSession, model: Model, event: E
     `created_model_id` is also the more honest filter. The relationship goes
     through `ModelRouteTarget`, so a multi-target route reached from model A
     would have had A's categories written onto it even when B created it.
+
+    Returns:
+        Set of route IDs handled by this sync pass.
     """
     if event.type == EventType.DELETED:
-        return
+        return set()
     model: Model = await Model.one_by_id(session=session, id=model.id)
     if not model:
-        return
+        return set()
     routes = await ModelRoute.all_by_fields(
         session,
         fields={"created_model_id": model.id, "deleted_at": None},
@@ -7493,7 +7506,9 @@ async def sync_categories_and_meta(session: AsyncSession, model: Model, event: E
     from gpustack.routes.plugins import route_plugin_meta_keys
 
     plugin_meta_keys = route_plugin_meta_keys()
+    synced_route_ids: Set[int] = set()
     for route in routes:
+        synced_route_ids.add(route.id)
         merged_meta = {
             # A plugin-named key in model.meta is ordinary user data,
             # not plugin state — it must not be able to forge or
@@ -7503,12 +7518,30 @@ async def sync_categories_and_meta(session: AsyncSession, model: Model, event: E
             },
             **{k: v for k, v in (route.meta or {}).items() if k in plugin_meta_keys},
         }
+        # Context length is a property of the route's live deployment targets,
+        # not of the creator model alone. Derive it from live targets so this
+        # sync and the target-side refresh always agree; when no selected
+        # deployment target reports a context length, preserve the route's
+        # existing context keys rather than copying a stale creator value or
+        # erasing an operator-configured limit.
+        derived_ctx = await derive_route_context_length(session, route.id)
+        if derived_ctx is not None:
+            merged_meta, _ = apply_route_context_length(merged_meta, derived_ctx)
+        else:
+            for key in CONTEXT_LENGTH_META_KEYS:
+                merged_meta.pop(key, None)
+                if route.meta and key in route.meta:
+                    merged_meta[key] = route.meta[key]
         if route.categories != model.categories or route.meta != merged_meta:
             await ModelRouteService(session).update(
                 model_route=route,
                 source={"categories": model.categories, "meta": merged_meta},
                 auto_commit=True,
             )
+    await sync_target_routes_context_length(
+        session, model.id, exclude_route_ids=synced_route_ids, event=event
+    )
+    return synced_route_ids
 
 
 def _is_decision_payload(value: Any) -> bool:
@@ -8289,14 +8322,17 @@ class ModelRouteController:
         model_route: ModelRoute = await ModelRoute.one_by_id(
             session,
             model_route_id,
-            options=[selectinload(ModelRoute.route_targets)],
         )
-        if not model_route:
+        if not model_route or model_route.deleted_at is not None:
             return False
-        # Soft-deleted targets linger in the table but no longer count —
-        # the same exclusion the API write path's ``_recount_route_targets``
-        # applies, so the two writers can never fight over a diverging row.
-        live_targets = [t for t in model_route.route_targets if t.deleted_at is None]
+        # Query targets directly rather than relying on selectinload over a
+        # lazy="noload" relationship (which an identity-map hit leaves empty),
+        # and exclude soft-deleted rows the same way ``_recount_route_targets``
+        # does so the two writers can never fight over a diverging row.
+        targets = await ModelRouteTarget.all_by_field(
+            session, "route_id", model_route_id
+        )
+        live_targets = [t for t in targets if t.deleted_at is None]
         target_total = len(live_targets)
         ready_target_total = len(
             [t for t in live_targets if t.state == TargetStateEnum.ACTIVE]
@@ -8306,14 +8342,41 @@ class ModelRouteController:
             await model_route_service.delete(model_route, auto_commit=True)
             return True
 
+        derived_ctx = await derive_route_context_length(
+            session, model_route.id, live_targets=live_targets
+        )
+        _, meta_changed = apply_route_context_length(
+            model_route.meta,
+            derived_ctx,
+        )
         if (
             model_route.targets != target_total
             or model_route.ready_targets != ready_target_total
+            or meta_changed
         ):
-            model_route.targets = target_total
-            model_route.ready_targets = ready_target_total
+            # Lock the single route row and re-read its latest meta before
+            # writing so concurrent route meta edits are not clobbered.
+            locked = await ModelRoute.one_by_id(
+                session, model_route_id, for_update=True, refresh=True
+            )
+            if not locked or locked.deleted_at is not None:
+                return False
+            updated_meta, locked_meta_changed = apply_route_context_length(
+                locked.meta,
+                derived_ctx,
+            )
+            if (
+                locked.targets == target_total
+                and locked.ready_targets == ready_target_total
+                and not locked_meta_changed
+            ):
+                return False
+            locked.targets = target_total
+            locked.ready_targets = ready_target_total
+            if locked_meta_changed:
+                locked.meta = updated_meta
 
-            await model_route_service.update(model_route, auto_commit=True)
+            await model_route_service.update(locked, auto_commit=True)
             return True
         return False
 

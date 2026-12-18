@@ -566,21 +566,23 @@ async def _notify_ai_proxy_models(session: AsyncSession, model_ids: set) -> None
 
 
 async def _refresh_route_lb_mode(session: AsyncSession, route_id: int) -> None:
-    """Synchronously re-derive ``meta["lb_mode"]`` after a write
-    commits. The API write path is the primary refresh point — the
-    response of the save and the watch events it emits should carry the
-    mode the edit produced, not the previous one. The reconcile-side
-    refresh covers the writes that have no API path (target state
-    transitions); both writers derive the same value and skip the write
-    when nothing moved, so neither can fight the other. A failure here
-    degrades to the async path rather than failing the committed
-    save."""
+    """Synchronously re-derive ``meta["lb_mode"]`` and the deployment-derived
+    context length (``meta["max_model_len"]``) after a write commits. The API
+    write path is the primary refresh point — the response of the save and the
+    watch events it emits should carry the derived metadata the edit produced,
+    not the previous one. The reconcile-side refresh covers the writes that
+    have no API path (target state transitions and model metadata updates);
+    both writers derive the same value and skip the write when nothing moved,
+    so neither can fight the other. A failure here degrades to the async path
+    rather than failing the committed save."""
     from gpustack.routes.plugins.lb.plugin import lb_plugin
+    from gpustack.server.route_context_length import refresh_route_context_length
 
     try:
         route = await ModelRoute.one_by_id(session=session, id=route_id)
         if route is not None:
             await lb_plugin.refresh_lb_mode(route, session)
+            await refresh_route_context_length(session, route.id)
     except Exception:
         # A DB error mid-refresh leaves the session in a failed state;
         # without the rollback every subsequent use of the same session
@@ -595,8 +597,8 @@ async def _refresh_route_lb_mode(session: AsyncSession, route_id: int) -> None:
                 route_id,
             )
         logger.exception(
-            "Failed to refresh lb_mode for route %s after write; "
-            "the reconcile will retry",
+            "Failed to refresh route meta (lb_mode / max_model_len) for "
+            "route %s after write; the reconcile will retry",
             route_id,
         )
 
