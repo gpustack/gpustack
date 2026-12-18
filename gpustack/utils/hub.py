@@ -11,6 +11,7 @@ from pathlib import Path
 import fnmatch
 from threading import Lock, local
 from functools import cache
+from cachetools import TTLCache
 from huggingface_hub import HfFileSystem
 from huggingface_hub.utils import validate_repo_id
 
@@ -41,6 +42,10 @@ from gpustack.utils.diffusion import normalize_diffusers_model_index
 logger = logging.getLogger(__name__)
 
 LIST_REPO_CACHE_DIR = "repo-skeleton"
+# Only a successful hub listing can confirm a miss. Limit retries for that
+# pattern while allowing other uploads in the same repo to be discovered.
+_repo_listing_misses = TTLCache(maxsize=1024, ttl=120)
+_repo_listing_misses_lock = Lock()
 SAFETENSORS_TENSORS_CACHE_DIR = "safetensors-tensors"
 SAFETENSORS_INDEX = "model.safetensors.index.json"
 # The first range covers most headers, as huggingface_hub does.
@@ -211,21 +216,36 @@ def is_repo_cached(repo_id: str, source: str) -> bool:
     )
 
 
+def _listing_matches(files: List[Dict[str, Any]], pattern: Optional[str]) -> bool:
+    return not pattern or any(
+        fnmatch.fnmatch(f.get("name", ""), pattern) for f in files
+    )
+
+
 def list_repo(
     repo_id: str,
     source: str,
     token: Optional[str] = None,
     cache_expiration: Optional[int] = None,
     root_dir_only: bool = False,
+    *,
+    required_filename: Optional[str] = None,
 ) -> List[Dict[str, any]]:
     cache_key = _list_repo_cache_key(repo_id, source, root_dir_only)
+    miss_key = (cache_key, required_filename)
     cached_result, is_succ = load_cache(
         LIST_REPO_CACHE_DIR, cache_key, cache_expiration
     )
     if is_succ:
         result = json.loads(cached_result)
+        # A new quantization can appear after the listing was cached. Refresh
+        # only when the requested pattern is absent, keeping offline hits usable.
         if isinstance(result, list):
-            return result
+            if _listing_matches(result, required_filename):
+                return result
+            with _repo_listing_misses_lock:
+                if miss_key in _repo_listing_misses:
+                    return result
 
     if source == SourceEnum.HUGGING_FACE:
         validate_repo_id(repo_id)
@@ -264,6 +284,10 @@ def list_repo(
 
     if not save_cache(LIST_REPO_CACHE_DIR, cache_key, json.dumps(file_info)):
         logger.info(f"Saved cache {LIST_REPO_CACHE_DIR} {cache_key} fail")
+
+    if not _listing_matches(file_info, required_filename):
+        with _repo_listing_misses_lock:
+            _repo_listing_misses[miss_key] = True
 
     return file_info
 

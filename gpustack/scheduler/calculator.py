@@ -1363,13 +1363,14 @@ async def _gguf_parser_command_args_from_source(model: Model, **kwargs) -> List[
                     model.source,
                     global_config.huggingface_token,
                     cache_expiration,
+                    required_filename=file_name,
                 ),
                 timeout=fetch_file_timeout_in_seconds,
             )
             repo_files = [file.get("name", "") for file in repo_file_infos]
             model_filename = filter_filename(file_name, repo_files)
             if len(model_filename) == 0:
-                raise ValueError(f"File {model_filename} not found in {repo_id}")
+                raise ValueError(f"File {file_name} not found in {repo_id}")
 
             args.extend([file_arg, model_filename[0]])
 
