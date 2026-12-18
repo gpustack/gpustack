@@ -32,6 +32,10 @@ TOO_SHORT = f"at least {PASSWORD_MIN_LENGTH} characters"
 # Every character class is present, so length is the only rule in play.
 MINIMUM_LENGTH_PASSWORD = ("Aa1!" + "x" * PASSWORD_MIN_LENGTH)[:PASSWORD_MIN_LENGTH]
 
+# Long enough and missing only an uppercase letter, so a DTO that checked
+# length but skipped the character classes would accept it.
+NO_UPPERCASE_PASSWORD = "passw0rd!"
+
 # DTOs whose password field doubles as "leave the password alone".
 OPTIONAL_PASSWORD_DTOS = [UserCreate, UserUpdate, UserSelfUpdate]
 
@@ -126,8 +130,8 @@ def test_optional_password_dtos_enforce_the_policy(dto):
     # All three reach `set_password`, so the policy has to hold on every one:
     # a route that skips it becomes a way to set a password the create route
     # would refuse.
-    with pytest.raises(ValidationError, match=TOO_SHORT):
-        build(dto, username="alice", password=VIOLATING_PASSWORD)
+    with pytest.raises(ValidationError, match="uppercase"):
+        build(dto, username="alice", password=NO_UPPERCASE_PASSWORD)
 
 
 @pytest.mark.parametrize("dto", OPTIONAL_PASSWORD_DTOS)
@@ -139,8 +143,8 @@ def test_absent_password_leaves_the_password_alone(dto, absent):
 
 
 def test_update_password_enforces_the_policy():
-    with pytest.raises(ValidationError, match=TOO_SHORT):
-        UpdatePassword(current_password="whatever", new_password=VIOLATING_PASSWORD)
+    with pytest.raises(ValidationError, match="uppercase"):
+        UpdatePassword(current_password="whatever", new_password=NO_UPPERCASE_PASSWORD)
 
 
 def test_update_password_rejects_an_empty_new_password():

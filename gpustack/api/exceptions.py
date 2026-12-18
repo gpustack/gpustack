@@ -279,9 +279,13 @@ def register_handlers(app: FastAPI):
 
     @app.exception_handler(RequestValidationError)
     async def validation_exception_handler(request, exc: RequestValidationError):
+        # Only the location and message of each error: pydantic also carries the
+        # submitted ``input``, which for fields such as passwords is a secret
+        # that must not be echoed back to a client that may log the response.
         message = f"{len(exc.errors())} validation errors:\n"
         for err in exc.errors():
-            message += f"  {err}\n"
+            location = ".".join(str(part) for part in err["loc"])
+            message += f"  {location}: {err['msg']}\n"
         return JSONResponse(
             status_code=HTTP_422_UNPROCESSABLE,
             content=ErrorResponse(
