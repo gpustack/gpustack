@@ -330,6 +330,7 @@ class Config(WorkerConfig, BaseSettings):
     oidc_client_secret: Optional[str] = None  # oidc client secret
     oidc_redirect_uri: Optional[str] = None  # oidc redirect uri
     oidc_issuer: Optional[str] = None  # oidc issuer
+    oidc_pkce: bool = False  # S256 proof key for authorization code exchange
     oidc_skip_userinfo: bool = False  # skip to request the oidc user_info endpoint
     oidc_use_userinfo: Optional[bool] = (
         None  # Deprecated, use oidc_skip_userinfo instead

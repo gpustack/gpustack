@@ -99,6 +99,7 @@ gpustack start [OPTIONS]
 | `--oidc-client-secret` значение                     | (пусто)                                          | Секрет клиента OpenID Connect. |
 | `--oidc-redirect-uri` значение                      | (пусто)                                          | URI перенаправления, настроенный в приложении OIDC. Должен иметь значение `<server-url>/auth/oidc/callback`. |
 | `--external-auth-post-logout-redirect-key` значение | (пусто)                                          | Общее имя параметра для перенаправления после выхода у разных IdP. Применяется к OIDC и SAML. |
+| `--oidc-pkce`                                    | `False`                                          | Включает PKCE с методом `S256` для входа через OIDC. |
 | `--oidc-skip-userinfo`                           | `False`                                          | Не запрашивать OIDC userinfo_endpoint, а попытаться прочитать сведения непосредственно из заголовка. |
 | `--oidc-use-userinfo`                            | (пусто)                                          | [Устарело] Получать сведения о пользователе через конечную точку UserInfo после аутентификации. |
 | `--saml-idp-server-url` значение                    | (пусто)                                          | URL сервера поставщика удостоверений SAML. |

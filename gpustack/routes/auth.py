@@ -1,5 +1,6 @@
 import base64
 import functools
+import hashlib
 import hmac
 import json
 import os
@@ -807,21 +808,36 @@ def _coerce_group_claim(raw) -> List[str]:
 # OIDC login and callback endpoints
 
 
+def _oidc_code_verifier(config: Config, state: str) -> str:
+    # Any replica can recover the verifier from the fresh state. Domain
+    # separation keeps this use of the shared key distinct from session JWTs.
+    if not config.jwt_secret_key:
+        raise ValueError("OIDC PKCE requires a nonempty server signing key")
+    return hmac.new(
+        config.jwt_secret_key.encode(),
+        b"oidc-pkce\x00" + state.encode(),
+        hashlib.sha256,
+    ).hexdigest()
+
+
 @oidc_router.get("/oidc/login")
 async def oidc_login(request: Request):
     config: Config = request.app.state.server_config
     authorization_endpoint = config.openid_configuration["authorization_endpoint"]
     state = secrets.token_urlsafe(32)
-    params = urlencode(
-        {
-            "response_type": "code",
-            "client_id": config.oidc_client_id,
-            "redirect_uri": config.oidc_redirect_uri,
-            "scope": "openid profile email",
-            "state": state,
-        }
-    )
-    authUrl = f'{authorization_endpoint}?{params}'
+    params = {
+        "response_type": "code",
+        "client_id": config.oidc_client_id,
+        "redirect_uri": config.oidc_redirect_uri,
+        "scope": "openid profile email",
+        "state": state,
+    }
+    if config.oidc_pkce:
+        verifier = _oidc_code_verifier(config, state)
+        digest = hashlib.sha256(verifier.encode("ascii")).digest()
+        params["code_challenge"] = base64.urlsafe_b64encode(digest).decode().rstrip("=")
+        params["code_challenge_method"] = "S256"
+    authUrl = f'{authorization_endpoint}?{urlencode(params)}'
 
     response = RedirectResponse(url=authUrl)
     response.set_cookie(
@@ -833,6 +849,23 @@ async def oidc_login(request: Request):
         secure=request.url.scheme == "https",
     )
     return response
+
+
+async def _exchange_oidc_code(
+    client: httpx.AsyncClient, token_endpoint: str, data: Dict
+) -> Dict:
+    # The provider may echo sensitive form fields in its error description.
+    try:
+        token_res = await client.request("POST", token_endpoint, data=data)
+    except httpx.HTTPError as exc:
+        raise UnauthorizedException(
+            message=f"OIDC token exchange failed ({type(exc).__name__})"
+        ) from None
+    if token_res.status_code != 200:
+        raise UnauthorizedException(
+            message=f"OIDC token exchange failed (HTTP {token_res.status_code})"
+        )
+    return json.loads(token_res.text)
 
 
 @oidc_router.get("/oidc/callback")
@@ -859,6 +892,8 @@ async def oidc_callback(request: Request, session: SessionDep):
         "client_secret": config.oidc_client_secret,
         "redirect_uri": config.oidc_redirect_uri,
     }
+    if config.oidc_pkce:
+        data["code_verifier"] = _oidc_code_verifier(config, expected_state)
     token_endpoint = config.openid_configuration["token_endpoint"]
     use_proxy_env = use_proxy_env_for_url(token_endpoint)
     verify = (
@@ -867,14 +902,8 @@ async def oidc_callback(request: Request, session: SessionDep):
     async with httpx.AsyncClient(
         timeout=timeout, verify=verify, trust_env=use_proxy_env
     ) as client:
+        res_data = await _exchange_oidc_code(client, token_endpoint, data)
         try:
-            token_res = await client.request("POST", token_endpoint, data=data)
-            res_data = json.loads(token_res.text)
-            if token_res.status_code != 200:
-                raise BadRequestException(
-                    message=f"Failed to get token, {res_data['error_description']}"
-                )
-
             # Get user data from token or userinfo endpoint
             user_data = await get_oidc_user_data(client, res_data, config)
 

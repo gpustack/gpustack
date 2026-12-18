@@ -22,6 +22,7 @@ OIDC yapılandırması için aşağıdaki CLI bayrakları mevcuttur:
 | `--oidc-client-id` | OIDC istemci kimliği.                                                                                                                                                      |
 | `--oidc-client-secret` | OIDC istemci sırrı.                                                                                                                                                  |
 | `--oidc-redirect-uri` | OIDC uygulamanızda yapılandırılan yönlendirme URI'si. Bu `<server-url>/auth/oidc/callback` olarak ayarlanmalıdır.                                                         |
+| `--oidc-pkce` (İsteğe bağlı) | Sağlayıcınız gerektiriyorsa `S256` yöntemiyle PKCE’yi etkinleştirin. Uyumluluk için varsayılan olarak devre dışıdır. İstemci gizli anahtarı ayarını koruyun. |
 | `--external-auth-provider-name` (İsteğe bağlı) | Giriş sayfasının SSO düğmesinde gösterilen kimlik sağlayıcının adı, ör. `Okta`. Ayarlanmadığında varsayılan olarak `OIDC` olur.                                                     |
 | `--external-auth-name` (İsteğe bağlı) | OIDC kullanıcı bilgilerinin kullanıcı adına eşlenmesi, örneğin, `preferred_username`. Varsayılan olarak, varsa `email` talebi kullanılır.                                        |
 | `--external-auth-full-name` (İsteğe bağlı) | OIDC kullanıcı bilgilerinin kullanıcının tam adıyla eşleştirilmesi. Birden fazla öğe birleştirilebilir, örneğin `name` veya `firstName+lastName`. Varsayılan olarak `name` talebi kullanılır. |
@@ -37,6 +38,7 @@ GPUSTACK_OIDC_CLIENT_ID="your-client-id"
 GPUSTACK_OIDC_CLIENT_SECRET="your-client-secret"
 GPUSTACK_OIDC_REDIRECT_URI="{your-server-url}/auth/oidc/callback"
 # Optional
+GPUSTACK_OIDC_PKCE=true
 GPUSTACK_EXTERNAL_AUTH_PROVIDER_NAME="Okta"
 GPUSTACK_EXTERNAL_AUTH_NAME="email"
 GPUSTACK_EXTERNAL_AUTH_FULL_NAME="name"
