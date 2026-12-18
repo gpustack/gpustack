@@ -3134,29 +3134,42 @@ class ServeManager(ContainerLogPersister):
         if (
             target.gpu_addresses == uuids
             and target.gpu_indexes
+            and len(target.gpu_indexes) == len(uuids)
             and target_claim is not None
             and target_claim.vram
             and set(target_claim.vram.keys()) == set(target.gpu_indexes)
         ):
             return
 
-        # Resolve the allocated card's index from this worker's reported
+        # Resolve every allocated card's index from this worker's reported
         # devices (the detected set, not the static config, which is empty
         # for auto-detected workers).
         gpu_devices = []
         with contextlib.suppress(Exception):
             worker = self._clientset.workers.get(self._worker_id)
             gpu_devices = (worker.status and worker.status.gpu_devices) or []
-        index_by_uuid = {d.uuid: d.index for d in gpu_devices if d.uuid}
-        allocated_index = next(
-            (index_by_uuid[u] for u in uuids if u in index_by_uuid), None
+        target_gpu_type = getattr(target, "gpu_type", None) or getattr(
+            model_instance, "gpu_type", None
         )
-        if allocated_index is None:
-            # The card isn't in the worker's reported devices (yet): patching
-            # now would leave the claim charged to a wrong placeholder index.
-            # Retry on the next sync cycle.
+        index_by_uuid = {
+            d.uuid: d.index
+            for d in gpu_devices
+            if getattr(d, "uuid", None)
+            and getattr(d, "index", None) is not None
+            and (
+                not target_gpu_type
+                or not getattr(d, "type", None)
+                or d.type == target_gpu_type
+            )
+        }
+        allocated_indexes = [index_by_uuid[u] for u in uuids if u in index_by_uuid]
+        if len(allocated_indexes) != len(uuids) or len(set(allocated_indexes)) != len(
+            allocated_indexes
+        ):
+            # Defer until every allocated card resolves in the worker's reported
+            # devices so multi-card reservations are persisted per card.
             logger.debug(
-                f"vgpu allocation UUIDs {uuids} not found in worker "
+                f"vgpu allocation UUIDs {uuids} not resolved in worker "
                 f"{self._worker_id} reported devices, deferring sync"
             )
             return
@@ -3164,24 +3177,42 @@ class ServeManager(ContainerLogPersister):
         def rekey_claim(claim):
             if claim is None or not claim.vram:
                 return None
-            if set(claim.vram.keys()) == {allocated_index}:
-                return None
-            return claim.model_copy(
-                update={"vram": {allocated_index: sum(claim.vram.values())}}
-            )
+            if len(claim.vram) == len(allocated_indexes):
+                if set(claim.vram.keys()) == set(allocated_indexes):
+                    return None
+                values = [claim.vram[k] for k in sorted(claim.vram)]
+                if len(set(values)) > 1:
+                    logger.warning(
+                        f"Uneven per-card VRAM claims {claim.vram} re-keyed onto "
+                        f"allocated indexes {allocated_indexes} by sorted order for "
+                        f"instance {model_instance.name}"
+                    )
+                new_vram = dict(zip(allocated_indexes, values))
+            else:
+                total = sum(claim.vram.values())
+                base, rem = divmod(total, len(allocated_indexes))
+                new_vram = {
+                    idx: base + (1 if pos < rem else 0)
+                    for pos, idx in enumerate(allocated_indexes)
+                }
+                if claim.vram == new_vram:
+                    return None
+            return claim.model_copy(update={"vram": new_vram})
 
         with contextlib.suppress(NotFoundException):
             if is_main_worker:
                 patch_dict = {}
                 if model_instance.gpu_addresses != uuids:
                     patch_dict["gpu_addresses"] = uuids
-                if model_instance.gpu_indexes != [allocated_index]:
-                    patch_dict["gpu_indexes"] = [allocated_index]
+                if model_instance.gpu_indexes != allocated_indexes:
+                    patch_dict["gpu_indexes"] = allocated_indexes
                 new_claim = rekey_claim(model_instance.computed_resource_claim)
                 if new_claim is not None:
                     patch_dict["computed_resource_claim"] = new_claim
                 if patch_dict:
-                    self._report_model_instance(model_instance, **patch_dict)
+                    self._report_model_instance(
+                        model_instance, fence_assignment=True, **patch_dict
+                    )
                 return
 
             sw = target
@@ -3189,8 +3220,8 @@ class ServeManager(ContainerLogPersister):
             if sw.gpu_addresses != uuids:
                 sw.gpu_addresses = uuids
                 changed = True
-            if sw.gpu_indexes != [allocated_index]:
-                sw.gpu_indexes = [allocated_index]
+            if sw.gpu_indexes != allocated_indexes:
+                sw.gpu_indexes = allocated_indexes
                 changed = True
             new_claim = rekey_claim(sw.computed_resource_claim)
             if new_claim is not None:
@@ -3200,6 +3231,7 @@ class ServeManager(ContainerLogPersister):
                 if self._uses_group_recovery(model_instance):
                     self._report_model_instance(
                         model_instance,
+                        fence_assignment=True,
                         gpu_addresses=sw.gpu_addresses,
                         gpu_indexes=sw.gpu_indexes,
                         computed_resource_claim=sw.computed_resource_claim,
@@ -3207,6 +3239,7 @@ class ServeManager(ContainerLogPersister):
                     return
                 self._report_model_instance(
                     model_instance,
+                    fence_assignment=True,
                     **{f'distributed_servers.subordinate_workers.{sw_pos}': sw},
                 )
 

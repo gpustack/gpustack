@@ -1,12 +1,14 @@
 """Backend-aware accounting for offloaded PLE and Engram lookup tables."""
 
 import asyncio
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 import json
 import logging
 import os
 import re
-from typing import Any, Dict, List, Literal, Optional, Tuple
+from typing import Any, Dict, Iterator, List, Literal, Optional, Tuple
 
 from packaging.version import InvalidVersion, Version
 
@@ -801,6 +803,50 @@ def format_lookup_table_message(
     )
 
 
+_LOOKUP_TENSORS: ContextVar[Optional[Dict[Any, Dict[str, Dict[str, Any]]]]] = (
+    ContextVar("_LOOKUP_TENSORS", default=None)
+)
+
+
+@contextmanager
+def reuse_lookup_tensors(
+    tensors_cache: Dict[Any, Dict[str, Dict[str, Any]]],
+) -> Iterator[None]:
+    """Share safetensors lookup-table header reads during a group placement."""
+    token = _LOOKUP_TENSORS.set(tensors_cache)
+    try:
+        yield
+    finally:
+        _LOOKUP_TENSORS.reset(token)
+
+
+def _lookup_tensors_cache_key(
+    model: Model, pattern: str, *, require_index: bool
+) -> Optional[Tuple[Any, str, str, bool]]:
+    source = getattr(model, "source", None)
+    if source == SourceEnum.HUGGING_FACE:
+        identifier = getattr(model, "huggingface_repo_id", None)
+    elif source == SourceEnum.MODEL_SCOPE:
+        identifier = getattr(model, "model_scope_model_id", None)
+    elif source == SourceEnum.LOCAL_PATH:
+        identifier = (getattr(model, "local_path", None) or "").strip()
+    else:
+        return None
+    if not identifier:
+        return None
+    return (source, identifier, pattern, require_index)
+
+
+def _store_lookup_tensors(
+    cache: Optional[Dict[Any, Dict[str, Dict[str, Any]]]],
+    cache_key: Optional[Tuple[Any, str, str, bool]],
+    tensors: Optional[Dict[str, Dict[str, Any]]],
+) -> Optional[Dict[str, Dict[str, Any]]]:
+    if cache is not None and cache_key and tensors is not None:
+        cache[cache_key] = tensors
+    return tensors
+
+
 async def _try_read_lookup_tensors(
     model: Model,
     token: Optional[str],
@@ -838,12 +884,20 @@ async def _read_lookup_tensors(
     path = (model.local_path or "").strip()
     if model.source == SourceEnum.LOCAL_PATH and not path:
         raise ValueError("Local path must be specified for LOCAL_PATH source")
+    cache = _LOOKUP_TENSORS.get()
+    cache_key = _lookup_tensors_cache_key(model, pattern, require_index=require_index)
+    if cache is not None and cache_key and cache_key in cache:
+        return cache[cache_key]
     if model.source != SourceEnum.LOCAL_PATH or os.path.exists(path) or not workers:
         kwargs: Dict[str, Any] = {"pattern": pattern}
         if require_index:
             kwargs["require_index"] = True
-        return await asyncio.to_thread(
-            read_safetensors_tensors, model, None, token, **kwargs
+        return _store_lookup_tensors(
+            cache,
+            cache_key,
+            await asyncio.to_thread(
+                read_safetensors_tensors, model, None, token, **kwargs
+            ),
         )
 
     async def read_on_worker(worker: Worker) -> Optional[Dict[str, Dict[str, Any]]]:
@@ -862,7 +916,7 @@ async def _read_lookup_tensors(
     for task in asyncio.as_completed([read_on_worker(w) for w in workers]):
         result = await task
         if result is not None:
-            return result
+            return _store_lookup_tensors(cache, cache_key, result)
     raise FileNotFoundError(f"Cannot read safetensors headers of {path} on workers")
 
 

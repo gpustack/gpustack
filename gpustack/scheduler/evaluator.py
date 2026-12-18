@@ -57,6 +57,10 @@ from gpustack import envs
 from gpustack.routes.models import validate_model_in
 from gpustack.policies.utils import _CACHED_ESTIMATE_VRAM
 from gpustack.scheduler import port_budget, scheduler
+from gpustack.scheduler.group_schedule import (
+    end_read_transaction,
+    hold_read_transaction,
+)
 from gpustack.scheduler.calculator import (
     _CACHED_PRETRAINED_CONFIG,
     get_pretrained_config_with_workers,
@@ -307,9 +311,13 @@ async def evaluate_models(
             retiring_by_worker=retiring_by_worker,
         )
 
-    tasks = [evaluate(model) for model in model_specs]
-    results = await asyncio.gather(*tasks)
-    return results
+    if len(model_specs) <= 1:
+        await end_read_transaction(session)
+        tasks = [evaluate(model) for model in model_specs]
+        return await asyncio.gather(*tasks)
+    with hold_read_transaction():
+        tasks = [evaluate(model) for model in model_specs]
+        return await asyncio.gather(*tasks)
 
 
 def _has_router(model: ModelSpec) -> bool:
@@ -887,6 +895,8 @@ async def _run_pre_placement_evaluations(
         ),
     ]
     for evaluation, args, kwargs in evaluations:
+        if evaluation is evaluate_model_metadata:
+            await end_read_transaction(session)
         compatible, messages = await evaluation(
             *args, backend_families=backend_families, **kwargs
         )
@@ -1452,6 +1462,7 @@ async def evaluate_group(
         )
     else:
         resource_view = resource_view.with_model_instances(model_instances)
+    await end_read_transaction(session)
     capacity = GroupCapacity(
         config,
         group_model,

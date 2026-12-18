@@ -12,7 +12,10 @@ from gpustack.policies.candidate_selectors.base_candidate_selector import (
 from gpustack.policies.candidate_selectors.custom_backend_resource_fit_selector import (
     CustomBackendResourceFitSelector,
 )
-from gpustack.policies.event_recorder.recorder import EventLevelEnum
+from gpustack.policies.event_recorder.recorder import (
+    EventLevelEnum,
+    log_selector_info,
+)
 from gpustack.policies.omni_profiles import (
     OmniProfileEntry,
     ResolvedOmniMemoryPlan,
@@ -452,7 +455,8 @@ class VLLMOmniResourceFitSelector(CustomBackendResourceFitSelector):
         if declared_ram is not None:
             self._ram_claim = declared_ram
 
-        logger.info(
+        log_selector_info(
+            logger,
             "Calculated vLLM-Omni resource claim for model %s, "
             "VRAM weight claim: %s, RAM claim: %s, profile: %s, default plan: %s",
             self._model.readable_source,

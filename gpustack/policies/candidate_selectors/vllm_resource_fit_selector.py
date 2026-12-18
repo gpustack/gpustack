@@ -24,7 +24,11 @@ from gpustack.policies.candidate_selectors.base_candidate_selector import (
     RequestEstimateUsage,
     ScheduleCandidatesSelector,
 )
-from gpustack.policies.event_recorder.recorder import EventCollector, EventLevelEnum
+from gpustack.policies.event_recorder.recorder import (
+    EventCollector,
+    EventLevelEnum,
+    log_selector_info,
+)
 from gpustack.policies.utils import (
     ListMessageBuilder,
     estimate_model_vram,
@@ -353,9 +357,12 @@ class VLLMResourceFitSelector(ScheduleCandidatesSelector):
         # shares one table budget per PCP replica, without extra headroom.
         self._offloaded_ram = lookup_estimate.ram_bytes
         self._ram_claim = get_model_ram_claim(self._model, self._offloaded_ram)
-        logger.info(
-            f"Calculated resource claim for model {self._model.readable_source}, "
-            f"VRAM claim: {self._vram_claim}, RAM claim: {self._ram_claim}"
+        log_selector_info(
+            logger,
+            "Calculated resource claim for model %s, VRAM claim: %s, RAM claim: %s",
+            self._model.readable_source,
+            self._vram_claim,
+            self._ram_claim,
         )
 
         default_msg_list = ListMessageBuilder(
@@ -1315,9 +1322,12 @@ def _create_candidate(
                     parse_user_parallelism(model.backend_parameters, last_wins=True),
                 )
     except ValueError as e:
-        logger.info(
-            f"Skipping worker combination {[w.name for w in selected_workers]} "
-            f"for {model.name}: {e}"
+        log_selector_info(
+            logger,
+            "Skipping worker combination %s for %s: %s",
+            [w.name for w in selected_workers],
+            model.name,
+            e,
         )
         return None, str(e)
 

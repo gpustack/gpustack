@@ -2,7 +2,7 @@ import asyncio
 import json
 import sys
 from contextlib import aclosing, suppress
-from typing import AsyncIterator, List, Optional, Tuple
+from typing import AsyncIterator, Dict, List, Optional, Sequence, Tuple
 import aiohttp
 from fastapi import APIRouter, Request, Response, HTTPException
 from pydantic import ValidationError
@@ -2044,19 +2044,426 @@ def _preserve_router_identity(
         raise BadRequestException(message="Router recovery workload names are reserved")
 
 
+def _validate_worker_snapshot_assignment(
+    instance: ModelInstance,
+    update: ModelInstanceUpdate,
+    reporting_worker,
+) -> None:
+    if reporting_worker is None:
+        return
+    worker_cluster_id = getattr(reporting_worker, "cluster_id", None)
+    if (
+        worker_cluster_id is not None
+        and instance.cluster_id is not None
+        and worker_cluster_id != instance.cluster_id
+    ) or reporting_worker.id not in member_worker_ids(instance):
+        raise ConflictException(message="Report does not match the active assignment")
+    if (
+        "worker_id" in update.model_fields_set
+        and update.worker_id != instance.worker_id
+    ):
+        raise ConflictException(message="Worker assignment is server-owned")
+    if _has_stale_restart_count(instance, update):
+        raise ConflictException(
+            message="Report does not match the current restart_count"
+        )
+
+
+def _has_stale_restart_count(
+    instance: ModelInstance, update: ModelInstanceUpdate
+) -> bool:
+    return "restart_count" in update.model_fields_set and (
+        update.restart_count or 0
+    ) < (instance.restart_count or 0)
+
+
+def _preserve_worker_identity_fields(
+    instance: ModelInstance,
+    update: ModelInstanceUpdate,
+    reporting_worker_id: Optional[int] = None,
+) -> None:
+    if reporting_worker_id is None:
+        return
+    for field in (
+        "worker_id",
+        "worker_name",
+        "worker_ip",
+        "worker_advertise_address",
+        "worker_ifname",
+    ):
+        setattr(update, field, getattr(instance, field))
+
+
+_GPU_BINDING_FIELDS = (
+    "gpu_type",
+    "gpu_indexes",
+    "gpu_addresses",
+    "computed_resource_claim",
+)
+
+
+def _gpu_binding_fields_changed(stored, incoming) -> bool:
+    return any(
+        getattr(incoming, field) != getattr(stored, field)
+        for field in _GPU_BINDING_FIELDS
+    )
+
+
+def _restore_gpu_binding_fields(stored, target) -> None:
+    for field in _GPU_BINDING_FIELDS:
+        setattr(target, field, getattr(stored, field))
+
+
+def _has_valid_rekey_devices(target) -> bool:
+    indexes = getattr(target, "gpu_indexes", None)
+    addresses = getattr(target, "gpu_addresses", None)
+    if not indexes or not addresses:
+        return False
+    if any(
+        isinstance(index, bool) or not isinstance(index, int) or index < 0
+        for index in indexes
+    ) or len(set(indexes)) != len(indexes):
+        return False
+    return all(
+        isinstance(addr, str) and bool(addr.strip()) for addr in addresses
+    ) and len(set(addresses)) == len(addresses)
+
+
+def _expected_per_card_vram_values(
+    stored_vram: Dict[int, int], expected_cards: int
+) -> List[int]:
+    if len(stored_vram) == expected_cards:
+        return [stored_vram[key] for key in sorted(stored_vram)]
+    total_stored = sum(stored_vram.values())
+    base, rem = divmod(total_stored, expected_cards)
+    return [base + (1 if pos < rem else 0) for pos in range(expected_cards)]
+
+
+def _vram_rekey_preserves_reservation(
+    stored_vram: Dict[int, int],
+    incoming_vram: Optional[Dict[int, int]],
+    incoming_indexes: List[int],
+    expected_cards: int,
+) -> bool:
+    if (
+        not incoming_vram
+        or len(incoming_indexes) != expected_cards
+        or set(incoming_vram.keys()) != set(incoming_indexes)
+    ):
+        return False
+    expected_values = _expected_per_card_vram_values(stored_vram, expected_cards)
+    return sorted(incoming_vram.values()) == sorted(expected_values)
+
+
+def _claim_non_vram_matches(stored_claim, incoming_claim) -> bool:
+    return incoming_claim is not None and incoming_claim.model_copy(
+        update={"vram": None}
+    ) == stored_claim.model_copy(update={"vram": None})
+
+
+def _is_valid_gpu_type_selector_rekey(stored, incoming) -> bool:
+    if incoming.gpu_type != stored.gpu_type or not _has_valid_rekey_devices(incoming):
+        return False
+    stored_claim = stored.computed_resource_claim
+    incoming_claim = incoming.computed_resource_claim
+    stored_addresses = getattr(stored, "gpu_addresses", None) or []
+    if stored_claim is None:
+        return (
+            incoming_claim is None
+            and (
+                not stored_addresses
+                or len(incoming.gpu_addresses) == len(stored_addresses)
+            )
+            and len(incoming.gpu_indexes) <= len(incoming.gpu_addresses)
+        )
+    if not _claim_non_vram_matches(stored_claim, incoming_claim):
+        return False
+    stored_vram = stored_claim.vram or {}
+    if not stored_vram:
+        return (
+            incoming_claim.vram == stored_claim.vram
+            and (
+                not stored_addresses
+                or len(incoming.gpu_addresses) == len(stored_addresses)
+            )
+            and len(incoming.gpu_indexes) <= len(incoming.gpu_addresses)
+        )
+    expected_cards = max(len(stored_vram), len(stored_addresses))
+    if len(incoming.gpu_addresses) != expected_cards:
+        return False
+    return _vram_rekey_preserves_reservation(
+        stored_vram, incoming_claim.vram, incoming.gpu_indexes, expected_cards
+    )
+
+
+def _is_collapsed_multi_card_rekey(stored, incoming) -> bool:
+    incoming_indexes = getattr(incoming, "gpu_indexes", None) or []
+    incoming_addresses = getattr(incoming, "gpu_addresses", None) or []
+    if len(incoming_indexes) != 1 or len(incoming_addresses) <= 1:
+        return False
+    if incoming.gpu_type != stored.gpu_type or not _has_valid_rekey_devices(incoming):
+        return False
+    stored_claim = stored.computed_resource_claim
+    incoming_claim = incoming.computed_resource_claim
+    if stored_claim is None or not _claim_non_vram_matches(
+        stored_claim, incoming_claim
+    ):
+        return False
+    stored_vram = stored_claim.vram or {}
+    if not stored_vram:
+        return False
+    stored_addresses = getattr(stored, "gpu_addresses", None) or []
+    expected_cards = max(len(stored_vram), len(stored_addresses))
+    return (
+        expected_cards > 1
+        and len(incoming_addresses) == expected_cards
+        and incoming_claim.vram == {incoming_indexes[0]: sum(stored_vram.values())}
+    )
+
+
+def _resolve_rekey_device_indexes(
+    gpu_devices, addresses: Sequence[str], gpu_type: Optional[str]
+) -> Optional[List[int]]:
+    devices = gpu_devices or []
+    index_by_uuid = {
+        d.uuid: d.index
+        for d in devices
+        if getattr(d, "uuid", None)
+        and getattr(d, "index", None) is not None
+        and not isinstance(d.index, bool)
+        and d.index >= 0
+        and (not gpu_type or not getattr(d, "type", None) or d.type == gpu_type)
+    }
+    resolved = [index_by_uuid[uuid] for uuid in addresses if uuid in index_by_uuid]
+    if len(resolved) != len(addresses) or len(set(resolved)) != len(addresses):
+        return None
+    return resolved
+
+
+async def _load_rekey_resolved_indexes(
+    session,
+    reporting_worker,
+    current_worker,
+    addresses: Sequence[str],
+    gpu_type: Optional[str],
+) -> Optional[List[int]]:
+    worker = (
+        current_worker
+        if current_worker is not None
+        else await Worker.one_by_id(session, reporting_worker.id, refresh=True)
+    )
+    devices = getattr(getattr(worker, "status", None), "gpu_devices", None)
+    return _resolve_rekey_device_indexes(devices, addresses, gpu_type)
+
+
+def _normalize_collapsed_rekey_target(
+    stored, incoming, resolved_indexes: List[int]
+) -> bool:
+    expected_cards = max(
+        len(stored.computed_resource_claim.vram),
+        len(getattr(stored, "gpu_addresses", None) or []),
+    )
+    if (
+        len(resolved_indexes) != expected_cards
+        or incoming.gpu_indexes[0] not in resolved_indexes
+    ):
+        return False
+    expected_values = _expected_per_card_vram_values(
+        stored.computed_resource_claim.vram, expected_cards
+    )
+    incoming.gpu_indexes = resolved_indexes
+    incoming.computed_resource_claim = incoming.computed_resource_claim.model_copy(
+        update={"vram": dict(zip(resolved_indexes, expected_values))}
+    )
+    return True
+
+
+def _reporting_worker_rekey_pair(
+    instance: ModelInstance,
+    update: ModelInstanceUpdate,
+    reporting_worker_id: int,
+) -> Tuple[Optional[object], Optional[object]]:
+    if reporting_worker_id == instance.worker_id:
+        return instance, update
+    stored_subs = (
+        instance.distributed_servers.subordinate_workers
+        if instance.distributed_servers is not None
+        else None
+    )
+    incoming_subs = (
+        update.distributed_servers.subordinate_workers
+        if update.distributed_servers is not None
+        else None
+    )
+    if not stored_subs or not incoming_subs:
+        return None, None
+    if [sw.worker_id for sw in incoming_subs] != [sw.worker_id for sw in stored_subs]:
+        return None, None
+    for stored_sw, incoming_sw in zip(stored_subs, incoming_subs):
+        if stored_sw.worker_id == reporting_worker_id:
+            return stored_sw, incoming_sw
+    return None, None
+
+
+async def _resolve_effective_gpu_type_selector(
+    session,
+    model_instance: ModelInstance,
+    model: Optional[Model],
+) -> Tuple[Optional[Model], bool]:
+    if model is None:
+        model = await Model.one_by_id(session, model_instance.model_id, refresh=True)
+    if model is None:
+        return None, False
+    effective_source = model
+    revision_id = getattr(model_instance, "pd_revision_id", None)
+    if revision_id is not None:
+        try:
+            effective_source = await load_pd_execution_model(
+                session, model, revision_id
+            )
+        except ConflictException:
+            return model, False
+    effective = role_effective_model(effective_source, model_instance.role)
+    return model, getattr(effective, "gpu_type_selector", None) is not None
+
+
+async def _resolve_allow_dynamic_vgpu_rekey(
+    session,
+    model_instance: ModelInstance,
+    model_instance_in: ModelInstanceUpdate,
+    reporting_worker,
+    model: Optional[Model],
+    *,
+    current_worker=None,
+) -> Tuple[Optional[Model], bool]:
+    # Only models/roles with gpu_type_selector receive device-plugin GPU
+    # assignments after scheduling and legitimately re-key their own devices.
+    if _has_stale_restart_count(model_instance, model_instance_in):
+        return model, False
+    stored_target, incoming_target = _reporting_worker_rekey_pair(
+        model_instance, model_instance_in, reporting_worker.id
+    )
+    if stored_target is None:
+        return model, False
+    collapsed = _is_collapsed_multi_card_rekey(stored_target, incoming_target)
+    if not collapsed and not _gpu_binding_fields_changed(
+        stored_target, incoming_target
+    ):
+        return model, False
+    direct = not collapsed and _is_valid_gpu_type_selector_rekey(
+        stored_target, incoming_target
+    )
+    if not direct and not collapsed:
+        return model, False
+    model, has_selector = await _resolve_effective_gpu_type_selector(
+        session, model_instance, model
+    )
+    if not has_selector:
+        return model, False
+    resolved = await _load_rekey_resolved_indexes(
+        session,
+        reporting_worker,
+        current_worker,
+        incoming_target.gpu_addresses,
+        stored_target.gpu_type,
+    )
+    if resolved is None:
+        return model, False
+    if collapsed:
+        return model, _normalize_collapsed_rekey_target(
+            stored_target, incoming_target, resolved
+        )
+    return model, set(incoming_target.gpu_indexes) == set(resolved)
+
+
+def _preserve_subordinate_bindings(
+    instance: ModelInstance,
+    update: ModelInstanceUpdate,
+    reporting_worker_id: int,
+    *,
+    allow_dynamic_vgpu_rekey: bool = False,
+) -> None:
+    stored_servers = instance.distributed_servers
+    if stored_servers is None or not stored_servers.subordinate_workers:
+        if update.distributed_servers is not None:
+            if stored_servers is None:
+                update.distributed_servers = None
+            else:
+                update.distributed_servers.subordinate_workers = (
+                    [] if stored_servers.subordinate_workers is not None else None
+                )
+        return
+    stored_subs = stored_servers.subordinate_workers
+    if update.distributed_servers is None:
+        if "distributed_servers" in update.model_fields_set:
+            update.distributed_servers = stored_servers.model_copy(deep=True)
+        return
+    incoming_subs = update.distributed_servers.subordinate_workers
+    if incoming_subs is None or [sw.worker_id for sw in incoming_subs] != [
+        sw.worker_id for sw in stored_subs
+    ]:
+        update.distributed_servers.subordinate_workers = [
+            sw.model_copy(deep=True) for sw in stored_subs
+        ]
+        return
+    for stored_sw, incoming_sw in zip(stored_subs, incoming_subs):
+        for field in ("worker_id", "worker_name", "worker_ip", "worker_ifname"):
+            setattr(incoming_sw, field, getattr(stored_sw, field))
+        if not (
+            allow_dynamic_vgpu_rekey
+            and reporting_worker_id == stored_sw.worker_id
+            and _is_valid_gpu_type_selector_rekey(stored_sw, incoming_sw)
+        ):
+            _restore_gpu_binding_fields(stored_sw, incoming_sw)
+
+
+def _preserve_worker_binding_fields(
+    instance: ModelInstance,
+    update: ModelInstanceUpdate,
+    reporting_worker_id: Optional[int],
+    *,
+    allow_dynamic_vgpu_rekey: bool = False,
+) -> None:
+    """Keep bound Worker PUT snapshots from mutating scheduler-owned bindings."""
+    if reporting_worker_id is None:
+        return
+    _preserve_worker_identity_fields(instance, update, reporting_worker_id)
+    if not (
+        allow_dynamic_vgpu_rekey
+        and reporting_worker_id == instance.worker_id
+        and _is_valid_gpu_type_selector_rekey(instance, update)
+    ):
+        _restore_gpu_binding_fields(instance, update)
+
+    _preserve_subordinate_bindings(
+        instance,
+        update,
+        reporting_worker_id,
+        allow_dynamic_vgpu_rekey=allow_dynamic_vgpu_rekey,
+    )
+
+
 def _preserve_managed_fields(
     instance: ModelInstance,
     update: ModelInstanceUpdate,
     *,
     legacy: bool = False,
     reporting_worker_id: Optional[int] = None,
+    reporting_worker=None,
+    allow_dynamic_vgpu_rekey: bool = False,
 ) -> None:
     """Keep ordinary instance snapshots from changing managed runtime ownership."""
+    reporting_worker_id = (
+        reporting_worker_id
+        if reporting_worker_id is not None
+        else getattr(reporting_worker, "id", None)
+    )
     stored = get_model_instance_workloads(instance)
     incoming = get_model_instance_workloads(update)
     guard = model_instance_legacy_stop(instance)
     rejection = router_cpu_rejection(instance)
     _preserve_router_identity(instance, update, reporting_worker_id)
+    _validate_worker_snapshot_assignment(instance, update, reporting_worker)
     if (
         update.distributed_servers is None
         and instance.distributed_servers is not None
@@ -2116,11 +2523,13 @@ def _preserve_managed_fields(
             'ports',
             'named_ports',
             'draining_since',
+            'gpu_type',
             'gpu_indexes',
             'gpu_addresses',
             'computed_resource_claim',
         ):
             setattr(update, field, getattr(instance, field))
+        _preserve_worker_identity_fields(instance, update, reporting_worker_id)
         update.distributed_servers = instance.distributed_servers
         update.model_fields_set.discard('model_config_snapshot')
         update.model_config_snapshot = None
@@ -2130,6 +2539,12 @@ def _preserve_managed_fields(
         and guard is None
         and (rejection is None or instance.worker_id is not None)
     ):
+        _preserve_worker_binding_fields(
+            instance,
+            update,
+            reporting_worker_id,
+            allow_dynamic_vgpu_rekey=allow_dynamic_vgpu_rekey,
+        )
         _preserve_router_recovery_history(
             instance, update, rejection, reporting_worker_id
         )
@@ -2466,6 +2881,61 @@ def _assert_reporting_worker_bound(ctx, worker, current_worker, model_instance) 
         )
 
 
+async def _prepare_snapshot_update(
+    session,
+    ctx,
+    model_instance: ModelInstance,
+    model_instance_in: ModelInstanceUpdate,
+    current_worker,
+    health_snapshot: bool,
+) -> ModelInstanceUpdate:
+    _preserve_download_state(model_instance, model_instance_in)
+    legacy = False
+    model = None
+    if requires_group_recovery(model_instance):
+        model = await Model.one_by_id(session, model_instance.model_id, refresh=True)
+        legacy = model is not None and requires_group_recovery(model_instance, model)
+    unmanaged = (
+        not legacy
+        and get_model_instance_workloads(model_instance) is None
+        and model_instance_legacy_stop(model_instance) is None
+    )
+    if health_snapshot and unmanaged:
+        _legacy_snapshot_readiness(model_instance, model_instance_in, current_worker)
+    reporting_worker = (
+        getattr(ctx.user, "worker", None)
+        if getattr(ctx.user, "kind", None) == PrincipalType.SYSTEM
+        # Persisted SYSTEM principals always have id; server-token principals use id=None.
+        and getattr(ctx.user, "id", None) is not None
+        else None
+    )
+    allow_dynamic_vgpu_rekey = False
+    if reporting_worker is not None and unmanaged:
+        model, allow_dynamic_vgpu_rekey = await _resolve_allow_dynamic_vgpu_rekey(
+            session,
+            model_instance,
+            model_instance_in,
+            reporting_worker,
+            model,
+            current_worker=current_worker,
+        )
+    _preserve_managed_fields(
+        model_instance,
+        model_instance_in,
+        legacy=legacy,
+        reporting_worker=reporting_worker,
+        allow_dynamic_vgpu_rekey=allow_dynamic_vgpu_rekey,
+    )
+    if model_instance.group_id and _snapshot_requests_launch(
+        model_instance, model_instance_in
+    ):
+        if model is None:
+            await _launch_model(session, model_instance)
+        else:
+            _require_launch_binding(model, model_instance)
+    return model_instance_in
+
+
 async def _update_model_instance(session, ctx, id, model_instance_in):
     member_report = isinstance(model_instance_in, ModelInstanceMemberReport)
     stop_report = isinstance(model_instance_in, ModelInstanceStopReport)
@@ -2529,44 +2999,14 @@ async def _update_model_instance(session, ctx, id, model_instance_in):
                 session, model_instance, ctx, model_instance_in, current_worker
             )
     else:
-        _preserve_download_state(model_instance, model_instance_in)
-        legacy = False
-        model = None
-        if requires_group_recovery(model_instance):
-            model = await Model.one_by_id(
-                session, model_instance.model_id, refresh=True
-            )
-            legacy = model is not None and requires_group_recovery(
-                model_instance, model
-            )
-        if (
-            health_snapshot
-            and not legacy
-            and get_model_instance_workloads(model_instance) is None
-            and model_instance_legacy_stop(model_instance) is None
-        ):
-            _legacy_snapshot_readiness(
-                model_instance, model_instance_in, current_worker
-            )
-        reporting_worker = (
-            getattr(ctx.user, "worker", None)
-            if getattr(ctx.user, "kind", None) == PrincipalType.SYSTEM
-            else None
-        )
-        _preserve_managed_fields(
+        source = await _prepare_snapshot_update(
+            session,
+            ctx,
             model_instance,
             model_instance_in,
-            legacy=legacy,
-            reporting_worker_id=getattr(reporting_worker, "id", None),
+            current_worker,
+            health_snapshot,
         )
-        if model_instance.group_id and _snapshot_requests_launch(
-            model_instance, model_instance_in
-        ):
-            if model is None:
-                await _launch_model(session, model_instance)
-            else:
-                _require_launch_binding(model, model_instance)
-        source = model_instance_in
     if not router_failure:
         await _preserve_model_config_snapshot(
             session, model_instance, model_instance_in, source, ctx
