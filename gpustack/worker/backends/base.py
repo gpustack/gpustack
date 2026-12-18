@@ -814,10 +814,7 @@ class InferenceServer(ABC):
         )
         from gpustack.server.pd_mode_catalog import get_pd_mode
 
-        effective_version = pd_model_backend_version(
-            source_model,
-            backend_version=getattr(self, "_resolved_router_backend_version", None),
-        )
+        effective_version = pd_model_backend_version(source_model)
         role_spec = find_role(source_model, instance.role)
         mode = get_pd_mode(source_model.disaggregation.mode.value)
         selected_router = (
@@ -980,13 +977,25 @@ class InferenceServer(ABC):
             #
             # The raw image: no registry override and no version write-back,
             # since this is a template value, not the image being deployed.
+            from gpustack.schemas.pd_modes import pd_model_backend_version
+
             spec = self._model_spec or self._model
-            runner_image, resolved_version = self._resolve_image(
-                backend=get_backend(spec),
-                spec=spec,
-                inference_backend=self._engine_inference_backend(spec),
+            effective_version = pd_model_backend_version(spec)
+            image_spec = spec
+            if (
+                effective_version
+                and not getattr(spec, "image_name", None)
+                and getattr(spec, "backend_version", None) != effective_version
+                and hasattr(spec, "model_copy")
+            ):
+                image_spec = spec.model_copy(
+                    update={"backend_version": effective_version}
+                )
+            runner_image, _ = self._resolve_image(
+                backend=get_backend(image_spec),
+                spec=image_spec,
+                inference_backend=self._engine_inference_backend(image_spec),
             )
-            self._resolved_router_backend_version = resolved_version
             if runner_image:
                 variables["runner_image"] = runner_image
         except Exception as e:

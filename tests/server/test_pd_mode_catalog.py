@@ -1398,6 +1398,51 @@ def test_sglang_router_variant_selection_handles_versions_and_runner_images():
     ]
     assert mode.router_for_model(modern_by_image).entrypoint == ["sgl-router"]
 
+    # Custom version suffixes normalize before range matching.
+    assert mode.router_for_version("0.5.23-custom").entrypoint == [
+        "python3",
+        "-m",
+        "sglang_router.launch_router",
+    ]
+    assert mode.router_for_version("1.0.0-custom").entrypoint == ["sgl-router"]
+
+    # Explicit runner image takes priority over declared backend_version.
+    explicit_image_over_version = SimpleNamespace(
+        backend_version="1.0.0",
+        image_name="gpustack/runner:cuda13.0-sglang0.5.23",
+        roles=[],
+    )
+    assert mode.router_for_model(explicit_image_over_version).entrypoint == [
+        "python3",
+        "-m",
+        "sglang_router.launch_router",
+    ]
+
+    # Router role version overrides model-level version; engine role pins apply
+    # when model-level version is unset.
+    router_override = SimpleNamespace(
+        backend_version="0.5.23",
+        image_name=None,
+        roles=[
+            SimpleNamespace(name="router", backend_version="1.0.0", image_name=None)
+        ],
+    )
+    engine_role_pin = SimpleNamespace(
+        backend_version=None,
+        image_name=None,
+        roles=[
+            SimpleNamespace(name="prefill", backend_version="0.5.23", image_name=None),
+            SimpleNamespace(name="decode", backend_version="0.5.23", image_name=None),
+            SimpleNamespace(name="router", backend_version=None, image_name=None),
+        ],
+    )
+    assert mode.router_for_model(router_override).entrypoint == ["sgl-router"]
+    assert mode.router_for_model(engine_role_pin).entrypoint == [
+        "python3",
+        "-m",
+        "sglang_router.launch_router",
+    ]
+
 
 def test_sglang_router_variants_drift_fails_the_load():
     document = _document(
