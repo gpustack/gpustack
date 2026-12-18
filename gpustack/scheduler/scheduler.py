@@ -716,7 +716,12 @@ class Scheduler:
                     f"Model instance(ID: {instance.id}) was deleted before scheduling due"
                 )
                 return
-            if _is_stale_queued_instance(instance, model_instance):
+            if _is_stale_queued_instance(instance, model_instance) or (
+                getattr(model_instance, "worker_id", None) is not None
+                and getattr(model_instance, "state", None)
+                == ModelInstanceStateEnum.SCHEDULED
+                and not self._should_schedule(model_instance)
+            ):
                 logger.debug(
                     "Model instance %s changed since enqueueing; skipping stale queue item",
                     model_instance.name,
@@ -1066,6 +1071,16 @@ def _is_stale_queued_instance(queued, current) -> bool:
         return False
     if getattr(queued, "role", None) == RoleNameEnum.ROUTER.value:
         return _scheduling_identity(current) != _scheduling_identity(queued)
+    if (
+        getattr(queued, "worker_id", None) is not None
+        and queued.state == ModelInstanceStateEnum.SCHEDULED
+        and (
+            getattr(queued, "updated_at", None) != getattr(current, "updated_at", None)
+            or tuple(getattr(queued, "gpu_indexes", None) or ())
+            != tuple(getattr(current, "gpu_indexes", None) or ())
+        )
+    ):
+        return True
     return not _scheduling_identity_compatible(
         _scheduling_identity(queued), _scheduling_identity(current)
     )

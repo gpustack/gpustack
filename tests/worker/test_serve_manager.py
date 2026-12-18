@@ -3791,6 +3791,79 @@ def test_sync_vgpu_allocation_steady_state_skips_worker_fetch():
     clientset.workers.get.assert_not_called()
 
 
+@pytest.mark.parametrize(
+    "case", ["fresh_two_cards", "legacy_collapsed", "partial_missing"]
+)
+def test_sync_vgpu_allocation_multi_card_per_card_heal_and_defer(case):
+    per_card = 80 * 1024**3
+    manager, clientset = _build_vgpu_manager(worker_id=1, device_index=3)
+    devices = [
+        SimpleNamespace(uuid="GPU-uuid-3", index=3, type="cuda"),
+        SimpleNamespace(uuid="GPU-uuid-4", index=4, type="cuda"),
+    ]
+    if case == "partial_missing":
+        devices = devices[:1]
+    clientset.workers.get.return_value = SimpleNamespace(
+        status=SimpleNamespace(gpu_devices=devices)
+    )
+
+    model_instance = new_model_instance(
+        1,
+        "vgpu-multi",
+        1,
+        worker_id=1,
+        state=ModelInstanceStateEnum.RUNNING,
+        computed_resource_claim=ComputedResourceClaim(vram={0: per_card, 1: per_card}),
+    )
+    model_instance.gpu_type = "cuda"
+    if case == "legacy_collapsed":
+        model_instance.gpu_addresses = ["GPU-uuid-3", "GPU-uuid-4"]
+        model_instance.gpu_indexes = [3]
+        model_instance.computed_resource_claim = ComputedResourceClaim(
+            vram={3: per_card * 2}
+        )
+    clientset.model_instances.list.return_value = SimpleNamespace(
+        items=[model_instance]
+    )
+
+    two_card_annotation = (
+        '{"run-0": {"devices": {"groups": [{"id": "h100", "manufacturer": "nvidia",'
+        ' "accelerators": ['
+        '{"id": "GPU-uuid-3", "index": 3, "mode": 0, "allocated": 800000},'
+        '{"id": "GPU-uuid-4", "index": 4, "mode": 0, "allocated": 800000}'
+        ']}]}}}'
+    )
+    workload = SimpleNamespace(
+        state="Running",
+        annotations={_ALLOCATED_ACCELERATORS_ANNOTATION: two_card_annotation},
+    )
+
+    model = _vgpu_model()
+    model.gpu_type_selector = GPUTypeSelector(type="h100-whole")
+
+    with (
+        patch("gpustack.worker.serve_manager.get_workload", return_value=workload),
+        patch.object(manager, "_is_provisioning", return_value=False),
+        patch.object(manager, "_get_model", return_value=model),
+        patch.object(manager, "_update_model_instance") as update_model_instance,
+    ):
+        manager.sync_model_instances_state()
+
+    if case == "partial_missing":
+        for call in update_model_instance.call_args_list:
+            _, kwargs = call
+            assert "gpu_addresses" not in kwargs
+            assert "gpu_indexes" not in kwargs
+            assert "computed_resource_claim" not in kwargs
+    else:
+        update_model_instance.assert_called_once()
+        _, kwargs = update_model_instance.call_args
+        if case == "fresh_two_cards":
+            assert kwargs["gpu_addresses"] == ["GPU-uuid-3", "GPU-uuid-4"]
+        assert kwargs["gpu_indexes"] == [3, 4]
+        assert kwargs["computed_resource_claim"].vram == {3: per_card, 4: per_card}
+
+
 # --- inference health probe: which member of a group answers for it -------- #
 
 

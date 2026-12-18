@@ -1208,3 +1208,62 @@ async def test_evaluate_group_ends_read_transaction_before_port_snapshots_and_so
         )
     assert pre_tx_events == [("input", True), ("metadata", hold_tx)]
     assert session.commits == (0 if hold_tx else 1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["gpu_indexes_changed", "fresh_timestamp_same_worker"])
+async def test_duplicate_bound_retry_skipped_after_same_worker_commit(
+    monkeypatch, case
+):
+    now = datetime.now(timezone.utc)
+    claim = ComputedResourceClaim(vram={0: 60 * 1024**3})
+    queued = new_model_instance(
+        7,
+        "pd-prefill-1",
+        1,
+        worker_id=1,
+        state=ModelInstanceStateEnum.SCHEDULED,
+        gpu_indexes=[0],
+        computed_resource_claim=claim,
+    )
+    queued.created_at = now - timedelta(minutes=10)
+    queued.updated_at = now - timedelta(minutes=5)
+
+    current = queued.model_copy(deep=True)
+    if case == "gpu_indexes_changed":
+        current.gpu_indexes = [1]
+        current.updated_at = now
+    else:
+        current.updated_at = now
+
+    @asynccontextmanager
+    async def fake_session_cm():
+        yield SimpleNamespace(in_transaction=lambda: False, commit=AsyncMock())
+
+    find = AsyncMock()
+    update = AsyncMock()
+    monkeypatch.setattr(scheduler, "async_session", fake_session_cm)
+    monkeypatch.setattr(
+        scheduler.Worker, "all", AsyncMock(return_value=[SimpleNamespace(id=1)])
+    )
+    monkeypatch.setattr(
+        scheduler.Model,
+        "one_by_id",
+        AsyncMock(return_value=new_model(1, "pd", huggingface_repo_id="org/pd")),
+    )
+    monkeypatch.setattr(
+        scheduler.ModelInstance, "one_by_id", AsyncMock(return_value=current)
+    )
+    monkeypatch.setattr(scheduler, "find_candidate", find)
+    monkeypatch.setattr(
+        scheduler,
+        "ModelInstanceService",
+        lambda _s: SimpleNamespace(update=update),
+    )
+
+    sched = scheduler.Scheduler.__new__(scheduler.Scheduler)
+    sched._config = SimpleNamespace(cache_dir=None)
+    await sched._schedule_one(queued)
+
+    find.assert_not_awaited()
+    update.assert_not_awaited()
