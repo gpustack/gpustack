@@ -13,6 +13,53 @@ from gpustack.server import recipes as service
 from hack import import_recipes as importer
 
 
+@pytest.mark.parametrize(
+    "backend,flags,count,strategy,label,short",
+    [
+        ("vLLM", "--tensor-parallel-size=1", 1, "single_gpu", "Single GPU", None),
+        (
+            "vLLM",
+            "--tensor-parallel-size=4",
+            4,
+            "single_node_tp",
+            "Tensor Parallel",
+            "TP=4",
+        ),
+        (
+            "vLLM",
+            "--pipeline-parallel-size=2",
+            2,
+            "single_node_pp",
+            "Pipeline Parallel",
+            "PP=2",
+        ),
+        (
+            "vLLM",
+            "--tensor-parallel-size=2 --data-parallel-size=4 --enable-expert-parallel",
+            8,
+            "single_node_tp_dp_ep",
+            "Tensor Parallel + Data Parallel + Expert Parallel",
+            "TP=2, DP=4, EP",
+        ),
+        (
+            "SGLang",
+            "--tp-size=4 --dp-size=2 --enable-dp-attention --ep-size=4",
+            4,
+            "single_node_tp_dpa_ep",
+            "Tensor Parallel + Data Parallel Attention + Expert Parallel",
+            "TP=4, DPA=2, EP=4",
+        ),
+    ],
+)
+def test_maintained_strategy(backend, flags, count, strategy, label, short):
+    params = flags.split()
+    assert importer.required_gpus(backend, params) == count
+    fields = importer.maintained_strategy(backend, params)
+    assert fields["strategy"] == strategy
+    assert fields["strategy_label"] == label
+    assert fields.get("strategy_short") == short
+
+
 def test_packaged_profiles_rebuild_and_render_on_both_hubs():
     loader = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
     packaged = yaml.load(importer.DEFAULT_OUTPUT.read_bytes(), Loader=loader)

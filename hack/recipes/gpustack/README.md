@@ -62,7 +62,9 @@ build uses the same card formatter as the upstream recipes.
 
 Each entry describes one worker. Use GPU IDs from [hardware.yaml](../hardware.yaml).
 Combine cards only when they use the same launch. Set the backend version range,
-card count, and parallelism flags together. Check that a packaged runner satisfies
+card count, and parallelism flags together. Recipe Builder derives the strategy
+and parallel degrees from the launch flags. Do not supply a display name or infer
+latency or throughput goals from card count. Check that a packaged runner satisfies
 the range for each vendor and accelerator variant. Use `--flag=value` for flags
 with values. Leave host, port, model paths, hub selection and credentials to the
 deployment. Review any requirement to run remote model code separately.

@@ -673,6 +673,8 @@ recipes:
       gpu_names:
       - '*810E*'
       memory_gb: 96
+    strategy: single_gpu
+    strategy_label: Single GPU
     verification: upstream-provided
     origin:
       source: gpustack-recipes
@@ -695,6 +697,8 @@ recipes:
       gpu_names:
       - '*M890*'
       memory_gb: 144
+    strategy: single_gpu
+    strategy_label: Single GPU
     verification: upstream-provided
     origin:
       source: gpustack-recipes
@@ -717,6 +721,8 @@ recipes:
       gpu_count: 1
       vendor_variant: 910b
       memory_gb: 64
+    strategy: single_gpu
+    strategy_label: Single GPU
     verification: upstream-provided
     origin:
       source: gpustack-recipes
@@ -739,6 +745,8 @@ recipes:
       gpu_count: 1
       vendor_variant: a3
       memory_gb: 64
+    strategy: single_gpu
+    strategy_label: Single GPU
     verification: upstream-provided
     origin:
       source: gpustack-recipes
@@ -17497,6 +17505,9 @@ recipes:
       gpu_names:
       - '*810E*'
       memory_gb: 96
+    strategy: single_node_pp
+    strategy_label: Pipeline Parallel
+    strategy_short: PP=4
     verification: upstream-provided
     origin:
       source: gpustack-recipes
@@ -17524,6 +17535,9 @@ recipes:
       gpu_names:
       - '*M890*'
       memory_gb: 144
+    strategy: single_node_pp
+    strategy_label: Pipeline Parallel
+    strategy_short: PP=4
     verification: upstream-provided
     origin:
       source: gpustack-recipes
@@ -17560,6 +17574,9 @@ recipes:
       gpu_count: 16
       vendor_variant: a3
       memory_gb: 64
+    strategy: single_node_tp_dp_ep
+    strategy_label: Tensor Parallel + Data Parallel + Expert Parallel
+    strategy_short: TP=4, DP=4, EP
     verification: upstream-provided
     origin:
       source: gpustack-recipes
@@ -35495,6 +35512,9 @@ recipes:
       gpu_count: 2
       vendor_variant: 910b
       memory_gb: 64
+    strategy: single_node_tp
+    strategy_label: Tensor Parallel
+    strategy_short: TP=2
     verification: upstream-provided
     origin:
       source: gpustack-recipes
@@ -35519,6 +35539,9 @@ recipes:
       gpu_count: 2
       vendor_variant: a3
       memory_gb: 64
+    strategy: single_node_tp
+    strategy_label: Tensor Parallel
+    strategy_short: TP=2
     verification: upstream-provided
     origin:
       source: gpustack-recipes
@@ -35543,6 +35566,8 @@ recipes:
       gpu_names:
       - '*810E*'
       memory_gb: 96
+    strategy: single_gpu
+    strategy_label: Single GPU
     verification: upstream-provided
     origin:
       source: gpustack-recipes
@@ -35567,6 +35592,8 @@ recipes:
       gpu_names:
       - '*M890*'
       memory_gb: 144
+    strategy: single_gpu
+    strategy_label: Single GPU
     verification: upstream-provided
     origin:
       source: gpustack-recipes
@@ -36410,6 +36437,8 @@ recipes:
       gpu_names:
       - '*810E*'
       memory_gb: 96
+    strategy: single_gpu
+    strategy_label: Single GPU
     verification: upstream-provided
     origin:
       source: gpustack-recipes
@@ -36433,6 +36462,8 @@ recipes:
       gpu_names:
       - '*M890*'
       memory_gb: 144
+    strategy: single_gpu
+    strategy_label: Single GPU
     verification: upstream-provided
     origin:
       source: gpustack-recipes
@@ -36457,6 +36488,9 @@ recipes:
       gpu_count: 2
       vendor_variant: 910b
       memory_gb: 64
+    strategy: single_node_tp
+    strategy_label: Tensor Parallel
+    strategy_short: TP=2
     verification: upstream-provided
     origin:
       source: gpustack-recipes
@@ -36481,6 +36515,9 @@ recipes:
       gpu_count: 2
       vendor_variant: a3
       memory_gb: 64
+    strategy: single_node_tp
+    strategy_label: Tensor Parallel
+    strategy_short: TP=2
     verification: upstream-provided
     origin:
       source: gpustack-recipes
@@ -37168,6 +37205,8 @@ recipes:
       gpu_names:
       - '*810E*'
       memory_gb: 96
+    strategy: single_gpu
+    strategy_label: Single GPU
     verification: upstream-provided
     origin:
       source: gpustack-recipes
@@ -37191,6 +37230,8 @@ recipes:
       gpu_names:
       - '*M890*'
       memory_gb: 144
+    strategy: single_gpu
+    strategy_label: Single GPU
     verification: upstream-provided
     origin:
       source: gpustack-recipes
@@ -37215,6 +37256,8 @@ recipes:
       gpu_names:
       - '*810E*'
       memory_gb: 96
+    strategy: single_gpu
+    strategy_label: Single GPU
     verification: upstream-provided
     origin:
       source: gpustack-recipes
@@ -37239,6 +37282,8 @@ recipes:
       gpu_names:
       - '*M890*'
       memory_gb: 144
+    strategy: single_gpu
+    strategy_label: Single GPU
     verification: upstream-provided
     origin:
       source: gpustack-recipes
@@ -37926,6 +37971,8 @@ recipes:
       gpu_names:
       - '*810E*'
       memory_gb: 96
+    strategy: single_gpu
+    strategy_label: Single GPU
     verification: upstream-provided
     origin:
       source: gpustack-recipes
@@ -37949,6 +37996,8 @@ recipes:
       gpu_names:
       - '*M890*'
       memory_gb: 144
+    strategy: single_gpu
+    strategy_label: Single GPU
     verification: upstream-provided
     origin:
       source: gpustack-recipes
@@ -42592,6 +42641,8 @@ recipes:
       gpu_names:
       - '*810E*'
       memory_gb: 96
+    strategy: single_gpu
+    strategy_label: Single GPU
     verification: upstream-provided
     origin:
       source: gpustack-recipes
@@ -42614,6 +42665,8 @@ recipes:
       gpu_names:
       - '*M890*'
       memory_gb: 144
+    strategy: single_gpu
+    strategy_label: Single GPU
     verification: upstream-provided
     origin:
       source: gpustack-recipes
@@ -62403,6 +62456,9 @@ recipes:
       gpu_names:
       - '*810E*'
       memory_gb: 96
+    strategy: single_node_tp
+    strategy_label: Tensor Parallel
+    strategy_short: TP=8
     verification: upstream-provided
     origin:
       source: gpustack-recipes
@@ -62428,6 +62484,9 @@ recipes:
       gpu_names:
       - '*M890*'
       memory_gb: 144
+    strategy: single_node_tp
+    strategy_label: Tensor Parallel
+    strategy_short: TP=8
     verification: upstream-provided
     origin:
       source: gpustack-recipes
@@ -68939,6 +68998,8 @@ recipes:
       gpu_names:
       - '*810E*'
       memory_gb: 96
+    strategy: single_gpu
+    strategy_label: Single GPU
     verification: upstream-provided
     origin:
       source: gpustack-recipes
@@ -68959,6 +69020,8 @@ recipes:
       gpu_names:
       - '*M890*'
       memory_gb: 144
+    strategy: single_gpu
+    strategy_label: Single GPU
     verification: upstream-provided
     origin:
       source: gpustack-recipes
@@ -72208,6 +72271,8 @@ recipes:
       gpu_names:
       - '*810E*'
       memory_gb: 96
+    strategy: single_gpu
+    strategy_label: Single GPU
     verification: upstream-provided
     origin:
       source: gpustack-recipes
@@ -72229,6 +72294,8 @@ recipes:
       gpu_names:
       - '*M890*'
       memory_gb: 144
+    strategy: single_gpu
+    strategy_label: Single GPU
     verification: upstream-provided
     origin:
       source: gpustack-recipes
@@ -74318,6 +74385,9 @@ recipes:
       gpu_names:
       - '*810E*'
       memory_gb: 96
+    strategy: single_node_tp
+    strategy_label: Tensor Parallel
+    strategy_short: TP=8
     verification: upstream-provided
     origin:
       source: gpustack-recipes
@@ -74339,6 +74409,9 @@ recipes:
       gpu_names:
       - '*M890*'
       memory_gb: 144
+    strategy: single_node_tp
+    strategy_label: Tensor Parallel
+    strategy_short: TP=8
     verification: upstream-provided
     origin:
       source: gpustack-recipes
@@ -74475,6 +74548,8 @@ recipes:
       gpu_names:
       - '*810E*'
       memory_gb: 96
+    strategy: single_gpu
+    strategy_label: Single GPU
     verification: upstream-provided
     origin:
       source: gpustack-recipes
@@ -74495,6 +74570,8 @@ recipes:
       gpu_names:
       - '*M890*'
       memory_gb: 144
+    strategy: single_gpu
+    strategy_label: Single GPU
     verification: upstream-provided
     origin:
       source: gpustack-recipes
@@ -74514,6 +74591,8 @@ recipes:
       gpu_count: 1
       vendor_variant: a3
       memory_gb: 64
+    strategy: single_gpu
+    strategy_label: Single GPU
     verification: upstream-provided
     origin:
       source: gpustack-recipes
@@ -74534,6 +74613,8 @@ recipes:
       gpu_count: 1
       vendor_variant: 910b
       memory_gb: 64
+    strategy: single_gpu
+    strategy_label: Single GPU
     verification: upstream-provided
     origin:
       source: gpustack-recipes
@@ -74554,6 +74635,8 @@ recipes:
       gpu_count: 1
       vendor_variant: a3
       memory_gb: 64
+    strategy: single_gpu
+    strategy_label: Single GPU
     verification: upstream-provided
     origin:
       source: gpustack-recipes
@@ -80443,6 +80526,9 @@ recipes:
       gpu_count: 4
       vendor_variant: 910b
       memory_gb: 64
+    strategy: single_node_tp
+    strategy_label: Tensor Parallel
+    strategy_short: TP=4
     verification: upstream-provided
     origin:
       source: gpustack-recipes
@@ -80466,6 +80552,9 @@ recipes:
       gpu_count: 4
       vendor_variant: a3
       memory_gb: 64
+    strategy: single_node_tp
+    strategy_label: Tensor Parallel
+    strategy_short: TP=4
     verification: upstream-provided
     origin:
       source: gpustack-recipes
@@ -80500,6 +80589,9 @@ recipes:
       gpu_count: 2
       vendor_variant: 910b
       memory_gb: 64
+    strategy: single_node_tp_ep
+    strategy_label: Tensor Parallel + Expert Parallel
+    strategy_short: TP=2, EP
     verification: upstream-provided
     origin:
       source: gpustack-recipes
@@ -80606,6 +80698,8 @@ recipes:
       gpu_names:
       - '*810E*'
       memory_gb: 96
+    strategy: single_gpu
+    strategy_label: Single GPU
     verification: upstream-provided
     origin:
       source: gpustack-recipes
@@ -80628,6 +80722,8 @@ recipes:
       gpu_names:
       - '*M890*'
       memory_gb: 144
+    strategy: single_gpu
+    strategy_label: Single GPU
     verification: upstream-provided
     origin:
       source: gpustack-recipes
@@ -82619,6 +82715,9 @@ recipes:
       gpu_names:
       - '*810E*'
       memory_gb: 96
+    strategy: single_node_tp
+    strategy_label: Tensor Parallel
+    strategy_short: TP=2
     verification: upstream-provided
     origin:
       source: gpustack-recipes
@@ -82639,6 +82738,9 @@ recipes:
       gpu_names:
       - '*M890*'
       memory_gb: 144
+    strategy: single_node_tp
+    strategy_label: Tensor Parallel
+    strategy_short: TP=2
     verification: upstream-provided
     origin:
       source: gpustack-recipes
@@ -83212,6 +83314,8 @@ recipes:
       gpu_names:
       - '*810E*'
       memory_gb: 96
+    strategy: single_gpu
+    strategy_label: Single GPU
     verification: upstream-provided
     origin:
       source: gpustack-recipes
@@ -83236,6 +83340,8 @@ recipes:
       gpu_names:
       - '*M890*'
       memory_gb: 144
+    strategy: single_gpu
+    strategy_label: Single GPU
     verification: upstream-provided
     origin:
       source: gpustack-recipes
@@ -83261,6 +83367,8 @@ recipes:
       gpu_names:
       - '*810E*'
       memory_gb: 96
+    strategy: single_gpu
+    strategy_label: Single GPU
     verification: upstream-provided
     origin:
       source: gpustack-recipes
@@ -83286,6 +83394,8 @@ recipes:
       gpu_names:
       - '*M890*'
       memory_gb: 144
+    strategy: single_gpu
+    strategy_label: Single GPU
     verification: upstream-provided
     origin:
       source: gpustack-recipes
@@ -89276,6 +89386,9 @@ recipes:
       gpu_names:
       - '*810E*'
       memory_gb: 96
+    strategy: single_node_tp
+    strategy_label: Tensor Parallel
+    strategy_short: TP=4
     verification: upstream-provided
     origin:
       source: gpustack-recipes
@@ -89296,6 +89409,9 @@ recipes:
       gpu_names:
       - '*M890*'
       memory_gb: 144
+    strategy: single_node_tp
+    strategy_label: Tensor Parallel
+    strategy_short: TP=4
     verification: upstream-provided
     origin:
       source: gpustack-recipes
@@ -90993,6 +91109,8 @@ recipes:
       gpu_names:
       - '*810E*'
       memory_gb: 96
+    strategy: single_gpu
+    strategy_label: Single GPU
     verification: upstream-provided
     origin:
       source: gpustack-recipes
@@ -91014,6 +91132,8 @@ recipes:
       gpu_names:
       - '*M890*'
       memory_gb: 144
+    strategy: single_gpu
+    strategy_label: Single GPU
     verification: upstream-provided
     origin:
       source: gpustack-recipes
@@ -98222,6 +98342,9 @@ recipes:
       gpu_count: 2
       vendor_variant: 910b
       memory_gb: 64
+    strategy: single_node_tp_ep
+    strategy_label: Tensor Parallel + Expert Parallel
+    strategy_short: TP=2, EP
     verification: upstream-provided
     origin:
       source: gpustack-recipes
@@ -98247,6 +98370,9 @@ recipes:
       gpu_count: 2
       vendor_variant: 910b
       memory_gb: 64
+    strategy: single_node_tp
+    strategy_label: Tensor Parallel
+    strategy_short: TP=2
     verification: upstream-provided
     origin:
       source: gpustack-recipes
@@ -98272,6 +98398,9 @@ recipes:
       gpu_count: 2
       vendor_variant: a3
       memory_gb: 64
+    strategy: single_node_tp
+    strategy_label: Tensor Parallel
+    strategy_short: TP=2
     verification: upstream-provided
     origin:
       source: gpustack-recipes
@@ -102271,6 +102400,8 @@ recipes:
       gpu_names:
       - '*810E*'
       memory_gb: 96
+    strategy: single_gpu
+    strategy_label: Single GPU
     verification: upstream-provided
     origin:
       source: gpustack-recipes
@@ -102296,6 +102427,8 @@ recipes:
       gpu_names:
       - '*M890*'
       memory_gb: 144
+    strategy: single_gpu
+    strategy_label: Single GPU
     verification: upstream-provided
     origin:
       source: gpustack-recipes
@@ -128431,6 +128564,8 @@ recipes:
       gpu_names:
       - '*810E*'
       memory_gb: 96
+    strategy: single_gpu
+    strategy_label: Single GPU
     verification: upstream-provided
     origin:
       source: gpustack-recipes
@@ -128453,6 +128588,8 @@ recipes:
       gpu_names:
       - '*M890*'
       memory_gb: 144
+    strategy: single_gpu
+    strategy_label: Single GPU
     verification: upstream-provided
     origin:
       source: gpustack-recipes
@@ -128484,6 +128621,8 @@ recipes:
       gpu_names:
       - '*810E*'
       memory_gb: 96
+    strategy: single_gpu
+    strategy_label: Single GPU
     verification: upstream-provided
     origin:
       source: gpustack-recipes
@@ -128506,6 +128645,8 @@ recipes:
       gpu_names:
       - '*M890*'
       memory_gb: 144
+    strategy: single_gpu
+    strategy_label: Single GPU
     verification: upstream-provided
     origin:
       source: gpustack-recipes
@@ -128530,6 +128671,8 @@ recipes:
       - K100 AI
       - K100-AI
       - K100AI
+    strategy: single_gpu
+    strategy_label: Single GPU
     verification: upstream-provided
     origin:
       source: gpustack-recipes
@@ -128554,6 +128697,8 @@ recipes:
       - BW_[0-9]*
       - BW-[0-9]*
       - BW [0-9]*
+    strategy: single_gpu
+    strategy_label: Single GPU
     verification: upstream-provided
     origin:
       source: gpustack-recipes
@@ -128576,6 +128721,8 @@ recipes:
       gpu_count: 1
       vendor_variant: 910b
       memory_gb: 64
+    strategy: single_gpu
+    strategy_label: Single GPU
     verification: upstream-provided
     origin:
       source: gpustack-recipes
@@ -128598,6 +128745,8 @@ recipes:
       gpu_count: 1
       vendor_variant: a3
       memory_gb: 64
+    strategy: single_gpu
+    strategy_label: Single GPU
     verification: upstream-provided
     origin:
       source: gpustack-recipes
@@ -128629,6 +128778,8 @@ recipes:
       gpu_names:
       - '*810E*'
       memory_gb: 96
+    strategy: single_gpu
+    strategy_label: Single GPU
     verification: upstream-provided
     origin:
       source: gpustack-recipes
@@ -128651,6 +128802,8 @@ recipes:
       gpu_names:
       - '*M890*'
       memory_gb: 144
+    strategy: single_gpu
+    strategy_label: Single GPU
     verification: upstream-provided
     origin:
       source: gpustack-recipes
@@ -128680,6 +128833,8 @@ recipes:
       gpu_names:
       - '*810E*'
       memory_gb: 96
+    strategy: single_gpu
+    strategy_label: Single GPU
     verification: upstream-provided
     origin:
       source: gpustack-recipes
@@ -128700,6 +128855,8 @@ recipes:
       gpu_names:
       - '*M890*'
       memory_gb: 144
+    strategy: single_gpu
+    strategy_label: Single GPU
     verification: upstream-provided
     origin:
       source: gpustack-recipes
@@ -128728,6 +128885,8 @@ recipes:
       gpu_count: 1
       gpu_names:
       - Z100
+    strategy: single_gpu
+    strategy_label: Single GPU
     verification: upstream-provided
     origin:
       source: gpustack-recipes
@@ -128747,6 +128906,8 @@ recipes:
       gpu_names:
       - '*810E*'
       memory_gb: 96
+    strategy: single_gpu
+    strategy_label: Single GPU
     verification: upstream-provided
     origin:
       source: gpustack-recipes
@@ -128766,6 +128927,8 @@ recipes:
       gpu_names:
       - '*M890*'
       memory_gb: 144
+    strategy: single_gpu
+    strategy_label: Single GPU
     verification: upstream-provided
     origin:
       source: gpustack-recipes
@@ -128787,6 +128950,8 @@ recipes:
       gpu_count: 1
       vendor_variant: 910b
       memory_gb: 64
+    strategy: single_gpu
+    strategy_label: Single GPU
     verification: upstream-provided
     origin:
       source: gpustack-recipes
@@ -128808,6 +128973,8 @@ recipes:
       gpu_count: 1
       vendor_variant: a3
       memory_gb: 64
+    strategy: single_gpu
+    strategy_label: Single GPU
     verification: upstream-provided
     origin:
       source: gpustack-recipes
@@ -128837,6 +129004,8 @@ recipes:
       gpu_names:
       - '*810E*'
       memory_gb: 96
+    strategy: single_gpu
+    strategy_label: Single GPU
     verification: upstream-provided
     origin:
       source: gpustack-recipes
@@ -128857,6 +129026,8 @@ recipes:
       gpu_names:
       - '*M890*'
       memory_gb: 144
+    strategy: single_gpu
+    strategy_label: Single GPU
     verification: upstream-provided
     origin:
       source: gpustack-recipes
@@ -128884,6 +129055,8 @@ recipes:
       gpu_names:
       - '*810E*'
       memory_gb: 96
+    strategy: single_gpu
+    strategy_label: Single GPU
     verification: upstream-provided
     origin:
       source: gpustack-recipes
@@ -128903,6 +129076,8 @@ recipes:
       gpu_names:
       - '*M890*'
       memory_gb: 144
+    strategy: single_gpu
+    strategy_label: Single GPU
     verification: upstream-provided
     origin:
       source: gpustack-recipes
@@ -128933,6 +129108,9 @@ recipes:
       gpu_count: 4
       vendor_variant: 910b
       memory_gb: 64
+    strategy: single_node_tp
+    strategy_label: Tensor Parallel
+    strategy_short: TP=4
     verification: upstream-provided
     origin:
       source: gpustack-recipes
@@ -128954,6 +129132,9 @@ recipes:
       gpu_count: 4
       vendor_variant: a3
       memory_gb: 64
+    strategy: single_node_tp
+    strategy_label: Tensor Parallel
+    strategy_short: TP=4
     verification: upstream-provided
     origin:
       source: gpustack-recipes
@@ -128984,6 +129165,9 @@ recipes:
       gpu_count: 2
       vendor_variant: 910b
       memory_gb: 64
+    strategy: single_node_tp
+    strategy_label: Tensor Parallel
+    strategy_short: TP=2
     verification: upstream-provided
     origin:
       source: gpustack-recipes
@@ -129005,6 +129189,9 @@ recipes:
       gpu_count: 2
       vendor_variant: a3
       memory_gb: 64
+    strategy: single_node_tp
+    strategy_label: Tensor Parallel
+    strategy_short: TP=2
     verification: upstream-provided
     origin:
       source: gpustack-recipes
@@ -129036,6 +129223,8 @@ recipes:
       gpu_names:
       - '*810E*'
       memory_gb: 96
+    strategy: single_gpu
+    strategy_label: Single GPU
     verification: upstream-provided
     origin:
       source: gpustack-recipes
@@ -129058,6 +129247,8 @@ recipes:
       gpu_names:
       - '*M890*'
       memory_gb: 144
+    strategy: single_gpu
+    strategy_label: Single GPU
     verification: upstream-provided
     origin:
       source: gpustack-recipes
@@ -129079,6 +129270,8 @@ recipes:
       gpu_count: 1
       vendor_variant: 910b
       memory_gb: 64
+    strategy: single_gpu
+    strategy_label: Single GPU
     verification: upstream-provided
     origin:
       source: gpustack-recipes
@@ -129100,6 +129293,8 @@ recipes:
       gpu_count: 1
       vendor_variant: a3
       memory_gb: 64
+    strategy: single_gpu
+    strategy_label: Single GPU
     verification: upstream-provided
     origin:
       source: gpustack-recipes
@@ -129129,6 +129324,9 @@ recipes:
       gpu_names:
       - '*810E*'
       memory_gb: 96
+    strategy: single_node_tp
+    strategy_label: Tensor Parallel
+    strategy_short: TP=4
     verification: upstream-provided
     origin:
       source: gpustack-recipes
@@ -129149,6 +129347,9 @@ recipes:
       gpu_names:
       - '*M890*'
       memory_gb: 144
+    strategy: single_node_tp
+    strategy_label: Tensor Parallel
+    strategy_short: TP=4
     verification: upstream-provided
     origin:
       source: gpustack-recipes
@@ -129180,6 +129381,8 @@ recipes:
       gpu_count: 1
       vendor_variant: 910b
       memory_gb: 64
+    strategy: single_gpu
+    strategy_label: Single GPU
     verification: upstream-provided
     origin:
       source: gpustack-recipes
@@ -129202,6 +129405,8 @@ recipes:
       gpu_count: 1
       vendor_variant: a3
       memory_gb: 64
+    strategy: single_gpu
+    strategy_label: Single GPU
     verification: upstream-provided
     origin:
       source: gpustack-recipes
@@ -129222,6 +129427,8 @@ recipes:
       gpu_count: 1
       vendor_variant: 910b
       memory_gb: 64
+    strategy: single_gpu
+    strategy_label: Single GPU
     verification: upstream-provided
     origin:
       source: gpustack-recipes
@@ -129242,6 +129449,8 @@ recipes:
       gpu_count: 1
       vendor_variant: a3
       memory_gb: 64
+    strategy: single_gpu
+    strategy_label: Single GPU
     verification: upstream-provided
     origin:
       source: gpustack-recipes
@@ -129272,6 +129481,8 @@ recipes:
       gpu_count: 1
       vendor_variant: 910b
       memory_gb: 64
+    strategy: single_gpu
+    strategy_label: Single GPU
     verification: upstream-provided
     origin:
       source: gpustack-recipes
@@ -129293,6 +129504,8 @@ recipes:
       gpu_count: 1
       vendor_variant: a3
       memory_gb: 64
+    strategy: single_gpu
+    strategy_label: Single GPU
     verification: upstream-provided
     origin:
       source: gpustack-recipes
@@ -129319,6 +129532,8 @@ recipes:
       gpu_count: 1
       vendor_variant: 910b
       memory_gb: 64
+    strategy: single_gpu
+    strategy_label: Single GPU
     verification: upstream-provided
     origin:
       source: gpustack-recipes
@@ -129345,6 +129560,8 @@ recipes:
       gpu_count: 1
       vendor_variant: a3
       memory_gb: 64
+    strategy: single_gpu
+    strategy_label: Single GPU
     verification: upstream-provided
     origin:
       source: gpustack-recipes
@@ -129365,6 +129582,8 @@ recipes:
       gpu_names:
       - '*810E*'
       memory_gb: 96
+    strategy: single_gpu
+    strategy_label: Single GPU
     verification: upstream-provided
     origin:
       source: gpustack-recipes
@@ -129385,6 +129604,8 @@ recipes:
       gpu_names:
       - '*M890*'
       memory_gb: 144
+    strategy: single_gpu
+    strategy_label: Single GPU
     verification: upstream-provided
     origin:
       source: gpustack-recipes
@@ -129416,6 +129637,8 @@ recipes:
       gpu_names:
       - '*810E*'
       memory_gb: 96
+    strategy: single_gpu
+    strategy_label: Single GPU
     verification: upstream-provided
     origin:
       source: gpustack-recipes
@@ -129438,6 +129661,8 @@ recipes:
       gpu_names:
       - '*M890*'
       memory_gb: 144
+    strategy: single_gpu
+    strategy_label: Single GPU
     verification: upstream-provided
     origin:
       source: gpustack-recipes
@@ -129469,6 +129694,8 @@ recipes:
       gpu_names:
       - '*810E*'
       memory_gb: 96
+    strategy: single_gpu
+    strategy_label: Single GPU
     verification: upstream-provided
     origin:
       source: gpustack-recipes
@@ -129491,6 +129718,8 @@ recipes:
       gpu_names:
       - '*M890*'
       memory_gb: 144
+    strategy: single_gpu
+    strategy_label: Single GPU
     verification: upstream-provided
     origin:
       source: gpustack-recipes
@@ -129522,6 +129751,8 @@ recipes:
       gpu_names:
       - '*810E*'
       memory_gb: 96
+    strategy: single_gpu
+    strategy_label: Single GPU
     verification: upstream-provided
     origin:
       source: gpustack-recipes
@@ -129544,6 +129775,8 @@ recipes:
       gpu_names:
       - '*M890*'
       memory_gb: 144
+    strategy: single_gpu
+    strategy_label: Single GPU
     verification: upstream-provided
     origin:
       source: gpustack-recipes
@@ -129575,6 +129808,8 @@ recipes:
       gpu_names:
       - '*810E*'
       memory_gb: 96
+    strategy: single_gpu
+    strategy_label: Single GPU
     verification: upstream-provided
     origin:
       source: gpustack-recipes
@@ -129597,6 +129832,8 @@ recipes:
       gpu_names:
       - '*M890*'
       memory_gb: 144
+    strategy: single_gpu
+    strategy_label: Single GPU
     verification: upstream-provided
     origin:
       source: gpustack-recipes

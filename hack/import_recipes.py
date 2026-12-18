@@ -46,6 +46,7 @@ import hashlib
 import io
 import json
 import logging
+import math
 import os
 import re
 import shlex
@@ -554,25 +555,65 @@ def references_external_repo(params: Iterable[str]) -> bool:
     return bool(external_repos(params))
 
 
-def required_gpus(backend: str, params: List[str]) -> int:
-    """GPUs one replica takes, from the parallelism flags a recipe sets."""
+def _parallel_sizes(backend: str, params: List[str]) -> Dict[str, int]:
     values: Dict[str, int] = {}
     for param in params:
         name, _, value = param.partition("=")
         if value.isdigit():
             values[name] = int(value)
     if backend == "SGLang":
-        tp = values.get("--tp-size") or values.get("--tensor-parallel-size") or 1
-        pp = values.get("--pp-size") or values.get("--pipeline-parallel-size") or 1
-        dp = values.get("--dp-size") or values.get("--data-parallel-size") or 1
-        if "--enable-dp-attention" in params:
-            dp = 1
-        return tp * pp * dp
-    tp = values.get("--tensor-parallel-size") or 1
-    pp = values.get("--pipeline-parallel-size") or 1
-    pcp = values.get("--prefill-context-parallel-size") or 1
-    dp = values.get("--data-parallel-size") or 1
-    return tp * pp * pcp * dp
+        return {
+            "tp": values.get("--tp-size") or values.get("--tensor-parallel-size") or 1,
+            "pp": values.get("--pp-size")
+            or values.get("--pipeline-parallel-size")
+            or 1,
+            "dpa" if "--enable-dp-attention" in params else "dp": (
+                values.get("--dp-size") or values.get("--data-parallel-size") or 1
+            ),
+            "ep": values.get("--ep-size") or values.get("--expert-parallel-size") or 1,
+        }
+    return {
+        "tp": values.get("--tensor-parallel-size") or 1,
+        "pp": values.get("--pipeline-parallel-size") or 1,
+        "pcp": values.get("--prefill-context-parallel-size") or 1,
+        "dp": values.get("--data-parallel-size") or 1,
+    }
+
+
+def required_gpus(backend: str, params: List[str]) -> int:
+    """GPUs one replica takes, from the parallelism flags a recipe sets."""
+    # Expert parallelism and DP attention share devices with other axes.
+    sizes = _parallel_sizes(backend, params)
+    return math.prod(n for axis, n in sizes.items() if axis not in ("dpa", "ep"))
+
+
+_PARALLEL_LABELS = {
+    "tp": "Tensor Parallel",
+    "pp": "Pipeline Parallel",
+    "pcp": "Prefill Context Parallel",
+    "dp": "Data Parallel",
+    "dpa": "Data Parallel Attention",
+    "ep": "Expert Parallel",
+}
+
+
+def maintained_strategy(backend: str, params: List[str]) -> Dict[str, str]:
+    """Describe the launch layout without assuming a performance objective."""
+    sizes = _parallel_sizes(backend, params)
+    axes = [axis for axis, size in sizes.items() if size > 1]
+    if not axes:
+        return {"strategy": "single_gpu", "strategy_label": "Single GPU"}
+    # vLLM enables expert parallelism without specifying a separate degree.
+    if backend == "vLLM" and "--enable-expert-parallel" in params:
+        axes.append("ep")
+    return {
+        "strategy": "single_node_" + "_".join(axes),
+        "strategy_label": " + ".join(_PARALLEL_LABELS[axis] for axis in axes),
+        "strategy_short": ", ".join(
+            f"{axis.upper()}={sizes[axis]}" if axis in sizes else axis.upper()
+            for axis in axes
+        ),
+    }
 
 
 def max_version(*versions: Optional[str]) -> Optional[str]:
@@ -2991,6 +3032,9 @@ def add_maintained(
                             exclude={"hardware", "gpu_count"}, exclude_defaults=True
                         ),
                         "hardware": entry,
+                        **maintained_strategy(
+                            profile.backend, profile.backend_parameters
+                        ),
                         "verification": PROVIDED,
                         "origin": {"source": SOURCE_GPUSTACK},
                     }
