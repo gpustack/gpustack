@@ -470,8 +470,26 @@ async def test_unavailable_hub_retries_then_caches_compatibility(
             b'lookup huggingface.co on 192.0.2.1:53: dial udp 192.0.2.1:53: i/o timeout',
             True,
         ),
+        (b"failed to parse GGUF file: open http file: status 408", True),
+        (
+            b"failed to parse GGUF file: open http file: stat: do head request: "
+            b"stat: status code 429",
+            True,
+        ),
+        (
+            b"failed to parse GGUF file: open http file: stat: do get request: "
+            b"stat: status code 503",
+            True,
+        ),
         (b"failed to parse GGUF file: invalid magic number", False),
         (b"failed to parse GGUF file: open http file: status 404", False),
+        (
+            b"failed to parse GGUF file: open http file: stat: do head request: "
+            b"stat: status code 403",
+            False,
+        ),
+        (b"failed to parse GGUF file: invalid metadata: status 503", False),
+        (b"failed to parse GGUF file: open http file: size 503 exceeds limit", False),
     ],
 )
 async def test_gguf_parser_retries_transport_failure_only(

@@ -4,6 +4,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import subprocess
 from collections import defaultdict
 from dataclasses import dataclass, field
@@ -2252,13 +2253,21 @@ async def lmcache_service_serves_hybrid_models(
     )
 
 
+def _retryable_http_status(status: int) -> bool:
+    return status in (408, 429) or 500 <= status < 600
+
+
 def _gguf_transport_failure(error: subprocess.CalledProcessError) -> bool:
     """The GGUF parser reports network errors in its stderr."""
     detail = error.stderr or ""
     if isinstance(detail, bytes):
         detail = detail.decode(errors="replace")
-    detail = detail.lower()
-    return "open http file" in detail and any(
+    _, marker, detail = detail.lower().partition("open http file")
+    if not marker:
+        return False
+    if match := re.search(r"\bstatus(?: code)? ([0-9]{3})\b", detail):
+        return _retryable_http_status(int(match.group(1)))
+    return any(
         signal in detail
         for signal in (
             "i/o timeout",
@@ -2297,7 +2306,7 @@ def _transient_metadata_error(error: Exception) -> Optional[Exception]:
             # The parser includes the complete request URL and DNS server in stderr.
             return RuntimeError("Unable to fetch GGUF metadata. Please retry.")
         status = getattr(getattr(current, "response", None), "status_code", None)
-        if isinstance(status, int) and (status in (408, 429) or 500 <= status < 600):
+        if isinstance(status, int) and _retryable_http_status(status):
             return error
         current = current.__cause__ or current.__context__
     return None
