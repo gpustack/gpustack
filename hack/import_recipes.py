@@ -56,6 +56,7 @@ import urllib.parse
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Dict, Iterable, List, Literal, Optional, Set, Tuple
 
 import httpx
@@ -2138,6 +2139,8 @@ def card_size(value: float, unit: str) -> Tuple[float, str]:
 
 def context_label(tokens: int) -> str:
     """A context length as the catalog writes it: 262144 is "256K"."""
+    if tokens < 1024:
+        return str(tokens)
     if tokens >= 1_000_000:
         return f"{round(tokens / 2**20)}M"
     return f"{round(tokens / 1024)}K"
@@ -2159,6 +2162,7 @@ def card_fields(
     capabilities = []
     if draft.card.get("context_length"):
         capabilities.append(f"context/{context_label(draft.card['context_length'])}")
+    capabilities.extend(draft.card.get("capabilities", []))
     # Tool calling and reasoning are left out: nearly every model has them.
     if "multimodal" in (draft.card.get("tasks") or []):
         capabilities.append("vision")
@@ -2527,6 +2531,77 @@ class MaintainedProfile(BaseModel):
 REPO_PATTERN = r"^[a-zA-Z0-9_][\w.-]*/[a-zA-Z0-9_][\w.-]*$"
 
 
+def standalone_icons(
+    fetcher: Fetcher, icon_dir: Optional[Path] = None, vllm_api: str = VLLM_API
+) -> ProviderIcons:
+    """Reuse packaged assets. Only an explicit staging directory enables downloads."""
+    icons = load_catalog_icons(DEFAULT_CATALOGS)
+    for path in sorted((ICON_DIR / PROVIDER_ICONS).glob("*")):
+        if path.suffix[1:] in ProviderIcons.SAVED:
+            icons.setdefault(
+                path.stem.lower(), f"/static/catalog_icons/{PROVIDER_ICONS}/{path.name}"
+            )
+    return ProviderIcons(fetcher, icons, icon_dir, vllm_api)
+
+
+# Checkpoint names often publish nominal sizes even when the hub counts
+# quantization scales as parameters or supplies no tensor count.
+_NAMED_SIZE = re.compile(
+    r"(?:^|[-_])(\d+(?:\.\d+)?)([MBT])(?:-A(\d+(?:\.\d+)?)B)?(?=$|[-_])",
+    re.IGNORECASE,
+)
+
+
+def _named_parameters(repo: str) -> Tuple[Optional[int], Optional[int]]:
+    matches = _NAMED_SIZE.findall(repo.split("/")[-1])
+    if len(matches) != 1:
+        return None, None
+    count, unit, active = matches[0]
+    total = int(float(count) * {"M": 10**6, "B": 10**9, "T": 10**12}[unit.upper()])
+    return total, int(float(active) * 10**9) if active else None
+
+
+def _context_length(config: dict) -> Optional[int]:
+    from gpustack.utils.model_config import get_max_model_len
+
+    # Read only declared dimensions. Transformer defaults can invent a context
+    # length when a repository publishes an incomplete text configuration.
+    text = (
+        config.get("text_config")
+        or config.get("llm_config")
+        or config.get("language_config")
+    )
+    if not isinstance(text, dict):
+        text = {}
+    length = get_max_model_len(
+        SimpleNamespace(**text),
+        default=None,
+        fallback_config=SimpleNamespace(**config),
+    )
+    # Some tokenizers represent an unspecified maximum with a huge sentinel.
+    return length if length and length < 2**31 else None
+
+
+def _card_description(repo: str, category: str, vision: bool, config: dict) -> str:
+    purpose = {
+        "llm": "image and text inputs" if vision else "text generation",
+        "embedding": "generating embeddings",
+        "reranker": "ranking search results",
+        "speech_to_text": "speech recognition",
+        "text_to_speech": "speech synthesis",
+    }[category]
+    name = repo.split("/")[-1]
+    architecture = config["architectures"][0]
+    return f"{name} uses the {architecture} architecture for {purpose}."
+
+
+def _small_model_size(parameters: Optional[int]) -> Optional[str]:
+    # The default card formatter rounds billions to one decimal place.
+    if parameters and parameters < 10**9 and parameters % 100_000_000:
+        return f"{parameters / 1e6:.1f}M"
+    return None
+
+
 class StandaloneModel(BaseModel):
     """Reviewed hub metadata stored with the profiles for offline builds."""
 
@@ -2543,14 +2618,51 @@ class StandaloneModel(BaseModel):
     licenses: List[str] = Field(default_factory=list)
     parameters: Optional[int] = Field(default=None, gt=0)
     modelscope_id: Optional[str] = Field(default=None, pattern=REPO_PATTERN)
+    title: Optional[str] = Field(default=None, min_length=1)
+    description: str = ""
+    icon: Optional[str] = Field(
+        default=None,
+        pattern=r"^/static/catalog_icons/(providers/)?[\w.-]+\.(png|jpe?g|svg|webp|gif)$",
+    )
+    active_parameters: Optional[int] = Field(default=None, gt=0)
+    context_length: Optional[int] = Field(default=None, gt=0)
+    capabilities: List[str] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def validate_card(self) -> "StandaloneModel":
+        if self.active_parameters and (
+            not self.parameters or self.active_parameters >= self.parameters
+        ):
+            raise ValueError("active_parameters must be smaller than parameters")
+        if any(
+            not value or value != value.strip() or value.startswith("context/")
+            for value in self.capabilities
+        ):
+            raise ValueError(
+                "use context_length for context and nonempty capability tags"
+            )
+        if self.source == "model_scope" and self.modelscope_id:
+            raise ValueError("a ModelScope checkpoint cannot have a mirror")
+        return self
 
     def recipe(self, icons: Dict[str, str]) -> Dict[str, Any]:
         org, title = self.repo_id.split("/")
         draft = RecipeDraft(
             name=self.repo_id,
-            title=title,
+            title=self.title or title,
+            description=self.description,
             provider=org,
             repo_ids=[self.repo_id],
+            card={
+                "parameter_count": _small_model_size(self.parameters),
+                "active_parameters": (
+                    f"{self.active_parameters / 1e9:g}B"
+                    if self.active_parameters
+                    else None
+                ),
+                "context_length": self.context_length,
+                "capabilities": list(dict.fromkeys(self.capabilities)),
+            },
             categories=[self.category],
         )
         info = HubInfo(
@@ -2564,11 +2676,9 @@ class StandaloneModel(BaseModel):
             draft,
             {self.repo_id.lower(): info},
             self.first_synced_at,
-            icons.get(org.lower()),
+            self.icon or icons.get(org.lower()),
         )
         if self.source == "model_scope":
-            if self.modelscope_id:
-                raise ValueError("a ModelScope checkpoint cannot have a mirror")
             recipe["home"] = f"{MODELSCOPE_ENDPOINT}/models/{self.repo_id}"
         elif self.modelscope_id:
             recipe["modelscope_ids"] = {self.repo_id: self.modelscope_id}
@@ -2577,7 +2687,7 @@ class StandaloneModel(BaseModel):
 
 def _public_checkpoint(
     fetcher: Fetcher, repo: str, source: str
-) -> Tuple[HubInfo, dict]:
+) -> Tuple[HubInfo, dict, Optional[str]]:
     """Check the requested hub directly without substituting a similarly named model."""
     if not re.fullmatch(REPO_PATTERN, repo):
         raise ValueError("expected publisher/checkpoint")
@@ -2617,12 +2727,22 @@ def _public_checkpoint(
     ):
         raise ValueError("no weight files listed")
     config = fetcher.get_json(f"{files}/config.json")
-    if not isinstance(config, dict) or not config.get("architectures"):
+    if (
+        not isinstance(config, dict)
+        or not isinstance(config.get("architectures"), list)
+        or not config["architectures"]
+    ):
         raise ValueError("no identifiable config.json")
     _read_checkpoint(info, config, fetcher, files)
     if not info.fingerprint:
         raise ValueError("no identifiable config.json")
-    return info, config
+    if source == "model_scope":
+        tensors = (meta.get("ModelInfos") or {}).get("safetensor") or {}
+        # Packed tensor elements do not represent individual parameters.
+        count = str(tensors.get("model_size", ""))
+        if info.quantization_key == "none" and count.isdecimal() and int(count):
+            info.parameters = int(count)
+    return info, config, meta.get("pipeline_tag")
 
 
 def inspect_model(
@@ -2635,20 +2755,31 @@ def inspect_model(
     """Propose a card only when public weights and model metadata are available."""
     from gpustack.scheduler.model_registry import detect_model_type
 
-    info, config = _public_checkpoint(fetcher, repo, source)
+    info, config, task = _public_checkpoint(fetcher, repo, source)
     category = detect_model_type(config.get("architectures", [])).value
     if category == "unknown":
         raise ValueError("unrecognized model architecture")
     if modelscope_id:
         if source != "huggingface":
             raise ValueError("only Hugging Face checkpoints can have a mirror")
-        mirror, _ = _public_checkpoint(fetcher, modelscope_id, "model_scope")
+        mirror, _, _ = _public_checkpoint(fetcher, modelscope_id, "model_scope")
         if (info.fingerprint, info.quantization_key) != (
             mirror.fingerprint,
             mirror.quantization_key,
         ):
             raise ValueError("ModelScope architecture or quantization mismatch")
+    if task in ("feature-extraction", "sentence-similarity") and category == "llm":
+        category = "embedding"
+    vision = task == "image-text-to-text" or any(
+        config.get(key) for key in ("vision_config", "vit_config", "vision_lora")
+    )
+    nominal, active = _named_parameters(repo)
+    info.parameters = nominal or info.parameters
     return StandaloneModel(
+        description=_card_description(repo, category, vision, config),
+        active_parameters=active,
+        context_length=_context_length(config),
+        capabilities=["vision"] if vision else [],
         modelscope_id=modelscope_id,
         repo_id=repo,
         source=source,
@@ -2769,7 +2900,11 @@ def _require_runner(profile: MaintainedProfile, entry: dict) -> None:
         )
 
 
-def add_maintained(document: Dict[str, Any], directory: Path = MAINTAINED_DIR) -> None:
+def add_maintained(
+    document: Dict[str, Any],
+    directory: Path = MAINTAINED_DIR,
+    icon_dir: Path = ICON_DIR,
+) -> None:
     """Publish reviewed model cards and profiles, preferring upstream coverage."""
     hardware = load_hardware()
     owners = profile_owners(document)
@@ -2793,6 +2928,10 @@ def add_maintained(document: Dict[str, Any], directory: Path = MAINTAINED_DIR) -
             )
         except ValueError as exc:
             raise ValueError(f"{path}: {exc}") from exc
+        if key not in owners and recipe.get("icon"):
+            asset = recipe["icon"].removeprefix("/static/catalog_icons/")
+            if not (icon_dir / asset).is_file() and not (ICON_DIR / asset).is_file():
+                raise ValueError(f"{path}: missing catalog icon {asset}")
         repo = model["repo_id"]
         for profile in profiles:
             for card in profile.hardware:
@@ -2922,8 +3061,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument(
         "--icon-dir",
         type=Path,
-        default=ICON_DIR,
-        help="where provider logos are saved for the catalog cards",
+        help="stage provider logos here (inspection downloads only when specified)",
     )
     args = parser.parse_args(argv)
     if not args.inspect_model and (
@@ -2934,13 +3072,18 @@ def main(argv: Optional[List[str]] = None) -> int:
     logging.basicConfig(level=logging.INFO, format="%(message)s")
     logging.getLogger("httpx").setLevel(logging.WARNING)
     if args.inspect_model:
+        fetcher = Fetcher(args.cache_dir, None)
         model = inspect_model(
-            Fetcher(args.cache_dir, None),
+            fetcher,
             args.inspect_model,
             args.model_source,
             args.today or datetime.date.today(),
             args.modelscope_id,
         )
+        # A native ModelScope publisher need not own the same Hugging Face name.
+        icon_dir = args.icon_dir if model.source == "huggingface" else None
+        icons = standalone_icons(fetcher, icon_dir, args.vllm_api)
+        model.icon = icons.icon(model.repo_id.split("/")[0])
         print(
             yaml.safe_dump(
                 {
@@ -2954,7 +3097,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     if args.build_only:
         document = yaml.safe_load(args.output.read_text())
         strip_maintained(document)
-        add_maintained(document)
+        add_maintained(document, icon_dir=args.icon_dir or ICON_DIR)
         write_document(document, args.output)
         return 0
 
@@ -2971,14 +3114,14 @@ def main(argv: Optional[List[str]] = None) -> int:
         ProviderIcons(
             fetcher,
             load_catalog_icons(args.catalog or DEFAULT_CATALOGS),
-            args.icon_dir,
+            args.icon_dir or ICON_DIR,
             args.vllm_api,
         ),
         args.sglang_release,
         modelscope,
         args.omni_window_days,
     )
-    add_maintained(document)
+    add_maintained(document, icon_dir=args.icon_dir or ICON_DIR)
     write_document(document, args.output)
     print_report(report)
     unresolved = sorted(set(modelscope.unresolved))

@@ -381,3 +381,128 @@ def test_inspection_emits_a_template_without_changing_the_snapshot(
     assert model.source == "model_scope"
     assert model.first_synced_at == date(2026, 12, 1)
     assert not path.exists()
+
+
+def test_inspection_builds_a_card_from_public_checkpoint_metadata(public_hubs):
+    fetcher, responses = public_hubs
+    hf = importer.HF_ENDPOINT
+    repo = "Org/Model-30B-A3B"
+    responses[f"{hf}/api/models/{repo}"] = {
+        **responses[f"{hf}/api/models/Org/Model"],
+        "id": repo,
+        "safetensors": {"total": 30_500_000_000},
+    }
+    responses[f"{hf}/{repo}/resolve/main/config.json"] = {
+        "architectures": ["Qwen3ForCausalLM"],
+        "max_position_embeddings": 1024,
+        "text_config": {
+            "hidden_size": 2048,
+            "max_position_embeddings": 32768,
+            "rope_scaling": {"rope_type": "linear", "factor": 4},
+        },
+        "vision_config": {"hidden_size": 128},
+    }
+    model = importer.inspect_model(fetcher, repo, "huggingface", date(2026, 12, 1))
+    card = model.recipe({})
+    assert card["capabilities"] == ["context/128K", "vision"]
+    assert card["size"] == 30
+    assert card["activated_size"] == 3
+    assert "Model-30B-A3B" in card["description"]
+
+
+@pytest.mark.parametrize(
+    "config, expected",
+    [
+        ({}, []),
+        ({"model_max_length": 10**30}, []),
+        ({"max_position_embeddings": 512}, ["context/512"]),
+        ({"llm_config": {"seq_length": 8192}}, ["context/8K"]),
+        ({"text_config": {"hidden_size": 256}, "max_seq_len": 4096}, ["context/4K"]),
+        (
+            {
+                "max_position_embeddings": 8192,
+                "rope_scaling": {"rope_type": "llama3", "factor": 8},
+            },
+            ["context/8K"],
+        ),
+    ],
+)
+def test_only_declared_context_limits_reach_the_card(public_hubs, config, expected):
+    fetcher, responses = public_hubs
+    hf = importer.HF_ENDPOINT
+    responses[f"{hf}/Org/Model/resolve/main/config.json"].update(config)
+    responses[f"{hf}/api/models/Org/Model"]["safetensors"] = {"total": 135_000_000}
+    model = importer.inspect_model(
+        fetcher, "Org/Model", "huggingface", date(2026, 12, 1)
+    )
+    card = model.recipe({})
+    assert card["capabilities"] == expected
+    assert card["size"] == 135 and card["size_unit"] == "M"
+
+
+def test_modelscope_card_uses_a_public_parameter_count(public_hubs):
+    fetcher, responses = public_hubs
+    meta = responses[f"{importer.MODELSCOPE_ENDPOINT}/api/v1/models/MS/Model"]["Data"]
+    meta["ModelInfos"] = {"safetensor": {"model_size": "4000000000"}}
+    card = importer.inspect_model(fetcher, "MS/Model", "model_scope", date(2026, 12, 1))
+    assert card.parameters == 4_000_000_000
+
+
+def test_reviewed_metadata_reaches_the_catalog_offline(tmp_path, profile):
+    data = standalone_data(profile)
+    data["model"].update(
+        title="Model Chat",
+        description="A vision model.",
+        active_parameters=1_000_000_000,
+        context_length=262144,
+        capabilities=["vision", "tools", "vision"],
+        icon="/static/catalog_icons/providers/Org.png",
+    )
+    profile.write_text(yaml.safe_dump(data))
+    document = {"recipes": []}
+    with pytest.raises(ValueError, match="missing catalog icon"):
+        importer.add_maintained(document, tmp_path, tmp_path)
+    icon = tmp_path / "providers/Org.png"
+    icon.parent.mkdir()
+    icon.write_bytes(b"\x89PNG")
+    importer.add_maintained(document, tmp_path, tmp_path)
+    index = service.RecipeIndex.build(RecipeDocument.model_validate(document).recipes)
+    (rid,) = index.upstream_only
+    card = service.upstream_model_set(index.recipes[rid], rid)
+    assert (card.name, card.description) == ("Model Chat", "A vision model.")
+    assert card.icon == data["model"]["icon"]
+    assert (card.size, card.activated_size) == (4, 1)
+    assert card.capabilities == ["context/256K", "vision", "tools"]
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"active_parameters": 5_000_000_000},
+        {"capabilities": ["context/128K"]},
+        {"context_length": 0},
+        {"icon": "https://example.org/org.png"},
+        {"icon": "/static/catalog_icons/../other.png"},
+    ],
+)
+def test_invalid_metadata_is_rejected(profile, fields):
+    data = standalone_data(profile)
+    data["model"].update(fields)
+    with pytest.raises(ValueError):
+        importer.StandaloneProfiles.model_validate(data)
+
+
+def test_inspection_stages_missing_icons_only_on_request(
+    public_hubs, tmp_path, monkeypatch, capsys
+):
+    fetcher, _ = public_hubs
+    fetcher.get_bytes.return_value = b"\x89PNG"
+    monkeypatch.setattr(importer, "Fetcher", lambda *args: fetcher)
+    args = ["--inspect-model", "Org/Model"]
+    assert importer.main(args) == 0
+    assert "icon" not in yaml.safe_load(capsys.readouterr().out)["model"]
+    fetcher.get_bytes.assert_not_called()
+    assert importer.main([*args, "--icon-dir", str(tmp_path)]) == 0
+    model = yaml.safe_load(capsys.readouterr().out)["model"]
+    assert model["icon"] == "/static/catalog_icons/providers/Org.png"
+    assert (tmp_path / "providers/Org.png").is_file()
