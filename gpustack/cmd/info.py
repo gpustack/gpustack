@@ -36,13 +36,13 @@ def run(args: argparse.Namespace) -> None:
         # out of reports that operators may attach to a public issue.
         report["accelerators"] = [
             {
-                "vendor": device.manufacturer.value,
+                "vendor": device.manufacturer,
                 "name": device.name,
                 "memory_mib": device.memory,
                 "driver_version": device.driver_version,
                 "runtime_version": device.runtime_version,
             }
-            for device in detect_devices(fast=False, usage=False)
+            for device in detect_devices(fast=False, usage=False) or []
         ]
     except Exception as exc:
         # A missing driver must not prevent collecting the other diagnostics.
