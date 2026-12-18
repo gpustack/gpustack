@@ -45,7 +45,7 @@ from gpustack.schemas.cache_services import (
     CacheServiceUpdate,
     CacheServicesPublic,
 )
-from gpustack.schemas.common import Pagination
+from gpustack.schemas.common import DatabaseId, Pagination
 from gpustack.config.config import get_global_config
 from gpustack.schemas.clusters import Cluster
 from gpustack.schemas.models import (
@@ -295,9 +295,9 @@ def _reject_placeholder_secrets(
 async def get_cache_services(
     ctx: TenantContextDep,
     params: ListParamsDep,
-    id: Optional[int] = None,
-    cluster_id: Optional[int] = None,
-    worker_id: Optional[int] = None,
+    id: Optional[DatabaseId] = None,
+    cluster_id: Optional[DatabaseId] = None,
+    worker_id: Optional[DatabaseId] = None,
     state: Optional[CacheServiceStateEnum] = None,
     provider_name: Optional[str] = None,
     search: Optional[str] = None,

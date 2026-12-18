@@ -30,7 +30,7 @@ from gpustack.api.tenant import (
 from gpustack.schemas import Worker
 from gpustack.schemas.workers import WorkerStateEnum
 from gpustack.schemas.clusters import Cluster
-from gpustack.schemas.common import Pagination
+from gpustack.schemas.common import DatabaseIdOrAll, Pagination
 from gpustack.schemas.principals import PrincipalType
 from gpustack.schemas.inference_backend import (
     InferenceBackend,
@@ -587,7 +587,7 @@ async def get_runner_override_entries(
 async def list_backend_configs(  # noqa: C901
     session: SessionDep,
     ctx: TenantContextDep,
-    cluster_id: Optional[int] = None,
+    cluster_id: Optional[DatabaseIdOrAll] = None,
 ):
     """
     Get list of available backend configurations with version information.

@@ -19,7 +19,7 @@ from gpustack.api.tenant import (
     assert_resource_visible,
     tenant_list_conditions,
 )
-from gpustack.schemas.common import Pagination
+from gpustack.schemas.common import DatabaseId, Pagination
 from gpustack.schemas.gpu_devices import (
     GPUDevice,
     GPUDeviceLabelOption,
@@ -358,7 +358,7 @@ async def get_gpus(
     ctx: TenantContextDep,
     params: GPUDeviceListParams = Depends(),
     search: str = None,
-    cluster_id: int = None,
+    cluster_id: DatabaseId = None,
     label: Annotated[
         Optional[
             List[Annotated[str, StringConstraints(pattern=r"^$|^[^=]+=[\s\S]*$")]]
@@ -441,7 +441,7 @@ async def get_gpus(
 async def get_gpu_label_options(
     ctx: TenantContextDep,
     session: SessionDep,
-    cluster_id: Optional[int] = None,
+    cluster_id: Optional[DatabaseId] = None,
 ) -> List[GPUDeviceLabelOption]:
     """Return existing GPU label keys and values for filter dropdowns."""
     statement = select(Worker).where(

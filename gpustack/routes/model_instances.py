@@ -43,6 +43,7 @@ from gpustack.api.exceptions import (
 from gpustack.schemas.workers import PD_CONFIGURED_KV_CONDUCTOR, Worker
 from gpustack.schemas.model_revisions import PDExecutionConfig
 from gpustack.schemas.clusters import Cluster
+from gpustack.schemas.common import DatabaseId
 from gpustack.schemas.inference_backend import is_built_in_backend
 from gpustack.api.tenant import (
     TenantContext,
@@ -181,10 +182,10 @@ def _default_display_name(
 async def get_model_instances(
     ctx: TenantContextDep,
     params: ListParamsDep,
-    id: Optional[int] = None,
-    model_id: Optional[int] = None,
-    worker_id: Optional[int] = None,
-    cluster_id: Optional[int] = None,
+    id: Optional[DatabaseId] = None,
+    model_id: Optional[DatabaseId] = None,
+    worker_id: Optional[DatabaseId] = None,
+    cluster_id: Optional[DatabaseId] = None,
     state: Optional[str] = None,
     search: Optional[str] = None,
 ):

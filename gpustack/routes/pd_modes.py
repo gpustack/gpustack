@@ -6,7 +6,7 @@ from fastapi import APIRouter
 from gpustack.api.tenant import assert_cluster_visible, assert_resource_visible
 from gpustack.schemas.cache_services import CacheService
 from gpustack.schemas.clusters import Cluster
-from gpustack.schemas.common import PaginatedList, Pagination
+from gpustack.schemas.common import DatabaseId, PaginatedList, Pagination
 from gpustack.schemas.models import Model, shared_cache_service_ids_by_role
 from gpustack.schemas.pd_mode_resolution import (
     PDDeploymentResolution,
@@ -167,7 +167,7 @@ async def list_pd_modes(
 async def resolve(
     session: SessionDep,
     ctx: TenantContextDep,
-    cluster_id: Optional[int] = None,
+    cluster_id: Optional[DatabaseId] = None,
     backend: Optional[str] = None,
     vendor: Optional[str] = None,
 ):
