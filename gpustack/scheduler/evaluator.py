@@ -2267,6 +2267,14 @@ def _gguf_transport_failure(error: subprocess.CalledProcessError) -> bool:
         return False
     if match := re.search(r"\bstatus(?: code)? ([0-9]{3})\b", detail):
         return _retryable_http_status(int(match.group(1)))
+    # Only connection-level EOF is transient. A truncated GGUF can also
+    # report EOF while parsing its contents.
+    if re.search(
+        r"\bdo (?:head|get) request: (?:.*: )?(?:unexpected )?eof\s*$",
+        detail,
+        re.MULTILINE,
+    ):
+        return True
     return any(
         signal in detail
         for signal in (

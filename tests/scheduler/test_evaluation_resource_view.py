@@ -472,6 +472,17 @@ async def test_unavailable_hub_retries_then_caches_compatibility(
         ),
         (b"failed to parse GGUF file: open http file: status 408", True),
         (
+            b'failed to parse GGUF file: open http file: stat: do head request: '
+            b'do request: Head "https://example.org/q2.gguf": EOF\n',
+            True,
+        ),
+        (
+            b'failed to parse GGUF file: open http file: stat: do get request: '
+            b'do request: Get "https://example.org/q2.gguf": '
+            b'net/http: HTTP/1.x transport connection broken: unexpected EOF',
+            True,
+        ),
+        (
             b"failed to parse GGUF file: open http file: stat: do head request: "
             b"stat: status code 429",
             True,
@@ -482,6 +493,8 @@ async def test_unavailable_hub_retries_then_caches_compatibility(
             True,
         ),
         (b"failed to parse GGUF file: invalid magic number", False),
+        (b"failed to parse GGUF file: read tensor data: unexpected EOF", False),
+        (b"failed to parse GGUF file: open http file: invalid header: EOF", False),
         (b"failed to parse GGUF file: open http file: status 404", False),
         (
             b"failed to parse GGUF file: open http file: stat: do head request: "
