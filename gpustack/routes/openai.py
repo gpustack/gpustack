@@ -563,6 +563,9 @@ async def parse_json_body(request: Request):
         body_json = await request.json()
         model_name = body_json.get("model")
         stream = body_json.get("stream", False)
+        if isinstance(stream, str):
+            # The relay and the engine must agree on whether to send SSE.
+            stream = body_json["stream"] = to_bool(stream)
         return body_json, model_name, stream
     except Exception as e:
         raise BadRequestException(
