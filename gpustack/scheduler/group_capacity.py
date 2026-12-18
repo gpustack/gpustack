@@ -1515,6 +1515,7 @@ def _placed_by_worker(translated: Sequence[object]) -> Dict[int, tuple]:
         servers = getattr(entry, "distributed_servers", None)
         has_workloads = getattr(servers, "workloads", None) is not None
         backend_family = getattr(entry, "backend_family", None)
+        entry_gpu_type = getattr(entry, "gpu_type", None)
         entry_model = getattr(entry, "model", None)
         model_backend = getattr(entry_model, "backend", None)
         worker_id = getattr(entry, "worker_id", None)
@@ -1522,7 +1523,7 @@ def _placed_by_worker(translated: Sequence[object]) -> Dict[int, tuple]:
             by_worker.setdefault(worker_id, []).append(
                 (
                     "primary",
-                    getattr(entry, "gpu_type", None),
+                    entry_gpu_type,
                     tuple(getattr(entry, "gpu_indexes", None) or ()),
                     _canonical_value(getattr(entry, "computed_resource_claim", None)),
                     backend_family,
@@ -1536,6 +1537,7 @@ def _placed_by_worker(translated: Sequence[object]) -> Dict[int, tuple]:
                 by_worker.setdefault(sub_id, []).append(
                     (
                         "subordinate",
+                        getattr(sub, "gpu_type", None) or entry_gpu_type,
                         tuple(getattr(sub, "gpu_indexes", None) or ()),
                         _canonical_value(getattr(sub, "computed_resource_claim", None)),
                         backend_family,

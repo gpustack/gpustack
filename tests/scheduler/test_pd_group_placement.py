@@ -1507,3 +1507,150 @@ async def test_group_capacity_marks_partial_unavailable_offer_as_incomplete_and_
     assert placement.assignments == {"prefill": [w1.id, w1.id], "decode": [w1.id]}
     assert solve_probes[w1.id] == 2
     assert solve_cap.incomplete_workers("prefill") == set()
+
+
+@pytest.mark.asyncio
+async def test_group_capacity_offer_cache_distinguishes_subordinate_gpu_type(config):
+    """Offer cache keys include effective subordinate gpu_type on mixed-type Workers."""
+    from gpustack.policies.base import ModelInstanceScheduleCandidate
+    from gpustack.schemas.models import (
+        ComputedResourceClaim,
+        DistributedServers,
+        ModelInstanceSubordinateWorker,
+    )
+    from gpustack.schemas.workers import GPUDeviceStatus, MemoryInfo, SystemReserved
+    from gpustack.scheduler.group_capacity import _placed_by_worker
+    from gpustack.scheduler.offer_slot import OfferSlot
+
+    worker = _fleet("H100x8", 1)[0]
+    worker.system_reserved = SystemReserved(ram=0, vram=0)
+    cuda_dev = worker.status.gpu_devices[0].model_copy(
+        update={
+            "index": 0,
+            "type": "cuda",
+            "vendor": "NVIDIA",
+            "memory": MemoryInfo(total=80 * GIB),
+        }
+    )
+    rocm_dev = GPUDeviceStatus(
+        index=0,
+        name="AMD Instinct MI300X",
+        vendor="AMD",
+        type="rocm",
+        memory=MemoryInfo(total=80 * GIB),
+    )
+    worker.status.gpu_devices = [cuda_dev, rocm_dev]
+
+    def _sub_stand_in(entry_gpu_type: Optional[str], sub_gpu_type: Optional[str]):
+        return SimpleNamespace(
+            worker_id=999,
+            gpu_type=entry_gpu_type,
+            gpu_indexes=None,
+            computed_resource_claim=None,
+            distributed_servers=DistributedServers(
+                subordinate_workers=[
+                    ModelInstanceSubordinateWorker(
+                        worker_id=worker.id,
+                        gpu_type=sub_gpu_type,
+                        gpu_indexes=[0],
+                        computed_resource_claim=ComputedResourceClaim(
+                            vram={0: 70 * GIB}
+                        ),
+                    )
+                ]
+            ),
+        )
+
+    cuda_sub = _sub_stand_in(None, "cuda")
+    rocm_sub = _sub_stand_in(None, "rocm")
+    inherited_cuda_sub = _sub_stand_in("cuda", None)
+    inherited_rocm_sub = _sub_stand_in("rocm", None)
+
+    assert _placed_by_worker([cuda_sub])[worker.id] != (
+        _placed_by_worker([rocm_sub])[worker.id]
+    )
+    assert _placed_by_worker([inherited_cuda_sub])[worker.id] != (
+        _placed_by_worker([inherited_rocm_sub])[worker.id]
+    )
+    assert (
+        _placed_by_worker([cuda_sub])[worker.id]
+        == _placed_by_worker([inherited_cuda_sub])[worker.id]
+    )
+
+    model = _pd_model(1, 1)
+    cap = GroupCapacity(
+        config,
+        model,
+        [worker],
+        [],
+        resource_view=ResourceView([]),
+    )
+    calls = 0
+
+    async def fake_count(projected, workers, instances, limit):
+        nonlocal calls
+        calls += 1
+        target = workers[0]
+        free_cuda = ResourceView(instances).allocatable(target, "cuda").vram.get(0, 0)
+        slots = 1 if free_cuda >= 50 * GIB else 0
+        placements = (
+            [
+                ModelInstanceScheduleCandidate(
+                    worker=target,
+                    gpu_indexes=[0],
+                    gpu_type="cuda",
+                    overcommit=False,
+                    computed_resource_claim=ComputedResourceClaim(vram={0: 50 * GIB}),
+                )
+            ]
+            if slots
+            else []
+        )
+        return OfferSlot(worker_id=target.id, slots=slots, placements=placements)
+
+    cap._count_offer_slots = fake_count
+
+    with _offline()[0]:
+        assert (await cap("prefill", [worker.id], already_placed=[cuda_sub])) == {
+            worker.id: 0
+        }
+        assert (await cap("prefill", [worker.id], already_placed=[rocm_sub])) == {
+            worker.id: 1
+        }
+        assert calls == 2
+
+        assert (await cap("prefill", [worker.id], already_placed=[rocm_sub])) == {
+            worker.id: 1
+        }
+        assert calls == 2
+
+        assert (
+            await cap("prefill", [worker.id], already_placed=[inherited_cuda_sub])
+        ) == {worker.id: 0}
+        assert calls == 2
+
+        assert (
+            await cap("prefill", [worker.id], already_placed=[inherited_rocm_sub])
+        ) == {worker.id: 1}
+        assert calls == 2
+
+        inherited_rocm_larger = _sub_stand_in("rocm", None)
+        inherited_rocm_larger.distributed_servers.subordinate_workers[
+            0
+        ].computed_resource_claim = ComputedResourceClaim(vram={0: 65 * GIB})
+        inherited_cuda_larger = _sub_stand_in("cuda", None)
+        inherited_cuda_larger.distributed_servers.subordinate_workers[
+            0
+        ].computed_resource_claim = ComputedResourceClaim(vram={0: 65 * GIB})
+        assert (
+            await cap("prefill", [worker.id], already_placed=[inherited_cuda_larger])
+        ) == {worker.id: 0}
+        assert (
+            await cap("prefill", [worker.id], already_placed=[inherited_rocm_larger])
+        ) == {worker.id: 1}
+        assert calls == 4
+
+        assert (
+            await cap("prefill", [worker.id], already_placed=[inherited_rocm_larger])
+        ) == {worker.id: 1}
+        assert calls == 4
