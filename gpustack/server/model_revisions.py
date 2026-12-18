@@ -49,6 +49,7 @@ REVISION_FIELDS = (
     "run_command",
     "native_anthropic_api",
     "generic_proxy",
+    "request_priority_mode",
     "env",
     "restart_on_error",
     "extended_kv_cache",

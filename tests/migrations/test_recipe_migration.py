@@ -36,7 +36,15 @@ def test_the_recipe_tables_and_columns_are_reversible_and_repeatable(
         migration, "column_exists", lambda table, column: (table, column) in columns
     )
     migration.op.create_table.side_effect = lambda name, *_, **__: tables.add(name)
-    migration.op.drop_table.side_effect = lambda name: tables.remove(name)
+
+    def drop_table(name):
+        # A table's columns go with it, as they do in each of the four
+        # databases; a revision that adds a column to a table it created on
+        # an earlier pass is still reversible.
+        tables.remove(name)
+        columns.difference_update({column for column in columns if column[0] == name})
+
+    migration.op.drop_table.side_effect = drop_table
     migration.op.add_column.side_effect = lambda table, column: columns.add(
         (table, column.name)
     )

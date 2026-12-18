@@ -36,6 +36,7 @@ from gpustack.routes import (
     probes,
     proxy,
     recipes,
+    request_priority_classes,
     request_traces,
     skills,
     custom_recipes,
@@ -219,6 +220,14 @@ v1_base_router.include_router(
     user_groups.router,
     tags=["User Groups"],
     include_in_schema=_EXTENDED_API_IN_SCHEMA,
+)
+# Reading the request priority classes is for every authenticated caller: a
+# grant names one and a recorded request's value is shown as one. Each
+# mutating route carries its own platform-admin check.
+v1_base_router.include_router(
+    request_priority_classes.router,
+    prefix="/request-priority-classes",
+    tags=["Request Priority Classes"],
 )
 v1_base_router.include_router(
     metrics.router, prefix="/metrics", include_in_schema=False

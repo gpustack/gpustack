@@ -44,7 +44,10 @@ from gpustack.utils.command import (
     find_bool_parameter,
     find_parameter,
     extend_args_no_exist,
+    engine_version_schedules_by_priority,
+    extend_sglang_priority_scheduling_arguments,
     format_backend_parameters,
+    request_priority_injection_enabled,
 )
 from gpustack.utils.envs import sanitize_env
 from gpustack.utils.runtime import set_container_rdma
@@ -668,6 +671,18 @@ class SGLangServer(InferenceServer):
             self._model_instance.mounted_loras,
             self._model.backend_parameters,
         )
+
+        # The deployment's request priority switch reaches the engine here:
+        # priority scheduling on, unless the deployment set the flag itself.
+        if request_priority_injection_enabled(self._model) and (
+            # An engine from before the flag would not start with it.
+            engine_version_schedules_by_priority(
+                "sglang", get_engine_version(self._model)
+            )
+        ):
+            extend_sglang_priority_scheduling_arguments(
+                arguments, self._model.backend_parameters
+            )
 
         # Add platform-specific parameters before user params so they appear in injected slice.
         if is_ascend(self._get_selected_gpu_devices()):

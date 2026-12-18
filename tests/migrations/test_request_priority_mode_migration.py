@@ -1,0 +1,161 @@
+"""The v2.4.0 bundle adding `models.request_priority_mode`.
+
+Run against a real database rather than a mock: the column is an enum, which
+on PostgreSQL and openGauss is a type created before the column and on SQLite
+a CHECK constraint, and the whole revision runs so the step is seen to sit
+among the others without disturbing them.
+"""
+
+import importlib.util
+from pathlib import Path
+
+import pytest
+import sqlalchemy as sa
+from alembic.migration import MigrationContext
+from alembic.operations import Operations
+
+# Match by revision id rather than file name so timestamp renames do not break the test.
+_PATH = next(
+    (Path(__file__).resolve().parents[2] / "gpustack/migrations/versions").glob(
+        "*b6e37a509d24*.py"
+    )
+)
+_spec = importlib.util.spec_from_file_location("v2_4_0_database_changes", _PATH)
+migration = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(migration)
+
+
+@pytest.fixture
+def db(tmp_path, monkeypatch):
+    """A `models` table with one pre-existing deployment, wired to alembic's `op`."""
+    path = tmp_path / "gpustack.db"
+    engine = sa.create_engine(f"sqlite:///{path}")
+    with engine.begin() as conn:
+        conn.execute(sa.text("CREATE TABLE models (id INTEGER PRIMARY KEY, name TEXT)"))
+        conn.execute(sa.text("INSERT INTO models (id, name) VALUES (1, 'llama')"))
+
+    connection = engine.connect()
+    ctx = MigrationContext.configure(connection)
+    monkeypatch.setattr(migration, "op", Operations(ctx))
+    # What exists is read back from the database this fixture owns: alembic's
+    # helpers go through the module-level proxy, which is not active outside
+    # a migration run.
+    monkeypatch.setattr(
+        migration,
+        "table_exists",
+        lambda name: name in sa.inspect(connection).get_table_names(),
+    )
+    monkeypatch.setattr(
+        migration,
+        "index_exists",
+        lambda table, name: any(
+            index["name"] == name for index in sa.inspect(connection).get_indexes(table)
+        ),
+    )
+    monkeypatch.setattr(
+        migration,
+        "column_exists",
+        lambda table, column: column
+        in {c["name"] for c in sa.inspect(connection).get_columns(table)},
+    )
+    yield connection
+    connection.close()
+
+
+def _mode_column(connection):
+    return next(
+        column
+        for column in sa.inspect(connection).get_columns("models")
+        if column["name"] == "request_priority_mode"
+    )
+
+
+def _modes(connection):
+    return connection.execute(
+        sa.text("SELECT request_priority_mode FROM models")
+    ).fetchall()
+
+
+def test_upgrade_adds_the_mode_not_null_and_defaulting_to_off(db):
+    connection = db
+    migration.upgrade()
+    connection.commit()
+
+    column = _mode_column(connection)
+    assert column["nullable"] is False
+    assert "OFF" in column["default"]
+    # The deployment that predates the column is left alone, as it was before.
+    assert _modes(connection) == [("OFF",)]
+
+
+def test_the_mode_takes_each_of_its_four_values(db):
+    connection = db
+    migration.upgrade()
+    connection.commit()
+
+    for mode in ("AUTO", "INCREASE", "DECREASE", "OFF"):
+        connection.execute(
+            sa.text("UPDATE models SET request_priority_mode = :mode"), {"mode": mode}
+        )
+        assert _modes(connection) == [(mode,)]
+
+
+def test_upgrade_twice_adds_the_mode_once(db):
+    connection = db
+    migration.upgrade()
+    connection.commit()
+    migration.upgrade()
+    connection.commit()
+
+    names = [column["name"] for column in sa.inspect(connection).get_columns("models")]
+    assert names.count("request_priority_mode") == 1
+
+
+def test_downgrade_drops_the_mode_and_is_idempotent(db):
+    connection = db
+    migration.upgrade()
+    connection.commit()
+
+    migration.downgrade()
+    connection.commit()
+    names = [column["name"] for column in sa.inspect(connection).get_columns("models")]
+    assert "request_priority_mode" not in names
+
+    migration.downgrade()
+    connection.commit()
+
+
+def _unique_indexes(connection):
+    return {
+        index["name"]: (index["column_names"], index["unique"])
+        for index in sa.inspect(connection).get_indexes("request_priority_classes")
+    }
+
+
+def test_upgrade_creates_the_classes_table_with_a_unique_name_and_value(db):
+    connection = db
+    migration.upgrade()
+    connection.commit()
+
+    assert "request_priority_classes" in sa.inspect(connection).get_table_names()
+    columns = {
+        column["name"]: column
+        for column in sa.inspect(connection).get_columns("request_priority_classes")
+    }
+    # One spelling of "not built in": the column cannot be NULL.
+    assert columns["builtin"]["nullable"] is False
+    assert columns["builtin"]["default"] is not None
+    # A name and a value each belong to one class: both are looked up.
+    indexes = _unique_indexes(connection)
+    assert indexes["ix_request_priority_classes_name"] == (["name"], True)
+    assert indexes["ix_request_priority_classes_value"] == (["value"], True)
+
+
+def test_the_classes_table_is_dropped_on_downgrade(db):
+    connection = db
+    migration.upgrade()
+    connection.commit()
+
+    migration.downgrade()
+    connection.commit()
+    assert "request_priority_classes" not in sa.inspect(connection).get_table_names()

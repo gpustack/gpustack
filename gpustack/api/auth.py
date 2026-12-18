@@ -81,6 +81,11 @@ GATEWAY_AUTH_TOKEN_HEADER = "X-GPUStack-Auth-Token"
 # ext-auth injects the trusted values at 360 in the same AUTHN phase.
 GATEWAY_ASSERTED_ACCESS_KEY_HEADER = "X-GPUStack-Access-Key"
 GATEWAY_ASSERTED_KEY_REF_HEADER = "X-GPUStack-Key-Ref"
+# The inference request priority the server answers ``/token-auth`` with, for
+# a caller the gateway could not resolve from its own tables. The gateway
+# relays it to ai-proxy, which turns it into the engine's scheduling input.
+# Server-produced like the consumer: the gateway strips any client copy.
+GATEWAY_REQUEST_PRIORITY_HEADER = "X-GPUStack-Request-Priority"
 # The client connection the gateway plugin observed for this request, used to
 # bind an auth-cache marker to it. The server never derives this -- only the
 # plugin can read source.address -- so it embeds whatever the plugin sends at

@@ -85,6 +85,11 @@ class _ModelRegistry:
         'principal': lambda: _import_model('gpustack.schemas.principals', 'Principal'),
         'user': lambda: _import_model('gpustack.schemas.users', 'User'),
         'apikey': lambda: _import_model('gpustack.schemas.api_keys', 'ApiKey'),
+        # A class is an input to the gateway's tables like a key is, and is
+        # written on whichever server served the request.
+        'requestpriorityclass': lambda: _import_model(
+            'gpustack.schemas.request_priority_classes', 'RequestPriorityClass'
+        ),
         'benchmark': lambda: _import_model('gpustack.schemas.benchmark', 'Benchmark'),
         'inferencebackend': lambda: _import_model(
             'gpustack.schemas.inference_backend', 'InferenceBackend'

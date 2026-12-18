@@ -81,6 +81,7 @@ from gpustack.schemas.models import (
     LoraListEntry,
     ModelSource,
     Model,
+    RequestPriorityModeEnum,
     ROLE_BACKEND_FIELDS,
     ModelInstance,
     ModelInstanceCreate,
@@ -120,6 +121,7 @@ from gpustack.utils.model_instance_workers import (
 )
 from gpustack.utils.inference_backend import (
     load_model_backend_families,
+    load_model_backend_seeds,
     resolve_backend_family_name,
 )
 from gpustack.server.workqueue import WorkEvent, WorkEventType, WorkQueue
@@ -2456,6 +2458,16 @@ async def model_spec_digest(
         if independent_backends and field in ROLE_BACKEND_FIELDS:
             continue
         value = getattr(model, field, None)
+        if field == "request_priority_mode" and value in (
+            None,
+            RequestPriorityModeEnum.OFF,
+        ):
+            # v2.4 added the mode, default OFF. A deployment left on OFF is
+            # what every pre-v2.4 model is, so the field is left out there
+            # to keep its spec_digest identical on upgrade. Any other value
+            # reaches the engine's command -- the worker starts it on
+            # priority scheduling -- and belongs in the digest.
+            continue
         if field == "backend_version" and backend_version is not _UNSET:
             value = backend_version
         if field == "roles":
@@ -5818,6 +5830,17 @@ async def sync_model_ai_proxy(
         if live_targets:
             service_names = await calculate_model_ai_proxy_services(session, model)
             if service_names:
+                backend_families = await load_model_backend_families(session, model)
+                # Read only where the gateway translates: a deployment on
+                # OFF is left alone, and nothing is loaded for it.
+                backend_seeds = (
+                    await load_model_backend_seeds(session, model)
+                    if model.request_priority_mode != RequestPriorityModeEnum.OFF
+                    else None
+                )
+                mcp_handler.log_request_priority_warnings(
+                    model, backend_families, backend_seeds
+                )
                 group = mcp_handler.ModelAIProxyGroup(
                     model_id=model.id,
                     api_tokens=await cluster_registration_tokens(
@@ -5825,6 +5848,9 @@ async def sync_model_ai_proxy(
                     ),
                     native_anthropic_api=model.native_anthropic_api,
                     engine=mcp_handler.model_ai_proxy_engine(model),
+                    request_priority_target=mcp_handler.request_priority_target(
+                        model, backend_families, backend_seeds
+                    ),
                 )
                 group.service_names.update(service_names)
 

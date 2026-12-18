@@ -57,25 +57,37 @@ Bundles the pre-release schema changes for v2.4.0:
    itself is v2.2's, built under the same name on both tables, so this
    revision neither creates nor drops it.
 
-7. Versioned PD deployments and image-backed benchmarks: the nullable
-   columns ``model_revisions.plan``, ``models.pd_revision_state``,
-   ``model_instances.pd_revision_id``, ``model_instances.adapter_state``,
-   ``runner_override_entries.artifact`` and ``benchmarks.dataset_image``,
-   and the two tables that resolve a PD router image —
-   ``router_image_sources`` and ``router_override_entries``.
+7. ``request_priority`` on ``principals`` and ``api_keys``: a user's default
+   inference request priority, and the per-key grant that overrides it. Each
+   is nullable, where NULL means "nothing configured", so a key with none
+   inherits its owner's default. A build of this release that kept the grant
+   in its own table has it folded onto the key. Superseded within the
+   release by step 7b, and added here no longer: a database without them
+   has nothing to convert. Where a build of this release left them, the
+   startup sync turns each number into the class of that value once the
+   classes are seeded -- which a migration cannot wait for -- and then
+   drops the column, so that a class an administrator clears afterwards is
+   not handed back on the next start. A downgrade writes each grant back
+   as its number, onto that column where it is still there and onto one
+   added for it where the startup sync dropped it.
 
-   The columns that interim v2.4 builds accepted are inputs here, not part
-   of the schema: the runner artifact written across
-   ``image_manifest_digest`` / ``image_index_digest`` / ``dependency_probe``
-   / ``bundles`` is folded into ``artifact``, and the Motor state in
-   ``model_instances.motor_membership_state`` into ``adapter_state``, under
-   its ``motor_v1`` namespace. The old columns are dropped once their rows
-   are carried over. A ``bundles`` entry whose version is the one the
-   dependencies pin names that dependency instead of repeating the version.
-   Downgrade discards the consolidated state with the columns it lives in;
-   v2.3 has no reader for it.
+7b. ``request_priority_class_id`` on ``principals`` and ``api_keys``, and
+   ``request_priority_policy`` on ``principals``: the priority as a class
+   (step 9), which is what a user is granted and what a key may name within
+   the user's policy (``FIXED`` / ``DECREASE_ONLY`` / ``CEILING``; a plain
+   string column, for the four databases' sake).
 
-8. ``model_route_targets.groups``: the names of the route-level LB groups
+8. ``models.request_priority_mode``: whether the gateway takes charge of a
+   request's priority on the deployment, and in which direction the engine
+   reads one. NOT NULL and defaulting to ``OFF``: a deployment that predates
+   it has the gateway leave the priority alone, as it did before.
+
+9. ``request_priority_classes``: what a grant of a priority names and what a
+   recorded request's value is shown as. ``name`` and ``value`` are each
+   unique; ``builtin`` marks the fixed rows, which the server seeds at
+   startup.
+
+9. ``model_route_targets.groups``: the names of the route-level LB groups
    a target belongs to (JSON array of strings; NULL and [] both mean "in
    no group"). The group definitions themselves ride
    ``ModelRoute.meta["lb"]`` and need no column. Same storage shape as
@@ -101,7 +113,7 @@ from typing import Sequence, Union
 
 from alembic import op
 import sqlalchemy as sa
-from sqlalchemy.dialects import mysql
+from sqlalchemy.dialects import mysql, postgresql
 import sqlmodel
 
 import gpustack
@@ -135,6 +147,20 @@ _USAGE_TABLES = (
     'model_usage_details_archive',
 )
 _IMAGE_USAGE_COLUMNS = ('image_count', 'image_pixel_count')
+
+# A user's default inference request priority, and the per-key grant that
+# overrides it. Each is a nullable column where NULL means "nothing
+# configured", so a key with none inherits its owner's default.
+_REQUEST_PRIORITY_COLUMN_TABLES = ('principals', 'api_keys')
+# Builds of this release before the grant became a column kept it here.
+_FORMER_GRANT_TABLE = 'api_key_request_priorities'
+# The priority as a class: on both tables, next to the number it replaces.
+_REQUEST_PRIORITY_CLASS_COLUMN_TABLES = ('principals', 'api_keys')
+_REQUEST_PRIORITY_POLICY_DEFAULT = 'DECREASE_ONLY'
+
+# The values of ``models.request_priority_mode``: a type of its own on
+# PostgreSQL and openGauss, inlined into the column on MySQL and OceanBase.
+_REQUEST_PRIORITY_MODE_VALUES = ('OFF', 'AUTO', 'INCREASE', 'DECREASE')
 
 # The two per-request tables: the hot one and the one the archiver moves
 # rows into. They have to stay column-identical.
@@ -334,6 +360,10 @@ def upgrade() -> None:
             'workers', sa.Column('gpu_device_configs', sa.JSON(), nullable=True)
         )
 
+    _fold_former_grant_table()
+    _upgrade_request_priority_classes_on_callers()
+    _upgrade_request_priority_mode()
+    _create_request_priority_classes()
     _upgrade_image_usage_columns()
     _upgrade_usage_details_status_code()
     _upgrade_usage_details_request_path()
@@ -392,6 +422,184 @@ def upgrade() -> None:
         )
 
 
+def _upgrade_request_priority_classes_on_callers() -> None:
+    """The class a user is granted and a key may name, beside the number."""
+    for table in _REQUEST_PRIORITY_CLASS_COLUMN_TABLES:
+        if table_exists(table) and not column_exists(
+            table, 'request_priority_class_id'
+        ):
+            op.add_column(
+                table,
+                sa.Column('request_priority_class_id', sa.Integer(), nullable=True),
+            )
+    table = 'principals'
+    if table_exists(table) and not column_exists(table, 'request_priority_policy'):
+        # NOT NULL with a default: on each of the four databases, adding a
+        # column with a default fills the existing rows with it.
+        op.add_column(
+            table,
+            sa.Column(
+                'request_priority_policy',
+                sa.String(32),
+                nullable=False,
+                server_default=_REQUEST_PRIORITY_POLICY_DEFAULT,
+            ),
+        )
+
+
+def _downgrade_request_priority_classes_on_callers() -> None:
+    # What a grant is worth survives the classes going: where a build of this
+    # release still reads the plain number, each grant is written back as
+    # one before the column that names its class is dropped.
+    # The caller columns and the classes table are created by the same
+    # upgrade but not atomically, so a caller column can name classes that
+    # were never there: with no rows to read, the ids resolve to nothing and
+    # there is nothing to write back.
+    has_classes = table_exists('request_priority_classes')
+    for table in _REQUEST_PRIORITY_CLASS_COLUMN_TABLES:
+        if not table_exists(table) or not column_exists(
+            table, 'request_priority_class_id'
+        ):
+            continue
+        if not column_exists(table, 'request_priority'):
+            op.add_column(
+                table, sa.Column('request_priority', sa.Integer(), nullable=True)
+            )
+        if has_classes:
+            op.execute(
+                'UPDATE ' + table + ' SET request_priority = ('
+                'SELECT c.value FROM request_priority_classes c '
+                'WHERE c.id = ' + table + '.request_priority_class_id) '
+                'WHERE request_priority IS NULL '
+                'AND request_priority_class_id IS NOT NULL'
+            )
+        op.drop_column(table, 'request_priority_class_id')
+    if table_exists('principals') and column_exists(
+        'principals', 'request_priority_policy'
+    ):
+        op.drop_column('principals', 'request_priority_policy')
+
+
+def _fold_former_grant_table() -> None:
+    """Carry grants of an earlier build of this release onto their keys."""
+    if not table_exists(_FORMER_GRANT_TABLE):
+        return
+    # The table predates the per-key number, and a database upgraded from
+    # that build has the grants but nowhere to carry them to.
+    if not column_exists('api_keys', 'request_priority'):
+        op.add_column(
+            'api_keys', sa.Column('request_priority', sa.Integer(), nullable=True)
+        )
+    # A correlated subquery rather than UPDATE ... JOIN, which the four
+    # supported databases spell differently. A revoked grant was a soft
+    # deleted row, so only live ones are carried over. The subquery
+    # aggregates: nothing in that table kept a key to one live grant, and a
+    # scalar subquery with two rows would abort the upgrade on PostgreSQL
+    # and openGauss. Of several, the least urgent one is carried -- a grant
+    # never grows in the fold.
+    op.execute(
+        'UPDATE api_keys SET request_priority = ('
+        'SELECT MIN(g.priority) FROM api_key_request_priorities g '
+        'WHERE g.api_key_id = api_keys.id AND g.deleted_at IS NULL)'
+    )
+    op.drop_table(_FORMER_GRANT_TABLE)
+
+
+def _create_request_priority_classes() -> None:
+    """The request priority classes. The built-in rows are seeded by the
+    server at startup rather than here, so a database created by
+    ``create_all`` and one upgraded to this revision hold the same rows."""
+    table = 'request_priority_classes'
+    preexisting = table_exists(table)
+    if preexisting:
+        # Folded in after the table first shipped in this release: the
+        # default, on a database that already holds the table.
+        if not column_exists(table, 'is_default'):
+            op.add_column(
+                table,
+                sa.Column(
+                    'is_default', sa.Boolean(), server_default=sa.false(), nullable=False
+                ),
+            )
+        _create_request_priority_class_indexes(table, preexisting)
+        return
+    op.create_table(
+        table,
+        sa.Column('created_at', gpustack.schemas.common.UTCDateTime(), nullable=False),
+        sa.Column('updated_at', gpustack.schemas.common.UTCDateTime(), nullable=False),
+        sa.Column('deleted_at', gpustack.schemas.common.UTCDateTime(), nullable=True),
+        sa.Column('name', sqlmodel.sql.sqltypes.AutoString(length=32), nullable=False),
+        sa.Column('value', sa.Integer(), nullable=False),
+        sa.Column('description', sqlmodel.sql.sqltypes.AutoString(), nullable=True),
+        sa.Column('builtin', sa.Boolean(), server_default=sa.false(), nullable=False),
+        sa.Column('is_default', sa.Boolean(), server_default=sa.false(), nullable=False),
+        sa.Column('id', sa.Integer(), nullable=False),
+        sa.PrimaryKeyConstraint('id'),
+    )
+    _create_request_priority_class_indexes(table, preexisting)
+
+
+def _create_request_priority_class_indexes(table: str, preexisting: bool) -> None:
+    # A name and a value each belong to one class: both are looked up. A
+    # table from an earlier build of this release may have come without
+    # them, so the lookup is asked, not assumed.
+    for index, column in (
+        ('ix_request_priority_classes_name', 'name'),
+        ('ix_request_priority_classes_value', 'value'),
+    ):
+        if not preexisting or not index_exists(table, index):
+            _create_router_index(table, index, [column], unique=True)
+
+
+def _drop_request_priority_classes() -> None:
+    if table_exists('request_priority_classes'):
+        op.drop_table('request_priority_classes')
+
+
+def _request_priority_mode_enum() -> sa.Enum:
+    return sa.Enum(*_REQUEST_PRIORITY_MODE_VALUES, name='requestprioritymodeenum')
+
+
+def _upgrade_request_priority_mode() -> None:
+    if not table_exists('models') or column_exists('models', 'request_priority_mode'):
+        return
+    mode = _request_priority_mode_enum()
+    bind = op.get_bind()
+    if bind.dialect.name in ('postgresql', 'mysql'):
+        mode.create(bind, checkfirst=True)
+    column_type = mode
+    if bind.dialect.name == 'postgresql':
+        # The type exists by now. The reference tells the batch operation not
+        # to emit a second CREATE TYPE with the column, which would fail on
+        # the type the line above just made. MySQL and OceanBase inline the
+        # enum per column and have no separate type to collide with.
+        column_type = postgresql.ENUM(
+            *_REQUEST_PRIORITY_MODE_VALUES,
+            name='requestprioritymodeenum',
+            create_type=False,
+        )
+    with op.batch_alter_table('models', schema=None) as batch_op:
+        # NOT NULL, the default filling the rows that already exist: each
+        # keeps the gateway away from its requests' priority, as before.
+        batch_op.add_column(
+            sa.Column(
+                'request_priority_mode',
+                column_type,
+                nullable=False,
+                server_default='OFF',
+            )
+        )
+
+
+def _downgrade_request_priority_mode() -> None:
+    if table_exists('models') and column_exists('models', 'request_priority_mode'):
+        with op.batch_alter_table('models', schema=None) as batch_op:
+            batch_op.drop_column('request_priority_mode')
+        bind = op.get_bind()
+        if bind.dialect.name in ('postgresql', 'mysql'):
+            _request_priority_mode_enum().drop(bind, checkfirst=True)
+
+
 def downgrade() -> None:
     if table_exists(CATALOG_MODEL_ENTRIES) and column_exists(CATALOG_MODEL_ENTRIES, PAYLOAD_HASH):
         op.drop_column(CATALOG_MODEL_ENTRIES, PAYLOAD_HASH)
@@ -417,6 +625,11 @@ def downgrade() -> None:
 
     if table_exists('workers') and column_exists('workers', 'gpu_device_configs'):
         op.drop_column('workers', 'gpu_device_configs')
+    # The plain number columns stay, where they are: they are what a build
+    # of this release reads, and the grants were just written back as one.
+    _downgrade_request_priority_classes_on_callers()
+    _drop_request_priority_classes()
+    _downgrade_request_priority_mode()
     if table_exists('benchmarks') and column_exists('benchmarks', 'env'):
         op.drop_column('benchmarks', 'env')
     if table_exists('inference_backends') and column_exists('inference_backends', 'backend_family'):

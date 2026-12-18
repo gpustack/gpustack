@@ -1,6 +1,6 @@
 """Resolve backend definitions within the deployment owner's scope."""
 
-from typing import Dict, Iterable, List, Mapping, Optional
+from typing import Dict, Iterable, List, Mapping, Optional, Tuple
 
 from sqlmodel.ext.asyncio.session import AsyncSession
 
@@ -9,11 +9,13 @@ from gpustack.schemas.inference_backend import (
     VersionConfigDict,
     is_built_in_backend,
 )
+from gpustack.utils.command import BackendSeed
 from gpustack.schemas.models import (
     BackendEnum,
     ModelSpecBase,
     RoleNameEnum,
     get_backend,
+    role_backend_field,
 )
 
 ScopedBackendFamilies = Mapping[Optional[int], Mapping[str, str]]
@@ -175,6 +177,64 @@ async def load_model_backend_families(
         for definition in definitions
         if definition is not None and definition.backend_family is not None
     }
+
+
+async def load_model_backend_seeds(
+    session: AsyncSession,
+    model: ModelSpecBase,
+    owner_principal_id: Optional[int] = None,
+    *,
+    cached: bool = True,
+) -> Dict[Tuple[str, Optional[str]], BackendSeed]:
+    """What each backend version of the deployment seeds, by name.
+
+    What the worker starts the engine with where the deployment has no run
+    command of its own: the gateway reads the same words, so the two cannot
+    disagree about a scheduling policy a backend version names. The default
+    parameters ride along for the PD plan to resolve into each role's words
+    -- a plain launcher applies none -- and both halves are what the seed
+    holds, whoever consumes them. A backend whose definition is not found is
+    left out.
+    """
+    owner = (
+        owner_principal_id
+        if owner_principal_id is not None
+        else getattr(model, "owner_principal_id", None)
+    )
+    roles = [
+        role
+        for role in (getattr(model, "roles", None) or [])
+        if role.name not in (RoleNameEnum.ROUTER.value, RoleNameEnum.KV_CONDUCTOR.value)
+    ]
+    seeds: Dict[Tuple[str, Optional[str]], BackendSeed] = {}
+    for role in roles or [None]:
+        name = get_backend(model, role)
+        version = (
+            role_backend_field(role, "backend_version", model.backend_version)
+            if role is not None
+            else model.backend_version
+        )
+        if (name, version) in seeds:
+            continue
+        definition = await load_backend_definition(session, name, owner, cached=cached)
+        if definition is None:
+            continue
+        try:
+            command = definition.get_run_command(version) or None
+        except Exception:  # noqa: BLE001
+            # A version the definition carries no command for -- a runner-
+            # selected one, or one a catalog refresh removed. The worker
+            # starts such an engine on the backend's default command, so
+            # the seed carries the same fallback; the default parameters
+            # ride along whatever happens to the command, since the PD
+            # plan resolves them into the role's engine.
+            command = definition.default_run_command or None
+        defaults = definition.default_backend_param or []
+        if command or defaults:
+            seeds[(name, version)] = BackendSeed(
+                run_command=command, parameters=list(defaults)
+            )
+    return seeds
 
 
 async def load_scoped_backend_families(
