@@ -69,7 +69,6 @@ from gpustack.policies.utils import (
     default_manual_gpu_count,
     gpu_pool_width,
     should_skip_gpu_count_check,
-    worker_largest_gpu_memory,
 )
 from gpustack.policies.worker_filters.backend_framework_filter import (
     BackendFrameworkFilter,
@@ -2168,19 +2167,17 @@ def _assigned_gpu_memory_sizes(
         selected = [totals[idx] for idx in gpu_indexes if idx in totals]
         if selected:
             return selected
-    if gpu_type:
-        devices = (getattr(worker, "status", None) and worker.status.gpu_devices) or []
-        typed = [
-            gpu.memory.total
-            for gpu in devices
-            if getattr(gpu, "type", None) == gpu_type
-            and getattr(gpu, "memory", None)
-            and getattr(gpu.memory, "total", None)
-        ]
-        if typed:
-            return [max(typed)]
-    largest = worker_largest_gpu_memory(worker)
-    return [largest] if largest else []
+    devices = (getattr(worker, "status", None) and worker.status.gpu_devices) or []
+    candidate_sizes = [
+        gpu.memory.total
+        for gpu in devices
+        if getattr(gpu, "memory", None)
+        and getattr(gpu.memory, "total", None)
+        and (not gpu_type or getattr(gpu, "type", None) == gpu_type)
+    ]
+    if len(_band_gpu_memory_sizes(candidate_sizes)) == 1:
+        return candidate_sizes
+    return []
 
 
 def _band_gpu_memory_sizes(

@@ -1463,3 +1463,136 @@ async def test_pd_role_scale_out_disambiguates_overlapping_gpu_indexes_by_gpu_ty
     )
     assert kept == [cuda_candidate]
     assert post_msgs == []
+
+
+@pytest.mark.asyncio
+async def test_pd_role_scale_out_defers_band_for_unresolved_mixed_card_vgpu_sibling(
+    harness,
+):
+    from gpustack.schemas.models import GPUTypeSelector
+    from gpustack.schemas.workers import GPUDeviceStatus, MemoryInfo, WorkerStatus
+
+    def _cuda_gpu(index, size_gib):
+        return GPUDeviceStatus(
+            index=index,
+            name="GPU",
+            type="cuda",
+            vendor="NVIDIA",
+            memory=MemoryInfo(total=size_gib * 1024**3),
+        )
+
+    def _sized_worker(worker_id, *gpus):
+        w = _worker()
+        w.id = worker_id
+        w.name = f"worker-{worker_id}"
+        w.status = WorkerStatus(gpu_devices=list(gpus))
+        return w
+
+    w_mixed = _sized_worker(1, _cuda_gpu(0, 48), _cuda_gpu(1, 80))
+    w_48g = _sized_worker(2, _cuda_gpu(0, 48))
+    w_80g = _sized_worker(3, _cuda_gpu(0, 80))
+    fleet = [w_mixed, w_48g, w_80g]
+
+    pd_model = _model(
+        roles=[
+            RoleSpec(
+                name="prefill",
+                replicas=2,
+                gpu_type_selector=GPUTypeSelector(type="l40s-48g"),
+            ),
+            RoleSpec(name="decode", replicas=1),
+            RoleSpec(name="router", replicas=1),
+        ],
+        disaggregation=DisaggregationSpec(mode=PDModeEnum.VLLM_NIXL),
+    )
+
+    placed_unresolved = new_model_instance(
+        10, "pd-prefill-0", pd_model.id, worker_id=w_mixed.id, gpu_indexes=None
+    )
+    placed_unresolved.gpu_type = "cuda"
+    placed_unresolved.role = "prefill"
+    placed_unresolved.group_id = "g1"
+    scaling = new_model_instance(11, "pd-prefill-1", pd_model.id)
+    scaling.role = "prefill"
+    scaling.group_id = "g1"
+
+    assert (
+        scheduler._pd_role_placed_gpu_memory_bands(
+            pd_model, "prefill", "g1", False, fleet, [placed_unresolved, scaling]
+        )
+        == []
+    )
+    kept_workers, bands, msgs = scheduler._filter_pd_role_gpu_memory_homogeneity(
+        pd_model, "prefill", "g1", False, fleet, fleet, [placed_unresolved, scaling]
+    )
+    assert kept_workers == fleet
+    assert bands == []
+    assert msgs == []
+
+    harness.selectors["VGPUResourceFitSelector"].seen.clear()
+    with patch.object(
+        scheduler,
+        "InstanceTypeWholeCardSelector",
+        harness.selectors["VGPUResourceFitSelector"],
+    ):
+        _, messages = await scheduler.find_candidate(
+            None,
+            SimpleNamespace(cache_dir=None),
+            pd_model,
+            fleet,
+            [placed_unresolved, scaling],
+            role="prefill",
+            exclude_instance_id=scaling.id,
+            group_id="g1",
+        )
+    assert [
+        w.id for w in harness.selectors["VGPUResourceFitSelector"].seen[-1].workers
+    ] == [1, 2, 3]
+    assert not any("GPU memory size" in msg for msg in messages)
+
+    placed_resolved = placed_unresolved.model_copy(
+        deep=True, update={"gpu_indexes": [0]}
+    )
+    placed_homogeneous = new_model_instance(
+        12, "pd-prefill-2", pd_model.id, worker_id=w_48g.id, gpu_indexes=None
+    )
+    placed_homogeneous.gpu_type = "cuda"
+    placed_homogeneous.role = "prefill"
+    placed_homogeneous.group_id = "g1"
+
+    expected_band = [(48 * 1024**3, 48 * 1024**3)]
+    for sibling in (placed_resolved, placed_homogeneous):
+        assert (
+            scheduler._pd_role_placed_gpu_memory_bands(
+                pd_model, "prefill", "g1", False, fleet, [sibling, scaling]
+            )
+            == expected_band
+        )
+        filtered, filtered_bands, filtered_msgs = (
+            scheduler._filter_pd_role_gpu_memory_homogeneity(
+                pd_model, "prefill", "g1", False, fleet, fleet, [sibling, scaling]
+            )
+        )
+        assert [w.id for w in filtered] == [1, 2]
+        assert filtered_bands == expected_band
+        assert any("Matched 2 of 3 workers" in m for m in filtered_msgs)
+
+    cand_48 = SimpleNamespace(
+        worker=w_mixed,
+        gpu_type="cuda",
+        gpu_indexes=None,
+        eligible_gpu_indexes_by_worker={1: [0]},
+        subordinate_workers=None,
+    )
+    cand_80 = SimpleNamespace(
+        worker=w_mixed,
+        gpu_type="cuda",
+        gpu_indexes=None,
+        eligible_gpu_indexes_by_worker={1: [1]},
+        subordinate_workers=None,
+    )
+    kept_cands, post_msgs = scheduler._filter_candidates_by_gpu_memory_bands(
+        [cand_48, cand_80], expected_band, fleet, "prefill"
+    )
+    assert kept_cands == [cand_48]
+    assert post_msgs == []
