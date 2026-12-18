@@ -471,9 +471,9 @@ async def test_invalidate_cache_by_key_sync_evicts_and_broadcasts(monkeypatch):
         assert await global_cache.get(key) == "cached-cluster"
 
         cache_module.invalidate_cache_by_key_sync(_key=key, sync_coordinator=True)
-        # Local eviction is immediate (no event-loop yield required), and the
-        # broadcast task is strongly referenced until completion.
-        assert await global_cache.get(key) is None
+        # Check immediate eviction and task registration before yielding.
+        # Awaiting cache.get() can let the broadcast finish and unregister.
+        assert key not in global_cache._cache
         assert len(cache_module._pending_tasks) == 1
         await asyncio.gather(*list(cache_module._pending_tasks))
         await asyncio.sleep(0)
