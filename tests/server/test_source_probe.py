@@ -2,6 +2,8 @@ import gzip
 import importlib
 import json
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from unittest.mock import Mock
 
 import httpx
 import pytest
@@ -28,6 +30,7 @@ from gpustack.schemas.runner_source import (
     InferenceRunnerSource,
     RunnerOverrideEntry,
 )
+from gpustack.server import catalog
 from gpustack.server.sources import probe
 from gpustack.server.sources import routes as sources_routes
 from gpustack.schemas.source import SourceContent, SourceTypeEnum
@@ -218,7 +221,7 @@ def release_build(monkeypatch):
 
 @pytest.fixture
 def bootstrap_env():
-    """Set GPUSTACK_BOOTSTRAP_WITH_EMBEDDED_SOURCES to a raw value (``None``
+    """Set a source environment variable to a raw value (``None``
     unsets it) and re-parse ``envs``, restored for the next test.
 
     Its own context, so restoring the variable before the final re-parse does
@@ -226,8 +229,7 @@ def bootstrap_env():
 
     with pytest.MonkeyPatch.context() as mp:
 
-        def set_raw(raw):
-            name = "GPUSTACK_BOOTSTRAP_WITH_EMBEDDED_SOURCES"
+        def set_raw(raw, name="GPUSTACK_BOOTSTRAP_WITH_EMBEDDED_SOURCES"):
             if raw is None:
                 mp.delenv(name, raising=False)
             else:
@@ -257,6 +259,55 @@ def mirror(monkeypatch):
         probe, "get_builtin_model_catalog_file", lambda: "model-catalog.yaml"
     )
     return fake
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "source, expected",
+    [
+        ("huggingface", "model-catalog.yaml"),
+        (" ModelScope ", "model-catalog-modelscope.yaml"),
+        ("model_scope", "model-catalog-modelscope.yaml"),
+    ],
+)
+async def test_catalog_source_selects_packaged_and_official_files_without_probes(
+    monkeypatch, bootstrap_env, source, expected
+):
+    bootstrap_env(source, "GPUSTACK_MODEL_CATALOG_SOURCE")
+    check = Mock(return_value=False)
+    monkeypatch.setattr(catalog, "can_access", check)
+    path = Path(catalog.get_builtin_model_catalog_file())
+    assert path.is_file() and path.name == expected
+    kind = next(kind for kind in probe.OFFICIAL_KINDS if kind.name == "catalog")
+    assert await probe.official_filename(kind) == expected
+    check.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "source, reachable, expected",
+    [
+        ("auto", [True], "model-catalog.yaml"),
+        ("", [False, True], "model-catalog-modelscope.yaml"),
+        (None, [False, False], "model-catalog.yaml"),
+        ("invalid", [False, True], "model-catalog-modelscope.yaml"),
+    ],
+)
+def test_automatic_catalog_source(
+    monkeypatch, bootstrap_env, caplog, source, reachable, expected
+):
+    bootstrap_env(source, "GPUSTACK_MODEL_CATALOG_SOURCE")
+    check = Mock(side_effect=reachable)
+    monkeypatch.setattr(catalog, "can_access", check)
+    assert Path(catalog.get_builtin_model_catalog_file()).name == expected
+    assert check.call_count == len(reachable)
+    assert ("GPUSTACK_MODEL_CATALOG_SOURCE" in caplog.text) == (source == "invalid")
+
+
+def test_explicit_catalog_file_takes_precedence(bootstrap_env, tmp_path):
+    bootstrap_env("modelscope", "GPUSTACK_MODEL_CATALOG_SOURCE")
+    path = tmp_path / "catalog.yaml"
+    path.write_text(_catalog("custom"))
+    assert catalog.read_builtin_catalog_text(str(path)) == path.read_text()
 
 
 @pytest_asyncio.fixture
