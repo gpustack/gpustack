@@ -3570,12 +3570,13 @@ async def test_managed_recovery_prepares_files_for_the_adopted_spec(
     )
     create_file = AsyncMock()
     monkeypatch.setattr(ModelFile, 'create', create_file)
+    workers = {wid: Worker(id=wid) for wid in (1, 2)}
     primary_files = await controllers.get_or_create_model_files_for_instance(
-        ctx.session, ctx.instance
+        ctx.session, ctx.instance, workers=workers
     )
     if draft_source:
         draft_files = await controllers.get_or_create_model_files_for_instance(
-            ctx.session, ctx.instance, is_draft_model=True
+            ctx.session, ctx.instance, workers=workers, is_draft_model=True
         )
     create_file.assert_not_awaited()
     set_committed_value(ctx.instance, 'model_files', primary_files)
@@ -3690,6 +3691,11 @@ async def test_recovery_serializes_with_inflight_file_preparation(
         await resume_lookup.wait()
         return files
 
+    monkeypatch.setattr(
+        controllers.Worker,
+        'all_by_ids',
+        AsyncMock(return_value=[controllers.Worker(id=wid) for wid in (1, 2)]),
+    )
     monkeypatch.setattr(ModelInstance, 'one_by_id', AsyncMock(side_effect=load))
     monkeypatch.setattr(
         ModelInstance, 'one_by_id_with_model_files', AsyncMock(side_effect=load_files)

@@ -9,7 +9,7 @@ import contextlib
 from datetime import datetime, timezone
 from types import SimpleNamespace
 from typing import Optional
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import ANY, AsyncMock, MagicMock, patch
 
 import pytest
 from sqlalchemy.orm.attributes import set_committed_value
@@ -26,6 +26,7 @@ from gpustack.schemas.models import (
     SourceEnum,
 )
 from gpustack.schemas.pd_modes import PDPeerStyleEnum
+from gpustack.schemas.workers import Worker
 from gpustack.server import controllers
 from gpustack.server.controllers import (
     _first_resolved_path,
@@ -146,11 +147,10 @@ async def test_lora_acquisition_skips_base_model_source(
     monkeypatch.setattr(ModelFile, "all_by_field", lookup)
     monkeypatch.setattr(ModelFile, "update", update)
     monkeypatch.setattr(ModelFile, "create", create)
-    monkeypatch.setattr(controllers, "_get_worker_tenant_scopes", AsyncMock())
 
     assert (
         await controllers.get_or_create_lora_model_files_for_instance(
-            MagicMock(), instance, model, []
+            MagicMock(), instance, model, [], workers={1: Worker(id=1)}
         )
         == []
     )
@@ -184,11 +184,14 @@ async def test_lora_acquisition_persists_flag_with_matching_base_descriptor(
     update = AsyncMock()
     monkeypatch.setattr(ModelFile, "all_by_field", AsyncMock(return_value=[file]))
     monkeypatch.setattr(ModelFile, "update", update)
-    monkeypatch.setattr(controllers, "_get_worker_tenant_scopes", AsyncMock())
     instance.distributed_servers = None
 
     result = await controllers.get_or_create_lora_model_files_for_instance(
-        session, instance, model, []
+        session,
+        instance,
+        model,
+        [],
+        workers={MAIN_WORKER_ID: Worker(id=MAIN_WORKER_ID)},
     )
 
     assert result == [file]
@@ -325,7 +328,9 @@ async def test_local_base_file_keeps_primary_role_when_preparing_loras(
         ModelInstance, "one_by_id_with_model_files", AsyncMock(return_value=instance)
     )
     monkeypatch.setattr(Model, "one_by_id", AsyncMock(return_value=model))
-    monkeypatch.setattr(controllers, "_get_worker_tenant_scopes", AsyncMock())
+    monkeypatch.setattr(
+        Worker, "all_by_ids", AsyncMock(return_value=[Worker(id=MAIN_WORKER_ID)])
+    )
     monkeypatch.setattr(controllers, "_link_instance_primary_model_files", link)
     update_instance = AsyncMock()
     monkeypatch.setattr(controllers.ModelInstanceService, "update", update_instance)
@@ -417,7 +422,7 @@ async def test_standalone_sglang_without_tokenizer_detaches_old_model_files(
     service.update = AsyncMock()
     monkeypatch.setattr(ModelInstance, 'one_by_id', AsyncMock(return_value=instance))
     monkeypatch.setattr(Model, 'one_by_id', AsyncMock(return_value=model))
-    monkeypatch.setattr(controllers.Worker, 'one_by_id', AsyncMock(return_value=None))
+    monkeypatch.setattr(Worker, 'all_by_ids', AsyncMock(return_value=[Worker(id=1)]))
     monkeypatch.setattr(
         controllers, 'load_pd_execution_model', AsyncMock(return_value=frozen)
     )
@@ -493,14 +498,19 @@ async def test_standalone_sglang_tokenizer_uses_only_required_files(
     monkeypatch.setattr(ModelInstance, "one_by_id", AsyncMock(return_value=instance))
     monkeypatch.setattr(Model, "one_by_id", AsyncMock(return_value=model))
     monkeypatch.setattr(
-        controllers.Worker,
-        "one_by_id",
+        Worker,
+        "all_by_ids",
         AsyncMock(
-            return_value=SimpleNamespace(
-                status=SimpleNamespace(
-                    pd_execution_features=["sglang_tokenizer_only"] if supported else []
+            return_value=[
+                Worker(
+                    id=1,
+                    status=SimpleNamespace(
+                        pd_execution_features=(
+                            ["sglang_tokenizer_only"] if supported else []
+                        )
+                    ),
                 )
-            )
+            ]
         ),
     )
     monkeypatch.setattr(
@@ -517,8 +527,8 @@ async def test_standalone_sglang_tokenizer_uses_only_required_files(
 
     if not supported:
         assert acquire.await_count == 2
-        acquire.assert_any_await(session, instance)
-        acquire.assert_any_await(session, instance, is_draft_model=True)
+        acquire.assert_any_await(session, instance, workers=ANY)
+        acquire.assert_any_await(session, instance, workers=ANY, is_draft_model=True)
         lora.assert_awaited_once()
         return
 
@@ -531,7 +541,9 @@ async def test_standalone_sglang_tokenizer_uses_only_required_files(
         assert instance.state == ModelInstanceStateEnum.STARTING
         acquire.assert_not_awaited()
     else:
-        acquire.assert_awaited_once_with(session, instance, tokenizer_only=True)
+        acquire.assert_awaited_once_with(
+            session, instance, workers=ANY, tokenizer_only=True
+        )
 
 
 def test_model_file_watch_preserves_the_tokenizer_only_marker():
@@ -587,16 +599,14 @@ async def test_tokenizer_files_do_not_reuse_a_full_model_or_follow_subordinates(
 
     monkeypatch.setattr(ModelFile, "create", create)
     monkeypatch.setattr(ModelFile, "all_by_field", read)
-    monkeypatch.setattr(
-        controllers,
-        "_get_worker_tenant_scopes",
-        AsyncMock(return_value={MAIN_WORKER_ID: (5, 6)}),
-    )
+    workers = {
+        MAIN_WORKER_ID: Worker(id=MAIN_WORKER_ID, cluster_id=5, owner_principal_id=6)
+    }
     selected = await controllers.get_or_create_model_files_for_instance(
-        session, instance, tokenizer_only=True
+        session, instance, workers=workers, tokenizer_only=True
     )
     reused = await controllers.get_or_create_model_files_for_instance(
-        session, instance, tokenizer_only=True
+        session, instance, workers=workers, tokenizer_only=True
     )
 
     assert selected == reused == created
@@ -972,6 +982,74 @@ async def test_file_event_rechecks_association_after_managed_recovery(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "case", ["missing-main", "deleted-peer", "reassigned-peer", "live"]
+)
+async def test_file_acquisition_requires_current_locked_workers(monkeypatch, case):
+    instance = _distributed_instance(0)
+    instance.state = ModelInstanceStateEnum.INITIALIZING
+    instance.source = SourceEnum.HUGGING_FACE
+    instance.huggingface_repo_id = "org/base"
+    instance.model_files = []
+    instance.draft_model_source = ModelSource(
+        source=SourceEnum.HUGGING_FACE, huggingface_repo_id="org/draft"
+    )
+    model = new_model(1, "base", huggingface_repo_id="org/base")
+    model.lora_list = [LoraListEntry(lora_name="adapter", lora_repo_name="org/adapter")]
+    # A model on shared infrastructure can belong to a different organization.
+    model.owner_principal_id = instance.owner_principal_id = 42
+    event = instance.model_copy(deep=True)
+    workers = [
+        Worker(id=wid, cluster_id=5, owner_principal_id=6)
+        for wid in (MAIN_WORKER_ID, SUB_WORKER_ID)
+    ]
+    if case == "missing-main":
+        workers.pop(0)
+    elif case == "deleted-peer":
+        workers[1].deleted_at = datetime.now(timezone.utc)
+    elif case == "reassigned-peer":
+        instance.distributed_servers.subordinate_workers[0].worker_id = 3
+
+    session = MagicMock(commit=AsyncMock())
+    locks = MagicMock()
+    locks.workers = AsyncMock(return_value=workers)
+    locks.instance = AsyncMock(return_value=instance)
+    create = AsyncMock(return_value=None)
+    monkeypatch.setattr(Worker, "all_by_ids", locks.workers)
+    monkeypatch.setattr(Worker, "all_by_fields", AsyncMock(return_value=workers))
+    monkeypatch.setattr(ModelInstance, "one_by_id", locks.instance)
+    monkeypatch.setattr(Model, "one_by_id", AsyncMock(return_value=model))
+    monkeypatch.setattr(ModelFile, "all_by_field", AsyncMock(return_value=[]))
+    monkeypatch.setattr(ModelFile, "create", create)
+    monkeypatch.setattr(controllers, "sync_instance_files_state", AsyncMock())
+
+    await ensure_instance_model_file(session, event)
+
+    if case != "live":
+        create.assert_not_awaited()
+        session.commit.assert_not_awaited()
+        return
+    assert [call[0] for call in locks.mock_calls] == ["workers", "instance"]
+    locks.workers.assert_awaited_once_with(
+        session, {MAIN_WORKER_ID, SUB_WORKER_ID}, for_update=True, refresh=True
+    )
+    assert {
+        (
+            file.worker_id,
+            file.huggingface_repo_id,
+            file.cluster_id,
+            file.owner_principal_id,
+        )
+        for file in (call.args[1] for call in create.await_args_list)
+    } == {
+        (wid, repo, 5, 6)
+        for wid in (MAIN_WORKER_ID, SUB_WORKER_ID)
+        for repo in ("org/base", "org/draft", "org/adapter")
+    }
+    session.commit.assert_awaited_once()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('retired', [False, True])
 async def test_file_preparation_checks_generation_under_lock(monkeypatch, retired):
     from gpustack.server import controllers
@@ -981,6 +1059,9 @@ async def test_file_preparation_checks_generation_under_lock(monkeypatch, retire
     event = instance.model_copy(deep=True)
     if retired:
         instance.restart_count = (instance.restart_count or 0) + 1
+    monkeypatch.setattr(
+        Worker, "all_by_ids", AsyncMock(return_value=[Worker(id=1), Worker(id=2)])
+    )
     load = AsyncMock(return_value=instance)
     monkeypatch.setattr(ModelInstance, 'one_by_id', load)
     monkeypatch.setattr(Model, 'one_by_id', AsyncMock(return_value=None))

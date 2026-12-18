@@ -1,7 +1,7 @@
 """Model file acquisition for catalog CPU Routers of every family."""
 
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import ANY, AsyncMock, MagicMock
 
 import pytest
 
@@ -32,11 +32,14 @@ def _patch(monkeypatch, instance, needs, features):
     )
     monkeypatch.setattr(
         controllers.Worker,
-        'one_by_id',
+        'all_by_ids',
         AsyncMock(
-            return_value=SimpleNamespace(
-                status=SimpleNamespace(pd_execution_features=features)
-            )
+            return_value=[
+                controllers.Worker(
+                    id=instance.worker_id,
+                    status=SimpleNamespace(pd_execution_features=features),
+                )
+            ]
         ),
     )
     monkeypatch.setattr(
@@ -86,9 +89,11 @@ async def test_router_reading_a_tokenizer_never_acquires_weights_when_supported(
     await controllers.ensure_instance_model_file(session, instance)
 
     if supported:
-        acquire.assert_awaited_once_with(session, instance, tokenizer_only=True)
+        acquire.assert_awaited_once_with(
+            session, instance, workers=ANY, tokenizer_only=True
+        )
     else:
-        acquire.assert_any_await(session, instance)
+        acquire.assert_any_await(session, instance, workers=ANY)
 
 
 @pytest.mark.asyncio
@@ -99,5 +104,5 @@ async def test_engine_image_router_keeps_full_acquisition(monkeypatch):
 
     await controllers.ensure_instance_model_file(session, instance)
 
-    acquire.assert_any_await(session, instance)
+    acquire.assert_any_await(session, instance, workers=ANY)
     assert all('tokenizer_only' not in call.kwargs for call in acquire.await_args_list)
