@@ -138,7 +138,10 @@ class WorkerSyncer:
                 ):
                     changed.append(worker)
                     state_to_worker_name[worker.state].append(worker.name)
-            await WorkerService(session).batch_update(changed)
+            # Fleet-wide state flips (e.g. restart or partition heal) can update
+            # hundreds of workers in one tick; skip per-worker coordinator
+            # broadcasts and rely on WorkerService.get_by_id's 15s TTL in HA.
+            await WorkerService(session).batch_update(changed, sync_coordinator=False)
 
         for state, worker_names in state_to_worker_name.items():
             if worker_names:
