@@ -1107,3 +1107,68 @@ async def test_model_usage_middleware_flushes_start_before_pathsend(monkeypatch)
         "http.response.pathsend",
     ]
     collect.assert_awaited_once()
+
+
+def _chat_chunk_line(content, *, finish_reason=None, usage=None):
+    chunk = {
+        "id": "chatcmpl-1",
+        "object": "chat.completion.chunk",
+        "created": 1,
+        "model": "m",
+        "choices": [
+            {
+                "index": 0,
+                "delta": {"content": content},
+                "finish_reason": finish_reason,
+            }
+        ],
+    }
+    if usage is not None:
+        chunk["usage"] = usage
+    return f"data: {json.dumps(chunk)}\n\n".encode()
+
+
+async def _process_chat_chunk(raw):
+    from datetime import datetime, timezone
+
+    from openai.types.chat import ChatCompletionChunk
+
+    from gpustack.schemas.model_usage import OperationEnum
+
+    request = SimpleNamespace(
+        state=SimpleNamespace(start_time=datetime.now(timezone.utc))
+    )
+    out = b"".join(
+        [
+            part
+            async for part in middlewares.process_chunk(
+                raw, request, ChatCompletionChunk, OperationEnum.CHAT_COMPLETION
+            )
+        ]
+    )
+    return request, out
+
+
+@pytest.mark.asyncio
+async def test_stream_chunk_quoting_done_sentinel_is_forwarded():
+    raw = _chat_chunk_line("The stream ends with `data: [DONE]`.")
+
+    request, out = await _process_chat_chunk(raw)
+
+    assert out == raw
+    assert not getattr(request.state, "stream_done", False)
+
+
+@pytest.mark.asyncio
+async def test_stream_usage_chunk_quoting_data_field_is_recorded(monkeypatch):
+    record = AsyncMock()
+    monkeypatch.setattr(middlewares, "record_model_usage", record)
+    usage = {"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5}
+    raw = _chat_chunk_line("prefix data: suffix", finish_reason="stop", usage=usage)
+
+    _, out = await _process_chat_chunk(raw)
+
+    record.assert_awaited_once()
+    assert record.await_args.args[1].total_tokens == 5
+    payload = json.loads(out.decode().removeprefix("data: "))
+    assert payload["choices"][0]["delta"]["content"] == "prefix data: suffix"
