@@ -625,6 +625,81 @@ class TestRenderTargetGroups:
         assert "groups" not in candidates[0]
 
 
+class _LiveFilterApi:
+    """istio networking API answering the staging probe with a filter in
+    the given shape: absent (404), plain, or a redirect typed by its
+    predicate input, carrying the published valve and pool annotation."""
+
+    def __init__(self, state, valve=0, provider=None):
+        self.state = state
+        self.valve = valve
+        # provider=None leaves the pool annotation off entirely: the
+        # pre-annotation reading of an upgraded cluster.
+        self.provider = provider
+
+    async def get_envoyfilter(self, namespace, name):
+        from kubernetes_asyncio.client import ApiException
+
+        if self.state == "absent":
+            raise ApiException(status=404, reason="gone")
+        metadata = {}
+        if self.provider is not None:
+            metadata["annotations"] = {
+                "gpustack.ai/lb-pool": "provider" if self.provider else "instances"
+            }
+        if self.state == "plain":
+            # cluster_header patch only: no custom_response yet.
+            return {
+                "metadata": metadata,
+                "spec": {
+                    "configPatches": [
+                        {"patch": {"value": {"route": {"cluster_header": "x"}}}}
+                    ]
+                },
+            }
+        # A live redirect patch, typed by its trigger: the exact code
+        # rides HttpResponseStatusCodeMatchInput, the classes ride the
+        # Class input -- the probe classifies on these, and reads the
+        # published valve off the redirect policy.
+        input_type = (
+            "HttpResponseStatusCodeMatchInput"
+            if self.state == "redirect503"
+            else "HttpResponseStatusCodeClassMatchInput"
+        )
+        return {
+            "metadata": metadata,
+            "spec": {
+                "configPatches": [
+                    {"patch": {"value": {"route": {"cluster_header": "x"}}}},
+                    {
+                        "patch": {
+                            "value": {
+                                "typed_per_filter_config": {
+                                    "envoy.filters.http.custom_response": {
+                                        "@type": input_type,
+                                        "value": {
+                                            "custom_response_matcher": {
+                                                "on_match": {
+                                                    "action": {
+                                                        "value": {
+                                                            "max_internal_redirects": (
+                                                                self.valve
+                                                            )
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        },
+                                    }
+                                }
+                            }
+                        }
+                    },
+                ]
+            },
+        }
+
+
 class TestSyncModelRouteLb:
     """The LB matchRule is declared on the collector, not written
     directly: one declaration for the shared CR (upsert when candidates
@@ -640,6 +715,8 @@ class TestSyncModelRouteLb:
         targets=None,
         fresh=None,
         filter_state="absent",
+        filter_valve=0,
+        filter_provider=None,
     ) -> None:
         import asyncio
 
@@ -715,6 +792,7 @@ class TestSyncModelRouteLb:
             max_internal_redirects=None,
             reselect=True,
             reentry_status_codes=None,
+            pool_has_provider=False,
         ):
             write_order.append("filter")
             envoy_filter_present.append(
@@ -725,51 +803,6 @@ class TestSyncModelRouteLb:
                     reentry_status_codes,
                 )
             )
-
-        class _Api:
-            def __init__(self, state):
-                self.state = state
-
-            async def get_envoyfilter(self, namespace, name):
-                if self.state == "absent":
-                    from kubernetes_asyncio.client import ApiException
-
-                    raise ApiException(status=404, reason="gone")
-                if self.state == "plain":
-                    # cluster_header patch only: no custom_response yet.
-                    return {
-                        "spec": {
-                            "configPatches": [
-                                {"patch": {"value": {"route": {"cluster_header": "x"}}}}
-                            ]
-                        }
-                    }
-                # A live redirect patch, typed by its trigger: the exact
-                # code rides HttpResponseStatusCodeMatchInput, the classes
-                # ride the Class input -- the probe classifies on these.
-                input_type = (
-                    "HttpResponseStatusCodeMatchInput"
-                    if self.state == "redirect503"
-                    else "HttpResponseStatusCodeClassMatchInput"
-                )
-                return {
-                    "spec": {
-                        "configPatches": [
-                            {"patch": {"value": {"route": {"cluster_header": "x"}}}},
-                            {
-                                "patch": {
-                                    "value": {
-                                        "typed_per_filter_config": {
-                                            "envoy.filters.http.custom_response": {
-                                                "@type": input_type
-                                            }
-                                        }
-                                    }
-                                }
-                            },
-                        ]
-                    }
-                }
 
         monkeypatch.setattr(rec.ModelRoute, "one_by_id", classmethod(fake_one_by_id))
         monkeypatch.setattr(
@@ -794,7 +827,9 @@ class TestSyncModelRouteLb:
                 cfg=_Cfg(),
                 session=None,
                 collector=collector,
-                istio_networking_api=_Api(filter_state),
+                istio_networking_api=_LiveFilterApi(
+                    filter_state, filter_valve, filter_provider
+                ),
                 model_route=route,
                 ingress_name="ai-route-route-1.internal",
                 event_is_delete=delete,
@@ -955,6 +990,81 @@ class TestSyncModelRouteLb:
             rendered=True,
             candidates=one,
             filter_state="redirectclass",
+        )
+        assert self.write_order == ["filter", "flush"]
+
+    def test_published_provider_pool_blocks_the_plain_staging(self, monkeypatch):
+        # A route whose LIVE rule still carries a provider (its filter
+        # annotation says so) must not get the narrow trigger staged: the
+        # old zero-budget rule would answer the provider's genuine 503s
+        # (load-sheds with Retry-After) with no_candidate until the new
+        # rule lands. Rule-first, the window costs only the transient
+        # visible 503 that predated this change.
+        four = [{"cluster": f"c{i}", "targetId": "1"} for i in range(1, 5)]
+        self._run(
+            monkeypatch,
+            rendered=True,
+            candidates=four,
+            filter_state="plain",
+            filter_provider=True,
+        )
+        assert self.write_order == ["flush", "filter"]
+        # The same live state with the instances annotation -- or with no
+        # annotation at all (a pre-upgrade cluster, read instances-only) --
+        # stages.
+        self._run(
+            monkeypatch,
+            rendered=True,
+            candidates=four,
+            filter_state="plain",
+            filter_provider=False,
+        )
+        assert self.write_order == ["filter", "flush"]
+        self._run(monkeypatch, rendered=True, candidates=four, filter_state="plain")
+        assert self.write_order == ["filter", "flush"]
+
+    def test_valve_growth_runs_ahead_of_the_larger_pool(self, monkeypatch):
+        # 2 -> 6 clusters on a draining route: publishing maxReselections=5
+        # while the live valve still caps at 3 surfaces 503s before the
+        # chain can reach the healthy fifth or sixth candidate, so the
+        # bigger valve lands first. An equal valve keeps rule-first.
+        six = [{"cluster": f"c{i}", "targetId": "1"} for i in range(1, 7)]
+        two = six[:2]
+        self._run(
+            monkeypatch,
+            rendered=True,
+            candidates=six,
+            filter_state="redirect503",
+            filter_valve=3,
+        )
+        assert self.write_order == ["filter", "flush"]
+        self._run(
+            monkeypatch,
+            rendered=True,
+            candidates=two,
+            filter_state="redirect503",
+            filter_valve=7,
+        )
+        assert self.write_order == ["flush", "filter"]
+
+    def test_provider_joining_a_draining_pool_withdraws_the_trigger_first(
+        self, monkeypatch
+    ):
+        # Adding a provider to an already-draining pool: the new rule
+        # turns re-selection off (provider pools keep the opt-in), and
+        # while it sits under the live 503 trigger the provider's genuine
+        # load-shed would drain into no_candidate. The redirect goes
+        # first; the window costs one transient visible 503 (the old
+        # behavior), never a masked one.
+        with_provider = [{"cluster": "c", "targetId": "1"}] + [
+            {"cluster": "p", "targetId": "2", "kind": "provider"}
+        ]
+        self._run(
+            monkeypatch,
+            rendered=True,
+            candidates=with_provider,
+            filter_state="redirect503",
+            filter_valve=3,
         )
         assert self.write_order == ["filter", "flush"]
 
@@ -1288,6 +1398,59 @@ class TestEnvoyFilter:
         assert cluster_patch.patch.value == {
             "route": {"cluster_header": "x-higress-target-cluster"}
         }
+
+
+class TestStageFilterFirstMatrix:
+    """The ordering matrix as a pure function: the live filter's trigger,
+    published valve and published pool composition against the new state's
+    trigger, valve and composition."""
+
+    def _live(self, trigger, valve=0, provider=False):
+        from gpustack.routes.plugins.lb.reconciler import _LiveFilter
+
+        return _LiveFilter(trigger, valve, provider)
+
+    def _stage(self, live, new_trigger, new_valve=0, new_has_provider=False):
+        from gpustack.routes.plugins.lb.reconciler import _stage_filter_first
+
+        return _stage_filter_first(live, new_trigger, new_valve, new_has_provider)
+
+    def test_absent_never_stages(self):
+        # The initial switch: candidates must precede cluster_header.
+        live = self._live("absent")
+        for trigger in ("none", "503", "class"):
+            assert self._stage(live, trigger, new_valve=9) is False
+
+    def test_wide_install_never_stages(self):
+        for trigger in ("absent", "plain", "redirect503", "redirectclass"):
+            live = self._live(trigger, provider=trigger == "plain")
+            assert self._stage(live, "class", new_valve=9) is False
+
+    def test_narrow_install_matrix(self):
+        # plain: stage unless the published pool carried a provider.
+        assert self._stage(self._live("plain"), "503", 9) is True
+        assert self._stage(self._live("plain", provider=True), "503", 9) is False
+        # class -> 503: withdraw the wide trigger before the rule.
+        assert self._stage(self._live("redirectclass"), "503", 5) is True
+        # 503 -> 503: only valve growth runs ahead.
+        assert self._stage(self._live("redirect503", valve=3), "503", 5) is True
+        assert self._stage(self._live("redirect503", valve=5), "503", 5) is False
+        assert self._stage(self._live("redirect503", valve=7), "503", 5) is False
+
+    def test_withdrawal_matrix(self):
+        # Wide coverage is withdrawn before the rule whatever the new pool.
+        assert self._stage(self._live("redirectclass"), "none") is True
+        assert (
+            self._stage(self._live("redirectclass"), "none", new_has_provider=True)
+            is True
+        )
+        # Narrow coverage stays up while the pool contracts -- unless the
+        # new rule is provider-bearing, where the trigger must go first.
+        assert self._stage(self._live("redirect503"), "none") is False
+        assert (
+            self._stage(self._live("redirect503"), "none", new_has_provider=True)
+            is True
+        )
 
 
 class TestGatewayEntriesDegrade:
