@@ -1055,3 +1055,86 @@ def test_gateway_trace_config_preserves_forwarded_scheme_policy():
     )
     assert "x-forwarded-proto" not in route["internal_only_headers"]
     assert "baggage" not in route["internal_only_headers"]
+
+
+@pytest.mark.parametrize(
+    ("gateway_mode", "disable_usage_ingest", "expected"),
+    [
+        ("embedded", False, True),
+        ("embedded", True, False),
+        ("disabled", False, False),
+    ],
+)
+def test_usage_ingest_service_starts_only_beside_the_embedded_gateway(
+    tmp_path, gateway_mode, disable_usage_ingest, expected
+):
+    """The ingest service exists to receive the embedded gateway's reports on
+    its own core; nothing else has reports to send it."""
+    cfg = Config(
+        data_dir=str(tmp_path / "data"),
+        gateway_mode=gateway_mode,
+        disable_usage_ingest=disable_usage_ingest,
+        disable_builtin_observability=True,
+        usage_ingest_port=30081,
+    )
+
+    services = prerun.determine_enabled_services(cfg)
+
+    assert ("usage-ingest" in services) is expected
+    ports = prerun.ports_for_services(cfg)
+    assert (30081 in ports) is expected
+    if expected:
+        assert ports[30081] == "usage-ingest"
+
+
+def test_usage_ingest_port_conflicts_fail_prerun_like_any_other_service(tmp_path):
+    """The ingest port is checked with the other services' ports, so a
+    collision is a startup error rather than a restart loop in s6."""
+    cfg = Config(
+        data_dir=str(tmp_path / "data"),
+        gateway_mode="embedded",
+        disable_builtin_observability=True,
+        usage_ingest_port=15000,
+    )
+
+    with pytest.raises(Exception, match="Port conflict"):
+        prerun.ports_for_services(cfg)
+
+
+def test_usage_ingest_port_conflicting_with_api_port_is_rejected(tmp_path):
+    """The API port is assigned without a conflict check; the ingest port is
+    registered after it so that path still catches an overlap."""
+    cfg = Config(
+        data_dir=str(tmp_path / "data"),
+        gateway_mode="embedded",
+        disable_builtin_observability=True,
+        api_port=30081,
+        usage_ingest_port=30081,
+    )
+
+    with pytest.raises(Exception, match="30081 is already used by gpustack"):
+        prerun.ports_for_services(cfg)
+
+
+@pytest.mark.parametrize(
+    ("services", "expected"),
+    [
+        (["usage-ingest", "postgres"], True),
+        (["usage-ingest"], False),
+        (["postgres"], False),
+    ],
+)
+def test_usage_ingest_stops_before_bundled_postgres_only_when_both_run(
+    tmp_path, services, expected
+):
+    """s6 stops a service before its dependencies, so depending on PostgreSQL
+    keeps the database up for the last flush. With an external database the
+    dependency must be absent, or s6 would start the bundled one."""
+    s6_base = tmp_path / "s6-rc.d"
+    marker = s6_base / "usage-ingest" / "dependencies.d" / "postgres"
+    marker.parent.mkdir(parents=True)
+    marker.touch()
+
+    prerun.prepare_s6_overlay(services, [], s6_base)
+
+    assert marker.exists() is expected

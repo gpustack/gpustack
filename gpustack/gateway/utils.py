@@ -44,9 +44,12 @@ from gpustack.gateway.client.networking_istio_io_v1alpha3_api import (
     get_ingress_fallback_envoyfilter,
 )
 from gpustack.schemas.models import (
+    BackendEnum,
     Model,
     ModelInstance,
     ModelInstancePublic,
+    RoleNameEnum,
+    get_backend,
 )
 from gpustack.utils.model_instance_workers import (
     ModelInstanceEndpoint,
@@ -156,9 +159,57 @@ class ModelAIProxyGroup:
     # is settled per instance, so a deployment spread over mismatched images
     # has to answer once for all of them.
     native_anthropic_api: bool = False
+    # The inference engine behind the deployment as ai-proxy names it
+    # (``vllm`` / ``sglang``), or None when the deployment does not run
+    # exactly one engine the plugin knows. Resolved by
+    # ``model_ai_proxy_engine``.
+    engine: Optional[str] = None
 
     def provider_id(self) -> str:
         return model_ai_proxy_provider_id(self.model_id)
+
+
+# Built-in backends ai-proxy's ``engine`` setting names. Only the engines the
+# plugin accepts are listed: any other value is reported by the plugin and
+# treated as unset, so rendering one would buy a log line and nothing else.
+_ai_proxy_engines: Dict[str, str] = {
+    BackendEnum.VLLM.value.lower(): "vllm",
+    BackendEnum.SGLANG.value.lower(): "sglang",
+}
+# Roles that front the engine rather than run one: a router or KV conductor
+# carries its own backend, which says nothing about the engine it fronts.
+_ai_proxy_engine_fronting_roles = frozenset(
+    {RoleNameEnum.ROUTER.value, RoleNameEnum.KV_CONDUCTOR.value}
+)
+
+
+def model_ai_proxy_engine(model: Model) -> Optional[str]:
+    """The ai-proxy ``engine`` of a deployment.
+
+    Read from the backend each member *effectively* runs: the deployment's
+    own backend for a role-less deployment, and ``get_backend(model, role)``
+    per non-fronting role otherwise -- a role that names no backend inherits
+    the deployment's, and an unset one is the vLLM default the scheduler
+    places it with. The provider entry is per Model, so the answer has to
+    hold for every instance of it: members that end up on different engines
+    render nothing, as does anything the plugin does not know. The plugin
+    then applies nothing that needs the engine, where a guessed value would
+    normalise payloads to a dialect the engine does not speak.
+
+    Fronting roles (router, KV conductor) are skipped: they carry a backend
+    of their own that says nothing about the engine they front.
+    """
+    backends = set()
+    for role in model.roles or []:
+        if role.name not in _ai_proxy_engine_fronting_roles:
+            backends.add(get_backend(model, role))
+    if not backends:
+        backends.add(get_backend(model))
+    engines = {_ai_proxy_engines.get(backend.strip().lower()) for backend in backends}
+    if len(engines) != 1:
+        return None
+    (engine,) = engines
+    return engine
 
 
 @dataclass
@@ -1791,6 +1842,7 @@ async def ensure_fallback_filter(
     ingress_name: str,
     namespace: str,
     networking_istio_api: NetworkingIstioIoV1Alpha3Api,
+    fallback_status_codes: Optional[List[str]] = None,
 ):
     """Ensure the per-route fallback redirect EnvoyFilter of the legacy
     (non-LB) fallback path, named after the route itself.
@@ -1828,6 +1880,7 @@ async def ensure_fallback_filter(
         extra_req_headers={
             gpustack_fallback_path_header: f'%REQ({gpustack_original_path_header.upper()})%'
         },
+        fallback_status_codes=fallback_status_codes,
     )
     if existing_filter is None:
         await networking_istio_api.create_envoyfilter(
@@ -1852,16 +1905,15 @@ async def ensure_fallback_filter(
             )
 
 
-# Anthropic capabilities added on top of the openai provider's own defaults.
-# Keys are the plugin's ``ApiName`` strings and their spelling is load-bearing:
-# ai-proxy matches them verbatim and drops keys it does not recognize without
-# complaining. Declaring them is what stops it converting an inbound
-# /v1/messages; the openai provider keeps its full default set either way,
-# which is why this is a top-up rather than a provider-type swap.
-_ai_proxy_anthropic_capabilities: Dict[str, str] = {
-    "anthropic/v1/messages": "/v1/messages",
-    "anthropic/v1/messages/count_tokens": "/v1/messages/count_tokens",
-}
+# The ai-proxy provider type GPUStack renders for its own model deployments.
+# The plugin ships it from 2.0.3-patched7 (gpustack-higress-plugins 0.6.0);
+# an older plugin treats an unknown type as a config error, so the wasm module
+# and this value move together with the package pin.
+ai_proxy_model_provider_type = "gpustack-model"
+
+# Protocol families the plugin's ``upstreamProtocols`` names.
+_ai_proxy_protocol_openai = "openai"
+_ai_proxy_protocol_anthropic = "anthropic"
 
 
 # Manifest name, which is also the ``gateway_plugin`` key -- the same name
@@ -2063,37 +2115,53 @@ def ai_proxy_model_provider_config(
     id: str,
     api_tokens: Optional[List[str]] = None,
     native_anthropic_api: bool = False,
+    engine: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Build an openai-type provider entry for a self-hosted upstream.
+    """Build the ``gpustack-model`` provider entry for a self-hosted upstream.
 
     ``api_tokens`` makes ai-proxy hold the upstream credential statically:
-    ``apiTokens`` has the highest priority in its openai provider, so the
-    credential no longer has to be injected per request by ``/token-auth``.
-    Left empty, ai-proxy falls back to reading the inbound ``Authorization``
-    header, which is the pre-existing behavior.
+    ``apiTokens`` has the highest priority in the provider, so the credential
+    no longer has to be injected per request by ``/token-auth``. Left empty,
+    ai-proxy falls back to reading the inbound ``Authorization`` header.
 
-    ``native_anthropic_api`` adds the Anthropic surfaces to ``capabilities``.
-    The provider type stays ``openai`` either way: it carries the widest default
-    capability set of any provider and never rejects an API it has no capability
-    for, where the ``vllm`` provider would trade ~20 of those defaults for two
-    and turn every unlisted API into a gateway error. A top-up on ``openai`` is
-    strictly additive; a type swap is not. Decision deployments ride the same
-    entry: ``/v1/systemone`` is a path the plugin does not recognize, and an
-    unrecognized path passes through untouched (headers included) — the model
-    name mapping upstream of ai-proxy already settled the route-name to
-    served-name translation.
+    ``upstreamProtocols`` lists the protocol families the engine serves
+    natively, and is always written: with the field absent the plugin loads
+    both families, and a deployment whose engine has no ``/v1/messages`` route
+    would have its Claude requests passed through to it. An inbound request
+    in a family the entry does not list is translated instead (Claude to
+    OpenAI chat, or the reverse), so ``native_anthropic_api`` adds
+    ``anthropic`` to the list rather than topping up ``capabilities``.
+
+    Decision deployments ride the same entry: ``/v1/systemone`` is in the
+    type's own capability set, and its model mapping is settled upstream of
+    ai-proxy.
+
+    ``engine`` (``vllm`` / ``sglang``) is the key for what follows from the
+    engine itself -- the payload dialect of multimodal embeddings and rerank
+    bodies, and the request-priority direction. Omitted when the deployment
+    does not run a single engine the plugin knows.
     """
-    return ai_proxy_types.AIProxyDefaultConfig(
+    dumped = ai_proxy_types.AIProxyDefaultConfig(
         type=ModelProviderTypeEnum.OPENAI,
         id=id,
         apiTokens=api_tokens or None,
-        capabilities=_ai_proxy_anthropic_capabilities if native_anthropic_api else None,
+        upstreamProtocols=(
+            [_ai_proxy_protocol_openai, _ai_proxy_protocol_anthropic]
+            if native_anthropic_api
+            else [_ai_proxy_protocol_openai]
+        ),
+        engine=engine,
         failover=ai_proxy_types.FailoverConfig(enabled=False),
         retryOnFailure=ai_proxy_types.EnableState(enabled=False),
         # ``exclude_unset`` keeps the nested configs down to the flags set here,
-        # matching the entries already in the CR; ``apiTokens`` is omitted by
-        # ``exclude_none`` alone.
+        # matching the entries already in the CR; ``apiTokens`` and ``engine``
+        # are omitted by ``exclude_none`` alone.
     ).model_dump(exclude_none=True, exclude_unset=True)
+    # ModelProviderTypeEnum has no value for the plugin's own type: it is the
+    # discriminator of user-created providers, which this is not. Assigned
+    # over the existing key so the entry keeps its key order.
+    dumped["type"] = ai_proxy_model_provider_type
+    return dumped
 
 
 def model_ai_proxy_plugin_spec(
@@ -2119,6 +2187,7 @@ def model_ai_proxy_plugin_spec(
                 provider_id,
                 api_tokens=group.api_tokens,
                 native_anthropic_api=group.native_anthropic_api,
+                engine=group.engine,
             )
         )
         match_rules.append(

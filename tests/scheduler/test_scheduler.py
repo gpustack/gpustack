@@ -814,18 +814,61 @@ async def test_selector_preserves_required_metadata_errors(
 
 
 @pytest.mark.parametrize(
-    "categories,parameters,command",
+    "categories,parameters,command,expected,width",
     [
-        ([CategoryEnum.LLM], ["--omni"], None),
-        ([CategoryEnum.LLM], [], "{{model_path}} --omni"),
-        ([CategoryEnum.LLM, CategoryEnum.IMAGE], [], None),
-        ([CategoryEnum.EMBEDDING], [], None),
-        ([CategoryEnum.RERANKER], [], None),
-        ([CategoryEnum.SPEECH_TO_TEXT], [], None),
+        (
+            [CategoryEnum.LLM],
+            ["--omni"],
+            None,
+            scheduler.VLLMOmniResourceFitSelector,
+            2,
+        ),
+        (
+            [CategoryEnum.LLM],
+            [],
+            "{{model_path}} --omni",
+            scheduler.CustomBackendResourceFitSelector,
+            None,
+        ),
+        (
+            [CategoryEnum.LLM, CategoryEnum.IMAGE],
+            [],
+            None,
+            scheduler.VLLMOmniResourceFitSelector,
+            2,
+        ),
+        (
+            [CategoryEnum.LLM],
+            [],
+            None,
+            scheduler.VLLMResourceFitSelector,
+            2,
+        ),
+        (
+            [CategoryEnum.EMBEDDING],
+            [],
+            None,
+            scheduler.CustomBackendResourceFitSelector,
+            None,
+        ),
+        (
+            [CategoryEnum.RERANKER],
+            [],
+            None,
+            scheduler.CustomBackendResourceFitSelector,
+            None,
+        ),
+        (
+            [CategoryEnum.SPEECH_TO_TEXT],
+            [],
+            None,
+            scheduler.CustomBackendResourceFitSelector,
+            None,
+        ),
     ],
 )
-def test_implicit_backend_keeps_omni_and_non_llm_dispatch(
-    config, categories, parameters, command
+def test_omitted_backend_uses_engine_selector_for_supported_vllm_models(
+    config, categories, parameters, command, expected, width
 ):
     model = make_model(
         categories=categories,
@@ -835,8 +878,9 @@ def test_implicit_backend_keeps_omni_and_non_llm_dispatch(
     selector = scheduler.build_candidate_selector(
         config, model, [], resource_view=ResourceView([])
     )
-    assert type(selector) is scheduler.CustomBackendResourceFitSelector
-    assert scheduler.model_gpus_per_replica(model) is None
+    assert type(selector) is expected
+    assert scheduler.model_gpus_per_replica(model) == width
+    assert model.backend is None
 
 
 @pytest.mark.parametrize(

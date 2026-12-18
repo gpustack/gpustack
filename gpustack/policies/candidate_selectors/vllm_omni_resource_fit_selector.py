@@ -12,15 +12,13 @@ from gpustack.policies.candidate_selectors.base_candidate_selector import (
 from gpustack.policies.candidate_selectors.custom_backend_resource_fit_selector import (
     CustomBackendResourceFitSelector,
 )
-from gpustack.policies.candidate_selectors.vllm_resource_fit_selector import (
-    VLLMResourceFitSelector,
-)
 from gpustack.policies.event_recorder.recorder import EventLevelEnum
 from gpustack.policies.omni_profiles import (
     OmniProfileEntry,
     ResolvedOmniMemoryPlan,
     has_unmodeled_omni_config,
     match_omni_profile,
+    parse_explicit_omni_parallelism,
     resolve_omni_memory_plan,
     resolve_omni_platform,
     resolve_worker_omni_platform,
@@ -46,7 +44,6 @@ from gpustack.schemas.models import (
 from gpustack.schemas.workers import Worker
 from gpustack.utils.inference_backend import ScopedBackendFamilies
 from gpustack.utils.unit import byte_to_gib
-from gpustack.utils.vllm_topology import parse_user_parallelism
 
 logger = logging.getLogger(__name__)
 
@@ -94,27 +91,17 @@ class VLLMOmniResourceFitSelector(CustomBackendResourceFitSelector):
             resource_view=resource_view,
         )
         declared_args = self._declared_arguments()
-        world_size, _ = VLLMResourceFitSelector.get_world_size_from_backend_parameters(
-            model
-        )
-        parallelism = parse_user_parallelism(declared_args, last_wins=True)
-        if world_size is None and any(
-            v is not None
-            for v in (parallelism.tp, parallelism.pp, parallelism.dp, parallelism.pcp)
-        ):
-            world_size = (
-                (parallelism.tp or 1)
-                * (parallelism.pp or 1)
-                * (parallelism.dp or 1)
-                * (parallelism.pcp or 1)
-            )
+        (
+            world_size,
+            model_shards,
+            weight_replicas,
+        ) = parse_explicit_omni_parallelism(declared_args)
         # Flat world_size applies to unmatched open-topology deployments only;
         # explicit DP/PCP weight replication still prevents dividing full-copy
         # weights across replicas even when stage devices are explicitly pinned.
         self._explicit_world_size: Optional[int] = world_size
-        self._explicit_weight_replicas: int = max(
-            1, (parallelism.dp or 1) * (parallelism.pcp or 1)
-        )
+        self._explicit_model_shards: Optional[int] = model_shards
+        self._explicit_weight_replicas: int = weight_replicas
         self._has_unmodeled_config: bool = has_unmodeled_omni_config(declared_args)
 
         self._omni_profile: Optional[OmniProfileEntry] = None
@@ -250,9 +237,24 @@ class VLLMOmniResourceFitSelector(CustomBackendResourceFitSelector):
           because each DP replica loads a full weight copy.
         """
         if plan.has_explicit_topology:
-            extra = max(0, slot_count - len(plan.slot_fractions))
-            slot_fractions = plan.slot_fractions + (0.0,) * extra
-            active_flags = plan.active_slot_flags + (False,) * extra
+            if slot_count < len(plan.slot_fractions):
+                # Manual overcommit fallback with fewer GPUs than the stage
+                # topology requires: keep the largest active slot fractions so
+                # asymmetric profiles (e.g. [0.7, 0.9]) reserve conservatively
+                # and stay consistent with reported vram_utilization.
+                active_fracs = [
+                    frac
+                    for frac, active in zip(plan.slot_fractions, plan.active_slot_flags)
+                    if active
+                ]
+                chosen_fracs = sorted(active_fracs, reverse=True)[:slot_count]
+                pad = slot_count - len(chosen_fracs)
+                slot_fractions = tuple(chosen_fracs) + (0.0,) * pad
+                active_flags = (True,) * len(chosen_fracs) + (False,) * pad
+            else:
+                extra = slot_count - len(plan.slot_fractions)
+                slot_fractions = plan.slot_fractions + (0.0,) * extra
+                active_flags = plan.active_slot_flags + (False,) * extra
             active_count = max(1, sum(1 for active in active_flags if active))
         else:
             base_frac = plan.slot_fractions[0] if plan.slot_fractions else 0.0
@@ -260,6 +262,14 @@ class VLLMOmniResourceFitSelector(CustomBackendResourceFitSelector):
             active_flags = (True,) * slot_count
             active_count = max(1, slot_count)
         shard_count = max(1, active_count // self._explicit_weight_replicas)
+        if (
+            not plan.has_explicit_topology
+            and not self._has_unmodeled_config
+            and self._explicit_model_shards is not None
+        ):
+            # Do not divide weights beyond the explicitly declared TP*PP shards
+            # (e.g. manual gpus_per_replica=2 with --tensor-parallel-size=1).
+            shard_count = min(shard_count, self._explicit_model_shards)
         weight_share = self._vram_claim // shard_count
         return slot_fractions, active_flags, weight_share
 
@@ -527,58 +537,93 @@ class VLLMOmniResourceFitSelector(CustomBackendResourceFitSelector):
             overcommit=overcommit,
         )
 
+    def _manual_warnings(
+        self,
+        worker_name: str,
+        selected_count: int,
+        requested_slot_count: int,
+        plan: ResolvedOmniMemoryPlan,
+    ) -> List[str]:
+        """Collect non-blocking warnings for manual GPU selection overcommit."""
+        warnings: List[str] = []
+        conflict = self._parallelism_conflict_message(plan)
+        if conflict is not None:
+            warnings.append(conflict)
+        actual_slot_count = min(requested_slot_count, selected_count)
+        if (
+            plan.has_explicit_topology
+            and not self._has_unmodeled_config
+            and self._explicit_world_size is not None
+            and self._explicit_world_size > actual_slot_count
+        ):
+            warnings.append(
+                f"Parallelism world size ({self._explicit_world_size}) from backend "
+                f"parameters exceeds the {actual_slot_count} GPU(s) selected on "
+                f"worker {worker_name}."
+            )
+        if selected_count < requested_slot_count:
+            warnings.append(
+                f"Selected {selected_count} GPU(s) on worker {worker_name}, "
+                f"but deployment requires at least {requested_slot_count} GPU(s)."
+            )
+        elif selected_count < plan.required_gpus:
+            warnings.append(
+                f"Selected {selected_count} GPU(s) on worker {worker_name}, "
+                f"but vLLM-Omni stage configuration requires at least "
+                f"{plan.required_gpus} GPU(s)."
+            )
+        elif requested_slot_count < plan.required_gpus:
+            warnings.append(
+                f"Configured gpus_per_replica ({requested_slot_count}) on worker "
+                f"{worker_name} is fewer than the {plan.required_gpus} GPU(s) "
+                f"required by vLLM-Omni stage configuration."
+            )
+        if plan.has_overcommitted_slot:
+            warnings.append(
+                f"vLLM-Omni stage configuration on worker {worker_name} exceeds 100% "
+                f"VRAM utilization on a single GPU ({plan.slot_fractions})."
+            )
+        return warnings
+
     def _evaluate_manual_worker(
         self,
         worker: Worker,
         gpu_type: Optional[str],
         non_overcommit: List[ModelInstanceScheduleCandidate],
-        overcommit: List[Tuple[int, ModelInstanceScheduleCandidate]],
+        overcommit: List[Tuple[int, bool, ModelInstanceScheduleCandidate, List[str]]],
     ) -> Optional[str]:
         platform = resolve_worker_omni_platform(worker, gpu_type)
         plan = self._plan_for_platform(platform)
 
-        conflict = self._parallelism_conflict_message(plan)
-        if conflict is not None:
-            return conflict
-
         selected_devices = sorted(
             worker.status.gpu_devices or [], key=lambda d: d.index
         )
+        if not selected_devices:
+            return f"No selected GPUs available on worker {worker.name}."
+
         explicit_gpr = (
             self._model.gpu_selector.gpus_per_replica
             if self._model.gpu_selector
             else None
         )
         if explicit_gpr:
-            slot_count = explicit_gpr
+            requested_slot_count = explicit_gpr
         elif (
             not plan.has_explicit_topology
             and not self._has_unmodeled_config
             and self._explicit_world_size is not None
         ):
-            slot_count = self._explicit_world_size
+            requested_slot_count = self._explicit_world_size
         else:
-            slot_count = len(selected_devices)
+            requested_slot_count = len(selected_devices)
 
-        min_required = max(plan.required_gpus, slot_count)
-        if len(selected_devices) < min_required:
-            return (
-                f"Selected {len(selected_devices)} GPU(s) on worker {worker.name}, "
-                f"but vLLM-Omni stage configuration requires at least "
-                f"{min_required} GPU(s)."
-            )
-        if slot_count < plan.required_gpus:
-            return (
-                f"Configured gpus_per_replica ({slot_count}) on worker {worker.name} "
-                f"is fewer than the {plan.required_gpus} GPU(s) required by "
-                f"vLLM-Omni stage configuration."
-            )
+        if requested_slot_count <= 0:
+            return f"Invalid gpus_per_replica ({requested_slot_count}) on worker {worker.name}."
 
-        if plan.has_overcommitted_slot:
-            return (
-                f"vLLM-Omni stage configuration on worker {worker.name} exceeds 100% "
-                f"VRAM utilization on a single GPU ({plan.slot_fractions})."
-            )
+        warnings = self._manual_warnings(
+            worker.name, len(selected_devices), requested_slot_count, plan
+        )
+        slot_count = min(requested_slot_count, len(selected_devices))
 
         allocatable = self._resource_view.allocatable(worker, gpu_type)
         ram_ok = allocatable.ram >= self._ram_claim
@@ -593,7 +638,7 @@ class VLLMOmniResourceFitSelector(CustomBackendResourceFitSelector):
                 )
                 avail = allocatable.vram.get(dev.index, 0)
                 deficit = max(0, claim - avail)
-                fits = deficit == 0 and ram_ok
+                fits = deficit == 0 and ram_ok and not warnings
                 cand = self._make_candidate(
                     worker,
                     gpu_type,
@@ -605,10 +650,12 @@ class VLLMOmniResourceFitSelector(CustomBackendResourceFitSelector):
                 if fits:
                     non_overcommit.append(cand)
                 else:
-                    overcommit.append((deficit, cand))
+                    overcommit.append(
+                        (deficit, deficit > 0 or not ram_ok, cand, warnings)
+                    )
             return None
 
-        if ram_ok:
+        if ram_ok and not warnings:
             feasible = self._select_best_feasible_slots(
                 selected_devices,
                 slot_fractions,
@@ -633,9 +680,11 @@ class VLLMOmniResourceFitSelector(CustomBackendResourceFitSelector):
             overcommit.append(
                 (
                     deficit,
+                    deficit > 0 or not ram_ok,
                     self._make_candidate(
                         worker, gpu_type, chosen, vram_claims, plan, overcommit=True
                     ),
+                    warnings,
                 )
             )
         return None
@@ -684,7 +733,9 @@ class VLLMOmniResourceFitSelector(CustomBackendResourceFitSelector):
         )
 
         non_overcommit: List[ModelInstanceScheduleCandidate] = []
-        overcommit: List[Tuple[int, ModelInstanceScheduleCandidate]] = []
+        overcommit: List[
+            Tuple[int, bool, ModelInstanceScheduleCandidate, List[str]]
+        ] = []
         topology_errors: List[str] = []
 
         for gpu_type, workers_of_type in selected_workers_by_gpu_type.items():
@@ -721,18 +772,19 @@ class VLLMOmniResourceFitSelector(CustomBackendResourceFitSelector):
             return []
 
         if overcommit:
-            overcommit.sort(key=lambda item: item[0])
-            best = overcommit[0][1]
+            overcommit.sort(key=lambda item: (bool(item[3]), item[0]))
+            _, resource_shortfall, best, manual_warnings = overcommit[0]
             best.overcommit = True
+            warning_msgs: List[str] = list(manual_warnings)
+            if resource_shortfall or not warning_msgs:
+                warning_msgs.append(
+                    f"Selected GPUs {best.gpu_indexes} on worker {best.worker.name} "
+                    "do not meet the full vLLM-Omni VRAM/RAM requirement."
+                )
             self._event_collector.add(
                 EventLevelEnum.INFO,
                 EVENT_ACTION_MANUAL_MULTI,
-                str(
-                    ListMessageBuilder(
-                        f"Selected GPUs {best.gpu_indexes} on worker {best.worker.name} "
-                        "do not meet the full vLLM-Omni VRAM/RAM requirement."
-                    )
-                ),
+                str(ListMessageBuilder(warning_msgs)),
             )
             return [best]
 

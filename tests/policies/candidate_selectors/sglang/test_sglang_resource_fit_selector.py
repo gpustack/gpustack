@@ -2595,6 +2595,12 @@ def test_sglang_selector_delegates_engine_feature_compatibility(
             2,
         ),
         (
+            [],
+            SpeculativeConfig(enabled=True, algorithm="dflash"),
+            "DFLASH",
+            2,
+        ),
+        (
             ["--speculative-algorithm=standalone"],
             None,
             "STANDALONE",

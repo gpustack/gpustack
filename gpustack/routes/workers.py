@@ -5,11 +5,11 @@ import uuid
 import logging
 import asyncio
 from typing import Annotated, Optional, List, Dict, Any, Set, Tuple
-from sqlalchemy import or_
-from sqlmodel import select
+from sqlalchemy import and_, or_
+from sqlmodel import col, select
 from sqlmodel.ext.asyncio.session import AsyncSession
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import selectinload
+from sqlalchemy.orm import defer, selectinload
 from urllib.parse import urlencode
 from fastapi import APIRouter, Depends, Query, Response, Request
 from fastapi.responses import StreamingResponse, RedirectResponse
@@ -90,7 +90,8 @@ from gpustack.security import (
     new_secret_key_digest,
     API_KEY_PREFIX,
 )
-from gpustack.server.services import WorkerService
+from gpustack.server.services import ClusterService, WorkerService
+from gpustack.server.worker_tunnel import publish_worker_tunnel_release
 from gpustack.cloud_providers.common import key_bytes_to_openssh_pem
 from gpustack.utils.grafana import resolve_grafana_base_url
 from gpustack.utils.labels import LabelFilter
@@ -414,22 +415,55 @@ async def update_worker_labels(
     return Response(status_code=204)
 
 
+def _cached_worker_public(
+    worker: Worker,
+    me: bool,
+    allocated: Tuple[int, Dict[int, int]],
+    cluster_kv_transfer_ifname: Optional[str] = None,
+) -> WorkerPublic:
+    """Reuse projected ``WorkerPublic`` on a detached cached ``Worker`` when
+    the caller scope, allocated view, and cluster KV-transfer default match."""
+    ram, vram = allocated
+    cache_key = (
+        me,
+        ram,
+        tuple(sorted(vram.items())) if vram else (),
+        cluster_kv_transfer_ifname,
+    )
+    pub_cache = getattr(worker, "_public_view_cache", None)
+    if pub_cache is not None and cache_key in pub_cache:
+        return pub_cache[cache_key]
+    public = to_worker_public(worker, me, allocated)
+    if cluster_kv_transfer_ifname is not None:
+        public.cluster_kv_transfer_ifname = cluster_kv_transfer_ifname
+    if pub_cache is None:
+        pub_cache = {}
+        worker._public_view_cache = pub_cache
+    elif len(pub_cache) >= 8:
+        pub_cache.clear()
+    pub_cache[cache_key] = public
+    return public
+
+
 @router.get("/{id}", response_model=WorkerPublic)
 async def get_worker(
     user: CurrentUserDep,
     ctx: TenantContextDep,
-    session: SessionDep,
     id: int,
 ):
-    worker = await Worker.one_by_id(session, id)
+    # Served from WorkerService.get_by_id's 15s-TTL cache (evicted locally on
+    # ORM commit); concurrent delete/transfer fills have at most a 15s tail.
+    worker = await WorkerService().get_by_id(id)
     assert_resource_visible(ctx, worker, not_found_message="worker not found")
     me = user.worker is not None and user.worker.id == worker.id
-    public = to_worker_public(worker, me, await _lookup_allocated(worker.id))
+    cluster_kv_transfer_ifname = None
     if me and worker.deleted_at is None and worker.cluster_id is not None:
-        cluster = await Cluster.one_by_id(session, worker.cluster_id)
+        cluster = await ClusterService().get_by_id(worker.cluster_id)
         if cluster is not None and cluster.deleted_at is None and cluster.worker_config:
-            public.cluster_kv_transfer_ifname = cluster.worker_config.kv_transfer_ifname
-    return public
+            cluster_kv_transfer_ifname = cluster.worker_config.kv_transfer_ifname
+    return _cached_worker_public(
+        worker, me, await _lookup_allocated(worker.id), cluster_kv_transfer_ifname
+    )
 
 
 @router.get("/{id}/dashboard")
@@ -922,6 +956,47 @@ async def _registration_instances(session, worker):
         return result.all()
 
 
+async def _load_registration_candidate_workers(
+    session: AsyncSession, cluster_id: int, worker_in: WorkerCreate
+) -> List[Worker]:
+    """Fetch only workers that can match identity, name conflict, or suffix
+    allocation for this registration, avoiding a full-table scan with GPU
+    status payloads.
+
+    Keep matching predicates in sync with ``get_existing_worker``,
+    ``check_worker_name_conflict``, and ``retry_create_worker`` (name checks
+    intentionally span all clusters).
+    """
+    candidate_conditions = []
+    target_name = worker_in.name or worker_in.hostname
+    if target_name:
+        candidate_conditions.append(Worker.name == target_name)
+        candidate_conditions.append(
+            col(Worker.name).startswith(f"{target_name}-", autoescape=True)
+        )
+    if worker_in.external_id is not None:
+        candidate_conditions.append(
+            and_(
+                Worker.cluster_id == cluster_id,
+                Worker.external_id == worker_in.external_id,
+            )
+        )
+    if worker_in.worker_uuid is not None:
+        candidate_conditions.append(
+            and_(
+                Worker.cluster_id == cluster_id,
+                Worker.worker_uuid == worker_in.worker_uuid,
+            )
+        )
+    extra_conditions = [or_(*candidate_conditions)] if candidate_conditions else None
+    return await Worker.all_by_fields(
+        session,
+        {"deleted_at": None},
+        extra_conditions=extra_conditions,
+        options=[defer(Worker.status)],
+    )
+
+
 @router.post("", response_model=WorkerRegistrationPublic)
 async def create_worker(user: CurrentUserDep, worker_in: WorkerCreate):
     cluster_id = _resolve_create_worker_cluster_id(user, worker_in)
@@ -929,7 +1004,9 @@ async def create_worker(user: CurrentUserDep, worker_in: WorkerCreate):
         # End discovery before locking the Worker so MySQL repeatable reads
         # include assignments committed before that lock was acquired.
         async with async_session() as session:
-            all_workers = await Worker.all_by_fields(session, {"deleted_at": None})
+            all_workers = await _load_registration_candidate_workers(
+                session, cluster_id, worker_in
+            )
         async with async_session() as session:
             existing_worker = get_existing_worker(cluster_id, worker_in, all_workers)
             check_existing_worker_ownership(user, existing_worker)
@@ -1095,11 +1172,28 @@ async def delete_worker(
     # Free them now, or a re-registered worker on the same address is rejected
     # as a foreign claim until the server restarts.
     handler = getattr(request.app.state, "message_server_handler", None)
-    try:
-        if handler is not None:
-            await handler.release_client(uuid.UUID(worker_uuid))
-    except Exception as e:
-        logger.error(f"Failed to release tunnel claims for worker {worker_uuid}: {e}")
+    if handler is not None:
+        if not worker_uuid:
+            logger.warning(
+                f"Skipping tunnel claim release for deleted worker {id}: "
+                "worker has no worker_uuid"
+            )
+        else:
+            # Tell every replica first: the tunnel may be held by another
+            # one, which only learns of the delete through the bus.
+            try:
+                await publish_worker_tunnel_release(worker_uuid)
+            except Exception as e:
+                logger.error(
+                    f"Failed to announce tunnel release for worker "
+                    f"{worker_uuid}: {e}"
+                )
+            try:
+                await handler.force_release(uuid.UUID(worker_uuid))
+            except Exception as e:
+                logger.error(
+                    f"Failed to release tunnel claims for worker {worker_uuid}: {e}"
+                )
 
 
 async def create_worker_status(user: CurrentUserDep, input: WorkerStatusStored):

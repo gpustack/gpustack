@@ -27,7 +27,7 @@ from pydantic import BaseModel
 from gpustack.api.exceptions import ConflictException
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
-from sqlalchemy import inspect as sa_inspect
+from sqlalchemy import func, inspect as sa_inspect, literal_column
 from sqlalchemy.orm import selectinload
 from sqlalchemy.orm.attributes import flag_modified
 
@@ -210,6 +210,14 @@ from gpustack.schemas.inference_backend_source import (
     reconcile_backend,
 )
 from gpustack.server.catalog import read_builtin_catalog_text
+from gpustack.server.catalog_recipes import (
+    NO_RECIPES,
+    catalog_source_contents,
+    inline_recipe_fields,
+    read_packaged_recipes,
+    recipe_fields,
+    reconcile_recipe_entries,
+)
 from gpustack.schemas.source import SourceTypeEnum
 from gpustack.server.sources.core import gather_and_merge, sha256_of
 from gpustack.server.bus import (
@@ -288,6 +296,14 @@ from gpustack.routes.plugins.decision_service.plugin import (
     decision_referencing_route_ids,
 )
 from gpustack.routes.plugins.capability_policy import CapabilityPolicy
+from gpustack.server.route_context_length import (
+    derive_route_context_length,
+    sync_target_routes_context_length,
+)
+from gpustack.utils.model_meta import (
+    CONTEXT_LENGTH_META_KEYS,
+    apply_route_context_length,
+)
 from gpustack.gateway import get_async_k8s_config
 from gpustack.schemas.model_provider import (
     ModelProvider,
@@ -5816,6 +5832,7 @@ async def sync_model_ai_proxy(
                         session, model.cluster_id
                     ),
                     native_anthropic_api=model.native_anthropic_api,
+                    engine=mcp_handler.model_ai_proxy_engine(model),
                 )
                 group.service_names.update(service_names)
 
@@ -6154,6 +6171,71 @@ async def calculate_model_destinations(
         workers,
         downstream_model_name=downstream_model_name,
     )
+
+
+def _raw_gpu_device_count(raw_status: Any) -> int:
+    """Count gpu_devices entries from a raw JSON status column without
+    hydrating ``WorkerStatus``."""
+    if raw_status is None:
+        return 0
+    if isinstance(raw_status, (str, bytes, bytearray)):
+        try:
+            raw_status = json.loads(raw_status)
+        except (TypeError, ValueError) as e:
+            logger.warning("Failed to parse raw worker status JSON: %s", e)
+            return 0
+    if isinstance(raw_status, dict):
+        devices = raw_status.get("gpu_devices")
+        return len(devices) if isinstance(devices, list) else 0
+    devices = getattr(raw_status, "gpu_devices", None)
+    return len(devices) if devices else 0
+
+
+async def _load_worker_pool_counts(
+    session: AsyncSession, worker_pool_id: int
+) -> Tuple[int, int]:
+    """Compute (workers, ready_workers) for a worker pool without hydrating Worker rows."""
+    res = await session.exec(
+        select(Worker.state).where(Worker.worker_pool_id == worker_pool_id)
+    )
+    states = res.all() if res is not None else []
+    if not isinstance(states, list):
+        return 0, 0
+    total = len(states)
+    ready = sum(
+        1 for st in states if getattr(st, "value", st) == WorkerStateEnum.READY.value
+    )
+    return total, ready
+
+
+async def _load_cluster_summary_counts(
+    session: AsyncSession, cluster_id: int
+) -> Tuple[int, int, int, int]:
+    """Compute (workers, ready_workers, gpus, models) for a cluster using
+    lightweight column projections instead of eager-loading full Worker/Model ORM rows.
+    """
+    worker_res = await session.exec(
+        select(Worker.state, literal_column("workers.status")).where(
+            Worker.cluster_id == cluster_id
+        )
+    )
+    rows = worker_res.all() if worker_res is not None else []
+    if not isinstance(rows, list):
+        rows = []
+    total_workers = len(rows)
+    ready_workers = 0
+    total_gpus = 0
+    for st, raw_status in rows:
+        if getattr(st, "value", st) == WorkerStateEnum.READY.value:
+            ready_workers += 1
+        total_gpus += _raw_gpu_device_count(raw_status)
+
+    model_res = await session.exec(
+        select(func.count(Model.id)).where(Model.cluster_id == cluster_id)
+    )
+    raw_models = model_res.one() if model_res is not None else 0
+    total_models = raw_models if isinstance(raw_models, int) else 0
+    return total_workers, ready_workers, total_gpus, total_models
 
 
 class WorkerController:
@@ -6565,10 +6647,16 @@ class WorkerController:
                 worker_pool = await WorkerPool.one_by_id(
                     session,
                     worker.worker_pool_id,
-                    options=[selectinload(WorkerPool.pool_workers)],
                 )
                 if worker_pool is not None:
-                    copied_pool = WorkerPool(**worker_pool.model_dump())
+                    pool_workers, pool_ready = await _load_worker_pool_counts(
+                        session, worker.worker_pool_id
+                    )
+                    copied_pool = WorkerPool(
+                        **worker_pool.model_dump(exclude={"workers", "ready_workers"}),
+                        workers=pool_workers,
+                        ready_workers=pool_ready,
+                    )
                     await event_bus.publish(
                         copied_pool.__class__.__name__.lower(),
                         Event(
@@ -6580,13 +6668,23 @@ class WorkerController:
                 cluster = await Cluster.one_by_id(
                     session,
                     worker.cluster_id,
-                    options=[
-                        selectinload(Cluster.cluster_workers),
-                        selectinload(Cluster.cluster_models),
-                    ],
                 )
                 if cluster is not None:
-                    copied_cluster = Cluster(**cluster.model_dump())
+                    (
+                        cluster_workers,
+                        cluster_ready,
+                        cluster_gpus,
+                        cluster_models,
+                    ) = await _load_cluster_summary_counts(session, worker.cluster_id)
+                    copied_cluster = Cluster(
+                        **cluster.model_dump(
+                            exclude={"workers", "ready_workers", "gpus", "models"}
+                        ),
+                        workers=cluster_workers,
+                        ready_workers=cluster_ready,
+                        gpus=cluster_gpus,
+                        models=cluster_models,
+                    )
                     await event_bus.publish(
                         copied_cluster.__class__.__name__.lower(),
                         Event(
@@ -6951,12 +7049,24 @@ class CatalogSourceController:
     async def _reconcile(self):
         try:
             async with async_session() as session:
-                await gather_and_merge(session, CatalogSource, reconcile_catalog)
+                # Ordered as every kind is, but with the platform's catalog
+                # beneath an admin's that includes its entries.
+                contents = await catalog_source_contents(
+                    await CatalogSource.all(session)
+                )
+                await reconcile_catalog(session, contents)
         except Exception as e:
             logger.error(f"Failed to reconcile catalog model entries: {e}")
+        try:
+            async with async_session() as session:
+                await reconcile_recipe_entries(session)
+        except Exception as e:
+            logger.error(f"Failed to reconcile deployment recipes: {e}")
 
     async def _seed_builtin_source(self):
-        """Upsert the BUILTIN CatalogSource from the packaged catalog.
+        """Upsert the BUILTIN CatalogSource from the packaged catalog and the
+        packaged recipe document beside it — or the recipes a catalog file the
+        server is configured with lists itself.
 
         The content is refreshed to the newest packaged catalog on every start
         (so a GPUStack upgrade ships it), while the user's ``enabled`` toggle on
@@ -6970,12 +7080,27 @@ class CatalogSourceController:
         except Exception as e:
             logger.error(f"Failed to seed built-in catalog source: {e}")
             return
+        try:
+            recipes = await inline_recipe_fields(content)
+            if recipes["recipe_content"] is None:
+                recipes = recipe_fields(await asyncio.to_thread(read_packaged_recipes))
+        except Exception as e:
+            # The catalog still seeds and keeps the recipes it had; seeded for
+            # the first time, it has none, and its models deploy without.
+            logger.error(f"Failed to read the built-in deployment recipes: {e}")
+            recipes = None
 
         content_hash = sha256_of(content)
         async with async_session() as session:
             existing = await CatalogSource.one_by_field(
                 session, "name", BUILTIN_CATALOG_SOURCE_NAME
             )
+            if recipes is None:
+                recipes = (
+                    {k: getattr(existing, k) for k in NO_RECIPES}
+                    if existing
+                    else dict(NO_RECIPES)
+                )
             if existing:
                 # Skip the write (and its UPDATED event → redundant reconcile)
                 # when a restart re-seeds the same packaged content. Judged by
@@ -6983,6 +7108,7 @@ class CatalogSourceController:
                 # "did this change" has one answer everywhere.
                 if (
                     existing.content_hash == content_hash
+                    and existing.recipe_content_hash == recipes["recipe_content_hash"]
                     and existing.source_type == SourceTypeEnum.BUILTIN
                 ):
                     return
@@ -6992,6 +7118,7 @@ class CatalogSourceController:
                         "content": content,
                         "content_hash": content_hash,
                         "source_type": SourceTypeEnum.BUILTIN,
+                        **recipes,
                     },
                 )
             else:
@@ -7003,6 +7130,7 @@ class CatalogSourceController:
                         content=content,
                         content_hash=content_hash,
                         enabled=True,
+                        **recipes,
                     ),
                 )
 
@@ -8157,16 +8285,27 @@ class ClusterController:
         cluster: Cluster = event.data
         if not cluster:
             return
+        if cluster.provider in (
+            ClusterProvider.Kubernetes,
+            ClusterProvider.Docker,
+        ):
+            return
         async with async_session() as session:
-            cluster: Cluster = await Cluster.one_by_id(
-                session, cluster.id, options=[selectinload(Cluster.cluster_workers)]
-            )
-            if not cluster or cluster.provider in [
+            cluster: Cluster = await Cluster.one_by_id(session, cluster.id)
+            if not cluster or cluster.provider in (
                 ClusterProvider.Kubernetes,
                 ClusterProvider.Docker,
-            ]:
+            ):
                 return
-            if cluster.workers == 0 and cluster.state != ClusterStateEnum.PENDING:
+            result = await session.exec(
+                select(func.count(Worker.id)).where(Worker.cluster_id == cluster.id)
+            )
+            worker_count = result.one()
+            if (
+                isinstance(worker_count, int)
+                and worker_count == 0
+                and cluster.state != ClusterStateEnum.PENDING
+            ):
                 cluster.state = ClusterStateEnum.PENDING
                 cluster.state_message = (
                     "No workers have been provisioned for this cluster yet."
@@ -8314,7 +8453,9 @@ async def notify_model_route_target(session: AsyncSession, model: Model, event: 
         )
 
 
-async def sync_categories_and_meta(session: AsyncSession, model: Model, event: Event):
+async def sync_categories_and_meta(
+    session: AsyncSession, model: Model, event: Event
+) -> Set[int]:
     """Propagate a model's derived ``categories`` / ``meta`` onto the route it
     created.
 
@@ -8342,12 +8483,15 @@ async def sync_categories_and_meta(session: AsyncSession, model: Model, event: E
     `created_model_id` is also the more honest filter. The relationship goes
     through `ModelRouteTarget`, so a multi-target route reached from model A
     would have had A's categories written onto it even when B created it.
+
+    Returns:
+        Set of route IDs handled by this sync pass.
     """
     if event.type == EventType.DELETED:
-        return
+        return set()
     model: Model = await Model.one_by_id(session=session, id=model.id)
     if not model:
-        return
+        return set()
     routes = await ModelRoute.all_by_fields(
         session,
         fields={"created_model_id": model.id, "deleted_at": None},
@@ -8360,7 +8504,9 @@ async def sync_categories_and_meta(session: AsyncSession, model: Model, event: E
     from gpustack.routes.plugins import route_plugin_meta_keys
 
     plugin_meta_keys = route_plugin_meta_keys()
+    synced_route_ids: Set[int] = set()
     for route in routes:
+        synced_route_ids.add(route.id)
         merged_meta = {
             # A plugin-named key in model.meta is ordinary user data,
             # not plugin state — it must not be able to forge or
@@ -8380,12 +8526,30 @@ async def sync_categories_and_meta(session: AsyncSession, model: Model, event: E
         declared = await derive_decision_image_input(session, route.id)
         if declared is not None:
             merged_meta[DECISION_IMAGE_INPUT_META_KEY] = declared
+        # Context length is a property of the route's live deployment targets,
+        # not of the creator model alone. Derive it from live targets so this
+        # sync and the target-side refresh always agree; when no selected
+        # deployment target reports a context length, preserve the route's
+        # existing context keys rather than copying a stale creator value or
+        # erasing an operator-configured limit.
+        derived_ctx = await derive_route_context_length(session, route.id)
+        if derived_ctx is not None:
+            merged_meta, _ = apply_route_context_length(merged_meta, derived_ctx)
+        else:
+            for key in CONTEXT_LENGTH_META_KEYS:
+                merged_meta.pop(key, None)
+                if route.meta and key in route.meta:
+                    merged_meta[key] = route.meta[key]
         if route.categories != model.categories or route.meta != merged_meta:
             await ModelRouteService(session).update(
                 model_route=route,
                 source={"categories": model.categories, "meta": merged_meta},
                 auto_commit=True,
             )
+    await sync_target_routes_context_length(
+        session, model.id, exclude_route_ids=synced_route_ids, event=event
+    )
+    return synced_route_ids
 
 
 def _is_decision_payload(value: Any) -> bool:
@@ -9169,14 +9333,17 @@ class ModelRouteController:
         model_route: ModelRoute = await ModelRoute.one_by_id(
             session,
             model_route_id,
-            options=[selectinload(ModelRoute.route_targets)],
         )
-        if not model_route:
+        if not model_route or model_route.deleted_at is not None:
             return False
-        # Soft-deleted targets linger in the table but no longer count —
-        # the same exclusion the API write path's ``_recount_route_targets``
-        # applies, so the two writers can never fight over a diverging row.
-        live_targets = [t for t in model_route.route_targets if t.deleted_at is None]
+        # Query targets directly rather than relying on selectinload over a
+        # lazy="noload" relationship (which an identity-map hit leaves empty),
+        # and exclude soft-deleted rows the same way ``_recount_route_targets``
+        # does so the two writers can never fight over a diverging row.
+        targets = await ModelRouteTarget.all_by_field(
+            session, "route_id", model_route_id
+        )
+        live_targets = [t for t in targets if t.deleted_at is None]
         target_total = len(live_targets)
         ready_target_total = len(
             [t for t in live_targets if t.state == TargetStateEnum.ACTIVE]
@@ -9186,14 +9353,41 @@ class ModelRouteController:
             await model_route_service.delete(model_route, auto_commit=True)
             return True
 
+        derived_ctx = await derive_route_context_length(
+            session, model_route.id, live_targets=live_targets
+        )
+        _, meta_changed = apply_route_context_length(
+            model_route.meta,
+            derived_ctx,
+        )
         if (
             model_route.targets != target_total
             or model_route.ready_targets != ready_target_total
+            or meta_changed
         ):
-            model_route.targets = target_total
-            model_route.ready_targets = ready_target_total
+            # Lock the single route row and re-read its latest meta before
+            # writing so concurrent route meta edits are not clobbered.
+            locked = await ModelRoute.one_by_id(
+                session, model_route_id, for_update=True, refresh=True
+            )
+            if not locked or locked.deleted_at is not None:
+                return False
+            updated_meta, locked_meta_changed = apply_route_context_length(
+                locked.meta,
+                derived_ctx,
+            )
+            if (
+                locked.targets == target_total
+                and locked.ready_targets == ready_target_total
+                and not locked_meta_changed
+            ):
+                return False
+            locked.targets = target_total
+            locked.ready_targets = ready_target_total
+            if locked_meta_changed:
+                locked.meta = updated_meta
 
-            await model_route_service.update(model_route, auto_commit=True)
+            await model_route_service.update(locked, auto_commit=True)
             return True
         return False
 

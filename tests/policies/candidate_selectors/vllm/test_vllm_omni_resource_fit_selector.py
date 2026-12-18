@@ -9,6 +9,9 @@ from gpustack.policies.candidate_selectors.custom_backend_resource_fit_selector 
 from gpustack.policies.candidate_selectors.vllm_omni_resource_fit_selector import (
     VLLMOmniResourceFitSelector,
 )
+from gpustack.policies.candidate_selectors.vllm_resource_fit_selector import (
+    VLLMResourceFitSelector,
+)
 from gpustack.policies.resource_view import ResourceView
 from gpustack.policies.utils import estimate_diffusion_model_vram
 from gpustack.schemas.models import (
@@ -505,24 +508,145 @@ async def test_manual_selection_asymmetric_slots_not_flagged_overcommit(config):
 
 
 @pytest.mark.asyncio
-async def test_manual_selection_rejects_fewer_gpus_than_required_topology(config):
-    """Manually selecting 1 GPU for 2-GPU Qwen2.5-Omni is rejected."""
+async def test_manual_selection_allows_overcommit_for_fewer_gpus_than_required_topology(
+    config,
+):
+    """Single-replica manual selection with fewer GPUs than stage topology warns and overcommits."""
     worker = _make_worker(1, "worker-32g", [32 * GiB, 32 * GiB])
-    model = _make_model(
-        "Qwen/Qwen2.5-Omni-7B",
-        [CategoryEnum.LLM],
-        gpu_ids=["worker-32g:cuda:0"],
-    )
     pretrained = SimpleNamespace(
         model_type="qwen2_5_omni",
         architectures=["Qwen2_5OmniForConditionalGeneration"],
     )
 
+    # 1 GPU manually selected for 2-GPU Qwen2.5-Omni (replicas=1): admitted with overcommit=True.
+    model = _make_model(
+        "Qwen/Qwen2.5-Omni-7B",
+        [CategoryEnum.LLM],
+        gpu_ids=["worker-32g:cuda:0"],
+    )
     selector, candidates = await _run_omni_selector(
         config, model, [worker], weight_vram=16 * GiB, pretrained_config=pretrained
     )
-    assert candidates == []
+    assert len(candidates) == 1
+    assert candidates[0].overcommit is True
+    assert candidates[0].gpu_indexes == [0]
+    assert candidates[0].computed_resource_claim.vram == {0: int(32 * GiB * 0.95)}
     assert "requires at least 2 GPU(s)" in selector.get_messages()[0]
+
+    # 2 GPUs selected with gpus_per_replica=1 (replicas=1): admitted with overcommit=True.
+    gpr_model = _make_model(
+        "Qwen/Qwen2.5-Omni-7B",
+        [CategoryEnum.LLM],
+        gpu_ids=["worker-32g:cuda:0", "worker-32g:cuda:1"],
+        gpus_per_replica=1,
+    )
+    gpr_sel, gpr_candidates = await _run_omni_selector(
+        config, gpr_model, [worker], weight_vram=16 * GiB, pretrained_config=pretrained
+    )
+    assert len(gpr_candidates) == 1
+    assert gpr_candidates[0].overcommit is True
+    assert len(gpr_candidates[0].gpu_indexes) == 1
+    assert "Configured gpus_per_replica (1)" in gpr_sel.get_messages()[0]
+
+    # Multi-GPU under-count: 2 Ascend NPUs selected for 3-NPU Qwen2.5-Omni.
+    ascend_worker = _make_worker(
+        2, "ascend-3n", [64 * GiB, 64 * GiB, 64 * GiB], vendor="ascend", gpu_type="cann"
+    )
+    npu_model = _make_model(
+        "Qwen/Qwen2.5-Omni-7B",
+        [CategoryEnum.LLM],
+        gpu_ids=["ascend-3n:cann:0", "ascend-3n:cann:1"],
+    )
+    npu_sel, npu_candidates = await _run_omni_selector(
+        config,
+        npu_model,
+        [ascend_worker],
+        weight_vram=16 * GiB,
+        pretrained_config=pretrained,
+    )
+    assert len(npu_candidates) == 1
+    assert npu_candidates[0].overcommit is True
+    assert npu_candidates[0].gpu_indexes == [0, 1]
+    assert npu_candidates[0].computed_resource_claim.vram == {
+        0: int(64 * GiB * 0.8),
+        1: int(64 * GiB * 0.8),
+    }
+    assert "requires at least 3 GPU(s)" in npu_sel.get_messages()[0]
+
+    # Multi-replica (replicas=2) manual selection still disallows overcommit.
+    multi_replica_model = _make_model(
+        "Qwen/Qwen2.5-Omni-7B",
+        [CategoryEnum.LLM],
+        gpu_ids=["worker-32g:cuda:0", "worker-32g:cuda:1"],
+        gpus_per_replica=1,
+        replicas=2,
+    )
+    _, multi_candidates = await _run_omni_selector(
+        config,
+        multi_replica_model,
+        [worker],
+        weight_vram=16 * GiB,
+        pretrained_config=pretrained,
+    )
+    assert multi_candidates == []
+
+    # Asymmetric profile [0.7, 0.9] (Step-Audio-2) on 1x80 GiB GPU reserves the
+    # conservative max fraction (0.9 = 72 GiB), consistent with vram_utilization.
+    worker_80g = _make_worker(3, "worker-80g", [80 * GiB])
+    step_audio_model = _make_model(
+        "stepfun-ai/Step-Audio-2-mini",
+        [CategoryEnum.LLM],
+        gpu_ids=["worker-80g:cuda:0"],
+    )
+    step_audio_cfg = SimpleNamespace(
+        model_type="step_audio_2",
+        architectures=["StepAudio2ForConditionalGeneration"],
+    )
+    step_sel, step_candidates = await _run_omni_selector(
+        config,
+        step_audio_model,
+        [worker_80g],
+        weight_vram=40 * GiB,
+        pretrained_config=step_audio_cfg,
+    )
+    assert len(step_candidates) == 1
+    assert step_candidates[0].overcommit is True
+    assert step_candidates[0].computed_resource_claim.vram == {0: int(80 * GiB * 0.9)}
+    assert step_candidates[0].computed_resource_claim.vram_utilization == pytest.approx(
+        0.9
+    )
+    assert "requires at least 2 GPU(s)" in step_sel.get_messages()[0]
+
+    # Explicit --stage-overrides sparse devices on 2 GPUs still admits with warning
+    # so the engine can report any runtime error to the operator.
+    sparse_model = _make_model(
+        "Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice",
+        [CategoryEnum.TEXT_TO_SPEECH],
+        backend_parameters=["--omni", '--stage-overrides={"1":{"devices":"2"}}'],
+        gpu_ids=["worker-32g:cuda:0", "worker-32g:cuda:1"],
+    )
+    sparse_sel, sparse_candidates = await _run_omni_selector(
+        config, sparse_model, [worker], weight_vram=6 * GiB
+    )
+    assert len(sparse_candidates) == 1
+    assert sparse_candidates[0].overcommit is True
+    assert sparse_candidates[0].gpu_indexes == [0, 1]
+    assert "requires at least 3 GPU(s)" in sparse_sel.get_messages()[0]
+
+    # Overcommitted >100% single-GPU utilization in manual selection warns & overcommits.
+    over_gmu_model = _make_model(
+        "Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice",
+        [CategoryEnum.TEXT_TO_SPEECH],
+        backend_parameters=["--omni", "--gpu-memory-utilization=0.6"],
+        gpu_ids=["worker-32g:cuda:0"],
+    )
+    over_gmu_sel, over_gmu_candidates = await _run_omni_selector(
+        config, over_gmu_model, [worker], weight_vram=6 * GiB
+    )
+    assert len(over_gmu_candidates) == 1
+    assert over_gmu_candidates[0].overcommit is True
+    assert over_gmu_candidates[0].gpu_indexes == [0]
+    assert "exceeds 100% VRAM utilization" in over_gmu_sel.get_messages()[0]
 
 
 @pytest.mark.asyncio
@@ -1049,7 +1173,7 @@ async def test_dp_replicates_full_weights_while_tp_shards_weights(config):
 
 @pytest.mark.asyncio
 async def test_gpus_per_replica_conflicts_with_explicit_tp_world_size(config):
-    """gpus_per_replica=1 with --tp=2 is rejected in manual and label paths."""
+    """gpus_per_replica=1 with --tp=2 warns & overcommits in manual mode, rejects in label mode."""
     worker = _make_worker(1, "worker-2x32g", [32 * GiB, 32 * GiB])
     params = ["--omni", "--tensor-parallel-size=2"]
 
@@ -1063,7 +1187,9 @@ async def test_gpus_per_replica_conflicts_with_explicit_tp_world_size(config):
     sel_manual, c_manual = await _run_omni_selector(
         config, manual_model, [worker], weight_vram=20 * GiB
     )
-    assert c_manual == []
+    assert len(c_manual) == 1
+    assert c_manual[0].overcommit is True
+    assert c_manual[0].gpu_indexes == [0]
     assert "conflicts with parallelism world size (2)" in sel_manual.get_messages()[0]
 
     label_model = _make_model(
@@ -1078,6 +1204,243 @@ async def test_gpus_per_replica_conflicts_with_explicit_tp_world_size(config):
     )
     assert c_label == []
     assert "conflicts with parallelism world size (2)" in sel_label.get_messages()[0]
+
+
+@pytest.mark.asyncio
+async def test_manual_tp1_with_two_gpus_does_not_shard_weights(config):
+    """Explicit --tp=1 caps weight sharding even when manually selecting 2 GPUs."""
+    worker = _make_worker(1, "worker-2x32g", [32 * GiB, 32 * GiB])
+    model = _make_model(
+        "black-forest-labs/FLUX.2-dev",
+        [CategoryEnum.IMAGE],
+        backend_parameters=["--omni", "--tensor-parallel-size=1"],
+        gpu_ids=["worker-2x32g:cuda:0", "worker-2x32g:cuda:1"],
+        gpus_per_replica=2,
+    )
+    sel, candidates = await _run_omni_selector(
+        config, model, [worker], weight_vram=40 * GiB
+    )
+    assert len(candidates) == 1
+    assert candidates[0].overcommit is True
+    assert candidates[0].computed_resource_claim.vram == {0: 40 * GiB, 1: 40 * GiB}
+    assert "conflicts with parallelism world size (1)" in sel.get_messages()[0]
+
+    # Explicit --dp=2 without --tp still caps model weight shards at TP*PP = 1.
+    worker_4x32g = _make_worker(2, "worker-4x32g", [32 * GiB] * 4)
+    for params, expected_per_gpu, expected_overcommit in (
+        (["--omni", "--data-parallel-size=2"], 40 * GiB, True),
+        (
+            ["--omni", "--data-parallel-size=2", "--tensor-parallel-size=1"],
+            40 * GiB,
+            True,
+        ),
+        (
+            ["--omni", "--data-parallel-size=2", "--tensor-parallel-size=2"],
+            20 * GiB,
+            False,
+        ),
+    ):
+        dp_model = _make_model(
+            "black-forest-labs/FLUX.2-dev",
+            [CategoryEnum.IMAGE],
+            backend_parameters=params,
+            gpu_ids=[f"worker-4x32g:cuda:{i}" for i in range(4)],
+            gpus_per_replica=4,
+        )
+        _, dp_cands = await _run_omni_selector(
+            config, dp_model, [worker_4x32g], weight_vram=40 * GiB
+        )
+        assert len(dp_cands) == 1
+        assert dp_cands[0].overcommit is expected_overcommit
+        assert dp_cands[0].computed_resource_claim.vram == {
+            i: expected_per_gpu for i in range(4)
+        }
+
+
+@pytest.mark.asyncio
+async def test_matched_profile_warns_when_explicit_parallelism_exceeds_selected_gpus(
+    config,
+):
+    """Matched profiles warn & overcommit when --tp exceeds manual GPUs, but allow TP=1."""
+    worker = _make_worker(1, "worker-2x32g", [32 * GiB, 32 * GiB])
+
+    # Qwen3-TTS manual 1 GPU with --tp=2 warns & overcommits.
+    tts_model = _make_model(
+        "Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice",
+        [CategoryEnum.TEXT_TO_SPEECH],
+        backend_parameters=["--omni", "--tensor-parallel-size=2"],
+        gpu_ids=["worker-2x32g:cuda:0"],
+    )
+    tts_sel, tts_cands = await _run_omni_selector(
+        config, tts_model, [worker], weight_vram=6 * GiB
+    )
+    assert len(tts_cands) == 1
+    assert tts_cands[0].overcommit is True
+    assert (
+        "Parallelism world size (2) from backend parameters exceeds the 1 GPU(s)"
+        in tts_sel.get_messages()[0]
+    )
+
+    # Qwen2.5-Omni manual 2 GPUs with --tp=4 warns & overcommits.
+    omni_cfg = SimpleNamespace(
+        model_type="qwen2_5_omni",
+        architectures=["Qwen2_5OmniForConditionalGeneration"],
+    )
+    omni_tp4 = _make_model(
+        "Qwen/Qwen2.5-Omni-7B",
+        [CategoryEnum.LLM],
+        backend_parameters=["--omni", "--tensor-parallel-size=4"],
+        gpu_ids=["worker-2x32g:cuda:0", "worker-2x32g:cuda:1"],
+    )
+    tp4_sel, tp4_cands = await _run_omni_selector(
+        config, omni_tp4, [worker], weight_vram=16 * GiB, pretrained_config=omni_cfg
+    )
+    assert len(tp4_cands) == 1
+    assert tp4_cands[0].overcommit is True
+    assert (
+        "Parallelism world size (4) from backend parameters exceeds the 2 GPU(s)"
+        in tp4_sel.get_messages()[0]
+    )
+
+    # Split TP=2 in run_command + PP=2 in backend_parameters combines to world_size=4.
+    omni_split = _make_model(
+        "Qwen/Qwen2.5-Omni-7B",
+        [CategoryEnum.LLM],
+        backend_parameters=["--omni", "--pipeline-parallel-size=2"],
+        gpu_ids=["worker-2x32g:cuda:0", "worker-2x32g:cuda:1"],
+    )
+    omni_split.run_command = "vllm serve {{model_path}} --tensor-parallel-size=2"
+    split_sel, split_cands = await _run_omni_selector(
+        config, omni_split, [worker], weight_vram=16 * GiB, pretrained_config=omni_cfg
+    )
+    assert len(split_cands) == 1
+    assert split_cands[0].overcommit is True
+    assert (
+        "Parallelism world size (4) from backend parameters exceeds the 2 GPU(s)"
+        in split_sel.get_messages()[0]
+    )
+
+    # Non-positive parallelism in run_command still fails validation.
+    invalid_model = _make_model(
+        "Qwen/Qwen2.5-Omni-7B",
+        [CategoryEnum.LLM],
+        backend_parameters=["--omni"],
+    )
+    invalid_model.run_command = "vllm serve {{model_path}} --tensor-parallel-size=0"
+    with pytest.raises(ValueError, match="must be positive"):
+        VLLMOmniResourceFitSelector(
+            config, invalid_model, [], resource_view=ResourceView([])
+        )
+
+    # Qwen2.5-Omni manual 2 GPUs with --tp=1 stays valid without overcommit.
+    omni_tp1 = _make_model(
+        "Qwen/Qwen2.5-Omni-7B",
+        [CategoryEnum.LLM],
+        backend_parameters=["--omni", "--tensor-parallel-size=1"],
+        gpu_ids=["worker-2x32g:cuda:0", "worker-2x32g:cuda:1"],
+    )
+    _, tp1_cands = await _run_omni_selector(
+        config, omni_tp1, [worker], weight_vram=16 * GiB, pretrained_config=omni_cfg
+    )
+    assert len(tp1_cands) == 1
+    assert tp1_cands[0].overcommit is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("gpu_count,replicas", [(4, 1), (8, 2)])
+async def test_set_model_gpus_per_replica_combines_run_command_and_backend_parameters(
+    config, gpu_count, replicas
+):
+    """Scheduler width derivation matches Selector when TP/PP span run_command and params."""
+    from gpustack.scheduler.scheduler import set_model_gpus_per_replica
+
+    worker = _make_worker(1, "worker-8x32g", [32 * GiB] * gpu_count)
+    model = _make_model(
+        "black-forest-labs/FLUX.2-dev",
+        [CategoryEnum.IMAGE],
+        backend_parameters=["--omni", "--pipeline-parallel-size=2"],
+        gpu_ids=[f"worker-8x32g:cuda:{i}" for i in range(gpu_count)],
+        replicas=replicas,
+    )
+    model.run_command = "vllm serve {{model_path}} --tensor-parallel-size=2"
+
+    set_model_gpus_per_replica(model, backend_family=BackendEnum.VLLM)
+    assert model.gpu_selector.gpus_per_replica == 4
+
+    _, candidates = await _run_omni_selector(
+        config, model, [worker], weight_vram=40 * GiB
+    )
+    assert len(candidates) == 1
+    assert candidates[0].overcommit is False
+    assert len(candidates[0].gpu_indexes) == 4
+    assert all(
+        v == 10 * GiB for v in candidates[0].computed_resource_claim.vram.values()
+    )
+
+
+@pytest.mark.asyncio
+async def test_set_model_gpus_per_replica_clamps_single_replica_manual_overcommit_and_omitted_backend(
+    config,
+):
+    """Single-replica manual selection caps inferred width to selected GPUs and handles backend=None."""
+    from gpustack.scheduler.scheduler import set_model_gpus_per_replica
+
+    # 2 manually selected GPUs with TP=2 (run_command) + PP=2 (backend_parameters):
+    # width is capped at 2 so pre-validation passes and the selector warns & overcommits.
+    worker_2x32g = _make_worker(1, "worker-2x32g", [32 * GiB, 32 * GiB])
+    under_model = _make_model(
+        "black-forest-labs/FLUX.2-dev",
+        [CategoryEnum.IMAGE],
+        backend_parameters=["--omni", "--pipeline-parallel-size=2"],
+        gpu_ids=["worker-2x32g:cuda:0", "worker-2x32g:cuda:1"],
+        replicas=1,
+    )
+    under_model.run_command = "vllm serve {{model_path}} --tensor-parallel-size=2"
+
+    set_model_gpus_per_replica(under_model, backend_family=BackendEnum.VLLM)
+    assert under_model.gpu_selector.gpus_per_replica == 2
+
+    sel, cands = await _run_omni_selector(
+        config, under_model, [worker_2x32g], weight_vram=40 * GiB
+    )
+    assert len(cands) == 1
+    assert cands[0].overcommit is True
+    assert cands[0].gpu_indexes == [0, 1]
+    assert "conflicts with parallelism world size (4)" in sel.get_messages()[0]
+
+    # Omitted backend (backend=None) still derives world_size=4 instead of 8
+    # and routes through VLLMOmniResourceFitSelector in build_candidate_selector.
+    from gpustack.scheduler.scheduler import build_candidate_selector
+
+    omitted_backend_model = _make_model(
+        "black-forest-labs/FLUX.2-dev",
+        [CategoryEnum.IMAGE],
+        backend_parameters=["--omni", "--pipeline-parallel-size=2"],
+        gpu_ids=[f"worker-8x32g:cuda:{i}" for i in range(8)],
+        replicas=1,
+    )
+    omitted_backend_model.backend = None
+    omitted_backend_model.run_command = (
+        "vllm serve {{model_path}} --tensor-parallel-size=2"
+    )
+    set_model_gpus_per_replica(omitted_backend_model, backend_family=BackendEnum.VLLM)
+    assert omitted_backend_model.gpu_selector.gpus_per_replica == 4
+    built_omni = build_candidate_selector(
+        config, omitted_backend_model, [], resource_view=ResourceView([])
+    )
+    assert isinstance(built_omni, VLLMOmniResourceFitSelector)
+
+    # Non-Omni text models with backend=None route through the vLLM selector.
+    plain_text_model = _make_model(
+        "Qwen/Qwen3-8B",
+        [CategoryEnum.LLM],
+    )
+    plain_text_model.backend = None
+    plain_text_model.backend_parameters = []
+    built_plain = build_candidate_selector(
+        config, plain_text_model, [], resource_view=ResourceView([])
+    )
+    assert type(built_plain) is VLLMResourceFitSelector
 
 
 @pytest.mark.asyncio

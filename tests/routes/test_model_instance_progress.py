@@ -3514,6 +3514,43 @@ def router_report_api(report_api, monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'change, expected',
+    [
+        ({}, 200),
+        ({'restart_count': 2}, 409),
+        ({'state': ModelInstanceStateEnum.STARTING}, 409),
+        ({'worker_id': 2}, 409),
+        ({'name': 'replacement'}, 409),
+    ],
+)
+async def test_periodic_health_failure_only_updates_the_observed_running_round(
+    report_api, change, expected
+):
+    api = report_api
+    row = api.instance
+    row.distributed_servers = None
+    row.restart_count = 1
+    row.state = ModelInstanceStateEnum.RUNNING
+    payload = row.model_dump(mode='json')
+    payload.update(state='error', state_message='Inference health check failed.')
+    for key, value in change.items():
+        setattr(row, key, value)
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=api.app), base_url='http://test'
+    ) as client:
+        response = await client.put('/model-instances/7', json=payload)
+
+    assert response.status_code == expected, response.text
+    api.lookup.assert_awaited_once_with(api.session, 7, for_update=True, refresh=True)
+    if expected == 200:
+        assert row.state == ModelInstanceStateEnum.ERROR
+    else:
+        api.service.update.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('state', ['initializing', 'error'])
 async def test_conductor_snapshot_preserves_scheduler_cpu_claim(
     router_report_api, state

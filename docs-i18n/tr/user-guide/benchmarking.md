@@ -39,6 +39,8 @@ Yerleşik ShareGPT veri kümesinde giriş token uzunluğu için isteğe bağlı 
 2. Görüntülemek istediğiniz kriteri bulun.
 3. Sonuçları ve yapılandırma anlık görüntüsünü görüntülemek için kıyaslama adına tıklayın.
 
+PD kıyaslaması sırasında Prefill veya Decode motorunun günlüğünde `/v1/chat/completions/render` için HTTP 403 görürseniz asıl `/v1/chat/completions` isteğinin sonucunu ayrıca kontrol edin. Ayrıntılar için [İstem oluşturma isteklerinde HTTP 403](pd-disaggregation.md#http-403-on-render-requests) bölümüne bakın.
+
 ## Kaydedilen izleme verileri { #saved-monitoring }
 
 GPUStack, yeni kıyaslamaların izleme verilerini sunucu veritabanına kaydeder. Varsayılan olarak gömülü PostgreSQL kullanılır. `--database-url` ile başka bir veritabanı yapılandırılabilir. Dağıtım kaynakları kaldırıldıktan sonra da **Stages and Monitoring** görünümünde kıyaslamanın tamamına ve ölçüm aşamalarına ait mevcut grafikler açılabilir. Kaynak metrikleri eksikse arşiv kısmi olabilir. Arşivlenmiş donanım ayrıntılarını görüntüleme yetkisi olan kullanıcılar, kayıt durumunun yanında sıkıştırılmış boyutu görebilir. Kıyaslama sonuçları arşivden bağımsız olarak görüntülenebilir.

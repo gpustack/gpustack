@@ -71,8 +71,9 @@ GPUStack 支持通过多种环境变量进行配置。
 | `GPUSTACK_PROXY_TIMEOUT_SECONDS`               | 代理推理请求的绝对最长时限，单位为秒。                                                                                                 | `1800`  | Server & Worker |
 | `GPUSTACK_LOG_STREAM_TIMEOUT_SECONDS` | 实时日志请求到 Worker 的总时长上限（秒），适用于模型实例、Benchmark 和 KV Cache。设为 `0` 可取消总时长上限；长时间无输出的空闲日志流仍受 `GPUSTACK_PROXY_TIMEOUT_SECONDS`（默认 `1800`）空闲超时限制。 | `GPUSTACK_PROXY_TIMEOUT_SECONDS` (默认为 `1800`) | Server |
 | `GPUSTACK_PROXY_TTFT_TIMEOUT_SECONDS`          | 等待流式响应首个数据块的兜底超时时间，单位为秒。由于包含排队和预填充阶段，应设置得足够宽裕。                             | `300`   | Server & Worker |
-| `GPUSTACK_PROXY_STREAM_IDLE_TIMEOUT_SECONDS`   | 流式响应开始后，数据块之间允许的最长间隔，单位为秒。不适用于非流式响应，因为其响应体仅在结束时返回。 | `60`    | Server & Worker |
+| `GPUSTACK_PROXY_STREAM_IDLE_TIMEOUT_SECONDS`   | 流式响应开始后，数据块之间允许的最长间隔，单位为秒。不适用于非流式响应，因为其响应体仅在结束时返回。部分后端在生成长工具调用参数期间不会输出任何数据，因此该值不宜过小；设为 `0` 可关闭此检查，仅保留 `GPUSTACK_PROXY_TIMEOUT_SECONDS` 总超时。 | `300`  | Server & Worker |
 | `GPUSTACK_PROXY_UPSTREAM_IDLE_TIMEOUT_SECONDS` | Higress 上游连接池的空闲超时时间，单位为秒。与请求持续时间无关：它回收空闲连接，不限制单个请求的时长。        | `3`     | Server          |
+| `GPUSTACK_TUNNEL_COALESCE_MS` | Worker 转发隧道会话的响应后、读取下一个数据块前的等待时间，单位为毫秒，使连续到达的数据块合并为一条隧道消息。流式响应每批最多增加相应的延迟；空闲之后的首个数据块不会被延迟。仅适用于隧道代理模式的 Worker。设为 `0` 可禁用。 | `5` | Worker |
 | `GPUSTACK_TCP_CONNECTOR_LIMIT`                 | HTTP 客户端 TCP 连接器的连接数限制。                                                                                                                             | `1000`  | Server & Worker |
 | `GPUSTACK_SKIP_RESERVE_EPHEMERAL_PORTS` | 启动时不再将 GPUStack 配置的端口范围写入 `/proc/sys/net/ipv4/ip_local_reserved_ports`。适用于主机已自行管理端口保留，或保留这些范围会耗尽临时端口池的情况。 | `false` | Worker |
 

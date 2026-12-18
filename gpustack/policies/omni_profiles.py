@@ -60,6 +60,7 @@ import yaml
 from gpustack.policies.utils import get_vram_claim_from_model_env
 from gpustack.schemas.models import CategoryEnum, Model
 from gpustack.utils.command import find_bool_parameter, find_last_parameter
+from gpustack.utils.vllm_topology import parse_user_parallelism
 
 logger = logging.getLogger(__name__)
 
@@ -805,6 +806,39 @@ def declared_omni_arguments(model: Model) -> List[str]:
             pass
     tokens.extend(model.backend_parameters or [])
     return tokens
+
+
+def parse_explicit_omni_parallelism(
+    declared_arguments: Sequence[str] = (),
+) -> Tuple[Optional[int], Optional[int], int]:
+    """Parse and validate explicit flat parallelism from combined launch args.
+
+    Returns ``(world_size, model_shards, weight_replicas)`` where ``model_shards``
+    is ``TP * PP`` and ``weight_replicas`` is ``DP * PCP`` when any flat parallel
+    dimension is explicitly set, or ``(None, None, 1)`` otherwise.
+    """
+    parallelism = parse_user_parallelism(list(declared_arguments or []), last_wins=True)
+    for name, value in (
+        ("tensor-parallel-size", parallelism.tp),
+        ("pipeline-parallel-size", parallelism.pp),
+        ("prefill-context-parallel-size", parallelism.pcp),
+        ("data-parallel-size", parallelism.dp),
+        ("data-parallel-size-local", parallelism.dpl),
+    ):
+        if value is not None and value <= 0:
+            raise ValueError(f"vLLM: --{name} {value} must be positive.")
+
+    has_explicit = any(
+        v is not None
+        for v in (parallelism.tp, parallelism.pp, parallelism.dp, parallelism.pcp)
+    )
+    if not has_explicit:
+        return None, None, 1
+
+    model_shards = (parallelism.tp or 1) * (parallelism.pp or 1)
+    weight_replicas = (parallelism.dp or 1) * (parallelism.pcp or 1)
+    world_size = model_shards * weight_replicas
+    return world_size, model_shards, weight_replicas
 
 
 def has_advanced_omni_parallel_flags(declared_arguments: Sequence[str] = ()) -> bool:

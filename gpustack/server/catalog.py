@@ -1,11 +1,12 @@
 from datetime import date
 import logging
 import os
-from typing import List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urlparse
 from pathlib import Path
 from fastapi import APIRouter
 import requests
+from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from gpustack.schemas.model_sets import (
@@ -19,6 +20,7 @@ from gpustack.schemas.catalog_source import (
     KIND_DRAFT,
     KIND_MODEL_SET,
 )
+from gpustack.schemas.models import SourceEnum
 from gpustack.schemas.workers import GPUDeviceStatus
 from gpustack.utils import file
 from gpustack.utils.compat_importlib import pkg_resources
@@ -72,6 +74,53 @@ def _entry_to_public(entry: CatalogModelEntry) -> ModelSetPublic:
 
 async def _model_set_entries(session: AsyncSession) -> List[CatalogModelEntry]:
     return await CatalogModelEntry.all_by_fields(session, {"kind": KIND_MODEL_SET})
+
+
+async def catalog_entry_marks(session: AsyncSession, kind: str) -> Tuple:
+    """What identifies the state of the catalog rows of ``kind``: each one's
+    id, payload hash and source, read without their payloads. The source
+    decides whether a configuration shows as GPUStack's or an admin's, and
+    moves alone when another catalog carries the same record."""
+    rows = await session.exec(
+        select(
+            CatalogModelEntry.id,
+            CatalogModelEntry.payload_hash,
+            CatalogModelEntry.source_name,
+            CatalogModelEntry.source_type,
+        )
+        .where(CatalogModelEntry.kind == kind)
+        .order_by(CatalogModelEntry.id)
+    )
+    return tuple(tuple(row) for row in rows.all())
+
+
+def only_modelscope(model_sets: List[ModelSet]) -> bool:
+    """Whether every spec of ``model_sets`` deploys from ModelScope, as the
+    catalog GPUStack serves where Hugging Face is out of reach does."""
+    specs = [spec for model_set in model_sets for spec in model_set.specs]
+    return bool(specs) and all(spec.source == SourceEnum.MODEL_SCOPE for spec in specs)
+
+
+# The model set rows ``catalog_on_modelscope`` last read, by their marks, and
+# what it made of them.
+_on_modelscope: Dict[str, Any] = {}
+
+
+async def catalog_on_modelscope(session: AsyncSession) -> bool:
+    """Whether the catalog in service deploys from ModelScope: the hub a model
+    without one of its own, such as a local path, takes its draft model from.
+
+    Asked on every scheduling pass and instance sync of such a model, so the
+    model sets are read and parsed again only when a row of them changed.
+    """
+    marks = await catalog_entry_marks(session, KIND_MODEL_SET)
+    if _on_modelscope.get("marks") != marks:
+        entries = await _model_set_entries(session)
+        _on_modelscope.update(
+            marks=marks,
+            value=only_modelscope([_entry_to_model_set(entry) for entry in entries]),
+        )
+    return _on_modelscope["value"]
 
 
 async def get_model_sets(session: AsyncSession) -> List[ModelSetPublic]:

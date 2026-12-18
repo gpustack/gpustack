@@ -54,8 +54,8 @@ def sha256_of(text: Optional[str]) -> Optional[str]:
 # So a slow/unreachable host can't hang the request path.
 _FETCH_TIMEOUT_SECONDS = 60
 
-# So a huge body can't exhaust memory. Shared with the probe.
-MAX_SOURCE_BYTES = 4 * 1024 * 1024
+# Limit each official or custom URL document after HTTP decompression.
+MAX_SOURCE_BYTES = 16 * 1024 * 1024
 
 # Followed (a raw link 302s to a CDN) but bounded against loops.
 MAX_REDIRECTS = 5
@@ -122,7 +122,7 @@ async def fetch_source_text(url: Optional[str]) -> str:
                     if total > MAX_SOURCE_BYTES:
                         raise ValueError(
                             f"source exceeds the "
-                            f"{MAX_SOURCE_BYTES // (1024 * 1024)} MB limit"
+                            f"{MAX_SOURCE_BYTES // (1024 * 1024)} MiB limit"
                         )
                     chunks.append(chunk)
     except (httpx.HTTPError, httpx.InvalidURL) as e:

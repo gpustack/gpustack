@@ -184,11 +184,11 @@ Ayrıştırılmış dağıtım ve paylaşılan KV önbelleği alternatif olmakta
 
 | Mod | Önbellek yok | İşlem içi önbellek | Önbellek hizmeti |
 | --- | --- | --- | --- |
-| `vllm-nixl` (NVIDIA varsayılanı) | `NixlConnector` | `NixlConnector` + `LMCacheConnectorV1` | Yalnızca önceden doldurma: `NixlConnector` + LMCache; Yalnızca LMCache |
-| `vllm-mooncake` (NVIDIA) | `MooncakeConnector` | `MooncakeConnector` + `LMCacheConnectorV1` | `MooncakeConnector` + `MooncakeStoreConnector`; Sadece Mooncake |
+| `vllm-nixl` (NVIDIA varsayılanı) | `NixlConnector` | `NixlConnector` + `SimpleCPUOffloadConnector` | Yalnızca önceden doldurma: `NixlConnector` + LMCache; Yalnızca LMCache |
+| `vllm-mooncake` (NVIDIA) | `MooncakeConnector` | `MooncakeConnector` + `SimpleCPUOffloadConnector` | `MooncakeConnector` + `MooncakeStoreConnector`; Sadece Mooncake |
 | `vllm-ascend-mooncake` | Model seçilmiş Mooncake PD konnektörü | PD konnektörü + `SimpleCPUOffloadConnector` | PD konnektörü + `AscendStoreConnector`; Sadece Mooncake |
 
-Süreç içi LMCache alt öğesi her iki rolde de `kv_both` kullanır. Paylaşılan LMCache, yalnızca NIXL için önceden doldurmada desteklenir. MP konektörü, MultiConnector isteğin yükünü NIXL'e atadığında bile önbelleğe alınmış bir öneki yükleyebilir; ikinci eşzamansız tamamlama kod çözmeyi çökertebilir ([vLLM #53049](https://github.com/vllm-project/vllm/issues/53049)). NVIDIA Mooncake Store, ön doldurmada `kv_both` ve kod çözmede `kv_consumer` kullanır. Ascend Store, ön doldurmada `kv_producer` ve kod çözmede `kv_consumer` kullanır. Bu konfigürasyonlar [vLLM 0.29 Mooncake Store](https://docs.vllm.ai/en/v0.29.0/features/mooncake_store_connector_usage/#disaggregated-prefill-decode-xpyd) ve [vLLM-Ascend 0.23 KV havuzu](https://docs.vllm.ai/projects/ascend/en/v0.23.0/user_guide/feature_guide/kv_pool.html)'u takip etmektedir.
+Süreç içi `SimpleCPUOffloadConnector` alt öğesi her iki rolde de `kv_both` kullanır. Paylaşılan LMCache, yalnızca NIXL için önceden doldurmada desteklenir. MP konektörü, MultiConnector isteğin yükünü NIXL'e atadığında bile önbelleğe alınmış bir öneki yükleyebilir; ikinci eşzamansız tamamlama kod çözmeyi çökertebilir ([vLLM #53049](https://github.com/vllm-project/vllm/issues/53049)). NVIDIA Mooncake Store, ön doldurmada `kv_both` ve kod çözmede `kv_consumer` kullanır. Ascend Store, ön doldurmada `kv_producer` ve kod çözmede `kv_consumer` kullanır. Bu konfigürasyonlar [vLLM 0.29 Mooncake Store](https://docs.vllm.ai/en/v0.29.0/features/mooncake_store_connector_usage/#disaggregated-prefill-decode-xpyd) ve [vLLM-Ascend 0.23 KV havuzu](https://docs.vllm.ai/projects/ascend/en/v0.23.0/user_guide/feature_guide/kv_pool.html)'u takip etmektedir.
 
 Ascend, Qwen3, GLM-5 ve DeepSeek V3.1 dahil standart KV düzenleri için `MooncakeConnectorV1`'ı ve DeepSeek V4, V4 Flash ve V4 Pro gibi hibrit düzenler için `MooncakeHybridConnector`'i seçer. Seçim, dağıtım adı yerine sıkıştırılmış dikkat ve yinelenen katmanlar dahil olmak üzere önceden eğitilmiş yapılandırmayı okur. Her iki rol de aynı kayıtlı seçimi kullanır. Düzen meta verileri kullanılamıyorsa karma bağlayıcı, standart düzen geri dönüşünü yönetir. GPUStack, dağıtımın model girişleri için bu seçimi korur; böylece bir üye başladıktan sonra kullanılabilir hale gelen meta veriler, başka bir üyenin farklı bir bağlayıcı kullanmasını sağlayamaz.
 
@@ -289,3 +289,14 @@ Bu kontroller, her rolün moduna göre belirlenen etkin ortamı kullanır. Model
 - Bir grubun tüm üyeleri aynı GPU türünü kullanmalıdır; grup karıştırma kartı türleri atomik olarak kabul edilemez.
 - Roller önceden doldurma, kod çözme ve yönlendirmeyle sınırlıdır.
 - **Yönlendirme politikası.** `vllm-nixl` ve `vllm-ascend-mooncake` modlarında `--enable-igw` etkinken Prefill ve Decode aynı genel politikayı kullanır. Varsayılan değer `cache_aware` olur. Bunu değiştirmek için Router rolünde `--policy` ayarlayın. Statik `vllm-mooncake` ve SGLang gibi aşama bazında politika destekleyen modlarda `--prefill-policy` ve `--decode-policy` kullanın.
+
+### İstem oluşturma isteklerinde HTTP 403 { #http-403-on-render-requests }
+
+`cache_aware` kullanıldığında vLLM Router, `/v1/chat/completions` isteğini yönlendirmeden önce hem Prefill hem de Decode motorundan istemi şablona göre oluşturmasını isteyebilir. vLLM motoru `--enable-scale-out` olmadan çalıştırılıyorsa erişim günlüğünde Router'ın gönderdiği `POST /v1/chat/completions/render` isteği için HTTP 403 görülebilir. Motorun başlatma günlüğündeki `Scale-out endpoints are disabled` iletisi, yatay ölçeklendirme uç noktalarının devre dışı olduğunu doğrular.
+
+Router bu 403 yanıtını `preparation_rejected` olarak sınıflandırır ve yedek yöntem olan `/tokenize` çağrısını atlar. Ön ek eşleşmesini puanlamak için gereken istem tokenları olmadığında Router, ilgili aşamada yükü en düşük olan çalışanı seçebilir. Asıl sohbet isteği yine de başarılı olabilir.
+
+Her iki aşamada da `cache_aware` kullanıldığında Router'ın `vllm_router_kv_routing_inputs_total{transport="pd_decode",result="preparation_rejected"}` Prometheus sayacı yalnızca Decode aşamasında reddedilen hazırlık isteklerini sayar. Bu sayaç HTTP durum kodlarını ayırt etmez ve Prefill aşamasında reddedilen istekleri veya başarısız sohbet isteklerini saymaz.
+
+- Önbelleği dikkate alan yönlendirmeye ihtiyacınız yoksa ve Router genel bir politika kullanıyorsa Router rolünde `--policy round_robin` ayarını kullanın.
+- Önbelleği dikkate alan yönlendirmeyi sürdürmek için ilgili vLLM motorlarında `--enable-scale-out` kullanmayı değerlendirin. Bu seçenek başka uç noktaları da etkinleştirdiği için önce erişim denetimlerini kontrol edin.

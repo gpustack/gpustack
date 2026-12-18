@@ -257,10 +257,11 @@ def test_cluster_secret_routes_require_their_intended_identity(
         management_api.handler.assert_not_awaited()
 
 
-def test_worker_catalog_sync_reaches_the_real_catalog_handler(monkeypatch):
-    app = FastAPI()
-    register_handlers(app)
-    app.include_router(management_router)
+def test_worker_catalog_sync_reaches_the_real_catalog_handler(
+    management_app, monkeypatch
+):
+    app = management_app
+    monkeypatch.setattr(app, "dependency_overrides", {})
     app.dependency_overrides[get_current_user] = lambda: _principal("worker")
     app.dependency_overrides[get_session] = lambda: AsyncMock()
     provider = CacheProvider.model_validate(

@@ -77,3 +77,38 @@ time GPUSTACK_RUNTIME_LOG_LEVEL=debug GPUSTACK_RUNTIME_LOG_EXCEPTION=1 gpustack-
 ```bash
 gpustack-runtime inspect <model instance name>
 ```
+
+## 隧道 Worker 在同一地址重新注册后一直不可达 { #tunnel-worker-stays-unreachable-after-re-registering-on-the-same-address }
+
+处于[隧道代理模式](user-guide/cluster-management.md#tunnel-mode-worker-behind-a-firewall-or-nat)的 worker 被移除后，在同一台机器上以相同的 `--worker-ip` 重新注册，会显示 `Not Ready` 并附带以下消息：
+
+```text
+Server cannot access the worker's health check endpoint at http://<advertise_address>:<port>/healthz.
+Please verify the port requirements in the documentation
+```
+
+心跳仍然正常，worker 会一直处于该状态，直到 server 重启。
+
+server 日志每隔几秒会在 `gpustack.websocket_proxy.message_server` logger 上给出原因：
+
+```text
+[Server] Rejecting client <worker-uuid> claiming CIDRs owned by another client: <ip>/32 (owner <other-worker-uuid>)
+```
+
+每个地址同一时间只能由一条隧道提供服务。前一个 worker 仍持有 `<ip>` 的声明：要么它的记录被删除时进程仍在运行，要么它的隧道处于半开状态（在 NAT 后被断开而 server 没有察觉），从未报告断开。`owner` id 是持有该声明的 worker 的 `worker_uuid`；在多 server 集群中，请在该 worker 所连接的 server 上执行下一步。
+
+1. 通过 `worker_uuid` 找到持有者。如果它仍在列表中，请在 UI 中移除它。移除 worker 会在每台 server 上释放其隧道，并在其进程仍在运行时关闭该进程的隧道。
+2. 如果持有者已不在列表中，说明它的隧道处于半开状态。具备隧道存活检查的 server 会在隧道静默超过读取超时后回收它；否则请重启 server。
+3. 被拒绝的 worker 会自行重连并变为 `Ready`。无需重启 worker。
+
+其他原因的拒绝会以不同的措辞记录，含义也不同：
+
+```text
+[Server] Rejecting client <worker-uuid> with invalid claims: [...]
+[Server] Rejecting client <worker-uuid> claiming CIDRs outside its addresses: [...]
+[Server] Rejecting client <worker-uuid>: its worker is no longer registered
+```
+
+前两种是 worker 宣告了它无权提供服务的地址或 socket 路径，通常指向错误的 `--worker-ip` 或被修改过的客户端。第三种是记录已被删除的 worker：它的进程会不断重连并被拒绝，直到重新注册。
+
+早于这些消息的版本把以上所有情况都记录为 `Rejecting client <worker-uuid> with out-of-policy claims: [...]`，且不指明持有者。在这种情况下，重启 server 以清除过期声明，或使用不同的 `--worker-ip` 重新注册 worker。

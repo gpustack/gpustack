@@ -123,19 +123,28 @@ async def test_fetch_source_text_rejects_bad_responses(mock_http):
     with pytest.raises(ValueError, match="raw file URL"):
         await fetch_source_text("https://host/blob/main/c.yaml")
 
-    # Oversized body with no Content-Length: the cap must hold while streaming.
-    async def body():
-        for _ in range(5):
-            yield b"x" * (1024 * 1024)
-
-    mock_http(lambda request: httpx.Response(200, content=body()))
-    with pytest.raises(ValueError, match="MB limit"):
-        await fetch_source_text("https://host/big.yaml")
-
     # Not UTF-8 at all, rather than stored/hashed with U+FFFD substitutions.
     mock_http(lambda request: httpx.Response(200, content=b"model_sets: \xff\xfe[]"))
     with pytest.raises(ValueError, match="not valid UTF-8"):
         await fetch_source_text("https://host/latin1.yaml")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("extra_byte", [False, True])
+async def test_url_source_size_limit_without_content_length(mock_http, extra_byte):
+    async def body():
+        for _ in range(16):
+            yield b"x" * (1024 * 1024)
+        if extra_byte:
+            yield b"x"
+
+    mock_http(lambda request: httpx.Response(200, content=body()))
+    url = "https://host/catalog.yaml"
+    if extra_byte:
+        with pytest.raises(ValueError, match="16 MiB limit"):
+            await fetch_source_text(url)
+    else:
+        assert len(await fetch_source_text(url)) == 16 * 1024 * 1024
 
 
 @pytest.mark.asyncio
