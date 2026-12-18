@@ -32,7 +32,7 @@ Kendinize ait bir `Source URL` şu koşulları karşılamalıdır:
 
 - `http(s)` olmalı ve kimlik bilgisi taşımamalıdır.
 - Bir depo sayfasına değil, dosyanın kendisine işaret etmelidir.
-- Dosya 4 MB'tan büyük olmamalı ve UTF-8 olmalıdır.
+- Dosya 16 MiB'tan büyük olmamalı ve UTF-8 olmalıdır.
 
 Dosya sunucu tarafından alınır, dolayısıyla hiçbir çalışanın bu adrese erişmesine gerek yoktur.
 
