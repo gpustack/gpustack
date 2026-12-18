@@ -14,7 +14,10 @@ from gpustack.policies.candidate_selectors.base_candidate_selector import (
     RequestEstimateUsage,
     ScheduleCandidatesSelector,
 )
-from gpustack.policies.event_recorder.recorder import EventCollector
+from gpustack.policies.event_recorder.recorder import (
+    EventCollector,
+    log_selector_info,
+)
 from gpustack.policies.utils import (
     estimate_lora_weights_bytes,
     ListMessageBuilder,
@@ -169,8 +172,11 @@ class AscendMindIEResourceFitSelector(ScheduleCandidatesSelector):
             )
             self._diagnostic_messages.append(str(self._scheduling_messages))
         else:
-            logger.info(
-                f"Found {len(candidates)} candidates for the model {self._model.name}."
+            log_selector_info(
+                logger,
+                "Found %s candidates for the model %s.",
+                len(candidates),
+                self._model.name,
             )
         return candidates
 
@@ -353,10 +359,19 @@ class AscendMindIEResourceFitSelector(ScheduleCandidatesSelector):
 
         vram = vram_footprint + vram_weight + vram_kv_cache + vram_computation
 
-        logger.info(
-            f"Estimated model resource usage: "
-            f"RAM: footprint = {byte_to_gib(ram_footprint)} GiB, kv_cache_swappable = {byte_to_gib(ram_kv_cache_swappable)} GiB, total = {byte_to_gib(ram)} GiB, "
-            f"VRAM: footprint = {byte_to_gib(vram_footprint)} GiB, kv_cache = {byte_to_gib(vram_kv_cache)} GiB, weight = {byte_to_gib(vram_weight)} GiB, computation = {byte_to_gib(vram_computation)} GiB, total = {byte_to_gib(vram)} GiB"
+        log_selector_info(
+            logger,
+            "Estimated model resource usage: "
+            "RAM: footprint = %s GiB, kv_cache_swappable = %s GiB, total = %s GiB, "
+            "VRAM: footprint = %s GiB, kv_cache = %s GiB, weight = %s GiB, computation = %s GiB, total = %s GiB",
+            byte_to_gib(ram_footprint),
+            byte_to_gib(ram_kv_cache_swappable),
+            byte_to_gib(ram),
+            byte_to_gib(vram_footprint),
+            byte_to_gib(vram_kv_cache),
+            byte_to_gib(vram_weight),
+            byte_to_gib(vram_computation),
+            byte_to_gib(vram),
         )
 
         return RequestEstimateUsage(ram, vram)
