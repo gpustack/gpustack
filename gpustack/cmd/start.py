@@ -536,6 +536,12 @@ def start_cmd_options(parser_server: argparse.ArgumentParser):
         default=get_gpustack_env("OIDC_REDIRECT_URI"),
     )
     server_group.add_argument(
+        "--oidc-pkce",
+        action=OptionalBoolAction,
+        help="Enable PKCE with S256 for OIDC login. Disabled by default.",
+        default=get_gpustack_env_bool("OIDC_PKCE"),
+    )
+    server_group.add_argument(
         "--oidc-skip-userinfo",
         action=OptionalBoolAction,
         help="Skip using the UserInfo endpoint and retrieve user details from the ID token.",
@@ -1157,6 +1163,7 @@ def set_server_options(args, config_data: dict):
         "oidc_client_id",
         "oidc_client_secret",
         "oidc_redirect_uri",
+        "oidc_pkce",
         "external_auth_post_logout_redirect_key",
         "oidc_skip_userinfo",
         "oidc_use_userinfo",
