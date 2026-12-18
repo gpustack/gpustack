@@ -506,3 +506,20 @@ def test_inspection_stages_missing_icons_only_on_request(
     model = yaml.safe_load(capsys.readouterr().out)["model"]
     assert model["icon"] == "/static/catalog_icons/providers/Org.png"
     assert (tmp_path / "providers/Org.png").is_file()
+
+
+def test_publishers_with_multiple_logos_need_a_matching_family(tmp_path):
+    catalog = tmp_path / "catalog.yaml"
+    cards = [
+        {
+            "icon": f"/static/catalog_icons/{family}.png",
+            "specs": [{"model_scope_model_id": f"Org/{family}-Base"}],
+        }
+        for family in ["Alpha", "Beta"]
+    ]
+    catalog.write_text(yaml.safe_dump({"model_sets": cards}))
+    icons = importer.load_catalog_icons([catalog], by_family=True)
+    provider = importer.ProviderIcons(None, icons, None)
+    assert provider.checkpoint_icon("org/Alpha-Chat") == cards[0]["icon"]
+    assert provider.checkpoint_icon("Org/Beta-7B") == cards[1]["icon"]
+    assert provider.checkpoint_icon("Org/Gamma-7B") is None

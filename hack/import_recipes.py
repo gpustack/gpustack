@@ -2034,10 +2034,12 @@ def opaque_logo(body: bytes) -> Optional[bytes]:
     return out.getvalue()
 
 
-def load_catalog_icons(paths: List[Path]) -> Dict[str, str]:
-    """The icon the model catalogs at ``paths`` give each organization, by the
-    lower-cased organization of the checkpoints its cards name."""
-    icons: Dict[str, str] = {}
+def _family_key(repo: str) -> str:
+    org, name = repo.lower().split("/", 1)
+    return org + "/" + re.split(r"[-_.]", name, maxsplit=1)[0]
+
+
+def _catalog_logos(paths: List[Path]) -> Iterable[Tuple[str, str]]:
     for path in paths:
         if not path.exists():
             continue
@@ -2048,7 +2050,21 @@ def load_catalog_icons(paths: List[Path]) -> Dict[str, str]:
                     "model_scope_model_id"
                 )
                 if model_set.get("icon") and repo and "/" in repo:
-                    icons.setdefault(repo.split("/")[0].lower(), model_set["icon"])
+                    yield repo, model_set["icon"]
+
+
+def load_catalog_icons(paths: List[Path], *, by_family: bool = False) -> Dict[str, str]:
+    """Resolve published logos without assigning a reseller's first brand to all its models."""
+    icons: Dict[str, str] = {}
+    ambiguous = set()
+    for repo, icon in _catalog_logos(paths):
+        org = repo.split("/")[0].lower()
+        for key in (org, _family_key(repo)) if by_family else (org,):
+            if icons.setdefault(key, icon) != icon:
+                ambiguous.add(key)
+    if by_family:
+        for key in ambiguous:
+            del icons[key]
     return icons
 
 
@@ -2071,6 +2087,7 @@ class ProviderIcons:
     ):
         self._fetcher = fetcher
         self._catalog_icons = catalog_icons
+        self._resolved: Dict[str, Optional[str]] = {}
         self._icon_dir = icon_dir
         self._api = vllm_api
         self._logos = {
@@ -2079,6 +2096,15 @@ class ProviderIcons:
                 (yaml.safe_load(logos.read_text()) if logos.exists() else {}) or {}
             ).items()
         }
+
+    def checkpoint_icon(self, repo: str) -> Optional[str]:
+        family = self._catalog_icons.get(_family_key(repo))
+        if family:
+            return family
+        org = repo.split("/")[0]
+        if org.lower() not in self._resolved:
+            self._resolved[org.lower()] = self.icon(org)
+        return self._resolved[org.lower()]
 
     def icon(self, org: str) -> Optional[str]:
         if org.lower() in self._catalog_icons:
@@ -2535,7 +2561,7 @@ def standalone_icons(
     fetcher: Fetcher, icon_dir: Optional[Path] = None, vllm_api: str = VLLM_API
 ) -> ProviderIcons:
     """Reuse packaged assets. Only an explicit staging directory enables downloads."""
-    icons = load_catalog_icons(DEFAULT_CATALOGS)
+    icons = load_catalog_icons(DEFAULT_CATALOGS, by_family=True)
     for path in sorted((ICON_DIR / PROVIDER_ICONS).glob("*")):
         if path.suffix[1:] in ProviderIcons.SAVED:
             icons.setdefault(
@@ -2676,7 +2702,7 @@ class StandaloneModel(BaseModel):
             draft,
             {self.repo_id.lower(): info},
             self.first_synced_at,
-            self.icon or icons.get(org.lower()),
+            self.icon or icons.get(_family_key(self.repo_id)) or icons.get(org.lower()),
         )
         if self.source == "model_scope":
             recipe["home"] = f"{MODELSCOPE_ENDPOINT}/models/{self.repo_id}"
@@ -2916,7 +2942,7 @@ def add_maintained(
     }
     existing = {r["name"]: r for r in document["recipes"]}
     excluded = load_excluded_checkpoints()
-    icons = load_catalog_icons(DEFAULT_CATALOGS)
+    icons = load_catalog_icons(DEFAULT_CATALOGS, by_family=True)
     seen = set()
     for path in sorted(directory.glob("*/*.yaml")):
         key = path.relative_to(directory).with_suffix("").as_posix()
@@ -3083,7 +3109,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         # A native ModelScope publisher need not own the same Hugging Face name.
         icon_dir = args.icon_dir if model.source == "huggingface" else None
         icons = standalone_icons(fetcher, icon_dir, args.vllm_api)
-        model.icon = icons.icon(model.repo_id.split("/")[0])
+        model.icon = icons.checkpoint_icon(model.repo_id)
         print(
             yaml.safe_dump(
                 {
