@@ -356,12 +356,13 @@ def lb_route_envoy_filter(
       exact code; None keeps the builder's 4xx/5xx classes) minus the
       plugin's own rejections re-enters the route so the plugin picks
       another candidate. A route without a fallback tier triggers on "503"
-      alone, and an exact code matches only Envoy-synthesised local
-      replies: NC/UF/UH never reached an engine, while an upstream 503 (a
-      provider's load-shed) is an application answer the client should
-      get verbatim. A class predicate would also re-enter deterministic
-      application errors and let the drain chain answer them with the
-      plugin's no_candidate 503. ``max_internal_redirects`` is
+      alone: the code every connectivity failure is synthesised under
+      (NC/UF/UH), while a class predicate would also re-enter
+      deterministic application errors and let the drain chain answer them
+      with the plugin's no_candidate 503. Upstream replies share the code
+      and the pool composition keeps them out of the default's way (see
+      ``sync_model_route_lb``); an Envoy version with the local-reply
+      matcher input can tighten that further. ``max_internal_redirects`` is
       only the safety valve here: the plugin ends an exhausted request
       itself (its budgets ride the matchRule), and the valve just has to
       stay above the longest chain the plugin may legally walk. None keeps
@@ -541,6 +542,21 @@ async def sync_model_route_lb(
                     {c["cluster"] for c in candidates if not c.get("fallback")}
                 )
                 has_fallback = any(c.get("fallback") for c in candidates)
+                # Provider candidates are external endpoints that answer with
+                # real application 5xx: a load-shed's 503 carries a backoff
+                # hint, and replaying it at every pool member burns each peer
+                # on an upstream that is shedding by design. The matcher
+                # cannot single out Envoy's own connectivity replies either
+                # -- that discriminator needs Envoy 1.38, the bundled
+                # gateway ships 1.36 -- so the drain default stays with the
+                # managed instances, whose own 503 means "unavailable, try a
+                # peer". A pool that includes a provider keeps today's
+                # behaviour: budgets off until set explicitly.
+                has_provider = any(
+                    c.get("kind") == "provider"
+                    for c in candidates
+                    if not c.get("fallback")
+                )
                 # A route without a fallback tier defaults to draining the
                 # main pool when a dispatch fails: the transient failures of
                 # scale-up (the window where the plugin's config lists a
@@ -553,7 +569,9 @@ async def sync_model_route_lb(
                 # pass per cluster); the cap only keeps the rendered number
                 # inside the field's own bounds.
                 default_max_reselections = (
-                    0 if has_fallback else min(max(main_clusters - 1, 0), 100)
+                    0
+                    if has_fallback or has_provider
+                    else min(max(main_clusters - 1, 0), 100)
                 )
                 if policy_config is not None:
                     # the per-route policy knobs ride the same rule — a
@@ -641,15 +659,16 @@ async def sync_model_route_lb(
         istio_networking_api=istio_networking_api,
         present=rule_config is not None,
         reselect=reselect,
-        # Without a fallback tier the re-entry trigger is the one
-        # connectivity code, local replies only: a retryable failure is
-        # what Envoy synthesises when the request never reached an engine
-        # (NC/UF/UH). Every application answer -- a 400 for an over-long
-        # prompt, an engine's 500, an upstream 503 with a Retry-After --
-        # must reach the client after the first attempt, undrained and
-        # unmasked. With a fallback tier the classes stay: entering the
-        # tier is the response to those failures too. No rule at all (a
-        # stripped route) has no redirect to trigger either.
+        # Without a fallback tier the re-entry trigger is the exact
+        # connectivity code: the 503 that NC/UF/UH are synthesised under,
+        # while every other application answer -- a 400 for an over-long
+        # prompt, an engine's 500 -- reaches the client after the first
+        # attempt, undrained and unmasked. An upstream 503 shares the
+        # code; the drain default is kept off provider pools precisely
+        # because their 503s are load-sheds (see the has_provider note).
+        # With a fallback tier the classes stay: entering the tier is the
+        # response to those failures too. No rule at all (a stripped
+        # route) has no redirect to trigger either.
         reentry_status_codes=(
             ["503"] if rule_config is not None and not has_fallback else None
         ),

@@ -219,11 +219,14 @@ def test_get_4xx_5xx_fallback_value_both_classes_sorted_and_deduped():
 
 
 def test_get_4xx_5xx_fallback_value_single_exact_code():
-    # An exact code re-enters on that code alone AND only for local
-    # replies: the LB drain triggers on what Envoy synthesises for a
-    # never-delivered request, while an upstream 503 -- a provider's
-    # load-shed with Retry-After -- is an application answer the client
-    # must receive verbatim.
+    # An exact code re-enters on that code alone, as a plain
+    # single_predicate: the LB drain triggers on the one connectivity
+    # code (NC/UF/UH synthesise under 503) without pulling deterministic
+    # application errors into a class. The local-reply discriminator is
+    # deliberately NOT used here -- it needs Envoy 1.38 and the bundled
+    # gateway ships 1.36, and an unknown typed_config NACKs the whole
+    # route patch; the drain default is scoped by pool composition instead
+    # (see sync_model_route_lb).
     value = get_4xx_5xx_fallback_value(
         "ai-route-route-41.internal",
         fallback_status_codes=["503"],
@@ -232,21 +235,14 @@ def test_get_4xx_5xx_fallback_value_single_exact_code():
         "value"
     ]["custom_response_matcher"]["matcher_list"]["matchers"][0]
     status_pred, _not_lb = matcher["predicate"]["and_matcher"]["predicate"]
-    code_pred, local_pred = status_pred["and_matcher"]["predicate"]
-    assert code_pred["single_predicate"]["value_match"] == {"exact": "503"}
-    assert code_pred["single_predicate"]["input"]["typed_config"]["@type"].endswith(
+    assert "or_matcher" not in status_pred
+    assert status_pred["single_predicate"]["value_match"] == {"exact": "503"}
+    assert status_pred["single_predicate"]["input"]["typed_config"]["@type"].endswith(
         "HttpResponseStatusCodeMatchInput"
-    )
-    assert local_pred["single_predicate"]["value_match"] == {"exact": "true"}
-    assert local_pred["single_predicate"]["input"]["typed_config"]["@type"].endswith(
-        "HttpResponseLocalReplyMatchInput"
     )
 
 
 def test_get_4xx_5xx_fallback_value_class_and_exact_mixed():
-    # A class stays ungated -- the tier-wide trigger catches upstream
-    # errors on purpose -- and only the exact-code branch carries the
-    # local-reply gate; the two join through an or.
     value = get_4xx_5xx_fallback_value(
         "ai-route-route-41.internal",
         fallback_status_codes=["5xx", "404"],
@@ -255,14 +251,20 @@ def test_get_4xx_5xx_fallback_value_class_and_exact_mixed():
         "value"
     ]["custom_response_matcher"]["matcher_list"]["matchers"][0]
     status_or, _not_lb = matcher["predicate"]["and_matcher"]["predicate"]
-    class_pred, exact_group = status_or["or_matcher"]["predicate"]
-    assert class_pred["single_predicate"]["value_match"] == {"exact": "5xx"}
-    assert class_pred["single_predicate"]["input"]["typed_config"]["@type"].endswith(
-        "HttpResponseStatusCodeClassMatchInput"
-    )
-    code_pred, local_pred = exact_group["and_matcher"]["predicate"]
-    assert code_pred["single_predicate"]["value_match"] == {"exact": "404"}
-    assert local_pred["single_predicate"]["value_match"] == {"exact": "true"}
+    # sorted: "404" before "5xx"; each keeps its own input kind
+    by_type = [
+        p["single_predicate"]["input"]["typed_config"]["@type"].rsplit(".", 1)[1]
+        for p in status_or["or_matcher"]["predicate"]
+    ]
+    assert by_type == [
+        "HttpResponseStatusCodeMatchInput",
+        "HttpResponseStatusCodeClassMatchInput",
+    ]
+    exacts = [
+        p["single_predicate"]["value_match"]["exact"]
+        for p in status_or["or_matcher"]["predicate"]
+    ]
+    assert exacts == ["404", "5xx"]
 
 
 @pytest.mark.parametrize(

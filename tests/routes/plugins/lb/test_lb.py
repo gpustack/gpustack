@@ -848,6 +848,28 @@ class TestSyncModelRouteLb:
         # valve: 2 + 3 + 0
         assert filters == [(True, 5, True, ["503"])]
 
+    def test_provider_pool_keeps_the_drain_default_off(self, monkeypatch):
+        # A provider candidate answers with real application 503s (a
+        # load-shed with a backoff hint), and the predicate cannot tell
+        # them from Envoy's connectivity 503s on the bundled Envoy -- so
+        # the drain default stays with managed-instance pools, and a pool
+        # touching a provider behaves exactly as before: budgets 0, no
+        # redirect, an explicit budget still installs the chain.
+        provider = [{"cluster": "p", "targetId": "1", "kind": "provider"}]
+        mixed = [{"cluster": "c", "targetId": "1"}] + provider
+        collector, filters = self._run(monkeypatch, rendered=True, candidates=mixed)
+        config = self._updates(collector)[0].rules[0].config
+        assert config["maxReselections"] == 0
+        assert filters == [(True, None, False, ["503"])]
+
+        collector, filters = self._run(
+            monkeypatch,
+            rendered=True,
+            meta={"lb": {"max_reselections": 1}},
+            candidates=mixed,
+        )
+        assert filters == [(True, 3, True, ["503"])]
+
     def test_fallback_tier_route_keeps_failover_default(self, monkeypatch):
         # Configuring a fallback tier says the first failure belongs there:
         # the adaptive budget stays off, the class trigger stands, and an
@@ -1071,10 +1093,12 @@ class TestEnvoyFilter:
 
     def test_reentry_codes_shape_the_status_predicate(self):
         # The LB re-entry trigger for a route without a fallback tier is
-        # the exact connectivity code on a LOCAL reply only: an upstream
-        # 503 is an application answer and must not be drained or masked.
-        # A class (the fallback-tier default) keeps the class input with no
-        # local-reply gate, and either way the plugin's own rejections are
+        # the exact connectivity code: a plain status-code predicate (the
+        # bundled Envoy is 1.36, which predates the local-reply matcher
+        # input, so upstream replies share the code and provider pools are
+        # kept out of the drain default by pool composition instead -- see
+        # test_provider_pool_keeps_the_drain_default_off). A class keeps
+        # the class input, and either way the plugin's own rejections are
         # excluded by header so a rejection is never re-entered.
         def _predicate(codes):
             body = lb_route_envoy_filter(
@@ -1087,19 +1111,14 @@ class TestEnvoyFilter:
             return matcher["predicate"]["and_matcher"]["predicate"]
 
         status, rejection_exclusion = _predicate(["503"])
-        code_pred, local_pred = status["and_matcher"]["predicate"]
-        assert code_pred["single_predicate"]["input"]["typed_config"]["@type"].endswith(
+        assert "and_matcher" not in status
+        assert status["single_predicate"]["input"]["typed_config"]["@type"].endswith(
             "HttpResponseStatusCodeMatchInput"
         )
-        assert code_pred["single_predicate"]["value_match"] == {"exact": "503"}
-        assert local_pred["single_predicate"]["input"]["typed_config"][
-            "@type"
-        ].endswith("HttpResponseLocalReplyMatchInput")
-        assert local_pred["single_predicate"]["value_match"] == {"exact": "true"}
+        assert status["single_predicate"]["value_match"] == {"exact": "503"}
         assert "not_matcher" in rejection_exclusion
 
         status, _ = _predicate(None)
-        assert "and_matcher" not in status
         assert status["or_matcher"]["predicate"][0]["single_predicate"]["input"][
             "typed_config"
         ]["@type"].endswith("HttpResponseStatusCodeClassMatchInput")
@@ -1108,13 +1127,11 @@ class TestEnvoyFilter:
         ] == {"exact": "4xx"}
 
         status, _ = _predicate(["400", "503"])
-        code_pred, local_pred = status["and_matcher"]["predicate"]
         exacts = [
             p["single_predicate"]["value_match"]["exact"]
-            for p in code_pred["or_matcher"]["predicate"]
+            for p in status["or_matcher"]["predicate"]
         ]
         assert exacts == ["400", "503"]
-        assert local_pred["single_predicate"]["value_match"] == {"exact": "true"}
 
     def test_budget_reaches_the_redirect_policy(self):
         from gpustack.routes.plugins.lb.reconciler import _ensure_envoy_filter
