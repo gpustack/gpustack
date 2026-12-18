@@ -1,0 +1,30 @@
+- backend: vLLM
+  backend_version: ==0.8.5
+  quantization: bf16
+  hardware:
+  - z100
+  gpu_count: 1
+  backend_parameters:
+  - --tensor-parallel-size=1
+  - --dtype=bfloat16
+- backend: vLLM
+  backend_version: '>=0.23.0'
+  quantization: bf16
+  hardware:
+  - 810e
+  - m890
+  gpu_count: 1
+  backend_parameters:
+  - --tensor-parallel-size=1
+- backend: SGLang
+  backend_version: '>=0.5.18'
+  quantization: bf16
+  hardware:
+  - ascend_910b
+  - ascend_910c
+  gpu_count: 1
+  backend_parameters:
+  - --tp-size=1
+  - --device=npu
+  - --dtype=bfloat16
+  - --attention-backend=ascend

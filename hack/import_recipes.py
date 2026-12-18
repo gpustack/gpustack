@@ -4,8 +4,9 @@ Writes ``gpustack/assets/model-recipes.yaml``, the packaged recipe document the
 server serves. Upstream configurations are reused as rendered: vLLM recipes'
 JSON API already expands every hardware x strategy x checkpoint into a launch
 command, and the SGLang cookbook exports the command each of its cells renders
-for `sglang serve`. What this script adds is the translation GPUStack needs and
-nothing else:
+for `sglang serve`. The same build adds GPUStack profiles for existing
+checkpoints from ``hack/recipes/gpustack/``. Use ``--build-only`` to refresh
+those profiles offline. For upstream configurations:
 
 - the upstream hardware id becomes the GPU match in ``hack/recipes/hardware.yaml``;
 - the flags GPUStack sets itself (model, host, port, rendezvous) are dropped;
@@ -55,18 +56,22 @@ import urllib.parse
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
+from typing import Any, Dict, Iterable, List, Literal, Optional, Set, Tuple
 
 import httpx
 import yaml
+from packaging.specifiers import SpecifierSet
 from PIL import Image, ImageOps
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, model_validator
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
 if str(REPOSITORY_ROOT) not in sys.path:
     sys.path.insert(0, str(REPOSITORY_ROOT))
 
+from gpustack.schemas.recipes import RecipeDocument  # noqa: E402
 from gpustack.server.sources.core import MAX_SOURCE_BYTES  # noqa: E402
 from gpustack.utils.recipes import (  # noqa: E402
+    MAINTAINED_RECIPE_SOURCE as SOURCE_GPUSTACK,
     MODELSLIM_DESCRIPTION,
     declares_quantization,
     external_repos,
@@ -83,6 +88,7 @@ DEFAULT_CATALOGS = [
     REPOSITORY_ROOT / "gpustack" / "assets" / "model-catalog-modelscope.yaml",
 ]
 HARDWARE_FILE = REPOSITORY_ROOT / "hack" / "recipes" / "hardware.yaml"
+MAINTAINED_DIR = HARDWARE_FILE.with_name("gpustack")
 EXCLUDED_CHECKPOINTS_FILE = HARDWARE_FILE.with_name("excluded-checkpoints.yaml")
 MODELSCOPE_FILE = REPOSITORY_ROOT / "hack" / "recipes" / "modelscope.yaml"
 LOGOS_FILE = REPOSITORY_ROOT / "hack" / "recipes" / "logos.yaml"
@@ -1820,6 +1826,7 @@ def load_existing(
         return {}
     with open(path) as f:
         document = yaml.safe_load(f) or {}
+    strip_maintained(document)
     existing = {}
     for recipe in document.get("recipes") or []:
         draft = RecipeDraft(
@@ -2450,6 +2457,183 @@ def import_recipes(  # noqa: C901
     return document, report
 
 
+def strip_maintained(document: Dict[str, Any]) -> None:
+    """Keep only the upstream snapshot, including when a local file was removed."""
+    retained = []
+    for recipe in document.get("recipes", []):
+        variants = recipe["variants"]
+        recipe["variants"] = [
+            v for v in variants if v["origin"]["source"] != SOURCE_GPUSTACK
+        ]
+        if recipe["variants"] or not variants:
+            retained.append(recipe)
+    document["recipes"] = retained
+
+
+def hardware_key(hardware: Dict[str, Any]) -> tuple:
+    """Compare device matchers, ignoring card count and hardware id aliases."""
+    return (
+        hardware["vendor"],
+        hardware.get("vendor_variant"),
+        tuple(sorted(hardware.get("gpu_names", []))),
+    )
+
+
+class MaintainedProfile(BaseModel):
+    """One single-worker launch shared by one or more GPU models."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    backend: Literal["vLLM", "SGLang"]
+    backend_version: str
+    quantization: Optional[str] = None
+    hardware: List[str] = Field(min_length=1)
+    gpu_count: int = Field(ge=1)
+    backend_parameters: List[str] = Field(default_factory=list)
+    env: Dict[str, str] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def validate_launch(self) -> "MaintainedProfile":
+        if not SpecifierSet(self.backend_version):
+            raise ValueError("specify a backend version")
+        if any(
+            not p.startswith("--") or " " in p.partition("=")[0]
+            for p in self.backend_parameters
+        ):
+            raise ValueError("use --flag or --flag=value")
+        if required_gpus(self.backend, self.backend_parameters) != self.gpu_count:
+            raise ValueError("gpu_count must match the parallelism flags")
+        if (
+            strip_platform_params(self.backend, self.backend_parameters)
+            != self.backend_parameters
+        ):
+            raise ValueError("GPUStack sets the deployment flags")
+        if strip_platform_env(self.env) != self.env or set(self.env).intersection(
+            MODELSCOPE_ENV
+        ):
+            raise ValueError("GPUStack sets the deployment environment")
+        if references_external_repo(self.backend_parameters):
+            raise ValueError("a maintained profile cannot add another checkpoint")
+        return self
+
+
+def catalog_checkpoints() -> Dict[str, Dict[str, Any]]:
+    """Index existing catalog checkpoints that may have no upstream recipe."""
+    hf, ms = (
+        yaml.safe_load(path.read_text())["model_sets"] for path in DEFAULT_CATALOGS
+    )
+    mirrors = {
+        card["name"]: {
+            spec["model_scope_model_id"].lower(): spec["model_scope_model_id"]
+            for spec in card["specs"]
+            if spec.get("model_scope_model_id")
+        }
+        for card in ms
+    }
+    aliases = {
+        repo.lower(): mirror
+        for repo, mirror in (
+            yaml.safe_load(MODELSCOPE_FILE.read_text()).get("models") or {}
+        ).items()
+    }
+    checkpoints = {}
+    for card in hf:
+        for spec in card["specs"]:
+            repo = spec.get("huggingface_repo_id")
+            if not repo:
+                continue
+            mirror = mirrors.get(card["name"], {}).get(
+                (aliases.get(repo.lower(), repo) or "").lower()
+            )
+            checkpoints[repo.lower()] = {
+                "name": repo,
+                "title": card["name"],
+                "categories": card["categories"],
+                "models": [{"repo_id": repo}],
+                "modelscope_ids": {repo: mirror} if mirror else {},
+                "variants": [],
+            }
+    return checkpoints
+
+
+def profile_owners(document: Dict[str, Any]) -> Dict[str, tuple]:
+    """An exact checkpoint takes its upstream metadata ahead of the catalog's."""
+    owners = {}
+    for recipe in document["recipes"]:
+        for model in recipe["models"]:
+            repo = model["repo_id"].lower()
+            if repo in owners:
+                raise ValueError(f"ambiguous checkpoint: {repo}")
+            owners[repo] = (recipe, model)
+    excluded = load_excluded_checkpoints()
+    for repo, recipe in catalog_checkpoints().items():
+        if repo in excluded:
+            continue
+        owners.setdefault(repo, (recipe, recipe["models"][0]))
+    return owners
+
+
+def add_maintained(document: Dict[str, Any], directory: Path = MAINTAINED_DIR) -> None:
+    """Append local profiles to existing checkpoints, preferring upstream coverage."""
+    hardware = load_hardware()
+    owners = profile_owners(document)
+    covered = {
+        (v["repo_id"].lower(), v["backend"], hardware_key(v["hardware"]))
+        for recipe in document["recipes"]
+        for v in recipe["variants"]
+        if v.get("hardware")
+    }
+    existing = {r["name"]: r for r in document["recipes"]}
+    seen = set()
+    for path in sorted(directory.glob("*/*.yaml")):
+        repo = path.relative_to(directory).with_suffix("").as_posix()
+        if repo not in owners:
+            raise ValueError(f"{path}: unknown checkpoint {repo}")
+        recipe, model = owners[repo]
+        repo = model["repo_id"]
+        try:
+            profiles = TypeAdapter(List[MaintainedProfile]).validate_python(
+                yaml.safe_load(path.read_text())
+            )
+        except ValueError as exc:
+            raise ValueError(f"{path}: {exc}") from exc
+        for profile in profiles:
+            for card in profile.hardware:
+                entry = hardware_entry(hardware, card, profile.gpu_count)
+                if not entry:
+                    raise ValueError(f"{path}: unknown hardware {card}")
+                key = (repo.lower(), profile.backend, hardware_key(entry))
+                if key in seen:
+                    raise ValueError(
+                        f"{path}: duplicate {profile.backend} profile for {card}"
+                    )
+                seen.add(key)
+                if key in covered:
+                    logger.info(
+                        "%s: upstream covers %s on %s", repo, profile.backend, card
+                    )
+                    continue
+                if recipe["name"] not in existing:
+                    document["recipes"].append(recipe)
+                    existing[recipe["name"]] = recipe
+                elif existing[recipe["name"]] is not recipe:
+                    raise ValueError(f"{path}: conflicting recipe name {repo}")
+                recipe["variants"].append(
+                    {
+                        "name": f"gpustack:{profile.backend.lower()}:{repo}:{card}",
+                        "repo_id": repo,
+                        "quantization_key": model.get("quantization_key"),
+                        **profile.model_dump(
+                            exclude={"hardware", "gpu_count"}, exclude_defaults=True
+                        ),
+                        "hardware": entry,
+                        "verification": PROVIDED,
+                        "origin": {"source": SOURCE_GPUSTACK},
+                    }
+                )
+    RecipeDocument.model_validate(document)
+
+
 HEADER = """\
 # Generated by hack/import_recipes.py (make sync-recipes). Do not edit by hand:
 # a rerun rewrites it. Upstream: vLLM recipes (https://recipes.vllm.ai) and the
@@ -2488,6 +2672,11 @@ def print_report(report: Report) -> None:
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT)
+    parser.add_argument(
+        "--build-only",
+        action="store_true",
+        help="rebuild local profiles from the packaged upstream snapshot without fetching",
+    )
     parser.add_argument(
         "--sglang", type=Path, help="an sglang checkout, which holds the cookbook"
     )
@@ -2528,6 +2717,13 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     logging.basicConfig(level=logging.INFO, format="%(message)s")
     logging.getLogger("httpx").setLevel(logging.WARNING)
+    if args.build_only:
+        document = yaml.safe_load(args.output.read_text())
+        strip_maintained(document)
+        add_maintained(document)
+        write_document(document, args.output)
+        return 0
+
     fetcher = Fetcher(args.cache_dir, os.environ.get("HF_TOKEN"))
     modelscope = ModelScopeIds(fetcher)
     document, report = import_recipes(
@@ -2548,6 +2744,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         modelscope,
         args.omni_window_days,
     )
+    add_maintained(document)
     write_document(document, args.output)
     print_report(report)
     unresolved = sorted(set(modelscope.unresolved))

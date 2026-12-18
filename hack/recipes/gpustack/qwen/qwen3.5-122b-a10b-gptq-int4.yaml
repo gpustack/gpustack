@@ -1,0 +1,10 @@
+- backend: vLLM
+  backend_version: '>=0.23.0'
+  quantization: int4
+  hardware:
+  - 810e
+  - m890
+  gpu_count: 2
+  backend_parameters:
+  - --tensor-parallel-size=2
+  - --max-model-len=32768
