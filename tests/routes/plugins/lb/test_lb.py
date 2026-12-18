@@ -717,6 +717,7 @@ class TestSyncModelRouteLb:
         filter_state="absent",
         filter_valve=0,
         filter_provider=None,
+        api=None,
     ) -> None:
         import asyncio
 
@@ -812,7 +813,10 @@ class TestSyncModelRouteLb:
         monkeypatch.setattr(rec, "_ensure_envoy_filter", fake_filter)
 
         collector = RouteArtifactCollector()
-        write_order = []
+        # Shared with the fakes so an aborting pass (a raised probe)
+        # leaves the partial order visible to the test, not the prior one.
+        self.write_order = []
+        write_order = self.write_order
 
         # The restricted flush inside sync_model_route_lb now runs for a
         # local collector too (the create-direction ordering); these
@@ -827,9 +831,8 @@ class TestSyncModelRouteLb:
                 cfg=_Cfg(),
                 session=None,
                 collector=collector,
-                istio_networking_api=_LiveFilterApi(
-                    filter_state, filter_valve, filter_provider
-                ),
+                istio_networking_api=api
+                or _LiveFilterApi(filter_state, filter_valve, filter_provider),
                 model_route=route,
                 ingress_name="ai-route-route-1.internal",
                 event_is_delete=delete,
@@ -967,7 +970,14 @@ class TestSyncModelRouteLb:
         cases = [
             dict(candidates=two, filter_state="absent"),
             dict(candidates=with_fallback, filter_state="plain"),
-            dict(candidates=with_fallback, filter_state="redirect503"),
+            # live 503 with valve 3: the class install's new valve is
+            # 2+0+0=2 (fallback routes keep the drain default off), so
+            # nothing grows and the widening stays rule-first.
+            dict(
+                candidates=with_fallback,
+                filter_state="redirect503",
+                filter_valve=3,
+            ),
             dict(
                 candidates=one,
                 meta={"lb": {"max_reselections": 0}},
@@ -1046,6 +1056,58 @@ class TestSyncModelRouteLb:
             filter_valve=7,
         )
         assert self.write_order == ["flush", "filter"]
+
+    def test_unanswerable_probe_aborts_the_pass(self, monkeypatch):
+        # A probe that times out or 5xxs must not guess: guessing absent
+        # flushes a tier-less rule under a possibly-live wide matcher
+        # (application errors drain into no_candidate), and the failed
+        # filter write would leave that mismatch until a later event.
+        # The raise propagates -- dispatch_route_reconcile aborts the
+        # pass, so NEITHER resource is written and the retry starts from
+        # a fresh probe. A confirmed 404 still reads as absent above.
+        from kubernetes_asyncio.client import ApiException
+
+        class _TimeoutApi:
+            async def get_envoyfilter(self, namespace, name):
+                raise ApiException(status=504, reason="gateway timeout")
+
+        four = [{"cluster": f"c{i}", "targetId": "1"} for i in range(1, 5)]
+        with pytest.raises(ApiException):
+            self._run(
+                monkeypatch,
+                rendered=True,
+                candidates=four,
+                api=_TimeoutApi(),
+            )
+        assert self.write_order == []
+
+    def test_ceiling_prewrite_widens_the_predicate_only_after_the_rule(
+        self, monkeypatch
+    ):
+        # Fallback added to a draining 503 route with a growing ceiling:
+        # the ceiling must accommodate the new budgets before the rule
+        # takes effect, but the class widening must trail the tier
+        # candidates the flush publishes -- so the pass writes twice,
+        # 503-armed first, classes last, with the flush between.
+        two = [{"cluster": "c", "targetId": "1"}, {"cluster": "d", "targetId": "1"}]
+        with_fb = two + [
+            {"cluster": "f", "targetId": "3", "fallback": True},
+            {"cluster": "g", "targetId": "4", "fallback": True},
+        ]
+        _, filters = self._run(
+            monkeypatch,
+            rendered=True,
+            candidates=with_fb,
+            meta={"lb": {"fallback_max_reselections": 3}},
+            filter_state="redirect503",
+            filter_valve=3,
+        )
+        assert self.write_order == ["filter", "flush", "filter"]
+        # first write: narrow predicate, grown valve (2 + main budget 0
+        # (fallback route keeps the drain default off) + 3 fb = 5 > 3);
+        # second write: the class trigger, same ceiling.
+        assert filters[0] == (True, 5, True, ["503"])
+        assert filters[1] == (True, 5, True, None)
 
     def test_staged_narrowing_keeps_the_larger_valve(self, monkeypatch):
         # Fallback tier removed while the new main budget is smaller: the
@@ -1524,57 +1586,79 @@ class TestFilterUpdate:
         assert calls == []
 
 
-class TestStageFilterFirstMatrix:
+class TestStagingDecisionMatrix:
     """The ordering matrix as a pure function: the live filter's trigger,
-    published valve and published pool composition against the new state's
-    trigger, valve and composition."""
+    published valve and published pool composition against the new
+    state's trigger, valve and composition. Outcomes: none (rule-first),
+    target (this filter first), ceiling (valve prewrite under the live
+    narrow predicate, target after the flush)."""
 
     def _live(self, trigger, valve=0, provider=False):
         from gpustack.routes.plugins.lb.reconciler import _LiveFilter
 
         return _LiveFilter(trigger, valve, provider)
 
-    def _stage(self, live, new_trigger, new_valve=0, new_has_provider=False):
-        from gpustack.routes.plugins.lb.reconciler import _stage_filter_first
+    def _decision(self, live, new_trigger, new_valve=0, new_has_provider=False):
+        from gpustack.routes.plugins.lb.reconciler import _staging_decision
 
-        return _stage_filter_first(live, new_trigger, new_valve, new_has_provider)
+        return _staging_decision(live, new_trigger, new_valve, new_has_provider)
 
     def test_absent_never_stages(self):
         # The initial switch: candidates must precede cluster_header.
         live = self._live("absent")
         for trigger in ("none", "503", "class"):
-            assert self._stage(live, trigger, new_valve=9) is False
+            assert self._decision(live, trigger, new_valve=9) == "none"
 
-    def test_wide_install_never_stages(self):
-        for trigger in ("absent", "plain", "redirect503", "redirectclass"):
-            live = self._live(trigger, provider=trigger == "plain")
-            assert self._stage(live, "class", new_valve=9) is False
+    def test_wide_install_relaxes_ceiling_only_ahead(self):
+        # A class install over an equal/smaller valve is a widening, and
+        # widenings follow the pool. Over an equal-state class matcher or
+        # a growing ceiling it is only a relaxation and runs ahead.
+        assert self._decision(self._live("plain"), "class", 9) == "none"
+        assert (
+            self._decision(self._live("redirectclass", valve=9), "class", 9) == "none"
+        )
+        assert (
+            self._decision(self._live("redirectclass", valve=3), "class", 9) == "target"
+        )
+        # Over a live 503 the predicate widening must trail: only the
+        # ceiling may prewrite.
+        assert (
+            self._decision(self._live("redirect503", valve=3), "class", 9) == "ceiling"
+        )
+        assert self._decision(self._live("redirect503", valve=9), "class", 3) == "none"
 
     def test_narrow_install_matrix(self):
         # plain: stage unless the published pool carried a provider.
-        assert self._stage(self._live("plain"), "503", 9) is True
-        assert self._stage(self._live("plain", provider=True), "503", 9) is False
+        assert self._decision(self._live("plain"), "503", 9) == "target"
+        assert self._decision(self._live("plain", provider=True), "503", 9) == "none"
         # class -> 503: withdraw the wide trigger before the rule.
-        assert self._stage(self._live("redirectclass"), "503", 5) is True
+        assert self._decision(self._live("redirectclass"), "503", 5) == "target"
         # 503 -> 503: only valve growth runs ahead.
-        assert self._stage(self._live("redirect503", valve=3), "503", 5) is True
-        assert self._stage(self._live("redirect503", valve=5), "503", 5) is False
-        assert self._stage(self._live("redirect503", valve=7), "503", 5) is False
+        assert self._decision(self._live("redirect503", valve=3), "503", 5) == "target"
+        assert self._decision(self._live("redirect503", valve=5), "503", 5) == "none"
+        assert self._decision(self._live("redirect503", valve=7), "503", 5) == "none"
 
     def test_withdrawal_matrix(self):
         # Wide coverage is withdrawn before the rule whatever the new pool.
-        assert self._stage(self._live("redirectclass"), "none") is True
+        assert self._decision(self._live("redirectclass"), "none") == "target"
         assert (
-            self._stage(self._live("redirectclass"), "none", new_has_provider=True)
-            is True
+            self._decision(self._live("redirectclass"), "none", new_has_provider=True)
+            == "target"
         )
         # Narrow coverage stays up while the pool contracts -- unless the
-        # new rule is provider-bearing, where the trigger must go first.
-        assert self._stage(self._live("redirect503"), "none") is False
+        # new rule is provider-bearing, where the trigger goes down and
+        # the provider annotation goes up conservatively first (a failed
+        # flush can only over-announce from there, never under-report).
+        assert self._decision(self._live("redirect503"), "none") == "none"
         assert (
-            self._stage(self._live("redirect503"), "none", new_has_provider=True)
-            is True
+            self._decision(self._live("redirect503"), "none", new_has_provider=True)
+            == "target"
         )
+        assert (
+            self._decision(self._live("plain"), "none", new_has_provider=True)
+            == "target"
+        )
+        assert self._decision(self._live("plain"), "none") == "none"
 
 
 class TestGatewayEntriesDegrade:

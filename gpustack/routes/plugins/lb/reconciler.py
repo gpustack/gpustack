@@ -596,28 +596,30 @@ async def _lb_filter_probe(
     namespace: str, ingress_name: str, istio_networking_api: Any
 ) -> _LiveFilter:
     """Where the route's LB EnvoyFilter stands: see ``_LiveFilter`` and
-    the LIVE_* constants. The absent reading doubles as "the probe could
-    not be answered", the conservative value: no staging direction is
-    taken on it, so the initial-switch window (no candidates under
-    cluster_header) stays impossible no matter what the live filter
-    actually looks like."""
-    empty = _LiveFilter(LIVE_ABSENT, 0, False)
+    the LIVE_* constants.
+
+    ABSENT is returned only for a confirmed 404 (or an API that cannot
+    answer at all, which the production client never is): a timeout, a
+    503, any read failure PROPAGATES. A guessed order is unsafe in both
+    directions here -- reading a live wide matcher as absent would flush
+    a tier-less rule under it (application errors drain into
+    no_candidate), and the failed write of that same pass would leave
+    the mismatch until some later event. The reconcile framework already
+    has the right reaction to a raise: dispatch_route_reconcile aborts
+    the pass, neither resource is written, and the retry starts from a
+    fresh probe."""
     getter = getattr(istio_networking_api, "get_envoyfilter", None)
     if getter is None:
-        return empty
+        return _LiveFilter(LIVE_ABSENT, 0, False)
     try:
         obj = await getter(namespace=namespace, name=envoy_filter_name(ingress_name))
-        return _probe_live_filter(obj)
     except ApiException as e:
         if e.status != 404:
-            logger.warning(
-                "LB EnvoyFilter probe for %s failed: %s; keeping the rule-first order",
-                ingress_name,
-                e,
-            )
-        return empty
-    except Exception:
-        return empty
+            raise
+        return _LiveFilter(LIVE_ABSENT, 0, False)
+    if obj is None:
+        return _LiveFilter(LIVE_ABSENT, 0, False)
+    return _probe_live_filter(obj)
 
 
 def _new_trigger(
@@ -630,52 +632,77 @@ def _new_trigger(
     return NEW_503 if codes == ["503"] else NEW_CLASS
 
 
-def _stage_filter_first(
+# Staging outcomes: write nothing early, write THIS event's filter first,
+# or (only for a class install over a live 503 matcher with a growing
+# ceiling) prewrite the valve under the live narrow predicate and install
+# the target only after the flush.
+STAGE_NONE = "none"
+STAGE_TARGET = "target"
+STAGE_CEILING = "ceiling"
+
+
+def _staging_decision(
     live: _LiveFilter,
     new_trigger: str,
     new_valve: int,
     new_has_provider: bool,
-) -> bool:
-    """Whether to write the EnvoyFilter BEFORE flushing the matchRule.
+) -> str:
+    """How to order the filter write against the matchRule flush.
 
-    The matrix is ordered by what the LIVE trigger and the PUBLISHED pool
-    can wrongly answer while the two resources disagree:
+    The invariant every branch serves: a staged write may only RELAX
+    what the published rule lives under (wider re-entry, a higher
+    ceiling, a more conservative pool annotation) and must never TIGHTEN
+    coverage or WIDEN the predicate over a rule that cannot answer it.
 
-    - A wide (class) install never runs ahead of its pool: without the
-      tier's candidates published, a deterministic 400 drains and comes
-      back as no_candidate instead of reaching the client or the tier.
-    - A narrow (503) install may run ahead of it, because the code can
-      never mask an application error -- with one exception: the live
-      rule already carries a provider (annotation), whose 503s the fresh
-      trigger would drain into no_candidate.
-    - Replacing or removing a live WIDE trigger runs ahead of the rule:
-      the opposite order publishes a pool that cannot answer the classes
-      while the trigger is still live (the same 400 masking, mirrored).
-    - Keeping a live narrow trigger but growing its valve runs ahead: a
-      bigger chain ceiling is inert until the larger pool arrives, while
-      the reverse leaves a budget the live valve truncates -- 503s
-      surfaced before the last healthy peer is tried.
-    - Removing a live narrow trigger keeps rule-first, because the
-      retiring dispatches still need their re-entry, UNLESS the new rule
-      is provider-bearing: a provider pool answers the narrow trigger
-      with real load-sheds, so the trigger goes first and the window
-      costs only one transient visible 503 (pre-fix behavior).
-    - The initial switch (absent filter) is never staged: a
+    - NEW_CLASS (wide predicate): never installed early over a narrower
+      live state -- without the tier's candidates published, a
+      deterministic 400 drains into no_candidate. Two relaxations still
+      go first: the predicate is ALREADY class and the ceiling grows (the
+      live matcher must accommodate the new budgets before they take
+      effect, or chains truncate into visible 503s); and the predicate
+      is 503 with a growing ceiling (prewrite the ceiling under the
+      NARROW code -- inert against the old rule -- then widen only after
+      the pool that answers classes is published).
+    - NEW_503 (narrow): installable ahead of the rule, it can never mask
+      an application error -- except over a published provider pool,
+      whose zero budget would drain a provider's genuine load-shed into
+      no_candidate. A live class matcher is withdrawn to it first (the
+      mirrored masking).
+    - NEW_NONE (coverage withdrawn or never wanted): a live class goes
+      down first (it masks whatever fresh rule outlives it); a live 503
+      stays until the pool contracted around it -- UNLESS the new rule
+      is provider-bearing, where the trigger's removal AND the provider
+      annotation are both conservative: publishing a provider rule under
+      a live 503 masks its load-sheds, and recording the provider ahead
+      means a failed flush can only over-announce (suppressing staging),
+      never under-report it (authorizing an unsafe one).
+    - LIVE_ABSENT (confirmed 404, the initial switch) never stages: a
       candidate-less cluster_header is permanent, a transient window is
-      not.
+      not. An unanswerable probe never reaches here -- it propagates and
+      aborts the pass unrepaired.
     """
+    if live.trigger == LIVE_ABSENT:
+        return STAGE_NONE
     if new_trigger == NEW_CLASS:
-        return False
+        growing = new_valve > live.valve
+        if growing and live.trigger == LIVE_CLASS:
+            return STAGE_TARGET
+        if growing and live.trigger == LIVE_503:
+            return STAGE_CEILING
+        return STAGE_NONE
     if new_trigger == NEW_503:
         if live.trigger == LIVE_CLASS:
-            return True
+            return STAGE_TARGET
         if live.trigger == LIVE_503:
-            return new_valve > live.valve
-        return live.trigger == LIVE_PLAIN and not live.provider
-    # NEW_NONE: coverage is withdrawn.
+            return STAGE_TARGET if new_valve > live.valve else STAGE_NONE
+        return STAGE_NONE if live.provider else STAGE_TARGET
+    # NEW_NONE: coverage is withdrawn or never wanted.
     if live.trigger == LIVE_CLASS:
-        return True
-    return live.trigger == LIVE_503 and new_has_provider
+        return STAGE_TARGET
+    # Live 503 or plain: provider-bearing new rules stage (the trigger
+    # comes down / the annotation goes up conservatively); instance
+    # scale-downs keep the live re-entry until the pool has contracted.
+    return STAGE_TARGET if new_has_provider else STAGE_NONE
 
 
 async def sync_model_route_lb(
@@ -850,10 +877,11 @@ async def sync_model_route_lb(
     #
     # Once the route is live, the ordering follows what the LIVE filter
     # and PUBLISHED pool can wrongly answer while the two resources
-    # disagree -- see ``_stage_filter_first`` for the full matrix (narrow
-    # installs may run ahead of their pool, wide installs and coverage
-    # additions never; live wide triggers are withdrawn before the rule
-    # that outlives them; valve growth runs ahead).
+    # disagree -- see ``_staging_decision`` for the full matrix (a staged
+    # write may only relax what the published rule lives under: narrow
+    # installs and ceiling growth run ahead, wide installs follow their
+    # pool, live wide triggers are withdrawn first, and a provider join
+    # records its annotation conservatively before the rule lands).
     # The redirect policy goes only where there is a re-selection to make.
     # A re-entry with nowhere to move the request ends in the plugin's
     # no_candidate 503, so on a route with neither a fallback tier nor a
@@ -894,8 +922,10 @@ async def sync_model_route_lb(
     # destination before the collector strips the rule (the strip flush
     # happens outside this function, so "staged first" and "written
     # before the skipped flush" coincide here).
-    stage_filter_first = rule_config is not None and _stage_filter_first(
-        live, new_trigger, new_valve, has_provider
+    staging = (
+        _staging_decision(live, new_trigger, new_valve, has_provider)
+        if rule_config is not None
+        else STAGE_NONE
     )
     filter_kwargs = dict(
         namespace=cfg.gateway_namespace,
@@ -913,18 +943,26 @@ async def sync_model_route_lb(
         # terminal -- two redirects. Sized from the effective budgets.
         max_internal_redirects=new_valve if reselect else None,
     )
-    if stage_filter_first:
-        # A staged write runs ahead of the rule, so its ceiling must not
-        # drop below the live one: the still-published budgets may walk
-        # longer chains, and a smaller valve would truncate them into
-        # visible 503s mid-window. The oversized valve is inert once the
-        # rule lands -- the plugin's budgets, not the valve, bound the
-        # chain -- and the next un-staged write shrinks it back.
-        staged_kwargs = dict(filter_kwargs)
+    if staging in (STAGE_TARGET, STAGE_CEILING):
+        # Both prewrites run ahead of the flush, and a staged ceiling
+        # must never drop below the live one: the still-published budgets
+        # may walk longer chains, and a smaller valve would truncate them
+        # into visible 503s mid-window (the oversized valve is inert once
+        # the rule lands -- the budgets, not the valve, bound the chain,
+        # and the next un-staged write shrinks it back). CEILING carries
+        # the live NARROW predicate instead of the class target: the
+        # growing budgets need the higher ceiling before the new rule
+        # takes effect, but the widening must trail the tier candidates
+        # the flush publishes. Failing a prewrite leaves the old pair
+        # untouched; failing the post-flush write leaves only inert
+        # slack.
+        prewrite = dict(filter_kwargs)
         if reselect:
-            staged_kwargs["max_internal_redirects"] = max(new_valve, live.valve)
-        await _ensure_envoy_filter(**staged_kwargs)
+            prewrite["max_internal_redirects"] = max(new_valve, live.valve)
+        if staging == STAGE_CEILING:
+            prewrite["reentry_status_codes"] = ["503"]
+        await _ensure_envoy_filter(**prewrite)
     if rule_config is not None:
         await collector.flush(cfg, extensions_api, only_cr=CONTEXT_CR_NAME)
-    if not stage_filter_first:
+    if staging != STAGE_TARGET:
         await _ensure_envoy_filter(**filter_kwargs)
