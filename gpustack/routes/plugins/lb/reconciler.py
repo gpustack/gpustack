@@ -620,6 +620,16 @@ async def _lb_filter_probe(
         return empty
 
 
+def _new_trigger(
+    rule: Optional[Dict[str, Any]], reselect: bool, codes: Optional[List[str]]
+) -> str:
+    """What this event asks the redirect to be: no coverage, the narrow
+    exact-code trigger, or the wide class trigger."""
+    if rule is None or not reselect:
+        return NEW_NONE
+    return NEW_503 if codes == ["503"] else NEW_CLASS
+
+
 def _stage_filter_first(
     live: _LiveFilter,
     new_trigger: str,
@@ -871,14 +881,7 @@ async def sync_model_route_lb(
     # redirect to trigger either.
     reentry_codes = ["503"] if rule_config is not None and not has_fallback else None
     new_valve = 2 + effective_max + effective_fallback if reselect else 0
-    if rule_config is None:
-        new_trigger = NEW_NONE  # the delete path is never staged; see below
-    elif not reselect:
-        new_trigger = NEW_NONE
-    elif reentry_codes == ["503"]:
-        new_trigger = NEW_503
-    else:
-        new_trigger = NEW_CLASS
+    new_trigger = _new_trigger(rule_config, reselect, reentry_codes)
     live = (
         await _lb_filter_probe(
             cfg.gateway_namespace, ingress_name, istio_networking_api
@@ -911,7 +914,16 @@ async def sync_model_route_lb(
         max_internal_redirects=new_valve if reselect else None,
     )
     if stage_filter_first:
-        await _ensure_envoy_filter(**filter_kwargs)
+        # A staged write runs ahead of the rule, so its ceiling must not
+        # drop below the live one: the still-published budgets may walk
+        # longer chains, and a smaller valve would truncate them into
+        # visible 503s mid-window. The oversized valve is inert once the
+        # rule lands -- the plugin's budgets, not the valve, bound the
+        # chain -- and the next un-staged write shrinks it back.
+        staged_kwargs = dict(filter_kwargs)
+        if reselect:
+            staged_kwargs["max_internal_redirects"] = max(new_valve, live.valve)
+        await _ensure_envoy_filter(**staged_kwargs)
     if rule_config is not None:
         await collector.flush(cfg, extensions_api, only_cr=CONTEXT_CR_NAME)
     if not stage_filter_first:

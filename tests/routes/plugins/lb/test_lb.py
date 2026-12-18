@@ -1047,6 +1047,25 @@ class TestSyncModelRouteLb:
         )
         assert self.write_order == ["flush", "filter"]
 
+    def test_staged_narrowing_keeps_the_larger_valve(self, monkeypatch):
+        # Fallback tier removed while the new main budget is smaller: the
+        # staged write runs ahead of the rule, and a ceiling below the
+        # live one would truncate the chains the PUBLISHED budgets still
+        # walk (a 503 chain that should reach the fourth fallback
+        # candidate surfaces instead). The staged valve takes the max;
+        # the rule-first write of a later event shrinks it back.
+        two = [{"cluster": "c", "targetId": "1"}, {"cluster": "d", "targetId": "1"}]
+        _, filters = self._run(
+            monkeypatch,
+            rendered=True,
+            candidates=two,
+            filter_state="redirectclass",
+            filter_valve=5,
+        )
+        # new_valve would be 2 + 1 = 3; staged keeps the live 5.
+        assert filters == [(True, 5, True, ["503"])]
+        assert self.write_order == ["filter", "flush"]
+
     def test_provider_joining_a_draining_pool_withdraws_the_trigger_first(
         self, monkeypatch
     ):
