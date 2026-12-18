@@ -52,6 +52,15 @@ GPUStack は、設定用のさまざまな環境変数をサポートします�
 | --- | --- | --- | --- |
 | `GPUSTACK_DEBUG_ENABLE_TRACEMALLOC` | 起動時に Python のメモリ割り当て追跡を有効にします。`--debug` とは独立しています。追跡には CPU とメモリの追加負荷がかかります。変更後は GPUStack の再起動が必要です。 | `false` | Server と Worker |
 
+### 組み込み Prometheus { #built-in-prometheus }
+
+| 変数 | 説明 | デフォルト | 適用先 |
+| --- | --- | --- | --- |
+| `GPUSTACK_BUILTIN_PROMETHEUS_RETENTION_TIME` | メトリクスの最大保持期間。例：`90d`（`--storage.tsdb.retention.time`）。 | （空） | サーバー |
+| `GPUSTACK_BUILTIN_PROMETHEUS_RETENTION_SIZE` | メトリクスの保存容量の上限。例：`80GB`（`--storage.tsdb.retention.size`）。 | （空） | サーバー |
+
+サーバーコンテナに設定して再起動します。空の場合、対応するフラグは渡されません。両方を設定した場合、Prometheus は先に達した上限を適用します。先行書き込みログと一時ファイル用のディスク容量も確保してください。
+
 ### データベース設定 { #database-configuration }
 
 | 変数 | 説明 | デフォルト | 適用先 |

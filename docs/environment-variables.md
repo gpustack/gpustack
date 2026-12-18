@@ -48,6 +48,15 @@ The **Applies to** column indicates where the environment variable should be set
 | --- | --- | --- | --- |
 | `GPUSTACK_DEBUG_ENABLE_TRACEMALLOC` | Enable Python memory allocation tracing at startup. Independent of `--debug`; tracing adds CPU and memory overhead. Restart GPUStack after changing this setting. | `false` | Server & Worker |
 
+### Built-in Prometheus
+
+| Variable | Description | Default | Applies to |
+| --- | --- | --- | --- |
+| `GPUSTACK_BUILTIN_PROMETHEUS_RETENTION_TIME` | Maximum age of stored metrics, e.g. `90d` (`--storage.tsdb.retention.time`). | (empty) | Server |
+| `GPUSTACK_BUILTIN_PROMETHEUS_RETENTION_SIZE` | Storage limit for metrics, e.g. `80GB` (`--storage.tsdb.retention.size`). | (empty) | Server |
+
+Set these on the server container and restart it. Empty values leave the corresponding flags unset. If both limits are set, Prometheus applies whichever it reaches first. Leave room on disk for the write-ahead log and temporary files.
+
 ### Database Configuration
 
 | Variable                   | Description                                  | Default | Applies to |
