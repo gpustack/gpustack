@@ -744,7 +744,14 @@ class TestSyncModelRouteLb:
                             ]
                         }
                     }
-                # "redirect": the custom_response patch is on the cluster.
+                # A live redirect patch, typed by its trigger: the exact
+                # code rides HttpResponseStatusCodeMatchInput, the classes
+                # ride the Class input -- the probe classifies on these.
+                input_type = (
+                    "HttpResponseStatusCodeMatchInput"
+                    if self.state == "redirect503"
+                    else "HttpResponseStatusCodeClassMatchInput"
+                )
                 return {
                     "spec": {
                         "configPatches": [
@@ -753,7 +760,9 @@ class TestSyncModelRouteLb:
                                 "patch": {
                                     "value": {
                                         "typed_per_filter_config": {
-                                            "envoy.filters.http.custom_response": {}
+                                            "envoy.filters.http.custom_response": {
+                                                "@type": input_type
+                                            }
                                         }
                                     }
                                 }
@@ -889,43 +898,65 @@ class TestSyncModelRouteLb:
         # valve: 2 + 3 + 0
         assert filters == [(True, 5, True, ["503"])]
 
-    def test_existing_route_stages_the_redirect_before_the_pool(self, monkeypatch):
-        # The one early-staging transition: a route already on
-        # cluster_header WITHOUT a redirect gains the patch BEFORE the
-        # expanded pool is published. Flushing first would dispatch into
-        # not-yet-created clusters with no re-entry to take -- the visible
-        # 503 the default exists to absorb, in the window the default
-        # itself opens on a route's first scale-up.
+    def test_narrow_trigger_installs_before_the_pool(self, monkeypatch):
+        # The exact-503 trigger can never mask an application error, so
+        # installing it may run ahead of the rule: plain -> 503 is the
+        # first scale-up (dispatches into not-yet-created clusters get
+        # their re-entry before the pool appears), and class -> 503 is a
+        # fallback tier being removed (the wide trigger must be withdrawn
+        # before the tier-less pool is published, or a deterministic 400
+        # drains and answers as no_candidate).
         four = [{"cluster": f"c{i}", "targetId": "1"} for i in range(1, 5)]
         self._run(monkeypatch, rendered=True, candidates=four, filter_state="plain")
         assert self.write_order == ["filter", "flush"]
 
-    def test_rule_first_order_for_every_other_transition(self, monkeypatch):
+        self._run(
+            monkeypatch,
+            rendered=True,
+            candidates=four,
+            filter_state="redirectclass",
+        )
+        assert self.write_order == ["filter", "flush"]
+
+    def test_wide_and_withdrawing_transitions_follow_the_pool(self, monkeypatch):
         # Initial switch (no filter): candidates must precede the
-        # cluster_header. Scale-down (redirect present, none wanted): the
-        # pool contracts BEFORE the re-entry coverage is withdrawn, so
-        # dispatches into the retiring cluster keep it until gone. Fallback
-        # added (redirect present, stays): the tier's candidates publish
-        # before the trigger widens from "503" to the classes -- classes
-        # without the tier would mask a deterministic 400 as no_candidate.
+        # cluster_header. A class trigger never runs ahead of the pool
+        # that answers it: adding a first fallback to a PLAIN route (the
+        # 400 would mask on a tier-less pool) and widening an existing
+        # 503 redirect to classes both flush first. Scale-down keeps
+        # rule-first too: the pool contracts while dispatches into the
+        # retiring cluster still have their (503-only) re-entry.
         one = [{"cluster": "c", "targetId": "1"}]
         two = one + [{"cluster": "d", "targetId": "1"}]
         with_fallback = two + [{"cluster": "f", "targetId": "3", "fallback": True}]
         cases = [
-            (dict(candidates=two, filter_state="absent"), True),
-            (
-                dict(
-                    candidates=one,
-                    meta={"lb": {"max_reselections": 0}},
-                    filter_state="redirect",
-                ),
-                True,
+            dict(candidates=two, filter_state="absent"),
+            dict(candidates=with_fallback, filter_state="plain"),
+            dict(candidates=with_fallback, filter_state="redirect503"),
+            dict(
+                candidates=one,
+                meta={"lb": {"max_reselections": 0}},
+                filter_state="redirect503",
             ),
-            (dict(candidates=with_fallback, filter_state="redirect"), True),
         ]
-        for kwargs, _ in cases:
+        for kwargs in cases:
             self._run(monkeypatch, rendered=True, **kwargs)
             assert self.write_order == ["flush", "filter"], kwargs
+
+    def test_withdrawing_a_wide_trigger_runs_ahead_of_the_rule(self, monkeypatch):
+        # Coverage removal from a class redirect splits by what remains:
+        # a route that keeps no re-selection at all must lose the wide
+        # trigger before the no-fallback rule publishes (400 masking),
+        # while the 503-only withdrawal path of the narrow tests covers
+        # the rest.
+        one = [{"cluster": "c", "targetId": "1"}]
+        self._run(
+            monkeypatch,
+            rendered=True,
+            candidates=one,
+            filter_state="redirectclass",
+        )
+        assert self.write_order == ["filter", "flush"]
 
     def test_provider_pool_keeps_the_drain_default_off(self, monkeypatch):
         # A provider candidate answers with real application 503s (a

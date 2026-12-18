@@ -21,6 +21,7 @@ it the same way, and Istio route-name matching has no prefix
 semantics, so an exact string is the whole story.
 """
 
+import json
 import logging
 from typing import Any, Dict, List, Optional, Set, Tuple
 
@@ -468,32 +469,57 @@ async def _ensure_envoy_filter(
             logger.info("Updated LB EnvoyFilter %s in namespace %s.", name, namespace)
 
 
-def _has_redirect_patch(obj: Any) -> bool:
-    """Whether a fetched LB EnvoyFilter body carries the custom_response
-    patch (as opposed to the cluster_header patch alone)."""
+# The staging decision reads the live filter's TRIGGER WIDTH, so the
+# probe's contract is named, not bare strings: a redirect patch matching
+# the exact connectivity code is narrower than one matching the 4xx/5xx
+# classes, and narrow-before-wide transitions stage filter-first while
+# wide-installs wait for the pool (see sync_model_route_lb's ordering).
+# The values are substrings of the predicates the builder emits.
+FILTER_STATE_ABSENT = "absent"  # no LB EnvoyFilter, or an unanswerable probe
+FILTER_STATE_PLAIN = "plain"  # cluster_header only, no redirect policy
+FILTER_STATE_503 = "redirect503"  # redirect, exact-code trigger (narrow)
+FILTER_STATE_CLASS = "redirectclass"  # redirect, 4xx/5xx class trigger (wide)
+
+
+def _classify_redirect_patch(obj: Any) -> str:
+    """The redirect shape a fetched LB EnvoyFilter carries: the class
+    matcher wins when both inputs appear (the wider reading), an
+    unparseable body reads as the narrowest redirect."""
+    seen_custom_response = False
+    saw_class = False
+    saw_exact = False
     for patch in ((obj or {}).get("spec") or {}).get("configPatches") or []:
         value = ((patch or {}).get("patch") or {}).get("value") or {}
-        if "typed_per_filter_config" in value:
-            return True
-    return False
+        if "typed_per_filter_config" not in value:
+            continue
+        seen_custom_response = True
+        try:
+            rendered = json.dumps(value)
+        except (TypeError, ValueError):
+            rendered = ""
+        saw_class = saw_class or "HttpResponseStatusCodeClassMatchInput" in rendered
+        saw_exact = saw_exact or "HttpResponseStatusCodeMatchInput" in rendered
+    if not seen_custom_response:
+        return FILTER_STATE_PLAIN
+    if saw_class:
+        return FILTER_STATE_CLASS
+    return FILTER_STATE_503 if saw_exact else FILTER_STATE_CLASS
 
 
 async def _lb_filter_state(
     namespace: str, ingress_name: str, istio_networking_api: Any
 ) -> str:
-    """Where the route's LB EnvoyFilter stands: "absent" (the route is not
-    on cluster_header yet — or the probe cannot be answered, the same
-    conservative reading), "plain" (header only, no redirect policy) or
-    "redirect" (the policy is live). Only plain -> redirect is an early
-    staging (see ``sync_model_route_lb``); the other transitions move
-    coverage or the trigger down, or broaden it, and must follow the
-    pool they describe."""
+    """Where the route's LB EnvoyFilter stands: see the FILTER_STATE_*
+    constants. The absent reading doubles as "the probe could not be
+    answered", the conservative value: rule-first ordering keeps the
+    initial-switch window (no candidates under cluster_header) impossible
+    no matter what the live filter actually looks like."""
     getter = getattr(istio_networking_api, "get_envoyfilter", None)
     if getter is None:
-        return "absent"
+        return FILTER_STATE_ABSENT
     try:
         obj = await getter(namespace=namespace, name=envoy_filter_name(ingress_name))
-        return "redirect" if _has_redirect_patch(obj) else "plain"
+        return _classify_redirect_patch(obj)
     except ApiException as e:
         if e.status != 404:
             logger.warning(
@@ -501,9 +527,9 @@ async def _lb_filter_state(
                 ingress_name,
                 e,
             )
-        return "absent"
+        return FILTER_STATE_ABSENT
     except Exception:
-        return "absent"
+        return FILTER_STATE_ABSENT
 
 
 async def sync_model_route_lb(
@@ -675,22 +701,24 @@ async def sync_model_route_lb(
     # fallback) is after the EnvoyFilter write, which reopens the very
     # window this ordering closes.
     #
-    # One transition flips the priority: plain -> redirect. Publishing an
-    # expanded pool before the patch lands leaves the first scale-up
-    # dispatches with no re-entry to take -- the exact visible 503 the
-    # default exists to absorb -- so when the filter is on the cluster
-    # WITHOUT the redirect and this event adds it, the filter is staged
-    # first and the rule flush follows. Every other direction keeps
-    # rule-first, because the filter change there takes coverage away or
-    # broadens the trigger: a scale-down must contract the pool before the
-    # redirect goes (a dispatch into the retired cluster still has its
-    # re-entry until then), and a newly added fallback tier must be
-    # published before the trigger widens from "503" to the classes --
-    # classes without the tier's candidates would answer a deterministic
-    # 400 with the no_candidate 503 instead of the tier or the client.
-    # An absent filter (the initial switch) or an unanswerable probe also
-    # keeps rule-first: a candidate-less cluster_header is permanent, the
-    # scale-up window is transient.
+    # Once the route is live, the ordering follows the TRIGGER'S width,
+    # not whether the filter exists. The narrow trigger (the exact 503)
+    # can never mask an application error, so installing it may run ahead
+    # of the rule: plain -> 503 is the scale-up that the default exists
+    # to absorb (pool first would dispatch into not-yet-created clusters
+    # with no re-entry to take), and class -> 503 is a fallback tier
+    # being removed -- withdrawing the wide trigger first, because the
+    # opposite order publishes a tier-less pool under a live class
+    # trigger, where a deterministic 400 would drain and come back as
+    # no_candidate. The wide trigger (the classes) is the reverse: it
+    # may only widen AFTER the pool that answers it, so every redirect
+    # addition that carries the classes -- a first fallback on a plain
+    # route included -- flushes first. Removing coverage that only ever
+    # caught 503s keeps rule-first too: a scale-down contracts the pool
+    # while dispatches into the retiring cluster still have their
+    # re-entry. An absent filter (the initial switch) or an unanswerable
+    # probe is rule-first by definition: a candidate-less cluster_header
+    # is permanent, a transient window is not.
     # The redirect policy goes only where there is a re-selection to make.
     # A re-entry with nowhere to move the request ends in the plugin's
     # no_candidate 503, so on a route with neither a fallback tier nor a
@@ -706,12 +734,31 @@ async def sync_model_route_lb(
     reselect = rule_config is not None and (
         has_fallback or (effective_max > 0 and main_clusters > 1)
     )
-    stage_filter_first = (
-        reselect
-        and await _lb_filter_state(
+    # Without a fallback tier the re-entry trigger is the exact
+    # connectivity code: the 503 that NC/UF/UH are synthesised under,
+    # while every other application answer -- a 400 for an over-long
+    # prompt, an engine's 500 -- reaches the client after the first
+    # attempt, undrained and unmasked. An upstream 503 shares the code;
+    # the drain default is kept off provider pools precisely because
+    # their 503s are load-sheds (see the has_provider note). With a
+    # fallback tier the classes stay: entering the tier is the response
+    # to those failures too. No rule at all (a stripped route) has no
+    # redirect to trigger either.
+    reentry_codes = ["503"] if rule_config is not None and not has_fallback else None
+    live_state = FILTER_STATE_ABSENT
+    if rule_config is not None:
+        live_state = await _lb_filter_state(
             cfg.gateway_namespace, ingress_name, istio_networking_api
         )
-        == "plain"
+    stage_filter_first = (
+        reselect
+        and reentry_codes == ["503"]
+        and live_state in (FILTER_STATE_PLAIN, FILTER_STATE_CLASS)
+    ) or (
+        # The wide trigger is withdrawn before the rule that outlives it.
+        rule_config is not None
+        and not reselect
+        and live_state == FILTER_STATE_CLASS
     )
     filter_kwargs = dict(
         namespace=cfg.gateway_namespace,
@@ -719,19 +766,7 @@ async def sync_model_route_lb(
         istio_networking_api=istio_networking_api,
         present=rule_config is not None,
         reselect=reselect,
-        # Without a fallback tier the re-entry trigger is the exact
-        # connectivity code: the 503 that NC/UF/UH are synthesised under,
-        # while every other application answer -- a 400 for an over-long
-        # prompt, an engine's 500 -- reaches the client after the first
-        # attempt, undrained and unmasked. An upstream 503 shares the
-        # code; the drain default is kept off provider pools precisely
-        # because their 503s are load-sheds (see the has_provider note).
-        # With a fallback tier the classes stay: entering the tier is the
-        # response to those failures too. No rule at all (a stripped
-        # route) has no redirect to trigger either.
-        reentry_status_codes=(
-            ["503"] if rule_config is not None and not has_fallback else None
-        ),
+        reentry_status_codes=reentry_codes,
         # The safety valve, counted in redirects: one per re-selection the
         # plugin may make in either tier, the hop into the fallback tier
         # (entering it is not a re-selection), and the re-entry on which
