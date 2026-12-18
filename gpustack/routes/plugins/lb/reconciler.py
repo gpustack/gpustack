@@ -356,10 +356,12 @@ def lb_route_envoy_filter(
       exact code; None keeps the builder's 4xx/5xx classes) minus the
       plugin's own rejections re-enters the route so the plugin picks
       another candidate. A route without a fallback tier triggers on "503"
-      alone: that is what Envoy synthesises for every connectivity
-      failure (NC/UF/UH), while a class predicate would also re-enter
-      deterministic application errors and let the drain chain answer them
-      with the plugin's no_candidate 503. ``max_internal_redirects`` is
+      alone, and an exact code matches only Envoy-synthesised local
+      replies: NC/UF/UH never reached an engine, while an upstream 503 (a
+      provider's load-shed) is an application answer the client should
+      get verbatim. A class predicate would also re-enter deterministic
+      application errors and let the drain chain answer them with the
+      plugin's no_candidate 503. ``max_internal_redirects`` is
       only the safety valve here: the plugin ends an exhausted request
       itself (its budgets ride the matchRule), and the valve just has to
       stay above the longest chain the plugin may legally walk. None keeps
@@ -640,13 +642,14 @@ async def sync_model_route_lb(
         present=rule_config is not None,
         reselect=reselect,
         # Without a fallback tier the re-entry trigger is the one
-        # connectivity code: a retryable failure is what Envoy synthesises
-        # as a 503 (NC/UF/UH), while every application error -- a 400 for
-        # an over-long prompt, an engine's 500 -- must reach the client
-        # after the first attempt, undrained and unmasked. With a fallback
-        # tier the classes stay: entering the tier is the response to
-        # those failures too. No rule at all (a stripped route) has no
-        # redirect to trigger either.
+        # connectivity code, local replies only: a retryable failure is
+        # what Envoy synthesises when the request never reached an engine
+        # (NC/UF/UH). Every application answer -- a 400 for an over-long
+        # prompt, an engine's 500, an upstream 503 with a Retry-After --
+        # must reach the client after the first attempt, undrained and
+        # unmasked. With a fallback tier the classes stay: entering the
+        # tier is the response to those failures too. No rule at all (a
+        # stripped route) has no redirect to trigger either.
         reentry_status_codes=(
             ["503"] if rule_config is not None and not has_fallback else None
         ),

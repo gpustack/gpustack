@@ -1071,9 +1071,10 @@ class TestEnvoyFilter:
 
     def test_reentry_codes_shape_the_status_predicate(self):
         # The LB re-entry trigger for a route without a fallback tier is
-        # the exact connectivity code: an exact match rides
-        # HttpResponseStatusCodeMatchInput (value as string), a class keeps
-        # the class input, and either way the plugin's own rejections are
+        # the exact connectivity code on a LOCAL reply only: an upstream
+        # 503 is an application answer and must not be drained or masked.
+        # A class (the fallback-tier default) keeps the class input with no
+        # local-reply gate, and either way the plugin's own rejections are
         # excluded by header so a rejection is never re-entered.
         def _predicate(codes):
             body = lb_route_envoy_filter(
@@ -1086,13 +1087,19 @@ class TestEnvoyFilter:
             return matcher["predicate"]["and_matcher"]["predicate"]
 
         status, rejection_exclusion = _predicate(["503"])
-        assert status["single_predicate"]["input"]["typed_config"]["@type"].endswith(
+        code_pred, local_pred = status["and_matcher"]["predicate"]
+        assert code_pred["single_predicate"]["input"]["typed_config"]["@type"].endswith(
             "HttpResponseStatusCodeMatchInput"
         )
-        assert status["single_predicate"]["value_match"] == {"exact": "503"}
+        assert code_pred["single_predicate"]["value_match"] == {"exact": "503"}
+        assert local_pred["single_predicate"]["input"]["typed_config"][
+            "@type"
+        ].endswith("HttpResponseLocalReplyMatchInput")
+        assert local_pred["single_predicate"]["value_match"] == {"exact": "true"}
         assert "not_matcher" in rejection_exclusion
 
         status, _ = _predicate(None)
+        assert "and_matcher" not in status
         assert status["or_matcher"]["predicate"][0]["single_predicate"]["input"][
             "typed_config"
         ]["@type"].endswith("HttpResponseStatusCodeClassMatchInput")
@@ -1101,11 +1108,13 @@ class TestEnvoyFilter:
         ] == {"exact": "4xx"}
 
         status, _ = _predicate(["400", "503"])
+        code_pred, local_pred = status["and_matcher"]["predicate"]
         exacts = [
             p["single_predicate"]["value_match"]["exact"]
-            for p in status["or_matcher"]["predicate"]
+            for p in code_pred["or_matcher"]["predicate"]
         ]
         assert exacts == ["400", "503"]
+        assert local_pred["single_predicate"]["value_match"] == {"exact": "true"}
 
     def test_budget_reaches_the_redirect_policy(self):
         from gpustack.routes.plugins.lb.reconciler import _ensure_envoy_filter

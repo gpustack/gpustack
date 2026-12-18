@@ -255,7 +255,9 @@ LB_REJECTION_REASONS = ("no_candidate", "max_inflight", "pin_miss")
 # Exact codes exist because the LB re-selection trigger is one connectivity
 # code: a whole 5xx class would also re-enter deterministic application
 # errors (an over-long prompt's 400, an engine's 500) and let the pool-drain
-# chain end in the plugin's no_candidate 503, masking the real error.
+# chain end in the plugin's no_candidate 503, masking the real error. An
+# exact code additionally matches only Envoy-synthesised local replies, so
+# an upstream 503 (a provider's load-shed with Retry-After) passes through.
 _STATUS_CLASS_RE = re.compile(r"^[1-5]xx$")
 _STATUS_CODE_RE = re.compile(r"^[1-5][0-9]{2}$")
 
@@ -392,14 +394,55 @@ def get_4xx_5xx_fallback_value(
     if invalid:
         raise ValueError(f"Invalid fallback status codes: {invalid}")
 
+    def predicate_local_reply() -> Dict[str, Any]:
+        return {
+            "single_predicate": {
+                "input": {
+                    "name": "local_reply",
+                    "typed_config": {
+                        "@type": "type.googleapis.com/envoy.type.matcher.v3.HttpResponseLocalReplyMatchInput"
+                    },
+                },
+                # The input emits "true" for Envoy-synthesised replies and
+                # "false" for upstream responses.
+                "value_match": {"exact": "true"},
+            }
+        }
+
     # Envoy's PredicateList (or_matcher) requires min_items: 2, so a single
-    # status class must use single_predicate directly.
-    predicates = [predicate_response_code(code) for code in codes]
-    status_predicate = (
-        predicates[0]
-        if len(predicates) == 1
-        else {"or_matcher": {"predicate": predicates}}
-    )
+    # entry must use single_predicate directly.
+    def group(predicates: List[Dict[str, Any]]) -> Dict[str, Any]:
+        return (
+            predicates[0]
+            if len(predicates) == 1
+            else {"or_matcher": {"predicate": predicates}}
+        )
+
+    class_preds = [
+        predicate_response_code(c) for c in codes if _STATUS_CLASS_RE.match(c)
+    ]
+    exact_preds = [
+        predicate_response_code(c) for c in codes if not _STATUS_CLASS_RE.match(c)
+    ]
+    if exact_preds:
+        # An exact code is scoped to local replies, and that is the whole
+        # reason exact codes exist: the LB drain re-enters on what Envoy
+        # synthesises for a never-delivered request (NC/UF/UH), while an
+        # upstream 503 -- a provider's load-shed carrying Retry-After, an
+        # engine's own Service Unavailable -- is an application answer.
+        # Replaying it across the pool would ignore the backoff hint, burn
+        # every peer on a load-shedding upstream, and let the drain's
+        # terminal no_candidate mask the real body. A class trigger keeps
+        # no such gate: tier-wide 4xx/5xx is chosen precisely to catch
+        # upstream errors too.
+        exact_group = {
+            "and_matcher": {"predicate": [group(exact_preds), predicate_local_reply()]}
+        }
+        status_predicate = (
+            group(class_preds + [exact_group]) if class_preds else exact_group
+        )
+    else:
+        status_predicate = group(class_preds)
 
     # matcher
     matcher = {
