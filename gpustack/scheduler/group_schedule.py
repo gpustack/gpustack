@@ -119,8 +119,12 @@ def gather_request(model: Model) -> GatherRequest:
     return GatherRequest()
 
 
-async def end_read_transaction(session: Optional[AsyncSession]) -> None:
+async def end_read_transaction(
+    session: Optional[AsyncSession], *, enabled: bool = True
+) -> None:
     """End an active read-only transaction before slow I/O or placement search."""
+    if not enabled:
+        return
     in_tx = getattr(session, "in_transaction", None)
     if callable(in_tx) and in_tx() is True:
         await session.commit()

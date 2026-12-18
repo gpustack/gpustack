@@ -1244,3 +1244,62 @@ async def test_spanning_roles_are_not_pruned_by_single_worker_bound(spanning):
 
     assert isinstance(got, GroupPlacement)
     assert examined == ([1, 2, 3, 1, 2, 3] if spanning else [3, 3])
+
+
+@pytest.mark.asyncio
+async def test_incomplete_sizing_domain_is_not_pruned_under_must_gather():
+    """Partial positive sizing from an unavailable probe must not prune a MustGather domain."""
+    root, layers = tree(
+        [
+            worker(1, "w1", "rack-a"),
+            worker(2, "w2", "rack-a"),
+            worker(3, "w3", "rack-b"),
+        ]
+    )
+    rack_layer_name = layers[0]
+    rack_a_retried = False
+
+    class Capacity:
+        def __init__(self):
+            self._incomplete = set()
+
+        def incomplete_workers(self, role):
+            return set(self._incomplete) if role == "prefill" else set()
+
+        async def sizing(self, role, worker_ids):
+            assert role == "prefill"
+            self._incomplete = {1}
+            # rack-a sums to 2 (< 3 needed), while w1's 1 slot is only a partial bound.
+            return {1: 1, 2: 1, 3: 3}
+
+        async def __call__(self, role, worker_ids, placed):
+            nonlocal rack_a_retried
+            used = {w: 0 for w in worker_ids}
+            for entry in placed:
+                if entry.worker_id in used:
+                    used[entry.worker_id] += 1
+            if set(worker_ids) == {3}:
+                return {3: 3 if role == "prefill" else 0}
+            if len(worker_ids) == 1:
+                return {worker_ids[0]: 1}
+            rack_a_retried = True
+            self._incomplete.discard(1)
+            return {
+                1: max(0, 3 - used[1]),
+                2: max(0, 1 - used[2]),
+            }
+
+    got = await solve_group_placement(
+        root,
+        pd(prefill=3, decode=1),
+        Capacity(),
+        layers,
+        GatherRequest(layer=rack_layer_name, must=True),
+    )
+
+    assert rack_a_retried is True
+    assert isinstance(got, GroupPlacement)
+    assert got.layer == rack_layer_name
+    assert got.domain == "rack-a"
+    assert sorted(got.assignments["prefill"]) == [1, 1, 2]
+    assert got.assignments["decode"] == [1]

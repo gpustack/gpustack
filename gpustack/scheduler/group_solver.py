@@ -23,6 +23,7 @@ import itertools
 import logging
 from dataclasses import dataclass, field
 from typing import (
+    AbstractSet,
     Awaitable,
     Callable,
     Dict,
@@ -323,6 +324,7 @@ async def solve_group_placement(
     sizing = await _size_domains(
         capacity, ordered_roles[0].role, root.descendant_worker_ids()
     )
+    incomplete = _incomplete_workers(capacity, ordered_roles[0].role)
     first_needed = ordered_roles[0].replicas
     has_spanning = any(
         len(_span_of(capacity, ordered_roles[0].role, w)) > 1 for w in sizing
@@ -344,6 +346,7 @@ async def solve_group_placement(
             first_needed,
             has_spanning=has_spanning,
             is_enforced_ceiling=enforced.must and scope_index == ceiling,
+            incomplete=incomplete,
         )
         sized = [
             (
@@ -509,6 +512,11 @@ async def _size_domains(
     return await capacity(role, worker_ids, [])
 
 
+def _incomplete_workers(capacity: CapacityFn, role: str) -> Set[int]:
+    fn = getattr(capacity, "incomplete_workers", None)
+    return set(fn(role)) if fn is not None else set()
+
+
 def _proven_hopeless(members: Sequence[int], sizing: Dict[int, int]) -> bool:
     """Whether the sizing pass **established** this domain holds no member.
 
@@ -540,13 +548,14 @@ def _proven_too_small(
     needed: int,
     *,
     use_capacity_bound: bool,
+    incomplete: AbstractSet[int] = frozenset(),
 ) -> bool:
-    """Whether every member is measured and the domain still cannot fit `needed`."""
+    """Whether every member is completely measured and the domain still cannot fit `needed`."""
     if _proven_hopeless(members, sizing):
         return True
     if not use_capacity_bound:
         return False
-    return all(w in sizing for w in members) and (
+    return all(w in sizing and w not in incomplete for w in members) and (
         sum(sizing[w] for w in members) < needed
     )
 
@@ -558,6 +567,7 @@ def _candidate_domains(
     *,
     has_spanning: bool,
     is_enforced_ceiling: bool,
+    incomplete: AbstractSet[int] = frozenset(),
 ) -> List[TopologyNode]:
     """Select examinable domains in a layer, keeping refusal diagnostics intact."""
     viable = [
@@ -568,6 +578,7 @@ def _candidate_domains(
             sizing,
             first_needed,
             use_capacity_bound=not has_spanning,
+            incomplete=incomplete,
         )
     ]
     if viable:

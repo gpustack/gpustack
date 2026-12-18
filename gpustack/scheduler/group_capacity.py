@@ -202,6 +202,11 @@ class GroupCapacity:
         # Avoids re-running selectors for identical worker/role state across layers.
         self._worker_offer_cache: Dict[tuple, Tuple[int, OfferSlot]] = {}
         self._projection_keys: Dict[str, tuple] = {}
+        self._incomplete_workers: Dict[str, Set[int]] = {}
+
+    def incomplete_workers(self, role: str) -> Set[int]:
+        """Workers whose measured slot count for `role` is a lower bound."""
+        return set(self._incomplete_workers.get(role, ()))
 
     async def __call__(
         self,
@@ -325,6 +330,10 @@ class GroupCapacity:
                 limit,
                 placed_by_worker.get(worker_id, ()),
             )
+            if offer.unavailable:
+                self._incomplete_workers.setdefault(role, set()).add(worker_id)
+            elif role in self._incomplete_workers:
+                self._incomplete_workers[role].discard(worker_id)
             if offer.placements:
                 # Learned here so `_translate` can turn the solver's commits
                 # into something the allocation accounting can read. The whole

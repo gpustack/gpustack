@@ -733,3 +733,82 @@ async def test_vram_admission_locks_and_rejects_subordinate_owner_without_extra_
     )
     session.rollback.assert_awaited_once()
     assert any("VRAM insufficient" in r for r in reasons)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("release_read_tx", [False, True])
+async def test_find_candidate_releases_read_tx_only_when_requested(
+    monkeypatch, release_read_tx
+):
+    from gpustack.policies.resource_view import ResourceView
+
+    class TrackingSession:
+        def __init__(self):
+            self._in_tx = True
+            self.commits = 0
+
+        def in_transaction(self):
+            return self._in_tx
+
+        async def commit(self):
+            self.commits += 1
+            self._in_tx = False
+
+    tx_events = []
+
+    class TrackingFilterChain:
+        def __init__(self, _filters):
+            pass
+
+        async def filter(self, workers):
+            tx_events.append(("filter", session.in_transaction()))
+            # Simulate an intermediate read before the second end_read_transaction site.
+            session._in_tx = True
+            return workers, []
+
+    class DummyScoreChain:
+        def __init__(self, _scorers):
+            pass
+
+        async def score(self, candidates):
+            tx_events.append(("score", session.in_transaction()))
+            return candidates
+
+    session = TrackingSession()
+    model = new_model(1, "m", replicas=1, huggingface_repo_id="org/m")
+    worker = SimpleNamespace(
+        id=1, name="w1", cluster_id=None, status=SimpleNamespace(kernel=None)
+    )
+    monkeypatch.setattr(scheduler, "WorkerFilterChain", TrackingFilterChain)
+    monkeypatch.setattr(
+        scheduler,
+        "build_candidate_selector",
+        lambda *a, **kw: SimpleNamespace(
+            select_candidates=AsyncMock(return_value=[]),
+            get_messages=lambda: [],
+        ),
+    )
+    monkeypatch.setattr(scheduler, "CandidateScoreChain", DummyScoreChain)
+    monkeypatch.setattr(scheduler, "pick_highest_score_candidate", lambda _c: None)
+    monkeypatch.setattr(
+        scheduler,
+        "get_draft_model_source",
+        AsyncMock(return_value=None),
+    )
+
+    await scheduler.find_candidate(
+        session,
+        SimpleNamespace(cache_dir=None),
+        model,
+        [worker],
+        [],
+        resource_view=ResourceView([]),
+        backend_families={},
+        release_read_tx=release_read_tx,
+    )
+
+    assert tx_events == [
+        ("filter", not release_read_tx),
+        ("score", not release_read_tx),
+    ]
+    assert session.commits == (2 if release_read_tx else 0)

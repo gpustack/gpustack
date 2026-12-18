@@ -1087,3 +1087,66 @@ async def test_pd_role_single_instance_scale_out_enforces_gpu_memory_homogeneity
         2,
         3,
     ]
+
+
+@pytest.mark.asyncio
+async def test_pd_role_single_instance_scale_out_checks_each_candidate_against_placed_band(
+    harness,
+):
+    from gpustack.schemas.workers import GPUDeviceStatus, MemoryInfo, WorkerStatus
+
+    def _sized_worker(worker_id, vram_gib):
+        w = _worker()
+        w.id = worker_id
+        w.name = f"worker-{worker_id}"
+        w.status = WorkerStatus(
+            gpu_devices=[
+                GPUDeviceStatus(
+                    index=0,
+                    name="GPU",
+                    type="cuda",
+                    vendor="NVIDIA",
+                    memory=MemoryInfo(total=vram_gib * 1024**3),
+                )
+            ]
+        )
+        return w
+
+    w_90 = _sized_worker(1, 90)
+    w_100 = _sized_worker(2, 100)
+    w_85 = _sized_worker(3, 85)
+    w_90_free = _sized_worker(4, 90)
+    w_95_free = _sized_worker(5, 95)
+    w_100_free = _sized_worker(6, 100)
+    w_101_free = _sized_worker(7, 101)
+    w_no_mem = _worker()
+    w_no_mem.id = 8
+    w_no_mem.name = "worker-8"
+    w_no_mem.status = None
+
+    fleet = [w_90, w_100, w_85, w_90_free, w_95_free, w_100_free, w_101_free, w_no_mem]
+    pd_model = _pd_model()
+    p1 = new_model_instance(10, "pd-prefill-0", pd_model.id, worker_id=w_90.id)
+    p1.role = "prefill"
+    p1.group_id = "g1"
+    p2 = new_model_instance(11, "pd-prefill-1", pd_model.id, worker_id=w_100.id)
+    p2.role = "prefill"
+    p2.group_id = "g1"
+    scaling = new_model_instance(12, "pd-prefill-2", pd_model.id)
+    scaling.role = "prefill"
+    scaling.group_id = "g1"
+
+    harness.selectors["VLLMResourceFitSelector"].seen.clear()
+    await scheduler.find_candidate(
+        None,
+        SimpleNamespace(cache_dir=None),
+        pd_model,
+        fleet,
+        [p1, p2, scaling],
+        role="prefill",
+        exclude_instance_id=scaling.id,
+        group_id="g1",
+    )
+    assert [
+        w.id for w in harness.selectors["VLLMResourceFitSelector"].seen[-1].workers
+    ] == [1, 2, 4, 5, 6]

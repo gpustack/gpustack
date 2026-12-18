@@ -780,6 +780,7 @@ class Scheduler:
                         is not None,
                         group_id=getattr(model_instance, "group_id", None),
                         families_by_owner=families_by_owner,
+                        release_read_tx=True,
                     )
                 except Exception as e:
                     if group_path:
@@ -2137,17 +2138,24 @@ def _filter_pd_role_gpu_memory_homogeneity(
     if not placed_worker_ids:
         return workers, []
     placed_workers = [w for w in all_workers if w.id in placed_worker_ids]
-    if not any(worker_largest_gpu_memory(w) for w in placed_workers):
+    placed_bands = group_workers_by_gpu_memory_size(placed_workers)
+    if not placed_bands:
         return workers, []
-    pool = list({w.id: w for w in (*placed_workers, *workers)}.values())
-    bands = group_workers_by_gpu_memory_size(pool)
-    allowed_ids = {
-        w.id
-        for band in bands
-        if any(w.id in placed_worker_ids for w in band)
-        for w in band
-    }
-    kept = [w for w in workers if w.id in allowed_ids]
+    admitted_by_size: Dict[int, bool] = {}
+    kept: List[Worker] = []
+    for worker in workers:
+        size = worker_largest_gpu_memory(worker)
+        if not size:
+            continue
+        admitted = admitted_by_size.get(size)
+        if admitted is None:
+            admitted = any(
+                len(group_workers_by_gpu_memory_size([*band, worker])) == 1
+                for band in placed_bands
+            )
+            admitted_by_size[size] = admitted
+        if admitted:
+            kept.append(worker)
     if len(kept) < len(workers):
         return kept, [
             f"Matched {len(kept)} of {len(workers)} workers by GPU memory size "
@@ -2171,6 +2179,7 @@ async def find_candidate(
     backend_families: Optional[Mapping[str, str]] = None,
     families_by_owner: Optional[ScopedBackendFamilies] = None,
     retiring_by_worker: Optional[Mapping[int, Set[int]]] = None,
+    release_read_tx: bool = False,
 ) -> Tuple[Optional[ModelInstanceScheduleCandidate], List[str]]:
     """
     Find a schedule candidate for the model instance.
@@ -2239,7 +2248,7 @@ async def find_candidate(
     # flattens the roles away.
     all_workers = workers
     topology = await _group_topology(session, model, group_id, workers)
-    await end_read_transaction(session)
+    await end_read_transaction(session, enabled=release_read_tx)
     workers, platform_messages = filter_pd_artifact_workers(model, role, workers)
     workers, gpu_memory_messages = _filter_pd_role_gpu_memory_homogeneity(
         model, role, group_id, cpu_only, workers, all_workers, model_instances
@@ -2403,7 +2412,7 @@ async def find_candidate(
     )
     if group_scorer is not None:
         candidate_scorers.append(group_scorer)
-    await end_read_transaction(session)
+    await end_read_transaction(session, enabled=release_read_tx)
     candidates = await CandidateScoreChain(candidate_scorers).score(candidates)
 
     # Pick the highest score candidate.

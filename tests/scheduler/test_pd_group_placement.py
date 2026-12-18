@@ -1406,3 +1406,104 @@ async def test_group_capacity_caches_unavailable_zero_slot_worker(config):
     assert second.unavailable == "probe error"
     assert first is not second
     assert second.notes == ["probe failed"]
+
+
+@pytest.mark.asyncio
+async def test_group_capacity_marks_partial_unavailable_offer_as_incomplete_and_retries(
+    config,
+):
+    """A partial unavailable offer during sizing marks the worker incomplete and retries."""
+    from gpustack.policies.base import ModelInstanceScheduleCandidate
+    from gpustack.policies.resource_view import ResourceView
+    from gpustack.scheduler.group_capacity import GroupCapacity, role_demands
+    from gpustack.scheduler.group_solver import (
+        GatherRequest,
+        GroupPlacement,
+        RoleDemand,
+        solve_group_placement,
+    )
+    from gpustack.scheduler.offer_slot import OfferSlot
+    from gpustack.topology.tree import TopologyLayerSpec, build_topology, layer_names
+
+    w1, w2 = _fleet("H100x8", 2)
+    w1.labels = {"rack": "rack-a"}
+    w2.labels = {"rack": "rack-b"}
+    model = _pd_model(2, 1, router=0)
+    specs = [TopologyLayerSpec(layer="rack", label_keys=["rack"])]
+    root = build_topology(specs, [w1, w2])
+    scopes = layer_names(specs)
+
+    def _cand(worker, gpu_idx):
+        return ModelInstanceScheduleCandidate(
+            worker=worker,
+            gpu_indexes=[gpu_idx],
+            gpu_type="cuda",
+            overcommit=False,
+            computed_resource_claim=SimpleNamespace(vram={gpu_idx: 20 * GIB}, ram=GIB),
+        )
+
+    def _make_capacity():
+        probes = {w1.id: 0, w2.id: 0}
+        cap = GroupCapacity(
+            config,
+            model,
+            [w1, w2],
+            [],
+            resource_view=ResourceView([]),
+        )
+        real_worker_offer = cap._worker_offer
+        current_role = {}
+
+        async def tracked_worker_offer(
+            role, projected, worker, instances, limit, worker_placed_key
+        ):
+            current_role[worker.id] = role
+            return await real_worker_offer(
+                role, projected, worker, instances, limit, worker_placed_key
+            )
+
+        async def stub_count(projected, workers, instances, limit):
+            worker = workers[0]
+            if current_role[worker.id] == "prefill":
+                probes[worker.id] += 1
+                if worker.id == w1.id and probes[w1.id] == 1:
+                    return OfferSlot(
+                        worker_id=w1.id,
+                        slots=1,
+                        placements=[_cand(w1, 0)],
+                        unavailable="transient probe error",
+                    )
+                return OfferSlot(
+                    worker_id=worker.id,
+                    slots=min(limit, 2),
+                    placements=[_cand(worker, i) for i in range(min(limit, 2))],
+                )
+            if worker.id == w1.id:
+                return OfferSlot(worker_id=w1.id, slots=1, placements=[_cand(w1, 7)])
+            return OfferSlot(worker_id=w2.id, slots=0, placements=[])
+
+        cap._worker_offer = tracked_worker_offer
+        cap._count_offer_slots = stub_count
+        return cap, probes
+
+    sizing_cap, _ = _make_capacity()
+    solve_cap, solve_probes = _make_capacity()
+    demands = [RoleDemand(**d) for d in role_demands(model)]
+    with _offline()[0]:
+        sizing = await sizing_cap.sizing("prefill", [w1.id, w2.id])
+        assert sizing == {w1.id: 1, w2.id: 2}
+        assert sizing_cap.incomplete_workers("prefill") == {w1.id}
+
+        placement = await solve_group_placement(
+            root,
+            demands,
+            solve_cap,
+            scopes,
+            GatherRequest(layer="rack", must=True),
+        )
+
+    assert isinstance(placement, GroupPlacement)
+    assert placement.domain == f"rack-a / {w1.name}"
+    assert placement.assignments == {"prefill": [w1.id, w1.id], "decode": [w1.id]}
+    assert solve_probes[w1.id] == 2
+    assert solve_cap.incomplete_workers("prefill") == set()
