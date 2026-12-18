@@ -20,7 +20,10 @@ HTTP_422_UNPROCESSABLE = (
 
 
 class HTTPException(Exception):
-    def __init__(
+    # ``args`` are set by ``Exception.__new__`` from the caller's arguments (see
+    # ``http_exception_factory``), so this does not forward to
+    # ``super().__init__``, which would replace them with the stored fields.
+    def __init__(  # noqa: B042
         self,
         status_code: int,
         reason: str,
@@ -297,9 +300,13 @@ def register_handlers(app: FastAPI):
         if isinstance(cause, ClientFacingValidationError):
             message = str(cause)
         else:
+            # Only the location and message of each error: pydantic also carries
+            # the submitted ``input``, which for fields such as passwords is a
+            # secret that must not be echoed back to a client that may log the
+            # response.
             message = f"{len(errors)} validation errors:\n"
             for err in errors:
-                message += f"  {err}\n"
+                message += f"  {err['loc']}: {err['msg']}\n"
         return JSONResponse(
             status_code=HTTP_422_UNPROCESSABLE,
             content=ErrorResponse(

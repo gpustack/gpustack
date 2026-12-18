@@ -28,7 +28,7 @@ Kullanıcı arayüzü veya API aracılığıyla belirlenen bir şifre en az bir 
 ! @ # $ % ^ & * _ + .
 ```
 
-Kullanıcı arayüzü ayrıca şifreleri 6-64 karakterle sınırlandırır.
+Hem kullanıcı arayüzü hem de API, şifrelerin en az 6 karakter uzunluğunda olmasını gerektirir. Kullanıcı arayüzü ayrıca şifreleri en fazla 64 karakterle sınırlandırır.
 
 ## Kullanıcı Oluştur { #create-user }
 
