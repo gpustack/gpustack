@@ -1443,6 +1443,25 @@ def test_sglang_router_variant_selection_handles_versions_and_runner_images():
         "sglang_router.launch_router",
     ]
 
+    # An opaque custom router image does not fall through to an overridden
+    # model-level runner image; it falls back to declared backend versions.
+    opaque_router_image = SimpleNamespace(
+        backend_version="1.0.0",
+        image_name="gpustack/runner:cuda13.0-sglang1.0.0",
+        roles=[
+            SimpleNamespace(
+                name="router",
+                backend_version="0.5.23",
+                image_name="my-registry.example.com/custom-sglang:legacy",
+            )
+        ],
+    )
+    assert mode.router_for_model(opaque_router_image).entrypoint == [
+        "python3",
+        "-m",
+        "sglang_router.launch_router",
+    ]
+
 
 def test_sglang_router_variants_drift_fails_the_load():
     document = _document(
