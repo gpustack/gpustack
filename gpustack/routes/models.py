@@ -87,6 +87,7 @@ from gpustack.schemas.models import (
     ModelsPublic,
     ScalingSchedule,
 )
+from gpustack.utils.model_meta import strip_backend_context_meta
 from gpustack.schemas.model_routes import (
     AccessPolicyEnum,
     ModelRoute,
@@ -2552,6 +2553,10 @@ async def _apply_model_update(
     )
 
     await ModelService(session).update(model, model_in, auto_commit=False)
+    if backend_switched and model.meta:
+        cleaned_meta = strip_backend_context_meta(model.meta)
+        if cleaned_meta != model.meta:
+            model.meta = cleaned_meta
     base_route = await ModelRoute.one_by_fields(
         session, {"name": model.name, "owner_principal_id": model.owner_principal_id}
     )
