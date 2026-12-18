@@ -611,6 +611,25 @@ async def test_lock_scheduling_rows_matches_subordinate_vram_owners_in_sqlite():
             )
         ]
     )
+    workerless_sub_owner = new_model_instance(
+        101,
+        "other-workerless-sub",
+        4,
+        worker_id=None,
+        state=ModelInstanceStateEnum.PENDING,
+    )
+    workerless_sub_owner.cluster_id = 1
+    workerless_sub_owner.source = SourceEnum.HUGGING_FACE
+    workerless_sub_owner.huggingface_repo_id = "org/retry"
+    workerless_sub_owner.distributed_servers = DistributedServers(
+        subordinate_workers=[
+            ModelInstanceSubordinateWorker(
+                worker_id=3,
+                gpu_indexes=[1],
+                computed_resource_claim=ComputedResourceClaim(vram={1: 150 * 1024**3}),
+            )
+        ]
+    )
     unrelated = new_model_instance(
         100,
         "other-unrelated",
@@ -639,7 +658,7 @@ async def test_lock_scheduling_rows_matches_subordinate_vram_owners_in_sqlite():
 
     captured_sql = []
     async with AsyncSession(engine, expire_on_commit=False) as db_session:
-        db_session.add_all([target, sub_owner, unrelated])
+        db_session.add_all([target, sub_owner, workerless_sub_owner, unrelated])
         await db_session.commit()
 
         real_exec = db_session.exec
@@ -661,8 +680,40 @@ async def test_lock_scheduling_rows_matches_subordinate_vram_owners_in_sqlite():
         rows = await scheduler._lock_scheduling_rows(db_session, model, set(), {3})
 
     await engine.dispose()
-    assert {r.id for r in rows} == {7, 99}
+    assert {r.id for r in rows} == {7, 99, 101}
     assert {name for name, _ in captured_sql} == {"mysql", "postgresql", "sqlite"}
+
+    worker3 = Worker(
+        id=3,
+        name="b300-3",
+        ip="10.0.0.3",
+        ifname="eth0",
+        cluster_id=1,
+        state=WorkerStateEnum.READY,
+        system_reserved=SystemReserved(ram=0, vram=0),
+        status=WorkerStatus(
+            memory=MemoryInfo(total=512 * 1024**3, is_unified_memory=False),
+            gpu_devices=[
+                GPUDeviceStatus(
+                    index=idx,
+                    name="NVIDIA B300",
+                    vendor="NVIDIA",
+                    type="cuda",
+                    memory=MemoryInfo(total=200 * 1024**3),
+                )
+                for idx in (0, 1)
+            ],
+        ),
+    )
+    reasons = []
+    assert not scheduler._vram_reservations_fit(
+        {3: worker3},
+        {3: {"cuda": {1: 100 * 1024**3}}},
+        rows,
+        {},
+        reasons=reasons,
+    )
+    assert any("gpu 1 VRAM insufficient" in r for r in reasons)
 
 
 @pytest.mark.asyncio

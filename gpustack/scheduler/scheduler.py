@@ -1391,7 +1391,6 @@ def _subordinate_vram_owner_clause(cluster_id, vram_worker_ids):
     return (
         (ModelInstance.cluster_id == cluster_id)
         & ModelInstance.deleted_at.is_(None)
-        & ModelInstance.worker_id.is_not(None)
         & ModelInstance.distributed_servers.is_not(None)
         & (
             subordinate_json.like('%"subordinate_workers":[{%')

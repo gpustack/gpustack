@@ -2247,18 +2247,13 @@ async def _load_rekey_resolved_indexes(
     addresses: Sequence[str],
     gpu_type: Optional[str],
 ) -> Optional[List[int]]:
-    devices = getattr(
-        getattr(current_worker or reporting_worker, "status", None), "gpu_devices", None
+    worker = (
+        current_worker
+        if current_worker is not None
+        else await Worker.one_by_id(session, reporting_worker.id, refresh=True)
     )
-    resolved = _resolve_rekey_device_indexes(devices, addresses, gpu_type)
-    if resolved is not None or current_worker is not None:
-        return resolved
-    db_worker = await Worker.one_by_id(session, reporting_worker.id, refresh=True)
-    return _resolve_rekey_device_indexes(
-        getattr(getattr(db_worker, "status", None), "gpu_devices", None),
-        addresses,
-        gpu_type,
-    )
+    devices = getattr(getattr(worker, "status", None), "gpu_devices", None)
+    return _resolve_rekey_device_indexes(devices, addresses, gpu_type)
 
 
 def _normalize_collapsed_rekey_target(
