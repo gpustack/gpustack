@@ -1,4 +1,5 @@
 import asyncio
+import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -21,11 +22,6 @@ def _stub_resolution(monkeypatch, *, route):
     """
     monkeypatch.setattr(openai_route, "async_session", lambda: mock_async_session())
     monkeypatch.setattr(
-        openai_route,
-        "parse_request_body",
-        AsyncMock(return_value=("qwen3", False, {"model": "qwen3"}, None)),
-    )
-    monkeypatch.setattr(
         openai_route.UserService,
         "model_allowed_for_user",
         AsyncMock(return_value=True),
@@ -46,6 +42,9 @@ def _request():
     request = MagicMock()
     request.state = State()
     request.url.path = "/v1-openai/chat/completions"
+    request.method = "POST"
+    request.headers = {"Content-Type": "application/json"}
+    request.json = AsyncMock(return_value={"model": "qwen3"})
     request.receive = AsyncMock(side_effect=asyncio.Event().wait)
     return request
 
@@ -190,10 +189,10 @@ async def test_proxy_preserves_api_path_and_selects_rank_owner(
     'component,status',
     [('sglang_smg', 200), ('sglang_smg', 422), ('vllm_hybrid', 200), (None, 200)],
 )
+@pytest.mark.parametrize("stream", [False, "false", None])
 async def test_server_proxy_sends_component_specific_payload(
-    monkeypatch, component, status
+    monkeypatch, component, status, stream
 ):
-    import json
     from aiohttp import ClientSession, web
     from gpustack.schemas.models import ModelInstance
     from gpustack.schemas.workers import Worker
@@ -207,12 +206,8 @@ async def test_server_proxy_sends_component_specific_payload(
         'prompt': '你好',
         'routed_dp_rank': 9,
         'data_parallel_rank': 8,
+        'stream': False,
     }
-    monkeypatch.setattr(
-        openai_route,
-        'parse_request_body',
-        AsyncMock(return_value=('qwen3', False, payload, None)),
-    )
     monkeypatch.setattr(
         openai_route.ModelRouteService,
         'resolve_route_targets',
@@ -263,7 +258,7 @@ async def test_server_proxy_sends_component_specific_payload(
             openai_route.WorkerService, 'get_by_id', AsyncMock(return_value=worker)
         )
         request = _request()
-        request.method = 'POST'
+        request.json = AsyncMock(return_value={**payload, 'stream': stream})
         request.headers = {
             'Content-Type': 'application/json',
             'X-Data-Parallel-Rank': '9',
@@ -275,7 +270,9 @@ async def test_server_proxy_sends_component_specific_payload(
             response = await openai_route.proxy_request_by_model(
                 request, SimpleNamespace(id=1)
             )
+    assert request.state.stream is False
     assert response.status_code == status
+    assert int(response.headers['content-length']) == len(response.body)
     assert json.loads(response.body) == {'message': 'native response'}
     data, headers, raw, path = received[0]
     assert path == '/v1/chat/completions'
@@ -283,6 +280,34 @@ async def test_server_proxy_sends_component_specific_payload(
     assert headers.get('X-Data-Parallel-Rank') == '9'
     assert headers.get('X-SMG-Routing-Key') == 'conversation-123'
     assert int(headers['Content-Length']) == len(raw)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "value,expected",
+    [
+        ("false", False),
+        ("False", False),
+        ("0", False),
+        ("true", True),
+        (None, False),
+        (False, False),
+        (True, True),
+    ],
+)
+async def test_json_stream_matches_forwarded_body(value, expected):
+    request = _request()
+    request.json = AsyncMock(return_value={"model": "qwen3", "stream": value})
+
+    _, stream, body, form = await openai_route.parse_request_body(request)
+    _, data = openai_route._prepare_proxy_request(
+        request, body, form, add_stream_options=stream
+    )
+
+    forwarded = json.loads(data)
+    assert stream is expected
+    assert forwarded["stream"] is expected
+    assert ("stream_options" in forwarded) is expected
 
 
 @pytest.mark.asyncio
