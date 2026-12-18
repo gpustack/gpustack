@@ -5,6 +5,7 @@ from urllib.parse import urlencode
 
 from fastapi import APIRouter, Request
 from fastapi.responses import RedirectResponse
+from sqlmodel import select
 
 from gpustack.api.exceptions import (
     ForbiddenException,
@@ -14,6 +15,7 @@ from gpustack.api.exceptions import (
 )
 from gpustack.api.tenant import (
     TenantContext,
+    assert_cluster_visible,
     assert_resource_visible,
     assert_org_owned_writable,
 )
@@ -23,9 +25,14 @@ from gpustack.schemas.clusters import Cluster
 from gpustack.schemas.gpu_devices import GPUDevice
 from gpustack.schemas.model_metrics import MonitoringCapabilities
 from gpustack.schemas.principals import PrincipalType
-from gpustack.schemas.resource_metrics import ResourceDetail, ResourceMetrics
+from gpustack.schemas.resource_metrics import (
+    ClusterMetrics,
+    ResourceDetail,
+    ResourceMetrics,
+)
 from gpustack.schemas.workers import Worker
 from gpustack.server.deps import SessionDep, TenantContextDep
+from gpustack.monitoring.clusters import collect_cluster_metrics
 from gpustack.monitoring.prometheus import parse_window
 from gpustack.monitoring.time_range import (
     collect_storage_policy,
@@ -274,3 +281,92 @@ async def get_gpu_monitoring_dashboard(
     end: Optional[float] = None,
 ):
     return await _dashboard(request, session, ctx, id, True, window, start, end)
+
+
+async def _resolve_cluster(session, ctx, id: int) -> Cluster:
+    if ctx is None or getattr(ctx.user, 'kind', None) != PrincipalType.USER:
+        raise ForbiddenException(
+            message='Resource monitoring requires a user principal'
+        )
+    if not ctx.is_platform_admin and ctx.current_principal_id is None:
+        raise ForbiddenException(message='A resolved resource tenant is required')
+    if isinstance(id, bool) or not isinstance(id, int) or not 0 < id <= 2**63 - 1:
+        raise InvalidException(message='Invalid cluster identifier')
+    cluster = await Cluster.one_by_id(session, id)
+    assert_cluster_visible(ctx, cluster, not_found_message='Cluster not found')
+    if cluster.deleted_at is not None:
+        raise NotFoundException(message='Cluster not found')
+    return cluster
+
+
+@router.get('/clusters/{id}/metrics', response_model=ClusterMetrics)
+async def get_cluster_metrics(
+    request: Request,
+    session: SessionDep,
+    ctx: TenantContextDep,
+    id: int,
+    window: str = '1h',
+    start: Optional[float] = None,
+    end: Optional[float] = None,
+):
+    cluster = await _resolve_cluster(session, ctx, id)
+    interval = _interval(window, start, end)
+    result = await session.exec(
+        select(Worker).where(
+            Worker.cluster_id == cluster.id,
+            Worker.deleted_at.is_(None),
+        )
+    )
+    workers = list(result.all())
+    return await collect_cluster_metrics(
+        cluster,
+        workers,
+        window_seconds=interval.seconds,
+        start=start,
+        end=end,
+        client=getattr(request.app.state, 'http_client_no_proxy', None),
+    )
+
+
+@router.get(
+    '/clusters/{id}/monitoring-capabilities',
+    response_model=MonitoringCapabilities,
+)
+async def get_cluster_capabilities(
+    request: Request,
+    session: SessionDep,
+    ctx: TenantContextDep,
+    id: int,
+):
+    await _resolve_cluster(session, ctx, id)
+    policy = await collect_storage_policy(
+        getattr(request.app.state, 'http_client_no_proxy', None)
+    )
+    return MonitoringCapabilities(min_query_seconds=1, **policy)
+
+
+@router.get('/clusters/{id}/monitoring-dashboard')
+async def get_cluster_monitoring_dashboard(
+    request: Request,
+    session: SessionDep,
+    ctx: TenantContextDep,
+    id: int,
+    window: str = '1h',
+    start: Optional[float] = None,
+    end: Optional[float] = None,
+):
+    cluster = await _resolve_cluster(session, ctx, id)
+    interval = _interval(window, start, end)
+    cfg = get_global_config()
+    if not cfg.get_grafana_url() or not cfg.grafana_worker_dashboard_uid:
+        raise InvalidException(message='Grafana dashboard settings are not configured')
+    query = {
+        'var-cluster_name': cluster.name,
+        'from': int(interval.start * 1000),
+        'to': int(interval.end * 1000),
+    }
+    base = resolve_grafana_base_url(cfg, request)
+    return RedirectResponse(
+        f'{base}/d/{cfg.grafana_worker_dashboard_uid}/gpustack-worker?{urlencode(query)}',
+        status_code=302,
+    )

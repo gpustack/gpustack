@@ -10,19 +10,20 @@ from gpustack.gateway.client.extensions_higress_io_v1_api import (
 )
 from gpustack.gateway.utils import (
     ModelAIProxyGroup,
-    _ai_proxy_anthropic_capabilities,
     ai_proxy_diff_spec,
     ai_proxy_model_provider_config,
+    ai_proxy_model_provider_type,
     ai_proxy_override,
     apply_ai_proxy_override,
     cleanup_ai_proxy_config,
+    model_ai_proxy_engine,
     model_ai_proxy_plugin_spec,
     model_ai_proxy_provider_id,
     provider_id_prefix,
 )
 
 from gpustack.schemas.model_provider import ModelProvider
-from gpustack.schemas.models import Model
+from gpustack.schemas.models import Model, RoleSpec
 
 ROUTE_A = "default/ai-route-route-1.internal"
 ROUTE_A_FALLBACK = "default/ai-route-route-1.fallback.internal"
@@ -89,27 +90,49 @@ def test_api_tokens_only_present_when_supplied():
     assert "apiTokens" not in ai_proxy_model_provider_config("gpustack-model-7")
 
 
-def test_capabilities_only_present_when_anthropic_is_native():
+def test_entry_is_the_gpustack_model_provider():
+    # The plugin's own type for a self-hosted deployment, which the package
+    # pin guarantees is in the shipped wasm module.
+    assert ai_proxy_model_provider_type == "gpustack-model"
+    assert ai_proxy_model_provider_config("gpustack-model-7")["type"] == (
+        ai_proxy_model_provider_type
+    )
+
+
+def test_upstream_protocols_list_the_families_the_engine_serves():
+    # Always written: with the field absent the plugin loads both families,
+    # and an engine without a /v1/messages route would get Claude requests
+    # passed through to it.
     plain = ai_proxy_model_provider_config("gpustack-model-7")
-    # The openai provider's own defaults already cover the OpenAI surface, so
-    # the common case must not write a capabilities map at all -- an empty one
-    # would be a CR change with no meaning.
-    assert "capabilities" not in plain
-    assert plain["type"] == "openai"
+    assert plain["upstreamProtocols"] == ["openai"]
 
     native = ai_proxy_model_provider_config(
         "gpustack-model-7", native_anthropic_api=True
     )
-    # Still an openai provider: capabilities merge over its defaults, so this is
-    # the OpenAI surface *plus* Anthropic rather than a swap.
-    assert native["type"] == "openai"
-    assert native["capabilities"] == {
-        "anthropic/v1/messages": "/v1/messages",
-        "anthropic/v1/messages/count_tokens": "/v1/messages/count_tokens",
-    }
+    assert native["upstreamProtocols"] == ["openai", "anthropic"]
 
 
-def test_plain_group_keeps_openai_provider_type():
+def test_capabilities_are_not_written():
+    # The families' capability sets are the plugin's own, keyed on
+    # upstreamProtocols; a capabilities map on top would only restate them,
+    # and an empty one would be a CR change with no meaning.
+    assert "capabilities" not in ai_proxy_model_provider_config("gpustack-model-7")
+    assert "capabilities" not in ai_proxy_model_provider_config(
+        "gpustack-model-7", native_anthropic_api=True
+    )
+
+
+def test_engine_only_present_when_supplied():
+    # Absent rather than null: the plugin reads an unset engine as "nothing
+    # that needs the engine applies".
+    assert "engine" not in ai_proxy_model_provider_config("gpustack-model-7")
+    assert (
+        ai_proxy_model_provider_config("gpustack-model-7", engine="sglang")["engine"]
+        == "sglang"
+    )
+
+
+def test_plain_group_renders_gpustack_model_provider_type():
     providers, _rules = model_ai_proxy_plugin_spec(
         groups=[
             ModelAIProxyGroup(
@@ -118,33 +141,74 @@ def test_plain_group_keeps_openai_provider_type():
             )
         ]
     )
-    assert providers[0]["type"] == "openai"
+    assert providers[0]["type"] == "gpustack-model"
+    assert providers[0]["upstreamProtocols"] == ["openai"]
+    assert "engine" not in providers[0]
 
 
-def test_capabilities_do_not_alias_the_module_level_map():
-    """Every provider entry owns its capabilities dict.
+@pytest.mark.parametrize(
+    "backend, roles, engine",
+    [
+        ("vLLM", [], "vllm"),
+        ("SGLang", [], "sglang"),
+        # Unset is the vLLM default the scheduler places the deployment with.
+        (None, [], "vllm"),
+        # A custom backend is not an engine the plugin knows, whatever it wraps.
+        ("vllm-ascend", [], None),
+        ("VoxBox", [], None),
+        # A PD group: each member's *effective* backend counts. A role naming
+        # no backend inherits the deployment's; one backend in two spellings
+        # is one engine; the fronting roles do not count.
+        (
+            None,
+            [
+                RoleSpec(name="prefill"),
+                RoleSpec(name="decode", backend="sglang"),
+                RoleSpec(name="router", backend="sglang-router"),
+            ],
+            None,
+        ),
+        (
+            "SGLang",
+            [
+                RoleSpec(name="prefill"),
+                RoleSpec(name="decode", backend=" SGLang "),
+                RoleSpec(name="router", backend="sglang-router"),
+            ],
+            "sglang",
+        ),
+        ("vLLM", [RoleSpec(name="decode", backend=" vllm ")], "vllm"),
+        # Every member overrides the deployment backend: the deployment's own
+        # value names no engine that runs.
+        (
+            "vLLM",
+            [
+                RoleSpec(name="prefill", backend="SGLang"),
+                RoleSpec(name="decode", backend="SGLang"),
+            ],
+            "sglang",
+        ),
+        ("vLLM", [RoleSpec(name="decode", backend="SGLang")], "sglang"),
+        ("SGLang", [RoleSpec(name="decode", backend="VoxBox")], None),
+    ],
+)
+def test_engine_follows_the_deployment_backend(backend, roles, engine):
+    model = Model(id=5, name="m5", huggingface_repo_id="repo/m5", backend=backend)
+    model.roles = roles or None
+    assert model_ai_proxy_engine(model) == engine
 
-    Nothing in the builder copies ``_ai_proxy_anthropic_capabilities``
-    explicitly -- pydantic validation and ``model_dump`` each construct a fresh
-    dict on the way through. That makes the isolation an implementation detail
-    of pydantic rather than something the code states, so assert it: a provider
-    entry mutated by a later reconcile step must not reach the shared map or
-    another deployment's entry.
-    """
-    before = dict(_ai_proxy_anthropic_capabilities)
-    first = ai_proxy_model_provider_config(
-        "gpustack-model-1", native_anthropic_api=True
+
+def test_engine_reaches_the_provider_entry():
+    providers, _rules = model_ai_proxy_plugin_spec(
+        groups=[
+            ModelAIProxyGroup(
+                model_id=9,
+                service_names={"model-9-1.static"},
+                engine="sglang",
+            )
+        ]
     )
-    second = ai_proxy_model_provider_config(
-        "gpustack-model-2", native_anthropic_api=True
-    )
-
-    assert first["capabilities"] is not _ai_proxy_anthropic_capabilities
-    assert first["capabilities"] is not second["capabilities"]
-
-    first["capabilities"]["anthropic/v1/messages"] = "/mutated"
-    assert _ai_proxy_anthropic_capabilities == before
-    assert second["capabilities"] == before
+    assert providers[0]["engine"] == "sglang"
 
 
 def test_native_anthropic_api_reaches_the_provider_entry():
@@ -159,7 +223,7 @@ def test_native_anthropic_api_reaches_the_provider_entry():
         ],
     )
     (provider,) = providers
-    assert "anthropic/v1/messages" in provider["capabilities"]
+    assert provider["upstreamProtocols"] == ["openai", "anthropic"]
 
 
 def test_plugin_spec_groups_by_deployment():

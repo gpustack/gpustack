@@ -28,7 +28,7 @@ A `Source URL` of your own has to meet these conditions:
 
 - It must be `http(s)`, and it must not carry credentials.
 - It must point at the file itself, not at a repository page.
-- The file must be no larger than 4 MB, and it must be UTF-8.
+- The file must use UTF-8. GPUStack limits each download to 16 MiB after HTTP decompression. The same limit applies to official OTA documents.
 
 The file is fetched by the server, so no worker needs access to that address.
 

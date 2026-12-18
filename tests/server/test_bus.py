@@ -1387,3 +1387,161 @@ async def test_coalesced_scalar_has_local_history_shape(remote_first, old, new):
             )
         )
     assert (await subscriber.receive()).changed_fields["config"] == (before, after)
+
+
+@pytest.mark.asyncio
+async def test_route_key_dispatches_only_matching_subscribers_and_wildcards():
+    from types import SimpleNamespace
+
+    bus = EventBus()
+    sub_c1 = bus.subscribe(
+        "modelinstance", source="streaming", route_key=("cluster_id", 1)
+    )
+    sub_c2 = bus.subscribe(
+        "modelinstance", source="streaming", route_key=("cluster_id", 2)
+    )
+    sub_all = bus.subscribe("modelinstance", source="controller")
+
+    ev = Event(
+        type=EventType.UPDATED,
+        data=SimpleNamespace(id=10, cluster_id=1),
+        id=10,
+    )
+    await bus.publish("modelinstance", ev)
+
+    assert not bus._pending_tasks
+    assert sub_c1.queue.qsize() == 1
+    assert sub_c2.queue.qsize() == 0
+    assert sub_all.queue.qsize() == 1
+    assert (await sub_c1.receive()).id == 10
+    assert (await sub_all.receive()).id == 10
+
+    bus.unsubscribe("modelinstance", sub_c1)
+    bus.unsubscribe("modelinstance", sub_c2)
+    bus.unsubscribe("modelinstance", sub_all)
+    assert "modelinstance" not in bus._indexed_subscribers
+    assert "modelinstance" not in bus._wildcard_subscribers
+
+
+@pytest.mark.asyncio
+async def test_id_only_tombstone_broadcasts_to_indexed_subscribers():
+    bus = EventBus()
+    sub_c1 = bus.subscribe(
+        "modelinstance", source="streaming", route_key=("cluster_id", 1)
+    )
+    sub_c2 = bus.subscribe(
+        "modelinstance", source="streaming", route_key=("cluster_id", 2)
+    )
+
+    tombstone = Event(type=EventType.DELETED, data={"id": 42}, id=42)
+    await bus.publish("modelinstance", tombstone)
+
+    assert (await sub_c1.receive()).id == 42
+    assert (await sub_c2.receive()).id == 42
+    bus.unsubscribe("modelinstance", sub_c1)
+    bus.unsubscribe("modelinstance", sub_c2)
+
+
+@pytest.mark.asyncio
+async def test_subscriber_preserves_fifo_when_backpressure_drains():
+    """A newer event arriving while an earlier backpressured put is still
+    pending must not jump ahead via put_nowait once the consumer frees a slot."""
+    bus = EventBus()
+    sub = Subscriber(topic="t", source="test", queue_size=1)
+    bus.subscribers["t"] = [sub]
+    bus._wildcard_subscribers["t"] = [sub]
+
+    e1 = Event(type=EventType.CREATED, data={"id": 1}, id=1)
+    e2 = Event(type=EventType.CREATED, data={"id": 2}, id=2)
+    e3 = Event(type=EventType.DELETED, data={"id": 2}, id=2)
+
+    # Fill the single slot, then park e2 on backpressure.
+    await bus.publish("t", e1)
+    await bus.publish("t", e2)
+    assert sub._pending_puts == 1
+
+    # Free the slot without letting e2's task resume first, then publish e3.
+    first = sub.queue.get_nowait()
+    assert first.id == 1
+    assert not sub.queue.full()
+
+    await bus.publish("t", e3)
+    assert sub._pending_puts == 2
+
+    second = await sub.receive()
+    third = await sub.receive()
+    assert [second.type, third.type] == [EventType.CREATED, EventType.DELETED]
+    assert [second.id, third.id] == [2, 2]
+    assert sub._pending_puts == 0
+
+
+@pytest.mark.asyncio
+async def test_route_event_tolerates_unhashable_indexed_field_values():
+    from types import SimpleNamespace
+
+    bus = EventBus()
+    sub_indexed = bus.subscribe("t", source="streaming", route_key=("cluster_id", 1))
+    sub_wildcard = bus.subscribe("t", source="controller")
+
+    ev = Event(
+        type=EventType.UPDATED,
+        data=SimpleNamespace(id=7, cluster_id=["unexpected"]),
+        id=7,
+    )
+    await bus.publish("t", ev)
+
+    assert sub_indexed.queue.qsize() == 0
+    assert (await sub_wildcard.receive()).id == 7
+    bus.unsubscribe("t", sub_indexed)
+    bus.unsubscribe("t", sub_wildcard)
+
+
+@pytest.mark.asyncio
+async def test_closed_subscriber_skips_unstarted_backpressure_put():
+    """Closing a subscriber before a spawned backpressure task starts must not
+    enqueue into the drained queue or bump ENQUEUED."""
+    from gpustack.server.bus import EventCountKind
+
+    bus = EventBus()
+    sub = Subscriber(topic="t", source="test", queue_size=1)
+    bus.subscribers["t"] = [sub]
+    bus._wildcard_subscribers["t"] = [sub]
+
+    await bus.publish("t", Event(type=EventType.CREATED, data={"id": 1}, id=1))
+    await bus.publish("t", Event(type=EventType.CREATED, data={"id": 2}, id=2))
+    assert sub._pending_puts == 1
+
+    # Close before the backpressure task for id=2 has run its first step.
+    sub.close()
+    await asyncio.sleep(0)
+
+    assert sub.queue.empty()
+    assert sub.latest_by_key == {}
+    assert sub._pending_puts == 0
+    assert sub.event_counts.get((EventCountKind.ENQUEUED, EventType.CREATED.name)) == 1
+
+
+@pytest.mark.asyncio
+async def test_partial_dict_missing_route_field_broadcasts_to_indexed_subscribers():
+    """A partial dict payload that has extra keys (so not id-only) but omits the
+    indexed route field must fall back to broadcasting to every bucket on that
+    field rather than being silently dropped."""
+    bus = EventBus()
+    sub_c1 = bus.subscribe(
+        "modelinstance", source="streaming", route_key=("cluster_id", 1)
+    )
+    sub_c2 = bus.subscribe(
+        "modelinstance", source="streaming", route_key=("cluster_id", 2)
+    )
+
+    partial = Event(
+        type=EventType.UPDATED,
+        data={"id": 55, "state": "error"},
+        id=55,
+    )
+    await bus.publish("modelinstance", partial)
+
+    assert (await sub_c1.receive()).id == 55
+    assert (await sub_c2.receive()).id == 55
+    bus.unsubscribe("modelinstance", sub_c1)
+    bus.unsubscribe("modelinstance", sub_c2)

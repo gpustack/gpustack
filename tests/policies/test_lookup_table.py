@@ -342,7 +342,7 @@ def test_offload_is_limited_to_supported_models_and_backends():
 @pytest.mark.parametrize(
     "filename,expected",
     [
-        ("catalog/DeepSeek-V4.1-Flash-1017.json", 202758032400),
+        ("catalog/DeepSeek-V4.1-Flash-1214.json", 202758032400),
         # Table metadata from nvidia/DeepSeek-V4.1-Flash-NVFP4 config.json.
         ("deepseek_engram_mxfp4.json", 104451107600),
         ("qwen_ple.json", 51200000000),

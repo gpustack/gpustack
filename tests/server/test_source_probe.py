@@ -1,3 +1,4 @@
+import gzip
 import importlib
 import json
 from datetime import datetime, timedelta, timezone
@@ -969,6 +970,23 @@ async def test_unmasking_a_kind_refetches_it_even_when_its_sibling_stayed_curren
 
 
 _RECIPES_FILE = "model-recipes.yaml"
+
+
+@pytest.mark.asyncio
+async def test_ota_limit_applies_after_http_decompression():
+    raw = b"x" * (probe.MAX_SOURCE_BYTES + 1)
+    compressed = gzip.compress(raw, compresslevel=1)
+
+    def respond(request):
+        return httpx.Response(
+            200,
+            headers={"Content-Encoding": "gzip"},
+            stream=httpx.ByteStream(compressed),
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        with pytest.raises(ValueError, match="16 MiB limit"):
+            await probe._fetch_raw(client, _MIRROR_URL + _RECIPES_FILE)
 
 
 def _recipes(*names) -> str:

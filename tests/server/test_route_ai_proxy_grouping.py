@@ -185,7 +185,19 @@ async def test_native_anthropic_api_comes_from_the_deployment(monkeypatch):
     captured = await _run_sync(monkeypatch, model, [_target(1)])
 
     (provider,) = captured["kwargs"]["expected_providers"]
-    assert "anthropic/v1/messages" in provider["capabilities"]
+    assert provider["type"] == "gpustack-model"
+    assert provider["upstreamProtocols"] == ["openai", "anthropic"]
+
+
+@pytest.mark.asyncio
+async def test_engine_comes_from_the_deployment_backend(monkeypatch):
+    model = _model()
+    model.backend = "SGLang"
+
+    captured = await _run_sync(monkeypatch, model, [_target(1)])
+
+    (provider,) = captured["kwargs"]["expected_providers"]
+    assert provider["engine"] == "sglang"
 
 
 @pytest.mark.asyncio

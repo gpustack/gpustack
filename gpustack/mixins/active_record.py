@@ -2,10 +2,12 @@ import asyncio
 from contextlib import nullcontext
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
+from enum import Enum
 import importlib
 from inspect import isawaitable
 import logging
 import math
+from uuid import UUID
 from typing import (
     AbstractSet,
     Any,
@@ -20,6 +22,7 @@ from typing import (
 )
 
 import anyio
+from pydantic import BaseModel
 from sqlalchemy import func, event as sa_event, inspect
 from sqlmodel import SQLModel, and_, asc, col, desc, or_, select, text, exists
 from sqlmodel.ext.asyncio.session import AsyncSession
@@ -38,6 +41,33 @@ from gpustack.server.db import async_session
 logger = logging.getLogger(__name__)
 
 
+_IMMUTABLE_EVENT_TYPES = (
+    type(None),
+    int,
+    float,
+    str,
+    bool,
+    bytes,
+    datetime,
+    Enum,
+    UUID,
+)
+
+
+def _copy_field_value(value: Any, memo: dict) -> Any:
+    """Fast deep copy for ORM field values, avoiding copy.deepcopy on scalars
+    and Pydantic models."""
+    if isinstance(value, _IMMUTABLE_EVENT_TYPES):
+        return value
+    if isinstance(value, BaseModel):
+        return value.model_copy(deep=True)
+    if type(value) is dict:
+        return {k: _copy_field_value(v, memo) for k, v in value.items()}
+    if type(value) is list:
+        return [_copy_field_value(v, memo) for v in value]
+    return deepcopy(value, memo)
+
+
 def _copy_event_data(data: Any, memo: Optional[dict] = None) -> Any:
     """Copy loaded ORM data without lazy loads or copying collection adapters."""
     memo = {} if memo is None else memo
@@ -45,15 +75,16 @@ def _copy_event_data(data: Any, memo: Optional[dict] = None) -> Any:
         return [_copy_event_data(item, memo) for item in data]
     state = inspect(data, raiseerr=False)
     if not isinstance(state, InstanceState):
-        return deepcopy(data, memo)
+        return _copy_field_value(data, memo)
     if id(data) in memo:
         return memo[id(data)]
+    model_fields = data.__class__.model_fields
     values = {
-        key: value
+        key: _copy_field_value(value, memo)
         for key, value in state.dict.items()
-        if key in data.__class__.model_fields
+        if key in model_fields
     }
-    copied = data.__class__(**deepcopy(values, memo))
+    copied = data.__class__(**values)
     memo[id(data)] = copied
     for relationship in state.mapper.relationships:
         if relationship.key not in state.dict:
@@ -88,7 +119,9 @@ class CommitEvent:
         self.event = Event(
             type=self.event.type,
             data=payload,
-            changed_fields=deepcopy(self.event.changed_fields),
+            changed_fields=(
+                deepcopy(self.event.changed_fields) if self.event.changed_fields else {}
+            ),
             id=self.event.id,
         )
         self.needs_snapshot = False
@@ -179,6 +212,22 @@ def find_history(session: Session, flush_context, instances):
                     event.event.changed_fields[attr.key] = (hist.deleted, hist.added)
 
 
+_POST_COMMIT_HOOKS: dict[str, List[Callable[[Event], None]]] = {}
+
+
+def register_post_commit_hook(topic: str, hook: Callable[[Event], None]) -> None:
+    """Register a synchronous callback invoked after outer transaction commit
+    for events published on ``topic``.
+
+    Fires only for ORM writes that record commit events (``create``, ``update``,
+    ``batch_update``, ``delete``); raw SQL statements (e.g. ``flush_heartbeats``)
+    bypass these hooks.
+    """
+    hooks = _POST_COMMIT_HOOKS.setdefault(topic, [])
+    if hook not in hooks:
+        hooks.append(hook)
+
+
 # commit hook to send events after a database commit
 @sa_event.listens_for(Session, "after_commit")
 def send_post_commit_events(session: Session):
@@ -193,6 +242,13 @@ def send_post_commit_events(session: Session):
             # attributes expired by a SAVEPOINT rollback. No SQL is issued.
             event.snapshot()
             bus_event = event.event
+            for hook in _POST_COMMIT_HOOKS.get(event.name, ()):
+                try:
+                    hook(bus_event)
+                except Exception as hook_err:
+                    logger.exception(
+                        f"Post-commit hook failed for {event.name}: {hook_err}"
+                    )
             logger.trace(
                 f"Sending event {event.name} of type {bus_event.type}, id {bus_event.id}"
             )
@@ -240,6 +296,34 @@ def _fuzzy_conditions(cls, fuzzy_fields: Optional[dict]) -> List:
         fuzzy_like(getattr(cls, key), value)
         for key, value in (fuzzy_fields or {}).items()
     ]
+
+
+_PUBLIC_CLASS_SENTINEL = object()
+_PUBLIC_CLASS_CACHE: dict = {}
+# Priority order for deriving a safe single-field EventBus routing index key
+# from exact-match ``fields`` filters when deletions do not need to escape
+# the filter scope.
+_ROUTABLE_FIELD_PRIORITY = ("worker_id", "model_id", "cluster_id", "owner_principal_id")
+
+
+def _select_route_key(
+    fields: Optional[dict],
+    send_delete_for_previously_delivered: bool,
+    explicit_route_key: Optional[Tuple[str, Any]] = None,
+) -> Optional[Tuple[str, Any]]:
+    """Choose the most selective exact-match field for EventBus routing.
+
+    Disabled whenever ``send_delete_for_previously_delivered`` is true so
+    deletions after an ownership or scope change still reach subscribers
+    tracking previously delivered IDs.
+    """
+    if send_delete_for_previously_delivered:
+        return None
+    if fields:
+        for key in _ROUTABLE_FIELD_PRIORITY:
+            if key in fields and fields[key] is not None:
+                return (key, fields[key])
+    return explicit_route_key
 
 
 class ActiveRecordMixin(ImmutableFieldsMixin):
@@ -1048,6 +1132,7 @@ class ActiveRecordMixin(ImmutableFieldsMixin):
         event_types: Optional[Iterable[EventType]] = None,
         replay_existing: bool = True,
         event_filter: Optional[Callable[[Event], bool]] = None,
+        route_key: Optional[Tuple[str, Any]] = None,
     ) -> AsyncGenerator[Event, None]:
         """Subscribe to bus events for this model.
 
@@ -1058,9 +1143,14 @@ class ActiveRecordMixin(ImmutableFieldsMixin):
         consumers that bootstrap themselves.
         """
         topic = cls.__name__.lower()
-        subscriber = event_bus.subscribe(
-            topic, source=source, event_types=event_types, event_filter=event_filter
-        )
+        subscribe_kwargs: dict = {
+            "source": source,
+            "event_types": event_types,
+            "event_filter": event_filter,
+        }
+        if route_key is not None:
+            subscribe_kwargs["route_key"] = route_key
+        subscriber = event_bus.subscribe(topic, **subscribe_kwargs)
         logger.info(
             "subscribed, source=%s topic=%s subscriber=%s",
             source,
@@ -1107,6 +1197,7 @@ class ActiveRecordMixin(ImmutableFieldsMixin):
         event_transform: Optional[Callable[[Event], Awaitable[None]]] = None,
         *,
         send_delete_for_previously_delivered: bool = False,
+        route_key: Optional[Tuple[str, Any]] = None,
     ) -> AsyncGenerator[str, None]:
         """Stream events matching the given criteria as JSON strings.
 
@@ -1121,38 +1212,59 @@ class ActiveRecordMixin(ImmutableFieldsMixin):
                 subscribe payload — used e.g. by /v2/workers to inject
                 allocated computed from current ModelInstance bindings so
                 the watch stream matches the REST response.
+
+                Security invariant for frame caching: when ``event_transform``
+                carries ``_cacheable = True``, the serialized watch frame is
+                cached on the shared ``Event`` keyed only by ``(cls,
+                event_transform)`` with **no** caller or tenant context.
+                Only mark pure, caller-independent transforms ``_cacheable`` —
+                never a transform that redacts, trims, or branches on caller
+                identity, role, or permissions.
             send_delete_for_previously_delivered: Track delivered IDs and send
                 a removal when a later delete cannot match the filters.
+            route_key: Optional ``(field_name, value)`` routing key for O(1)
+                EventBus dispatch when events are scoped to a single immutable
+                partition (e.g. ``cluster_id`` or ``owner_principal_id``).
         """
         delivered_ids = set() if send_delete_for_previously_delivered else None
-        events = cls.subscribe(source="streaming", options=options)
+        effective_route_key = _select_route_key(
+            fields, send_delete_for_previously_delivered, route_key
+        )
+        subscribe_kwargs: dict = {"source": "streaming", "options": options}
+        if effective_route_key is not None:
+            subscribe_kwargs["route_key"] = effective_route_key
+        events = cls.subscribe(**subscribe_kwargs)
+
+        # Share public projection and JSON encoding across concurrent
+        # subscribers receiving the same Event instance when the transform is
+        # absent or explicitly marked deterministic/cacheable.
+        cacheable_transform = event_transform is None or getattr(
+            event_transform, "_cacheable", False
+        )
+        cache_key = (cls, event_transform) if cacheable_transform else None
+
         try:
             async for event in events:
                 if event.type == EventType.HEARTBEAT:
                     yield "\n\n"
                     continue
 
-                public_event = await cls._event_for_stream(
-                    event, fields, fuzzy_fields, filter_func, delivered_ids
+                formatted, delivered_type, delivered_id = await cls._stream_one_event(
+                    event,
+                    fields,
+                    fuzzy_fields,
+                    filter_func,
+                    delivered_ids,
+                    event_transform,
+                    cache_key,
                 )
-                if public_event is None:
-                    continue
-                if event_transform is not None:
-                    try:
-                        await event_transform(public_event)
-                    except Exception as e:
-                        logger.error(
-                            f"event_transform failed for {cls.__name__} "
-                            f"event {event.id}: {e}"
-                        )
-                formatted = cls._format_event(public_event)
                 if formatted is None:
                     continue
                 if delivered_ids is not None:
-                    if public_event.type == EventType.DELETED:
-                        delivered_ids.discard(public_event.id)
-                    elif public_event.id is not None:
-                        delivered_ids.add(public_event.id)
+                    if delivered_type == EventType.DELETED:
+                        delivered_ids.discard(delivered_id)
+                    elif delivered_id is not None:
+                        delivered_ids.add(delivered_id)
                 yield formatted
         except asyncio.CancelledError:
             # Re-raise to ensure proper structured concurrency cancellation state
@@ -1163,26 +1275,26 @@ class ActiveRecordMixin(ImmutableFieldsMixin):
             await events.aclose()
 
     @classmethod
-    async def _event_for_stream(
+    async def _stream_one_event(
         cls,
         event: Event,
         fields: Optional[dict],
         fuzzy_fields: Optional[dict],
         filter_func: Optional[Callable[[Any], Union[bool, Awaitable[bool]]]],
         delivered_ids: Optional[AbstractSet[Any]],
-    ) -> Optional[Event]:
-        """Project a matching event, or send an ID-only removal for a previously
-        delivered row whose deletion falls outside this subscription's filters.
-        Return None when the subscriber should receive no event.
-        """
+        event_transform: Optional[Callable[[Event], Awaitable[None]]],
+        cache_key: Optional[Tuple[Any, Any]],
+    ) -> Tuple[Optional[str], Optional[EventType], Optional[Any]]:
+        """Filter, project, and encode one event for a watch stream."""
         known_delete = (
             delivered_ids is not None
             and event.type == EventType.DELETED
             and event.id in delivered_ids
         )
         if known_delete and is_id_only(event.data):
-            # Row predicates may require attributes absent from the tombstone.
-            return Event(type=EventType.DELETED, data={"id": event.id})
+            tombstone = Event(type=EventType.DELETED, data={"id": event.id})
+            return await cls._transform_and_format(tombstone, event_transform)
+
         matched = cls._match_fields(event, fields) and cls._match_fuzzy_fields(
             event, fuzzy_fields
         )
@@ -1190,18 +1302,65 @@ class ActiveRecordMixin(ImmutableFieldsMixin):
             matched = filter_func(event.data)
             if isawaitable(matched):
                 matched = await matched
+
         if matched:
-            return Event(
+            if cache_key is not None:
+                frame_cache = getattr(event, "_watch_frame_cache", None)
+                if frame_cache is not None and cache_key in frame_cache:
+                    return frame_cache[cache_key]
+
+            public_event = Event(
                 type=event.type,
                 data=cls._convert_to_public_class(event.data),
                 changed_fields=event.changed_fields,
                 id=event.id,
             )
+            formatted, ok = await cls._apply_transform_and_format(
+                public_event, event_transform
+            )
+            result = (formatted, public_event.type, public_event.id)
+            if cache_key is not None and ok:
+                frame_cache = getattr(event, "_watch_frame_cache", None)
+                if frame_cache is None:
+                    frame_cache = {}
+                    event._watch_frame_cache = frame_cache
+                frame_cache[cache_key] = result
+            return result
+
         if known_delete:
-            # This stream already disclosed the ID. The final row and its
-            # changed fields may now be outside the subscriber's scope.
-            return Event(type=EventType.DELETED, data={"id": event.id})
-        return None
+            tombstone = Event(type=EventType.DELETED, data={"id": event.id})
+            return await cls._transform_and_format(tombstone, event_transform)
+
+        return None, None, None
+
+    @classmethod
+    async def _transform_and_format(
+        cls,
+        public_event: Event,
+        event_transform: Optional[Callable[[Event], Awaitable[None]]],
+    ) -> Tuple[Optional[str], EventType, Optional[Any]]:
+        formatted, _ = await cls._apply_transform_and_format(
+            public_event, event_transform
+        )
+        return formatted, public_event.type, public_event.id
+
+    @classmethod
+    async def _apply_transform_and_format(
+        cls,
+        public_event: Event,
+        event_transform: Optional[Callable[[Event], Awaitable[None]]],
+    ) -> Tuple[Optional[str], bool]:
+        ok = True
+        if event_transform is not None:
+            try:
+                await event_transform(public_event)
+            except Exception as e:
+                ok = False
+                logger.error(
+                    f"event_transform failed for {cls.__name__} "
+                    f"event {public_event.id}: {e}"
+                )
+        return cls._format_event(public_event), ok
 
     @classmethod
     def _match_fields(cls, event: Any, fields: Optional[dict]) -> bool:
@@ -1257,8 +1416,11 @@ class ActiveRecordMixin(ImmutableFieldsMixin):
         # If data is a dict (e.g., ID-only event), return as-is
         if isinstance(data, dict):
             return data
-        class_module = importlib.import_module(cls.__module__)
-        public_class = getattr(class_module, f"{cls.__name__}Public", None)
+        public_class = _PUBLIC_CLASS_CACHE.get(cls, _PUBLIC_CLASS_SENTINEL)
+        if public_class is _PUBLIC_CLASS_SENTINEL:
+            class_module = importlib.import_module(cls.__module__)
+            public_class = getattr(class_module, f"{cls.__name__}Public", None)
+            _PUBLIC_CLASS_CACHE[cls] = public_class
         return public_class.model_validate(data) if public_class else data
 
     @staticmethod

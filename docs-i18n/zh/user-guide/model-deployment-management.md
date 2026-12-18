@@ -312,7 +312,7 @@ GPUStack 提供以下配置选项来优化模型推理性能。
 | vLLM | CUDA, ROCm, CANN |
 | SGLang | CUDA, ROCm, CANN |
 
-CANN 上使用 vLLM 本地扩展 KV 缓存需要 vLLM Ascend v0.21.0 或更高版本（不支持 Atlas 300I Duo / 310P），在 CANN 上启用流水线并行（Pipeline Parallelism）需要 vLLM Ascend v0.33.0 或更高版本。
+在 CANN 上使用 vLLM 本地扩展 KV 缓存需要 vLLM Ascend v0.21.0 或更高版本，不支持 Atlas 300I Duo / 310P。启用流水线并行时，部分版本可能无法自动启用本地扩展 KV 缓存。
 
 使用 vLLM 原生 CPU 卸载（CUDA/ROCm 上的 vLLM v0.33.0 及以上版本，以及 CANN 上的 vLLM Ascend）时，请保持前缀缓存启用（不要传入 `--no-enable-prefix-caching`）。
 

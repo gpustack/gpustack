@@ -3505,7 +3505,7 @@ class TestADeletedRowDoesNotBlockTheQueue:
 
         assert seen == [1, 2]
 
-    def _mgr_with_get(self, status_code=None, error=None):
+    def _mgr_with_get(self, status_code=None, error=None, payload=None):
         mgr = self._mgr()
         asked = []
 
@@ -3513,6 +3513,8 @@ class TestADeletedRowDoesNotBlockTheQueue:
             asked.append(path)
             if error is not None:
                 raise error
+            if payload is not None:
+                return SimpleNamespace(status_code=status_code, json=lambda: payload)
             return SimpleNamespace(status_code=status_code)
 
         mgr._clientset_getter = lambda: SimpleNamespace(
@@ -3624,3 +3626,226 @@ class TestADeletedRowDoesNotBlockTheQueue:
         asyncio.run(mgr._enqueue_benchmark(benchmark))
 
         assert 258 in mgr._canceled_ids
+
+    @pytest.mark.parametrize(
+        "state",
+        [
+            bm_schemas.BenchmarkStateEnum.PENDING,
+            bm_schemas.BenchmarkStateEnum.QUEUED,
+            bm_schemas.BenchmarkStateEnum.RUNNING,
+        ],
+    )
+    def test_reap_skips_starting_execution_in_non_terminal_states(self, state):
+        """While a worker is transitioning a benchmark to RUNNING, a matching
+        PENDING, QUEUED, or RUNNING row on the server is still active and must
+        not be reaped.
+        """
+        mgr = self._mgr_with_get(
+            status_code=200,
+            payload={
+                "id": 255,
+                "state": state.value,
+                "worker_id": 7,
+                "run_id": "run-1",
+            },
+        )
+        mgr._mark_starting_benchmark(255)
+        mgr._active_benchmark_id = 255
+        mgr._benchmark_by_id[255] = SimpleNamespace(
+            id=255, name="b255", namespace=None, run_id="run-1"
+        )
+
+        mgr._reap_deleted_active_benchmark(listed_ids=set())
+
+        assert mgr._asked == ["/benchmarks/255"]
+        assert mgr._active_benchmark_id == 255
+        assert not mgr._is_torn_down(255)
+
+    @pytest.mark.parametrize(
+        "state",
+        [
+            bm_schemas.BenchmarkStateEnum.COMPLETED,
+            bm_schemas.BenchmarkStateEnum.STOPPED,
+            bm_schemas.BenchmarkStateEnum.ERROR,
+            bm_schemas.BenchmarkStateEnum.UNREACHABLE,
+        ],
+    )
+    def test_reap_stops_active_benchmark_in_terminal_states(self, monkeypatch, state):
+        """Terminal states (and UNREACHABLE) confirm the active run ended even
+        if a start transition is still in flight.
+        """
+        deleted = []
+        monkeypatch.setattr(
+            bm, "delete_workload", lambda *a, **k: deleted.append("workload")
+        )
+        mgr = self._mgr_with_get(
+            status_code=200,
+            payload={
+                "id": 255,
+                "state": state.value,
+                "worker_id": 7,
+                "run_id": "run-1",
+            },
+        )
+        mgr._mark_starting_benchmark(255)
+        mgr._active_benchmark_id = 255
+        mgr._finalize_partial_analysis = lambda _b: None
+        mgr._dump_benchmark_logs_to_file = lambda _b: None
+        mgr._benchmark_by_id[255] = SimpleNamespace(
+            id=255, name="b255", namespace=None, run_id="run-1"
+        )
+
+        mgr._reap_deleted_active_benchmark(listed_ids=set())
+
+        assert deleted == ["workload"]
+        assert mgr._active_benchmark_id is None
+        assert mgr._is_torn_down(255)
+
+    @pytest.mark.parametrize(
+        "payload",
+        [
+            {"id": 255, "state": "queued", "worker_id": 99, "run_id": "run-1"},
+            {"id": 255, "state": "queued", "worker_id": 7, "run_id": "run-2"},
+        ],
+        ids=["different-worker", "different-run-id"],
+    )
+    def test_reap_still_stops_queued_row_owned_by_another_execution(
+        self, monkeypatch, payload
+    ):
+        """A QUEUED row reassigned to another worker or restarted with a new run_id
+        is no longer this worker's active execution, even while starting.
+        """
+        deleted = []
+        monkeypatch.setattr(
+            bm, "delete_workload", lambda *a, **k: deleted.append("workload")
+        )
+        mgr = self._mgr_with_get(status_code=200, payload=payload)
+        mgr._mark_starting_benchmark(255)
+        mgr._active_benchmark_id = 255
+        mgr._benchmark_by_id[255] = SimpleNamespace(
+            id=255, name="b255", namespace=None, run_id="run-1"
+        )
+
+        mgr._reap_deleted_active_benchmark(listed_ids=set())
+
+        assert deleted == ["workload"]
+        assert mgr._active_benchmark_id is None
+        assert mgr._is_torn_down(255)
+
+    def test_start_benchmark_survives_sync_tick_before_running_patch_commits(
+        self, tmp_path, monkeypatch
+    ):
+        """A sync tick that observes QUEUED while _start_benchmark's RUNNING patch
+        is in flight must leave the provisioning process alive, preserve the active
+        slot, and avoid recording the benchmark as torn down.
+        """
+        import asyncio
+
+        server_row = {
+            "id": 2,
+            "state": bm_schemas.BenchmarkStateEnum.QUEUED.value,
+            "worker_id": 7,
+            "run_id": "run-2",
+        }
+        terminated = []
+
+        class _FakeProcess:
+            pid = 1921
+
+            def __init__(self, target=None, args=()):
+                self.alive = False
+
+            def start(self):
+                self.alive = True
+
+            def is_alive(self):
+                return self.alive
+
+            def join(self, timeout=None):
+                pass
+
+        monkeypatch.setattr(bm.multiprocessing, "Process", _FakeProcess)
+        monkeypatch.setattr(
+            bm,
+            "terminate_multiprocessing_process",
+            lambda p: (terminated.append(p), setattr(p, "alive", False)),
+        )
+        monkeypatch.setattr(bm, "delete_workload", lambda *a, **k: None)
+
+        log_dir = tmp_path / "logs"
+        bench_dir = tmp_path / "benchmarks"
+        log_dir.mkdir()
+        bench_dir.mkdir()
+
+        mgr = self._mgr()
+        mgr._benchmark_log_dir = str(log_dir)
+        mgr._benchmark_dir = str(bench_dir)
+        mgr._config = SimpleNamespace(
+            system_default_container_registry=None,
+            benchmark_max_duration_seconds=None,
+        )
+
+        async def _no_adopt(_b):
+            return False
+
+        mgr._adopt_queued_workload = _no_adopt
+
+        clientset = SimpleNamespace(
+            headers={},
+            benchmarks=SimpleNamespace(
+                list=lambda params=None: SimpleNamespace(
+                    items=(
+                        [
+                            SimpleNamespace(
+                                id=2,
+                                name="bench-2",
+                                worker_id=7,
+                                state=bm_schemas.BenchmarkStateEnum.RUNNING,
+                                run_id="run-2",
+                            )
+                        ]
+                        if server_row["state"]
+                        == bm_schemas.BenchmarkStateEnum.RUNNING.value
+                        else []
+                    )
+                )
+            ),
+            http_client=SimpleNamespace(
+                get_httpx_client=lambda: SimpleNamespace(
+                    get=lambda _path: SimpleNamespace(
+                        status_code=200, json=lambda: dict(server_row)
+                    )
+                )
+            ),
+        )
+        mgr._clientset_getter = lambda: clientset
+
+        async def _patch_running(benchmark_id, **kwargs):
+            # Sync tick fires while the row is still QUEUED on the server.
+            mgr.sync_benchmark_state()
+            server_row["state"] = kwargs["state"].value
+            return True
+
+        mgr._update_benchmark_state = _patch_running
+
+        benchmark = SimpleNamespace(
+            id=2,
+            name="bench-2",
+            namespace=None,
+            worker_id=7,
+            state=bm_schemas.BenchmarkStateEnum.QUEUED,
+            run_id="run-2",
+        )
+        asyncio.run(mgr._start_benchmark(benchmark))
+
+        assert terminated == []
+        assert mgr._active_benchmark_id == 2
+        assert not mgr._is_starting_benchmark(2)
+        assert not mgr._is_torn_down(2)
+        assert mgr._provisioning_processes[2].is_alive()
+
+        # Subsequent sync tick sees the RUNNING row and does not skip it as torn down.
+        synced = []
+        mgr._sync_single_benchmark_state = lambda b: synced.append(b.id)
+        mgr.sync_benchmark_state()
+        assert synced == [2]

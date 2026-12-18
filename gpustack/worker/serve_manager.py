@@ -94,6 +94,10 @@ from gpustack.worker.log_sources import (
 from gpustack.worker.container_logs import ContainerLogPersister
 from gpustack.worker.log_export import EngineLogExport, pod_log_labels
 from gpustack.worker.model_meta import get_meta_from_running_instance
+from gpustack.utils.model_meta import (
+    has_heterogeneous_serving_backends,
+    merge_observed_model_meta,
+)
 from gpustack.worker.model_instance_replay import ModelInstanceReplay
 from gpustack.client import ClientSet
 from gpustack.client.distributed_port_client import DistributedPortClient
@@ -170,6 +174,7 @@ _MODEL_INSTANCE_REPLAY_GRACE = 1
 # Last-resort message for a workload that stopped serving without saying why.
 _WORKLOAD_FAILED_MESSAGE = "Inference server exited or unhealthy."
 _RUNTIME_FAILURE_MESSAGE = "Inference workload stopped serving."
+_META_REFRESH_RETRY_INTERVAL_SECONDS = 30.0
 _SUBORDINATE_ERROR_PREFIX = "Distributed serving error in subordinate worker "
 _IMAGE_PULL_BLOCKED_REASONS = {
     "ErrImageNeverPull",
@@ -636,6 +641,8 @@ class ServeManager(ContainerLogPersister):
         self._port_reservations = port_reservations or WorkerPortReservations()
         self._assigned_ports = self._port_reservations.model_ports
         self._restart_backoff_counts: Dict[int, int] = {}
+        self._meta_synced_instances: Set[int] = set()
+        self._meta_sync_retry_after: Dict[int, float] = {}
         # Recognises a member that keeps restarting without ever serving. In
         # this process rather than on the row because the signal is a rate, and
         # the row records only a cumulative count and the last restart's time.
@@ -2839,6 +2846,12 @@ class ServeManager(ContainerLogPersister):
                                 self._pending_model_instance_errors.pop(
                                     model_instance.id, None
                                 )
+                                self._refresh_running_instance_meta(
+                                    model_instance,
+                                    backend,
+                                    model,
+                                    backend_family=family,
+                                )
                                 continue
 
                             # Probe a running workload after its observed failure,
@@ -2881,18 +2894,31 @@ class ServeManager(ContainerLogPersister):
                                 "state_message": "",
                             }
 
-                            # Fetch model meta once running.
-                            meta = get_meta_from_running_instance(
-                                model_instance, backend, model, backend_family=family
-                            )
-                            if meta:
-                                merged_meta = dict(model.meta or {})
-                                merged_meta.update(meta)
-                                if merged_meta != model.meta:
-                                    # Versioned PD deployments merge observations on the server.
-                                    self._update_model_meta(
-                                        model_instance, model, meta, merged_meta
-                                    )
+                            # Fetch model meta once running. A transient fetch
+                            # failure must not block the RUNNING transition; it
+                            # leaves the instance eligible for a cooled-down
+                            # retry on a subsequent RUNNING sync pass.
+                            try:
+                                self._sync_observed_model_meta(
+                                    model_instance,
+                                    backend,
+                                    model,
+                                    backend_family=family,
+                                    raise_on_transient_error=True,
+                                )
+                            except Exception as e:
+                                logger.warning(
+                                    "Transient failure syncing model meta for %s (%s); will retry",
+                                    model_instance.name,
+                                    type(e).__name__,
+                                )
+                                self._meta_sync_retry_after[model_instance.id] = (
+                                    time.monotonic()
+                                    + _META_REFRESH_RETRY_INTERVAL_SECONDS
+                                )
+                            else:
+                                self._meta_sync_retry_after.pop(model_instance.id, None)
+                                self._meta_synced_instances.add(model_instance.id)
                         elif subordinate_state["should_update"]:
                             patch_dict = {
                                 "state": subordinate_state["state"],
@@ -2980,6 +3006,66 @@ class ServeManager(ContainerLogPersister):
                     type(e).__name__,
                 )
 
+    def _sync_observed_model_meta(
+        self,
+        model_instance: ModelInstance,
+        backend: str,
+        model: Model,
+        *,
+        backend_family: Optional[str] = None,
+        raise_on_transient_error: bool = False,
+    ) -> None:
+        meta = get_meta_from_running_instance(
+            model_instance,
+            backend,
+            model,
+            backend_family=backend_family,
+            raise_on_transient_error=raise_on_transient_error,
+        )
+        if not meta:
+            return
+        replace_context_keys = not has_heterogeneous_serving_backends(model)
+        merged_meta = merge_observed_model_meta(
+            model.meta,
+            meta,
+            replace_context_keys=replace_context_keys,
+        )
+        if merged_meta != model.meta:
+            # Versioned PD deployments merge observations on the server.
+            self._update_model_meta(model_instance, model, meta, merged_meta)
+
+    def _refresh_running_instance_meta(
+        self,
+        model_instance: ModelInstance,
+        backend: str,
+        model: Model,
+        *,
+        backend_family: Optional[str] = None,
+    ) -> None:
+        """Refresh model metadata once per worker lifecycle for surviving
+        RUNNING instances (e.g. instances that stayed up across an upgrade),
+        retrying transient fetch or server-update errors after a cooldown."""
+        if model_instance.id in self._meta_synced_instances:
+            return
+        now = time.monotonic()
+        if now < self._meta_sync_retry_after.get(model_instance.id, 0.0):
+            return
+        try:
+            self._sync_observed_model_meta(
+                model_instance,
+                backend,
+                model,
+                backend_family=backend_family,
+                raise_on_transient_error=True,
+            )
+        except Exception:
+            self._meta_sync_retry_after[model_instance.id] = (
+                now + _META_REFRESH_RETRY_INTERVAL_SECONDS
+            )
+            raise
+        self._meta_sync_retry_after.pop(model_instance.id, None)
+        self._meta_synced_instances.add(model_instance.id)
+
     def _update_model_meta(
         self,
         model_instance: ModelInstance,
@@ -2995,17 +3081,24 @@ class ServeManager(ContainerLogPersister):
             return
         # Watch-cached ModelPublic entries omit pd_revision_status; read an
         # uncached snapshot so legacy unbound PD instances detect server-side
-        # revision state and reuse that read for the update.
+        # revision state and reuse that read for the update. Use the unprojected
+        # m_public to check backend heterogeneity because ``model`` is
+        # role-projected and overwrites ``model.backend`` with this role's own.
         try:
             m_public = self._clientset.models.get(id=model.id, use_cache=False)
         except NotFoundException:
             logger.warning(f"Model with ID {model.id} not found when trying to update.")
             return
-        meta_to_send = (
-            meta
-            if m_public.pd_revision_status is not None
-            else {**(m_public.meta or {}), **meta}
-        )
+        if m_public.pd_revision_status is not None:
+            meta_to_send = meta
+        else:
+            meta_to_send = merge_observed_model_meta(
+                m_public.meta,
+                meta,
+                replace_context_keys=not has_heterogeneous_serving_backends(m_public),
+            )
+            if meta_to_send == (m_public.meta or {}):
+                return
         self._update_model(model.id, model_public=m_public, meta=meta_to_send)
 
     @staticmethod
@@ -6014,6 +6107,8 @@ class ServeManager(ContainerLogPersister):
             self._restart_tracker.forget(mi.id)
         self._clear_rank_health(mi.id)
         self._inference_health_check_failures.pop(mi.id, None)
+        self._meta_synced_instances.discard(mi.id)
+        self._meta_sync_retry_after.pop(mi.id, None)
         self._last_health_check_time.pop(mi.id, None)
         self._last_successful_inference.pop(mi.id, None)
         self._rank_health_last_dispatch.pop(mi.id, None)
