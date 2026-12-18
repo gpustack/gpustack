@@ -5,10 +5,12 @@ from contextlib import asynccontextmanager
 from typing import AsyncIterator
 
 import uvicorn
-from fastapi import FastAPI
+from fastapi import Depends, FastAPI
 
 from gpustack.api import exceptions
+from gpustack.api.auth import gateway_token_auth
 from gpustack.config.config import Config
+from gpustack.routes import debug as debug_router
 from gpustack.routes.gateway_metrics import router as gateway_metrics_router
 from gpustack.routes.probes import router as probes_router
 from gpustack.schemas.config import GatewayModeEnum
@@ -22,6 +24,26 @@ from gpustack.server.metrics_collector import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+class FailedRequestAccessFilter(logging.Filter):
+    """Keep the access log to the requests that did not succeed.
+
+    A usage report that never reached the handler -- a body truncated by a
+    cancelled upstream connection, a POST without the gateway token -- leaves
+    no trace in the ingest path's own logs, so the access log is the only
+    place it shows. The successful lines would bury it at the request rates
+    this service is built for, so they are kept for DEBUG and the rest is what
+    an operator sees by default.
+    """
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if logging.getLogger().isEnabledFor(logging.DEBUG):
+            return True
+        # uvicorn logs ``'%s - "%s %s HTTP/%s" %d'`` with the status last.
+        status = record.args[-1] if isinstance(record.args, tuple) else None
+        return not isinstance(status, int) or status >= 400
+
 
 # One budget for the whole drain at shutdown, shared by the wait for an
 # in-flight periodic flush and the final flush after it. It has to fit
@@ -57,8 +79,9 @@ async def _flush_until_stopped(stop: asyncio.Event) -> None:
 def create_usage_ingest_app(cfg: Config) -> FastAPI:
     """The usage-report endpoint and nothing else.
 
-    Only the routes the gateway's token-usage plugin needs are mounted. The
-    management and inference routers stay out so this process imports and
+    Only the routes the gateway's token-usage plugin needs are mounted, plus
+    the log-level API that turns this process's own logging up for a repro.
+    The management and inference routers stay out so this process imports and
     runs none of the control plane: the point of the process is that usage
     accounting never shares the server's event loop.
     """
@@ -126,6 +149,17 @@ def create_usage_ingest_app(cfg: Config) -> FastAPI:
     exceptions.register_handlers(app)
     app.include_router(gateway_metrics_router, prefix="/v2/usage")
     app.include_router(probes_router)
+    # The server's own log-level API, so a running service can be turned up to
+    # DEBUG for a repro and back down without a restart. It carries the gateway
+    # token rather than an admin session: this process runs none of the
+    # control plane the server's ``get_admin_user`` chain belongs to, and the
+    # gateway token is the credential it already holds.
+    app.include_router(
+        debug_router.router,
+        dependencies=[Depends(gateway_token_auth)],
+        prefix="/debug",
+        include_in_schema=False,
+    )
     return app
 
 
@@ -152,9 +186,21 @@ async def serve_usage_ingest(cfg: Config) -> None:
             "127.0.0.1" if cfg.gateway_mode == GatewayModeEnum.embedded else "0.0.0.0"
         ),
         port=cfg.usage_ingest_port,
-        access_log=False,
-        log_level="debug" if cfg.debug else "error",
+        # Access logging records the HTTP status of every usage POST, including
+        # ones whose body was truncated by a cancelled upstream connection and
+        # so failed parsing before reaching the handler's own receipt log.
+        # ``FailedRequestAccessFilter`` keeps the successful lines out of it
+        # unless the process is at DEBUG.
+        access_log=True,
+        # uvicorn's own logging config would install its handlers and drop the
+        # filters set on its loggers; without it those records reach the root
+        # handler and come out in the same format as every other line here.
+        log_config=None,
+        log_level="info",
     )
+    access_logger = logging.getLogger("uvicorn.access")
+    if not any(isinstance(f, FailedRequestAccessFilter) for f in access_logger.filters):
+        access_logger.addFilter(FailedRequestAccessFilter())
     server = uvicorn.Server(config)
     await server.serve()
     if not server.started:
