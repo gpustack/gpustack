@@ -1266,6 +1266,12 @@ async def flush_gateway_metrics():
         gateway_details_buffer.clear()
         pending_request_ids = {_dedup_request_id(metric) for metric in pending_details}
 
+    logger.debug(
+        "usage ingest flush draining %d rollup + %d detail reports",
+        len(pending_rollups),
+        len(pending_details),
+    )
+
     if pending_rollups or pending_details:
         try:
             await store_usage_metrics(list(pending_rollups.values()), pending_details)
@@ -1895,6 +1901,7 @@ async def store_usage_metrics(
                     session, api_keys, all_metrics, users
                 )
 
+                rollup_dropped = 0
                 for metric in metrics:
                     if not _validate_usage_metric(
                         metric,
@@ -1904,6 +1911,19 @@ async def store_usage_metrics(
                         route_name_by_id,
                         route_base_model_id_by_id,
                     ):
+                        rollup_dropped += 1
+                        logger.info(
+                            "usage ingest dropped rollup metric: request_id=%s "
+                            "upstream_response_id=%s model=%s model_id=%s "
+                            "provider_id=%s user_id=%s model_route_id=%s",
+                            metric.request_id,
+                            metric.upstream_response_id,
+                            metric.model,
+                            metric.model_id,
+                            metric.provider_id,
+                            metric.user_id,
+                            metric.model_route_id,
+                        )
                         continue
                     snapshot = _build_metric_snapshot(
                         metric,
@@ -1954,6 +1974,7 @@ async def store_usage_metrics(
                     )
 
                 detail_rows: List[dict] = []
+                detail_dropped = 0
                 for metric in detail_metrics:
                     if not _validate_usage_metric(
                         metric,
@@ -1963,6 +1984,19 @@ async def store_usage_metrics(
                         route_name_by_id,
                         route_base_model_id_by_id,
                     ):
+                        detail_dropped += 1
+                        logger.info(
+                            "usage ingest dropped detail metric: request_id=%s "
+                            "upstream_response_id=%s model=%s model_id=%s "
+                            "provider_id=%s user_id=%s model_route_id=%s",
+                            metric.request_id,
+                            metric.upstream_response_id,
+                            metric.model,
+                            metric.model_id,
+                            metric.provider_id,
+                            metric.user_id,
+                            metric.model_route_id,
+                        )
                         continue
                     snapshot = _build_metric_snapshot(
                         metric,
@@ -2054,6 +2088,24 @@ async def store_usage_metrics(
                     )
 
                 await session.commit()
+                # A flush runs on a fixed interval for the life of the process,
+                # so an all-clean tally is DEBUG. What an operator wants at
+                # INFO is a report that was not written, and that is what the
+                # per-row drop lines above already say -- this line only adds
+                # the counts of what did land alongside them.
+                log_tally = (
+                    logger.info if rollup_dropped or detail_dropped else logger.debug
+                )
+                log_tally(
+                    "usage ingest flush stored: rollup %d/%d written (%d dropped), "
+                    "detail %d/%d written (%d dropped)",
+                    len(metrics) - rollup_dropped,
+                    len(metrics),
+                    rollup_dropped,
+                    len(detail_rows),
+                    len(detail_metrics),
+                    detail_dropped,
+                )
             except Exception as e:
                 logger.exception(f"Error storing gateway metrics: {e}")
                 await session.rollback()
