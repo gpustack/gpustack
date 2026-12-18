@@ -355,7 +355,7 @@ kubectl() {
             check=True,
             timeout=10,
         )
-        assert "--selector batch.kubernetes.io/job-name" in result.stderr
+        assert "--selector job-name " in result.stderr
         assert "--field-selector=status.phase=Running" in result.stderr
         return result.stdout.splitlines(), previous
 
