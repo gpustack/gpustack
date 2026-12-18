@@ -3372,6 +3372,31 @@ async def test_rejected_router_replay_waits_for_current_assignment(manager, gene
     assert endpoint.port == current.port
 
 
+@pytest.mark.parametrize(
+    "change",
+    [{"restart_count": 1}, {"name": "retired-router"}, {"port": 41000}, None],
+    ids=["generation", "name", "port", "removed"],
+)
+def test_router_lookup_requires_matching_local_assignment(manager, change):
+    serve, clientset = manager
+    local = _instance()
+    local.role = "router"
+    local.worker_id = serve._worker_id
+    local.distributed_servers = None
+    local.restart_count = 2
+    if change is not None:
+        serve._model_instance_by_instance_id[local.id] = local
+    clientset.model_instances.get_cached.return_value = local.model_copy(update=change)
+
+    # The expired wait no longer protects the endpoint lookup.
+    assert (
+        serve.get_instance_endpoint_by_model_instance_id(
+            local.id, model_id=local.model_id
+        )
+        is None
+    )
+
+
 @pytest.mark.parametrize('event_type', [EventType.CREATED, EventType.UPDATED])
 def test_router_returning_to_same_worker_stops_retired_workload(manager, event_type):
     serve, clientset = manager

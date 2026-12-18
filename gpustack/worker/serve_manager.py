@@ -6404,6 +6404,16 @@ class ServeManager(ContainerLogPersister):
                     return None
                 if observed != endpoint:
                     return None
+        elif instance.role == RoleNameEnum.ROUTER.value:
+            # A rejected router row can outlive the replay deadline in the
+            # watch cache. Legacy endpoints carry no restart count.
+            if (
+                local is None
+                or local.name != instance.name
+                or not _same_readiness_assignment(instance, local)
+                or endpoint not in model_instance_endpoints(local)
+            ):
+                return None
         return replace(endpoint, instance_name=instance.name)
 
 
