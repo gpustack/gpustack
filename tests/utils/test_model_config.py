@@ -6,6 +6,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from huggingface_hub.errors import StrictDataclassFieldValidationError
 from transformers import AutoConfig, PretrainedConfig
 from transformers.integrations.heterogeneity.configuration_utils import (
     AmbiguousGlobalPerLayerAttributeError,
@@ -434,11 +435,21 @@ def test_attention_models_do_not_read_global_ssm_dimensions(nested, field):
     assert raw == original
 
 
+@pytest.mark.parametrize(
+    "error",
+    [
+        ValueError("sensitive-checkpoint-content"),
+        StrictDataclassFieldValidationError(
+            "num_attention_heads", TypeError("sensitive-checkpoint-content")
+        ),
+    ],
+    ids=lambda error: type(error).__name__,
+)
 def test_native_parse_failure_reports_reason_without_checkpoint_content(
-    monkeypatch, caplog
+    monkeypatch, caplog, error
 ):
     def unavailable(*args, **kwargs):
-        raise ValueError("sensitive-checkpoint-content")
+        raise error
 
     monkeypatch.setattr(CONFIG_MAPPING["llama"], "from_dict", unavailable)
     with caplog.at_level(logging.DEBUG, logger=model_config.__name__):
@@ -451,7 +462,7 @@ def test_native_parse_failure_reports_reason_without_checkpoint_content(
         )
     assert config.num_attention_heads == 8
     assert model_config.get_max_model_len(config, default=None) == 8192
-    assert "installed config loading failed (ValueError)" in caplog.text
+    assert f"installed config loading failed ({type(error).__name__})" in caplog.text
     assert "sensitive-checkpoint-content" not in caplog.text
 
 
@@ -473,6 +484,30 @@ def test_native_parse_failure_cannot_mutate_fallback_metadata(monkeypatch):
     assert parsed.num_attention_heads == 8
     assert parsed.quantization_config == original["quantization_config"]
     assert raw == original
+
+
+@pytest.mark.parametrize("nested", [False, True])
+def test_special_float_tags_are_decoded_before_native_parsing(nested):
+    text = {
+        "model_type": "nemotron_h",
+        "time_step_limit": [0.0, {"__float__": "Infinity"}],
+    }
+    raw = {"model_type": "custom", "text_config": text} if nested else text
+    config = model_config.get_hf_text_config(
+        model_config.safe_pretrained_config_from_dict(raw)
+    )
+    assert isinstance(config, CONFIG_MAPPING["nemotron_h"])
+    assert list(config.time_step_limit) == [0.0, float("inf")]
+
+
+@pytest.mark.parametrize(
+    "value",
+    [{"__float__": "Infinity", "unit": "s"}, {"__float__": "inf"}, {"__float__": [1]}],
+)
+def test_dicts_that_are_not_float_tags_stay_data(value):
+    raw = {"model_type": "custom", "time_step_limit": [0.0, value]}
+    config = model_config.safe_pretrained_config_from_dict(raw)
+    assert config.time_step_limit == [0.0, value]
 
 
 @pytest.mark.parametrize("known", [False, True])
