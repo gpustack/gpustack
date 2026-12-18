@@ -60,10 +60,12 @@ GPUStack 支持按集群管理 Worker，并提供多种集群类型。可以通�
 `Advanced` 设置提供以下 Kubernetes 部署选项：
 
 - `Namespace`——生成的集群清单使用的 Kubernetes 命名空间。留空时使用 `gpustack-system`。
-- `Volume Mounts`——挂载到每个 Worker Pod 的额外卷。为每个挂载指定 `Volume Name`、`Container Path` 和 `Read Only` 标记，然后选择 `Source Type`：
+- `Volume Mounts`——挂载到每个 Worker Pod 的卷。第一项保留给 gpustack 数据目录，由服务端管理；其余各项由你自行配置，为每个挂载指定 `Volume Name`、`Container Path` 和 `Read Only` 标记，然后选择 `Source Type`：
     - `Host Path`——节点上的路径，并指定 `Path Type`（例如 `Directory`、`Directory (create if not exists)`、`File`、`Socket`、`Character Device`、`Block Device`）。
     - `Persistent Volume Claim (PVC)`——已有的 `PVC Name`，可选只读。
     - `ConfigMap`——`ConfigMap Name`，可标记为可选。
+
+    保留项始终位于第一位，名称始终为 `gpustack-data-dir`，始终以读写方式挂载到 `/var/lib/gpustack`，并且始终使用 `Host Path` 源——UI 会锁定这些字段，只允许编辑节点上的路径，服务端在每次保存时都会重写它们。它不能被删除、调整顺序或改用其他源类型。通过 API 提交的 `k8s_options` 必须在该位置携带它：不携带的请求会被拒绝而不是被补全，因为 `k8s_options` 会整体替换已保存的选项，而缺少该保留项的请求通常同时丢掉了 `Namespace` 和 `GPU Service` 设置。在更新中不提交 `k8s_options`，即表示“保持已保存的选项不变”。已保存选项中没有该保留项的集群，按[无法保存 Kubernetes 集群设置](../troubleshooting.md#kubernetes-cluster-settings-cannot-be-saved)中的说明修复。
 - `Image Credentials`——从私有镜像仓库拉取 GPUStack 镜像时使用的镜像拉取 Secret。为每个条目指定 `Registry`、`Username` 和 `Password`。
 - `Node Selector`——将此集群的 GPUStack 工作负载限制到标签匹配的节点。它作为 chart 的 `global.nodeSelector` 传递，各组件会回退使用此值，因此会作用于 Worker DaemonSet、Operator，以及支持此设置的 Operator 版本所部署的组件（Kueue、Node Feature Discovery 控制平面、CSI 控制器）。两类工作负载有意排除：一类是必须覆盖所服务节点的组件（Node Feature Discovery 标签组件、CSI 节点插件），因为限制它们会导致其他节点没有标签，包括 Worker 自身选择所依据的标签；另一类是 chart 安装钩子，它们在 release 存在之前运行，无法等待 release 自身应用的标签。Worker DaemonSet 会同时保留 GPU 厂商标签和这些标签，节点必须同时匹配。
 - `Default Container Registry`——解析此集群 GPUStack 镜像所使用的默认镜像仓库。未设置时回退到 GPUStack Server 默认值（占位值为 `docker.io`）。

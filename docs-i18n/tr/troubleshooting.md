@@ -120,3 +120,40 @@ Diğer nedenlerle yapılan reddetmeler farklı bir ifadeyle günlüğe yazılır
 İlk ikisi, Worker'ın sunmasına izin verilmeyen bir adres veya soket yolu bildirdiğini gösterir ve yanlış bir `--worker-ip` veya değiştirilmiş bir istemciye işaret eder. Üçüncüsü, kaydı silinmiş bir Worker'dır: süreci yeniden kaydolana kadar yeniden bağlanmayı sürdürür ve reddedilir.
 
 Bu mesajlardan önceki sürümler yukarıdakilerin tamamını `Rejecting client <worker-uuid> with out-of-policy claims: [...]` olarak günlüğe yazar ve sahibi belirtmez. Bu durumda eski talebi temizlemek için sunucuyu yeniden başlatın ya da Worker'ı farklı bir `--worker-ip` ile yeniden kaydedin.
+
+## Kubernetes Küme Ayarları Kaydedilemiyor { #kubernetes-cluster-settings-cannot-be-saved }
+
+Bir `Kubernetes` kümesinin herhangi bir alanını düzenlemek şu hatayla başarısız olur:
+
+```text
+The first k8s_options.volumeMounts entry is reserved for the gpustack data dir (/var/lib/gpustack) and is required. Send back the entry the cluster already carries, or omit k8s_options entirely to leave the stored options unchanged.
+```
+
+Bir Kubernetes kümesinin ilk `volumeMounts` girişi, ayrılmış gpustack veri dizinidir ve gönderilen her `k8s_options` bunu taşımak zorundadır — bkz. [Volume Mounts](user-guide/cluster-management.md#kubernetes-cluster-options). Bu kümede böyle bir giriş kayıtlı değildir, dolayısıyla geri gönderilecek bir şey yoktur: `GET /v2/clusters/<id>` ya yanıtta `k8s_options` alanını hiç döndürmez ya da onu `volumeMounts` olmadan döndürür. Ayarlar formu her kaydetmede bir `k8s_options` nesnesi eklediği için her düzenleme reddedilir; yalnızca `k8s_options` alanını hiç içermeyen bir `PUT` kabul edilir.
+
+Bu durum, varsayılan kümesi sunucu tarafından bir Kubernetes kümesi olarak oluşturulmuş (Helm grafiği `GPUSTACK_DEFAULT_CLUSTER_KUBERNETES=true` ayarını yapar) ve bu girişi başlangıçta oluşturan sürümden önceki kurulumları etkiler. Eski kümeleri onaran geri doldurma işlemi, varsayılan küme oluşturulmadan önce çalışır; bu nedenle bu satırı hiç görmemiştir ve bir kez damgalandıktan sonra yeniden çalışmaz — boş seçenekler yükseltmelerden sonra da kalır. Sunum etkilenmez: çalışan bildirimleri veri diziniyle işlenmeye devam eder ve grafik tarafından yönetilen çalışanlar hacimlerini grafikten alır. Yalnızca ayar kaydetme engellenir.
+
+Kayıtlı satırı API üzerinden onarın. Önce kümeyi okuyun: `PUT`, `k8s_options` alanının tamamını değiştirir, bu nedenle taşıdığı diğer anahtarlar (`namespace`, `gpuInstanceOptions`, …) yüke eklenmelidir ve `name` kümenin geçerli adıyla eşleşmelidir.
+
+```bash
+# Read the cluster.
+curl -s http://<server>/v2/clusters/<id> \
+  -H "Authorization: Bearer <YOUR_API_KEY>"
+
+# Send it back with the reserved entry in the first slot.
+curl -X PUT http://<server>/v2/clusters/<id> \
+  -H "Authorization: Bearer <YOUR_API_KEY>" -H "Content-Type: application/json" \
+  -d '{
+    "name": "<current cluster name>",
+    "k8s_options": {
+      "volumeMounts": [{
+        "name": "gpustack-data-dir",
+        "mountPath": "/var/lib/gpustack",
+        "readOnly": false,
+        "volumeSource": {"hostPath": {"path": "/var/lib/gpustack", "type": "DirectoryOrCreate"}}
+      }]
+    }
+  }'
+```
+
+Doğrulama *boş* bir `volumeMounts` listesini reddeder; girişin depolamada zaten var olmasını gerektirmez, bu nedenle bu istek onu yazar. Sonrasında `GET` girişi döndürür, ayarlar formunun gidiş dönüşü doğrulamadan geçer ve kaydetme yeniden çalışır — yeniden başlatma gerekmez. Bu girişi oluşturan bir sürümle oluşturulan kümeler bu duruma hiç düşmez.
