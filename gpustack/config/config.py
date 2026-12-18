@@ -232,6 +232,7 @@ class Config(WorkerConfig, BaseSettings):
         grafana_cache_service_dashboard_uid: Grafana dashboard UID for cache service dashboard.
         gateway_plugin_server_url: URL to fetch gateway plugin manifest for embedded gateway.
         shuihua_api_base_url: Base URL of the Shuihua API.
+        fluence_api_base_url: Base URL of the Fluence API.
     """
 
     # Server options
@@ -399,6 +400,7 @@ class Config(WorkerConfig, BaseSettings):
     gateway_plugin: Dict[str, GatewayPluginEntry] = {}
 
     shuihua_api_base_url: str = "https://hub.do.top"
+    fluence_api_base_url: str = "https://api.fluence.dev"
 
     disable_builtin_observability: bool = False
     log_otlp_endpoint: Optional[str] = Field(default=None, repr=False)

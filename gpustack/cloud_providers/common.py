@@ -4,6 +4,7 @@ from datetime import timezone
 from typing import Dict, Tuple, Type, Callable, Optional
 from .abstract import ProviderClientBase, CloudInstanceCreate
 from .digital_ocean import DigitalOceanClient
+from .fluence import FluenceProviderClient
 from .shuihua import ShuihuaProviderClient
 from gpustack.schemas.clusters import (
     ClusterCreateBase,
@@ -26,6 +27,10 @@ factory: Dict[
     ClusterProvider.Shuihua: (
         ShuihuaProviderClient,
         lambda credential: ShuihuaProviderClient(api_key=credential.secret),
+    ),
+    ClusterProvider.Fluence: (
+        FluenceProviderClient,
+        lambda credential: FluenceProviderClient(api_key=credential.secret),
     ),
 }
 
@@ -64,7 +69,7 @@ def creation_idempotency_key(worker: Worker) -> str:
     """
     A token identifying one attempt at creating this worker's instance.
 
-    Providers offering replay protection (Shuihua requires a key) send this, so
+    Providers offering replay protection (Shuihua and Fluence require a key) send this, so
     that retrying a create whose outcome was never learned returns the first
     instance instead of provisioning — and charging for — a second one. The
     live case is the server being killed mid-provision: nothing records the

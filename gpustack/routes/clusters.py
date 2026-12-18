@@ -488,6 +488,21 @@ def apply_shuihua_defaults(
         input.worker_config.proxy_mode = fallback
 
 
+def apply_fluence_defaults(
+    input: Union[ClusterCreate, ClusterUpdate], existing: Optional[Cluster] = None
+):
+    """
+    Default the Fluence settings the caller left empty.
+
+    The only one is ``proxy_mode``, defaulted to tunnel like
+    :func:`apply_shuihua_defaults` does: a Fluence VM's host and ports are only
+    known once it runs, so the server cannot assume the gateway reaches the
+    worker directly. Tunnel works whether or not it can, and an explicit choice
+    is left alone.
+    """
+    apply_shuihua_defaults(input, existing)
+
+
 def _post_update_worker_config(
     input: Union[ClusterCreate, ClusterUpdate],
     existing: Optional[Cluster] = None,
@@ -664,6 +679,8 @@ def create_update_check(
     if provider == ClusterProvider.Shuihua:
         apply_shuihua_defaults(input, existing)
         check_shuihua_requirements(input, existing)
+    if provider == ClusterProvider.Fluence:
+        apply_fluence_defaults(input, existing)
     # The Kubernetes data-dir volume mount is checked by
     # ``enforce_data_dir_mounts``, after it has normalized the value — see the
     # note there on why it can't be validated off the request body.

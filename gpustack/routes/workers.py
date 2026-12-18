@@ -542,18 +542,18 @@ def update_worker_data(
 
         # A worker reports external_id by reading $data_dir/external_id, which
         # its cloud-init writes from the instance metadata service. Shuihua has
-        # no such service, so its workers always report None and this full-dump
-        # merge would erase the id provisioning recorded — after which deleting
-        # the worker takes the hard-delete path, never tells the provider, and
-        # leaks the instance.
+        # no such service and Fluence documents none, so their workers always
+        # report None and this full-dump merge would erase the id provisioning
+        # recorded — after which deleting the worker takes the hard-delete
+        # path, never tells the provider, and leaks the instance.
         #
-        # Scoped to this one provider deliberately: everywhere else the
+        # Scoped to these providers deliberately: everywhere else the
         # reported value stays authoritative, which is what stops a worker
         # booted from a cloned OS image from inheriting another worker's
         # identity.
         if (
             cluster is not None
-            and cluster.provider == ClusterProvider.Shuihua
+            and cluster.provider in (ClusterProvider.Shuihua, ClusterProvider.Fluence)
             and incoming_data.get("external_id") is None
         ):
             incoming_data["external_id"] = existing.external_id

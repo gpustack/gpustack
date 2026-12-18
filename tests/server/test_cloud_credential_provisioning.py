@@ -101,7 +101,8 @@ async def test_invalid_binding_cannot_reach_cloud_provider(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "provider", [ClusterProvider.DigitalOcean, ClusterProvider.Shuihua]
+    "provider",
+    [ClusterProvider.DigitalOcean, ClusterProvider.Shuihua, ClusterProvider.Fluence],
 )
 @pytest.mark.parametrize(
     "state",
