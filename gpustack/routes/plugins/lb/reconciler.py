@@ -468,6 +468,34 @@ async def _ensure_envoy_filter(
             logger.info("Updated LB EnvoyFilter %s in namespace %s.", name, namespace)
 
 
+async def _lb_filter_exists(
+    namespace: str, ingress_name: str, istio_networking_api: Any
+) -> bool:
+    """Whether the route's LB EnvoyFilter is already on the cluster, i.e.
+    the route runs on cluster_header. Only then does staging the filter
+    ahead of the matchRule flush close the scale-up gap (see
+    ``sync_model_route_lb``). A probe the API cannot answer — no method,
+    an error other than 404 — reads as absent: the conservative
+    rule-first order keeps the initial-switch window (no candidates under
+    cluster_header) impossible, at the cost of the transient redirect gap."""
+    getter = getattr(istio_networking_api, "get_envoyfilter", None)
+    if getter is None:
+        return False
+    try:
+        await getter(namespace=namespace, name=envoy_filter_name(ingress_name))
+        return True
+    except ApiException as e:
+        if e.status != 404:
+            logger.warning(
+                "LB EnvoyFilter probe for %s failed: %s; keeping the rule-first order",
+                ingress_name,
+                e,
+            )
+        return False
+    except Exception:
+        return False
+
+
 async def sync_model_route_lb(
     cfg: Config,
     session: AsyncSession,
@@ -636,8 +664,17 @@ async def sync_model_route_lb(
     # alternative flush site in ``reconcile_route`` (the bare-context
     # fallback) is after the EnvoyFilter write, which reopens the very
     # window this ordering closes.
-    if rule_config is not None:
-        await collector.flush(cfg, extensions_api, only_cr=CONTEXT_CR_NAME)
+    #
+    # Once the route has switched (the filter exists), the same logic
+    # flips the priority to the redirect: publishing an expanded pool
+    # before the patch lands leaves the first scale-up dispatches with no
+    # re-entry to take -- the exact visible 503 the default exists to
+    # absorb -- so the filter is staged first and the rule flush follows.
+    # An unavailable or failed probe keeps the rule-first order: the
+    # scale-up window is transient, a candidate-less cluster_header is not.
+    already_switched = rule_config is not None and await _lb_filter_exists(
+        cfg.gateway_namespace, ingress_name, istio_networking_api
+    )
     # The redirect policy goes only where there is a re-selection to make.
     # A re-entry with nowhere to move the request ends in the plugin's
     # no_candidate 503, so on a route with neither a fallback tier nor a
@@ -653,7 +690,7 @@ async def sync_model_route_lb(
     reselect = rule_config is not None and (
         has_fallback or (effective_max > 0 and main_clusters > 1)
     )
-    await _ensure_envoy_filter(
+    filter_kwargs = dict(
         namespace=cfg.gateway_namespace,
         ingress_name=ingress_name,
         istio_networking_api=istio_networking_api,
@@ -682,3 +719,9 @@ async def sync_model_route_lb(
             2 + effective_max + effective_fallback if reselect else None
         ),
     )
+    if already_switched:
+        await _ensure_envoy_filter(**filter_kwargs)
+    if rule_config is not None:
+        await collector.flush(cfg, extensions_api, only_cr=CONTEXT_CR_NAME)
+    if not already_switched:
+        await _ensure_envoy_filter(**filter_kwargs)

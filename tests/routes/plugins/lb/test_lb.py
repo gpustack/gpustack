@@ -639,6 +639,7 @@ class TestSyncModelRouteLb:
         candidates=None,
         targets=None,
         fresh=None,
+        filter_exists=False,
     ) -> None:
         import asyncio
 
@@ -715,6 +716,7 @@ class TestSyncModelRouteLb:
             reselect=True,
             reentry_status_codes=None,
         ):
+            write_order.append("filter")
             envoy_filter_present.append(
                 (
                     present,
@@ -724,6 +726,17 @@ class TestSyncModelRouteLb:
                 )
             )
 
+        class _Api:
+            def __init__(self, exists):
+                self.exists = exists
+
+            async def get_envoyfilter(self, namespace, name):
+                if self.exists:
+                    return {}
+                from kubernetes_asyncio.client import ApiException
+
+                raise ApiException(status=404, reason="gone")
+
         monkeypatch.setattr(rec.ModelRoute, "one_by_id", classmethod(fake_one_by_id))
         monkeypatch.setattr(
             rec.ModelRouteTarget, "all_by_field", classmethod(fake_targets)
@@ -732,11 +745,13 @@ class TestSyncModelRouteLb:
         monkeypatch.setattr(rec, "_ensure_envoy_filter", fake_filter)
 
         collector = RouteArtifactCollector()
+        write_order = []
 
         # The restricted flush inside sync_model_route_lb now runs for a
         # local collector too (the create-direction ordering); these
         # tests assert the declarations, so the k8s write is stubbed.
         async def fake_flush(self, cfg, extensions_api, only_cr=None):
+            write_order.append("flush")
             return None
 
         monkeypatch.setattr(RouteArtifactCollector, "flush", fake_flush)
@@ -745,12 +760,13 @@ class TestSyncModelRouteLb:
                 cfg=_Cfg(),
                 session=None,
                 collector=collector,
-                istio_networking_api=object(),
+                istio_networking_api=_Api(filter_exists),
                 model_route=route,
                 ingress_name="ai-route-route-1.internal",
                 event_is_delete=delete,
             )
         )
+        self.write_order = list(write_order)
         return collector, envoy_filter_present
 
     def _updates(self, collector):
@@ -847,6 +863,24 @@ class TestSyncModelRouteLb:
         assert config["fallbackMaxReselections"] == 0
         # valve: 2 + 3 + 0
         assert filters == [(True, 5, True, ["503"])]
+
+    def test_existing_route_stages_the_redirect_before_the_pool(self, monkeypatch):
+        # A route that already runs on cluster_header gains its redirect
+        # policy BEFORE the expanded candidate pool is published: a scale-up
+        # that flushed the pool first would dispatch to not-yet-created
+        # clusters with no re-entry to take -- the visible 503 the default
+        # exists to absorb, in the one window the default itself creates.
+        four = [{"cluster": f"c{i}", "targetId": "1"} for i in range(1, 5)]
+        self._run(monkeypatch, rendered=True, candidates=four, filter_exists=True)
+        assert self.write_order == ["filter", "flush"]
+
+    def test_initial_switch_keeps_the_rule_first_order(self, monkeypatch):
+        # No filter yet: the cluster_header switch must not precede the
+        # candidates, so the rule flushes first and the redirect (which is
+        # harmless without a pool) lands after.
+        two = [{"cluster": "c", "targetId": "1"}, {"cluster": "d", "targetId": "1"}]
+        self._run(monkeypatch, rendered=True, candidates=two, filter_exists=False)
+        assert self.write_order == ["flush", "filter"]
 
     def test_provider_pool_keeps_the_drain_default_off(self, monkeypatch):
         # A provider candidate answers with real application 503s (a
