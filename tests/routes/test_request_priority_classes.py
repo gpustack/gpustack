@@ -12,7 +12,7 @@ import pytest
 import pytest_asyncio
 from pydantic import ValidationError
 from sqlalchemy import text
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, ProgrammingError
 from sqlalchemy.ext.asyncio import create_async_engine
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
@@ -103,40 +103,33 @@ async def test_a_class_that_took_a_built_in_name_is_adopted(session):
 
 
 @pytest.mark.asyncio
-async def test_upgraded_users_are_settled_on_the_default_once(session):
-    """A database upgraded from before the feature carries no number to
-    convert and no user naming a class: the next start settles its users on
-    the default, rather than leaving the upgrade-era users classless while
-    only new users are given one. Afterwards a NULL is the administrator's
-    doing, and survives every later start."""
-    await sync_builtin_request_priority_classes(session)
-    default = await RequestPriorityClass.one_by_field(session, "name", "baseline")
-    session.add_all(
-        [
-            Principal(name="alice", kind=PrincipalType.USER),
-            Principal(name="bob", kind=PrincipalType.USER),
-        ]
-    )
-    await session.commit()
+async def test_a_conversion_racing_another_startup_is_retried(session, monkeypatch):
+    """Two servers converting a legacy database both see the number column, and
+    one drops it while the other's statement still names it -- a missing-column
+    error, not a uniqueness one. The retry re-inspects and the second pass finds
+    the column gone, so startup carries on rather than failing on the sibling's
+    committed DDL."""
+    from gpustack.schemas import request_priority_classes as module
 
-    await sync_builtin_request_priority_classes(session)
+    calls = []
+    once = module._sync_builtin_request_priority_classes_once
 
-    for name in ("alice", "bob"):
-        user = await Principal.one_by_field(session, "name", name)
-        assert user.request_priority_class_id == default.id
+    async def racing(s):
+        calls.append(1)
+        if len(calls) == 1:
+            # Where the sibling's DROP COLUMN landed: this pass's write now
+            # names a column that is no longer there.
+            raise ProgrammingError(
+                "UPDATE principals ... request_priority ...", None, None
+            )
+        return await once(s)
 
-    # An administrator clears one: the signature of a settled database --
-    # a user naming a class -- now holds the next starts off.
-    bob = await Principal.one_by_field(session, "name", "bob")
-    bob.request_priority_class_id = None
-    await session.commit()
+    monkeypatch.setattr(module, "_sync_builtin_request_priority_classes_once", racing)
 
-    await sync_builtin_request_priority_classes(session)
+    rows = await sync_builtin_request_priority_classes(session)
 
-    bob = await Principal.one_by_field(session, "name", "bob")
-    assert bob.request_priority_class_id is None
-    alice = await Principal.one_by_field(session, "name", "alice")
-    assert alice.request_priority_class_id == default.id
+    assert len(calls) == 2
+    assert {row.name for row in rows} == set(REQUEST_PRIORITY_BUILTIN_CLASSES)
 
 
 @pytest.mark.asyncio
@@ -379,7 +372,7 @@ async def test_a_legacy_number_is_converted_once_and_the_column_goes(session):
 
 
 @pytest.mark.asyncio
-async def test_a_database_without_the_legacy_number_settles_its_users(session):
+async def test_a_database_without_the_legacy_number_is_left_alone(session):
     seeded = await sync_builtin_request_priority_classes(session)
     baseline = next(row for row in seeded if row.name == "baseline")
     session.add(
@@ -391,27 +384,32 @@ async def test_a_database_without_the_legacy_number_settles_its_users(session):
     )
     await session.commit()
 
-    # The upgrade path from before the feature carries no numbers to convert,
-    # which is no reason to leave its users without the default: the next
-    # start settles them, and the start after that reads the settled class
-    # and stays its hands off.
+    # Settling the users a numberless upgrade introduces is the revision
+    # that adds the class column's job, run once; the startup sync neither
+    # invents a class here nor touches one afterwards, so it never hands the
+    # default back to a user an administrator left without one.
     await sync_builtin_request_priority_classes(session)
     erin = await Principal.one_by_field(session, "name", "erin")
     await session.refresh(erin)
-    assert erin.request_priority_class_id == baseline.id
+    assert erin.request_priority_class_id is None
     assert baseline.is_default
 
-    # The signature is "no user names a class at all". With erin as the
-    # only user, clearing her reads as unsettled again and the next start
-    # settles her; a database where anyone keeps a class is what holds the
-    # clears of the rest off.
-    erin.request_priority_class_id = None
+    # A class an administrator writes sticks, unset or set.
+    erin.request_priority_class_id = baseline.id
     session.add(erin)
     await session.commit()
     await sync_builtin_request_priority_classes(session)
     erin = await Principal.one_by_field(session, "name", "erin")
     await session.refresh(erin)
     assert erin.request_priority_class_id == baseline.id
+
+    erin.request_priority_class_id = None
+    session.add(erin)
+    await session.commit()
+    await sync_builtin_request_priority_classes(session)
+    erin = await Principal.one_by_field(session, "name", "erin")
+    await session.refresh(erin)
+    assert erin.request_priority_class_id is None
 
 
 @pytest.mark.asyncio
@@ -637,9 +635,10 @@ async def test_the_sync_keeps_exactly_one_default_and_leaves_a_chosen_one(sessio
     rows = await sync_builtin_request_priority_classes(session)
     assert [row.name for row in rows if row.is_default] == ["baseline"]
     await session.refresh(alice)
-    # The start that makes the default settles the never-settled user too.
-    baseline = next(row for row in rows if row.name == "baseline")
-    assert alice.request_priority_class_id == baseline.id
+    # Seeding the default and settling users are separate: the sync makes the
+    # default where none is, and leaves a user's own class -- set or unset --
+    # to the migration and the routes.
+    assert alice.request_priority_class_id is None
 
     low = await RequestPriorityClass.one_by_field(session, "name", "deferred")
     # Moved the way an administrator moves it: the route unsets the last one.
@@ -652,9 +651,10 @@ async def test_the_sync_keeps_exactly_one_default_and_leaves_a_chosen_one(sessio
     rows = await sync_builtin_request_priority_classes(session)
     assert [row.name for row in rows if row.is_default] == ["deferred"]
     await session.refresh(alice)
-    # Settled users are not moved to the new default; a user created from
-    # here on is given it by the route that creates them.
-    assert alice.request_priority_class_id == baseline.id
+    # The sync moving the default does not touch a user's class either way;
+    # a user created from here on is given the default by the route that
+    # creates them.
+    assert alice.request_priority_class_id is None
 
 
 @pytest.mark.asyncio

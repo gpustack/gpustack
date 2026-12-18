@@ -28,7 +28,12 @@ from gpustack.gateway.utils import (
 )
 
 from gpustack.schemas.model_provider import ModelProvider
-from gpustack.schemas.models import Model, RequestPriorityModeEnum, RoleSpec
+from gpustack.schemas.models import (
+    Model,
+    RequestPriorityModeEnum,
+    RoleDefaultSuppressions,
+    RoleSpec,
+)
 from gpustack.utils.command import BackendSeed
 
 ROUTE_A = "default/ai-route-route-1.internal"
@@ -1493,3 +1498,80 @@ def test_a_pd_deployment_reads_the_seeds_of_each_of_its_engines():
         ],
     )
     assert request_priority_target(own, None, seeds) == "vllm"
+
+
+def test_a_pd_role_suppressing_the_versions_direction_flag_reaches_higher_first():
+    """The PD plan drops a backend default the role suppresses rather than
+    stacking it, and the worker starts the role on the plan's words. So a
+    SGLang whose backend defaults to `--schedule-low-priority-values-first`,
+    with both engine roles suppressing just that flag, runs higher-value-first
+    and gets the `sglang` target -- not the negated `vllm` one the naive
+    prepend would have read off the leftover default."""
+    on = ["--enable-priority-scheduling", "--schedule-low-priority-values-first"]
+    suppress = RoleDefaultSuppressions(
+        backend_parameters=["--schedule-low-priority-values-first"]
+    )
+    seeds = {("SGLang", None): BackendSeed(parameters=list(on))}
+
+    def model(roles):
+        return Model(
+            id=7,
+            name="llama",
+            source="local_path",
+            local_path="/models/llama",
+            backend="SGLang",
+            backend_parameters=[],
+            request_priority_mode=AUTO,
+            replicas=1,
+            cluster_id=3,
+            roles=roles,
+        )
+
+    suppressed = model(
+        [
+            RoleSpec(name="prefill", default_suppressions=suppress),
+            RoleSpec(name="decode", default_suppressions=suppress),
+        ]
+    )
+    assert request_priority_target(suppressed, None, seeds) == "sglang"
+
+    # Without the suppression the default stands, and the direction flips.
+    kept = model([RoleSpec(name="prefill"), RoleSpec(name="decode")])
+    assert request_priority_target(kept, None, seeds) == "vllm"
+
+
+def test_a_templated_option_name_is_not_read_as_a_known_flag():
+    """``--{{POLICY_FLAG}} fcfs`` renders to a real flag only on the worker,
+    where ``POLICY_FLAG`` is substituted: the option name is unknown here, so
+    it could be a scheduling flag and the policy it sets is not knowable. AUTO
+    carries no priority in rather than assume the command turned it on."""
+    model = _managed(
+        "vLLM",
+        backend_parameters=[],
+        run_command="vllm serve /models/foo --{{POLICY_FLAG}} fcfs",
+    )
+
+    assert request_priority_target(model) is None
+    (warning,) = request_priority_warnings(model)
+    assert "template placeholder" in warning
+
+
+def test_a_trailing_placeholder_cannot_be_assumed_away_from_a_read_flag():
+    """``--scheduling-policy priority {{flags}}`` reads as turned on, but the
+    trailing bare placeholder can expand to a later ``--scheduling-policy
+    fcfs`` that argparse wins with -- the parameters are assembled last, so a
+    placeholder among them always threatens a turned-on read. AUTO names no
+    target; a placeholder that cannot be a scheduling flag (an address) does
+    not."""
+    risky = _managed(
+        "vLLM",
+        backend_parameters=["--scheduling-policy", "priority", "{{flags}}"],
+    )
+    assert request_priority_target(risky) is None
+
+    safe = _managed(
+        "vLLM",
+        run_command="vllm serve {{model_path}} --scheduling-policy priority",
+        backend_parameters=["--host", "{{worker_ip}}"],
+    )
+    assert request_priority_target(safe) == "vllm"

@@ -61,6 +61,7 @@ from gpustack.schemas.models import (
 )
 from gpustack.utils.command import (
     flatten_to_argv,
+    is_parameter_key,
     safe_split,
     sglang_low_priority_values_first,
     BackendSeed,
@@ -72,6 +73,7 @@ from gpustack.utils.command import (
     VLLM_SCHEDULING_POLICY_FLAGS,
     vllm_priority_scheduling_state,
 )
+from gpustack.validation.pd.effective import resolve_parameters
 from gpustack.utils.model_instance_workers import (
     ModelInstanceEndpoint,
     get_model_instance_workloads,
@@ -360,12 +362,26 @@ def _scheduling_engines(
         backend = get_backend(model, role)
         seed = (backend_seeds or {}).get((backend, spec.backend_version))
         command = spec.run_command or (seed.run_command if seed else None)
-        parameters = flatten_to_argv(spec.backend_parameters)
         if role is not None:
-            # The plan's defaults precede the role's own words, the order
-            # the engine resolves them in; a plain launcher applies no
-            # version defaults and gets none here either.
-            parameters = (list(seed.parameters) if seed else []) + parameters
+            # The PD plan resolves the backend version's defaults into the
+            # role's own words the way :func:`resolve_parameters` composes
+            # the launch plan the worker starts the role from: a default whose
+            # flag the role re-states or suppresses is dropped, not stacked,
+            # so a role that clears ``--schedule-low-priority-values-first``
+            # (or the scheduling policy) reaches the engine with the option
+            # gone -- higher-first -- rather than under the default the naive
+            # concatenation would have left in front of it. A plain
+            # deployment applies no version defaults and is read on its own
+            # parameters alone.
+            parameters, _ = resolve_parameters(
+                role,
+                model,
+                defaults=list(seed.parameters) if seed else [],
+                default_source="backend_default",
+                required={},
+            )
+        else:
+            parameters = flatten_to_argv(spec.backend_parameters)
         engines.append(
             _Engine(
                 where=role.name if role is not None else "",
@@ -426,6 +442,13 @@ def _argv_templated(argv: Optional[List[str]]) -> bool:
     # below sees only the dashed ones; a placeholder that is the value of a
     # flag is read below, by the flag it belongs to.
     values = set()
+    for word in words:
+        # An option NAME written through a placeholder -- ``--{{flag}}`` --
+        # can render to any flag, a scheduling one among them, so which
+        # policy it sets is not knowable here even though the pair reader
+        # sees a key that is not a scheduling flag.
+        if is_parameter_key(word) and "{{" in word:
+            return True
     for key, value in _iter_param_pairs(words, tokenized=True):
         if key in flags and value and "{{" in value:
             return True
@@ -443,6 +466,54 @@ def _unknown_policy(engine: _Engine) -> bool:
     engine's is not known.
     """
     return _argv_templated(engine.argv) or _argv_templated(engine.parameters)
+
+
+def _policy_overridable(engine: _Engine) -> bool:
+    """Whether a placeholder could still change a policy that read as set.
+
+    The engine resolves the last mention of its flag, and the worker assembles
+    the run command first and the deployment's own parameters after it, so the
+    last concrete scheduling flag in that combined stream is the policy read. A
+    placeholder that could stand for a scheduling flag -- a bare token, a
+    templated option name, or a scheduling flag's templated value -- overrides
+    only where it comes after that flag; earlier, the concrete flag wins, and
+    ``vllm serve {{model_path}} --scheduling-policy priority`` is as set.
+    """
+    flags = (
+        set(VLLM_SCHEDULING_POLICY_FLAGS)
+        | set(SGLANG_PRIORITY_SCHEDULING_FLAGS)
+        | set(SGLANG_LOW_PRIORITY_VALUES_FIRST_FLAGS)
+    )
+    stream = [*(engine.argv or []), *(engine.parameters or [])]
+    last = -1
+    for index, word in enumerate(stream):
+        name = word.lstrip("-").partition("=")[0]
+        if name in flags and "{{" not in word:
+            last = index
+    if last < 0:
+        # Nothing concrete to override: the policy is unknown, not this
+        # question's to answer. ``_state`` is only True here because the
+        # last scheduling value was readable, so this is the ``None``
+        # branch's concern elsewhere.
+        return False
+    # Walk what follows the last concrete scheduling flag: a templated option
+    # name, or a bare placeholder, can render to a flag that overrides it. A
+    # value of a real (non-scheduling) flag is that flag's, not a policy --
+    # ``--host {{worker_ip}}`` after the policy is read as an address.
+    expecting_value = False
+    for word in stream[last + 1 :]:
+        if expecting_value:
+            expecting_value = False
+            continue
+        if is_parameter_key(word):
+            if "{{" in word:
+                return True
+            if "=" not in word:
+                expecting_value = True
+            continue
+        if word.startswith("{{"):
+            return True
+    return False
 
 
 def _engine_where(where: str) -> str:
@@ -484,12 +555,20 @@ def _turned_on_everywhere(engines: List[_Engine], family: str) -> bool:
     ``extend_*_priority_scheduling_arguments``.
     """
     return all(
-        # On where the deployment turned it on itself; on where it said
-        # nothing only if GPUStack adds the flag, which it does not for a
-        # command still to be rendered, nor for an engine version from
-        # before the flag. An independent backend is started through the
-        # family's launcher and gets the flag as a built-in one does.
-        _state(engine) is True
+        # On where the deployment turned it on itself AND nothing after that
+        # can take it back off; on where it said nothing only if GPUStack
+        # adds the flag, which it does not for a command still to be
+        # rendered, nor for an engine version from before the flag. An
+        # independent backend is started through the family's launcher and
+        # gets the flag as a built-in one does.
+        #
+        # The ``is True`` branch needs the same placeholder guard as the
+        # ``is None`` one: ``_state`` reads the last flag it can see, and a
+        # trailing bare placeholder -- ``--scheduling-policy priority
+        # {{flags}}`` -- can expand to a later flag of its own that argparse
+        # then wins with. A turned-on read that such a word follows is not
+        # known turned on.
+        (_state(engine) is True and not _policy_overridable(engine))
         or (
             _state(engine) is None
             and not _unknown_policy(engine)

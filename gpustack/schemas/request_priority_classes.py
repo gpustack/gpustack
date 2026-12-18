@@ -21,7 +21,7 @@ from datetime import datetime
 from typing import ClassVar, Dict, Iterable, List, Optional
 
 from sqlalchemy import Boolean, false, inspect, text
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, OperationalError, ProgrammingError
 from sqlmodel import Column, Field, SQLModel, select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
@@ -135,18 +135,23 @@ RequestPriorityClassesPublic = PaginatedList[RequestPriorityClassPublic]
 async def sync_builtin_request_priority_classes(
     session: AsyncSession,
 ) -> List[RequestPriorityClass]:
-    """Seed the built-in classes, once retried against a concurrent seeding.
+    """Seed and settle the built-in classes, once retried against a concurrent start.
 
-    Every server startup runs this, and two of them can read the same fresh
-    table and commit the same rows; the unique name and value indexes then
-    make one startup fail. That failure means the other won, and a second
-    pass over what it committed adds nothing the first pass was about to --
-    so the sync is retried rather than carried into startup as an error.
+    Every server startup runs this, and two of them can race in two ways.
+    They can read the same fresh table and commit the same rows -- the unique
+    name and value indexes then make one fail with an ``IntegrityError``. Or,
+    on a database an earlier build left the number on, both read the column as
+    present and one drops it while the other's conversion or drop still names
+    it, surfacing as a missing-column error. Both mean the sibling won that
+    step, and a pass over what it committed reads the table as already settled
+    -- so the whole sync is retried rather than carried into startup as an
+    error. The retry re-inspects the columns, so the second pass finds the
+    number gone and does nothing it would duplicate.
     """
     for attempt in (1, 2):
         try:
             return await _sync_builtin_request_priority_classes_once(session)
-        except IntegrityError:
+        except (IntegrityError, OperationalError, ProgrammingError):
             await session.rollback()
             if attempt == 2:
                 raise
@@ -390,39 +395,6 @@ async def _has_column(session: AsyncSession, table: str, column: str) -> bool:
     return await (await session.connection()).run_sync(inspect_columns)
 
 
-async def _settle_unsettled_users(session, default_class_id: int) -> None:
-    """Give the default class to the users of a never-settled database, once.
-
-    A database upgraded from before the feature holds no number to convert
-    and no user naming a class; a database the sync has already settled holds
-    users with classes, and any NULL from then on is an administrator's
-    clearing. The two shapes tell apart by whether any user names a class at
-    all, so the settle stops being needed -- and cleared users stay cleared,
-    which is what the number pass does by dropping its column. The read and
-    the write are two statements because MySQL refuses an UPDATE whose
-    subquery names the table being updated.
-    """
-    if await _has_column(session, "principals", "request_priority_class_id"):
-        settled = (
-            await session.execute(
-                text(
-                    "SELECT 1 FROM principals WHERE kind = :kind "
-                    "AND request_priority_class_id IS NOT NULL LIMIT 1"
-                ),
-                {"kind": PrincipalType.USER.name},
-            )
-        ).first()
-        if settled is None:
-            await session.execute(
-                text(
-                    "UPDATE principals SET request_priority_class_id = :default "
-                    "WHERE kind = :kind AND request_priority_class_id IS NULL"
-                ),
-                {"default": default_class_id, "kind": PrincipalType.USER.name},
-            )
-    await session.commit()
-
-
 async def _convert_legacy_request_priorities(
     session: AsyncSession, default_class_id: int
 ) -> None:
@@ -450,14 +422,11 @@ async def _convert_legacy_request_priorities(
         if await _has_column(session, table, "request_priority")
     ]
     if not legacy_tables:
-        # No numbers to carry -- the ordinary path from a release before the
-        # feature, whose users name no class and would otherwise stay that
-        # way while only new users were given the default. They are settled
-        # once, and the signature of never having been is that no user names
-        # a class at all: after the settle -- or the first class an
-        # administrator writes -- later starts leave the NULLs alone, so a
-        # cleared user is not handed the default back.
-        await _settle_unsettled_users(session, default_class_id)
+        # No numbers to carry: the ordinary path from a release before the
+        # feature. Its users are settled on the default once by the revision
+        # that adds the class column, not here -- inferring it from whether
+        # any user still names a class would hand the default back to an
+        # administrator's cleared user on the next start.
         return
     # A number no class has was a grant under a class of the administrator's
     # own that nothing seeds here: it gets one of the operator's own rather

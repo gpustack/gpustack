@@ -364,6 +364,7 @@ def upgrade() -> None:
     _upgrade_request_priority_classes_on_callers()
     _upgrade_request_priority_mode()
     _create_request_priority_classes()
+    _settle_request_priority_users()
     _upgrade_image_usage_columns()
     _upgrade_usage_details_status_code()
     _upgrade_usage_details_request_path()
@@ -537,6 +538,57 @@ def _create_request_priority_classes() -> None:
         sa.PrimaryKeyConstraint('id'),
     )
     _create_request_priority_class_indexes(table, preexisting)
+
+
+def _settle_request_priority_users() -> None:
+    """Name the default class for the users this revision introduces it to.
+
+    A database upgraded from before the feature holds existing users and no
+    class to name, and the server seeds the built-in classes at startup --
+    after this revision, so it cannot be the one to settle them without a
+    marker that says an administrator has since cleared them on purpose.
+    Alembic runs this revision exactly once per database, so the settle lives
+    here and needs no column to record it: it points the classless users at
+    an inserted anchor row, which the startup seed then finds already there
+    and leaves. A user an administrator clears after the upgrade stays
+    cleared, because no later start repeats this.
+
+    The insert runs only when the classes table holds no anchor -- a database
+    an earlier build of this release seeded already carries its rows -- and
+    the update names the baseline in a subquery on a different table, so all
+    four databases accept it.
+    """
+    classes = 'request_priority_classes'
+    if not table_exists(classes) or not table_exists('principals'):
+        return
+    if not column_exists('principals', 'request_priority_class_id'):
+        return
+    if column_exists('principals', 'request_priority'):
+        # A database an earlier build of this release left the number on: the
+        # startup conversion names each user's class from that number, and it
+        # is the conversion -- not this blanket settle -- that must place the
+        # default. Stepping in here would give a legacy 40 the baseline.
+        return
+    bind = op.get_bind()
+    anchor = bind.execute(
+        sa.text("SELECT id FROM request_priority_classes WHERE name = 'baseline'")
+    ).first()
+    if anchor is None:
+        bind.execute(
+            sa.text(
+                "INSERT INTO request_priority_classes "
+                "(created_at, updated_at, name, value, builtin, is_default) "
+                "VALUES (CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, 'baseline', 0, "
+                "true, true)"
+            )
+        )
+    bind.execute(
+        sa.text(
+            "UPDATE principals SET request_priority_class_id = "
+            "(SELECT id FROM request_priority_classes WHERE name = 'baseline') "
+            "WHERE kind = 'USER' AND request_priority_class_id IS NULL"
+        )
+    )
 
 
 def _create_request_priority_class_indexes(table: str, preexisting: bool) -> None:

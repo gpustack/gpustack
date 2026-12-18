@@ -5833,13 +5833,43 @@ async def sync_model_ai_proxy(
                 backend_families = await load_model_backend_families(session, model)
                 # Read only where the gateway translates: a deployment on
                 # OFF is left alone, and nothing is loaded for it.
+                translates = model.request_priority_mode != RequestPriorityModeEnum.OFF
+                # A versioned PD deployment's engines run on its frozen plan,
+                # not on the backend definitions as they stand. Reading the
+                # live defaults here would move the gateway's translation --
+                # SGLang's direction among them -- without moving the running
+                # engines, so the target is read off the execution the worker
+                # actually started, whose roles already carry the plan's
+                # resolved commands and parameters and need no seed composed
+                # from the definitions. A plain or unversioned deployment has
+                # no such plan and is read from the live words as before.
+                priority_model = model
+                if translates and model.pd_revision_state is not None:
+                    instances = await ModelInstance.all_by_field(
+                        session, "model_id", model_id
+                    )
+                    members = [
+                        instance
+                        for instance in instances
+                        if getattr(instance, "group_id", None)
+                    ]
+                    try:
+                        priority_model = await load_pd_execution_model(
+                            session, model, execution_revision_id(model, members)
+                        )
+                    except ConflictException:
+                        priority_model = model
                 backend_seeds = (
-                    await load_model_backend_seeds(session, model)
-                    if model.request_priority_mode != RequestPriorityModeEnum.OFF
-                    else None
+                    None
+                    if priority_model is not model
+                    else (
+                        await load_model_backend_seeds(session, model)
+                        if translates
+                        else None
+                    )
                 )
                 mcp_handler.log_request_priority_warnings(
-                    model, backend_families, backend_seeds
+                    priority_model, backend_families, backend_seeds
                 )
                 group = mcp_handler.ModelAIProxyGroup(
                     model_id=model.id,
@@ -5849,7 +5879,7 @@ async def sync_model_ai_proxy(
                     native_anthropic_api=model.native_anthropic_api,
                     engine=mcp_handler.model_ai_proxy_engine(model),
                     request_priority_target=mcp_handler.request_priority_target(
-                        model, backend_families, backend_seeds
+                        priority_model, backend_families, backend_seeds
                     ),
                 )
                 group.service_names.update(service_names)

@@ -159,3 +159,81 @@ def test_the_classes_table_is_dropped_on_downgrade(db):
     migration.downgrade()
     connection.commit()
     assert "request_priority_classes" not in sa.inspect(connection).get_table_names()
+
+
+def _principals_without_numbers(connection):
+    connection.execute(
+        sa.text(
+            "CREATE TABLE principals (id INTEGER PRIMARY KEY, kind TEXT, "
+            "request_priority_class_id INTEGER)"
+        )
+    )
+
+
+def test_settle_names_the_default_for_classless_upgraded_users(db):
+    """A database upgraded from before the feature carries no number to
+    convert and its users no class: this revision, run once, settles them on
+    the baseline anchor rather than leaving it to a startup heuristic that a
+    later clearing would look identical to."""
+    connection = db
+    _principals_without_numbers(connection)
+    migration.upgrade()
+    connection.commit()
+    connection.execute(
+        sa.text(
+            "INSERT INTO principals (id, kind, request_priority_class_id) "
+            "VALUES (1, 'USER', NULL), (2, 'USER', NULL), (3, 'ORG', NULL)"
+        )
+    )
+    connection.commit()
+
+    migration._settle_request_priority_users()
+    connection.commit()
+
+    baseline_id = connection.execute(
+        sa.text("SELECT id FROM request_priority_classes WHERE name = 'baseline'")
+    ).scalar()
+    assert baseline_id is not None
+    settled = connection.execute(
+        sa.text(
+            "SELECT id, request_priority_class_id FROM principals "
+            "WHERE kind = 'USER' ORDER BY id"
+        )
+    ).fetchall()
+    assert settled == [(1, baseline_id), (2, baseline_id)]
+    # An org is not a caller in the queue.
+    org = connection.execute(
+        sa.text("SELECT request_priority_class_id FROM principals WHERE kind = 'ORG'")
+    ).scalar()
+    assert org is None
+
+
+def test_settle_leaves_a_number_bearing_database_to_the_conversion(db):
+    """Where an earlier build of this release left the number, the startup
+    conversion -- not this blanket settle -- places each user's class from
+    that number. Settling here would overwrite a legacy grant with the
+    baseline, so the presence of the number column holds the pass off."""
+    connection = db
+    connection.execute(
+        sa.text(
+            "CREATE TABLE principals (id INTEGER PRIMARY KEY, kind TEXT, "
+            "request_priority INTEGER, request_priority_class_id INTEGER)"
+        )
+    )
+    migration.upgrade()
+    connection.commit()
+    connection.execute(
+        sa.text(
+            "INSERT INTO principals (id, kind, request_priority) "
+            "VALUES (1, 'USER', 40)"
+        )
+    )
+    connection.commit()
+
+    migration._settle_request_priority_users()
+    connection.commit()
+
+    got = connection.execute(
+        sa.text("SELECT request_priority_class_id FROM principals WHERE id = 1")
+    ).scalar()
+    assert got is None
