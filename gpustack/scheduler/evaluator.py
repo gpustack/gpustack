@@ -40,6 +40,9 @@ from gpustack.api.exceptions import HTTPException
 from gpustack.client.worker_filesystem_client import WorkerFilesystemClient
 from gpustack.config.config import Config
 from gpustack.policies.base import ModelInstanceScheduleCandidate
+from gpustack.policies.candidate_selectors.vllm_resource_fit_selector import (
+    ray_occupied_worker_ids,
+)
 from gpustack.policies.worker_filters.gpu_schedulability_filter import (
     GPUSchedulabilityFilter,
 )
@@ -586,13 +589,16 @@ async def evaluate_model_with_cache(
                     and instance.distributed_servers.subordinate_workers
                     and instance.model is not None
                 },
+                "ray_workers": sorted(
+                    ray_occupied_worker_ids(workers, model_instances, families_by_owner)
+                ),
                 "model_allocations": _model_allocations_key(
                     workers, model_instances, include_cpu=_has_router(model)
                 ),
             },
             backend_families=backend_families,
         )
-        # Worker filesystem and port availability are not part of the cache key.
+        # Live Worker filesystem checks and port probes are outside the cache key.
         cacheable = not include_placement and not retiring_by_worker
         if cacheable and cache_key in evaluate_cache:
             logger.trace(
