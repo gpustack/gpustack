@@ -221,10 +221,14 @@ class RecipeIndex:
         return index
 
     def _add_standalone_recipe(self, recipe: Recipe) -> None:
-        # Catalogs and recipes refresh independently. Hardware profiles for
-        # an absent catalog checkpoint must not create a standalone model.
-        if recipe.variants and all(
-            v.origin.source == MAINTAINED_RECIPE_SOURCE for v in recipe.variants
+        # Catalog-only profiles carry no model card. Standalone profiles have
+        # their own hub page even when the active catalog omits that checkpoint.
+        if (
+            not recipe.home
+            and recipe.variants
+            and all(
+                v.origin.source == MAINTAINED_RECIPE_SOURCE for v in recipe.variants
+            )
         ):
             return
         rid = recipe_id(recipe.name)

@@ -4,8 +4,8 @@ Writes ``gpustack/assets/model-recipes.yaml``, the packaged recipe document the
 server serves. Upstream configurations are reused as rendered: vLLM recipes'
 JSON API already expands every hardware x strategy x checkpoint into a launch
 command, and the SGLang cookbook exports the command each of its cells renders
-for `sglang serve`. The same build adds GPUStack profiles for existing
-checkpoints from ``hack/recipes/gpustack/``. Use ``--build-only`` to refresh
+for `sglang serve`. The same build adds GPUStack profiles and standalone
+models from ``hack/recipes/gpustack/``. Use ``--build-only`` to refresh
 those profiles offline. For upstream configurations:
 
 - the upstream hardware id becomes the GPU match in ``hack/recipes/hardware.yaml``;
@@ -83,10 +83,9 @@ logger = logging.getLogger("import_recipes")
 
 DEFAULT_OUTPUT = REPOSITORY_ROOT / "gpustack" / "assets" / "model-recipes.yaml"
 PD_MODES_FILE = REPOSITORY_ROOT / "gpustack" / "assets" / "pd-modes.yaml"
-DEFAULT_CATALOGS = [
-    REPOSITORY_ROOT / "gpustack" / "assets" / "model-catalog.yaml",
-    REPOSITORY_ROOT / "gpustack" / "assets" / "model-catalog-modelscope.yaml",
-]
+HF_CATALOG = DEFAULT_OUTPUT.with_name("model-catalog.yaml")
+MS_CATALOG = DEFAULT_OUTPUT.with_name("model-catalog-modelscope.yaml")
+DEFAULT_CATALOGS = [HF_CATALOG, MS_CATALOG]
 HARDWARE_FILE = REPOSITORY_ROOT / "hack" / "recipes" / "hardware.yaml"
 MAINTAINED_DIR = HARDWARE_FILE.with_name("gpustack")
 EXCLUDED_CHECKPOINTS_FILE = HARDWARE_FILE.with_name("excluded-checkpoints.yaml")
@@ -408,8 +407,19 @@ def fetch_hub_info(
     has its files read there where Hugging Face does not serve them, its id
     being a ModelScope one; a config naming no quantization is read with the
     ModelSlim description beside it, if any."""
+    info = _hub_metadata(fetcher.get_json(f"{HF_ENDPOINT}/api/models/{repo_id}"))
+    files = f"{HF_ENDPOINT}/{repo_id}/resolve/main"
+    config = fetcher.get_json(f"{files}/config.json")
+    if not isinstance(config, dict) and on_modelscope:
+        files = f"{MODELSCOPE_ENDPOINT}/models/{repo_id}/resolve/master"
+        config = fetcher.get_json(f"{files}/config.json")
+    if isinstance(config, dict):
+        _read_checkpoint(info, config, fetcher, files)
+    return info
+
+
+def _hub_metadata(meta: Optional[dict]) -> HubInfo:
     info = HubInfo()
-    meta = fetcher.get_json(f"{HF_ENDPOINT}/api/models/{repo_id}")
     if isinstance(meta, dict) and meta.get("createdAt"):
         info.created_at = datetime.date.fromisoformat(meta["createdAt"][:10])
     if isinstance(meta, dict):
@@ -420,20 +430,17 @@ def fetch_hub_info(
             if x
         ]
         info.parameters = (meta.get("safetensors") or {}).get("total")
-    files = f"{HF_ENDPOINT}/{repo_id}/resolve/main"
-    config = fetcher.get_json(f"{files}/config.json")
-    if not isinstance(config, dict) and on_modelscope:
-        files = f"{MODELSCOPE_ENDPOINT}/models/{repo_id}/resolve/master"
-        config = fetcher.get_json(f"{files}/config.json")
-    if isinstance(config, dict):
-        info.fingerprint = model_fingerprint(config)
-        description = (
-            None
-            if declares_quantization(config)
-            else fetcher.get_json(f"{files}/{MODELSLIM_DESCRIPTION}")
-        )
-        info.quantization_key = quantization_key(config, description)
     return info
+
+
+def _read_checkpoint(info: HubInfo, config: dict, fetcher: Fetcher, files: str) -> None:
+    info.fingerprint = model_fingerprint(config)
+    description = (
+        None
+        if declares_quantization(config)
+        else fetcher.get_json(f"{files}/{MODELSLIM_DESCRIPTION}")
+    )
+    info.quantization_key = quantization_key(config, description)
 
 
 # --- normalization -------------------------------------------------------------
@@ -2517,11 +2524,150 @@ class MaintainedProfile(BaseModel):
         return self
 
 
+REPO_PATTERN = r"^[a-zA-Z0-9_][\w.-]*/[a-zA-Z0-9_][\w.-]*$"
+
+
+class StandaloneModel(BaseModel):
+    """Reviewed hub metadata stored with the profiles for offline builds."""
+
+    model_config = ConfigDict(extra="forbid")
+    repo_id: str = Field(pattern=REPO_PATTERN)
+    source: Literal["huggingface", "model_scope"]
+    category: Literal[
+        "llm", "embedding", "reranker", "speech_to_text", "text_to_speech"
+    ]
+    first_synced_at: datetime.date
+    created_at: datetime.date
+    fingerprint: str = Field(pattern=r"^[a-f0-9]{16}$")
+    quantization_key: str = Field(min_length=1)
+    licenses: List[str] = Field(default_factory=list)
+    parameters: Optional[int] = Field(default=None, gt=0)
+    modelscope_id: Optional[str] = Field(default=None, pattern=REPO_PATTERN)
+
+    def recipe(self, icons: Dict[str, str]) -> Dict[str, Any]:
+        org, title = self.repo_id.split("/")
+        draft = RecipeDraft(
+            name=self.repo_id,
+            title=title,
+            provider=org,
+            repo_ids=[self.repo_id],
+            categories=[self.category],
+        )
+        info = HubInfo(
+            created_at=self.created_at,
+            fingerprint=self.fingerprint,
+            quantization_key=self.quantization_key,
+            licenses=self.licenses,
+            parameters=self.parameters,
+        )
+        recipe = finish(
+            draft,
+            {self.repo_id.lower(): info},
+            self.first_synced_at,
+            icons.get(org.lower()),
+        )
+        if self.source == "model_scope":
+            if self.modelscope_id:
+                raise ValueError("a ModelScope checkpoint cannot have a mirror")
+            recipe["home"] = f"{MODELSCOPE_ENDPOINT}/models/{self.repo_id}"
+        elif self.modelscope_id:
+            recipe["modelscope_ids"] = {self.repo_id: self.modelscope_id}
+        return recipe
+
+
+def _public_checkpoint(
+    fetcher: Fetcher, repo: str, source: str
+) -> Tuple[HubInfo, dict]:
+    """Check the requested hub directly without substituting a similarly named model."""
+    if not re.fullmatch(REPO_PATTERN, repo):
+        raise ValueError("expected publisher/checkpoint")
+    if source == "model_scope":
+        url = f"{MODELSCOPE_ENDPOINT}/api/v1/models/{repo}"
+        meta = (fetcher.get_json(url) or {}).get("Data") or {}
+        if meta.get("IsAccessible") != 1:
+            raise ValueError("repository unavailable")
+        name = f"{meta.get('Path')}/{meta.get('Name')}"
+        listing = (
+            fetcher.get_json(f"{url}/repo/files?Revision=master&Recursive=true") or {}
+        )
+        paths = [f["Path"] for f in (listing.get("Data") or {}).get("Files", [])]
+        files = f"{MODELSCOPE_ENDPOINT}/models/{repo}/resolve/master"
+        info = HubInfo(
+            created_at=datetime.datetime.fromtimestamp(
+                int(meta["CreatedTime"]), datetime.timezone.utc
+            ).date(),
+            licenses=[meta["License"]] if meta.get("License") else [],
+        )
+    else:
+        meta = fetcher.get_json(f"{HF_ENDPOINT}/api/models/{repo}") or {}
+        if not meta or meta.get("gated") or meta.get("private"):
+            raise ValueError("repository unavailable or gated")
+        name = meta.get("id", "")
+        paths = [f["rfilename"] for f in meta.get("siblings", [])]
+        files = f"{HF_ENDPOINT}/{repo}/resolve/main"
+        info = _hub_metadata(meta)
+    if name.casefold() != repo.casefold():
+        raise ValueError(f"repository redirected to {name}")
+    if not any(
+        re.fullmatch(
+            r"(?:model|quant_model_weight\w*|pytorch_model)(?:[.-].+)?\.(?:safetensors|bin)",
+            path,
+        )
+        for path in paths
+    ):
+        raise ValueError("no weight files listed")
+    config = fetcher.get_json(f"{files}/config.json")
+    if not isinstance(config, dict) or not config.get("architectures"):
+        raise ValueError("no identifiable config.json")
+    _read_checkpoint(info, config, fetcher, files)
+    if not info.fingerprint:
+        raise ValueError("no identifiable config.json")
+    return info, config
+
+
+def inspect_model(
+    fetcher: Fetcher,
+    repo: str,
+    source: str,
+    today: datetime.date,
+    modelscope_id: Optional[str] = None,
+) -> StandaloneModel:
+    """Propose a card only when public weights and model metadata are available."""
+    from gpustack.scheduler.model_registry import detect_model_type
+
+    info, config = _public_checkpoint(fetcher, repo, source)
+    category = detect_model_type(config.get("architectures", [])).value
+    if category == "unknown":
+        raise ValueError("unrecognized model architecture")
+    if modelscope_id:
+        if source != "huggingface":
+            raise ValueError("only Hugging Face checkpoints can have a mirror")
+        mirror, _ = _public_checkpoint(fetcher, modelscope_id, "model_scope")
+        if (info.fingerprint, info.quantization_key) != (
+            mirror.fingerprint,
+            mirror.quantization_key,
+        ):
+            raise ValueError("ModelScope architecture or quantization mismatch")
+    return StandaloneModel(
+        modelscope_id=modelscope_id,
+        repo_id=repo,
+        source=source,
+        category=category,
+        first_synced_at=today,
+        **vars(info),
+    )
+
+
+class StandaloneProfiles(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    model: StandaloneModel
+    profiles: List[MaintainedProfile] = Field(min_length=1)
+
+
 def catalog_checkpoints() -> Dict[str, Dict[str, Any]]:
     """Index existing catalog checkpoints that may have no upstream recipe."""
-    hf, ms = (
-        yaml.safe_load(path.read_text())["model_sets"] for path in DEFAULT_CATALOGS
-    )
+    hf = yaml.safe_load(HF_CATALOG.read_text())["model_sets"]
+    ms = yaml.safe_load(MS_CATALOG.read_text())["model_sets"]
     mirrors = {
         card["name"]: {
             spec["model_scope_model_id"].lower(): spec["model_scope_model_id"]
@@ -2559,22 +2705,72 @@ def catalog_checkpoints() -> Dict[str, Dict[str, Any]]:
 def profile_owners(document: Dict[str, Any]) -> Dict[str, tuple]:
     """An exact checkpoint takes its upstream metadata ahead of the catalog's."""
     owners = {}
+    catalog = catalog_checkpoints()
     for recipe in document["recipes"]:
         for model in recipe["models"]:
             repo = model["repo_id"].lower()
             if repo in owners:
                 raise ValueError(f"ambiguous checkpoint: {repo}")
-            owners[repo] = (recipe, model)
+            # Keep the catalog's Hugging Face default when both hubs serve a
+            # checkpoint, even if every upstream launch selects ModelScope.
+            source = "huggingface" if repo in catalog else _owner_source(recipe, repo)
+            owners[repo] = (recipe, model, source)
     excluded = load_excluded_checkpoints()
-    for repo, recipe in catalog_checkpoints().items():
+    for repo, recipe in catalog.items():
         if repo in excluded:
             continue
-        owners.setdefault(repo, (recipe, recipe["models"][0]))
+        owners.setdefault(repo, (recipe, recipe["models"][0], "huggingface"))
     return owners
 
 
+def _owner_source(recipe: dict, key: str) -> str:
+    sources = {
+        v.get("source", "huggingface")
+        for v in recipe["variants"]
+        if v["repo_id"].lower() == key
+    }
+    return "model_scope" if sources == {"model_scope"} else "huggingface"
+
+
+def _profile_target(
+    key: str, data: Any, owners: Dict[str, tuple], icons: Dict[str, str]
+) -> Tuple[dict, dict, str, List[MaintainedProfile]]:
+    if isinstance(data, list):
+        if key not in owners:
+            raise ValueError(f"unknown checkpoint {key}")
+        recipe, model, source = owners[key]
+        profiles = TypeAdapter(List[MaintainedProfile]).validate_python(data)
+        return recipe, model, source, profiles
+
+    standalone = StandaloneProfiles.model_validate(data)
+    card = standalone.model
+    if card.repo_id.lower() != key:
+        raise ValueError("model repository must match the profile path")
+    if key in owners:
+        # An upstream or catalog card takes ownership when it gains this checkpoint.
+        recipe, model, source = owners[key]
+        if card.source != source:
+            raise ValueError("check the new owner's model hub before merging")
+    else:
+        recipe = card.recipe(icons)
+        model = recipe["models"][0]
+    return recipe, model, card.source, standalone.profiles
+
+
+def _require_runner(profile: MaintainedProfile, entry: dict) -> None:
+    from gpustack.server.recipes import BackendCatalog, resolve_version
+
+    versions = BackendCatalog([], []).platform_versions(
+        profile.backend, entry["vendor"], entry.get("vendor_variant")
+    )
+    if not resolve_version(profile.backend_version, versions):
+        raise ValueError(
+            f"no runner for {profile.backend} {profile.backend_version} on {entry['id']}"
+        )
+
+
 def add_maintained(document: Dict[str, Any], directory: Path = MAINTAINED_DIR) -> None:
-    """Append local profiles to existing checkpoints, preferring upstream coverage."""
+    """Publish reviewed model cards and profiles, preferring upstream coverage."""
     hardware = load_hardware()
     owners = profile_owners(document)
     covered = {
@@ -2584,19 +2780,20 @@ def add_maintained(document: Dict[str, Any], directory: Path = MAINTAINED_DIR) -
         if v.get("hardware")
     }
     existing = {r["name"]: r for r in document["recipes"]}
+    excluded = load_excluded_checkpoints()
+    icons = load_catalog_icons(DEFAULT_CATALOGS)
     seen = set()
     for path in sorted(directory.glob("*/*.yaml")):
-        repo = path.relative_to(directory).with_suffix("").as_posix()
-        if repo not in owners:
-            raise ValueError(f"{path}: unknown checkpoint {repo}")
-        recipe, model = owners[repo]
-        repo = model["repo_id"]
+        key = path.relative_to(directory).with_suffix("").as_posix()
+        if key in excluded:
+            raise ValueError(f"{path}: excluded checkpoint")
         try:
-            profiles = TypeAdapter(List[MaintainedProfile]).validate_python(
-                yaml.safe_load(path.read_text())
+            recipe, model, source, profiles = _profile_target(
+                key, yaml.safe_load(path.read_text()), owners, icons
             )
         except ValueError as exc:
             raise ValueError(f"{path}: {exc}") from exc
+        repo = model["repo_id"]
         for profile in profiles:
             for card in profile.hardware:
                 entry = hardware_entry(hardware, card, profile.gpu_count)
@@ -2613,6 +2810,7 @@ def add_maintained(document: Dict[str, Any], directory: Path = MAINTAINED_DIR) -
                         "%s: upstream covers %s on %s", repo, profile.backend, card
                     )
                     continue
+                _require_runner(profile, entry)
                 if recipe["name"] not in existing:
                     document["recipes"].append(recipe)
                     existing[recipe["name"]] = recipe
@@ -2622,6 +2820,7 @@ def add_maintained(document: Dict[str, Any], directory: Path = MAINTAINED_DIR) -
                     {
                         "name": f"gpustack:{profile.backend.lower()}:{repo}:{card}",
                         "repo_id": repo,
+                        **({"source": source} if source == "model_scope" else {}),
                         "quantization_key": model.get("quantization_key"),
                         **profile.model_dump(
                             exclude={"hardware", "gpu_count"}, exclude_defaults=True
@@ -2672,7 +2871,16 @@ def print_report(report: Report) -> None:
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT)
+    action = parser.add_mutually_exclusive_group()
+    action.add_argument(
+        "--inspect-model",
+        metavar="ORG/MODEL",
+        help="print a standalone profile template from public hub metadata",
+    )
     parser.add_argument(
+        "--model-source", choices=("huggingface", "model_scope"), default="huggingface"
+    )
+    action.add_argument(
         "--build-only",
         action="store_true",
         help="rebuild local profiles from the packaged upstream snapshot without fetching",
@@ -2685,6 +2893,10 @@ def main(argv: Optional[List[str]] = None) -> int:
         help="the newest SGLang release, which an image tagged latest stands for",
     )
     parser.add_argument("--vllm-api", default=VLLM_API)
+    parser.add_argument(
+        "--modelscope-id",
+        help="check a mirror when inspecting a public Hugging Face checkpoint",
+    )
     parser.add_argument("--window-days", type=int, default=90)
     parser.add_argument(
         "--omni-window-days",
@@ -2714,9 +2926,31 @@ def main(argv: Optional[List[str]] = None) -> int:
         help="where provider logos are saved for the catalog cards",
     )
     args = parser.parse_args(argv)
+    if not args.inspect_model and (
+        args.modelscope_id or args.model_source != "huggingface"
+    ):
+        parser.error("--model-source and --modelscope-id require --inspect-model")
 
     logging.basicConfig(level=logging.INFO, format="%(message)s")
     logging.getLogger("httpx").setLevel(logging.WARNING)
+    if args.inspect_model:
+        model = inspect_model(
+            Fetcher(args.cache_dir, None),
+            args.inspect_model,
+            args.model_source,
+            args.today or datetime.date.today(),
+            args.modelscope_id,
+        )
+        print(
+            yaml.safe_dump(
+                {
+                    "model": model.model_dump(mode="json", exclude_none=True),
+                    "profiles": [],
+                },
+                sort_keys=False,
+            )
+        )
+        return 0
     if args.build_only:
         document = yaml.safe_load(args.output.read_text())
         strip_maintained(document)

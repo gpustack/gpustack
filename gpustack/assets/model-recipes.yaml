@@ -17529,6 +17529,7 @@ recipes:
       source: gpustack-recipes
   - name: gpustack:vllm:Eco-Tech/DeepSeek-V4-Flash-0731-w8a8:ascend_910c
     repo_id: Eco-Tech/DeepSeek-V4-Flash-0731-w8a8
+    source: model_scope
     quantization_key: modelslim:w8a8_dynamic
     backend: vLLM
     backend_version: '>=0.30.0'
@@ -98191,6 +98192,7 @@ recipes:
     quantization_key: compressed-tensors:float4
   - name: gpustack:vllm:Eco-Tech/Qwen3.6-35B-A3B-w8a8:ascend_910b
     repo_id: Eco-Tech/Qwen3.6-35B-A3B-w8a8
+    source: model_scope
     quantization_key: modelslim:w8a8_dynamic
     backend: vLLM
     backend_version: '>=0.27.1'
