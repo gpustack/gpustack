@@ -1,5 +1,6 @@
 import argparse
 import json
+import os
 from pathlib import Path
 import subprocess
 
@@ -41,6 +42,7 @@ def test_builtin_prometheus_retention(tmp_path, retention, expected):
     config_file = tmp_path / "prometheus.yml"
     config_file.touch()
     env = {
+        "PATH": os.environ.get("PATH", os.defpath),
         "GPUSTACK_RUN_DIR": str(tmp_path),
         "PROMETHEUS_CONFIG_FILE": str(config_file),
         "DATA_DIR": str(tmp_path),
