@@ -103,6 +103,11 @@ async def _strip_private_snapshot_changes(event: Event) -> None:
     }
 
 
+# Safe to share across concurrent authorized subscribers: pure key stripping
+# with no caller, role, or tenant dependence.
+_strip_private_snapshot_changes._cacheable = True
+
+
 def _is_vllm_ray_subordinate(model_instance: ModelInstance) -> bool:
     """Whether a vLLM subordinate node is part of the Ray sidecar path.
 
