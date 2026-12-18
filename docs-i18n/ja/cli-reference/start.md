@@ -96,6 +96,7 @@ gpustack start [OPTIONS]
 | `--oidc-client-secret` 値                     | （空）                                          | OpenID Connectのクライアントシークレット。 |
 | `--oidc-redirect-uri` 値                      | （空）                                          | OIDCアプリケーションに設定したリダイレクトURI。`<server-url>/auth/oidc/callback`に設定する必要があります。 |
 | `--external-auth-post-logout-redirect-key` 値 | （空）                                          | 各IdPのログアウト後リダイレクトに使用する共通のパラメーター名。OIDCとSAMLの両方に適用されます。 |
+| `--oidc-pkce`                                    | `False`                                          | OIDC ログインで `S256` 方式の PKCE を有効にします。 |
 | `--oidc-skip-userinfo`                           | `False`                                          | OIDCのuserinfo_endpointへのリクエストを省略し、代わりにヘッダーから直接解析を試みます。 |
 | `--oidc-use-userinfo`                            | （空）                                          | ［非推奨］認証後にUserInfoエンドポイントを使用してユーザー情報を取得します。 |
 | `--saml-idp-server-url` 値                    | （空）                                          | SAML Identity ProviderのサーバーURL。 |

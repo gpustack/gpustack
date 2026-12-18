@@ -1242,6 +1242,7 @@ async def test_oidc_callback_uses_system_trust_store(monkeypatch):
         {
             "oidc_client_id": "client-id",
             "oidc_client_secret": "client-secret",
+            "oidc_pkce": False,
             "oidc_redirect_uri": "https://gpustack.example.com/auth/oidc/callback",
             "openid_configuration": {
                 "token_endpoint": "https://issuer.example.com/token"
@@ -2455,6 +2456,7 @@ async def test_sso_checks_policy_before_group_sync_and_session(
         config = request.app.state.server_config
         config.external_auth_type = AuthProviderEnum(provider.upper())
     if provider == "oidc":
+        config.oidc_pkce = False
         config.external_auth_name = None
         config.external_auth_full_name = None
         config.external_auth_avatar_url = None
