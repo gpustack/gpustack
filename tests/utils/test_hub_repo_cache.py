@@ -1,10 +1,12 @@
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from cachetools import TTLCache
 
 from gpustack.scheduler.evaluator import evaluate_model_metadata
 from gpustack.schemas.model_sets import ModelSpec
 from gpustack.schemas.models import SourceEnum
+from gpustack.utils import hub
 from gpustack.utils.hub import is_repo_cached, list_repo
 
 
@@ -106,8 +108,70 @@ async def test_gguf_unknown_filename_reports_pattern_without_retrying_fresh_list
     model = make_model(repo_id="org/missing", huggingface_filename="absent.gguf")
     with patch("gpustack.utils.hub.HfFileSystem") as fs:
         fs.return_value.ls.return_value = []
-        with pytest.raises(
-            Exception, match=r"File absent\.gguf not found in org/missing"
-        ):
-            await _gguf_parser_command_args_from_source(model)
+        for _ in range(2):
+            with pytest.raises(
+                Exception, match=r"File absent\.gguf not found in org/missing"
+            ):
+                await _gguf_parser_command_args_from_source(model)
         fs.return_value.ls.assert_called_once()
+
+
+@pytest.mark.parametrize("other_depth", [False, True])
+def test_confirmed_miss_only_suppresses_same_pattern_and_listing(config, other_depth):
+    repo = f"org/quantizations-{other_depth}"
+    source = SourceEnum.HUGGING_FACE
+    _list_repo(repo, False)
+    if other_depth:
+        _list_repo(repo, True)
+    with patch("gpustack.utils.hub.HfFileSystem") as fs:
+        listing = fs.return_value.ls
+        listing.return_value = []
+        for _ in range(2):
+            assert list_repo(repo, source, required_filename="q4-*.gguf") == []
+        listing.assert_called_once()
+
+        quant = "q4" if other_depth else "q8"
+        listing.return_value = [{"name": f"{repo}/{quant}-new.gguf", "size": 1}]
+        files = list_repo(
+            repo, source, root_dir_only=other_depth, required_filename=f"{quant}-*.gguf"
+        )
+        assert files == [{"name": f"{quant}-new.gguf", "size": 1}]
+        assert listing.call_count == 2
+
+
+def test_failed_refresh_can_be_retried_immediately(config):
+    repo = "org/retry-refresh"
+    _list_repo(repo, False)
+    with patch("gpustack.utils.hub.HfFileSystem") as fs:
+        fs.return_value.ls.side_effect = [
+            ConnectionError("hub unavailable"),
+            [{"name": f"{repo}/new.gguf", "size": 1}],
+        ]
+        with pytest.raises(ConnectionError, match="hub unavailable"):
+            list_repo(repo, SourceEnum.HUGGING_FACE, required_filename="new.gguf")
+        files = list_repo(repo, SourceEnum.HUGGING_FACE, required_filename="new.gguf")
+        assert files == [{"name": "new.gguf", "size": 1}]
+
+
+def test_confirmed_miss_expires_without_extending_on_retries(config, monkeypatch):
+    now = 0
+    misses = hub._repo_listing_misses
+    monkeypatch.setattr(
+        hub,
+        "_repo_listing_misses",
+        TTLCache(maxsize=misses.maxsize, ttl=misses.ttl, timer=lambda: now),
+    )
+    repo = "org/late-upload"
+    with patch("gpustack.utils.hub.HubApi") as api:
+        listing = api.return_value.get_model_files
+        listing.side_effect = [[], [{"Path": "new.gguf", "Size": 1}]]
+        for second in (0, 119):
+            now = second
+            files = list_repo(
+                repo, SourceEnum.MODEL_SCOPE, required_filename="new.gguf"
+            )
+            assert files == []
+        now = 120
+        files = list_repo(repo, SourceEnum.MODEL_SCOPE, required_filename="new.gguf")
+        assert files == [{"name": "new.gguf", "size": 1}]
+        assert listing.call_count == 2
