@@ -9,6 +9,7 @@ import requests
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
+from gpustack import envs
 from gpustack.schemas.model_sets import (
     ModelSet,
     DraftModel,
@@ -223,15 +224,28 @@ def read_builtin_catalog_text(model_catalog_file: Optional[str] = None) -> str:
 
 
 def get_builtin_model_catalog_file() -> str:
-    huggingface_url = "https://huggingface.co"
-    modelscope_url = "https://modelscope.cn"
+    """Select the packaged catalog, probing the hubs only in automatic mode."""
+    source = envs.MODEL_CATALOG_SOURCE or "auto"
+    if source not in ("auto", "huggingface", "modelscope", "model_scope"):
+        logger.warning(
+            "Invalid GPUSTACK_MODEL_CATALOG_SOURCE. Expected auto, huggingface "
+            "or modelscope. Falling back to automatic detection."
+        )
+        source = "auto"
 
-    model_catalog_file_name = "model-catalog.yaml"
-    if not can_access(huggingface_url) and can_access(modelscope_url):
-        model_catalog_file_name = "model-catalog-modelscope.yaml"
-        logger.info(f"Cannot access {huggingface_url}, using ModelScope model catalog.")
-
-    return str(pkg_resources.files("gpustack.assets").joinpath(model_catalog_file_name))
+    use_modelscope = source in ("modelscope", "model_scope")
+    if source == "auto":
+        use_modelscope = not can_access("https://huggingface.co") and can_access(
+            "https://modelscope.cn"
+        )
+        if use_modelscope:
+            logger.info(
+                "Cannot access https://huggingface.co, using ModelScope model catalog."
+            )
+    filename = (
+        "model-catalog-modelscope.yaml" if use_modelscope else "model-catalog.yaml"
+    )
+    return str(pkg_resources.files("gpustack.assets").joinpath(filename))
 
 
 def can_access(url: str) -> bool:

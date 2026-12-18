@@ -184,6 +184,7 @@ Bir ağ geçidi eklentisinin **inside** yapılandırmasıyla sonuçlanan ayarlar
 
 | Değişken | Açıklama | Varsayılan | Şunlar için geçerlidir: |
 | ------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------- | ---------- |
+| `GPUSTACK_MODEL_CATALOG_SOURCE` | Yerleşik katalog ve resmî OTA kataloğu için model kaynağını seçer. Bağlantı denetimlerini atlamak için `modelscope` veya `huggingface` değerini kullanın. `auto` modunda sunucu yalnızca ModelScope’a erişebildiğinde ve Hugging Face’e erişemediğinde ModelScope’u seçer. `--model-catalog-file` ile belirtilen dosya yerleşik katalogdan önceliklidir. | `auto` | Sunucu |
 | `GPUSTACK_BOOTSTRAP_WITH_EMBEDDED_SOURCES` | Her içerik türünü (model kataloğu, topluluk arka uçları, yerleşik arka uç sürümleri, önbellek sağlayıcıları) yayınlanan belgeler yerine gömülü içeriğine getirin, böylece OTA sunucusundan hiçbir şey alınmaz. Bu sadece başlangıç ​​noktasını belirler: Daha sonra hizmete sunulan bir tür orada kalır. OTA sunucusuna ulaşılamadığında veya içeriğin kurulu sürüme sabitlenmesinde kullanışlıdır. | `false` (`true` geliştirme yapısında; boş bir değer ayarlanmamış olarak sayılır) | Sunucu |
 
 ### Zamanlayıcı Yapılandırması { #scheduler-configuration }
