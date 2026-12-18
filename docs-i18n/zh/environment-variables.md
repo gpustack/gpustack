@@ -52,6 +52,15 @@ GPUStack 支持通过多种环境变量进行配置。
 | --- | --- | --- | --- |
 | `GPUSTACK_DEBUG_ENABLE_TRACEMALLOC` | 启动时启用 Python 内存分配追踪。独立于 `--debug`；追踪会增加 CPU 和内存开销。修改后需要重启 GPUStack。 | `false` | Server 和 Worker |
 
+### 内置 Prometheus { #built-in-prometheus }
+
+| 变量 | 说明 | 默认值 | 适用对象 |
+| --- | --- | --- | --- |
+| `GPUSTACK_BUILTIN_PROMETHEUS_RETENTION_TIME` | 指标最长保留时间，例如 `90d`（`--storage.tsdb.retention.time`）。 | (empty) | Server |
+| `GPUSTACK_BUILTIN_PROMETHEUS_RETENTION_SIZE` | 指标存储空间上限，例如 `80GB`（`--storage.tsdb.retention.size`）。 | (empty) | Server |
+
+在 Server 容器上设置这些变量后重启容器。留空时不传递对应参数。如果同时设置两个上限，Prometheus 会按先达到的上限清理数据。请为预写日志和临时文件预留磁盘空间。
+
 ### 数据库配置 { #database-configuration }
 
 | 变量                   | 说明                                  | 默认值 | 适用对象 |
