@@ -217,6 +217,8 @@ def list_repo(
     token: Optional[str] = None,
     cache_expiration: Optional[int] = None,
     root_dir_only: bool = False,
+    *,
+    required_filename: Optional[str] = None,
 ) -> List[Dict[str, any]]:
     cache_key = _list_repo_cache_key(repo_id, source, root_dir_only)
     cached_result, is_succ = load_cache(
@@ -224,7 +226,14 @@ def list_repo(
     )
     if is_succ:
         result = json.loads(cached_result)
-        if isinstance(result, list):
+        # A new quantization can appear after the listing was cached. Refresh
+        # only when the requested pattern is absent, keeping offline hits usable.
+        if isinstance(result, list) and (
+            not required_filename
+            or any(
+                fnmatch.fnmatch(f.get("name", ""), required_filename) for f in result
+            )
+        ):
             return result
 
     if source == SourceEnum.HUGGING_FACE:
