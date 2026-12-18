@@ -141,6 +141,11 @@ async def _strip_private_snapshot_changes(event: Event) -> None:
     }
 
 
+# Safe to share across concurrent authorized subscribers: pure key stripping
+# with no caller, role, or tenant dependence.
+_strip_private_snapshot_changes._cacheable = True
+
+
 async def _is_vllm_ray_subordinate(session, model_instance: ModelInstance) -> bool:
     """Resolve the legacy subordinate's executor in the stored model's scope."""
     role = getattr(model_instance, 'role', None)
