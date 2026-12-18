@@ -2,7 +2,7 @@ import asyncio
 import json
 import sys
 from contextlib import aclosing, suppress
-from typing import AsyncIterator, List, Optional, Tuple
+from typing import AsyncIterator, Dict, List, Optional, Tuple
 import aiohttp
 from fastapi import APIRouter, Request, Response, HTTPException
 from pydantic import ValidationError
@@ -2102,13 +2102,87 @@ def _restore_gpu_binding_fields(stored, target) -> None:
         setattr(target, field, getattr(stored, field))
 
 
-def _has_gpu_binding_change(
+def _has_valid_rekey_devices(target) -> bool:
+    indexes = getattr(target, "gpu_indexes", None)
+    addresses = getattr(target, "gpu_addresses", None)
+    if not indexes or not addresses:
+        return False
+    if any(
+        isinstance(index, bool) or not isinstance(index, int) or index < 0
+        for index in indexes
+    ) or len(set(indexes)) != len(indexes):
+        return False
+    return all(
+        isinstance(addr, str) and bool(addr.strip()) for addr in addresses
+    ) and len(set(addresses)) == len(addresses)
+
+
+def _vram_rekey_preserves_reservation(
+    stored_vram: Dict[int, int],
+    incoming_vram: Optional[Dict[int, int]],
+    incoming_indexes: List[int],
+    expected_cards: int,
+) -> bool:
+    if not incoming_vram or set(incoming_vram.keys()) != set(incoming_indexes):
+        return False
+    total_stored = sum(stored_vram.values())
+    if total_stored < 0 or sum(incoming_vram.values()) != total_stored:
+        return False
+    if len(incoming_vram) == len(stored_vram):
+        return sorted(incoming_vram.values()) == sorted(stored_vram.values())
+    if len(incoming_vram) not in (1, expected_cards):
+        return False
+    if total_stored == 0:
+        return all(v >= 0 for v in incoming_vram.values())
+    return all(v > 0 for v in incoming_vram.values())
+
+
+def _is_valid_gpu_type_selector_rekey(stored, incoming) -> bool:
+    if incoming.gpu_type != stored.gpu_type or not _has_valid_rekey_devices(incoming):
+        return False
+    stored_claim = stored.computed_resource_claim
+    incoming_claim = incoming.computed_resource_claim
+    stored_addresses = getattr(stored, "gpu_addresses", None) or []
+    if stored_claim is None:
+        return (
+            incoming_claim is None
+            and (
+                not stored_addresses
+                or len(incoming.gpu_addresses) == len(stored_addresses)
+            )
+            and len(incoming.gpu_indexes) <= len(incoming.gpu_addresses)
+        )
+    if incoming_claim is None or incoming_claim.model_copy(
+        update={"vram": None}
+    ) != stored_claim.model_copy(update={"vram": None}):
+        return False
+    stored_vram = stored_claim.vram or {}
+    if not stored_vram:
+        return (
+            incoming_claim.vram == stored_claim.vram
+            and (
+                not stored_addresses
+                or len(incoming.gpu_addresses) == len(stored_addresses)
+            )
+            and len(incoming.gpu_indexes) <= len(incoming.gpu_addresses)
+        )
+    expected_cards = max(len(stored_vram), len(stored_addresses))
+    if len(incoming.gpu_addresses) != expected_cards:
+        return False
+    return _vram_rekey_preserves_reservation(
+        stored_vram, incoming_claim.vram, incoming.gpu_indexes, expected_cards
+    )
+
+
+def _has_valid_gpu_type_selector_rekey_attempt(
     instance: ModelInstance,
     update: ModelInstanceUpdate,
     reporting_worker_id: int,
 ) -> bool:
-    if reporting_worker_id == instance.worker_id and _gpu_binding_fields_changed(
-        instance, update
+    if (
+        reporting_worker_id == instance.worker_id
+        and _gpu_binding_fields_changed(instance, update)
+        and _is_valid_gpu_type_selector_rekey(instance, update)
     ):
         return True
     stored_subs = (
@@ -2126,7 +2200,9 @@ def _has_gpu_binding_change(
     if [sw.worker_id for sw in incoming_subs] != [sw.worker_id for sw in stored_subs]:
         return False
     return any(
-        sw.worker_id == reporting_worker_id and _gpu_binding_fields_changed(sw, in_sw)
+        sw.worker_id == reporting_worker_id
+        and _gpu_binding_fields_changed(sw, in_sw)
+        and _is_valid_gpu_type_selector_rekey(sw, in_sw)
         for sw, in_sw in zip(stored_subs, incoming_subs)
     )
 
@@ -2139,8 +2215,8 @@ async def _resolve_allow_dynamic_vgpu_rekey(
     model: Optional[Model],
 ) -> Tuple[Optional[Model], bool]:
     # Only models/roles with gpu_type_selector receive device-plugin GPU
-    # assignments after scheduling and legitimately write back their own GPU fields.
-    if not _has_gpu_binding_change(
+    # assignments after scheduling and legitimately re-key their own devices.
+    if not _has_valid_gpu_type_selector_rekey_attempt(
         model_instance, model_instance_in, reporting_worker.id
     ):
         return model, False
@@ -2186,7 +2262,9 @@ def _preserve_subordinate_bindings(
         for field in ("worker_id", "worker_name", "worker_ip", "worker_ifname"):
             setattr(incoming_sw, field, getattr(stored_sw, field))
         if not (
-            allow_dynamic_vgpu_rekey and reporting_worker_id == stored_sw.worker_id
+            allow_dynamic_vgpu_rekey
+            and reporting_worker_id == stored_sw.worker_id
+            and _is_valid_gpu_type_selector_rekey(stored_sw, incoming_sw)
         ):
             _restore_gpu_binding_fields(stored_sw, incoming_sw)
 
@@ -2202,7 +2280,11 @@ def _preserve_worker_binding_fields(
     if reporting_worker_id is None:
         return
     _preserve_worker_identity_fields(instance, update, reporting_worker_id)
-    if not (allow_dynamic_vgpu_rekey and reporting_worker_id == instance.worker_id):
+    if not (
+        allow_dynamic_vgpu_rekey
+        and reporting_worker_id == instance.worker_id
+        and _is_valid_gpu_type_selector_rekey(instance, update)
+    ):
         _restore_gpu_binding_fields(instance, update)
 
     _preserve_subordinate_bindings(

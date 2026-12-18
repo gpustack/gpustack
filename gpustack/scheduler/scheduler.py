@@ -1,4 +1,5 @@
 import asyncio
+import copy
 from datetime import datetime, timedelta, timezone
 import json
 import logging
@@ -67,7 +68,6 @@ from gpustack.policies.utils import (
     ListMessageBuilder,
     default_manual_gpu_count,
     gpu_pool_width,
-    group_workers_by_gpu_memory_size,
     should_skip_gpu_count_check,
     worker_largest_gpu_memory,
 )
@@ -306,9 +306,11 @@ class Scheduler:
         instance_id = instance.id
         is_router = getattr(instance, 'role', None) == RoleNameEnum.ROUTER.value
         recovering_router = _is_unassigned_recovering_router(instance)
-        bound_router_retry = (
-            is_router and instance.state == ModelInstanceStateEnum.SCHEDULED
+        bound_retry = (
+            instance.worker_id is not None
+            and instance.state == ModelInstanceStateEnum.SCHEDULED
         )
+        bound_router_retry = is_router and bound_retry
         evaluation_identity = None
         async with async_session() as session:
             try:
@@ -325,18 +327,24 @@ class Scheduler:
                 if instance is None or not self._should_schedule(instance):
                     return
                 recovering_router = _is_unassigned_recovering_router(instance)
-                bound_router_retry = (
-                    is_router and instance.state == ModelInstanceStateEnum.SCHEDULED
+                bound_retry = (
+                    instance.worker_id is not None
+                    and instance.state == ModelInstanceStateEnum.SCHEDULED
                 )
+                bound_router_retry = is_router and bound_retry
 
                 model = await Model.one_by_id(session, instance.model_id)
                 if model is None:
                     raise Exception("Model not found.")
                 backend_families = await load_model_backend_families(session, model)
 
-                if bound_router_retry:
-                    # Preserve the binding and its retryable state until placement decides.
-                    await session.commit()
+                if bound_retry:
+                    # Keep the binding and its retryable SCHEDULED state until
+                    # placement commits or explicitly clears it.
+                    if is_router:
+                        await session.commit()
+                    else:
+                        await end_read_transaction(session)
                 elif instance.state != ModelInstanceStateEnum.ANALYZING:
                     instance.state = ModelInstanceStateEnum.ANALYZING
                     rejection = router_cpu_rejection(instance)
@@ -353,7 +361,7 @@ class Scheduler:
                     # The retry is already claimed. Release its row lock before
                     # querying Workers or parsing remote model metadata.
                     await session.commit()
-                if is_router:
+                if is_router or bound_retry:
                     evaluation_identity = _scheduling_identity(instance)
 
                 if getattr(instance, "pd_revision_id", None) is not None:
@@ -506,10 +514,9 @@ class Scheduler:
                 )
             )
             or (
-                # Reschedule while it stays in anayzing state for too long,
-                # maybe the server is restarted.
-                instance.worker_id is None
-                and instance.state == ModelInstanceStateEnum.ANALYZING
+                # Reschedule while it stays in analyzing state for too long,
+                # maybe the server restarted or a bound evaluation did not commit.
+                instance.state == ModelInstanceStateEnum.ANALYZING
                 and update_delta > timedelta(minutes=3)
             )
             or (
@@ -2106,6 +2113,141 @@ def placement_worker_filters(
     ]
 
 
+_GPU_MEMORY_BAND_TOLERANCE = 0.9
+
+
+def _worker_gpu_memory_totals(worker: Optional[Worker]) -> Dict[int, int]:
+    """Map GPU index to positive total VRAM in bytes for a Worker."""
+    devices = (getattr(worker, "status", None) and worker.status.gpu_devices) or []
+    return {
+        gpu.index: gpu.memory.total
+        for gpu in devices
+        if getattr(gpu, "index", None) is not None
+        and getattr(gpu, "memory", None)
+        and getattr(gpu.memory, "total", None)
+    }
+
+
+def _worker_all_gpu_memory_totals(worker: Optional[Worker]) -> List[int]:
+    """Return positive per-GPU VRAM totals reported by a Worker."""
+    devices = (getattr(worker, "status", None) and worker.status.gpu_devices) or []
+    return [
+        gpu.memory.total
+        for gpu in devices
+        if getattr(gpu, "memory", None) and getattr(gpu.memory, "total", None)
+    ]
+
+
+def _assigned_gpu_memory_sizes(
+    worker: Optional[Worker],
+    gpu_indexes: Optional[Sequence[int]],
+    gpu_type: Optional[str] = None,
+) -> List[int]:
+    """Resolve total VRAM of the GPUs bound to or selected for a placement."""
+    if worker is None:
+        return []
+    totals = _worker_gpu_memory_totals(worker)
+    if gpu_indexes:
+        selected = [totals[idx] for idx in gpu_indexes if idx in totals]
+        if selected:
+            return selected
+    if gpu_type is not None:
+        devices = (getattr(worker, "status", None) and worker.status.gpu_devices) or []
+        typed = [
+            gpu.memory.total
+            for gpu in devices
+            if getattr(gpu, "type", None) == gpu_type
+            and getattr(gpu, "memory", None)
+            and getattr(gpu.memory, "total", None)
+        ]
+        if typed:
+            return [max(typed)]
+    largest = worker_largest_gpu_memory(worker)
+    return [largest] if largest else []
+
+
+def _band_gpu_memory_sizes(
+    sizes: Sequence[int], tolerance: float = _GPU_MEMORY_BAND_TOLERANCE
+) -> List[Tuple[int, int]]:
+    """Group positive GPU VRAM totals into (min, max) tolerance bands."""
+    ordered = sorted(size for size in sizes if size > 0)
+    if not ordered:
+        return []
+    bands: List[Tuple[int, int]] = []
+    band_min = band_max = ordered[0]
+    for size in ordered[1:]:
+        if band_min < size * tolerance:
+            bands.append((band_min, band_max))
+            band_min = band_max = size
+        else:
+            band_max = size
+    bands.append((band_min, band_max))
+    return bands
+
+
+def _sizes_match_gpu_memory_bands(
+    sizes: Sequence[int],
+    bands: Sequence[Tuple[int, int]],
+    tolerance: float = _GPU_MEMORY_BAND_TOLERANCE,
+) -> bool:
+    """Return True when all positive sizes fit within at least one placed band."""
+    positive = [size for size in sizes if size > 0]
+    if not positive:
+        return False
+    cmin, cmax = min(positive), max(positive)
+    return any(min(bmin, cmin) >= max(bmax, cmax) * tolerance for bmin, bmax in bands)
+
+
+def _pd_role_placed_gpu_memory_bands(
+    model: Union[Model, ModelSpec],
+    role: Optional[str],
+    group_id: Optional[str],
+    cpu_only: bool,
+    all_workers: Sequence[Worker],
+    model_instances: Sequence[ModelInstance],
+) -> List[Tuple[int, int]]:
+    """Compute GPU memory size bands from already-placed PD siblings of the role."""
+    if (
+        not getattr(model, "roles", None)
+        or group_id is None
+        or role is None
+        or cpu_only
+    ):
+        return []
+    model_id = getattr(model, "id", None)
+    workers_by_id = {w.id: w for w in all_workers if getattr(w, "id", None) is not None}
+    sizes: List[int] = []
+    for mi in model_instances:
+        if (
+            getattr(mi, "group_id", None) != group_id
+            or getattr(mi, "role", None) != role
+            or getattr(mi, "worker_id", None) is None
+            or (model_id is not None and getattr(mi, "model_id", None) != model_id)
+        ):
+            continue
+        sizes.extend(
+            _assigned_gpu_memory_sizes(
+                workers_by_id.get(mi.worker_id),
+                getattr(mi, "gpu_indexes", None),
+                getattr(mi, "gpu_type", None),
+            )
+        )
+        subs = (
+            mi.distributed_servers.subordinate_workers
+            if getattr(mi, "distributed_servers", None)
+            else None
+        )
+        for sw in subs or []:
+            sizes.extend(
+                _assigned_gpu_memory_sizes(
+                    workers_by_id.get(sw.worker_id),
+                    getattr(sw, "gpu_indexes", None),
+                    getattr(sw, "gpu_type", None) or getattr(mi, "gpu_type", None),
+                )
+            )
+    return _band_gpu_memory_sizes(sizes)
+
+
 def _filter_pd_role_gpu_memory_homogeneity(
     model: Union[Model, ModelSpec],
     role: Optional[str],
@@ -2114,51 +2256,125 @@ def _filter_pd_role_gpu_memory_homogeneity(
     workers: List[Worker],
     all_workers: Sequence[Worker],
     model_instances: Sequence[ModelInstance],
-) -> Tuple[List[Worker], List[str]]:
+) -> Tuple[List[Worker], List[Tuple[int, int]], List[str]]:
     """Keep single-instance PD role scaling in the placed siblings' GPU memory band."""
-    if (
-        not getattr(model, "roles", None)
-        or group_id is None
-        or role is None
-        or cpu_only
-        or not workers
-    ):
-        return workers, []
-    model_id = getattr(model, "id", None)
-    placed_worker_ids = {
-        wid
-        for mi in model_instances
-        if getattr(mi, "group_id", None) == group_id
-        and getattr(mi, "role", None) == role
-        and getattr(mi, "worker_id", None) is not None
-        and (model_id is None or getattr(mi, "model_id", None) == model_id)
-        for wid in member_worker_ids(mi)
-    }
-    if not placed_worker_ids:
-        return workers, []
-    placed_workers = [w for w in all_workers if w.id in placed_worker_ids]
-    placed_bands = group_workers_by_gpu_memory_size(placed_workers)
-    if not placed_bands:
-        return workers, []
-    admitted_by_size: Dict[int, bool] = {}
-    kept: List[Worker] = []
-    for worker in workers:
-        size = worker_largest_gpu_memory(worker)
-        if not size:
-            continue
-        admitted = admitted_by_size.get(size)
-        if admitted is None:
-            admitted = any(
-                len(group_workers_by_gpu_memory_size([*band, worker])) == 1
-                for band in placed_bands
-            )
-            admitted_by_size[size] = admitted
-        if admitted:
-            kept.append(worker)
+    placed_bands = _pd_role_placed_gpu_memory_bands(
+        model, role, group_id, cpu_only, all_workers, model_instances
+    )
+    if not placed_bands or not workers:
+        return workers, [], []
+    kept = [
+        worker
+        for worker in workers
+        if any(
+            _sizes_match_gpu_memory_bands((total,), placed_bands)
+            for total in _worker_all_gpu_memory_totals(worker)
+        )
+    ]
     if len(kept) < len(workers):
-        return kept, [
-            f"Matched {len(kept)} of {len(workers)} workers by GPU memory size "
-            f"for PD role '{role}'."
+        return (
+            kept,
+            placed_bands,
+            [
+                f"Matched {len(kept)} of {len(workers)} workers by GPU memory size "
+                f"for PD role '{role}'."
+            ],
+        )
+    return kept, placed_bands, []
+
+
+def _copy_worker_with_gpu_devices(worker: Worker, devices: List) -> Worker:
+    status = worker.status
+    new_status = (
+        status.model_copy(update={"gpu_devices": devices})
+        if hasattr(status, "model_copy")
+        else copy.copy(status)
+    )
+    if not hasattr(status, "model_copy"):
+        new_status.gpu_devices = devices
+    if hasattr(worker, "model_copy"):
+        return worker.model_copy(update={"status": new_status})
+    copied = copy.copy(worker)
+    copied.status = new_status
+    return copied
+
+
+def _narrow_workers_for_gpu_memory_bands(
+    workers: List[Worker],
+    placed_bands: Sequence[Tuple[int, int]],
+) -> List[Worker]:
+    """Restrict mixed-card Workers' visible GPUs to devices in the placed band."""
+    if not placed_bands:
+        return workers
+    narrowed: List[Worker] = []
+    for worker in workers:
+        devices = (getattr(worker, "status", None) and worker.status.gpu_devices) or []
+        if not devices:
+            narrowed.append(worker)
+            continue
+        matched = [
+            gpu
+            for gpu in devices
+            if getattr(gpu, "memory", None)
+            and getattr(gpu.memory, "total", None)
+            and _sizes_match_gpu_memory_bands((gpu.memory.total,), placed_bands)
+        ]
+        if len(matched) == len(devices):
+            narrowed.append(worker)
+        elif matched:
+            narrowed.append(_copy_worker_with_gpu_devices(worker, matched))
+    return narrowed
+
+
+def _candidate_gpu_memory_sizes(
+    candidate: ModelInstanceScheduleCandidate,
+    workers_by_id: Mapping[int, Worker],
+) -> List[int]:
+    eligible_by_worker = (
+        getattr(candidate, "eligible_gpu_indexes_by_worker", None) or {}
+    )
+    worker_id = getattr(getattr(candidate, "worker", None), "id", None)
+    sizes = _assigned_gpu_memory_sizes(
+        workers_by_id.get(worker_id, getattr(candidate, "worker", None)),
+        getattr(candidate, "gpu_indexes", None) or eligible_by_worker.get(worker_id),
+        getattr(candidate, "gpu_type", None),
+    )
+    for sw in getattr(candidate, "subordinate_workers", None) or []:
+        sizes.extend(
+            _assigned_gpu_memory_sizes(
+                workers_by_id.get(sw.worker_id),
+                getattr(sw, "gpu_indexes", None)
+                or eligible_by_worker.get(sw.worker_id),
+                getattr(sw, "gpu_type", None) or getattr(candidate, "gpu_type", None),
+            )
+        )
+    return sizes
+
+
+def _filter_candidates_by_gpu_memory_bands(
+    candidates: List[ModelInstanceScheduleCandidate],
+    placed_bands: Sequence[Tuple[int, int]],
+    all_workers: Sequence[Worker],
+    role: Optional[str],
+) -> Tuple[List[ModelInstanceScheduleCandidate], List[str]]:
+    """Restore full Worker objects on candidates and enforce placed VRAM bands."""
+    if not candidates:
+        return candidates, []
+    workers_by_id = {w.id: w for w in all_workers if getattr(w, "id", None) is not None}
+    kept: List[ModelInstanceScheduleCandidate] = []
+    for candidate in candidates:
+        worker = getattr(candidate, "worker", None)
+        if worker is not None and getattr(worker, "id", None) in workers_by_id:
+            candidate.worker = workers_by_id[worker.id]
+        if not placed_bands:
+            kept.append(candidate)
+            continue
+        sizes = _candidate_gpu_memory_sizes(candidate, workers_by_id)
+        if _sizes_match_gpu_memory_bands(sizes, placed_bands):
+            kept.append(candidate)
+    if not kept:
+        return [], [
+            f"No candidate GPUs matched the GPU memory size band for PD role '{role}'."
         ]
     return kept, []
 
@@ -2249,8 +2465,10 @@ async def find_candidate(
     topology = await _group_topology(session, model, group_id, workers)
     await end_read_transaction(session, enabled=release_read_tx)
     workers, platform_messages = filter_pd_artifact_workers(model, role, workers)
-    workers, gpu_memory_messages = _filter_pd_role_gpu_memory_homogeneity(
-        model, role, group_id, cpu_only, workers, all_workers, model_instances
+    workers, placed_gpu_memory_bands, gpu_memory_messages = (
+        _filter_pd_role_gpu_memory_homogeneity(
+            model, role, group_id, cpu_only, workers, all_workers, model_instances
+        )
     )
     platform_messages = platform_messages + gpu_memory_messages
     anchors = [
@@ -2332,7 +2550,13 @@ async def find_candidate(
         return None, [f"Failed to initialize {model.backend} candidates selector: {e}"]
 
     # Select candidates.
-    candidates = await candidates_selector.select_candidates(workers)
+    candidates = await candidates_selector.select_candidates(
+        _narrow_workers_for_gpu_memory_bands(workers, placed_gpu_memory_bands)
+    )
+    candidates, candidate_band_messages = _filter_candidates_by_gpu_memory_bands(
+        candidates, placed_gpu_memory_bands, all_workers, role
+    )
+    messages.extend(candidate_band_messages)
     if (
         managed_sglang
         and candidates

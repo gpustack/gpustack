@@ -896,6 +896,8 @@ async def _run_pre_placement_evaluations(
         ),
     ]
     for evaluation, args, kwargs in evaluations:
+        if evaluation is evaluate_model_metadata:
+            await end_read_transaction(session)
         compatible, messages = await evaluation(
             *args, backend_families=backend_families, **kwargs
         )
@@ -1528,6 +1530,7 @@ async def evaluate_group(
         )
     else:
         resource_view = resource_view.with_model_instances(model_instances)
+    await end_read_transaction(session)
     capacity = GroupCapacity(
         config,
         group_model,

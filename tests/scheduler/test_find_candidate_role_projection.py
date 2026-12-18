@@ -1150,3 +1150,234 @@ async def test_pd_role_single_instance_scale_out_checks_each_candidate_against_p
     assert [
         w.id for w in harness.selectors["VLLMResourceFitSelector"].seen[-1].workers
     ] == [1, 2, 4, 5, 6]
+
+
+@pytest.mark.asyncio
+async def test_pd_role_scale_out_derives_band_from_assigned_gpus_and_narrows_mixed_workers(
+    harness,
+):
+    from gpustack.schemas.workers import GPUDeviceStatus, MemoryInfo, WorkerStatus
+
+    def _mixed_worker(worker_id, *sizes_gib):
+        w = _worker()
+        w.id = worker_id
+        w.name = f"worker-{worker_id}"
+        w.status = WorkerStatus(
+            gpu_devices=[
+                GPUDeviceStatus(
+                    index=idx,
+                    name="GPU",
+                    type="cuda",
+                    vendor="NVIDIA",
+                    memory=MemoryInfo(total=size_gib * 1024**3),
+                )
+                for idx, size_gib in enumerate(sizes_gib)
+            ]
+        )
+        return w
+
+    w_placed_primary = _mixed_worker(1, 48, 80)
+    w_placed_sub_host = _mixed_worker(2, 80, 48)
+    w_placed_sub = _mixed_worker(3, 48, 80)
+    w_pure_48 = _mixed_worker(4, 48)
+    w_pure_80 = _mixed_worker(5, 80)
+    w_mixed_candidate = _mixed_worker(6, 80, 48)
+    fleet = [
+        w_placed_primary,
+        w_placed_sub_host,
+        w_placed_sub,
+        w_pure_48,
+        w_pure_80,
+        w_mixed_candidate,
+    ]
+
+    pd_model = _pd_model()
+    p1 = new_model_instance(
+        10, "pd-prefill-0", pd_model.id, worker_id=w_placed_primary.id, gpu_indexes=[0]
+    )
+    p1.role = "prefill"
+    p1.group_id = "g1"
+    p2 = new_model_instance(
+        11,
+        "pd-prefill-1",
+        pd_model.id,
+        worker_id=w_placed_sub_host.id,
+        gpu_indexes=[1],
+    )
+    p2.role = "prefill"
+    p2.group_id = "g1"
+    p2.distributed_servers = DistributedServers(
+        subordinate_workers=[
+            ModelInstanceSubordinateWorker(worker_id=w_placed_sub.id, gpu_indexes=[0])
+        ]
+    )
+    scaling = new_model_instance(12, "pd-prefill-2", pd_model.id)
+    scaling.role = "prefill"
+    scaling.group_id = "g1"
+
+    harness.selectors["VLLMResourceFitSelector"].seen.clear()
+    _, messages = await scheduler.find_candidate(
+        None,
+        SimpleNamespace(cache_dir=None),
+        pd_model,
+        fleet,
+        [p1, p2, scaling],
+        role="prefill",
+        exclude_instance_id=scaling.id,
+        group_id="g1",
+    )
+
+    seen_workers = harness.selectors["VLLMResourceFitSelector"].seen[-1].workers
+    assert [w.id for w in seen_workers] == [1, 2, 3, 4, 6]
+    narrowed_candidate = next(w for w in seen_workers if w.id == 6)
+    assert [g.index for g in narrowed_candidate.status.gpu_devices] == [1]
+    assert [g.index for g in w_mixed_candidate.status.gpu_devices] == [0, 1]
+    assert any("GPU memory size" in msg for msg in messages)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "case,expected_worker_id",
+    [
+        ("in_band_narrowed_restores_full_worker", 2),
+        ("out_of_band_primary_rejected", None),
+        ("out_of_band_subordinate_rejected", None),
+    ],
+)
+async def test_pd_role_scale_out_enforces_band_on_selected_candidate_gpus(
+    case, expected_worker_id
+):
+    from gpustack.schemas.workers import GPUDeviceStatus, MemoryInfo, WorkerStatus
+
+    def _mixed_worker(worker_id, *sizes_gib):
+        w = _worker()
+        w.id = worker_id
+        w.name = f"worker-{worker_id}"
+        w.status = WorkerStatus(
+            gpu_devices=[
+                GPUDeviceStatus(
+                    index=idx,
+                    name="GPU",
+                    type="cuda",
+                    vendor="NVIDIA",
+                    memory=MemoryInfo(total=size_gib * 1024**3),
+                )
+                for idx, size_gib in enumerate(sizes_gib)
+            ]
+        )
+        return w
+
+    w_placed = _mixed_worker(
+        1, 48 if case == "in_band_narrowed_restores_full_worker" else 80
+    )
+    w_mixed = _mixed_worker(2, 80, 48)
+    w_sub = _mixed_worker(3, 80, 48)
+    fleet = [w_placed, w_mixed, w_sub]
+
+    pd_model = _pd_model()
+    placed = new_model_instance(
+        10, "pd-prefill-0", pd_model.id, worker_id=w_placed.id, gpu_indexes=[0]
+    )
+    placed.role = "prefill"
+    placed.group_id = "g1"
+    scaling = new_model_instance(11, "pd-prefill-1", pd_model.id)
+    scaling.role = "prefill"
+    scaling.group_id = "g1"
+
+    def _make_candidate(selected_workers):
+        narrowed = next(w for w in selected_workers if w.id == 2)
+        if case == "in_band_narrowed_restores_full_worker":
+            assert [g.index for g in narrowed.status.gpu_devices] == [1]
+            return SimpleNamespace(
+                worker=narrowed,
+                gpu_type="cuda",
+                gpu_indexes=[1],
+                computed_resource_claim=ComputedResourceClaim(vram={1: 40 * 1024**3}),
+                subordinate_workers=None,
+                overcommit=False,
+            )
+        if case == "out_of_band_primary_rejected":
+            return SimpleNamespace(
+                worker=narrowed,
+                gpu_type="cuda",
+                gpu_indexes=[1],
+                computed_resource_claim=ComputedResourceClaim(vram={1: 40 * 1024**3}),
+                subordinate_workers=None,
+                overcommit=False,
+            )
+        return SimpleNamespace(
+            worker=narrowed,
+            gpu_type="cuda",
+            gpu_indexes=[0],
+            computed_resource_claim=ComputedResourceClaim(vram={0: 60 * 1024**3}),
+            subordinate_workers=[
+                ModelInstanceSubordinateWorker(
+                    worker_id=3,
+                    gpu_type="cuda",
+                    gpu_indexes=[1],
+                    computed_resource_claim=ComputedResourceClaim(
+                        vram={1: 40 * 1024**3}
+                    ),
+                )
+            ],
+            overcommit=False,
+        )
+
+    class _FilterChain:
+        def __init__(self, filters):
+            pass
+
+        async def filter(self, workers):
+            return workers, []
+
+    class _Selector:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def select_candidates(self, workers):
+            return [_make_candidate(workers)]
+
+        def get_messages(self):
+            return []
+
+    class _ScoreChain:
+        def __init__(self, scorers):
+            pass
+
+        async def score(self, candidates):
+            return candidates
+
+    with (
+        patch.multiple(
+            scheduler,
+            load_resource_view=AsyncMock(
+                side_effect=lambda session, instances, **kwargs: ResourceView(instances)
+            ),
+            WorkerFilterChain=_FilterChain,
+            VLLMResourceFitSelector=_Selector,
+            CandidateScoreChain=_ScoreChain,
+            pick_highest_score_candidate=lambda cs: cs[0] if cs else None,
+        ),
+        patch(
+            "gpustack.scheduler.port_budget.filter_candidates",
+            AsyncMock(side_effect=lambda _s, _m, _r, cs, *_a, **_kw: (cs, [])),
+        ),
+    ):
+        candidate, messages = await scheduler.find_candidate(
+            None,
+            SimpleNamespace(cache_dir=None),
+            pd_model,
+            fleet,
+            [placed, scaling],
+            role="prefill",
+            exclude_instance_id=scaling.id,
+            group_id="g1",
+        )
+
+    if expected_worker_id is None:
+        assert candidate is None
+        assert any("GPU memory size band" in msg for msg in messages)
+    else:
+        assert candidate is not None
+        assert candidate.worker is w_mixed
+        assert [g.index for g in candidate.worker.status.gpu_devices] == [0, 1]

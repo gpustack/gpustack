@@ -1,7 +1,7 @@
 """The admission lock rechecks what a bound member's launch will be judged by."""
 
 from contextlib import asynccontextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -896,3 +896,315 @@ async def test_evaluate_models_holds_shared_session_tx_only_for_concurrent_batch
     assert results == ["ok"] * spec_count
     assert session.commits == (1 if spec_count == 1 else 0)
     assert nested_commits == ([1] if spec_count == 1 else [0, 0])
+
+
+@pytest.mark.asyncio
+async def test_bound_non_router_retry_stays_eligible_after_vram_conflict(monkeypatch):
+    def _gpu_worker(worker_id, total_gib):
+        return Worker(
+            id=worker_id,
+            name=f"worker-{worker_id}",
+            ip=f"10.0.0.{worker_id}",
+            ifname="eth0",
+            cluster_id=1,
+            state=WorkerStateEnum.READY,
+            system_principal_id=worker_id,
+            system_reserved=SystemReserved(ram=0, vram=0),
+            status=WorkerStatus(
+                memory=MemoryInfo(total=256 * 1024**3, is_unified_memory=False),
+                gpu_devices=[
+                    GPUDeviceStatus(
+                        index=0,
+                        name="GPU",
+                        type="cuda",
+                        vendor="NVIDIA",
+                        memory=MemoryInfo(total=total_gib * 1024**3),
+                    )
+                ],
+            ),
+        )
+
+    w1 = _gpu_worker(1, 80)
+    w2 = _gpu_worker(2, 80)
+    now = datetime.now(timezone.utc)
+    claim = ComputedResourceClaim(vram={0: 60 * 1024**3})
+    target = new_model_instance(
+        7,
+        "pd-prefill-1",
+        1,
+        worker_id=1,
+        state=ModelInstanceStateEnum.SCHEDULED,
+        gpu_indexes=[0],
+        computed_resource_claim=claim,
+    )
+    target.cluster_id = 1
+    target.role = "prefill"
+    target.group_id = "g1"
+    target.created_at = now - timedelta(minutes=10)
+    target.updated_at = now - timedelta(minutes=5)
+    model = new_model(
+        1,
+        "pd",
+        cluster_id=1,
+        replicas=1,
+        huggingface_repo_id="org/pd",
+        system_principal_id=1,
+    )
+
+    competitor = None
+    sessions = []
+
+    class Session:
+        def __init__(self):
+            self._in_tx = True
+            self.rollbacks = 0
+            self.commits = 0
+            sessions.append(self)
+
+        def in_transaction(self):
+            return self._in_tx
+
+        async def rollback(self):
+            self.rollbacks += 1
+            self._in_tx = False
+
+        async def commit(self):
+            self.commits += 1
+            self._in_tx = False
+
+    @asynccontextmanager
+    async def fake_session_cm():
+        yield Session()
+
+    updates = []
+
+    async def fake_update(row):
+        updates.append((row.id, row.worker_id, row.state))
+
+    async def fake_one_by_id(_session, row_id, **_kw):
+        return target if row_id == target.id else None
+
+    async def fake_all_instances(_session, **_kw):
+        return [target, competitor] if competitor is not None else [target]
+
+    async def fake_all_by_field(_session, _field, model_id, **_kw):
+        return [target] if model_id == model.id else []
+
+    async def fake_lock_rows(_session, _model, _cpu_ids, vram_ids):
+        rows = [target]
+        if competitor is not None and competitor.worker_id in vram_ids:
+            rows.append(competitor)
+        return rows
+
+    proposed_worker = [w1]
+
+    async def fake_find_candidate(*_a, **_kw):
+        chosen = proposed_worker[0]
+        return (
+            SimpleNamespace(
+                worker=chosen,
+                gpu_type="cuda",
+                gpu_indexes=[0],
+                gpu_addresses=None,
+                computed_resource_claim=claim,
+                subordinate_workers=None,
+            ),
+            [],
+        )
+
+    monkeypatch.setattr(scheduler, "async_session", fake_session_cm)
+    monkeypatch.setattr(scheduler.Worker, "all", AsyncMock(return_value=[w1, w2]))
+    monkeypatch.setattr(
+        scheduler.Worker,
+        "all_by_ids",
+        AsyncMock(
+            side_effect=lambda _s, ids, **_kw: [w for w in (w1, w2) if w.id in ids]
+        ),
+    )
+    monkeypatch.setattr(scheduler.Model, "one_by_id", AsyncMock(return_value=model))
+    monkeypatch.setattr(scheduler.ModelInstance, "one_by_id", fake_one_by_id)
+    monkeypatch.setattr(scheduler.ModelInstance, "all", fake_all_instances)
+    monkeypatch.setattr(scheduler.ModelInstance, "all_by_field", fake_all_by_field)
+    monkeypatch.setattr(scheduler, "_lock_scheduling_rows", fake_lock_rows)
+    monkeypatch.setattr(
+        scheduler, "load_model_backend_families", AsyncMock(return_value={})
+    )
+    monkeypatch.setattr(
+        scheduler, "resolve_scheduling_backend_families", AsyncMock(return_value={})
+    )
+    monkeypatch.setattr(
+        scheduler,
+        "prioritize_workers_with_model_files",
+        AsyncMock(return_value=[w1, w2]),
+    )
+    monkeypatch.setattr(scheduler, "is_gguf_model", lambda _m: False)
+    monkeypatch.setattr(
+        scheduler, "evaluate_pretrained_config", AsyncMock(return_value=False)
+    )
+    monkeypatch.setattr(scheduler, "_record_pd_connector_variant", lambda *a: False)
+    monkeypatch.setattr(scheduler, "find_candidate", fake_find_candidate)
+    monkeypatch.setattr(
+        scheduler,
+        "ModelInstanceService",
+        lambda _s: SimpleNamespace(update=fake_update),
+    )
+
+    sched = scheduler.Scheduler.__new__(scheduler.Scheduler)
+    sched._config = SimpleNamespace(cache_dir=None)
+    sched._queue = scheduler.AsyncUniqueQueue()
+
+    # Step 1: evaluate the timed-out bound non-Router retry.
+    await sched._evaluate_instance(target)
+    assert target.state == ModelInstanceStateEnum.SCHEDULED
+    assert target.worker_id == 1
+    assert updates == []
+    assert sched._should_schedule(target)
+
+    # Step 2: a competing reservation claims w1's GPU before admission locks it.
+    competitor = new_model_instance(
+        99,
+        "competing",
+        2,
+        worker_id=1,
+        state=ModelInstanceStateEnum.SCHEDULED,
+        gpu_indexes=[0],
+        computed_resource_claim=ComputedResourceClaim(vram={0: 50 * 1024**3}),
+    )
+    competitor.cluster_id = 1
+    queued = await sched._queue.get()
+    await sched._schedule_one(queued)
+
+    assert sessions[-1].rollbacks == 1
+    assert updates == []
+    assert target.state == ModelInstanceStateEnum.SCHEDULED
+    assert target.worker_id == 1
+    assert sched._should_schedule(target)
+
+    # Step 3: periodic scan picks it back up and moves it to w2 once proposed.
+    proposed_worker[0] = w2
+    await sched._evaluate_instance(target)
+    await sched._schedule_one(await sched._queue.get())
+    assert target.state == ModelInstanceStateEnum.SCHEDULED
+    assert target.worker_id == 2
+    assert updates == [(target.id, 2, ModelInstanceStateEnum.SCHEDULED)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("hold_tx", [False, True])
+async def test_evaluate_group_ends_read_transaction_before_port_snapshots_and_solve(
+    monkeypatch, hold_tx
+):
+    from contextlib import nullcontext
+    from gpustack.scheduler import evaluator
+    from gpustack.schemas.model_evaluations import ModelSpec
+
+    class TrackingSession:
+        def __init__(self):
+            self._in_tx = False
+            self.commits = 0
+
+        def in_transaction(self):
+            return self._in_tx
+
+        async def commit(self):
+            self.commits += 1
+            self._in_tx = False
+
+    session = TrackingSession()
+    tx_events = []
+
+    async def fake_cluster(_s, _cid):
+        session._in_tx = True
+        return None
+
+    async def fake_cache_instances(_s, _cid, **_kw):
+        session._in_tx = True
+        return []
+
+    async def fake_port_snapshots(*_a, **_kw):
+        tx_events.append(("ports", session.in_transaction()))
+        return {}
+
+    async def fake_solve(*_a, **_kw):
+        tx_events.append(("solve", session.in_transaction()))
+        return SimpleNamespace(reason="no room", role=None)
+
+    monkeypatch.setattr(evaluator.Cluster, "one_by_id", fake_cluster)
+    monkeypatch.setattr(evaluator, "cache_instances_in", fake_cache_instances)
+    monkeypatch.setattr(
+        evaluator,
+        "role_demands",
+        lambda _m: [{"role": "prefill", "replicas": 1, "weight": 1}],
+    )
+    monkeypatch.setattr(evaluator, "attendant_demands", lambda _m: [])
+    monkeypatch.setattr(
+        evaluator,
+        "GroupCapacity",
+        lambda *a, **kw: SimpleNamespace(notes_for=lambda _r: []),
+    )
+    monkeypatch.setattr(
+        evaluator.port_budget, "worker_port_snapshots", fake_port_snapshots
+    )
+    monkeypatch.setattr(evaluator, "solve_group_placement", fake_solve)
+    monkeypatch.setattr(evaluator, "_role_asks", AsyncMock(return_value=[]))
+
+    spec = ModelSpec(
+        name="pd",
+        source="huggingface",
+        huggingface_repo_id="org/pd",
+        roles=[
+            RoleSpec(name="prefill", replicas=1),
+            RoleSpec(name="decode", replicas=1),
+        ],
+    )
+    worker = SimpleNamespace(id=1, name="w1", cluster_id=1)
+
+    scope = group_schedule.hold_read_transaction() if hold_tx else nullcontext()
+    with scope:
+        await evaluator.evaluate_group(
+            config=SimpleNamespace(cache_dir=None),
+            session=session,
+            model=spec,
+            workers=[worker],
+            model_instances=[],
+            cluster_id=1,
+            check_ports=True,
+            backend_families={},
+            families_by_owner={},
+        )
+
+    assert tx_events == [("ports", hold_tx), ("solve", hold_tx)]
+    assert session.commits == (0 if hold_tx else 1)
+
+    # Pre-placement metadata evaluation must also end any active read transaction first.
+    pre_tx_events = []
+
+    async def fake_input(s, *_a, **_kw):
+        s._in_tx = True
+        pre_tx_events.append(("input", s.in_transaction()))
+        return True, []
+
+    async def fake_metadata(_cfg, _m, _w, **_kw):
+        pre_tx_events.append(("metadata", session.in_transaction()))
+        return False, ["stop"]
+
+    monkeypatch.setattr(evaluator, "evaluate_model_input", fake_input)
+    monkeypatch.setattr(evaluator, "evaluate_model_metadata", fake_metadata)
+    session._in_tx = False
+    session.commits = 0
+    scope2 = group_schedule.hold_read_transaction() if hold_tx else nullcontext()
+    with scope2:
+        await evaluator._run_pre_placement_evaluations(
+            config=SimpleNamespace(cache_dir=None),
+            session=session,
+            model=spec,
+            workers=[worker],
+            cluster_id=1,
+            cache_services={},
+            backend_families={},
+            runner_overrides=None,
+            private_worker_ids=frozenset(),
+            result=SimpleNamespace(compatible=True, compatibility_messages=[]),
+        )
+    assert pre_tx_events == [("input", True), ("metadata", hold_tx)]
+    assert session.commits == (0 if hold_tx else 1)
